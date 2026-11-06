@@ -4,13 +4,16 @@ import { apiUrl } from './client'
 
 /** A page reads blobs from its own namespace, the account's or one share's. */
 function blobRoute(path: string) {
-  const prefix = apiUrl(`${path}/blobs/`)
+  // Read at each use: a program's page says where its API is only once its
+  // elements start, after this module loads.
+  const route = () => apiUrl(`${path}/blobs/`)
   const preview: BlobUrl = (ref, mediaType) =>
-    `${prefix}${encodeURIComponent(ref)}?${new URLSearchParams({ type: mediaType })}`
+    `${route()}${encodeURIComponent(ref)}?${new URLSearchParams({ type: mediaType })}`
 
   // Safari can open an inline PDF even on a download link. Without `type`
   // the same route sends an attachment. Leave all other addresses alone.
   function download(url: string): string {
+    const prefix = route()
     if (!url.startsWith(prefix) && !url.startsWith(location.origin + prefix))
       return url
     const address = new URL(url, location.href)
