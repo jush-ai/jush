@@ -1,12 +1,12 @@
 //! A conversation's credential request route: the user's answer to one of
-//! its requests, in the user's shard; its metadata carries the requests.
+//! its requests, in the user's core; its metadata carries the requests.
 //!
 //! An archived conversation refuses an answer.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_backend_credential_requests::{AnswerError, answer as answer_request};
-use jush_backend_database::credential_requests::AnswerProblem;
+use jush_core_credential_requests::{AnswerError, answer as answer_request};
+use jush_core_store::credential_requests::AnswerProblem;
 use jush_web_api_protocol::credential_requests::{CredentialRequestAnswer, CredentialRequestId};
 use jush_web_api_protocol::error::ErrorCode;
 
@@ -30,8 +30,8 @@ pub(super) async fn answer(
     state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move {
-            answer_request(shard.credential_request_shard(), &conversation, request, answer).await
+        .call(move |core, _| async move {
+            answer_request(core.credential_request_core(), &conversation, request, answer).await
         })
         .await?
         .map_err(refused)?;

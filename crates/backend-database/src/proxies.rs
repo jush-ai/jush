@@ -1,52 +1,17 @@
-//! Proxies, the ways out to the internet that subscription accounts'
-//! machines may reach the network through alone, each with its
-//! configuration sealed (`crates/backend-providers/src/vault/proxies.rs`).
+//! The server's proxies (`crates/core-store/src/proxies.rs`), each with its
+//! configuration sealed (`crates/core-providers/src/vault/proxies.rs`). The
+//! account machines that connect through one are in their users' cores, so
+//! no row here knows them.
 
-use jush_shared_types::Timestamp;
-use jush_web_api_protocol::ids::{DeviceId, ProxyId, UserId};
+use jush_core_store::proxies::{ProxyRefusal, ProxyRow};
+use jush_web_api_protocol::ids::ProxyId;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::StorageError;
 use super::columns::{decode, instant};
 use super::control::ControlService;
 
-/// A `proxies` row, with its configuration still sealed, and how many
-/// accounts connect through it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyRow {
-    pub id: ProxyId,
-    pub name: String,
-    pub config: Vec<u8>,
-    pub created_at: Timestamp,
-    pub updated_at: Timestamp,
-    pub accounts: u32,
-}
-
-/// Why a proxy's change was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProxyRefusal {
-    /// Another proxy has the name, in any case.
-    NameTaken(String),
-    /// No proxy has the id.
-    Missing,
-    /// The configuration is no longer the one the change was made from:
-    /// another change stored first.
-    Stale,
-}
-
-/// What a proxy's removal did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyRemoval {
-    Removed,
-    Missing,
-    /// Machines still name it: `accounts` of them are accounts', and the
-    /// rest a sign-in's, or one whose removal is under way.
-    InUse { accounts: u32, machines: u32 },
-}
-
-const PROXY_COLUMNS: &str = "id, name, config, created_at, updated_at,
-  (SELECT count(*) FROM provider_credentials c JOIN devices d ON d.id = c.machine_id
-     WHERE d.proxy_id = proxies.id) AS accounts";
+const PROXY_COLUMNS: &str = "id, name, config, created_at, updated_at";
 
 impl ControlService {
     /// Every proxy, in the order of their names.
@@ -136,47 +101,10 @@ impl ControlService {
         .await
     }
 
-    /// Removes the proxy unless a machine names it.
-    pub async fn delete_proxy(&self, id: ProxyId) -> Result<ProxyRemoval, StorageError> {
-        self.call(move |connection, _| {
-            let transaction = connection.transaction()?;
-            let Some(row) = proxy_in(&transaction, &id)? else {
-                return Ok(ProxyRemoval::Missing);
-            };
-            let machines: u32 = transaction.query_row(
-                "SELECT count(*) FROM devices WHERE proxy_id = ?1",
-                [id.as_str()],
-                |row| row.get(0),
-            )?;
-            if machines > 0 {
-                return Ok(ProxyRemoval::InUse {
-                    accounts: row.accounts,
-                    machines,
-                });
-            }
-            transaction.execute("DELETE FROM proxies WHERE id = ?1", [id.as_str()])?;
-            transaction.commit()?;
-            Ok(ProxyRemoval::Removed)
-        })
-        .await
-    }
-
-    /// The machines that reach the network through the proxy, with their
-    /// owners.
-    pub async fn proxy_machines(&self, id: ProxyId) -> Result<Vec<(DeviceId, UserId)>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached("SELECT id, user_id FROM devices WHERE proxy_id = ?1")?;
-            let mut rows = statement.query([id.as_str()])?;
-            let mut machines = Vec::new();
-            while let Some(row) = rows.next()? {
-                machines.push((
-                    decode("devices", "id", DeviceId::try_from(row.get::<_, String>(0)?))?,
-                    decode("devices", "user_id", UserId::try_from(row.get::<_, String>(1)?))?,
-                ));
-            }
-            Ok(machines)
-        })
-        .await
+    /// Removes the proxy; false when there was none.
+    pub async fn delete_proxy(&self, id: ProxyId) -> Result<bool, StorageError> {
+        self.call(move |connection, _| Ok(connection.execute("DELETE FROM proxies WHERE id = ?1", [id.as_str()])? == 1))
+            .await
     }
 }
 
@@ -204,6 +132,5 @@ fn proxy_row(row: &Row<'_>) -> Result<ProxyRow, StorageError> {
         config: row.get("config")?,
         created_at: instant(row, "proxies", "created_at")?,
         updated_at: instant(row, "proxies", "updated_at")?,
-        accounts: row.get("accounts")?,
     })
 }

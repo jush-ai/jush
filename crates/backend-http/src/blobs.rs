@@ -1,4 +1,4 @@
-//! `GET /api/blobs/:sha256` (`crates/backend-device-access/src/uploads.rs`): the
+//! `GET /api/blobs/:sha256` (`crates/core-device-access/src/uploads.rs`): the
 //! bytes a media reference names, from the caller's own namespace.
 //!
 //! - A name is a content hash, so the answer never changes and the user's
@@ -16,8 +16,8 @@ use axum::http::header::{CACHE_CONTROL, RANGE, VARY};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt as _;
-use jush_backend_blobs::blobs::UserBlobs;
-use jush_backend_device_access::transfer::RangeAnswer;
+use jush_core_blobs::blobs::UserBlobs;
+use jush_core_device_access::transfer::RangeAnswer;
 use jush_backend_user_shard::services::Services;
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::error::ErrorCode;
