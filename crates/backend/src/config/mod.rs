@@ -82,8 +82,8 @@ use jush_plugin_interface::PluginFactory;
 use jush_provider_common::media_catalog;
 use jush_provider_common::models_dev::ModelsDevClient;
 
-use jush_backend_user_shard::pool::ShardPlacement;
-use jush_backend_user_shard::tuning::PageTuning;
+use jush_core::pool::ShardPlacement;
+use jush_core_api::connection::PageTuning;
 use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, RunnerTuning};
 
 use self::secret::InstanceSecret;
@@ -591,7 +591,7 @@ impl BackendConfig {
         claude_code_entrypoint: Option<String>,
     ) -> Self {
         let subscriptions_machine = MachineSlot::default();
-        let plugins = crate::plugins::builtin(&data_dir);
+        let plugins = jush_core::builtins::plugins(&data_dir);
         Self {
             log: ServerLog::detached(&data_dir),
             data_dir,
@@ -611,7 +611,7 @@ impl BackendConfig {
             account_mail: None,
             clock: Arc::new(SystemClock),
             shards: ShardPlacement::Threads(NonZeroUsize::MIN),
-            families: crate::families::builtin_with_claude_code_entrypoint(
+            families: jush_core::builtins::families_with_claude_code_entrypoint(
                 subscriptions_machine.clone(),
                 claude_code_entrypoint,
             ),

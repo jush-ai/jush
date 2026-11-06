@@ -13,8 +13,9 @@ use jush_web_api_protocol::settings::InstanceMode;
 use jush_web_api_protocol::usage::{UsageReport, UsageSplit};
 use serde::Deserialize;
 
+use jush_core_api::error::ApiError;
+
 use super::AppState;
-use super::error::ApiError;
 use super::gate::AuthUser;
 use jush_backend_user_shard::usage::{report, users_report};
 
@@ -54,6 +55,7 @@ pub(super) async fn usage(
     }
     let split = query.split;
     let report = state
+        .api
         .shards
         .of(&user.id)
         .call(move |core, _| async move { report(&core, edges, split).await })
