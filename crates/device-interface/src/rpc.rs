@@ -32,6 +32,7 @@ use bytes::Bytes;
 use jush_command_protocol::{CommandContext, MediumFacts};
 use jush_shared_types::B64Bytes;
 use futures_util::future::LocalBoxFuture;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::rust::unwrap_or_skip;
@@ -41,7 +42,7 @@ use crate::JobCaller;
 
 /// One `rpc` call: the leaf it names, its validated arguments, and the
 /// invoking process's surroundings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RpcInvocation {
     /// The leaf's path, root first.
@@ -64,6 +65,7 @@ pub struct RpcInvocation {
     pub context: CommandContext,
     /// The agent node the invoking job runs for, which a job the handler
     /// starts elsewhere carries on; none for a job no agent started.
+    #[schemars(with = "JobCaller")]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -82,6 +84,7 @@ pub struct RpcInvocation {
     pub resumed: bool,
     /// The pipes relayed for the call's standard input and output, which a
     /// handler that starts a job elsewhere can hand to it.
+    #[schemars(with = "RelayedPipes")]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -91,9 +94,10 @@ pub struct RpcInvocation {
 }
 
 /// The ids of a call's relayed pipes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelayedPipes {
+    #[schemars(with = "String")]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -155,7 +159,7 @@ pub enum PortError {
 }
 
 /// One request of a handler through its port.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -190,7 +194,7 @@ pub enum PortRequest {
 }
 
 /// The reply to a [`PortRequest`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
