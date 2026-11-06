@@ -59,11 +59,14 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use jush_core_api::caller::{Caller as _, Gone};
+use jush_core_api::connection::Closing;
+use jush_core_api::error::ApiError;
+use jush_core_api::page_client::PageClient;
+
 use super::AppState;
-use super::connection::{Closing, session_expiry};
-use super::error::ApiError;
 use super::gate;
-use super::page_client::PageClient;
+use super::session_caller::SessionCaller;
 
 /// The header of the 101 that names the connection.
 const CONNECTION_ID: HeaderName = HeaderName::from_static("acp-connection-id");
@@ -192,24 +195,25 @@ async fn serve(
     let opened_at = Instant::now();
     let connection = client.request.clone();
     let user = session.user.id.clone();
+    let session_id = session.id.clone();
     tracing::info!(
         event = "acp_connection.opened",
         request_id = %connection,
         user = %user,
-        session = %session.id,
+        session = %session_id,
         cf_ray = client.ray.as_deref(),
         user_agent = client.user_agent.as_deref(),
         "an ACP connection opened"
     );
-    let tuning = state.services.pages;
+    let tuning = state.api.pages;
     let (sink, mut stream) = socket.split();
     let (to_core, messages) = mpsc::channel(QUEUE);
     let (replies, from_core) = mpsc::channel(QUEUE);
     let (finish, finished) = oneshot::channel();
     let mut writer = tokio::spawn(write(sink, from_core, finished, tuning.heartbeat).in_current_span());
-    let watch = state.services.sync.watch_session(&user, token.clone());
-    let expiry = session_expiry(state.services.clone(), token, session.expires_at);
-    tokio::pin!(expiry);
+    // The connection ends with its session, signed out or expired.
+    let gone = SessionCaller::new(state.services.clone(), token, session).gone();
+    tokio::pin!(gone);
     // Cancelled however the connection ends.
     let ended = CancellationToken::new();
     let _ended = ended.clone().drop_guard();
@@ -221,7 +225,7 @@ async fn serve(
     };
     // A core that is closing takes no connection, and the backend's close
     // follows.
-    let _ = state.shards.of(&user).adopt(move |core| core.serve_acp(acp)).await;
+    let _ = state.api.shards.of(&user).adopt(move |core| core.serve_acp(acp)).await;
     let mut initialized = false;
     // The message the core has not taken yet, ahead of which no other is read.
     let mut pending: Option<AcpMessage> = None;
@@ -230,17 +234,9 @@ async fn serve(
         tokio::select! {
             biased;
             () = closing.cancelled() => break Ending::BackendClosing,
-            () = watch.marked() => {
-                if watch.take().session_ended {
-                    break Ending::SessionEnded;
-                }
-            }
-            ended = &mut expiry => match ended {
-                Ok(()) => break Ending::SessionEnded,
-                Err(error) => {
-                    tracing::error!(event = "acp_connection.session_read_failed", error = &error as &dyn std::error::Error, "an ACP connection's session could not be read");
-                    break Ending::SessionUnread;
-                }
+            gone = &mut gone => break match gone {
+                Gone::Ended => Ending::SessionEnded,
+                Gone::Unread => Ending::SessionUnread,
             },
             _ = &mut writer => break Ending::WriteFailed,
             // The core stopped serving, which it does as it closes.

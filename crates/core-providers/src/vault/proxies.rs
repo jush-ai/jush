@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::entries::Vault;
-use super::seal::Row;
+use jush_core_store::seal::{Row, VaultKey};
 
 /// The format of the sealed document this release writes.
 const PROXY_FORMAT: u32 = 1;
@@ -187,7 +187,7 @@ impl Vault {
         };
         let row = self
             .stores()
-            .insert_proxy(id.clone(), NEW_NAME.to_owned(), self.seal_proxy(&id, &document))
+            .insert_proxy(id.clone(), NEW_NAME.to_owned(), self.seal_proxy(&id, &document)?)
             .await?;
         self.proxy_dto(row, 0)
     }
@@ -232,7 +232,7 @@ impl Vault {
                 document.outbound = outbound.clone();
             }
             let reach_changed = before.config() != document.config();
-            let config = Some((row.config, self.seal_proxy(&id, &document)));
+            let config = Some((row.config, self.seal_proxy(&id, &document)?));
             let row = match self.stores().update_proxy(id.clone(), name.clone(), config).await? {
                 Ok(row) => row,
                 Err(ProxyRefusal::Stale) => continue,
@@ -306,11 +306,17 @@ impl Vault {
         })
     }
 
-    fn seal_proxy(&self, id: &ProxyId, document: &ProxyDocument) -> Vec<u8> {
+    fn seal_proxy(&self, id: &ProxyId, document: &ProxyDocument) -> Result<Vec<u8>, StorageError> {
         // A document is strings, numbers and JSON objects, which always
         // serialize.
         let text = serde_json::to_vec(document).expect("a proxy's document serializes");
-        self.key().seal(Row::Proxy(id), &text)
+        Ok(self.proxy_key()?.seal(Row::Proxy(id), &text))
+    }
+
+    /// The key of the stores' proxies. Stores without one keep no proxy, so
+    /// none is sealed or opened under it.
+    fn proxy_key(&self) -> Result<&VaultKey, StorageError> {
+        self.stores().proxy_key().ok_or(StorageError::Closed)
     }
 
     /// The document sealed for the proxy `id`: it must open and be of this
@@ -323,7 +329,7 @@ impl Vault {
             reason,
         };
         let text = self
-            .key()
+            .proxy_key()?
             .open(Row::Proxy(id), sealed)
             .map_err(|error| corrupt(error.to_string()))?;
         let document: ProxyDocument =

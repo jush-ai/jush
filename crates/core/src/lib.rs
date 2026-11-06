@@ -1,5 +1,6 @@
 //! The core: everything Jush does for one principal's agents, on one
-//! thread. The server runs one core per user; a program runs one of its own.
+//! thread. The server runs one core per user; a program's process runs the
+//! cores the program opens.
 //!
 //! A core holds:
 //!
@@ -99,6 +100,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 pub mod acp;
 mod adoption;
 pub(crate) mod agent_profiles;
+pub mod builtins;
 pub mod conversation;
 pub mod cores;
 pub(crate) mod credential_commands;
@@ -117,12 +119,14 @@ pub mod media_listings;
 pub(crate) mod notify_commands;
 mod plugins;
 mod policy;
+pub mod pool;
 pub mod port_forwards;
 pub(crate) mod provider_commands;
 pub mod provider_settings;
 pub mod schedules;
 pub mod services;
 pub mod settings;
+pub mod start_passes;
 pub mod starter;
 pub mod storage;
 pub mod subagents;
@@ -195,6 +199,9 @@ pub struct Core {
     catalog: CommandCatalog,
     /// Every task the core spawns, which its close waits for.
     tasks: TaskTracker,
+    /// The pages' synchronization channels, which the core's close ends
+    /// first, so none reads what the close changes.
+    channels: TaskTracker,
     /// Cancelled when the core starts closing: it takes no new runner.
     closing: CancellationToken,
     /// The user's conversation trees.
@@ -364,6 +371,7 @@ impl Core {
             Rc::new(plugins::CorePort {
                 core: core.clone(),
                 services: services.clone(),
+                key: store.key().clone(),
                 web,
             }),
             Rc::new(store.clone()),
@@ -398,6 +406,7 @@ impl Core {
             commands: CommandRouter::default(),
             catalog,
             tasks: TaskTracker::new(),
+            channels: TaskTracker::new(),
             closing: CancellationToken::new(),
             agent,
             titles,
@@ -532,6 +541,12 @@ impl Core {
         &self.tasks
     }
 
+    /// The pages' synchronization channels: each holds a token while it
+    /// lives.
+    pub fn channels(&self) -> &TaskTracker {
+        &self.channels
+    }
+
     /// The Subscriptions machine, through the master's core; none in a
     /// backend whose cores never started.
     pub(crate) fn subscriptions_machine(&self) -> Option<SubscriptionsMachine> {
@@ -612,6 +627,8 @@ impl Core {
     ///   still save.
     pub async fn close(&self) {
         self.closing.cancel();
+        self.channels.close();
+        closed("the channels ended", self.channels.wait()).await;
         closed("the starter's work ended", self.starter.closing()).await;
         self.services.sync.forget(self.user());
         self.stop_idle_watches();

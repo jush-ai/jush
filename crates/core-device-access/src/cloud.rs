@@ -53,6 +53,10 @@ pub trait CloudDevice {
     /// deletes its storage, and its record goes.
     fn remove_account_machine<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), CloudError>>;
 
+    /// Why no machine can run behind a proxy, which a new use of one needs;
+    /// none when machines can.
+    fn proxies_unavailable(&self) -> Option<String>;
+
     /// Admits nothing more and ends the Cloud's schedules, as the core
     /// starts to close.
     fn stop(&self);

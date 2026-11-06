@@ -190,6 +190,10 @@ impl CloudDevice for UserCloud {
         Box::pin(self.0.cloud_core().remove_account_machine(device))
     }
 
+    fn proxies_unavailable(&self) -> Option<String> {
+        self.0.cloud_core().cloud_services().machines.proxies_unavailable()
+    }
+
     fn stop(&self) {
         side(&self.0).cloud.stop();
     }

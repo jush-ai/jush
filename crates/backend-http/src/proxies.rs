@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use jush_backend_cloud::client::MachinesError;
 use jush_backend_cloud::user_core::CloudOfCore;
 use jush_core_providers::vault::proxies::{ProxyEditRefusal, ProxyRemoval};
-use jush_backend_user_shard::pool::Shards;
+use jush_core::pool::Shards;
 use jush_backend_user_shard::services::Services;
 use jush_machine_manager_protocol::TestProxyParams;
 use jush_web_api_protocol::auth::{Role, UserDto};
@@ -26,10 +26,11 @@ use jush_web_api_protocol::proxies::{
     Proxies, ProxyAnswer, ProxyChoices, ProxyPatch, ProxyTested, SetAccountThrough, Through,
 };
 
-use super::body::JsonBody;
-use super::error::ApiError;
+use jush_core_api::body::JsonBody;
+use jush_core_api::error::ApiError;
+use jush_core_api::providers::{managed, reserve};
+
 use super::gate::AuthUser;
-use super::providers::{managed, reserve};
 
 fn administers(user: &UserDto) -> Result<(), ApiError> {
     match user.role {
@@ -54,7 +55,7 @@ pub(super) async fn list(
 ) -> Result<Json<Proxies>, ApiError> {
     administers(&user)?;
     Ok(Json(Proxies {
-        proxies: services.vault.proxies().await?,
+        proxies: services.core.vault.proxies().await?,
         unavailable: services.cloud.machines.proxies_unavailable(),
     }))
 }
@@ -65,7 +66,7 @@ pub(super) async fn choices(
     AuthUser(_): AuthUser,
 ) -> Result<Json<ProxyChoices>, ApiError> {
     Ok(Json(ProxyChoices {
-        proxies: services.vault.proxy_choices().await?,
+        proxies: services.core.vault.proxy_choices().await?,
     }))
 }
 
@@ -75,7 +76,7 @@ pub(super) async fn create(
     AuthUser(user): AuthUser,
 ) -> Result<(StatusCode, Json<ProxyAnswer>), ApiError> {
     administers(&user)?;
-    let proxy = services.vault.create_proxy().await?;
+    let proxy = services.core.vault.create_proxy().await?;
     Ok((StatusCode::CREATED, Json(ProxyAnswer { proxy })))
 }
 
@@ -93,7 +94,7 @@ pub(super) async fn update(
     // A task of its own, from the change to the last stop, so that a request
     // given up midway still stops every machine of a saved change.
     let changing = tokio::spawn(async move {
-        let edited = match services.vault.update_proxy(id.clone(), patch).await {
+        let edited = match services.core.vault.update_proxy(id.clone(), patch).await {
             Ok(edited) => edited,
             Err(refusal) => {
                 let message = refusal.to_string();
@@ -109,7 +110,7 @@ pub(super) async fn update(
         };
         if edited.reach_changed {
             let mut kept = false;
-            for (device, owner) in services.vault.proxy_machines(&id).await? {
+            for (device, owner) in services.core.vault.proxy_machines(&id).await? {
                 kept |= !stop_machine(&shards, owner, device).await;
             }
             if kept {
@@ -128,7 +129,7 @@ pub(super) async fn delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     administers(&user)?;
-    match services.vault.delete_proxy(proxy_id(id)?).await? {
+    match services.core.vault.delete_proxy(proxy_id(id)?).await? {
         ProxyRemoval::Removed => Ok(StatusCode::NO_CONTENT),
         ProxyRemoval::Missing => Err(proxy_not_found()),
         ProxyRemoval::InUse { accounts, .. } => {
@@ -151,8 +152,8 @@ pub(super) async fn test(
 ) -> Result<Json<ProxyTested>, ApiError> {
     administers(&user)?;
     let id = proxy_id(id)?;
-    let Some((_, proxy)) = services.vault.proxy_to_test(&id).await? else {
-        return match services.vault.proxy_name(&id).await? {
+    let Some((_, proxy)) = services.core.vault.proxy_to_test(&id).await? else {
+        return match services.core.vault.proxy_name(&id).await? {
             Some(_) => Err(ApiError::invalid_body("Finish the proxy's settings before testing it")),
             None => Err(proxy_not_found()),
         };
@@ -186,10 +187,11 @@ pub(super) async fn set_through(
     Path((id, account)): Path<(String, String)>,
     JsonBody(request): JsonBody<SetAccountThrough>,
 ) -> Result<StatusCode, ApiError> {
-    let entry = managed(&services, &user, &id).await?;
-    let held = reserve(&services, &entry)?;
+    let entry = managed(&services.core, &user.id, &id).await?;
+    let held = reserve(&services.core, &entry)?;
     let account = CredentialId::try_from(account).map_err(|_| ApiError::account_not_found())?;
     let place = services
+        .core
         .vault
         .store_of(&entry.id)
         .await?
@@ -224,7 +226,7 @@ pub(super) async fn set_through(
             let written = match &proxy {
                 Some(id) => {
                     let name = store.set_machine_proxy(device.clone(), proxy.clone());
-                    services.vault.naming_proxy(id, name).await?
+                    services.core.vault.naming_proxy(id, name).await?
                 }
                 None => Some(store.set_machine_proxy(device.clone(), None).await?),
             };
@@ -234,7 +236,7 @@ pub(super) async fn set_through(
                 Some(true) => {}
             }
             let stopped = stop_machine(&shards, owner, device).await;
-            services.vault.mark_changed(&entry.owner, entry.kind()).await;
+            services.core.vault.mark_changed(&entry.owner, entry.kind()).await;
             Ok(stopped)
         }
     });

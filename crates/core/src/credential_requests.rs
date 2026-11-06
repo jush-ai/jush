@@ -2,10 +2,8 @@
 //! (`CredentialRequestCore`).
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use jush_core_credential_requests::{CredentialRequestCore, Waits};
-use jush_core_store::credentials::CredentialSeal;
 use jush_core_store::store::CoreStore;
 use jush_core_sync::Revisions;
 use jush_core_sync::UserMarks;
@@ -38,10 +36,6 @@ impl CredentialRequestCore for Core {
 
     fn waits(&self) -> &Waits {
         &self.credential_waits
-    }
-
-    fn credential_seal(&self) -> Arc<dyn CredentialSeal> {
-        self.vault_seal()
     }
 
     fn credentials_changed(&self) {
