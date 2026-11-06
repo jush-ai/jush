@@ -212,7 +212,7 @@ pub fn device_group(core: Weak<dyn DeviceCore>) -> GroupBuilder {
             LeafBuilder::rpc("shell", SHELL_SUMMARY)
                 .input::<ShellArgs>()
                 .positionals(["script"])
-                .failure_output("writes the reason to stderr and exits non-zero (127 when the device cannot run bash)")
+                .failure("writes the reason to stderr and exits non-zero (127 when the device cannot run bash)")
                 .bind(TypedRpc::new(verb(core.clone(), shell))),
         )
         .leaf(
