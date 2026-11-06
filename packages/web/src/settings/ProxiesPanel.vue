@@ -14,7 +14,7 @@ import {
   proxyTestedSchema,
   type ProxyDto,
   type ProxyPatch,
-} from '../api/generated/web-api'
+} from '@jush-ai/protocol'
 
 /**
  * Settings › Proxies for the product: the master's and admins'. Nothing

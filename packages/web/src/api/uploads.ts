@@ -16,7 +16,7 @@ import {
   attachmentAnswerSchema,
   attachmentCheckAnswerSchema,
   attachmentUploadAnswerSchema,
-} from './generated/web-api'
+} from '@jush-ai/protocol'
 import { hashFileSha256 } from './sha256'
 
 /**
