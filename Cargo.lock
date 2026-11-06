@@ -5810,6 +5810,7 @@ dependencies = [
 name = "jush-device-paths"
 version = "0.1.65"
 dependencies = [
+ "schemars 1.2.2",
  "serde",
  "typed-path",
 ]

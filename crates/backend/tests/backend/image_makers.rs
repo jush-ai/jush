@@ -683,7 +683,8 @@ async fn plugin_image_formats_warnings_refusals_and_models() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let plugin = ImagePlugin::new().instance();
+            let user: UserId = serde_json::from_value(json!("user-1")).expect("user id");
+            let plugin = ImagePlugin::new().instance(&user);
 
             // 1. `jush image models` table includes TAKES column and ChatGPT limits note.
             let listing = sample_listing();
