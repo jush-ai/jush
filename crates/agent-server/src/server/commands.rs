@@ -384,7 +384,7 @@ fn spawn_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
         .describe("prompt", SPAWN_PROMPT)
         .describe("profile", PROFILE_OPTION)
         .stdin_field("prompt")
-        .success_output("stdout is \"subagentId: <id>\"; creation succeeded, not necessarily execution")
+        .output("stdout is \"subagentId: <id>\"; creation succeeded, not necessarily execution")
         .json_output::<Started>()
         .bind(TypedRpc::new(verb(server, spawn)))
 }
