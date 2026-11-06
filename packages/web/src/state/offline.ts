@@ -10,8 +10,15 @@ import {
   schemaRefusal,
   versionSchema,
   versionsSchema,
+  conversationMetadataSchema,
+  userDtoSchema,
+  readStateSchema,
+  type ConversationSummary,
   type ProviderFailureFacts,
   type Version,
+  type UserDto,
+  type PageState,
+  type ReadState,
 } from '@jush-ai/protocol'
 import { reportError } from '@jush-ai/web-ui/infra/errors'
 import { keepSame } from '@jush-ai/web-ui/infra/keep-same'
@@ -20,13 +27,6 @@ import { viewSupplied } from '@jush-ai/web-ui/infra/view-timing'
 import { addWindow, heldTranscript, type HeldBlock, type HeldTranscript, type TranscriptWindow } from '@jush-ai/web-ui/transport/protocol'
 import { heldAccount, holds } from './account-owner'
 import { pageBuild } from './product'
-import {
-  conversationMetadataSchema,
-  userDtoSchema,
-  type ConversationSummary,
-  type UserDto,
-} from '../api/generated/web-api'
-import { readStateSchema, type PageState, type ReadState } from './lists'
 import { IndexedDatabase } from '@jush-ai/web-ui/infra/indexed-db'
 import { t } from './locales/text'
 

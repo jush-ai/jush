@@ -28,7 +28,7 @@ import {
   type SetCloudIsolation,
   type SetCloudNetwork,
   type SetSubscriptionMachines,
-} from '../api/generated/web-api'
+} from '@jush-ai/protocol'
 import { useHeldList, useProduct } from '../state/product'
 
 /**

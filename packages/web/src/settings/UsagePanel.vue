@@ -6,7 +6,7 @@ import SettingsUsage from '@jush-ai/web-ui/settings/SettingsUsage.vue'
 import { useUsageSpan, useUsageSplit, type UsageReport, type UsageSplit } from '@jush-ai/web-ui/settings/usage'
 import { holdsNow, periodEdges, periodOf, type UsagePeriod } from '@jush-ai/web-ui/settings/usage-period'
 import { apiRequest, readResponse } from '../api/client'
-import { usageReportSchema } from '../api/generated/web-api'
+import { usageReportSchema } from '@jush-ai/protocol'
 import { useProduct } from '../state/product'
 
 /**
