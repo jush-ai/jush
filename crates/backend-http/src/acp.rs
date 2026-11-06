@@ -1,8 +1,8 @@
 //! `WS /api/acp`: an ACP client's connection, the WebSocket profile of ACP's
 //! remote transport draft
 //! (<https://agentclientprotocol.com/rfds/streamable-http-websocket-transport>),
-//! whose sessions the user's shard serves
-//! (`crates/backend-user-shard/src/acp/mod.rs`).
+//! whose sessions the user's core serves
+//! (`crates/core/src/acp/mod.rs`).
 //!
 //! - The client authenticates with its web session's token, as
 //!   `Authorization: Bearer`, the token a browser's cookie holds. No cookie is
@@ -15,7 +15,7 @@
 //!   its upgrade.
 //! - One JSON-RPC 2.0 message per text frame. A binary frame is ignored. A
 //!   frame that is no message, a batch included, is answered -32700 or -32600.
-//!   The shard is passed requests and notifications only, their envelopes
+//!   The core is passed requests and notifications only, their envelopes
 //!   checked.
 //! - The connection starts with one `initialize` whose params are its own. A
 //!   request before it or a second one is answered -32600, and a notification
@@ -30,8 +30,8 @@
 //! stops the reads that end it:
 //!
 //! ```text
-//!  client --> reader (this task) --- messages --> the user's shard
-//!  client <-- writer <------------- replies ----- the user's shard
+//!  client --> reader (this task) --- messages --> the user's core
+//!  client <-- writer <------------- replies ----- the user's core
 //! ```
 
 use std::time::Duration;
@@ -50,7 +50,7 @@ use axum::response::Response;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use jush_backend_database::accounts::{ResolvedSession, TokenHash};
-use jush_backend_user_shard::acp::{AcpClient, AcpMessage};
+use jush_core::acp::{AcpClient, AcpMessage};
 use jush_shared_types::MODEL_MEDIA_MAX_BYTES;
 use jush_web_api_protocol::error::ErrorCode;
 use serde_json::Value;
@@ -83,7 +83,7 @@ const MAX_MESSAGE_BYTES: usize = MODEL_MEDIA_MAX_BYTES as usize / 3 * 4 + 1024 *
 /// blocking pool.
 const INLINE_BYTES: usize = 64 * 1024;
 
-/// The messages between the reader, the shard and the writer that wait for the
+/// The messages between the reader, the core and the writer that wait for the
 /// next to take them.
 ///
 /// Bounded so that a client that sends or reads slowly holds its sender back
@@ -172,7 +172,7 @@ impl Ending {
 
 /// What the reader does with a message of the client's.
 enum Read {
-    /// The shard takes it.
+    /// The core takes it.
     Forward(AcpMessage),
     /// The transport refuses it, with this answer.
     Refuse(String),
@@ -203,10 +203,10 @@ async fn serve(
     );
     let tuning = state.services.pages;
     let (sink, mut stream) = socket.split();
-    let (to_shard, messages) = mpsc::channel(QUEUE);
-    let (replies, from_shard) = mpsc::channel(QUEUE);
+    let (to_core, messages) = mpsc::channel(QUEUE);
+    let (replies, from_core) = mpsc::channel(QUEUE);
     let (finish, finished) = oneshot::channel();
-    let mut writer = tokio::spawn(write(sink, from_shard, finished, tuning.heartbeat).in_current_span());
+    let mut writer = tokio::spawn(write(sink, from_core, finished, tuning.heartbeat).in_current_span());
     let watch = state.services.sync.watch_session(&user, token.clone());
     let expiry = session_expiry(state.services.clone(), token, session.expires_at);
     tokio::pin!(expiry);
@@ -219,11 +219,11 @@ async fn serve(
         ended: ended.clone(),
         replies: replies.clone(),
     };
-    // A shard that is closing takes no connection, and the backend's close
+    // A core that is closing takes no connection, and the backend's close
     // follows.
-    let _ = state.shards.of(&user).adopt(move |shard| shard.serve_acp(acp)).await;
+    let _ = state.shards.of(&user).adopt(move |core| core.serve_acp(acp)).await;
     let mut initialized = false;
-    // The message the shard has not taken yet, ahead of which no other is read.
+    // The message the core has not taken yet, ahead of which no other is read.
     let mut pending: Option<AcpMessage> = None;
     let mut refusal: Option<String> = None;
     let ending = loop {
@@ -243,9 +243,9 @@ async fn serve(
                 }
             },
             _ = &mut writer => break Ending::WriteFailed,
-            // The shard stopped serving, which it does as it closes.
-            () = to_shard.closed() => break Ending::BackendClosing,
-            permit = to_shard.reserve(), if pending.is_some() => match (permit, pending.take()) {
+            // The core stopped serving, which it does as it closes.
+            () = to_core.closed() => break Ending::BackendClosing,
+            permit = to_core.reserve(), if pending.is_some() => match (permit, pending.take()) {
                 (Ok(permit), Some(message)) => permit.send(message),
                 _ => break Ending::BackendClosing,
             },
@@ -266,7 +266,7 @@ async fn serve(
             },
         }
     };
-    // The shard's sessions end; their turns go on.
+    // The core's sessions end; their turns go on.
     ended.cancel();
     let close = ending.close();
     let mut close_late = false;
@@ -304,7 +304,7 @@ async fn parse(text: Utf8Bytes) -> serde_json::Result<Value> {
 }
 
 /// The transport's rules for a message of the client's, `parsed` from its
-/// frame: what the shard takes, or how it is refused. `initialized` says
+/// frame: what the core takes, or how it is refused. `initialized` says
 /// whether `initialize` came, and is set as one that can be read comes.
 fn read(parsed: serde_json::Result<Value>, initialized: &mut bool) -> Read {
     let message = match parsed {

@@ -11,10 +11,10 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_backend_database::devices::{DeviceChange, DeviceRecord};
+use jush_core_store::devices::{DeviceChange, DeviceRecord};
 use jush_web_api_protocol::text::Trimmed;
-use jush_backend_runners::claims::{ClaimOptions, ClaimRefusal};
-use jush_backend_runners::files::browse_directory;
+use jush_backend_runners::claims::ClaimRefusal;
+use jush_core_devices::files::browse_directory;
 use jush_device_interface::{DeviceError, DeviceErrorKind, MkdirOptions};
 use jush_web_api_protocol::devices::{
     ChangeDevice, Claim, DeviceAnswer, DeviceElevation, DeviceKind,
@@ -26,7 +26,7 @@ use jush_web_api_protocol::files::{
 };
 use jush_web_api_protocol::ids::DeviceId;
 use jush_web_api_protocol::workflows::{NewConversationWorkflows, WorkflowsQuery};
-use jush_backend_user_shard::conversation::workflows::DeviceWorkflowsRefusal;
+use jush_core::conversation::workflows::DeviceWorkflowsRefusal;
 
 use super::AppState;
 use super::body::JsonBody;
@@ -41,7 +41,7 @@ pub(super) async fn list(
     let devices = state
         .shards
         .of(&user.id)
-        .call(|shard, _| async move { shard.device_list().await })
+        .call(|core, _| async move { core.device_list().await })
         .await??;
     let devices = devices
         .into_iter()
@@ -52,29 +52,15 @@ pub(super) async fn list(
 
 /// Pairs the runner waiting under the code with the caller: the device is
 /// made, its token goes to that runner alone, and the runner's socket moves
-/// into the caller's shard.
+/// into the caller's core.
 pub(super) async fn claim(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    JsonBody(Claim {
-        code,
-        replace,
-        ephemeral,
-    }): JsonBody<Claim>,
+    JsonBody(Claim { code, .. }): JsonBody<Claim>,
 ) -> Result<(StatusCode, Json<DeviceAnswer>), ApiError> {
     let services = &state.services;
-    let status = if replace.is_some() {
-        StatusCode::OK
-    } else {
-        StatusCode::CREATED
-    };
-    let options = ClaimOptions { replace, ephemeral };
-    match services
-        .claims
-        .claim(&services.control, &user.id, &code, options)
-        .await
-    {
-        Ok(device) => Ok((status, Json(DeviceAnswer { device }))),
+    match services.claims.claim(&services.stores.of(&user.id).await?, &user.id, &code).await {
+        Ok(device) => Ok((StatusCode::CREATED, Json(DeviceAnswer { device }))),
         Err(ClaimRefusal::TooManyAttempts) => Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
@@ -84,12 +70,6 @@ pub(super) async fn claim(
             StatusCode::NOT_FOUND,
             ErrorCode::InvalidCode,
             "Unknown or expired pairing code",
-        )),
-        Err(ClaimRefusal::DeviceNotFound) => Err(device_not_found()),
-        Err(ClaimRefusal::DeviceManaged) => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::DeviceManaged,
-            "The Cloud cannot be replaced by pairing",
         )),
         Err(ClaimRefusal::Storage(error)) => Err(error.into()),
     }
@@ -118,7 +98,7 @@ pub(super) async fn change(
     let changed = state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move { shard.change_device(device.id, change).await })
+        .call(move |core, _| async move { core.change_device(device.id, change).await })
         .await??;
     // A revocation between the lookup and the change took the device.
     let device = changed.ok_or_else(device_not_found)?;
@@ -136,7 +116,7 @@ pub(super) async fn revoke(
     let removal = state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move { shard.revoke_device(device.id).await })
+        .call(move |core, _| async move { core.revoke_device(device.id).await })
         .await??;
     let removed = removal
         .projects
@@ -182,13 +162,13 @@ pub(super) async fn browse(
     let listed = state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move {
-            let remote = shard
+        .call(move |core, _| async move {
+            let remote = core
                 .devices()
                 .device_access(&device.id)
                 .await
                 .ok_or_else(ApiError::device_offline)?;
-            let home = shard.devices().home(&device.id);
+            let home = core.devices().home(&device.id);
             let path = requested
                 .or_else(|| home.clone())
                 .ok_or_else(|| ApiError::invalid_query("Missing path query parameter"))?;
@@ -218,8 +198,8 @@ pub(super) async fn drives(
     let (drives, read_at) = state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move {
-            let remote = shard
+        .call(move |core, _| async move {
+            let remote = core
                 .devices()
                 .device_access(&device.id)
                 .await
@@ -234,7 +214,7 @@ pub(super) async fn drives(
 /// for a new conversation that works in `directory` of a paired device, before
 /// its first message gives it a record, and what one that chose `chosen`
 /// starts with there
-/// (`crates/backend-user-shard/src/conversation/workflows.rs`).
+/// (`crates/core/src/conversation/workflows.rs`).
 pub(super) async fn workflows(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -250,8 +230,8 @@ pub(super) async fn workflows(
     let workflows = state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move {
-            shard
+        .call(move |core, _| async move {
+            core
                 .new_conversation_workflows(&device.id, query.directory.as_str(), query.chosen)
                 .await
                 .map_err(|refusal| match refusal {
@@ -281,8 +261,8 @@ pub(super) async fn make_directory(
     let made = state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move {
-            let device = shard
+        .call(move |core, _| async move {
+            let device = core
                 .devices()
                 .device_access(&device.id)
                 .await
@@ -307,11 +287,13 @@ pub(super) async fn owned_device(
     let id = DeviceId::try_from(id).map_err(|_| device_not_found())?;
     let device = state
         .services
-        .control
+        .stores
+        .of(user)
+        .await?
         .device(id)
         .await?
         .ok_or_else(device_not_found)?;
-    if !device.is_device_of(user) || kind.is_some_and(|kind| kind != device.kind) {
+    if !device.is_device() || kind.is_some_and(|kind| kind != device.kind) {
         return Err(device_not_found());
     }
     tracing::Span::current().record("device_id", tracing::field::display(&device.id));

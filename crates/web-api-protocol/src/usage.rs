@@ -1,7 +1,8 @@
-//! What the user's calls used over a period, as Settings › Usage shows it,
-//! summed from the usage ledger (`crates/backend-database/src/usage.rs`):
-//! the period's totals, and one row per account, model or user with the
-//! period's bars.
+//! What the user's calls used: the usage ledger's totals, one group per
+//! provider entry and model, in the order each pair was first used; and over
+//! a period, as Settings › Usage shows it, the period's totals and one row per
+//! account, model or user with the period's bars. Both are summed from the
+//! usage ledger (`crates/core-store/src/usage.rs`).
 
 use jush_conversation_lane_protocol::CostTotals;
 use jush_shared_types::{Cost, MAX_SAFE_INTEGER, Nullable};
@@ -10,6 +11,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{ProviderId, UserId};
 use crate::text::EmailAddress;
+
+/// `GET /usage/totals`: the caller's totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageTotals {
+    pub totals: Vec<UsageGroup>,
+}
+
+/// The requests of one provider entry and model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageGroup {
+    pub provider_id: String,
+    pub model_id: String,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub requests: u64,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub input_tokens: u64,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub output_tokens: u64,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub cache_read_tokens: u64,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub cache_write_tokens: u64,
+}
 
 /// What a report's rows are, as `GET /usage`'s `split` query names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -26,9 +26,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use futures_util::StreamExt as _;
 use garde::Validate as _;
-use jush_backend_blobs::blobs::{BlobUpload, BlobUploadOutcome};
+use jush_core_blobs::blobs::{BlobUpload, BlobUploadOutcome};
 use jush_backend_user_shard::services::Services;
-use jush_backend_user_shard::uploads::record_upload;
+use jush_core::uploads::record_upload;
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::attachments::{
     AttachmentAnswer, AttachmentCheckAnswer, AttachmentDto, AttachmentUploadAnswer,
@@ -524,7 +524,8 @@ async fn record(
     sha256: BlobRef,
     deduplicated: bool,
 ) -> Result<AttachmentDto, ApiError> {
-    let record = record_upload(services, user, name, sent, opening, size_bytes, sha256).await?;
+    let store = services.stores.of(user).await?;
+    let record = record_upload(&store, name, sent, opening, size_bytes, sha256).await?;
     // The request's span names the user; no conversation holds the upload
     // until a message sends it.
     tracing::info!(

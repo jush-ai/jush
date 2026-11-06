@@ -18,7 +18,7 @@
 
 use rusqlite::Transaction;
 
-use super::super::{Migration, ReadBlob, corrupt_text};
+use super::super::{ControlSteps, Migration, corrupt_text};
 
 pub(super) const MIGRATION: Migration = Migration::Code(control_from_0_1_65_dev_account_machines);
 
@@ -51,7 +51,7 @@ const TEXT: [(&str, &str); 1] = [(
 
 fn control_from_0_1_65_dev_account_machines(
     transaction: &Transaction<'_>,
-    _: &dyn ReadBlob,
+    _: &dyn ControlSteps,
 ) -> rusqlite::Result<()> {
     transaction.execute_batch(BEFORE)?;
     let version: i64 = transaction.pragma_query_value(None, "schema_version", |row| row.get(0))?;

@@ -1,10 +1,9 @@
 //! `GET /usage?edges=…&split=account|model|user`: Settings › Usage's report
-//! of a period (`crates/backend-user-shard/src/usage.rs`).
+//! of a period (`crates/backend-user-shard/src/usage.rs`), read in the
+//! user's core, or in every user's for the User split.
 //!
 //! A user reads their own calls. The User split, every user's calls, is a
 //! shared instance's administrators' alone.
-
-use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -14,10 +13,10 @@ use jush_web_api_protocol::settings::InstanceMode;
 use jush_web_api_protocol::usage::{UsageReport, UsageSplit};
 use serde::Deserialize;
 
+use super::AppState;
 use super::error::ApiError;
 use super::gate::AuthUser;
-use jush_backend_user_shard::services::Services;
-use jush_backend_user_shard::usage::report;
+use jush_backend_user_shard::usage::{report, users_report};
 
 /// The most edges a report takes: a leap year's days and one more, the
 /// most bars a period of the page draws, so a query and its answer stay
@@ -38,20 +37,28 @@ pub(super) struct UsageQuery {
 }
 
 pub(super) async fn usage(
-    State(services): State<Arc<Services>>,
+    State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Query(query): Query<UsageQuery>,
 ) -> Result<Json<UsageReport>, ApiError> {
     let edges = edges(&query.edges)?;
+    let services = &state.services;
     if query.split == UsageSplit::User {
-        if services.vault.mode() != InstanceMode::Shared {
+        if services.core.vault.mode() != InstanceMode::Shared {
             return Err(ApiError::forbidden("Usage by user is a shared instance's view"));
         }
         if user.role == Role::User {
             return Err(ApiError::forbidden("Usage by user is for administrators"));
         }
+        return Ok(Json(users_report(services, edges).await?));
     }
-    Ok(Json(report(&services, &user.id, edges, query.split).await?))
+    let split = query.split;
+    let report = state
+        .shards
+        .of(&user.id)
+        .call(move |core, _| async move { report(&core, edges, split).await })
+        .await??;
+    Ok(Json(report))
 }
 
 fn edges(text: &str) -> Result<Vec<Timestamp>, ApiError> {

@@ -6,11 +6,11 @@
 use rusqlite::Transaction;
 use serde_json::Value;
 
-use super::super::{Migration, ReadBlob, corrupt_text};
+use super::super::{ControlSteps, Migration, corrupt_text};
 
 pub(super) const MIGRATION: Migration = Migration::Code(control_from_0_1_65_dev_comments_on);
 
-fn control_from_0_1_65_dev_comments_on(transaction: &Transaction<'_>, _: &dyn ReadBlob) -> rusqlite::Result<()> {
+fn control_from_0_1_65_dev_comments_on(transaction: &Transaction<'_>, _: &dyn ControlSteps) -> rusqlite::Result<()> {
     let drafts: Vec<(String, String)> = transaction
         .prepare("SELECT conversation_id, document FROM conversation_drafts")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?

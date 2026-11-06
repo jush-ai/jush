@@ -14,10 +14,10 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use jush_backend_cloud::client::MachinesError;
-use jush_backend_database::proxies::ProxyRemoval;
-use jush_backend_providers::vault::proxies::ProxyEditRefusal;
+use jush_backend_cloud::user_core::CloudOfCore;
+use jush_core_providers::vault::proxies::{ProxyEditRefusal, ProxyRemoval};
+use jush_backend_user_shard::pool::Shards;
 use jush_backend_user_shard::services::Services;
-use jush_backend_user_shard::shard::Shards;
 use jush_machine_manager_protocol::TestProxyParams;
 use jush_web_api_protocol::auth::{Role, UserDto};
 use jush_web_api_protocol::error::ErrorCode;
@@ -109,7 +109,7 @@ pub(super) async fn update(
         };
         if edited.reach_changed {
             let mut kept = false;
-            for (device, owner) in services.control.proxy_machines(id).await? {
+            for (device, owner) in services.vault.proxy_machines(&id).await? {
                 kept |= !stop_machine(&shards, owner, device).await;
             }
             if kept {
@@ -190,7 +190,9 @@ pub(super) async fn set_through(
     let held = reserve(&services, &entry)?;
     let account = CredentialId::try_from(account).map_err(|_| ApiError::account_not_found())?;
     let place = services
-        .control
+        .vault
+        .store_of(&entry.id)
+        .await?
         .account_place(entry.id.clone(), account)
         .await?
         .ok_or_else(ApiError::account_not_found)?;
@@ -209,9 +211,6 @@ pub(super) async fn set_through(
         Through::Server => None,
         Through::Proxy { id } => {
             proxies_available(&services)?;
-            if services.vault.proxy_config(&id).await?.is_none() {
-                return Err(ApiError::invalid_body("The account can't connect through this proxy"));
-            }
             Some(id)
         }
     };
@@ -221,8 +220,18 @@ pub(super) async fn set_through(
         let services = services.clone();
         async move {
             let _held = held;
-            if !services.control.set_machine_proxy(device.clone(), proxy).await? {
-                return Err(ApiError::account_not_found());
+            let store = services.stores.of(&owner).await?;
+            let written = match &proxy {
+                Some(id) => {
+                    let name = store.set_machine_proxy(device.clone(), proxy.clone());
+                    services.vault.naming_proxy(id, name).await?
+                }
+                None => Some(store.set_machine_proxy(device.clone(), None).await?),
+            };
+            match written {
+                None => return Err(ApiError::invalid_body("The account can't connect through this proxy")),
+                Some(false) => return Err(ApiError::account_not_found()),
+                Some(true) => {}
             }
             let stopped = stop_machine(&shards, owner, device).await;
             services.vault.mark_changed(&entry.owner, entry.kind()).await;
@@ -268,7 +277,7 @@ async fn stop_machine(shards: &Shards, owner: UserId, device: DeviceId) -> bool 
     let stopping = device.clone();
     let stopped = shards
         .of(&owner)
-        .call(move |shard, _| async move { shard.cloud_shard().stop_account_machine(&stopping).await })
+        .call(move |core, _| async move { core.cloud_core().stop_account_machine(&stopping).await })
         .await;
     let error = match stopped {
         Ok(Ok(())) => return true,

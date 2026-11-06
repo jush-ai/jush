@@ -404,7 +404,7 @@ async fn make(invocation: &RpcInvocation, port: &PluginPort, ask: ImageAsk, form
         .map_err(|failure| refused(MediaKind::Image, failure, aspect, invocation))?;
     let bytes = made.bytes.clone().into_bytes();
     let compressed = made.compressed;
-    // Decoding takes the thread for a while; the shard's thread never
+    // Decoding takes the thread for a while; the core's thread never
     // blocks (`crates/plugin-interface/src/plugin.rs`).
     let finished = tokio::task::spawn_blocking(move || finish(&bytes, format, compression, compressed))
         .await

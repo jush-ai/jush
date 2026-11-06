@@ -113,7 +113,7 @@ async fn draws(state: &AppState, user: &UserId, plugin: &str, tag: &str) -> Resu
     state
         .shards
         .of(user)
-        .call(move |shard, _| async move { shard.plugins().draws_source_blocks(&plugin, &tag).await })
+        .call(move |core, _| async move { core.plugins().draws_source_blocks(&plugin, &tag).await })
         .await?
         .map_err(super::plugins::refused)
 }
@@ -137,7 +137,7 @@ pub(super) async fn read(
     let block = state
         .shards
         .of(&user.id)
-        .call(move |shard, cancel| async move { shard.plugins().source_block(&plugin, &tag, source, cancel).await })
+        .call(move |core, cancel| async move { core.plugins().source_block(&plugin, &tag, source, cancel).await })
         .await?
         .map_err(super::plugins::refused)?;
     let Some(block) = block else {

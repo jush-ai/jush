@@ -1,14 +1,11 @@
-//! What the usage ledger's rows are called, and Settings › Usage's report.
+//! Settings › Usage's report of a period.
 //!
-//! A row of the ledger names its entry and account by id; [`Labels`] gives
-//! the names the user knows them by, for `jush conversation cost` and for
-//! the report alike. The accounts of an entry another user configures are
-//! that user's, as Settings keeps them: no report names them or tells them
-//! apart.
-//!
-//! The report sums a period's calls, read by the control store
-//! (`crates/backend-database/src/usage.rs` § A period's usage), a row per
-//! account, model or user, and names each row:
+//! The report sums a period's calls, read by a core's store
+//! (`crates/core-store/src/usage.rs` § A period's usage), a row per account,
+//! model or user, and names each row with the names the core's user knows
+//! (`crates/core/src/usage.rs`). The Account and Model splits read the
+//! user's own core; the User split reads every user's, and names each row
+//! by the user's email.
 //!
 //! ```text
 //!  usage_ledger ── usage_period: a row per (entry, account), (entry,
@@ -18,105 +15,53 @@
 //!              row named, ordered by price, and summed into the totals
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
-use jush_backend_database::StorageError;
-use jush_backend_database::usage::{LedgerCall, PeriodKey, PeriodRow, PeriodSum, PeriodUsers};
-use jush_backend_providers::vault::accounts as vault_accounts;
-use jush_backend_providers::vault::entries::Vault;
+use jush_core_store::StorageError;
 use jush_conversation_lane_protocol::CostTotals;
+use jush_core::Core;
+use jush_core::usage::Labels;
+use jush_core_store::usage::{PeriodKey, PeriodRow, PeriodSum};
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::{CredentialId, ProviderId, UserId};
+use jush_web_api_protocol::text::EmailAddress;
 use jush_web_api_protocol::usage::{UsageAccount, UsageBar, UsageFigures, UsageKey, UsageReport, UsageRow, UsageSplit};
 
 use crate::services::Services;
 
-/// What the user knows each entry and account by.
-#[derive(Default)]
-pub struct Labels {
-    entries: BTreeMap<ProviderId, String>,
-    accounts: BTreeMap<(ProviderId, CredentialId), String>,
-    /// The entries whose accounts the user sees.
-    disclosed: BTreeSet<ProviderId>,
+/// Settings › Usage's report of the Account or the Model split: the rows
+/// of the period between the first and the last of `edges`, of the core's
+/// user's calls.
+pub async fn report(core: &Core, edges: Vec<Timestamp>, split: UsageSplit) -> Result<UsageReport, StorageError> {
+    let rows = core.store().usage_period(edges, split).await?;
+    let mut named = BTreeMap::new();
+    for row in &rows {
+        if let PeriodKey::Account { provider, account } = &row.key {
+            *named.entry(provider.clone()).or_insert(false) |= account.is_some();
+        }
+        if let PeriodKey::Model { provider, .. } = &row.key {
+            named.entry(provider.clone()).or_insert(false);
+        }
+    }
+    let labels = Labels::of(core, &named).await;
+    Ok(named_report(rows, &labels, &HashMap::new()))
 }
 
-impl Labels {
-    /// The labels of the entries `named` names, each with whether a call
-    /// of it was answered by a subscription account.
-    pub async fn of(services: &Services, user: &UserId, named: &BTreeMap<ProviderId, bool>) -> Self {
-        let mut labels = Self::default();
-        // An entry that cannot be read leaves only its id to show.
-        let entries = services.vault.entries_for(user).await.unwrap_or_default();
-        for entry in entries {
-            let Some(&accounts) = named.get(&entry.id) else {
-                continue;
-            };
-            if accounts && Vault::manages(user, &entry) {
-                labels.disclosed.insert(entry.id.clone());
-                if let Ok(listed) = vault_accounts::list(&services.vault, &entry, true).await {
-                    for account in listed.accounts {
-                        if let Ok(id) = CredentialId::try_from(account.id.as_str()) {
-                            labels.accounts.insert((entry.id.clone(), id), account.label);
-                        }
-                    }
-                }
-            }
-            labels.entries.insert(entry.id.clone(), entry.label.clone());
-        }
-        labels
+/// Settings › Usage's report of the User split: a row per user of the
+/// period between the first and the last of `edges`, read from every
+/// user's core.
+///
+/// The caller has checked that its user may read every user's calls.
+pub async fn users_report(services: &Services, edges: Vec<Timestamp>) -> Result<UsageReport, StorageError> {
+    let mut rows = Vec::new();
+    let mut emails = HashMap::new();
+    for listed in services.control.users().await? {
+        let store = services.stores.of(&listed.user.id).await?;
+        rows.extend(store.usage_period(edges.clone(), UsageSplit::User).await?);
+        emails.insert(listed.user.id, listed.user.email);
     }
-
-    /// The labels of the entries and accounts `calls` name.
-    pub async fn of_calls(services: &Services, user: &UserId, calls: &[LedgerCall]) -> Self {
-        let mut named = BTreeMap::new();
-        for call in calls {
-            *named.entry(call.provider.clone()).or_insert(false) |= call.account.is_some();
-        }
-        Self::of(services, user, &named).await
-    }
-
-    /// The entry's name, or its id once it is gone.
-    pub fn entry(&self, provider: &ProviderId) -> String {
-        self.entry_name(provider).unwrap_or_else(|| provider.to_string())
-    }
-
-    /// The entry's name; none once it is gone.
-    pub fn entry_name(&self, provider: &ProviderId) -> Option<String> {
-        self.entries.get(provider).cloned()
-    }
-
-    /// The account that answered `call` as the user may tell it apart:
-    /// none for an API key's, and the entry with no account for an entry
-    /// whose accounts the user does not see.
-    pub fn shown(&self, call: &LedgerCall) -> Option<(ProviderId, Option<CredentialId>)> {
-        let account = call.account.as_ref()?;
-        Some((call.provider.clone(), self.seen(&call.provider, account)))
-    }
-
-    /// `account`, when the user sees the entry's accounts.
-    fn seen(&self, provider: &ProviderId, account: &CredentialId) -> Option<CredentialId> {
-        self.disclosed.contains(provider).then(|| account.clone())
-    }
-
-    /// The account's label, or its id once it is removed.
-    pub fn account(&self, provider: &ProviderId, account: Option<&CredentialId>) -> Option<String> {
-        account.map(|account| self.account_label(provider, account).unwrap_or_else(|| account.to_string()))
-    }
-
-    fn account_label(&self, provider: &ProviderId, account: &CredentialId) -> Option<String> {
-        self.accounts.get(&(provider.clone(), account.clone())).cloned()
-    }
-
-    /// The account that answered `call`, `entry · account`, or the entry
-    /// alone when its accounts are not the user's to see; none for an API
-    /// key's.
-    pub fn account_of(&self, call: &LedgerCall) -> Option<String> {
-        self.shown(call).map(|(provider, account)| match self.account(&provider, account.as_ref()) {
-            Some(account) => format!("{} · {account}", self.entry(&provider)),
-            None => self.entry(&provider),
-        })
-    }
+    Ok(named_report(rows, &Labels::default(), &emails))
 }
 
 /// A report's row before it is named: the key the user tells it by.
@@ -134,45 +79,9 @@ enum ShownAccount {
     Shared,
 }
 
-/// Settings › Usage's report: `split`'s rows of the period between the
-/// first and the last of `edges`, of `user`'s calls, or of every user's for
-/// the User split.
-///
-/// The caller has checked that `user` may read every user's calls when
-/// `split` is the User split.
-pub async fn report(
-    services: &Services,
-    user: &UserId,
-    edges: Vec<Timestamp>,
-    split: UsageSplit,
-) -> Result<UsageReport, StorageError> {
-    let users = match split {
-        UsageSplit::User => PeriodUsers::All,
-        UsageSplit::Account | UsageSplit::Model => PeriodUsers::One(user.clone()),
-    };
-    let rows = services.control.usage_period(users, edges, split).await?;
-
-    let mut named = BTreeMap::new();
-    for row in &rows {
-        if let PeriodKey::Account { provider, account } = &row.key {
-            *named.entry(provider.clone()).or_insert(false) |= account.is_some();
-        }
-        if let PeriodKey::Model { provider, .. } = &row.key {
-            named.entry(provider.clone()).or_insert(false);
-        }
-    }
-    let labels = Labels::of(services, user, &named).await;
-    let emails: HashMap<UserId, _> = match split {
-        UsageSplit::User => services
-            .control
-            .users()
-            .await?
-            .into_iter()
-            .map(|listed| (listed.user.id, listed.user.email))
-            .collect(),
-        UsageSplit::Account | UsageSplit::Model => HashMap::new(),
-    };
-
+/// The report of `rows`, named by `labels` and, for the User split, by
+/// `emails`.
+fn named_report(rows: Vec<PeriodRow>, labels: &Labels, emails: &HashMap<UserId, EmailAddress>) -> UsageReport {
     // The accounts of an entry the user does not see are one row.
     let mut shown: Vec<(Shown, PeriodRow)> = Vec::new();
     for row in rows {
@@ -233,11 +142,11 @@ pub async fn report(
         })
         .collect();
     rows.sort_by(|a, b| larger(&a.figures, &b.figures));
-    Ok(UsageReport {
+    UsageReport {
         totals: figures(&totals),
         rows,
         other_currencies: totals.other_currencies,
-    })
+    }
 }
 
 fn figures(sum: &PeriodSum) -> UsageFigures {

@@ -3,7 +3,7 @@
 //! An unpaired runner has no user yet, so it waits at the edge, under the code
 //! it printed, until a signed-in user claims that code. The claim creates the
 //! device and hands the waiting runner its token, and the runner's socket moves
-//! into the user's shard. Each user may try ten codes a minute.
+//! into the user's core. Each user may try ten codes a minute.
 //!
 //! An agent pairs a computer it reaches without the user typing the code (`jush
 //! device pair`): the code is proof enough, since it reaches only the runner's
@@ -14,16 +14,20 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use jush_backend_database::StorageError;
+use jush_core_store::StorageError;
+use jush_backend_database::accounts::TokenHash;
 use jush_backend_database::control::ControlService;
+use jush_core_store::store::CoreStore;
+use jush_core_store::devices::{DeviceRecord, new_device_id};
+use jush_runner_protocol::values::DeviceToken;
 use jush_runner_protocol::wire::RunnerInfo;
-use jush_web_api_protocol::devices::{DeviceDto, DeviceKind};
-use jush_web_api_protocol::ids::{DeviceId, UserId};
+use jush_web_api_protocol::devices::DeviceDto;
+use jush_web_api_protocol::ids::UserId;
 use tokio::sync::oneshot;
 
 use jush_shared_gates::RateWindow;
 
-use crate::codes::ClaimCode;
+use crate::codes::{ClaimCode, new_device_token};
 
 /// The window claim attempts are counted in. Attempts are limited because a
 /// pairing code is short, and unlimited tries would let a user guess one.
@@ -31,6 +35,7 @@ const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 
 /// The runners waiting to be paired, and each user's recent claims.
 pub struct PendingClaims {
+    control: ControlService,
     /// A `std` mutex: the edge's threads share the waiting runners, and no
     /// section awaits.
     state: Mutex<State>,
@@ -55,15 +60,6 @@ pub struct PendingRunner {
     grant: oneshot::Sender<ClaimGrant>,
 }
 
-/// Options carried by a pairing claim.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClaimOptions {
-    /// Replace this paired device in place instead of creating a new one.
-    pub replace: Option<DeviceId>,
-    /// Revoke the device automatically after staying offline past the grace window.
-    pub ephemeral: bool,
-}
-
 /// Why a claim paired no device.
 #[derive(Debug, thiserror::Error)]
 pub enum ClaimRefusal {
@@ -74,32 +70,24 @@ pub enum ClaimRefusal {
     /// never issued.
     #[error("unknown or expired pairing code")]
     UnknownCode,
-    /// `replace` named no device owned by the caller.
-    #[error("device not found")]
-    DeviceNotFound,
-    /// `replace` named a managed device (such as the Cloud).
-    #[error("managed devices cannot be replaced by pairing")]
-    DeviceManaged,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
 
-/// What a claim hands its waiting runner: the claiming user, the claim options
-/// (create vs replace, ephemeral), and where the shard sends the outcome once
-/// the handover finishes or rolls back.
-///
-/// The database mutation and rollback live inside the user's shard rather than
-/// the HTTP or CLI request future so cancelling a client request mid-flight
-/// cannot abort rollback or leave an orphaned device token.
+/// What a claim hands its runner: the user who claimed it, the device made
+/// for it, the token only the runner receives, and where the device's answer
+/// goes once the runner's socket is bound in the user's core.
 pub struct ClaimGrant {
-    pub user: UserId,
-    pub options: ClaimOptions,
-    pub bound: oneshot::Sender<Result<DeviceDto, ClaimRefusal>>,
+    pub owner: UserId,
+    pub device: DeviceRecord,
+    pub token: DeviceToken,
+    pub bound: oneshot::Sender<DeviceDto>,
 }
 
 impl PendingClaims {
-    pub fn new(attempts_per_minute: usize) -> Self {
+    pub fn new(control: ControlService, attempts_per_minute: usize) -> Self {
         Self {
+            control,
             state: Mutex::default(),
             attempts: RateWindow::new(attempts_per_minute, ATTEMPT_WINDOW),
         }
@@ -112,39 +100,48 @@ impl PendingClaims {
     }
 
     /// Pairs the runner waiting under `code`, spelled as a person types it,
-    /// with `user`: hands the claim to the runner's task so the user's shard
-    /// creates or replaces the device under its per-device gate, sends the
-    /// token to that runner alone, and answers with the bound device.
-    /// `POST /devices/claim` and `jush device pair` both claim this way.
+    /// with `user`: the device is made, its token goes to that runner alone,
+    /// and the answer is the device once the runner's socket is bound in the
+    /// user's core. Add Device's `POST /devices/claim` and `jush device pair`
+    /// both claim this way.
     pub async fn claim(
         &self,
-        control: &ControlService,
+        store: &CoreStore,
         user: &UserId,
         code: &str,
-        options: ClaimOptions,
     ) -> Result<DeviceDto, ClaimRefusal> {
         if !self.attempts.attempt(user) {
             return Err(ClaimRefusal::TooManyAttempts);
         }
-        // Validate the replacement target before taking the pairing code so
-        // an invalid target does not burn a waiting runner's code.
-        if let Some(target) = options.replace.as_ref() {
-            let existing = control.device(target.clone()).await?;
-            match existing {
-                Some(record) if record.user == *user => {
-                    if record.kind != DeviceKind::User {
-                        return Err(ClaimRefusal::DeviceManaged);
-                    }
-                }
-                _ => return Err(ClaimRefusal::DeviceNotFound),
-            }
-        }
         let pending = ClaimCode::parse(code)
             .and_then(|code| self.take(&code))
             .ok_or(ClaimRefusal::UnknownCode)?;
-        match pending.grant(user.clone(), options).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(ClaimRefusal::UnknownCode),
+        let token = new_device_token();
+        let id = new_device_id();
+        // The routing row comes first: a device is never one no request
+        // reaches.
+        self.control
+            .record_device_owner(id.clone(), user.clone(), Some(TokenHash::of(token.expose())))
+            .await?;
+        let device = match store
+            .create_device(id.clone(), pending.runner.name.clone(), pending.runner.platform)
+            .await
+        {
+            Ok(device) => device,
+            Err(error) => {
+                self.control.forget_device_owner(id).await?;
+                return Err(error.into());
+            }
+        };
+        match pending.grant(user.clone(), device, token).await {
+            Ok(device) => Ok(device),
+            Err(_) => {
+                // The runner went away before it held its token: the device
+                // it would have been goes too.
+                store.delete_device(id.clone()).await?;
+                self.control.forget_device_owner(id).await?;
+                Err(ClaimRefusal::UnknownCode)
+            }
         }
     }
 
@@ -192,20 +189,16 @@ impl PendingClaims {
 }
 
 impl PendingRunner {
-    /// Hands the waiting runner its claiming user and options. The answer is
-    /// the bound device or refusal from the user's shard; closed when the
-    /// runner went away or the backend closed before the shard ran.
-    pub fn grant(
-        self,
-        user: UserId,
-        options: ClaimOptions,
-    ) -> oneshot::Receiver<Result<DeviceDto, ClaimRefusal>> {
+    /// Hands the runner its device and token. The answer is the device as it
+    /// is once the runner is bound; none when the runner went away before.
+    pub fn grant(self, owner: UserId, device: DeviceRecord, token: DeviceToken) -> oneshot::Receiver<DeviceDto> {
         let (bound, answer) = oneshot::channel();
         // A runner that went away dropped its end, and `answer` then resolves
-        // as closed.
+        // without a device.
         let _ = self.grant.send(ClaimGrant {
-            user,
-            options,
+            owner,
+            device,
+            token,
             bound,
         });
         answer
