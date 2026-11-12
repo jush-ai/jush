@@ -182,6 +182,7 @@ impl Core {
                 service_tier_id: settings.service_tier_id.map(Some),
                 target: Some(draft.target.clone()),
                 workflow: Some(workflow),
+                browser_profile: None,
                 first_message: Some(message),
             })
             .await
