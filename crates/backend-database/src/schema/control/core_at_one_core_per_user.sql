@@ -97,6 +97,11 @@ CREATE TABLE devices (
   -- its next start, one of the server's (`crates/core-store/src/proxies.rs`);
   -- none for one that connects from the server, and for every other machine.
   proxy_id TEXT CHECK (proxy_id IS NULL OR machine IS 'account'),
+  -- The SHA-256 of its runner's token, in lowercase hexadecimal, when the
+  -- core finds the device of a runner that dials it, as a program's process
+  -- does; none when a server's control database finds it, or a channel
+  -- names it.
+  token_hash TEXT,
   -- Whether a paired device is revoked automatically after staying offline
   -- past the ephemeral grace window.
   ephemeral INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1))
@@ -104,6 +109,8 @@ CREATE TABLE devices (
 
 CREATE UNIQUE INDEX devices_one_machine ON devices (machine)
   WHERE kind = 'managed' AND machine IS NOT 'account';
+
+CREATE UNIQUE INDEX devices_token_hash ON devices (token_hash) WHERE token_hash IS NOT NULL;
 
 CREATE TABLE workspaces (
   id         TEXT PRIMARY KEY,

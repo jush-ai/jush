@@ -63,7 +63,9 @@ use std::sync::Arc;
 
 use jush_agent_server::{AgentServer, ServerConfig, ServerDeps, TreeStores};
 use jush_agent_store::AgentTreeStore;
-use jush_agent_tools::ContextSource;
+use jush_agent_tools::{ContextSource, ContextSources};
+use jush_plugin_host::{Plugins, Registry};
+use std::cell::RefCell;
 use instructions::Instructions;
 use jush_agent_transcript::RandomIds;
 use jush_agent_store::media::BlobStore;
@@ -242,36 +244,62 @@ pub(crate) fn conversation_parts(
     ConversationParts { agent, titles, suggested_replies }
 }
 
-/// The context sources a node asks before each provider request, ordered from
-/// most stable to most volatile so shared prefixes stay cacheable:
-/// user capabilities, instructions, execution context, pinned documents, side
-/// questions, plugins in registration order, persistent mode, and the user's
-/// time last.
-fn context_sources(core: &Weak<Core>, services: &CoreServices) -> Rc<[Rc<dyn ContextSource>]> {
-    let capabilities = Rc::new(UserCapabilities {
+/// The context sources a node asks before each provider request.
+fn context_sources(core: &Weak<Core>, services: &CoreServices) -> Rc<dyn ContextSources> {
+    Rc::new(CoreContexts {
         core: core.clone(),
-    }) as Rc<dyn ContextSource>;
-    let execution = Rc::new(ExecutionContext {
-        core: core.clone(),
-    }) as Rc<dyn ContextSource>;
-    let instructions = Rc::new(Instructions::new(core.clone())) as Rc<dyn ContextSource>;
-    let side_questions = Rc::new(side_questions::Told::new(core.clone())) as Rc<dyn ContextSource>;
-    let pinned = Rc::new(pins::Pins { core: core.clone() }) as Rc<dyn ContextSource>;
-    let persistent = Rc::new(persistent_mode::PersistentMode) as Rc<dyn ContextSource>;
-    let time = Rc::new(user_time::UserTime { core: core.clone() }) as Rc<dyn ContextSource>;
-    let plugins = services
-        .plugins
-        .context_sources()
-        .into_iter()
-        .map(|plugin| {
+        stable: [
+            Rc::new(UserCapabilities { core: core.clone() }),
+            Rc::new(Instructions::new(core.clone())),
+            Rc::new(ExecutionContext { core: core.clone() }),
+            Rc::new(pins::Pins { core: core.clone() }),
+            Rc::new(side_questions::Told::new(core.clone())),
+        ],
+        volatile: [
+            Rc::new(persistent_mode::PersistentMode),
+            Rc::new(user_time::UserTime { core: core.clone() }),
+        ],
+        plugins: services.plugins.clone(),
+        made: RefCell::new(None),
+    })
+}
+
+/// The context sources, ordered from most stable to most volatile so shared
+/// prefixes stay cacheable: the user's capabilities, the instructions, the
+/// product's execution context, the pinned documents, the side questions,
+/// then each plugin that is one, in registration order, as the program's
+/// plugins are now, then persistent mode and the user's time last.
+struct CoreContexts {
+    core: Weak<Core>,
+    stable: [Rc<dyn ContextSource>; 5],
+    volatile: [Rc<dyn ContextSource>; 2],
+    plugins: Arc<Plugins>,
+    /// The sources of the registry they were made of last.
+    made: RefCell<Option<(Arc<Registry>, Rc<[Rc<dyn ContextSource>]>)>>,
+}
+
+impl ContextSources for CoreContexts {
+    fn sources(&self) -> Rc<[Rc<dyn ContextSource>]> {
+        let registry = self.plugins.current();
+        if let Some((of, sources)) = &*self.made.borrow()
+            && Arc::ptr_eq(of, &registry)
+        {
+            return sources.clone();
+        }
+        let plugins = registry.context_sources().into_iter().map(|plugin| {
             Rc::new(PluginContext {
-                core: core.clone(),
+                core: self.core.clone(),
                 plugin,
             }) as Rc<dyn ContextSource>
         });
-    [capabilities, instructions, execution, pinned, side_questions]
-        .into_iter()
-        .chain(plugins)
-        .chain([persistent, time])
-        .collect()
+        let sources: Rc<[Rc<dyn ContextSource>]> = self
+            .stable
+            .iter()
+            .cloned()
+            .chain(plugins)
+            .chain(self.volatile.iter().cloned())
+            .collect();
+        self.made.replace(Some((registry, sources.clone())));
+        sources
+    }
 }

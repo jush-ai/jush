@@ -62,7 +62,7 @@ use jush_agent_store::{
     media::store_result,
 };
 use jush_agent_tools::{
-    CallError, ContextSource, EndOf, Environments, DeviceResolver, ModelIdentity, NodeContext, OwnPlacement,
+    CallError, ContextSources, EndOf, Environments, DeviceResolver, ModelIdentity, NodeContext, OwnPlacement,
     SeenBlock, ShellAccess, ShellEnvironmentFactory, Stopper, StoreNumbers, definitions, diff_capabilities,
     end_report, fill_output, interrupted_look, progress_report, report_media, runs_together,
     stored_running_commands, system_prompt, whole_status,
@@ -556,7 +556,7 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     /// its spawning right, which changes with its setup.
     preamble: RefCell<Option<String>>,
     /// The product's context sources, in their order.
-    context: Rc<[Rc<dyn ContextSource>]>,
+    context: Rc<dyn ContextSources>,
     inherited: RefCell<Rc<CommandSet>>,
     commands: RefCell<Rc<CommandSet>>,
     /// The subagent capability currently installed in `commands`.
@@ -919,7 +919,8 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 turn_started_at: Some(meta.turn_started_at),
                 ..self.context_in(placement.as_ref())
             };
-            let asked = self.context.iter().map(|source| async move {
+            let sources = self.context.sources();
+            let asked = sources.iter().map(|source| async move {
                 let name = source.name();
                 let own: Vec<SeenBlock<'_>> = seen
                     .iter()
@@ -1375,7 +1376,7 @@ pub(crate) struct NodeSpec<H: DeviceResolver> {
     pub(crate) guide: Rc<str>,
     /// A child's identity, the text before each of its user turns.
     pub(crate) preamble: Option<String>,
-    pub(crate) context: Rc<[Rc<dyn ContextSource>]>,
+    pub(crate) context: Rc<dyn ContextSources>,
     /// The product's commands before the `jush agent` graft: what the
     /// node's own children inherit.
     pub(crate) inherited: Rc<CommandSet>,
