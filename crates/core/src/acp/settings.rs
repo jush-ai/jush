@@ -183,6 +183,8 @@ impl Core {
                 target: Some(draft.target.clone()),
                 workflow: Some(workflow),
                 browser_profile: None,
+                identity: None,
+                plugins: None,
                 first_message: Some(message),
             })
             .await

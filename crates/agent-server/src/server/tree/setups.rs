@@ -61,7 +61,7 @@ use super::{
 };
 use crate::{
     Node,
-    node::Origin,
+    node::{Origin, PromptCommands},
     server::AgentServer,
 };
 
@@ -262,8 +262,10 @@ impl<H: DeviceResolver> Tree<H> {
             self.report(format!("subagent {} did not take its setup: {error}", record.id));
             return false;
         }
+        // Its system prompt changes with its setup: it lists the commands
+        // the setup gives.
         if let Some((inherited, commands)) = commands {
-            child.node.replace_commands(inherited, commands);
+            child.node.replace_commands(inherited, commands, PromptCommands::Renewed);
         }
         if let Some(switch) = switch
             && let Err(refused) = child.node.session().update_model(switch)
