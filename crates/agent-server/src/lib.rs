@@ -18,8 +18,8 @@
 //!
 //! A product supplies:
 //!
-//! - the commands, instructions, harness guide and context sources every node
-//!   is assembled with;
+//! - the commands, the identity and the harness guide of each conversation,
+//!   and the context sources every node is assembled with;
 //! - the user's subagent settings each spawn reads;
 //! - the device its shell tools reach
 //!   ([`DeviceResolver`](jush_agent_tools::DeviceResolver));
@@ -33,11 +33,14 @@
 //!
 //! - Plugin and subagent switches update every live tree's command set in
 //!   place, and reach the model on its next request through appended
-//!   `capabilities` / `node_capabilities` context blocks.
+//!   `capabilities` / `node_capabilities` context blocks; so does a change of
+//!   the plugins one conversation names, for that conversation's tree.
 //! - The profiles and the Subagents switch are asked at each spawn and before
 //!   each request.
-//! - A node's system prompt holds only the immutable core and is rendered once,
-//!   when the node is assembled.
+//! - A node's system prompt opens with the identity and the guide the product
+//!   gives its conversation, which may change for every node of the tree at
+//!   once from its next request; the rest is rendered once, when the node is
+//!   assembled.
 //!
 //! Everything here runs on the user's core, a single-threaded runtime: nothing
 //! is `Send`, and shared state sits in `Rc` and `RefCell` behind synchronous
@@ -76,7 +79,7 @@ pub use server::{
     AgentServer, AgentsSource, AskError, Connection, ContentError, ContentResolver, FileReference, FrameRx, KeptAgents,
     resolve_content,
     Outgoing, SideCard, side_instruction, Follows,
-    ProviderResolver, ResolveError, ResolvedFiles, RestoreError, ServerConfig, SubagentMessageError,
-    ServerDeps, Tree,
+    ProductPrompt, PromptSource, ProviderResolver, ResolveError, ResolvedFiles, RestoreError, ServerConfig,
+    SubagentMessageError, ServerDeps, Tree,
     TreeStores, Wake,
 };

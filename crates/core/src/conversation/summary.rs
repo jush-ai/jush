@@ -148,6 +148,8 @@ impl Core {
             model: record.model.as_ref().map(settings).transpose()?,
             workflow: record.workflow,
             browser_profile: record.browser_profile,
+            identity: record.identity,
+            plugins: record.plugins,
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,

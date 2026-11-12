@@ -56,7 +56,9 @@ pub(crate) fn compose(
     for (index, registered) in registry.present() {
         let manifest = registered.factory.manifest();
         if !include(index) {
-            if user.is_some() && jush {
+            // A program's plugin a conversation leaves out is not one the
+            // user turned off: it has no commands there at all.
+            if user.is_some() && jush && registered.declaration.is_none() {
                 for commands in &registered.commands {
                     if commands.placement == Placement::Jush {
                         let _ = set.disable_subcommand(
@@ -139,7 +141,7 @@ pub(crate) fn capabilities(
     on: impl Fn(usize, &Feature) -> bool,
 ) -> Vec<PluginCapability> {
     let mut entries = Vec::new();
-    for (index, registered) in registry.plugins.iter().enumerate() {
+    for (index, registered) in registry.present() {
         if !include(index) {
             continue;
         }

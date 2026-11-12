@@ -81,7 +81,7 @@ use jush_shared_types::{
 };
 use futures_util::{FutureExt, future::LocalBoxFuture};
 
-use crate::server::{AgentServer, ProviderResolver, commands::SubagentCapability};
+use crate::server::{AgentServer, ProductPrompt, ProviderResolver, commands::SubagentCapability};
 
 /// What made Jush resume a child's turn the process interrupted, as its
 /// model reads it.
@@ -548,8 +548,6 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     /// The instructions of its system prompt: a child's added ones change
     /// with its setup.
     instructions: RefCell<Instructions>,
-    /// The product's harness guide.
-    guide: Rc<str>,
     /// The capability index of its commands, rendered once.
     index: CapabilityIndex,
     /// A child's identity, the text before each of its user turns; it names
@@ -855,8 +853,9 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         })
     }
 
-    /// The layers, with the instructions a child's setup adds now, and the
-    /// line naming `model` with the family of the entry that serves it.
+    /// The tree's product prompt as it is now, the node's capability index,
+    /// the instructions a child's setup adds now, and the line naming
+    /// `model` with the family of the entry that serves it.
     fn system_prompt<'a>(
         &'a self,
         model: &'a ModelSelection,
@@ -873,9 +872,10 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 id: &model.model.id,
             };
             let instructions = self.instructions.borrow();
+            let product = instructions.product.get();
             Ok(system_prompt(
-                &instructions.identity,
-                &self.guide,
+                &product.identity,
+                &product.guide,
                 &self.index,
                 identity,
                 instructions.added.as_deref(),
@@ -1351,13 +1351,34 @@ impl Origin {
     }
 }
 
-/// The instructions of a node's system prompt: the product's, its
-/// identity, which every node has, and the text its subagent profile added
-/// after the model identity, if any.
+/// The instructions of a node's system prompt: the product's identity and
+/// harness guide, which every node of its tree has, and the text its
+/// subagent profile added after the model identity, if any.
 #[derive(Debug, Clone)]
 pub(crate) struct Instructions {
-    pub(crate) identity: Rc<str>,
+    pub(crate) product: TreePrompt,
     pub(crate) added: Option<Rc<str>>,
+}
+
+/// The product's layers that open the system prompt of every node of a
+/// tree: one per tree, which its children and side questions share with its
+/// root, so a change the product makes reaches each node from its next
+/// request.
+#[derive(Debug, Clone)]
+pub(crate) struct TreePrompt(Rc<RefCell<ProductPrompt>>);
+
+impl TreePrompt {
+    pub(crate) fn new(prompt: ProductPrompt) -> Self {
+        Self(Rc::new(RefCell::new(prompt)))
+    }
+
+    pub(crate) fn get(&self) -> ProductPrompt {
+        self.0.borrow().clone()
+    }
+
+    pub(crate) fn replace(&self, prompt: ProductPrompt) {
+        *self.0.borrow_mut() = prompt;
+    }
 }
 
 /// What makes a node itself, and what it is built with.
@@ -1372,8 +1393,6 @@ pub(crate) struct NodeSpec<H: DeviceResolver> {
     pub(crate) providers: Rc<dyn ProviderResolver>,
     pub(crate) devices: Rc<H>,
     pub(crate) instructions: Instructions,
-    /// The product's harness guide, which every node carries.
-    pub(crate) guide: Rc<str>,
     /// A child's identity, the text before each of its user turns.
     pub(crate) preamble: Option<String>,
     pub(crate) context: Rc<dyn ContextSources>,
@@ -1434,7 +1453,6 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         providers,
         devices,
         instructions,
-        guide,
         preamble,
         context,
         inherited,
@@ -1462,7 +1480,6 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         record: RefCell::new(record.clone()),
         devices,
         instructions: RefCell::new(instructions),
-        guide,
         index,
         preamble: RefCell::new(preamble),
         context,

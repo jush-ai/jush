@@ -64,10 +64,10 @@ pub use self::sides::{AskError, side_instruction};
 pub use self::wakes::Wake;
 pub(crate) use self::supervisor::{ShownAgent, StartInput, Stop, TreeEntry, list_text};
 use self::{agents::Agents, live::LiveOutput, reading::OutputReadings, sides::Side, supervisor::{Child, Summary}};
-use super::{AgentServer, ResolveError, connection::{Follows, Outbox}};
+use super::{AgentServer, ProductPrompt, ResolveError, connection::{Follows, Outbox}};
 use crate::{
     Node,
-    node::{self, AssembleError, Instructions, NodeRole, NodeSpec, Origin},
+    node::{self, AssembleError, Instructions, NodeRole, NodeSpec, Origin, TreePrompt},
 };
 
 /// A conversation's live tree.
@@ -399,6 +399,8 @@ pub(crate) enum OpenError {
     /// The product could not say what the tree opens with.
     #[error("the commands the conversation opens with cannot be read: {0}")]
     Toolset(String),
+    #[error("the system prompt the conversation opens with cannot be read: {0}")]
+    Prompt(String),
 }
 
 /// Where one of the conversation's commands is.
@@ -445,7 +447,7 @@ impl<H: DeviceResolver> Tree<H> {
         server: &Rc<AgentServer<H>>,
     ) -> Result<(), String> {
         let _guard = self.commands_refresh.lock().await;
-        let toolset = server.toolset().await?;
+        let toolset = server.toolset(self.root.id()).await?;
         let inherited = toolset.commands;
         let spawning = server.spawning_allowed(self.root.id()).await;
         let has_subagents = self.has_subagents();
@@ -486,6 +488,12 @@ impl<H: DeviceResolver> Tree<H> {
         Ok(())
     }
 
+    /// Gives every node of the tree the product's `prompt` from its next
+    /// request.
+    pub(crate) fn adopt_prompt(&self, prompt: ProductPrompt) {
+        self.root.instructions().product.replace(prompt);
+    }
+
     /// Opens the conversation's tree from its store, or creates it, with the
     /// model selection its record holds and a runtime for it.
     ///
@@ -498,7 +506,7 @@ impl<H: DeviceResolver> Tree<H> {
     ) -> Result<(Rc<Self>, Option<Continuation>), OpenError> {
         let deps = &server.deps;
         let commands_epoch = server.commands_epoch();
-        let toolset = server.toolset().await.map_err(OpenError::Toolset)?;
+        let toolset = server.toolset(root).await.map_err(OpenError::Toolset)?;
         let inherited = toolset.commands.clone();
         let store = (deps.stores)(root);
         let admission = ActivityGate::new();
@@ -538,6 +546,7 @@ impl<H: DeviceResolver> Tree<H> {
         let sink = Rc::new(FrameSink::new());
         let live = LiveOutput::new(sink.clone(), root.clone());
         let agents = Agents::new(deps.ids.next_id(), sink.clone());
+        let prompt = deps.prompts.prompt(root).await.map_err(OpenError::Prompt)?;
         let assembled = node::assemble(NodeSpec {
             origin,
             role: NodeRole::Root,
@@ -547,10 +556,9 @@ impl<H: DeviceResolver> Tree<H> {
             providers: deps.providers.clone(),
             devices: deps.devices.clone(),
             instructions: Instructions {
-                identity: deps.instructions.clone(),
+                product: TreePrompt::new(prompt),
                 added: None,
             },
-            guide: deps.guide.clone(),
             preamble: None,
             context: deps.context.clone(),
             inherited,

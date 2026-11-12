@@ -955,11 +955,11 @@ impl<H: DeviceResolver> Tree<H> {
         let runs_on = runs_on(deps.subagents.as_ref(), origin.target()).await;
         let activity = self.admission.enter(Purpose::Demand).await;
         let record = origin.record();
-        // A child has the product's prompt with what its record says its
+        // A child has the root's product prompt with what its record says its
         // profile added, or its parent's own when it inherits, as it last took
         // them (`setups.rs`).
         let instructions = Instructions {
-            identity: deps.instructions.clone(),
+            product: self.root.instructions().product.clone(),
             added: record.instructions.as_deref().map(Rc::from),
         };
         let commands_epoch = server.commands_epoch();
@@ -982,7 +982,6 @@ impl<H: DeviceResolver> Tree<H> {
             providers: deps.providers.clone(),
             devices: deps.devices.clone(),
             instructions,
-            guide: deps.guide.clone(),
             preamble: Some(preamble),
             context: deps.context.clone(),
             inherited,
