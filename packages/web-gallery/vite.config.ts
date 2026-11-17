@@ -51,7 +51,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, 'src'),
-      '@jush-ai/web-ui': resolve(import.meta.dirname, '../web-ui/src'),
+      '@jush-agent/web-ui': resolve(import.meta.dirname, '../web-ui/src'),
     },
   },
   server: {

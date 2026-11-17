@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FileView, parentPath, provideCommentedDocument, treeLayout, usePage, type TabUpdate } from '@jush-ai/plugin-sdk'
+import { FileView, parentPath, provideCommentedDocument, treeLayout, usePage, type TabUpdate } from '@jush-agent/plugin-sdk'
 import { deviceLineRevealed, type DeviceFileData } from './device-file'
 
 /**

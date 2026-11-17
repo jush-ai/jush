@@ -1,6 +1,6 @@
 import { ref, type Ref } from 'vue'
-import { fingerDragHolding } from '@jush-ai/web-ui/ui/finger-drag'
-import { FRAME_INPUT, USER_ACTION_EVENTS } from '@jush-ai/web-ui/ui/user-input'
+import { fingerDragHolding } from '@jush-agent/web-ui/ui/finger-drag'
+import { FRAME_INPUT, USER_ACTION_EVENTS } from '@jush-agent/web-ui/ui/user-input'
 
 /**
  * Whether the user attends the page: from their first action on it while it

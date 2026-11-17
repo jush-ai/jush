@@ -1,5 +1,5 @@
 /** Device path arithmetic for the file browser (POSIX and Windows): pure, no filesystem. */
-import { baseName } from '@jush-ai/utils'
+import { baseName } from '@jush-agent/utils'
 import type { FileBrowserPlatform } from './types'
 
 const UNC_ROOT_RE = /^\\\\([^\\/]+)[\\/]([^\\/]+)(?:[\\/](.*)|$)/
@@ -222,7 +222,7 @@ export function parentPath(path: string): string {
 }
 
 /** The plugin kit takes its path helpers from here (`plugin-sdk` reaches only `web-ui`). */
-export { baseName } from '@jush-ai/utils'
+export { baseName } from '@jush-agent/utils'
 
 /** `path` as it reads from `root`: `a/b` under it, `''` for `root` itself, any other path whole. */
 export function relativePath(root: string, path: string): string {

@@ -1,7 +1,7 @@
 import { z } from 'zod'
-import { logStorageFailed } from '@jush-ai/web-ui/infra/log'
-import { SIDEBAR_GROUPS } from '@jush-ai/web-ui/sidebar/list-model'
-import { SIDEBAR_SORTS } from '@jush-ai/web-ui/sidebar/group-conversations'
+import { logStorageFailed } from '@jush-agent/web-ui/infra/log'
+import { SIDEBAR_GROUPS } from '@jush-agent/web-ui/sidebar/list-model'
+import { SIDEBAR_SORTS } from '@jush-agent/web-ui/sidebar/group-conversations'
 import { holds } from './account-owner'
 
 const localStateSchema = z.object({

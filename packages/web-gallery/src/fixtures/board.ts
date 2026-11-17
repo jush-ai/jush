@@ -1,5 +1,5 @@
 import { computed, reactive, ref } from 'vue'
-import type { BoardColumn, BoardRow, ConversationBoard } from '@jush-ai/web-ui/board/types'
+import type { BoardColumn, BoardRow, ConversationBoard } from '@jush-agent/web-ui/board/types'
 import { gallerySubagents } from './subagents'
 import { previewService, runningRunCommand } from './terminals'
 import { ago } from './time'

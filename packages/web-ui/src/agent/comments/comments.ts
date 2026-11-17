@@ -1,7 +1,7 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { HeldTranscript } from '../../transport/protocol'
 import { z } from 'zod'
-import { messageCommentSchema, type CommentOn, type DocumentBlock, type MediaSource, type MessageComment } from '@jush-ai/protocol'
+import { messageCommentSchema, type CommentOn, type DocumentBlock, type MediaSource, type MessageComment } from '@jush-agent/protocol'
 import { replyBlockOffset } from '../../markdown/reply-block'
 import { ATTACHMENT_MARK } from '../../markdown/user-markdown'
 import type { PasteHost } from '../message-input/copied-message'

@@ -1,8 +1,8 @@
 import { reactive } from 'vue'
-import { IDLE_COMPACTION_CONTEXT } from '@jush-ai/protocol'
-import { DEFAULT_SEND_WHILE_RUNNING, type SendWhileRunning } from '@jush-ai/web-ui/agent/send-way'
-import { DEFAULT_ENTER_ON_PHONE, type EnterOnPhone } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
-import type { IdleLifetime } from '@jush-ai/web-ui/settings/types'
+import { IDLE_COMPACTION_CONTEXT } from '@jush-agent/protocol'
+import { DEFAULT_SEND_WHILE_RUNNING, type SendWhileRunning } from '@jush-agent/web-ui/agent/send-way'
+import { DEFAULT_ENTER_ON_PHONE, type EnterOnPhone } from '@jush-agent/web-ui/agent/message-editor/enter-on-phone'
+import type { IdleLifetime } from '@jush-agent/web-ui/settings/types'
 
 /**
  * The gallery's stand-in for the user's message preferences:

@@ -29,7 +29,7 @@
  *   anything.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { HTML_SANDBOX, IndeterminateSpinner, QUOTE_CONTEXT, matchQuote, usePage, type ReplyBlockCommenting } from '@jush-ai/plugin-sdk'
+import { HTML_SANDBOX, IndeterminateSpinner, QUOTE_CONTEXT, matchQuote, usePage, type ReplyBlockCommenting } from '@jush-agent/plugin-sdk'
 import { useLook } from './look'
 import { t } from './locales/text'
 
