@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
-import SettingsUsage from '@jush-ai/web-ui/settings/SettingsUsage.vue'
-import type { UsageKey, UsageReport, UsageRow, UsageSplit } from '@jush-ai/web-ui/settings/usage'
-import { holdsNow, periodEdges, periodOf, type UsagePeriod } from '@jush-ai/web-ui/settings/usage-period'
+import SettingsUsage from '@jush-agent/web-ui/settings/SettingsUsage.vue'
+import type { UsageKey, UsageReport, UsageRow, UsageSplit } from '@jush-agent/web-ui/settings/usage'
+import { holdsNow, periodEdges, periodOf, type UsagePeriod } from '@jush-agent/web-ui/settings/usage-period'
 import { slow } from '../fixtures/slow'
 
 /**

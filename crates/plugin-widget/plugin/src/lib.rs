@@ -55,7 +55,7 @@ impl Widgets {
         );
         manifest.commands = commands::manifest_commands(&commands::commands());
         manifest.conversations = true;
-        manifest.page = Some(Page::new("@jush-ai/plugin-widget").source_block::<widget::WidgetFacts>("widget"));
+        manifest.page = Some(Page::new("@jush-agent/plugin-widget").source_block::<widget::WidgetFacts>("widget"));
         Self { manifest }
     }
 }

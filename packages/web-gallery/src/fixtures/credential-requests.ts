@@ -1,4 +1,4 @@
-import type { CredentialRequestView } from '@jush-ai/web-ui/requests/types'
+import type { CredentialRequestView } from '@jush-agent/web-ui/requests/types'
 
 /** The design's example: an API key to add Google as a provider, one hidden field, kept for an hour. */
 export function googleKeyRequest(): CredentialRequestView {

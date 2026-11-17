@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import AssistantTextBlock from '@jush-ai/web-ui/agent/blocks/AssistantTextBlock.vue'
-import Button from '@jush-ai/web-ui/ui/Button.vue'
+import AssistantTextBlock from '@jush-agent/web-ui/agent/blocks/AssistantTextBlock.vue'
+import Button from '@jush-agent/web-ui/ui/Button.vue'
 import { useGalleryBoardState } from '../fixtures/board'
 import GalleryOwnWindows from './GalleryOwnWindows.vue'
 

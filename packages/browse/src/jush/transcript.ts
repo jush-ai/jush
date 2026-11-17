@@ -16,7 +16,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CDPSession, Page } from 'playwright'
-import { drawnScale } from '@jush-ai/web-ui/ui/reveal'
+import { drawnScale } from '@jush-agent/web-ui/ui/reveal'
 import { NORMAL } from '../network'
 import { readState } from '../state'
 import { Failure, webBase, type Tool } from '../tool'

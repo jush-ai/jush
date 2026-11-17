@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AttachmentView, provideCommentedDocument } from '@jush-ai/plugin-sdk'
+import { AttachmentView, provideCommentedDocument } from '@jush-agent/plugin-sdk'
 import type { AttachmentData } from './attachment'
 
 /**

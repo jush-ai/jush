@@ -1,5 +1,5 @@
 import { inject, provide, type InjectionKey } from 'vue'
-import type { CommentOn } from '@jush-ai/protocol'
+import type { CommentOn } from '@jush-agent/protocol'
 import type { CommentPlace, ReplyCommenting } from './comments'
 
 /**

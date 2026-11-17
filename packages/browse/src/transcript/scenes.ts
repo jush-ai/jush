@@ -7,7 +7,7 @@
 // pixels, never for time to pass, so the reader acts at the same point of
 // the transcript however fast the machine is.
 import type { Locator } from 'playwright'
-import { PAGE_BLOCKS } from '@jush-ai/protocol'
+import { PAGE_BLOCKS } from '@jush-agent/protocol'
 import type { Lab, Scene, Watch } from '../jush/transcript'
 import type { Answer } from '../model'
 

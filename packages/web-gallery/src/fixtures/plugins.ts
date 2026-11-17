@@ -1,11 +1,11 @@
 import { reactive } from 'vue'
 import { createPinia } from 'pinia'
-import { httpStatusLine } from '@jush-ai/utils'
-import { BrowserTabsError } from '@jush-ai/plugin-browser/live/tabs'
-import type { OpenUserStream } from '@jush-ai/web-ui/plugins/streams'
-import type { DeviceArtifact, DeviceDownload } from '@jush-ai/web-ui/devices/installed'
-import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
-import { workspaceName } from '@jush-ai/web-ui/workspaces/workspaces'
+import { httpStatusLine } from '@jush-agent/utils'
+import { BrowserTabsError } from '@jush-agent/plugin-browser/live/tabs'
+import type { OpenUserStream } from '@jush-agent/web-ui/plugins/streams'
+import type { DeviceArtifact, DeviceDownload } from '@jush-agent/web-ui/devices/installed'
+import { appOverlayStore } from '@jush-agent/web-ui/overlay/appOverlay'
+import { workspaceName } from '@jush-agent/web-ui/workspaces/workspaces'
 import {
   PluginCallError,
   type AnyPluginPage,
@@ -16,8 +16,8 @@ import {
   type StateFeed,
   type PageDevice,
   type DrawnSourceBlock,
-} from '@jush-ai/web-ui/plugins/page'
-import { navigateTabSchema, openTabSchema, stopTabSchema, tabHistorySchema } from '@jush-ai/plugin-browser'
+} from '@jush-agent/web-ui/plugins/page'
+import { navigateTabSchema, openTabSchema, stopTabSchema, tabHistorySchema } from '@jush-agent/plugin-browser'
 import {
   addSourceSchema,
   setEnabledSchema,
@@ -27,7 +27,7 @@ import {
   sourceCallSchema,
   type SkillsState,
   type SourceState,
-} from '@jush-ai/plugin-skills'
+} from '@jush-agent/plugin-skills'
 import {
   FEATURES as WEB_FEATURES,
   removeKeySchema,
@@ -35,7 +35,7 @@ import {
   signInSchema,
   signOutSchema,
   type WebState,
-} from '@jush-ai/plugin-web'
+} from '@jush-agent/plugin-web'
 import { productWould } from '../product-would'
 import { galleryWorkspaces } from './workspaces'
 import { galleryDevices } from './devices'

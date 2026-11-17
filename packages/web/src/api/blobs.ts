@@ -1,5 +1,5 @@
-import { provideBlobUrl, type BlobUrl } from '@jush-ai/web-ui/agent/media-source'
-import { configureBrowserDownloads } from '@jush-ai/web-ui/files/download'
+import { provideBlobUrl, type BlobUrl } from '@jush-agent/web-ui/agent/media-source'
+import { configureBrowserDownloads } from '@jush-agent/web-ui/files/download'
 import { apiUrl } from './client'
 
 /** A page reads blobs from its own namespace, the account's or one share's. */

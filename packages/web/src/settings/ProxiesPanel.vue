@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { t } from './locales/text'
 import { onMounted, ref } from 'vue'
-import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
-import { errorCode, errorMessage, reportError, shownError } from '@jush-ai/web-ui/infra/errors'
-import { showToast } from '@jush-ai/web-ui/infra/toast'
-import SettingsProxies from '@jush-ai/web-ui/settings/SettingsProxies.vue'
-import type { SettingsProxy, SettingsProxyPatch, SettingsProxyTested } from '@jush-ai/web-ui/settings/types'
-import AsyncRegion from '@jush-ai/web-ui/ui/AsyncRegion.vue'
+import { appOverlayStore } from '@jush-agent/web-ui/overlay/appOverlay'
+import { errorCode, errorMessage, reportError, shownError } from '@jush-agent/web-ui/infra/errors'
+import { showToast } from '@jush-agent/web-ui/infra/toast'
+import SettingsProxies from '@jush-agent/web-ui/settings/SettingsProxies.vue'
+import type { SettingsProxy, SettingsProxyPatch, SettingsProxyTested } from '@jush-agent/web-ui/settings/types'
+import AsyncRegion from '@jush-agent/web-ui/ui/AsyncRegion.vue'
 import { apiRequest, jsonBody, readResponse } from '../api/client'
 import {
   proxiesSchema,
@@ -14,7 +14,7 @@ import {
   proxyTestedSchema,
   type ProxyDto,
   type ProxyPatch,
-} from '@jush-ai/protocol'
+} from '@jush-agent/protocol'
 
 /**
  * Settings › Proxies for the product: the master's and admins'. Nothing

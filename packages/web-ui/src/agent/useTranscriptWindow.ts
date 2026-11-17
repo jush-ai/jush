@@ -1,5 +1,5 @@
 import { computed, shallowRef, watch } from 'vue'
-import { EMPTY_TRANSCRIPT, windowOf } from '@jush-ai/conversation-client'
+import { EMPTY_TRANSCRIPT, windowOf } from '@jush-agent/conversation-client'
 import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
 import { sameEnd } from '../composables/scroll-bottom'
 import { keptComputed } from '../infra/keep-same'

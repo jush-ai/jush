@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useTemplateRef } from 'vue'
 import { useElementSize } from '@vueuse/core'
-import { niceTicks } from '@jush-ai/utils'
+import { niceTicks } from '@jush-agent/utils'
 import { formatDollars } from '../ui/numbers'
 import { formatTokens } from '../ui/token-count'
 import type { UsageMeasure } from './usage'

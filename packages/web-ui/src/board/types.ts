@@ -1,6 +1,6 @@
 /**
  * A conversation's workflow-defined task board: re-exported from the generated
- * `@jush-ai/protocol` contract so Rust and TypeScript share one definition.
+ * `@jush-agent/protocol` contract so Rust and TypeScript share one definition.
  */
 export type {
   BoardAutoStamp,
@@ -12,4 +12,4 @@ export type {
   BoardRow,
   BoardTone,
   ConversationBoard,
-} from '@jush-ai/protocol'
+} from '@jush-agent/protocol'

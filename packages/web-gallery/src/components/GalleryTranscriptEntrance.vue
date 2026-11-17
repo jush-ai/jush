@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import type { ToolCallBlock } from '@jush-ai/web-ui/agent/block-types'
-import AgentMessageList from '@jush-ai/web-ui/agent/AgentMessageList.vue'
-import type { SessionLoad } from '@jush-ai/web-ui/agent/session-status'
-import Button from '@jush-ai/web-ui/ui/Button.vue'
+import type { ToolCallBlock } from '@jush-agent/web-ui/agent/block-types'
+import AgentMessageList from '@jush-agent/web-ui/agent/AgentMessageList.vue'
+import type { SessionLoad } from '@jush-agent/web-ui/agent/session-status'
+import Button from '@jush-agent/web-ui/ui/Button.vue'
 import { shellTool } from '../fixtures/blocks'
 
 function check(number: number): ToolCallBlock {

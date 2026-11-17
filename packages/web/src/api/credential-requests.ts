@@ -1,5 +1,5 @@
 import { apiRequest, jsonBody } from './client'
-import { credentialRequestAnswerSchema, type CredentialRequestAnswer } from '@jush-ai/protocol'
+import { credentialRequestAnswerSchema, type CredentialRequestAnswer } from '@jush-agent/protocol'
 
 /**
  * Answers the conversation's credential request `requestId`: a save carries

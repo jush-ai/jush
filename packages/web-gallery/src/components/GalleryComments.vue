@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
-import type { MessageComment, UserContentBlock } from '@jush-ai/protocol'
-import { showToast } from '@jush-ai/web-ui/infra/toast'
+import type { MessageComment, UserContentBlock } from '@jush-agent/protocol'
+import { showToast } from '@jush-agent/web-ui/infra/toast'
 import { galleryMessageFiles } from '../fixtures/written-files'
-import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
-import WaitingComments from '@jush-ai/web-ui/agent/comments/WaitingComments.vue'
-import { anchorOfText, ownTextOf, pictureAnchor, picturesOf } from '@jush-ai/web-ui/agent/comments/anchors'
-import { quoteContext } from '@jush-ai/web-ui/agent/comments/match-quote'
-import { inReadingOrder, sentComments as commentsOf, type EditedComments, type ReplyCommenting, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
-import { useMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
-import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
+import ChatSession from '@jush-agent/web-ui/agent/ChatSession.vue'
+import WaitingComments from '@jush-agent/web-ui/agent/comments/WaitingComments.vue'
+import { anchorOfText, ownTextOf, pictureAnchor, picturesOf } from '@jush-agent/web-ui/agent/comments/anchors'
+import { quoteContext } from '@jush-agent/web-ui/agent/comments/match-quote'
+import { inReadingOrder, sentComments as commentsOf, type EditedComments, type ReplyCommenting, type WaitingComment } from '@jush-agent/web-ui/agent/comments/comments'
+import { useMessageFiles } from '@jush-agent/web-ui/markdown/message-files'
+import { fileIntent } from '@jush-agent/web-ui/plugins/intents'
 import {
   COMMENTED_REPLY_ID,
   REPLY_PICTURE,

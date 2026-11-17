@@ -2,7 +2,7 @@
 import { keptComputed } from '../../infra/keep-same'
 import { computed, effectScope, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { MessageCircleQuestionMark, MessageSquarePlus } from '@lucide/vue'
-import type { CommentOn, DocumentBlock, MediaSource } from '@jush-ai/protocol'
+import type { CommentOn, DocumentBlock, MediaSource } from '@jush-agent/protocol'
 import type { ReplyBlockCommenting, ReplyBlockMark } from '../../plugins/page'
 import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE } from '../../markdown/reply-block'
 import { SOURCE_BLOCK_ATTRIBUTE, SOURCE_BLOCK_NUMBER_ATTRIBUTE, SOURCE_BLOCK_TITLE_ATTRIBUTE } from '../../markdown/document'

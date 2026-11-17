@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { coded } from '@jush-ai/web-ui/infra/errors'
-import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
-import SettingsProxies from '@jush-ai/web-ui/settings/SettingsProxies.vue'
-import type { SettingsProxy, SettingsProxyPatch, SettingsProxyTested } from '@jush-ai/web-ui/settings/types'
+import { coded } from '@jush-agent/web-ui/infra/errors'
+import { appOverlayStore } from '@jush-agent/web-ui/overlay/appOverlay'
+import SettingsProxies from '@jush-agent/web-ui/settings/SettingsProxies.vue'
+import type { SettingsProxy, SettingsProxyPatch, SettingsProxyTested } from '@jush-agent/web-ui/settings/types'
 import { simulatedRequestId } from '../fixtures/request-failures'
 import { slow } from '../fixtures/slow'
 

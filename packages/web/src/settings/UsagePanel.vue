@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
-import { errorMessage } from '@jush-ai/web-ui/infra/errors'
-import SettingsUsage from '@jush-ai/web-ui/settings/SettingsUsage.vue'
-import { useUsageSpan, useUsageSplit, type UsageReport, type UsageSplit } from '@jush-ai/web-ui/settings/usage'
-import { holdsNow, periodEdges, periodOf, type UsagePeriod } from '@jush-ai/web-ui/settings/usage-period'
+import { errorMessage } from '@jush-agent/web-ui/infra/errors'
+import SettingsUsage from '@jush-agent/web-ui/settings/SettingsUsage.vue'
+import { useUsageSpan, useUsageSplit, type UsageReport, type UsageSplit } from '@jush-agent/web-ui/settings/usage'
+import { holdsNow, periodEdges, periodOf, type UsagePeriod } from '@jush-agent/web-ui/settings/usage-period'
 import { apiRequest, readResponse } from '../api/client'
-import { usageReportSchema } from '@jush-ai/protocol'
+import { usageReportSchema } from '@jush-agent/protocol'
 import { useProduct } from '../state/product'
 
 /**

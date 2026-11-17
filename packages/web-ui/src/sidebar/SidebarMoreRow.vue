@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ChevronDown } from '@lucide/vue'
-import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
-import { usePhone } from '@jush-ai/web-ui/ui/phone'
+import { ICON_PX } from '@jush-agent/web-ui/ui/icon-metrics'
+import { usePhone } from '@jush-agent/web-ui/ui/phone'
 import ConversationDot from './ConversationDot.vue'
 import type { DotSource } from './conversation-dot'
 import { t } from './locales/text'

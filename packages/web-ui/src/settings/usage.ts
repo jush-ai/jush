@@ -1,6 +1,6 @@
 import { useLocalStorage } from '@vueuse/core'
 import type { Ref } from 'vue'
-import type { CostTotals } from '@jush-ai/protocol'
+import type { CostTotals } from '@jush-agent/protocol'
 import { USAGE_SPANS, type UsageSpan } from './usage-period'
 
 /**

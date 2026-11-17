@@ -1,4 +1,4 @@
-import { UPLOAD_CHUNK_BYTES } from '@jush-ai/protocol'
+import { UPLOAD_CHUNK_BYTES } from '@jush-agent/protocol'
 
 /** Size of each slice read while streaming SHA-256 on large files (4 MiB). */
 const HASH_SLICE_BYTES = 4 * 1024 * 1024

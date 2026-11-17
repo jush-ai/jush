@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { AppWindow } from '@lucide/vue'
-import type { CommentOn } from '@jush-ai/protocol'
-import { baseName } from '@jush-ai/utils'
+import type { CommentOn } from '@jush-agent/protocol'
+import { baseName } from '@jush-agent/utils'
 import FileIcon from '../../files/FileIcon.vue'
 import { ICON_PX } from '../../ui/icon-metrics'
 import { useMessageFiles } from '../../markdown/message-files'

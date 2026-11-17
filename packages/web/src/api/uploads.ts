@@ -2,20 +2,20 @@ import {
   UPLOAD_CHUNK_BYTES,
   UPLOAD_COMPLETE_HEADER,
   UPLOAD_OFFSET_HEADER,
-} from '@jush-ai/protocol'
-import { delay } from '@jush-ai/utils'
-import type { ClaimFile, UploadedFile, UploadFile } from '@jush-ai/web-ui/agent/message-input/attachments'
-import { readImage } from '@jush-ai/web-ui/agent/message-editor/intake'
-import type { KeepPicture } from '@jush-ai/web-ui/agent/comments/pictures'
-import { coded, environmental } from '@jush-ai/web-ui/infra/errors'
-import { PAGE_HEADER, PAGE_ID } from '@jush-ai/web-ui/infra/log'
+} from '@jush-agent/protocol'
+import { delay } from '@jush-agent/utils'
+import type { ClaimFile, UploadedFile, UploadFile } from '@jush-agent/web-ui/agent/message-input/attachments'
+import { readImage } from '@jush-agent/web-ui/agent/message-editor/intake'
+import type { KeepPicture } from '@jush-agent/web-ui/agent/comments/pictures'
+import { coded, environmental } from '@jush-agent/web-ui/infra/errors'
+import { PAGE_HEADER, PAGE_ID } from '@jush-agent/web-ui/infra/log'
 import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, readResponse, unreachable, untilReached } from './client'
 import {
   type AttachmentDto,
   attachmentAnswerSchema,
   attachmentCheckAnswerSchema,
   attachmentUploadAnswerSchema,
-} from '@jush-ai/protocol'
+} from '@jush-agent/protocol'
 import { hashFileSha256 } from './sha256'
 
 /** The media type a file's bytes are sent as. */

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import AssistantTextBlock from '@jush-ai/web-ui/agent/blocks/AssistantTextBlock.vue'
-import UserBlock from '@jush-ai/web-ui/agent/blocks/UserBlock.vue'
-import { provideMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
-import type { ConversationFiles } from '@jush-ai/web-ui/markdown/types'
-import type { CodeFile, ReplyPicture, UserContentBlock } from '@jush-ai/protocol'
+import AssistantTextBlock from '@jush-agent/web-ui/agent/blocks/AssistantTextBlock.vue'
+import UserBlock from '@jush-agent/web-ui/agent/blocks/UserBlock.vue'
+import { provideMessageFiles } from '@jush-agent/web-ui/markdown/message-files'
+import type { ConversationFiles } from '@jush-agent/web-ui/markdown/types'
+import type { CodeFile, ReplyPicture, UserContentBlock } from '@jush-agent/protocol'
 
 /**
  * A message whose files open in the frame's windows: a reply naming files
