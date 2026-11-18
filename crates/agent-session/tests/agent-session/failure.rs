@@ -366,17 +366,6 @@ async fn failed_cleanup_save_preserves_original_provider_failure() {
             self.inner.last_of(kind, end)
         }
 
-        fn next_of(
-            &self,
-            kind: jush_agent_store::Kind,
-            from: usize,
-        ) -> futures_util::future::LocalBoxFuture<
-            '_,
-            Result<Option<usize>, jush_agent_store::StoreError>,
-        > {
-            self.inner.next_of(kind, from)
-        }
-
         fn blocks_of(
             &self,
             kinds: Vec<jush_agent_store::Kind>,
