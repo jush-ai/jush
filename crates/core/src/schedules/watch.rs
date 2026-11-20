@@ -13,27 +13,22 @@
 //! - A check a pause, an edit of the trigger or a deletion overtook is stopped,
 //!   and records nothing.
 
-use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use jush_core_store::schedules::{RunCause, StoredSchedule, WatchOutput};
 use jush_core_device_access::access::ConversationDevice;
 use jush_core_device_access::root_of;
+use jush_core_device_access::scripts::{self, Ran, Script, ScriptEnd};
+use jush_core_store::schedules::{RunCause, StoredSchedule, WatchOutput};
 use jush_core_sync::Part;
 use jush_core_devices::device_key::device_of;
-use jush_runner_client::{CommandSelection, ContextSource, EnvironmentOptions, RemoteDevice, RemoteShellEnvironment};
-use jush_command_protocol::{CommandCaller, CommandContext, Viewable};
-use jush_device_interface::{
-    CommandRecord, Device as _, Ending, ExecRequest, DeviceError, JobCaller, Numbers, OutputRecord, PageFeed,
-    ShellEnvironment,
-};
-use jush_shared_types::{NodeId, Sequence, StreamKind, Timestamp};
+use jush_command_protocol::CommandCaller;
+use jush_device_interface::{Device as _, DeviceError, JobCaller, OutputRecord};
+use jush_shared_types::{NodeId, StreamKind, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::schedules::{RunNote, RunState, Trigger};
-use futures_util::future::LocalBoxFuture;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::message::{CUT_BYTES, Output, last_bytes};
@@ -52,29 +47,6 @@ enum Checked {
     Failed(String),
 }
 
-/// A watch's jobs have no page that follows them.
-struct NoPage(watch::Sender<bool>);
-
-impl PageFeed for NoPage {
-    fn changed(&self, _: &Rc<RefCell<CommandRecord>>) {}
-
-    fn watching(&self) -> watch::Receiver<bool> {
-        self.0.subscribe()
-    }
-}
-
-/// A watch's command numbers, which no one reads.
-#[derive(Default)]
-struct Count(Cell<u64>);
-
-impl Numbers for Count {
-    fn next(&self, _: Sequence) -> LocalBoxFuture<'_, Result<u64, DeviceError>> {
-        self.0.set(self.0.get() + 1);
-        let next = self.0.get();
-        Box::pin(async move { Ok(next) })
-    }
-}
-
 /// Holds an active-watch RPC admission entry until the watch check finishes.
 struct ActiveWatchGuard {
     core: Rc<Core>,
@@ -87,98 +59,45 @@ impl Drop for ActiveWatchGuard {
     }
 }
 
-/// Runs `script` in `cwd` on `device` as `node`'s shell would, with its
-/// declared `commands`, and answers its output or why there is none.
-async fn run_command(
-    device: RemoteDevice,
-    cwd: Option<String>,
-    context: CommandContext,
-    node: NodeId,
-    watch_call: String,
-    commands: CommandSelection,
-    script: String,
-    stop: &CancellationToken,
-) -> Checked {
-    let source: ContextSource = Rc::new(move || {
-        let context = context.clone();
-        Box::pin(async move { Ok(context) })
-    });
-    let mut options = EnvironmentOptions::new(
-        device,
-        source,
-        Rc::new(NoPage(watch::Sender::new(false))),
-        Rc::new(Count::default()),
-    );
-    options.commands = Some(commands);
-    let environment = RemoteShellEnvironment::new(options);
-    let request = ExecRequest {
-        script,
-        cwd,
-        caller: JobCaller {
-            node,
-            tool_use_id: watch_call,
-            turn: None,
-        },
-        title: "Change watch".into(),
-        service: true,
-        viewable: Viewable {
-            model: "none".into(),
-            media_types: Some(Vec::new()),
-        },
+/// How a check's command ended, which records nothing when a pause, an edit
+/// or a deletion overtook it.
+fn checked(ran: Result<Ran, DeviceError>) -> Checked {
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(error) => return Checked::Failed(error.message),
     };
-    let cancel = CancellationToken::new();
-    let command = match environment.start(request, cancel.clone()).await {
-        Ok(command) => command,
-        Err(error) => return Checked::Failed(error.to_string()),
-    };
-    let ended = tokio::select! {
-        ended = tokio::time::timeout(COMMAND_TIME, environment.ended(&command)) => Some(ended),
-        () = stop.cancelled() => None,
-    };
-    let checked = match ended {
-        // Dropped by a pause, an edit or a deletion: what it gave is not read.
-        None => Checked::Failed("the check was dropped".into()),
-        Some(Err(_)) => Checked::TimedOut,
-        Some(Ok(Err(error))) => Checked::Failed(error.to_string()),
-        Some(Ok(Ok(Ending::Aborted))) => Checked::Failed("the command was stopped".into()),
-        Some(Ok(Ok(Ending::Lost(reason)))) => Checked::Failed(reason),
-        Some(Ok(Ok(Ending::Exited(exit)))) => match environment.status(&command) {
-            Ok(status) => {
-                let mut stdout = Vec::new();
-                let mut digest = Sha256::new();
-                if let Some(whole) = status.whole {
-                    for record in whole.output.records() {
-                        match record {
-                            OutputRecord::Output(StreamKind::Stdout, bytes) => {
-                                digest.update(bytes);
-                                stdout.extend_from_slice(bytes);
-                                if stdout.len() > 2 * CUT_BYTES {
-                                    stdout = last_bytes(&stdout, CUT_BYTES);
-                                }
-                            }
-                            // Past the 16 MB the device keeps, the middle is
-                            // left out: its length stands for it.
-                            OutputRecord::LeftOut(bytes) => digest.update(format!("\0left out {bytes}\0")),
-                            OutputRecord::Output(..) => {}
+    match ran.end {
+        ScriptEnd::Exited(exit) => {
+            let mut stdout = Vec::new();
+            let mut digest = Sha256::new();
+            for record in ran.output.records() {
+                match record {
+                    OutputRecord::Output(StreamKind::Stdout, bytes) => {
+                        digest.update(bytes);
+                        stdout.extend_from_slice(bytes);
+                        if stdout.len() > 2 * CUT_BYTES {
+                            stdout = last_bytes(&stdout, CUT_BYTES);
                         }
                     }
+                    // Past the 16 MB the device keeps, the middle is left
+                    // out: its length stands for it.
+                    OutputRecord::LeftOut(bytes) => digest.update(format!("\0left out {bytes}\0")),
+                    OutputRecord::Output(..) => {}
                 }
-                Checked::Output(
-                    Output {
-                        stdout: last_bytes(&stdout, CUT_BYTES),
-                        exit,
-                    },
-                    digest.finalize().to_vec(),
-                )
             }
-            Err(error) => Checked::Failed(error.to_string()),
-        },
-    };
-    // A command over its time, or of a dropped check, is stopped, and every
-    // one let go of.
-    cancel.cancel();
-    environment.dispose_all().await;
-    checked
+            Checked::Output(
+                Output {
+                    stdout: last_bytes(&stdout, CUT_BYTES),
+                    exit,
+                },
+                digest.finalize().to_vec(),
+            )
+        }
+        ScriptEnd::TimedOut { .. } => Checked::TimedOut,
+        // What a dropped check gave is not read.
+        ScriptEnd::Stopped => Checked::Failed("the check was dropped".into()),
+        ScriptEnd::Lost(reason) => Checked::Failed(reason),
+    }
 }
 
 impl Core {
@@ -402,17 +321,20 @@ impl Core {
             let _watch_rpc = admitted_device.as_ref().map(|device_id| {
                 self.hold_watch_rpc(&schedule.conversation, device_id, &node, watch_call.clone())
             });
-            run_command(
-                admitted.device.clone(),
-                cwd,
-                context,
-                node.clone(),
-                watch_call,
-                selection,
+            let script = Script {
                 script,
-                stop,
-            )
-            .await
+                cwd,
+                env: BTreeMap::new(),
+                stdin: None,
+                context,
+                caller: JobCaller {
+                    node: node.clone(),
+                    tool_use_id: watch_call,
+                    turn: None,
+                },
+                commands: Some(selection),
+            };
+            checked(scripts::run(&admitted.device, script, Some(COMMAND_TIME), stop).await)
         };
         let ran = match &device {
             Some(device) => self.device_core().with_agent_device(&schedule.conversation, device, stop, run).await,
