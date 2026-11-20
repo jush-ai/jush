@@ -260,6 +260,10 @@ CREATE TABLE schedules (
   watch_checked_at INTEGER,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
+  created_node     TEXT,
+  created_turn     TEXT,
+  edited_node      TEXT,
+  edited_turn      TEXT,
   agent_id         TEXT
 ) STRICT;
 

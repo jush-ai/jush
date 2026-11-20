@@ -9,7 +9,7 @@
 
 use jush_agent_session::LiveTurn;
 use jush_core_store::StorageError;
-use jush_core_store::{tree::{self, AgentTurn, Terminal, Transcript}};
+use jush_core_store::{tree::{self, Terminal, Transcript}};
 use jush_conversation_lane_protocol::{CacheChart, ShellStatus, index_u32};
 use jush_shared_types::{NodeId, TurnId};
 use jush_web_api_protocol::conversations::{TranscriptPage, TurnState};
@@ -31,13 +31,13 @@ impl Core {
         id: &ConversationId,
         node: Option<&NodeId>,
         turn: &TurnId,
-    ) -> Result<Option<AgentTurn>, StorageError> {
+    ) -> Result<Option<tree::TurnState>, StorageError> {
         let root = root_of(id);
         let node = node.cloned().unwrap_or(root.clone());
         let live = self.agent().tree(&root).and_then(|tree| tree.node(&node));
         match live.as_ref().and_then(|live| live.session().live_turn(turn)) {
-            Some(LiveTurn::Queued) => return Ok(Some(AgentTurn::Queued)),
-            Some(LiveTurn::Running) => return Ok(Some(AgentTurn::Running)),
+            Some(LiveTurn::Queued) => return Ok(Some(tree::TurnState::Queued)),
+            Some(LiveTurn::Running) => return Ok(Some(tree::TurnState::Running)),
             None => {}
         }
         let live = live.is_some();
@@ -52,9 +52,9 @@ impl Core {
     /// `GET /conversations/{id}/turns/{turnId}` answers it.
     pub async fn turn_state(&self, id: &ConversationId, turn: &TurnId) -> Result<Option<TurnState>, StorageError> {
         Ok(self.agent_turn(id, None, turn).await?.map(|found| match found {
-            AgentTurn::Queued => TurnState::Queued,
-            AgentTurn::Running => TurnState::Running,
-            AgentTurn::Ended { end, .. } => TurnState::Ended {
+            tree::TurnState::Queued => TurnState::Queued,
+            tree::TurnState::Running => TurnState::Running,
+            tree::TurnState::Ended { end, .. } => TurnState::Ended {
                 outcome: outcome(Terminal::of(&end)),
                 end: end.id().clone(),
             },
