@@ -1821,7 +1821,7 @@ pub struct EndedTurn {
 
 /// Where a turn of an agent stands ([`turn`]).
 #[derive(Debug, Clone, PartialEq)]
-pub enum AgentTurn {
+pub enum TurnState {
     /// Its message waits in the agent's queue.
     Queued,
     /// The agent runs it.
@@ -2086,7 +2086,7 @@ fn ended_turn(
 /// None when the agent holds no turn of it: no `user` block opened it, as
 /// for a message taken out of the queue, or it never ended, as a message
 /// stopped before its turn wrote anything.
-pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -> Result<Option<AgentTurn>, StorageError> {
+pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -> Result<Option<TurnState>, StorageError> {
     let row: Option<(String, bool)> = connection
         .query_row("SELECT state, closed_phase IS NOT NULL FROM nodes WHERE id = ?1", [node.as_str()], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -2098,7 +2098,7 @@ pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -
     let state: CheckpointState = json("nodes", "state", &state)?;
     let Some(start) = turn_position(connection, node, turn)? else {
         let queued = !ended && state.queue.iter().any(|message| message.id == *turn);
-        return Ok(queued.then_some(AgentTurn::Queued));
+        return Ok(queued.then_some(TurnState::Queued));
     };
     let path = Path::read(connection, node.as_str())?;
     let mut from = count(start) + 1;
@@ -2109,7 +2109,7 @@ pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -
         }
     };
     if !live && !ended && next.is_none() && state.phase != SessionPhase::Idle {
-        return Ok(Some(AgentTurn::Running));
+        return Ok(Some(TurnState::Running));
     }
     let until = next.map_or(path.len(), count);
     let Some(end) = last_of(connection, node, &path, Kind::TurnEnd, until)?.filter(|end| *end > start) else {
@@ -2128,7 +2128,7 @@ pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -
         }
         before = count(at);
     }
-    Ok(Some(AgentTurn::Ended {
+    Ok(Some(TurnState::Ended {
         end: block_at(connection, node, &path, count(end))?,
         answer,
     }))

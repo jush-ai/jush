@@ -116,7 +116,7 @@ provideHistoryReading((node) => {
   return current ? store.history.reading(current, node) : { before: false, after: false }
 })
 /** The schedules that wake the conversation, which the taskbar's Schedules button lists. */
-const schedules = computed(() => conversation.value?.metadata.shown.value?.schedules ?? [])
+const schedules = computed(() => conversation.value?.schedules ?? [])
 /** The conversation's workflow-defined task board; `undefined` until metadata loads, `null` when absent. */
 const board = computed(() => {
   const shown = conversation.value?.metadata.shown.value
