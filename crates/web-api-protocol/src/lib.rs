@@ -38,6 +38,7 @@ pub mod pins;
 pub mod ids;
 pub mod instructions;
 pub mod work;
+pub mod page;
 pub mod passkeys;
 pub mod plugins;
 pub mod port_forwards;
