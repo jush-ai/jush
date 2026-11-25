@@ -22,6 +22,7 @@ import CommentItem from './CommentItem.vue'
 import AskCard from './AskCard.vue'
 import { cardContent, pageToRead, readKey, unanswered, type ReplyAsking } from './asks'
 import { useComposerFocus } from '../composer-focus'
+import { may } from '../page-operations'
 
 /**
  * The comments and side questions on rendered text: a transcript's replies
@@ -283,9 +284,14 @@ function heldRange(item: Placed): Range | null {
 
 const keepPicture = useKeepPicture()
 
-/** Whether the text `on` names takes side questions: a reply's, where the host takes them. */
+/** Whether the text `on` names takes side questions: a reply's, where the host takes them and the page may ask. */
 function asks(on: CommentOn): boolean {
-  return !!props.asking && on.kind === 'reply'
+  return !!props.asking && on.kind === 'reply' && may('ask')
+}
+
+/** What a remark on the text `on` names can be: a comment while the page may send, a side question where it asks. */
+function ways(on: CommentOn): ('comment' | 'ask')[] {
+  return [...(may('send') ? ['comment' as const] : []), ...(asks(on) ? ['ask' as const] : [])]
 }
 
 /**
@@ -314,7 +320,7 @@ function selectionTools(text: CommentedText, selected: ResolvedSelection, stream
     disabledReason: t('comments.waitReply'),
     run: () => chooseWay(kind),
   })
-  return asks(text.on) ? [tool('comment'), tool('ask')] : [tool('comment')]
+  return ways(text.on).map(tool)
 }
 
 /**
@@ -340,7 +346,7 @@ function pictureTools(text: CommentedText, image: HTMLImageElement, streaming: (
     disabledReason: t('comments.waitReply'),
     run: () => openPictureField({ image, actions, way: kind }),
   })
-  return asks(text.on) ? [tool('comment'), tool('ask')] : [tool('comment')]
+  return ways(text.on).map(tool)
 }
 
 /**
@@ -404,7 +410,7 @@ function fieldActions(
       props.commenting.add(comment(written, kept))
     }),
     commented: () => composer.focus(),
-    ask: on.kind === 'reply' && props.asking
+    ask: on.kind === 'reply' && asks(on)
       ? (written) => withPicture('ask', (kept) => {
         holdLine()
         props.asking?.ask({ id: crypto.randomUUID(), blockId: on.blockId, start: placed.start, end: placed.end, quote, ...kept, question: written })

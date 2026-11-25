@@ -15,6 +15,7 @@ use crate::attachments::AttachmentUploads;
 use crate::connection::PageTuning;
 use crate::debug::DebugLinks;
 use crate::html_view::HtmlGrants;
+use crate::page::PageUploads;
 use crate::schedules::ScheduleOwners;
 use crate::sources::SourceDocuments;
 
@@ -25,6 +26,8 @@ pub struct Api {
     pub shards: Shards,
     /// The tokens of the HTML files the File view shows.
     pub html: Arc<HtmlGrants>,
+    /// What programs' pages uploaded.
+    pub page_uploads: Arc<PageUploads>,
     /// The links of the pages the user chose to debug.
     pub debug: Arc<DebugLinks>,
     /// The documents of the blocks Markdown documents' previews draw from

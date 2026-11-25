@@ -18,7 +18,7 @@ export function fileSourceFor(device: Device | null): FileBrowserSource {
   const base = device ? `/devices/${encodeURIComponent(device.id)}/fs` : null
   return fileSource({
     directory: base,
-    ...(base ? { drives: `${base}/drives` } : {}),
+    ...(base ? { drives: `${base}/drives`, makeDirectory: base } : {}),
   }, device, {
     details: true,
     watch: (files) => device ? deviceWatch(device.id, files, followDevice) : null,
