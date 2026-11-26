@@ -832,6 +832,7 @@ impl Session {
             content,
             comments: Vec::new(),
             sender_id: None,
+            assignment_id: None,
         };
         if matches!(self.state, Conversation::Draft(_)) {
             return self.first_prompt(request, send).await;
