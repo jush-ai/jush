@@ -43,7 +43,7 @@ pub mod history;
 pub mod html_view;
 mod instructions;
 mod models;
-mod oauth;
+pub mod oauth;
 pub mod page;
 pub mod page_client;
 pub mod peer;
@@ -193,7 +193,6 @@ pub fn routes() -> Router<Api> {
         .route("/reply-blocks", post(blocks::facts))
         .route("/plugins/{plugin}/sources/{tag}/{id}", get(sources::document))
         .route("/source-blocks", post(sources::read))
-        .route("/plugins/{plugin}/oauth/callback", get(oauth::callback))
         .route("/plugins/{plugin}", put(plugins::switch))
         .route("/plugins/{plugin}/features/{feature}", put(plugins::switch_feature))
         .route("/instructions", put(instructions::replace))
