@@ -124,7 +124,7 @@ pub fn protocol() -> Vec<Root> {
 /// body, which the web app and a program's SDK send and read.
 pub fn web() -> Vec<Root> {
     use api::{
-        attachments, auth, cloud, conversations, credential_requests, credentials, devices, diagnostics, drafts, error, files, instructions, port_forwards,
+        attachments, auth, cloud, command_history, conversations, credential_requests, credentials, devices, diagnostics, drafts, error, files, instructions, port_forwards,
         work,
         passkeys,
         plugins, providers, push, saved, schedules, search, server_upgrade, sessions, storage, settings, shares, side_questions, sidebar, state, subagents, usage, users, workflows, projects, workspaces,
@@ -313,6 +313,7 @@ pub fn web() -> Vec<Root> {
         receives::<files::GitCommit>(),
         receives::<usage::UsageTotals>(),
         receives::<usage::UsageReport>(),
+        receives::<command_history::CommandHistory>(),
         sends::<usage::UsageBucketSize>(),
         sends::<usage::UsageDimension>(),
         receives::<usage::InstanceUsage>(),
