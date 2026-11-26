@@ -3,6 +3,7 @@
 //! it from, and its settings, the model and the model's thinking effort as the
 //! model menu offers them.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use agent_client_protocol_schema::v1::{
@@ -185,6 +186,7 @@ impl Core {
                 browser_profile: None,
                 system_prompt: None,
                 commands: None,
+                plugin_versions: BTreeMap::new(),
                 first_message: Some(message),
             })
             .await
