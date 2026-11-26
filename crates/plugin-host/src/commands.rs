@@ -15,6 +15,7 @@
 //! does not serve is left out whole, and the log says which. So a plugin needs
 //! no check of its own for a deployment without, say, a browser release.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use jush_command_declarations::Node;
@@ -33,13 +34,16 @@ use crate::{Registry, RegistryError};
 pub(crate) const TAKEN_GROUPS: &[&str] = &["agent", "shell", "device", "attachment", "conversation"];
 
 /// The command set of the plugins of `registry` that `include` takes, by
-/// their index, narrowed to the features of each that `on` takes
-/// (`crate::features`), whose `rpc` leaves `user`'s instances serve;
-/// without them, as the startup check composes it, a call is refused.
+/// their index, each in the version `versions` names of it by its id or
+/// the current one ([`Registry::chosen`]), narrowed to the features of
+/// each that `on` takes (`crate::features`), whose `rpc` leaves `user`'s
+/// instances serve; without them, as the startup check composes it, a call
+/// is refused.
 pub(crate) fn compose(
     registry: &Registry,
     user: Option<&Rc<Shared>>,
     product: Vec<GroupBuilder>,
+    versions: &BTreeMap<String, String>,
     include: impl Fn(usize) -> bool,
     on: impl Fn(usize, &Feature) -> bool,
 ) -> Result<CommandSet, RegistryError> {
@@ -53,7 +57,7 @@ pub(crate) fn compose(
         set.register(root)
             .expect("the product's groups are a valid `jush` root");
     }
-    for (index, registered) in registry.present() {
+    for (index, registered) in registry.chosen(versions) {
         let manifest = registered.factory.manifest();
         if !include(index) {
             if user.is_some() && jush {
@@ -136,12 +140,13 @@ pub struct PluginCapability {
 /// rendered `<capabilities>` block is deterministic.
 pub(crate) fn capabilities(
     registry: &Registry,
+    versions: &BTreeMap<String, String>,
     include: impl Fn(usize) -> bool,
     on: impl Fn(usize, &Feature) -> bool,
     list: Option<&CommandList>,
 ) -> Vec<PluginCapability> {
     let mut entries = Vec::new();
-    for (index, registered) in registry.present() {
+    for (index, registered) in registry.chosen(versions) {
         if !include(index) {
             continue;
         }

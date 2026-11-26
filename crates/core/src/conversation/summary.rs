@@ -164,6 +164,7 @@ impl Core {
             browser_profile: record.browser_profile,
             system_prompt: record.system_prompt,
             commands: record.commands,
+            plugin_versions: record.plugin_versions,
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,

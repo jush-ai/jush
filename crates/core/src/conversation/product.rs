@@ -11,6 +11,7 @@
 //!   execution context changed.
 //! - The plugins that are context sources.
 
+use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use jush_agent_server::{ProductPrompt, PromptSource};
@@ -126,14 +127,13 @@ impl PromptSource for CorePrompts {
 
 impl Core {
     /// The commands the conversation of `root` names, none for every
-    /// command.
-    async fn named_commands(&self, root: &NodeId) -> Result<Option<CommandList>, StorageError> {
-        Ok(self
-            .store()
-            .conversation(conversation_of(root))
-            .await?
-            .and_then(|record| record.commands)
-            .map(|commands| CommandList::new(&commands)))
+    /// command, and the versions it names of the program's plugins.
+    async fn tools_named(&self, root: &NodeId) -> Result<(Option<CommandList>, BTreeMap<String, String>), StorageError> {
+        let record = self.store().conversation(conversation_of(root)).await?;
+        Ok(match record {
+            Some(record) => (record.commands.map(|commands| CommandList::new(&commands)), record.plugin_versions),
+            None => (None, BTreeMap::new()),
+        })
     }
 }
 
@@ -162,10 +162,10 @@ impl ToolsetSource for CoreToolsets {
                 .core
                 .upgrade()
                 .ok_or_else(|| "the backend is shutting down".to_owned())?;
-            let named = core.named_commands(root).await.map_err(|error| error.to_string())?;
+            let (named, versions) = core.tools_named(root).await.map_err(|error| error.to_string())?;
             let revision = core
                 .plugins()
-                .revision(named.as_ref())
+                .revision(named.as_ref(), &versions)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(Rc::from(toolset_revision(revision, named.as_ref())))
@@ -178,7 +178,7 @@ impl ToolsetSource for CoreToolsets {
                 .core
                 .upgrade()
                 .ok_or_else(|| "the backend is shutting down".to_owned())?;
-            let named = core.named_commands(root).await.map_err(|error| error.to_string())?;
+            let (named, versions) = core.tools_named(root).await.map_err(|error| error.to_string())?;
             let devices: Weak<dyn DeviceCore> = self.core.clone();
             let toolset = core
                 .plugins()
@@ -192,7 +192,7 @@ impl ToolsetSource for CoreToolsets {
                     schedule_group(self.core.clone()),
                     providers_group(self.core.clone()),
                     notify_group(self.core.clone()),
-                ], named.as_ref())
+                ], named.as_ref(), &versions)
                 .await
                 .map_err(|error| error.to_string())?;
             let revision = toolset_revision(toolset.revision, named.as_ref());
@@ -539,13 +539,13 @@ impl ContextSource for UserCapabilities {
             let Some(core) = self.core.upgrade() else {
                 return Ok(None);
             };
-            let named = core
-                .named_commands(node.root)
+            let (named, versions) = core
+                .tools_named(node.root)
                 .await
                 .map_err(|error| format!("the conversation's commands cannot be read: {error}"))?;
             let capabilities = core
                 .plugins()
-                .capabilities(named.as_ref())
+                .capabilities(named.as_ref(), &versions)
                 .await
                 .map_err(|error| format!("the user's plugin capabilities cannot be read: {error}"))?;
             let entries: Vec<CapabilityEntry> = capabilities
@@ -616,8 +616,8 @@ impl ContextSource for PluginContext {
             };
             // A plugin the conversation names no command of is neither
             // searched nor asked, as it gives the conversation no commands.
-            let named = core
-                .named_commands(node.root)
+            let (named, _) = core
+                .tools_named(node.root)
                 .await
                 .map_err(|error| format!("the plugin {} was not asked: {error}", self.plugin))?;
             let conversation = conversation_of(node.root);
