@@ -126,7 +126,7 @@ test('CodexProvider streams text, thinking, tool calls, and usage through transp
   expect(events).toEqual([
     { type: 'thinking_start' },
     { type: 'thinking_delta', text: 'think' },
-    { type: 'thinking_signature', signature: JSON.stringify({ type: 'reasoning', id: 'rs_1', encrypted_content: 'enc' }) },
+    { type: 'thinking_signature', signature: `codex:${JSON.stringify({ type: 'reasoning', id: 'rs_1', encrypted_content: 'enc' })}` },
     { type: 'text_delta', text: 'hello' },
     { type: 'tool_call_requested', toolUseId: 'call_1|fc_1', toolName: 'shell_exec', input: { script: 'pwd' } },
     { type: 'response', usage: { inputTokens: 10, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 } },

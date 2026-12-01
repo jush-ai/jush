@@ -71,6 +71,8 @@ export interface OpenAIApiProviderOptions {
 
 interface OpenAIApiRuntimeOptions {
   baseUrl: string
+  /** Prefix of the reasoning signatures this provider instance issues; only those are replayed. */
+  signatureTag: string
   apiKey: OpenAIApiSecretResolver
   headers?: OpenAIApiHeadersResolver
   request?: OpenAIApiRequestOptions
@@ -167,14 +169,14 @@ export class OpenAIResponsesProvider implements AgentProvider {
       const response = await this.options.fetch(openAIResponsesUrl(this.options.baseUrl), {
         method: 'POST',
         headers,
-        body: JSON.stringify(buildOpenAIResponsesBody(request, this.options.request)),
+        body: JSON.stringify(buildOpenAIResponsesBody(request, this.options.request, this.options.signatureTag)),
         signal: request.cancel,
       })
       if (!response.ok) {
         yield await httpRequestFailedEvent(response, apiKey, 'OpenAI')
         return
       }
-      yield* mapOpenAIResponseStream(readServerSentEvents(response.body, request.cancel), request.cancel)
+      yield* mapOpenAIResponseStream(readServerSentEvents(response.body, request.cancel), this.options.signatureTag, request.cancel)
     } catch (error) {
       if (request.cancel.aborted || isAbortError(error)) {
         yield { type: 'abort' }
@@ -207,6 +209,7 @@ export function createOpenAIApiProvider(options: OpenAIApiProviderOptions = {}):
       : withProviderId(openAIApiDefaultModels(id), id)
   const runtimeOptions: OpenAIApiRuntimeOptions = {
     baseUrl,
+    signatureTag: `${id}:`,
     apiKey,
     headers: options.headers,
     request: options.request,
@@ -334,10 +337,11 @@ interface OpenAIResponseStreamState {
 export function buildOpenAIResponsesBody(
   request: InferenceRequest,
   options: OpenAIApiRequestOptions | undefined,
+  signatureTag: string,
 ): OpenAIResponsesRequestBody {
   const body: OpenAIResponsesRequestBody = {
     model: request.modelId,
-    input: request.items.flatMap((item, index) => inferenceItemToOpenAIResponseInput(item, index, options)),
+    input: request.items.flatMap((item, index) => inferenceItemToOpenAIResponseInput(item, index, options, signatureTag)),
     stream: true,
     store: false,
     include: ['reasoning.encrypted_content'],
@@ -359,6 +363,7 @@ export function buildOpenAIResponsesBody(
 
 export async function* mapOpenAIResponseStream(
   events: AsyncIterable<ServerSentEvent>,
+  signatureTag: string,
   signal?: AbortSignal,
 ): AsyncIterable<ProviderEvent> {
   const state = newOpenAIResponseStreamState()
@@ -375,7 +380,7 @@ export async function* mapOpenAIResponseStream(
       if (!parsed) continue
       const streamEvent = parsed as OpenAIResponseStreamEvent
       if (streamEvent.type === 'response.completed') completed = true
-      yield* mapOpenAIResponseEvent(streamEvent, state)
+      yield* mapOpenAIResponseEvent(streamEvent, signatureTag, state)
     }
   }
 
@@ -384,6 +389,7 @@ export async function* mapOpenAIResponseStream(
 
 export function* mapOpenAIResponseEvent(
   event: OpenAIResponseStreamEvent,
+  signatureTag: string,
   state: OpenAIResponseStreamState = newOpenAIResponseStreamState(),
 ): Iterable<ProviderEvent> {
   switch (event.type) {
@@ -430,7 +436,7 @@ export function* mapOpenAIResponseEvent(
           const text = openAIResponseReasoningText(item)
           if (text) yield { type: 'thinking_delta', text }
         }
-        yield { type: 'thinking_signature', signature: JSON.stringify(item) }
+        yield { type: 'thinking_signature', signature: `${signatureTag}${JSON.stringify(item)}` }
         if (state.currentReasoning === item) state.currentReasoning = null
         state.reasoningDeltaSeen = false
       } else if (isOpenAIResponseMessageItem(item)) {
@@ -767,6 +773,7 @@ function inferenceItemToOpenAIResponseInput(
   item: InferenceItem,
   index: number,
   options: OpenAIApiRequestOptions | undefined,
+  signatureTag: string,
 ): OpenAIResponseInputItem[] {
   switch (item.type) {
     case 'user_message':
@@ -785,7 +792,7 @@ function inferenceItemToOpenAIResponseInput(
         },
       ]
     case 'assistant_thinking': {
-      const reasoning = parseOpenAIReasoningSignature(item.signature)
+      const reasoning = parseOpenAIReasoningSignature(item.signature, signatureTag)
       return reasoning ? [reasoning] : []
     }
     case 'assistant_redacted_thinking':
@@ -871,10 +878,11 @@ function splitOpenAIResponseToolUseId(toolUseId: string): { callId: string; item
   return { callId, itemId }
 }
 
-function parseOpenAIReasoningSignature(signature: string | null): OpenAIResponseInputItem | null {
-  if (!signature) return null
+/** Replays only reasoning this provider instance issued; another provider's reasoning is not ours to send. */
+function parseOpenAIReasoningSignature(signature: string | null, signatureTag: string): OpenAIResponseInputItem | null {
+  if (!signature?.startsWith(signatureTag)) return null
   try {
-    const parsed = JSON.parse(signature)
+    const parsed = JSON.parse(signature.slice(signatureTag.length))
     if (!isOpenAIResponseReasoningItem(parsed)) return null
     // Upstream reasoning items carry status and other replay-irrelevant fields that strict gateways reject.
     const { id, summary, content, encrypted_content } = parsed as { id?: string; summary?: Array<{ type?: string; text: string }>; content?: Array<{ type?: string; text: string }>; encrypted_content?: string }

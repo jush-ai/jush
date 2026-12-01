@@ -14,7 +14,7 @@ test('buildCodexResponsesRequestBody converts inference items, tools, thinking, 
     makeRequest([
       { type: 'user_message', content: [{ type: 'text', text: 'hello' }] },
       { type: 'user_steer', turnId: 'turn-1', content: [{ type: 'text', text: 'steer this turn' }] },
-      { type: 'assistant_thinking', modelId: 'gpt-5.4', text: 'private', signature: JSON.stringify(reasoningItem) },
+      { type: 'assistant_thinking', modelId: 'gpt-5.4', text: 'private', signature: `codex:${JSON.stringify(reasoningItem)}` },
       { type: 'assistant_text', modelId: 'gpt-5.4', text: 'visible' },
       { type: 'tool_use', modelId: 'gpt-5.4', toolUseId: 'call_1|fc_1', toolName: 'shell_exec', input: { script: 'pwd' } },
       { type: 'tool_result', toolUseId: 'call_1|fc_1', output: [{ type: 'text', text: '/tmp' }], isError: false },
@@ -119,7 +119,7 @@ test('mapCodexResponseEvents streams thinking, text, tool calls, and usage', asy
   expect(events).toEqual([
     { type: 'thinking_start' },
     { type: 'thinking_delta', text: 'think' },
-    { type: 'thinking_signature', signature: JSON.stringify(reasoning) },
+    { type: 'thinking_signature', signature: `codex:${JSON.stringify(reasoning)}` },
     { type: 'text_delta', text: 'hello ' },
     { type: 'tool_call_requested', toolUseId: 'call_1|fc_1', toolName: 'shell_exec', input: { script: 'pwd' } },
     { type: 'response', usage: { inputTokens: 40, outputTokens: 7, cacheReadTokens: 60, cacheWriteTokens: 0 } },
@@ -140,8 +140,22 @@ test('mapCodexResponseEvents emits final reasoning text when no delta was stream
   expect(events).toEqual([
     { type: 'thinking_start' },
     { type: 'thinking_delta', text: 'raw reasoning' },
-    { type: 'thinking_signature', signature: JSON.stringify(item) },
+    { type: 'thinking_signature', signature: `codex:${JSON.stringify(item)}` },
   ])
+})
+
+test('buildCodexResponsesRequestBody replays only reasoning Codex issued', () => {
+  const own = { type: 'reasoning' as const, id: 'rs_own', encrypted_content: 'own' }
+  const foreign = { type: 'reasoning' as const, id: 'rs_foreign', encrypted_content: 'foreign' }
+  const body = buildCodexResponsesRequestBody(
+    makeRequest([
+      { type: 'user_message', content: [{ type: 'text', text: 'hello' }] },
+      { type: 'assistant_thinking', modelId: 'gpt-5.4', text: 'mine', signature: `codex:${JSON.stringify(own)}` },
+      { type: 'assistant_thinking', modelId: 'gemini', text: 'responses gateway', signature: `aiden:${JSON.stringify(foreign)}` },
+      { type: 'assistant_thinking', modelId: 'gemini', text: 'untagged', signature: JSON.stringify(foreign) },
+    ]),
+  )
+  expect(body.input.filter((item) => 'type' in item && item.type === 'reasoning')).toEqual([own])
 })
 
 test('mapCodexResponseEvents maps failed and incomplete responses to provider errors', async () => {

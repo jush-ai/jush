@@ -3,6 +3,8 @@ import { Buffer } from 'node:buffer'
 import type { TokenUsage, ToolResultContentBlock, UserContentBlock } from '@demicodes/core'
 import { clampPromptCacheKey, normalizeErrorCode, type InferenceItem, type InferenceRequest, type ProviderEvent, type ToolDefinition } from '@demicodes/provider'
 
+const SIGNATURE_TAG = 'codex:'
+
 export interface CodexResponsesRequestBody {
   model: string
   instructions: string
@@ -191,7 +193,7 @@ export function* mapCodexResponseEvent(event: CodexResponseStreamEvent, state: S
           const text = reasoningText(item)
           if (text) yield { type: 'thinking_delta', text }
         }
-        yield { type: 'thinking_signature', signature: JSON.stringify(item) }
+        yield { type: 'thinking_signature', signature: `${SIGNATURE_TAG}${JSON.stringify(item)}` }
         if (state.currentReasoning === item) state.currentReasoning = null
         state.reasoningDeltaSeen = false
       } else if (isMessageItem(item)) {
@@ -355,10 +357,11 @@ function thinkingToReasoning(thinking: InferenceRequest['thinking']): { effort?:
   return { effort: thinking.effort, summary: thinking.summary && thinking.summary !== 'off' ? thinking.summary : 'auto' }
 }
 
+/** Replays only reasoning Codex issued; another provider's reasoning is not ours to send. */
 function parseReasoningSignature(signature: string | null): CodexResponseInputItem | null {
-  if (!signature) return null
+  if (!signature?.startsWith(SIGNATURE_TAG)) return null
   try {
-    const parsed = JSON.parse(signature)
+    const parsed = JSON.parse(signature.slice(SIGNATURE_TAG.length))
     return isReasoningItem(parsed) ? parsed : null
   } catch {
     return null

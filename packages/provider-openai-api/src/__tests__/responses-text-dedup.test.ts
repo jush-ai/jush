@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { mapOpenAIResponseEvent } from '../provider'
 
-type StreamState = NonNullable<Parameters<typeof mapOpenAIResponseEvent>[1]>
+type StreamState = NonNullable<Parameters<typeof mapOpenAIResponseEvent>[2]>
 
 function collectText(events: unknown[]): string {
   const state: StreamState = {
@@ -13,7 +13,7 @@ function collectText(events: unknown[]): string {
   }
   const texts: string[] = []
   for (const raw of events) {
-    for (const event of mapOpenAIResponseEvent(raw as never, state)) {
+    for (const event of mapOpenAIResponseEvent(raw as never, 'openai:', state)) {
       if (event.type === 'text_delta') texts.push(event.text)
     }
   }

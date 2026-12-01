@@ -122,6 +122,7 @@ test('OpenAI Responses request body maps text, tools, tool replay, service tier,
       ],
     }),
     undefined,
+    'openai:',
   )
 
   expect(body).toMatchObject({
@@ -180,6 +181,7 @@ test('responses tool results with images add a follow-up user message carrying t
       ],
     }),
     undefined,
+    'openai:',
   )
 
   expect(body.input[2]).toEqual({
@@ -253,12 +255,12 @@ test('OpenAI Responses stream maps thinking, split text, tool call arguments, an
         },
       },
     },
-  ])))
+  ]), 'openai:'))
 
   expect(events).toEqual([
     { type: 'thinking_start' },
     { type: 'thinking_delta', text: 'think' },
-    { type: 'thinking_signature', signature: JSON.stringify(reasoning) },
+    { type: 'thinking_signature', signature: `openai:${JSON.stringify(reasoning)}` },
     { type: 'text_delta', text: 'hi ' },
     { type: 'text_delta', text: 'there' },
     { type: 'tool_call_requested', toolUseId: 'call-1|fc-1', toolName: 'read_file', input: { path: 'a.ts' } },
@@ -273,7 +275,7 @@ test('OpenAI Responses replays assistant messages with status only when opted in
   ]
 
   // Default stays minimal: relay bridges reject `status` as an unknown parameter.
-  const lean = buildOpenAIResponsesBody(request({ items }), undefined)
+  const lean = buildOpenAIResponsesBody(request({ items }), undefined, 'openai:')
   expect(lean.input[1]).toEqual({
     type: 'message',
     role: 'assistant',
@@ -282,7 +284,7 @@ test('OpenAI Responses replays assistant messages with status only when opted in
 
   // Opted in for gateways that validate the full item schema (Volcengine Ark rejects
   // the item with `missing input.status` otherwise).
-  const strict = buildOpenAIResponsesBody(request({ items }), { replayAssistantStatus: true })
+  const strict = buildOpenAIResponsesBody(request({ items }), { replayAssistantStatus: true }, 'openai:')
   expect(strict.input[1]).toEqual({
     type: 'message',
     role: 'assistant',
@@ -292,19 +294,38 @@ test('OpenAI Responses replays assistant messages with status only when opted in
 })
 
 test('OpenAI Responses request omits reasoning.summary when the caller turns summaries off', () => {
-  const off = buildOpenAIResponsesBody(request({ thinking: { type: 'effort', effort: 'high', summary: 'off' } }), undefined)
+  const off = buildOpenAIResponsesBody(request({ thinking: { type: 'effort', effort: 'high', summary: 'off' } }), undefined, 'openai:')
   // Strict OpenAI-compatible gateways reject `reasoning.summary` as an unknown field,
   // so 'off' has to drop the key rather than send null or fall back to 'auto'.
   expect(off.reasoning).toEqual({ effort: 'high' })
   expect(Object.keys(off.reasoning ?? {})).not.toContain('summary')
 
   // An unset summary still defaults to 'auto' — only an explicit 'off' opts out.
-  const unset = buildOpenAIResponsesBody(request({ thinking: { type: 'effort', effort: 'high', summary: null } }), undefined)
+  const unset = buildOpenAIResponsesBody(request({ thinking: { type: 'effort', effort: 'high', summary: null } }), undefined, 'openai:')
   expect(unset.reasoning).toEqual({ effort: 'high', summary: 'auto' })
 
   // An explicit summary style is passed through untouched.
-  const concise = buildOpenAIResponsesBody(request({ thinking: { type: 'effort', effort: 'low', summary: 'concise' } }), undefined)
+  const concise = buildOpenAIResponsesBody(request({ thinking: { type: 'effort', effort: 'low', summary: 'concise' } }), undefined, 'openai:')
   expect(concise.reasoning).toEqual({ effort: 'low', summary: 'concise' })
+})
+
+test('OpenAI Responses replays only reasoning this provider instance issued', () => {
+  const own = { type: 'reasoning' as const, id: 'rs-own', encrypted_content: 'own' }
+  const foreign = { type: 'reasoning' as const, id: 'rs-foreign', encrypted_content: 'foreign' }
+  const body = buildOpenAIResponsesBody(
+    request({
+      items: [
+        { type: 'user_message', content: [{ type: 'text', text: 'hello' }] },
+        { type: 'assistant_thinking', modelId: 'gpt-test', text: 'mine', signature: `aiden:${JSON.stringify(own)}` },
+        { type: 'assistant_thinking', modelId: 'gpt-test', text: 'other instance', signature: `seed:${JSON.stringify(foreign)}` },
+        { type: 'assistant_thinking', modelId: 'gpt-test', text: 'codex', signature: `codex:${JSON.stringify(foreign)}` },
+        { type: 'assistant_thinking', modelId: 'gpt-test', text: 'untagged', signature: JSON.stringify(foreign) },
+      ],
+    }),
+    undefined,
+    'aiden:',
+  )
+  expect(body.input.filter((item) => 'type' in item && item.type === 'reasoning')).toEqual([own])
 })
 
 test('OpenAI Chat Completions request body maps text, tools, tool replay, service tier, and reasoning effort', () => {
