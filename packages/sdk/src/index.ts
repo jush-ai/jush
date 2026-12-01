@@ -79,6 +79,9 @@ export type { SideQuestionAsk, SideQuestions } from './side-questions'
 // defines from the core's own; a name the SDK gives a class of its own,
 // such as `Conversations`, is the SDK's.
 export type * from '@jush-agent/protocol'
+// The schema of a transcript block, with which a program checks the
+// history it converted before it creates a conversation with it.
+export { blockSchema } from '@jush-agent/protocol'
 export {
   definePlugin,
   leaf,

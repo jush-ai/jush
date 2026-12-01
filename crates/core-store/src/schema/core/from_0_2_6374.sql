@@ -602,6 +602,16 @@ CREATE TABLE conversation_fork_operations (
   CHECK ((block_id IS NULL) != (before_turn IS NULL))
 ) STRICT;
 
+-- Each creation of a conversation with a history that is under way: its id
+-- is kept while the history is stored in the conversation's database, until
+-- the conversation's record publishes it
+-- (`crates/core/src/conversation/earlier_history.rs`). A row without a
+-- record at a start is a creation a crash cut short, which the start
+-- discards with its database.
+CREATE TABLE conversation_history_creations (
+  id TEXT PRIMARY KEY COLLATE NOCASE
+) STRICT;
+
 CREATE TABLE providers (
   id                   TEXT PRIMARY KEY,
   provider_type        TEXT NOT NULL,
