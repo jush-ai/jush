@@ -1,5 +1,11 @@
 # @demicodes/shell
 
+## 0.26.1
+
+### Patch Changes
+
+- @demicodes/utils@0.26.1
+
 ## 0.26.0
 
 ### Patch Changes
