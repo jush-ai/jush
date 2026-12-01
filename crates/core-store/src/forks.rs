@@ -141,7 +141,9 @@ impl CoreStore {
                 let same = existing.same_attempt(&operation.source, &operation.end);
                 return Ok(same.then_some(existing));
             }
-            if conversation_by_id(&transaction, &operation.id)?.is_some() {
+            if conversation_by_id(&transaction, &operation.id)?.is_some()
+                || super::conversation_index::reserved(&transaction, &operation.id)?
+            {
                 return Ok(None);
             }
             let (block, turn) = match &operation.end {

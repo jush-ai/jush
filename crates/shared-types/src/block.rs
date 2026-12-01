@@ -130,6 +130,11 @@ impl Block {
         on_block!(self, block => block.created_at)
     }
 
+    /// The model selection current when the block was written.
+    pub fn model(&self) -> &ModelSelection {
+        on_block!(self, block => &block.model)
+    }
+
     /// The entries of the vendor's own record of the session kept on the
     /// block; none for a block the model receives nothing of.
     pub fn entries(&self) -> &[Entry] {

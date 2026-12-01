@@ -43,6 +43,7 @@ import {
   type Accounts,
   type BatchItem,
   type BatchResult,
+  type Block,
   type ChangeDevice,
   type ClientContent,
   type ConversationDetail,
@@ -77,7 +78,7 @@ import { projects, workspaces, type Projects, type Workspaces } from './organize
 import { servePlugin, type Plugin } from './plugin'
 import { portForwards, type PortForwards } from './port-forwards'
 import type { Process } from './process'
-import { CoreRoutes, query, segment } from './routes'
+import { CoreRoutes, JsonLines, query, segment } from './routes'
 import {
   corePlugins,
   credentials,
@@ -428,7 +429,14 @@ function processConnection(process: Process, path: string): ConnectionHost {
 }
 
 /** What a new conversation is created with: the web API's; without an id, a new one, and without a workspace, the core's first. */
-export type ConversationOptions = Partial<CreateConversation>
+export type ConversationOptions = Partial<CreateConversation> & {
+  /**
+   * The history its main agent starts with, as it had it before: transcript
+   * blocks in the form `history.block` answers, oldest first, sent as they
+   * are read. The agent reads them as its own earlier history.
+   */
+  history?: Iterable<Block> | AsyncIterable<Block>
+}
 
 export class Conversations {
   /** Each conversation the program drives, one for each id. */
@@ -438,12 +446,14 @@ export class Conversations {
 
   /** Creates a conversation; its workspace is the core's first unless named. */
   async create(options: ConversationOptions = {}): Promise<Conversation> {
-    const workspaceId = options.workspaceId ?? this.state().workspaces?.[0]?.id
+    const { history, ...fields } = options
+    const workspaceId = fields.workspaceId ?? this.state().workspaces?.[0]?.id
     if (workspaceId === undefined) {
       throw new Error('The core has no workspace to create the conversation in')
     }
-    const body: CreateConversation = { ...options, id: options.id ?? randomUUID(), workspaceId }
-    const created = await this.routes.json('POST', '/conversations', createdConversationSchema, body)
+    const body: CreateConversation = { ...fields, id: fields.id ?? randomUUID(), workspaceId }
+    const sent = history === undefined ? body : new JsonLines(withHistory(body, history))
+    const created = await this.routes.json('POST', '/conversations', createdConversationSchema, sent)
     return this.open(created.conversation.id)
   }
 
@@ -487,6 +497,12 @@ export class Conversations {
     }
     this.opened.clear()
   }
+}
+
+/** The lines of a creation with a history: the request, then each block, as it is read. */
+async function* withHistory(request: CreateConversation, history: Iterable<Block> | AsyncIterable<Block>): AsyncGenerator<unknown> {
+  yield request
+  yield* history
 }
 
 /** A sign-in to a subscription, which finishes as its user confirms it; its stages are the product state's `logins`. */

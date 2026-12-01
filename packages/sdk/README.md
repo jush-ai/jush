@@ -524,6 +524,70 @@ if (tester) {
 }
 ```
 
+### A conversation with the history it had before
+
+A program that moves its agents to Jush from elsewhere creates each
+conversation with the history its agent had there. `history` takes the main
+agent's transcript blocks, oldest first, in Jush's own form, the one
+`history.block` answers, and the agent reads them as its own earlier
+history from its first turn on. Converting another system's records into
+that form is the program's part.
+
+```ts
+const planning = await core.conversations.create({
+  id: 'release-planning',
+  title: 'Release planning',
+  model,
+  target,
+  systemPrompt,
+  commands,
+  history: readBlocks('/data/release-planning.ndjson'), // an array or an async iterable
+})
+```
+
+- The blocks are sent as they are read, and the core stores them in
+  batches, so a history of any length takes little memory on either side.
+- The conversation appears once its whole history is stored. A refused or
+  failed creation leaves nothing, nor does one a crash cut short, and
+  creating the same id again answers the conversation it made, its history
+  untouched, so an import that stopped runs again from its start. While
+  the history is stored, another creation of the id answers
+  `id_unavailable`.
+- Each block keeps its id, its time and its place. Jush works out the
+  request and the run each one belongs to; the values given are not read.
+- The model reads the history from its last compaction boundary or clear
+  on, as it reads its own; the blocks before it are there to read, search
+  and fork. A call of a tool the conversation's agent does not have, such
+  as another system's, reaches the model as text:
+  `[called fetch_page {"url":"https://example.com"}: …]`.
+- A medium a block holds, a message's image or a tool result's, is named
+  by the SHA-256 of its bytes, `{ type: 'ref', ref: sha256, mediaType }`:
+  put the bytes with `core.upload` within the day before the creation,
+  which an upload keeps them for. A file a message carries,
+  `{ type: 'attachment', id: 'a7', ... }`, is the conversation's attachment
+  `a7`, and the numbers the history names are not given again.
+- The history ran elsewhere: it adds nothing to `core.usage.report` or
+  `core.commands.history`.
+
+`blockSchema`, which the SDK exports, checks a block's form before it is
+sent, the first of the reasons below: `blockSchema.safeParse(block)`. The
+core checks the others, which a block alone does not tell.
+
+A block Jush does not take refuses the creation with `invalid_body`,
+naming its place in the history and why:
+
+- a field Jush's form does not have, or a value it does not take, such as
+  text with an unpaired UTF-16 surrogate, which `text.toWellFormed()`
+  replaces;
+- an id another block has;
+- a tool call, a vendor's step or a picture's copy still under way: end
+  it, such as a call as an `error`;
+- a medium whose bytes the core does not hold;
+- a number past `Number.MAX_SAFE_INTEGER`, such as a command's;
+- a thinking block in a page's light form, `textLength` in place of its
+  text: read it whole with `history.block`;
+- two files under one attachment number.
+
 ## Schedules
 
 A schedule wakes its conversation with a message: at set times, when a

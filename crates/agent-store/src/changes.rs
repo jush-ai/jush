@@ -155,9 +155,50 @@ pub fn request_of(before: &[Block], block: &Block) -> Option<BlockId> {
 /// It lists blocks stored before their runs were, which knew no sender's
 /// place: each message among them stays a step of its run.
 pub fn set_runs(blocks: &mut [Block]) {
-    for index in 0..blocks.len() {
-        let run = run_of(&blocks[..index], &blocks[index], true);
-        blocks[index].set_run(run);
+    let mut placing = Placing::default();
+    for block in blocks {
+        placing.place_run(block, true);
+    }
+}
+
+/// Where each block of a transcript stands, given one at a time, oldest
+/// first, as storing them one by one would place them: the request and the
+/// run it belongs to. It keeps what the next block needs of those before
+/// it, as [`request_of`] and [`run_of`] read it there, so a history of any
+/// length is placed without holding it.
+#[derive(Debug, Default)]
+pub struct Placing {
+    /// The request of the block before.
+    request: Option<BlockId>,
+    /// The run a step joins: the last step's, unless a block that ends a
+    /// run came after it.
+    run: Option<BlockId>,
+}
+
+impl Placing {
+    /// Gives `block`, the next one, its request and its run; for an agent's
+    /// message, `sender_below` says whether its sender is below the node, as
+    /// [`run_of`] takes it.
+    pub fn place(&mut self, block: &mut Block, sender_below: bool) {
+        let request = match block {
+            Block::User(_) => Some(block.id().clone()),
+            _ => self.request.clone(),
+        };
+        block.set_request(request.clone());
+        self.request = request;
+        self.place_run(block, sender_below);
+    }
+
+    /// Gives `block`, the next one, its run.
+    fn place_run(&mut self, block: &mut Block, sender_below: bool) {
+        let run = (place(block, sender_below) == Place::Step)
+            .then(|| self.run.clone().unwrap_or_else(|| block.id().clone()));
+        block.set_run(run);
+        match place(block, block.run().is_some()) {
+            Place::Passes => {}
+            Place::Ends => self.run = None,
+            Place::Step => self.run = Some(block.run().unwrap_or(block.id()).clone()),
+        }
     }
 }
 

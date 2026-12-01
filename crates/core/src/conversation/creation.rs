@@ -13,8 +13,13 @@
 //! Its directory is selected as a move's is, in the transaction that creates
 //! it, which makes the directory's project when there is none, by the
 //! directory's name on its device (`crates/core-store/src/selection.rs`).
+//!
+//! A creation may bring the history the conversation's agent had before,
+//! which is stored before the record publishes the conversation
+//! (`earlier_history.rs`).
 
 use jush_core_store::conversation_index::{ConversationStart, Creation};
+use jush_core_store::projects::ProjectRecord;
 use jush_core_device_access::transition::ChangeRefusal;
 use jush_core_sync::Part;
 use jush_web_api_protocol::conversations::{
@@ -22,20 +27,26 @@ use jush_web_api_protocol::conversations::{
 };
 use jush_web_api_protocol::ids::ConversationId;
 
+use super::earlier_history::HistoryBatches;
 use crate::Core;
 
 impl Core {
-    /// Creates the conversation as the request says, then admits the first
-    /// message it carries, if any, in the session the creation opens
-    /// (`admit_first_message`). The conversation exists whatever the message's
-    /// answer is, and one that already existed takes the message as a repeated
-    /// request would: once.
+    /// Creates the conversation as the request says, with the history
+    /// `history` brings when one does, then admits the first message it
+    /// carries, if any, in the session the creation opens
+    /// (`admit_first_message`), after that history. The conversation exists
+    /// whatever the message's answer is, and one that already existed takes
+    /// the message as a repeated request would: once.
     pub async fn create_conversation_sending(
         &self,
         mut request: CreateConversation,
+        history: Option<HistoryBatches>,
     ) -> Result<(Creation, Option<FirstMessageAnswer>), ChangeRefusal> {
         let first_message = request.first_message.take();
-        let creation = self.create_conversation(request).await?;
+        let creation = match history {
+            Some(history) => self.create_with_history(request, history).await?,
+            None => self.create_conversation(request).await?,
+        };
         let answer = match (&creation, first_message) {
             (Creation::Created(record) | Creation::Existing(record), Some(message)) => {
                 Some(self.this().admit_first_message(&record.id, message).await)
@@ -70,11 +81,40 @@ impl Core {
         id: ConversationId,
         mut start: ConversationStart,
     ) -> Result<Creation, ChangeRefusal> {
-        let store = self.store();
         // Its directory is the one its device names (§ Resolve a target).
         start.target = self.device_core().resolved_destination(start.target).await?;
-        let (created, made) = store.create_conversation_selecting(id, start)
-            .await?;
+        self.insert_started(id, start).await
+    }
+
+    /// What the request `request` starts a conversation with, checked, its
+    /// target resolved, for [`insert_started`](Self::insert_started).
+    pub(super) async fn resolved_start(
+        &self,
+        request: CreateConversation,
+    ) -> Result<ConversationStart, ChangeRefusal> {
+        let mut start = self.conversation_start(request).await?;
+        start.target = self.device_core().resolved_destination(start.target).await?;
+        Ok(start)
+    }
+
+    /// Creates the user's conversation `id` with `start`, its target
+    /// resolved.
+    async fn insert_started(
+        &self,
+        id: ConversationId,
+        start: ConversationStart,
+    ) -> Result<Creation, ChangeRefusal> {
+        let created = self.store().create_conversation_selecting(id, start).await?;
+        self.announce_creation(created)
+    }
+
+    /// Answers a creation as the store made it, and shows a conversation it
+    /// created on the user's pages, with the project its directory made, if
+    /// it made one.
+    pub(super) fn announce_creation(
+        &self,
+        (created, made): (Creation, Option<ProjectRecord>),
+    ) -> Result<Creation, ChangeRefusal> {
         if made.is_some() {
             self.mark(Part::Projects);
         }

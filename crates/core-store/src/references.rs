@@ -77,7 +77,8 @@ impl CoreStore {
                     "SELECT id FROM conversations
                      UNION SELECT f.id FROM conversation_fork_operations f
                        LEFT JOIN conversations c ON c.id = f.id
-                       WHERE c.id IS NULL",
+                       WHERE c.id IS NULL
+                     UNION SELECT id FROM conversation_history_creations",
                 )?;
                 let mut rows = databases.query([])?;
                 while let Some(row) = rows.next()? {

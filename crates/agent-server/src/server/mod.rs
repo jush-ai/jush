@@ -25,7 +25,9 @@ use jush_agent_session::{
     AgentMessageError, Continuation, ForkError, ForkSeed, IdleCompactionDue, ModelSwitch, SessionConfig, fork_seed,
 };
 use jush_agent_store::media::HeldMedia;
-use jush_agent_store::{AgentTreeStore, NodeRecord, Placement, SideOf, StoreError};
+use jush_agent_store::{
+    AgentTreeStore, CheckpointState, CheckpointUpdate, NodeRecord, Placement, SideOf, StoreError,
+};
 use jush_conversation_lane_protocol::{AgentEntry, CacheChart, Version};
 use jush_agent_tools::{
     CALL_WINDOW_MS, ContextSources, DeviceResolver, ProfileModel, ShellEnvironmentFactory,
@@ -36,7 +38,7 @@ use jush_agent_transcript::{CutError, ForkEnd, IdSource};
 use jush_provider_common::{Ahead, ProviderRuntime};
 use jush_device_interface::{CommandSet, RegisterError};
 use jush_shared_gates::KeyedSerialGate;
-use jush_shared_types::{AgentMessage, Attribution, Block, BlockId, Clock, ModelSelection, NodeId, SessionPhase, TurnId, UserContentBlock};
+use jush_shared_types::{AgentMessage, Attribution, Block, BlockId, Clock, ModelSelection, NodeId, TurnId, UserContentBlock};
 use futures_util::future::{LocalBoxFuture, join_all};
 use tokio_util::task::TaskTracker;
 
@@ -838,26 +840,19 @@ impl<H: DeviceResolver> AgentServer<H> {
         self.tree(root).ok_or(AskError::NotOpen)?.delete_side(side).await
     }
 
-    /// Stores a Fork's seed as the first checkpoint of the new root
-    /// `destination`, in one create commit; opening the conversation assembles
-    /// its runtime.
+    /// Stores `seed` as the first checkpoint of the new root `destination`,
+    /// in one create commit: a Fork's, or the history a conversation was
+    /// created with (`crates/core/src/conversation/earlier_history.rs`).
+    /// Opening the conversation assembles its runtime.
     ///
     /// A seed that is not idle, or holds waiting work or edit receipts, is
     /// refused.
-    pub async fn initialize_fork(
+    pub async fn initialize_root(
         &self,
         destination: &NodeId,
         seed: ForkSeed,
     ) -> Result<(), ForkError> {
-        let state = &seed.checkpoint.state;
-        let fresh = state.phase == SessionPhase::Idle
-            && state.queue.is_empty()
-            && state.agent_inputs.is_empty()
-            && state.reports.is_empty()
-            && state.next_turn_reports.is_empty()
-            && state.watches.is_empty()
-            && state.edits.is_empty();
-        if !fresh {
+        if !seed.checkpoint.state.is_fresh() {
             return Err(ForkError::InvalidSeed);
         }
         let record = NodeRecord::root(destination.clone(), self.deps.clock.now());
@@ -865,6 +860,37 @@ impl<H: DeviceResolver> AgentServer<H> {
         // the conversation whose tree holds its rows.
         let source = seed.prefix.as_ref().map(|prefix| prefix.node.clone());
         seed.create(&*(self.deps.stores)(destination), record, source.as_ref())
+            .await
+            .map_err(fork_store)
+    }
+
+    /// Appends `blocks` at `start`, the end of its transcript, to the root
+    /// `destination` [`initialize_root`](Self::initialize_root) stored, its
+    /// state then `state`: the next batch of the history a conversation was
+    /// created with. No session holds the root, since no record publishes
+    /// its conversation yet; a state that is not fresh is refused, as a
+    /// seed's is.
+    pub async fn extend_root(
+        &self,
+        destination: &NodeId,
+        start: usize,
+        blocks: Vec<Block>,
+        state: CheckpointState,
+    ) -> Result<(), ForkError> {
+        if !state.is_fresh() {
+            return Err(ForkError::InvalidSeed);
+        }
+        let block_count = start + blocks.len();
+        let update = CheckpointUpdate {
+            state,
+            changed_blocks: (start..).zip(blocks).collect(),
+            block_count,
+            moved_from: Some(start),
+            version: false,
+        };
+        (self.deps.stores)(destination)
+            .session_store(destination)
+            .save(update)
             .await
             .map_err(fork_store)
     }

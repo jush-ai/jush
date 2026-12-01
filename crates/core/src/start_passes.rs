@@ -13,16 +13,21 @@ use jush_core_store::store::CoreStore;
 use jush_web_api_protocol::ids::UserId;
 
 use crate::Core;
+use crate::conversation::earlier_history::discard_history_creations;
 use crate::conversation::recover_forks;
 use crate::pool::Shards;
 
 /// Takes up what an earlier run left in the stores `cores`, before their
-/// cores serve. Only the forks' recovery fails it: a pass that fails after it
-/// is logged, the work it missed waits for the next run, and the rest go on.
+/// cores serve. Only the forks' recovery and the discard of the creations
+/// with a history fail it: a pass that fails after them is logged, the work
+/// it missed waits for the next run, and the rest go on.
 pub async fn take_up(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(), StorageError> {
     // Fork destinations whose root committed before their publication are
     // published before the cores serve.
     recover_forks(cores).await?;
+    // A creation with a history a crash cut short is discarded: its history
+    // came only in part, and its program creates it again.
+    discard_history_creations(cores).await?;
     // Each deletion an earlier run left pending is finished. A failure does
     // not stop the start: the next run finishes it, and no request finds
     // its conversation meanwhile.

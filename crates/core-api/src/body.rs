@@ -1,9 +1,11 @@
-//! Request bodies read whole.
+//! Request bodies read whole, or a line at a time.
 //!
 //! - A body over its limit is refused with 413 `too_large` before more than
 //!   that is read, and before any of it when its declared length is over.
 //! - A JSON body is at most 1 MiB and must match its request type exactly.
 //! - A page's WebSocket message is at most 1 MiB too.
+//! - A body read a line at a time ([`Lines`]) has no limit; each line has
+//!   one, since a line is held whole until it is read.
 //! - A body of which nothing arrives for a minute answers 408
 //!   `transfer_stalled`, and the request ends there.
 
@@ -58,7 +60,7 @@ impl<S: Send + Sync> FromRequest<S> for JsonValueBody {
     }
 }
 
-fn too_large() -> ApiError {
+pub(crate) fn too_large() -> ApiError {
     ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::TooLarge,
@@ -171,8 +173,100 @@ fn stall_bounded(body: Body, stalled: Arc<AtomicBool>) -> Body {
 }
 
 /// `bytes` as `T`, checked by its rules.
-fn decode<T: DeserializeOwned + Validate<Context = ()>>(bytes: &[u8]) -> Result<T, ApiError> {
+pub(crate) fn decode<T: DeserializeOwned + Validate<Context = ()>>(bytes: &[u8]) -> Result<T, ApiError> {
     decode_worded(bytes, problems)
+}
+
+/// A body read a line at a time, each line at most `limit` bytes without its
+/// line feed, as newline-delimited JSON is; a line feed at the end is not a
+/// line after it.
+pub struct Lines {
+    chunks: axum::body::BodyDataStream,
+    /// The bytes received and not yet given as lines, from `start`.
+    held: Vec<u8>,
+    start: usize,
+    /// Where the search for the next line feed goes on, so no byte is
+    /// searched twice.
+    searched: usize,
+    limit: usize,
+    ended: bool,
+}
+
+/// Why a [`Lines`] body gave no next line.
+#[derive(Debug, thiserror::Error)]
+pub enum LinesError {
+    #[error("A line of the request body is over its {0}-byte limit")]
+    TooLong(usize),
+    #[error("Nothing of the request body arrived for a minute")]
+    Stalled,
+    #[error("The request body broke off: {0}")]
+    Broken(String),
+}
+
+/// A body read a line at a time answers as one read whole does: 413
+/// `too_large` for a line over its limit, 408 `transfer_stalled` for a
+/// stall.
+impl From<LinesError> for ApiError {
+    fn from(error: LinesError) -> Self {
+        match error {
+            LinesError::TooLong(limit) => {
+                ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge, error.to_string())
+                    .with_param("limitBytes", limit)
+            }
+            LinesError::Stalled => {
+                ApiError::new(StatusCode::REQUEST_TIMEOUT, ErrorCode::TransferStalled, error.to_string())
+            }
+            LinesError::Broken(_) => ApiError::invalid_body(error.to_string()),
+        }
+    }
+}
+
+impl Lines {
+    pub fn new(request: Request, limit: usize) -> Self {
+        Self {
+            chunks: request.into_body().into_data_stream(),
+            held: Vec::new(),
+            start: 0,
+            searched: 0,
+            limit,
+            ended: false,
+        }
+    }
+
+    /// The next line, none once the body ended.
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, LinesError> {
+        loop {
+            if let Some(offset) = self.held[self.searched..].iter().position(|byte| *byte == b'\n') {
+                let end = self.searched + offset;
+                if end - self.start > self.limit {
+                    return Err(LinesError::TooLong(self.limit));
+                }
+                let line = self.held[self.start..end].to_vec();
+                self.start = end + 1;
+                self.searched = self.start;
+                return Ok(Some(line));
+            }
+            self.searched = self.held.len();
+            if self.held.len() - self.start > self.limit {
+                return Err(LinesError::TooLong(self.limit));
+            }
+            if self.ended {
+                let rest = self.held.split_off(self.start);
+                self.searched = self.start;
+                return Ok((!rest.is_empty()).then_some(rest));
+            }
+            // What was given goes before more arrives, once per chunk.
+            self.held.drain(..self.start);
+            self.searched -= self.start;
+            self.start = 0;
+            match tokio::time::timeout(TRANSFER_IDLE, self.chunks.next()).await {
+                Ok(Some(Ok(chunk))) => self.held.extend_from_slice(&chunk),
+                Ok(Some(Err(error))) => return Err(LinesError::Broken(error.to_string())),
+                Ok(None) => self.ended = true,
+                Err(_) => return Err(LinesError::Stalled),
+            }
+        }
+    }
 }
 
 /// A body whose broken rules are refused in words for the user, which the

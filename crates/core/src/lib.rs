@@ -210,10 +210,9 @@ pub struct Core {
     /// ends them before the agent shuts down, so no tree opens and no frame
     /// reaches one after.
     tree_openers: TaskTracker,
-    /// The pages' synchronization channels being served, which the close
-    /// ends first, so no page is sent what the steps after it change.
-    /// Fork requests, one at a time per destination id in lowercase.
-    forks: KeyedSerialGate<String>,
+    /// The creations that store a root before its record publishes it, a
+    /// Fork's and one with a history, one at a time per id in lowercase.
+    seeded_creations: KeyedSerialGate<String>,
     /// The forks and deletions of the user's conversations, one at a time:
     /// a fork holds it from reading its source until its plugins learn of
     /// it, and a deletion from its records' end until its plugins learn of
@@ -400,7 +399,7 @@ impl Core {
             titles,
             suggested_replies,
             tree_openers: TaskTracker::new(),
-            forks: KeyedSerialGate::new(),
+            seeded_creations: KeyedSerialGate::new(),
             lifecycle: SerialGate::new(),
             workspace_deletions: SerialGate::new(),
             idle_watches: ConversationWatches::default(),
@@ -570,8 +569,8 @@ impl Core {
         &self.tree_openers
     }
 
-    pub fn forks(&self) -> &KeyedSerialGate<String> {
-        &self.forks
+    pub fn seeded_creations(&self) -> &KeyedSerialGate<String> {
+        &self.seeded_creations
     }
 
     pub(crate) fn lifecycle(&self) -> &SerialGate {

@@ -49,7 +49,7 @@ use jush_provider_common::{
 };
 use jush_provider_openai_api::{OpenAiConfig, OpenAiProvider};
 use jush_shared_types::{
-    Block, Clock, ContextUsage, Labels, Model, ModelSelection, ModelWire, NodeId, SessionPhase, SystemClock,
+    Block, Clock, ContextUsage, Labels, Model, ModelSelection, ModelWire, NodeId, SystemClock,
     TokenUsage, ToolResultContentBlock, TurnId, UserContentBlock, WireApi,
 };
 use futures_util::{StreamExt as _, future::LocalBoxFuture};
@@ -496,7 +496,7 @@ impl Conversation {
         let store = MemoryTreeStore::new();
         let block_count = fixture.blocks.len();
         let initial = CheckpointUpdate {
-            state: idle_state(model),
+            state: CheckpointState::idle(model),
             changed_blocks: fixture.blocks.into_iter().enumerate().collect(),
             block_count,
             moved_from: None,
@@ -617,13 +617,13 @@ impl Conversation {
             prefix: None,
             checkpoint: Checkpoint {
                 start: 0,
-                state: idle_state(self.model.clone()),
+                state: CheckpointState::idle(self.model.clone()),
                 transcript: self.blocks(),
                 versions: Default::default(),
             },
         };
         self.server
-            .initialize_fork(&copy, seed)
+            .initialize_root(&copy, seed)
             .await
             .expect("an idle copy is stored");
         let mut client = open_client(&self.server, &copy).await;
@@ -745,22 +745,6 @@ async fn open_client(
         .next_until(|frame| matches!(frame, ServerFrame::RequestOutput { .. }))
         .await;
     client
-}
-
-/// An idle session's state with `model`, with nothing waiting.
-fn idle_state(model: ModelSelection) -> CheckpointState {
-    CheckpointState {
-        phase: SessionPhase::Idle,
-        queue: Vec::new(),
-        agent_inputs: Vec::new(),
-        reports: Vec::new(),
-        next_turn_reports: Vec::new(),
-        watches: Vec::new(),
-        model,
-        edits: Vec::new(),
-        account: None,
-        turn_speed: None,
-    }
 }
 
 fn blocks_of(server: &AgentServer<NoDevices>, root: &NodeId) -> Vec<Block> {

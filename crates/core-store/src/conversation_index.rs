@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use jush_shared_types::{ModelSelection, Timestamp, WorkflowChoice};
 use jush_web_api_protocol::conversations::{ConversationTarget, ModelChoice};
 use jush_web_api_protocol::ids::{BrowserProfileName, ConversationId, DeviceId, ProjectId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::StorageError;
@@ -407,70 +407,9 @@ impl CoreStore {
     ) -> Result<(Creation, Option<ProjectRecord>), StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
-            // A Fork's destination, and a conversation whose deletion is
-            // not finished, keep their ids.
-            let reserved = transaction
-                .query_row(
-                    "SELECT 1 FROM conversation_fork_operations WHERE id = ?1
-                     UNION ALL SELECT 1 FROM conversation_deletions WHERE id = ?1",
-                    [id.as_str()],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if reserved {
-                return Ok((Creation::Unavailable, None));
-            }
-            if let Some(record) = conversation_by_id(&transaction, &id)? {
-                return Ok((Creation::Existing(record), None));
-            }
-            if !super::workspaces::owns(&transaction, &start.workspace)? {
-                return Ok((Creation::Unselectable(Unselectable::WorkspaceNotFound), None));
-            }
-            let Selected { selection, made } =
-                match select(&transaction, &start.workspace, &id, &start.target, now)? {
-                    Ok(selected) => selected,
-                    Err(reason) => return Ok((Creation::Unselectable(reason), None)),
-                };
-            // Before it exists, a conversation's Workflow menu lists its
-            // directory's workflows, so in a linked worktree its choice is
-            // the worktree's file.
-            let workflow = match (&selection, &start.workflow) {
-                (Selection::Project { worktree: Some(_), .. }, WorkflowChoice::Workflow { id, worktree: false }) => {
-                    WorkflowChoice::Workflow { id: id.clone(), worktree: true }
-                }
-                (_, workflow) => workflow.clone(),
-            };
-            let inserted = insert_conversation(
-                &transaction,
-                &NewConversation {
-                    id: &id,
-                    workspace: &start.workspace,
-                    title: start.title.as_deref(),
-                    pinned: start.pinned,
-                    target: &selection,
-                    model: start.model.as_ref(),
-                    workflow: &workflow,
-                    browser_profile: start.browser_profile.as_ref(),
-                    system_prompt: start.system_prompt.as_deref(),
-                    commands: start.commands.as_deref(),
-                    plugin_versions: &start.plugin_versions,
-                    context_version: 0,
-                    at: now,
-                },
-            )?;
-            let record =
-                conversation_by_id(&transaction, &id)?.ok_or_else(|| StorageError::Corrupt {
-                    table: "conversations",
-                    column: "id",
-                    reason: "a conversation just created or found is missing".into(),
-                })?;
+            let created = create_in(&transaction, &id, &start, now)?;
             transaction.commit()?;
-            Ok(if inserted == 1 {
-                (Creation::Created(record), made)
-            } else {
-                (Creation::Existing(record), None)
-            })
+            Ok(created)
         })
         .await
     }
@@ -880,6 +819,83 @@ impl CoreStore {
         })
         .await
     }
+}
+
+/// Creates the conversation `id` with `start` in `transaction`, the
+/// caller's, which commits it: or answers the one of that id that exists, or
+/// why it creates none, an id another keeps or a directory it cannot select.
+pub(crate) fn create_in(
+    transaction: &Transaction<'_>,
+    id: &ConversationId,
+    start: &ConversationStart,
+    now: Timestamp,
+) -> Result<(Creation, Option<ProjectRecord>), StorageError> {
+    if reserved(transaction, id)? {
+        return Ok((Creation::Unavailable, None));
+    }
+    if let Some(record) = conversation_by_id(transaction, id)? {
+        return Ok((Creation::Existing(record), None));
+    }
+    if !super::workspaces::owns(transaction, &start.workspace)? {
+        return Ok((Creation::Unselectable(Unselectable::WorkspaceNotFound), None));
+    }
+    let Selected { selection, made } = match select(transaction, &start.workspace, id, &start.target, now)? {
+        Ok(selected) => selected,
+        Err(reason) => return Ok((Creation::Unselectable(reason), None)),
+    };
+    // Before it exists, a conversation's Workflow menu lists its
+    // directory's workflows, so in a linked worktree its choice is
+    // the worktree's file.
+    let workflow = match (&selection, &start.workflow) {
+        (Selection::Project { worktree: Some(_), .. }, WorkflowChoice::Workflow { id, worktree: false }) => {
+            WorkflowChoice::Workflow { id: id.clone(), worktree: true }
+        }
+        (_, workflow) => workflow.clone(),
+    };
+    let inserted = insert_conversation(
+        transaction,
+        &NewConversation {
+            id,
+            workspace: &start.workspace,
+            title: start.title.as_deref(),
+            pinned: start.pinned,
+            target: &selection,
+            model: start.model.as_ref(),
+            workflow: &workflow,
+            browser_profile: start.browser_profile.as_ref(),
+            system_prompt: start.system_prompt.as_deref(),
+            commands: start.commands.as_deref(),
+            plugin_versions: &start.plugin_versions,
+            context_version: 0,
+            at: now,
+        },
+    )?;
+    let record = conversation_by_id(transaction, id)?.ok_or_else(|| StorageError::Corrupt {
+        table: "conversations",
+        column: "id",
+        reason: "a conversation just created or found is missing".into(),
+    })?;
+    Ok(if inserted == 1 {
+        (Creation::Created(record), made)
+    } else {
+        (Creation::Existing(record), None)
+    })
+}
+
+/// Whether a Fork's destination, a creation with a history under way, or a
+/// conversation whose deletion is not finished keeps `id`, which no other
+/// creation then takes.
+pub(crate) fn reserved(connection: &Connection, id: &ConversationId) -> Result<bool, StorageError> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM conversation_fork_operations WHERE id = ?1
+             UNION ALL SELECT 1 FROM conversation_history_creations WHERE id = ?1
+             UNION ALL SELECT 1 FROM conversation_deletions WHERE id = ?1",
+            [id.as_str()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// Moves the conversation's read revision forward to `revision`, never back.

@@ -14,9 +14,14 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
+use jush_core::conversation::earlier_history::{HistoryBatches, HistoryPart};
+use jush_shared_types::Block;
+use jush_web_api_protocol::attachments::ATTACHMENT_MAX_BYTES;
+use tokio::sync::mpsc;
 use jush_core_store::conversation_index::{ConversationRecord, Creation};
 use jush_core_store::{conversation_attachments::{self, AttachmentNumber}};
 use jush_core_store::tree;
@@ -33,7 +38,7 @@ use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 
 use crate::api::Api;
-use crate::body::JsonBody;
+use crate::body::{JSON_BODY_LIMIT, JsonBody, Lines, too_large};
 use crate::connection::Opened;
 use crate::error::ApiError;
 use crate::caller::{CallerOf, Principal};
@@ -103,17 +108,62 @@ pub(crate) async fn list(
 ///
 /// A part of the request that is refused answers its own status and code, and
 /// nothing is created. Both successes answer the conversation.
+///
+/// With `content-type: application/x-ndjson` the body is the request on its
+/// first line and the history the conversation starts with after it, one
+/// transcript block a line, oldest first
+/// (`crates/core/src/conversation/earlier_history.rs`). A block refused
+/// answers 400 `invalid_body` naming its place in the history, and creates
+/// nothing; the caller's conversation of that id answers 200 with its
+/// history untouched, and another creation of the id while the history is
+/// stored 409 `id_unavailable`. The request's line is a JSON body's size at
+/// most; a line over its limit answers 413 `too_large`, and a body that
+/// stalls 408 `transfer_stalled`.
 pub(crate) async fn create(
     State(state): State<Api>,
     Principal(user): Principal,
-    JsonBody(request): JsonBody<CreateConversation>,
+    body: Request,
 ) -> Result<(StatusCode, Json<CreatedConversation>), ApiError> {
-    let (creation, first_message) = state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move { core.create_conversation_sending(request).await })
-        .await?
-        .map_err(attached_devices::refused)?;
+    let shard = state.shards.of(&user);
+    let creating = |request: CreateConversation, history: Option<HistoryBatches>| {
+        shard.call(move |core, _| async move { core.create_conversation_sending(request, history).await })
+    };
+    let (creation, first_message) = if carries_lines(&body) {
+        let mut lines = Lines::new(body, HISTORY_LINE_LIMIT);
+        let first = lines
+            .next()
+            .await?
+            .ok_or_else(|| ApiError::invalid_body("The body holds no conversation"))?;
+        // The request itself is a JSON body's size at most.
+        if first.len() > JSON_BODY_LIMIT {
+            return Err(too_large());
+        }
+        let request: CreateConversation = crate::body::decode(&first)?;
+        // One batch waits while the core saves the one before it, so a
+        // history is held about two batches at a time.
+        let (sender, history) = mpsc::channel(1);
+        let creation = creating(request, Some(history));
+        let sending = send_history(lines, sender);
+        tokio::pin!(creation, sending);
+        // A creation that answers first, such as for an id that has a
+        // conversation, answers at once, and the rest of the body is not read.
+        let mut sent = None;
+        let created = loop {
+            tokio::select! {
+                created = &mut creation => break created,
+                outcome = &mut sending, if sent.is_none() => sent = Some(outcome),
+            }
+        };
+        // A body that broke off is why its creation stopped.
+        if let Some(Err(error)) = sent {
+            return Err(error);
+        }
+        created
+    } else {
+        let JsonBody(request) = JsonBody::<CreateConversation>::from_request(body, &()).await?;
+        creating(request, None).await
+    }?
+    .map_err(attached_devices::refused)?;
     let (status, record) = match creation {
         Creation::Created(record) => (StatusCode::CREATED, record),
         Creation::Existing(record) => (StatusCode::OK, record),
@@ -135,6 +185,65 @@ pub(crate) async fn create(
         })
         .await??;
     Ok((status, Json(CreatedConversation { conversation, metadata, first_message })))
+}
+
+/// The most a line of a history holds, a block's JSON. A line is held whole
+/// until it is read; a block names its media and holds none of their bytes,
+/// so none comes near the largest file Jush takes.
+const HISTORY_LINE_LIMIT: usize = ATTACHMENT_MAX_BYTES;
+
+/// About how much of a history one save writes. A batch is held until it is
+/// saved, so a history of any length takes about this much at a time, while
+/// the saves of a long one stay few.
+const HISTORY_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// Whether `request`'s body is newline-delimited JSON: a creation with its
+/// history.
+fn carries_lines(request: &Request) -> bool {
+    request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/x-ndjson"))
+}
+
+/// Reads the blocks of a history a line at a time and hands them to the
+/// creation in batches of about [`HISTORY_BATCH_BYTES`], then its end; it
+/// stops once the creation no longer listens, as after it refused a block.
+/// A line that is no block is the creation's to refuse; a body that breaks
+/// off sends no end, so the creation stops, and answers why.
+async fn send_history(
+    mut lines: Lines,
+    sender: mpsc::Sender<Result<HistoryPart, String>>,
+) -> Result<(), ApiError> {
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    let mut position = 0;
+    while let Some(line) = lines.next().await? {
+        position += 1;
+        match serde_json::from_slice::<Block>(&line) {
+            Ok(block) => {
+                bytes += line.len();
+                batch.push(block);
+            }
+            Err(error) => {
+                let _ = sender.send(Err(format!("Block {position} of the history: {error}"))).await;
+                return Ok(());
+            }
+        }
+        if bytes >= HISTORY_BATCH_BYTES {
+            if sender.send(Ok(HistoryPart::Blocks(std::mem::take(&mut batch)))).await.is_err() {
+                return Ok(());
+            }
+            bytes = 0;
+        }
+    }
+    if !batch.is_empty() && sender.send(Ok(HistoryPart::Blocks(batch))).await.is_err() {
+        return Ok(());
+    }
+    let _ = sender.send(Ok(HistoryPart::Ended)).await;
+    Ok(())
 }
 
 /// `GET /conversations/:id/attachments/:attachment/file`: whether the file the

@@ -655,6 +655,37 @@ pub struct CheckpointState {
     pub turn_speed: Option<TurnSpeed>,
 }
 
+impl CheckpointState {
+    /// The state of a node that starts idle, inferring with `model`, with
+    /// nothing waiting and nothing it took yet.
+    pub fn idle(model: ModelSelection) -> Self {
+        Self {
+            phase: SessionPhase::Idle,
+            queue: Vec::new(),
+            agent_inputs: Vec::new(),
+            reports: Vec::new(),
+            next_turn_reports: Vec::new(),
+            watches: Vec::new(),
+            model,
+            edits: Vec::new(),
+            account: None,
+            turn_speed: None,
+        }
+    }
+
+    /// Whether the node is idle with nothing waiting and no edit receipt, as
+    /// a node a seed starts is.
+    pub fn is_fresh(&self) -> bool {
+        self.phase == SessionPhase::Idle
+            && self.queue.is_empty()
+            && self.agent_inputs.is_empty()
+            && self.reports.is_empty()
+            && self.next_turn_reports.is_empty()
+            && self.watches.is_empty()
+            && self.edits.is_empty()
+    }
+}
+
 /// A command a `shell` call left running, and how it wakes the node
 /// (`crates/agent-session/src/reports.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]

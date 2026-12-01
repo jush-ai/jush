@@ -95,6 +95,7 @@ pub mod deletions;
 pub mod devices;
 pub mod drafts;
 pub mod forks;
+pub mod history_creations;
 pub mod device_workflows;
 pub mod idle_compactions;
 pub mod instructions;
