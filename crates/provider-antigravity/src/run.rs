@@ -52,17 +52,22 @@ pub(crate) struct AgyRuntime {
     placement: Rc<dyn Placement>,
     /// The process kept from the last run.
     slot: ProcessSlot<Live>,
-    /// The directory the last process closed between turns left.
+    /// Where the session the last process closed between turns left is kept.
     parking: Parking,
 }
 
 impl AgyRuntime {
     pub(crate) fn new(shared: Arc<Shared>, placement: Rc<dyn Placement>) -> Self {
+        let parking = Parking::new(
+            placement.left(),
+            shared.entry.clone(),
+            shared.auth.account().ok().map(str::to_owned),
+        );
         Self {
             shared,
             placement,
             slot: ProcessSlot::default(),
-            parking: Parking::default(),
+            parking,
         }
     }
 }

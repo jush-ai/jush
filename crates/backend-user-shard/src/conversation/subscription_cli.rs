@@ -65,7 +65,7 @@ use jush_device_interface::{
 };
 use jush_provider_subscription_cli::{
     AccountMachine, AccountWork, Cli, CliReleases, CliSite, CliStart, CliStarter, CliSystem, CliWork,
-    ConfigDir, IdleProcesses, Placed, Placement, ReleaseError, StartError, StartStage, StartSteps,
+    ConfigDir, IdleProcesses, LeftSessions, Placed, Placement, ReleaseError, StartError, StartStage, StartSteps,
     Tail, WorkLease, close_process,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
@@ -181,6 +181,9 @@ pub struct SubscriptionsMachine {
     master: Arc<tokio::sync::OnceCell<UserId>>,
     /// The machine's idle processes, of every user's runtimes.
     idle: Arc<IdleProcesses>,
+    /// What the machine's processes left for the next runtime of their
+    /// session, of every user's runtimes.
+    left: Arc<LeftSessions>,
 }
 
 impl SubscriptionsMachine {
@@ -190,6 +193,7 @@ impl SubscriptionsMachine {
             control,
             master: Arc::default(),
             idle: Arc::default(),
+            left: Arc::default(),
         }
     }
 
@@ -426,6 +430,10 @@ impl Placement for CrossPlacement {
     fn idle(&self) -> Arc<IdleProcesses> {
         self.machine.idle.clone()
     }
+
+    fn left(&self) -> Arc<LeftSessions> {
+        self.machine.left.clone()
+    }
 }
 
 /// The placement of a shard that has no Subscriptions machine to reach, as in
@@ -448,6 +456,11 @@ impl Placement for Unplaced {
 
     fn idle(&self) -> Arc<IdleProcesses> {
         // Nothing starts, so nothing is idle.
+        Arc::default()
+    }
+
+    fn left(&self) -> Arc<LeftSessions> {
+        // Nothing starts, so nothing is left.
         Arc::default()
     }
 }
@@ -1186,6 +1199,11 @@ impl Placement for MachinePlacement {
 
     fn idle(&self) -> Arc<IdleProcesses> {
         // A sign-in or a probe is never kept, nor prepared ahead.
+        Arc::default()
+    }
+
+    fn left(&self) -> Arc<LeftSessions> {
+        // A sign-in or a probe leaves no session.
         Arc::default()
     }
 }

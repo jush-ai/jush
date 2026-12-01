@@ -54,6 +54,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Cli;
 use crate::idle::IdleProcesses;
+use crate::left::LeftSessions;
 
 /// Where a new CLI process runs on the machine the placement chose.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +213,11 @@ pub trait Placement {
     /// The idle processes of the placement's machine, which every placement
     /// of that machine shares, of every CLI.
     fn idle(&self) -> Arc<IdleProcesses>;
+
+    /// What the processes of the placement's machine left for the next
+    /// runtime of their session, which every placement of that machine
+    /// shares.
+    fn left(&self) -> Arc<LeftSessions>;
 }
 
 /// A started CLI process and its own directory, with how long each step of
