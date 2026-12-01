@@ -12,8 +12,9 @@
 //!   chooses, and [`AccountMachine`] reaches it for account work
 //!   (`placement.rs`).
 //! - [`IdleProcesses`] holds the idle processes of the machine, of every CLI
-//!   (`idle.rs`), and [`probe`] runs a process of an account that answers
-//!   one question (`probe.rs`).
+//!   (`idle.rs`), [`LeftSessions`] what its processes left for the next
+//!   runtime of their session (`left.rs`), and [`probe`] runs a process of an
+//!   account that answers one question (`probe.rs`).
 //! - [`CliKit`] signs an account in through its CLI's own login, the same
 //!   for every CLI but in what [`CliLogin`] says (`login.rs`), and
 //!   [`HeldProcess`] holds a process a provider started (`process.rs`).
@@ -25,6 +26,7 @@
 //! only a sign-in's process, which a [`CliLogin`] describes.
 
 mod idle;
+mod left;
 mod login;
 mod placement;
 mod probe;
@@ -40,6 +42,7 @@ use std::time::Duration;
 pub use idle::{
     Closing, IDLE_FOR, Idle, IdleProcesses, Kept, KeptProcess, ProcessSlot, Seat, log_unused,
 };
+pub use left::{LeftKey, LeftSessions};
 pub use login::{CliKit, CliLogin};
 pub use probe::{PROBE_LIMIT, Probed, Question, Unanswered, probe};
 pub use process::{HeldProcess, Tail, exit_message};

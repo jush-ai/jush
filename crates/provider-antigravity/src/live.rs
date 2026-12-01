@@ -14,12 +14,14 @@
 //!   agent and ends, the provider writes the history into the session's
 //!   database, and the turn's process loads it.
 //!
-//! A process closed between turns, as the machine closes an idle one, ends,
-//! and `agy` writes its write-ahead log into its database; the provider reads
-//! that database before the directory goes, and the runtime keeps it, the
-//! last one, until a process started from it opens or the runtime goes. The
-//! machine is up when its process closes, and a directory lasts no longer
-//! than its process, as before.
+//! A process closed between turns, as the machine closes an idle one or its
+//! runtime goes, ends, and `agy` writes its write-ahead log into its database;
+//! the provider reads that database before the directory goes and keeps it,
+//! the session's last, with the machine, by the session ([`Parking`]), until a
+//! process of the session opens. So the runtime that replaces the session's
+//! goes on from it too: a subagent's runtime goes when its turn ends, and the
+//! next turn opens one of its own. The machine is up when its process closes,
+//! and a directory lasts no longer than its process, as before.
 //!
 //! `agy` never answers from a summary of its own: a history at or over the
 //! limit at which it compacts by itself is refused as too long, which the
@@ -57,9 +59,7 @@
 //! only between turns, so a steer that comes with a result is answered by a
 //! new process, whose history holds the result.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -72,12 +72,12 @@ use jush_device_interface::{Process, ProcessEnd};
 use jush_provider_common::openai_request::reasoning_effort;
 use jush_provider_common::quota::ProbeAsk;
 use jush_provider_common::{
-    ErrorCode, InferenceItem, InferenceRequest, Medium, OpaqueStep, ProviderFailure, ResultPart, ToolCall,
-    UserPart, encode_body,
+    ErrorCode, InferenceItem, InferenceRequest, Medium, OpaqueStep, PromptCache, ProviderFailure, ResultPart,
+    ToolCall, UserPart, encode_body,
 };
 use jush_provider_subscription_cli::{
-    CliStarter, CliWork, ConfigDir, HeldProcess, KeptProcess, Placed, Placement, Unanswered, exit_message,
-    tool_result,
+    CliStarter, CliWork, ConfigDir, HeldProcess, KeptProcess, LeftKey, LeftSessions, Placed, Placement,
+    Unanswered, exit_message, tool_result,
 };
 use jush_shared_types::{OpaqueStatus, OpaqueView, Timestamp, text_tokens};
 use serde_json::{Value, json};
@@ -151,15 +151,17 @@ pub(crate) struct Live {
     /// The tokens of a `usage_update` that came before the model said
     /// anything, which the run checks for a compaction.
     unanswered_usage: Option<u64>,
-    /// Where the session's directory goes when the process is closed.
-    parking: Parking,
+    /// The text of the latest turn, every run's since its prompt.
+    answer: String,
+    /// Where the session the process leaves when it closes between turns is
+    /// kept; none for a request that is no session's, such as a title's.
+    parking: Option<Parking>,
     /// How far the session's transcript was read.
     transcript: Transcript,
 }
 
 /// The session a process closed between turns left: its database, which
 /// holds the session as the process ended it, and what the process held.
-#[derive(Clone)]
 pub(crate) struct Parked {
     session: String,
     database: Bytes,
@@ -167,21 +169,98 @@ pub(crate) struct Parked {
     steps: u64,
     system_prompt: String,
     sent: Vec<Vec<UserPart>>,
+    /// The text the session's last turn answered with.
+    answer: String,
 }
 
-/// A runtime's kept session, the last one its processes left.
-pub(crate) type Parking = Rc<RefCell<Option<Parked>>>;
+/// How long the machine keeps the session a closed process left, for the
+/// next runtime of its session.
+///
+/// The session is worth loading for Google's cache of its prefix: a
+/// conversation's request read its history from the cache 2.7 hours after
+/// the request before, and another did not 2.9 hours after (measured).
+const KEEP_LEFT: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// Where a runtime keeps the session its last process left between turns:
+/// with the machine, by the entry, the account and the session.
+///
+/// A copy of the session, such as a compaction's, keeps its own there too,
+/// in the session's place. That session never continues what the session
+/// sends next, so the next process makes a new one and lets it go.
+#[derive(Clone)]
+pub(crate) struct Parking {
+    left: Arc<LeftSessions>,
+    entry: String,
+    account: Option<String>,
+}
+
+impl Parking {
+    pub(crate) fn new(left: Arc<LeftSessions>, entry: String, account: Option<String>) -> Self {
+        Self { left, entry, account }
+    }
+
+    /// The session `node`'s processes left, if any.
+    fn get(&self, node: &str) -> Option<Arc<Parked>> {
+        self.left.get::<Parked>(&self.key(node))
+    }
+
+    /// Keeps `parked` for the next process of the session `node`.
+    fn put(&self, node: &str, parked: Parked) {
+        self.left.put(self.key(node), parked, KEEP_LEFT);
+    }
+
+    /// Lets what the session `node`'s processes left go.
+    fn remove(&self, node: &str) {
+        self.left.remove(&self.key(node));
+    }
+
+    fn key(&self, node: &str) -> LeftKey {
+        LeftKey {
+            entry: self.entry.clone(),
+            account: self.account.clone(),
+            node: node.to_owned(),
+        }
+    }
+}
 
 impl Parked {
-    /// Whether `request`, whose input starts at `input`, goes on from the
-    /// session: the same system prompt, and its history holds the user
-    /// messages the process received and none after them.
-    fn continues(&self, request: &InferenceRequest, input: usize) -> bool {
-        let history: Vec<&Vec<UserPart>> = user_messages(&request.items[..input]).collect();
-        self.system_prompt == request.system_prompt
-            && history.len() == self.sent.len()
-            && history.iter().zip(&self.sent).all(|(message, sent)| *message == sent)
+    /// What keeps `request`, whose input starts at `input`, from going on
+    /// from the session, if anything: it goes on with the same system prompt,
+    /// a history that holds the user messages the process received and none
+    /// after them, and ends with the answer its last turn gave. A history that
+    /// switched to another version of an answer holds the same messages, and
+    /// another answer.
+    fn differs(&self, request: &InferenceRequest, input: usize) -> Option<&'static str> {
+        let history = &request.items[..input];
+        let messages: Vec<&Vec<UserPart>> = user_messages(history).collect();
+        if self.system_prompt != request.system_prompt {
+            Some("system_prompt")
+        } else if messages.len() != self.sent.len()
+            || messages.iter().zip(&self.sent).any(|(message, sent)| *message != sent)
+        {
+            Some("messages")
+        } else if last_answer(history) != self.answer {
+            Some("answer")
+        } else {
+            None
+        }
     }
+}
+
+/// The text of the last turn `items` hold: their text after the last user
+/// message or steer.
+fn last_answer(items: &[InferenceItem]) -> String {
+    let start = items
+        .iter()
+        .rposition(|item| matches!(item, InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. }))
+        .map_or(0, |last| last + 1);
+    items[start..]
+        .iter()
+        .filter_map(|item| match item {
+            InferenceItem::AssistantText { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// How far a session's transcript was read: the bytes read, and the last step
@@ -283,21 +362,36 @@ impl Live {
     ) -> Result<Self, ProviderFailure> {
         let work = shared.auth.work().await.map_err(|failure| failure.failure())?;
         let input = input_start(&request.items).ok_or_else(no_input)?;
-        // A start given up leaves the session kept; one that failed after
-        // taking it lets it go, so that the next writes the history instead.
-        let parked = (input > 0)
-            .then(|| parking.borrow().clone())
-            .flatten()
-            .filter(|parked| parked.continues(request, input));
+        // A request that is no session's, such as a title's, shares its
+        // session's id: it neither takes what the session left nor leaves
+        // anything in its place.
+        let parking = matches!(request.prompt_cache, PromptCache::Session { .. }).then_some(parking);
+        let left = parking.filter(|_| input > 0).and_then(|parking| parking.get(&request.session_id));
+        let differs = left.as_ref().and_then(|left| left.differs(request, input));
+        let parked = left.filter(|_| differs.is_none());
         let resumes = parked.is_some();
+        if input > 0 && parking.is_some() {
+            let source = if resumes { "left" } else { "written" };
+            tracing::info!(
+                event = "antigravity.session_opened",
+                node = %request.session_id,
+                source,
+                differs,
+                "a process opened its session's history: the database the last one left, or one written from the transcript"
+            );
+        }
         let session = match parked {
-            Some(parked) => Some((parked.session, parked.database, parked.steps)),
+            Some(parked) => Some((parked.session.clone(), parked.database.clone(), parked.steps)),
             None if input == 0 => None,
             None => Some(make_session(shared, placement, work.clone(), request, input).await?),
         };
-        let started = Self::open(shared, placement, request, parking, work, input, session).await;
-        if started.is_ok() || resumes {
-            parking.borrow_mut().take();
+        let started = Self::open(shared, placement, request, parking.cloned(), work, input, session).await;
+        // A start given up leaves the session kept; one that failed after
+        // taking it lets it go, so that the next writes the history instead.
+        if let Some(parking) = parking
+            && (started.is_ok() || resumes)
+        {
+            parking.remove(&request.session_id);
         }
         started
     }
@@ -309,7 +403,7 @@ impl Live {
         shared: &Arc<Shared>,
         placement: &dyn Placement,
         request: &InferenceRequest,
-        parking: &Parking,
+        parking: Option<Parking>,
         work: CliWork,
         input: usize,
         session: Option<(String, Bytes, u64)>,
@@ -366,7 +460,8 @@ impl Live {
             settled: false,
             answering: false,
             unanswered_usage: None,
-            parking: parking.clone(),
+            answer: String::new(),
+            parking,
             transcript: Transcript {
                 first,
                 ..Transcript::default()
@@ -488,26 +583,31 @@ impl Live {
         self.steps.clear();
         self.turn = None;
         self.settled = false;
+        self.answer.clear();
         Ok(())
     }
 
     /// What the process does next for the run.
     pub(crate) async fn next(&mut self, shared: &Arc<Shared>, cancel: &CancellationToken) -> Next {
-        if let Some(next) = self.after.take() {
-            return next;
-        }
-        match self.event(shared, cancel).await {
-            Next::Text(text) => Next::Text(text),
-            // `agy` words a failure as the turn's last piece of text, so one
-            // held when anything else follows was the model's.
-            next => match self.warning.take() {
-                Some(held) => {
-                    self.after = Some(next);
-                    Next::Text(held)
-                }
-                None => next,
+        let next = match self.after.take() {
+            Some(next) => next,
+            None => match self.event(shared, cancel).await {
+                Next::Text(text) => Next::Text(text),
+                // `agy` words a failure as the turn's last piece of text, so
+                // one held when anything else follows was the model's.
+                next => match self.warning.take() {
+                    Some(held) => {
+                        self.after = Some(next);
+                        Next::Text(held)
+                    }
+                    None => next,
+                },
             },
+        };
+        if let Next::Text(text) = &next {
+            self.answer.push_str(text);
         }
+        next
     }
 
     /// The next event of the process for the run.
@@ -755,27 +855,29 @@ impl Live {
     }
 
     /// Closes the process, SIGTERM first, and waits for its end. A process
-    /// between turns leaves its directory to its runtime, for the next
-    /// process to load the session from.
+    /// of a session between turns leaves the session's database with the
+    /// machine, for the next process to load the session from.
     pub(crate) async fn close(mut self) {
         let between_turns = self.settled && self.held_call.is_none() && self.prompting.is_none();
-        if !between_turns {
+        let Some(parking) = self.parking.take().filter(|_| between_turns) else {
             self.held.close().await;
             return;
-        }
+        };
         // The directory goes once its database was read.
         let Some(dir) = self.held.close_keeping_dir().await else {
             return;
         };
         match left_database(&*dir, &self.session).await {
             Ok((database, steps)) => {
-                *self.parking.borrow_mut() = Some(Parked {
+                let parked = Parked {
                     session: self.session,
                     database,
                     steps,
                     system_prompt: self.system_prompt,
                     sent: self.sent,
-                });
+                    answer: self.answer,
+                };
+                parking.put(&self.node, parked);
             }
             Err(error) => {
                 tracing::warn!(event = "antigravity.left_session_unread", node = %self.node, %error, "the session a closed process left was not read; the next process writes its history");
