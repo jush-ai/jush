@@ -24,6 +24,76 @@ export class JushError extends Error {
 export const PROCESS_ORIGIN = 'http://jush-core'
 
 /**
+ * A body of newline-delimited JSON, one value a line, read from `values`
+ * as the route reads the body, so a body of any length is never held
+ * whole.
+ */
+export class JsonLines {
+  constructor(readonly values: AsyncIterable<unknown>) {}
+
+  /**
+   * The lines' bytes: the lines `values` gives at once go together, up to
+   * about `CHUNK_CHARS`, and a line goes within `FLUSH_MS` however slowly
+   * the next one comes.
+   */
+  stream(): ReadableStream<Uint8Array> {
+    const values = this.values[Symbol.asyncIterator]()
+    const encoder = new TextEncoder()
+    // The value asked for and not yet taken, which the next pull waits for.
+    let pending: Promise<IteratorResult<unknown>> | null = null
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        let chunk = ''
+        // Set once the chunk holds a line, which it then goes by.
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let flush: Promise<null> | undefined
+        try {
+          while (chunk.length < CHUNK_CHARS) {
+            pending ??= values.next()
+            const next = flush === undefined ? await pending : await Promise.race([pending, flush])
+            if (next === null) {
+              break
+            }
+            pending = null
+            if (next.done === true) {
+              if (chunk !== '') {
+                controller.enqueue(encoder.encode(chunk))
+              }
+              controller.close()
+              return
+            }
+            chunk += `${JSON.stringify(next.value)}\n`
+            flush ??= new Promise((resolve) => {
+              timer = setTimeout(() => resolve(null), FLUSH_MS)
+            })
+          }
+        } finally {
+          clearTimeout(timer)
+        }
+        controller.enqueue(encoder.encode(chunk))
+      },
+      async cancel() {
+        await values.return?.()
+      },
+    })
+  }
+}
+
+/**
+ * About how many characters of lines one chunk of a `JsonLines` body
+ * holds: a chunk is a write of the connection, and lines a source gives at
+ * once go in few of them.
+ */
+const CHUNK_CHARS = 1 << 20
+
+/**
+ * How long a line of a `JsonLines` body waits for the next before it goes:
+ * a source that gives lines slowly still sends each soon, far within the
+ * minute the core waits for a body's next bytes.
+ */
+const FLUSH_MS = 200
+
+/**
  * `path` below `base`, such as `/conversations` of `/jush/api/conversations`
  * below `/jush/api`; `path` itself when it is not below it, as
  * `/jush/apiary` is not.
@@ -65,7 +135,10 @@ export class CoreRoutes {
       ? {}
       : body instanceof Blob
         ? { body, headers: { 'content-type': body.type || 'application/octet-stream', 'content-length': String(body.size) } }
-        : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }
+        : body instanceof JsonLines
+          // A streamed body goes as it is read, which `fetch` takes as half duplex.
+          ? { body: body.stream(), headers: { 'content-type': 'application/x-ndjson' }, duplex: 'half' } as RequestInit
+          : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }
     const response = await this.process.fetch(new Request(PROCESS_ORIGIN + this.path(path), {
       method,
       ...sent,

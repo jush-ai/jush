@@ -113,7 +113,7 @@ impl Core {
     ) -> Result<Forked, ForkRefusal> {
         // Ids compare without case, so one destination takes one turn.
         let _turn = self
-            .forks()
+            .seeded_creations()
             .acquire(destination.as_str().to_ascii_lowercase())
             .await;
         let _lifecycle = self.lifecycle().acquire().await;
@@ -293,7 +293,7 @@ impl Core {
         }
         self.fork_reaches_plugins(&source.id, &destination).await?;
         self.agent()
-            .initialize_fork(&root_of(&destination), seed)
+            .initialize_root(&root_of(&destination), seed)
             .await
             .map_err(refused)?;
         let (record, made) = store.publish_fork(destination).await?;

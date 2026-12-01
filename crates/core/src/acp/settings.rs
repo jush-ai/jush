@@ -170,25 +170,28 @@ impl Core {
             _ => draft.workflow.clone(),
         };
         let (creation, answer) = self
-            .create_conversation_sending(CreateConversation {
-                id: conversation.clone(),
-                workspace_id: draft.workspace.clone(),
-                title: None,
-                pinned: None,
-                model: Some(ModelChoice {
-                    provider_id: settings.provider_id,
-                    model_id: settings.model_id,
-                }),
-                thinking_effort: settings.thinking_effort,
-                service_tier_id: settings.service_tier_id.map(Some),
-                target: Some(draft.target.clone()),
-                workflow: Some(workflow),
-                browser_profile: None,
-                system_prompt: None,
-                commands: None,
-                plugin_versions: BTreeMap::new(),
-                first_message: Some(message),
-            })
+            .create_conversation_sending(
+                CreateConversation {
+                    id: conversation.clone(),
+                    workspace_id: draft.workspace.clone(),
+                    title: None,
+                    pinned: None,
+                    model: Some(ModelChoice {
+                        provider_id: settings.provider_id,
+                        model_id: settings.model_id,
+                    }),
+                    thinking_effort: settings.thinking_effort,
+                    service_tier_id: settings.service_tier_id.map(Some),
+                    target: Some(draft.target.clone()),
+                    workflow: Some(workflow),
+                    browser_profile: None,
+                    system_prompt: None,
+                    commands: None,
+                    plugin_versions: BTreeMap::new(),
+                    first_message: Some(message),
+                },
+                None,
+            )
             .await
             .map_err(|refusal| invalid(refusal.to_string()))?;
         match creation {

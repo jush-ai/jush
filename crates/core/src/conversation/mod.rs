@@ -21,6 +21,7 @@ pub mod cost;
 mod cost_report;
 mod creation;
 mod deletion;
+pub mod earlier_history;
 mod ended_output;
 mod attachment_facts;
 mod failure_facts;
