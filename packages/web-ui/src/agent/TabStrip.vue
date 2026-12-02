@@ -636,7 +636,7 @@ function onKeydown(event: KeyboardEvent): void {
   tabs[next]?.focus()
 }
 
-/** A full tab's width, `TabItem`'s cap, by which Chrome scales a drag's hysteresis. */
+/** A full tab's width, an untagged `TabItem`'s cap, by which Chrome scales a drag's hysteresis. */
 const FULL_TAB_PX = 160
 
 /**

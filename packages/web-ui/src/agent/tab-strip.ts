@@ -21,9 +21,6 @@ export const iconTabsKey: InjectionKey<true> = Symbol('icon-tabs')
  */
 export const TAB_MIN_PX = 88
 
-/** The most a tab is wide, `TabItem`'s cap (`--spacing(40)`). */
-export const TAB_MAX_PX = 160
-
 export const TAB_TRANSITION = 'tabs'
 
 /**
@@ -679,10 +676,11 @@ function frozenWidths(
 
 /**
  * Whether closing `tab` would widen the tabs that stay: the strip has
- * narrowed one below what it fits, cutting its title short of its full width
- * (`TAB_MAX_PX`), or they are at their least width in a strip that
- * `overflows`; and the tab is not the last, whose close Chrome lets the others
- * grow into. It only reads the tabs, so a motion under way runs on.
+ * narrowed one below what it fits, cutting its title short of the cap its
+ * mark and title have (`data-tab-head`), or they are at their least width in
+ * a strip that `overflows`; and the tab is not the last, whose close Chrome
+ * lets the others grow into. It only reads the tabs, so a motion under way
+ * runs on.
  */
 export function closeWouldWiden(strip: HTMLElement, tab: HTMLElement, overflows: boolean): boolean {
   const tabs = [...strip.children].filter(
@@ -695,9 +693,10 @@ export function closeWouldWiden(strip: HTMLElement, tab: HTMLElement, overflows:
     return true
   }
   return tabs.some((child) => {
+    const head = child.querySelector<HTMLElement>('[data-tab-head]')
     const title = child.querySelector<HTMLElement>('[data-tab-title]')
-    return child !== tab && !enterWidths.has(child) && title !== null
-      && child.getBoundingClientRect().width < TAB_MAX_PX - 0.5
+    return child !== tab && !enterWidths.has(child) && head !== null && title !== null
+      && head.getBoundingClientRect().width < parseFloat(getComputedStyle(head).maxWidth) - 0.5
       && title.scrollWidth > title.clientWidth + 0.5
   })
 }
