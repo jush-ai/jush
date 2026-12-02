@@ -33,7 +33,8 @@ loads, which moves the reply below it. Never size the page by the viewport
 (`vh`, `h-screen`) unless it declares an aspect ratio.
 
 The frame is as wide as the reply, which follows the reader's window: from
-about 320px on a phone to 798px, the width the screenshots are drawn at. Lay
+about 320px on a phone to 734px in the conversation's column at its widest,
+the width the screenshots are drawn at, and wider in a window of its own. Lay
 the page out for any width in between, with no fixed width: what grows
 taller as it narrows grows the frame. What it draws fills that
 width: a chart sizes itself to its box, as the pages' Chart.js does, and an

@@ -15,11 +15,14 @@ use crate::store;
 
 const CREATE: &str = "jush widget create";
 
-/// The width a widget's page has in a reply, which its screenshots are drawn
-/// at: the reply's text, 800px (`packages/web-ui/src/agent/blocks/AssistantBlock.vue`),
-/// less the 1px line of the card the block draws around it on each side
+/// The width a widget's page has in a reply in the conversation's column at
+/// its widest, which its screenshots are drawn at: the column, at most 50rem, 800px
+/// (`packages/web-ui/src/agent/SessionSurface.vue`), less the reply's inset of
+/// 2rem on each side (`--agent-pad-x`,
+/// `packages/web-ui/src/styles/product-appearance.css`), less the 1px line of
+/// the card the block draws around it on each side
 /// (`crates/plugin-widget/page/src/WidgetBlock.vue`).
-const PAGE_WIDTH: u32 = 798;
+const PAGE_WIDTH: u32 = 734;
 
 /// How long a screenshot may take, a browser that starts for it included.
 const DRAW_TIMEOUT_MS: u64 = 60_000;
