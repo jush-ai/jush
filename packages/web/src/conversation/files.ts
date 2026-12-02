@@ -64,10 +64,11 @@ export const followDevice: FollowDevice = (deviceId, cameOnline) => {
 }
 
 /**
- * The files of a device the conversation reaches, as its attachment picker
- * lists them, with sizes and times: its primary device's on the
- * conversation's own watch, an attached device's on the conversation's watch
- * with each subscription naming the device.
+ * The files of a device the conversation reaches, listed with sizes and
+ * times as its attachment picker shows them, and read as a `device-file` tab
+ * shows them: its primary device's on the conversation's own watch, an
+ * attached device's on the conversation's watch with each subscription naming
+ * the device.
  */
 export function conversationDeviceSource(
   conversationId: string,
@@ -76,8 +77,11 @@ export function conversationDeviceSource(
 ): FileBrowserSource {
   const resources = useResources()
   const watcher = conversationWatch(conversationId)
+  const base = `/conversations/${encodeURIComponent(conversationId)}/devices/${encodeURIComponent(deviceId)}/fs`
   return fileSource({
-    directory: `/conversations/${encodeURIComponent(conversationId)}/devices/${encodeURIComponent(deviceId)}/fs`,
+    directory: base,
+    text: `${base}/file`,
+    raw: `${base}/raw`,
   }, resources.deviceById(deviceId), {
     details: true,
     watch: (files) => primary ? watcher.channel(deviceId, files) : watcher.attached(deviceId, files),

@@ -199,7 +199,7 @@ async fn answer(
             .call(move |shard, cancel| async move {
                 shard
                     .device_shard()
-                    .open_download(&conversation, request, &cancel)
+                    .open_download(&conversation, None, request, &cancel)
                     .await
             })
             .await??;

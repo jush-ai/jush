@@ -17,10 +17,9 @@ import { iconTabsKey } from './tab-strip'
  * Width:
  *
  * - The strip's tabs share its room equally. Each grows from nothing by the
- *   same amount (`basis-0 grow`) until it fits its content, up to 160px, and
- *   the room a shorter one leaves goes to the others. Every tab whose title is
- *   cut thus has the same width, and a longer title ends in an ellipsis instead
- *   of widening its tab.
+ *   same amount (`basis-0 grow`) until it fits its content, up to 160px and
+ *   its tag, and the room a shorter one leaves goes to the others. A longer
+ *   title ends in an ellipsis instead of widening its tab.
  * - In a crowded strip, tabs narrow, as Chrome's tabs do, down to their mark, a
  *   few characters of their title and their close slot (`--tab-min`). Only then
  *   does the strip scroll.
@@ -56,7 +55,11 @@ import { iconTabsKey } from './tab-strip'
  *   close: a click only selects it, and closing is in its menu.
  *
  * A tab of a device may carry the device's name as a tag after its title
- * (`windows/device-tags.ts`): the title is cut short before it, never the tag.
+ * (`windows/device-tags.ts`): the title is cut short before it, never the tag,
+ * and never runs on under it. While the strip has room, the tag widens its tab
+ * rather than taking the title's room, so a tagged title is cut where an
+ * untagged one is; a crowded strip gives every tab the same share, its tag
+ * included.
  *
  * In a window whose tabs narrow to their icons (`iconTabsKey`), a phone shows
  * each tab other than the selected one as its mark with its status dot, 44px
@@ -132,14 +135,24 @@ function onAuxclick(event: MouseEvent): void {
     <!--
       The tooltip covers the whole tab. The tab itself stays a plain element so
       the strip can transition it. Its cap is the tab's: the tab grows to its
-      content (`max-w-max`), which this holds to 160px and the view.
+      content (`max-w-max`), which this holds to the view, and the span inside
+      it holds the mark and the title to 160px with the close slot; the strip
+      reads that cap (`closeWouldWiden`).
     -->
     <Tooltip
       tag="span"
       :content="title"
       placement="bottom"
-      class="flex h-full min-w-0 max-w-[min(--spacing(40),var(--tab-room))] flex-1 items-center"
+      class="flex h-full min-w-0 max-w-(--tab-room) flex-1 items-center"
       :class="iconOnly ? 'phone:justify-center' : ''"
+    >
+    <span
+      data-tab-head
+      class="flex h-full min-w-0 flex-1 items-center"
+      :class="[
+        closable ? 'max-w-[calc(--spacing(40)_-_(var(--tab-h)_+_var(--spacing-hit-xs))/2)]' : 'max-w-40',
+        iconOnly ? 'phone:justify-center' : '',
+      ]"
     >
     <!--
       The strip finds the mark by its attribute, to cover one its edge cuts.
@@ -172,8 +185,9 @@ function onAuxclick(event: MouseEvent): void {
       <span
         data-tab-title
         class="block w-max truncate whitespace-nowrap"
-        :class="isActive || !closable ? 'max-w-full' : 'max-w-[calc(100%_+_var(--spacing-hit-xs))] group-hover:max-w-full phone:max-w-full'"
+        :class="isActive || !closable || tag ? 'max-w-full' : 'max-w-[calc(100%_+_var(--spacing-hit-xs))] group-hover:max-w-full phone:max-w-full'"
       >{{ title }}</span>
+    </span>
     </span>
     <Tag v-if="tag" class="mr-1 shrink-0" :class="iconOnly ? 'phone:sr-only' : ''">{{ tag }}</Tag>
     <!--

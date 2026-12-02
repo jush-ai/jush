@@ -146,12 +146,14 @@ pub struct OpenUpload {
 }
 
 impl dyn DeviceShard + '_ {
-    /// Admits a download of one file on the conversation's primary device, and
-    /// answers what the file's metadata decides: the part's bytes as a
-    /// stream, or an answer without them.
+    /// Admits a download of one file on the conversation's primary device, or
+    /// on the bound device `device` names, and answers what the file's
+    /// metadata decides: the part's bytes as a stream, or an answer without
+    /// them.
     pub async fn open_download(
         &self,
         id: &ConversationId,
+        device: Option<&DeviceId>,
         request: DownloadRequest,
         cancel: &CancellationToken,
     ) -> Result<Download, DeviceAccessError> {
@@ -161,7 +163,7 @@ impl dyn DeviceShard + '_ {
         // that closes the conversation's transfers never misses this one.
         let open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
         let waits = Waits::until_ended(cancel, &open.ended);
-        let admitted = self.admit_device(&record.id, None, waits).await?;
+        let admitted = self.admit_device(&record.id, device, waits).await?;
         bind_to(&open, &admitted)?;
         let request = request.from_home(&admitted.device);
         let device = &admitted.device.device;

@@ -211,20 +211,41 @@ enum TextRead {
 
 /// A file's text: UTF-8 without a NUL byte, up to the size an edit keeps, with
 /// its version as the ETag.
-///
-/// A request whose `If-None-Match` names the file's version answers 304, and
-/// its text never leaves the device (`crates/runner-device/src/files.rs`). A file
-/// that is binary or too large is an answer like any other, with its ETag and
-/// number.
 pub(super) async fn text(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     headers: HeaderMap,
     Path(id): Path<String>,
-    QueryParams(FileQuery { path }): QueryParams<FileQuery>,
+    QueryParams(query): QueryParams<FileQuery>,
 ) -> Result<Response, ApiError> {
-    let held = header(&headers, IF_NONE_MATCH).map(|held| held.trim().to_owned());
-    let (read, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
+    text_on(&state, &user.id, &id, None, &headers, query).await
+}
+
+/// A file's text on one of the conversation's attached devices.
+pub(super) async fn text_on_device(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    headers: HeaderMap,
+    Path((id, device)): Path<(String, String)>,
+    QueryParams(query): QueryParams<FileQuery>,
+) -> Result<Response, ApiError> {
+    text_on(&state, &user.id, &id, Some(&device), &headers, query).await
+}
+
+/// A request whose `If-None-Match` names the file's version answers 304, and
+/// its text never leaves the device (`crates/runner-device/src/files.rs`). A file
+/// that is binary or too large is an answer like any other, with its ETag and
+/// number.
+async fn text_on(
+    state: &AppState,
+    user: &UserId,
+    id: &str,
+    device: Option<&str>,
+    headers: &HeaderMap,
+    FileQuery { path }: FileQuery,
+) -> Result<Response, ApiError> {
+    let held = header(headers, IF_NONE_MATCH).map(|held| held.trim().to_owned());
+    let (read, read_at) = on_device(state, user, id, device, async move |device| {
         let path = device.path(path.as_str());
         let read = match held.as_deref() {
             Some(held) => device.device.read_pipe_unless(&path, TEXT_RANGE, held).await,
@@ -268,9 +289,6 @@ pub(super) async fn text(
     })
 }
 
-/// A file's bytes as a transfer (§ device operations): by range, under the
-/// headers that keep them inert, and cut short rather than ended when the
-/// transfer ends early.
 pub(super) async fn raw(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -280,7 +298,37 @@ pub(super) async fn raw(
     Path(id): Path<String>,
     QueryParams(query): QueryParams<RawFileQuery>,
 ) -> Result<Response, ApiError> {
-    let conversation = conversation_id(&id)?;
+    raw_on(&state, &user.id, &peer, method, &headers, &id, None, query).await
+}
+
+/// A file's bytes on one of the conversation's attached devices.
+pub(super) async fn raw_on_device(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    method: Method,
+    headers: HeaderMap,
+    Path((id, device)): Path<(String, String)>,
+    QueryParams(query): QueryParams<RawFileQuery>,
+) -> Result<Response, ApiError> {
+    raw_on(&state, &user.id, &peer, method, &headers, &id, Some(&device), query).await
+}
+
+/// A file's bytes as a transfer (§ device operations): by range, under the
+/// headers that keep them inert, and cut short rather than ended when the
+/// transfer ends early.
+async fn raw_on(
+    state: &AppState,
+    user: &UserId,
+    peer: &Peer,
+    method: Method,
+    headers: &HeaderMap,
+    id: &str,
+    device: Option<&str>,
+    query: RawFileQuery,
+) -> Result<Response, ApiError> {
+    let conversation = conversation_id(id)?;
+    let device = device_id(device)?;
     let path = query.path.as_str().to_owned();
     // The bytes of a version a request names can only be that version's.
     let versioned = query.version.is_some();
@@ -288,16 +336,16 @@ pub(super) async fn raw(
         path: DownloadPath::Named(path.clone()),
         version: query.version.map(|version| version.as_str().to_owned()),
         head: method == Method::HEAD,
-        range: header(&headers, RANGE),
-        if_none_match: header(&headers, IF_NONE_MATCH),
+        range: header(headers, RANGE),
+        if_none_match: header(headers, IF_NONE_MATCH),
     };
     let download = state
         .shards
-        .of(&user.id)
+        .of(user)
         .call(move |shard, cancel| async move {
             shard
                 .device_shard()
-                .open_download(&conversation, request, &cancel)
+                .open_download(&conversation, device.as_ref(), request, &cancel)
                 .await
         })
         .await??;
@@ -306,7 +354,7 @@ pub(super) async fn raw(
         query.download.0,
         file_name(&path).as_deref(),
     );
-    download_answer(download, &peer, versioned, content)
+    download_answer(download, peer, versioned, content)
 }
 
 /// What a read of a file's bytes answers, with the `content` headers that say
@@ -734,12 +782,7 @@ where
     F: AsyncFnOnce(&ConversationDevice) -> Result<T, ApiError> + Send + 'static,
 {
     let conversation = conversation_id(id)?;
-    let device = device
-        .map(|device| {
-            DeviceId::try_from(device)
-                .map_err(|_| ApiError::from(DeviceAccessError::from(Refusal::NotAttached)))
-        })
-        .transpose()?;
+    let device = device_id(device)?;
     state
         .shards
         .of(user)
@@ -750,6 +793,17 @@ where
                 .await?
         })
         .await?
+}
+
+/// The path's device id, when it names one; one that is not an id names no
+/// device the conversation has.
+fn device_id(device: Option<&str>) -> Result<Option<DeviceId>, ApiError> {
+    device
+        .map(|device| {
+            DeviceId::try_from(device)
+                .map_err(|_| ApiError::from(DeviceAccessError::from(Refusal::NotAttached)))
+        })
+        .transpose()
 }
 
 /// The path's conversation id; one that is not an id names no conversation.
