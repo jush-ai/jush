@@ -699,6 +699,8 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             "/conversations/{id}/devices/{device}/fs",
             get(files::list_on_device).post(files::make_directory_on_device),
         )
+        .route("/conversations/{id}/devices/{device}/fs/file", get(files::text_on_device))
+        .route("/conversations/{id}/devices/{device}/fs/raw", get(files::raw_on_device))
         .route("/conversations/{id}/changes", get(files::changes))
         .route("/conversations/{id}/changes/file", get(files::changed_file))
         .route("/conversations/{id}/changes/raw", get(files::committed))
