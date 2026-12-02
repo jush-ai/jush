@@ -95,8 +95,10 @@ pub struct Tree<H: DeviceResolver> {
     /// with one is not quiescent, as if the child were live already.
     starting: RefCell<HashMap<NodeId, usize>>,
     /// The closed children whose completion their parent has not accepted
-    /// yet: the tree works until it has, as the completion wakes the parent.
-    delivering: Cell<usize>,
+    /// yet, by parent: the tree works until it has, as the completion wakes
+    /// the parent, and a parent with one is not quiescent, as if the child
+    /// were live still.
+    delivering: RefCell<HashMap<NodeId, usize>>,
     /// The starts past the check of the live limit whose child is not yet
     /// in `children`, which that check, in this tree and in every other of
     /// the user's, counts as live.
@@ -589,7 +591,7 @@ impl<H: DeviceResolver> Tree<H> {
                 changes,
                 starts: KeyedSerialGate::new(),
                 starting: RefCell::new(HashMap::new()),
-                delivering: Cell::new(0),
+                delivering: RefCell::new(HashMap::new()),
                 admitted: Cell::new(0),
                 lifecycle: TaskTracker::new(),
                 admission,
@@ -834,7 +836,7 @@ impl<H: DeviceResolver> Tree<H> {
     /// Whether a child is live, starting, or closed with its completion on
     /// its way to its parent.
     fn children_work(&self) -> bool {
-        !self.children.borrow().is_empty() || !self.starting.borrow().is_empty() || self.delivering.get() > 0
+        !self.children.borrow().is_empty() || !self.starting.borrow().is_empty() || !self.delivering.borrow().is_empty()
     }
 
     /// Whether the conversation is running: the tree works, or a command that
@@ -866,7 +868,7 @@ impl<H: DeviceResolver> Tree<H> {
             || status.input
             || session.awaited_commands().iter().any(|command| self.live.has_ended(command))
             || !self.starting.borrow().is_empty()
-            || self.delivering.get() > 0
+            || !self.delivering.borrow().is_empty()
             || self
                 .children
                 .borrow()

@@ -51,6 +51,9 @@
 //! - A start runs in a task of the tree, so a creation command cancelled after
 //!   reaching the supervisor still creates its child. A start under way counts
 //!   as a live child of its owner, which therefore does not close under it.
+//! - A completion on its way counts as a live child of the parent it goes
+//!   to, so a parent that waits for its last child wakes to the notice of its
+//!   end, and does not close before it arrives.
 //! - An abort does not wait for the child's commands to end, because a command
 //!   turns stopped only on its runner's word, and a runner that is away, or a
 //!   job it cannot end, would hold the abort as long. The child closes at once,
@@ -1335,7 +1338,8 @@ impl<H: DeviceResolver> Tree<H> {
     ///
     /// - no action runs or waits;
     /// - no agent message or command report waits to be read;
-    /// - no child of its own is live;
+    /// - no child of its own is live, or closed with its completion on its
+    ///   way;
     /// - no command it started still runs, services aside.
     ///
     /// A turn it ended to wait for its commands or children is no end, and a
@@ -1354,7 +1358,8 @@ impl<H: DeviceResolver> Tree<H> {
                 && !status.input
                 && !status.awaited
                 && self.children_of(child.id()).is_empty()
-                && !self.starting.borrow().contains_key(child.id());
+                && !self.starting.borrow().contains_key(child.id())
+                && !self.delivering.borrow().contains_key(child.id());
             if !quiescent {
                 return Decision::Wait;
             }
@@ -1466,7 +1471,7 @@ impl<H: DeviceResolver> Tree<H> {
         self.keep_started_on_path(&record.id, session);
         // The child's completion is on its way from the step it leaves the
         // live children until its parent accepted it.
-        let _delivering = Delivering::start(self);
+        let _delivering = Delivering::start(self, &child.parent());
         self.children.borrow_mut().remove(&record.id);
         // In the step it leaves the directory: its entry shows it closed
         // from then on.
@@ -1970,21 +1975,37 @@ struct Starting<H: DeviceResolver> {
 }
 
 /// A closed child's completion on its way to its parent, which keeps the
-/// tree working (`Tree::is_running`) until it is dropped, the close done or
-/// cancelled.
-struct Delivering<'a, H: DeviceResolver>(&'a Tree<H>);
+/// tree working (`Tree::is_running`) and the parent from closing
+/// ([`Tree::decide`]) until it is dropped, the close done or cancelled. It
+/// ends with a change of the tree, so the parent's supervision looks again.
+struct Delivering<'a, H: DeviceResolver> {
+    tree: &'a Tree<H>,
+    parent: NodeId,
+}
 
 impl<'a, H: DeviceResolver> Delivering<'a, H> {
-    fn start(tree: &'a Tree<H>) -> Self {
-        tree.delivering.set(tree.delivering.get() + 1);
-        Self(tree)
+    fn start(tree: &'a Tree<H>, parent: &NodeId) -> Self {
+        *tree.delivering.borrow_mut().entry(parent.clone()).or_default() += 1;
+        Self {
+            tree,
+            parent: parent.clone(),
+        }
     }
 }
 
 impl<H: DeviceResolver> Drop for Delivering<'_, H> {
     fn drop(&mut self) {
-        self.0.delivering.set(self.0.delivering.get() - 1);
-        self.0.bump();
+        {
+            let mut delivering = self.tree.delivering.borrow_mut();
+            let count = delivering
+                .get_mut(&self.parent)
+                .expect("a completion on its way is counted");
+            *count -= 1;
+            if *count == 0 {
+                delivering.remove(&self.parent);
+            }
+        }
+        self.tree.bump();
     }
 }
 
