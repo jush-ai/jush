@@ -1,10 +1,12 @@
 <script lang="ts">
 /**
  * A widget in its reply: its page (`./WidgetFrame.vue`) in a card the block
- * draws, a line with round corners, as wide as the reply's text. The page draws no card of its own, so every
+ * draws, a line with round corners, as wide as the reply's text, under a
+ * row of the card's own with the widget's title, as a code block names its
+ * language above its code. The page draws no card of its own, so every
  * widget, a chart or a screen's mockup, stands apart from the reply's text
- * alike; the page fills the card and keeps its own room inside it, so what
- * is meant to reach the edges can.
+ * alike; the page fills the card below the row and keeps its own room
+ * inside it, so what is meant to reach the edges can.
  *
  * - The frame, inside the card's line, has the size the page declares
  *   (`jush-frame`) from the first moment: the reply's data brings each
@@ -23,15 +25,17 @@
  *   document its route could not serve, and so does a plugin turned off,
  *   while the block shows or before, in the room the widget had; turned on
  *   again, once the backend has it on, the widget shows again.
- * - Two buttons in the card's corner, always shown since the frame takes the
- *   pointer's hover from the card: Copy as Image puts a PNG of what the frame
- *   shows now on the clipboard (`WidgetFrame`'s `picture`), and Share, where
- *   the page can share (`share`), opens the share dialog for the widget
- *   under its page's title.
+ * - The row shows the title at its start and two buttons at its end, over
+ *   none of the page: Copy as Image puts a PNG of what the frame shows now
+ *   on the clipboard (`WidgetFrame`'s `picture`), and Share, where the page
+ *   can share (`share`), opens the share dialog for the widget under its
+ *   page's title. The row stays while the widget shows no page, without the
+ *   buttons, so nothing below it moves.
  * - `whole` draws the widget alone with no card, as a widget's share shows
  *   it: as wide as its box, as high as in a reply but at most the box's
- *   height, and centered in the box's height when it is lower, the corner's
- *   buttons on the frame's corner.
+ *   height, and centered in the box's height when it is lower, with no row:
+ *   the buttons stand on the frame's corner, always shown since the frame
+ *   takes the pointer's hover from the box.
  */
 
 /**
@@ -209,7 +213,32 @@ function shareWidget(): void {
   <!-- Whole, the frame shrinks to the box's height as a flex item may. -->
   <div :class="whole ? 'flex size-full flex-col justify-center' : 'contents'">
     <div class="relative overflow-hidden" :class="whole ? 'flex max-h-full min-h-0 flex-col' : 'rounded-xl border border-line'">
-      <div class="w-full" :class="whole ? 'min-h-0 shrink' : ''" :style="frameStyle">
+      <div
+        v-if="!whole || state === 'shown'"
+        :class="whole
+          ? 'absolute end-2 top-2 z-1 flex gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100'
+          : 'flex h-9 items-center gap-0.5 ps-3.5 pe-1.5'"
+      >
+        <span v-if="!whole" class="min-w-0 flex-1 truncate pe-2 text-xs text-fg-muted">{{ title }}</span>
+        <template v-if="state === 'shown'">
+          <IconButton
+            :icon="copied ? Check : Images"
+            size="sm"
+            variant="ghost"
+            :aria-label="t('block.copyAsImage')"
+            @click="copy"
+          />
+          <IconButton
+            v-if="share"
+            :icon="Share"
+            size="sm"
+            variant="ghost"
+            :aria-label="t('block.share')"
+            @click="shareWidget"
+          />
+        </template>
+      </div>
+      <div class="relative w-full" :class="whole ? 'min-h-0 shrink' : ''" :style="frameStyle">
         <WidgetFrame
           v-if="state === 'shown'"
           :id="id"
@@ -218,28 +247,8 @@ function shareWidget(): void {
           @height="onHeight"
           @unavailable="unavailable = true"
         />
+        <p v-if="note" class="absolute inset-0 m-0 flex items-center justify-center text-fg-muted">{{ note }}</p>
       </div>
-      <div
-        v-if="state === 'shown'"
-        class="absolute end-2 top-2 flex gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100"
-      >
-        <IconButton
-          :icon="copied ? Check : Images"
-          size="sm"
-          variant="ghost"
-          :aria-label="t('block.copyAsImage')"
-          @click="copy"
-        />
-        <IconButton
-          v-if="share"
-          :icon="Share"
-          size="sm"
-          variant="ghost"
-          :aria-label="t('block.share')"
-          @click="shareWidget"
-        />
-      </div>
-      <p v-if="note" class="absolute inset-0 m-0 flex items-center justify-center text-fg-muted">{{ note }}</p>
     </div>
   </div>
 </template>
