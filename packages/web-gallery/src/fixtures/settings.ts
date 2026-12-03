@@ -1255,7 +1255,7 @@ export function createSettingsState() {
       enabled: false,
       turnFinishes: true,
       turnFails: true,
-      needsPermission: true,
+      asksForCredential: true,
       /** What the browser allows the site, as the product reads it. */
       permission: 'default' as NotificationPermission,
       /** What the stand-in browser answers when it is asked. */

@@ -43,7 +43,7 @@ const props = defineProps<{
 const enabled = defineModel<boolean>('enabled', { required: true })
 const turnFinishes = defineModel<boolean>('turnFinishes', { required: true })
 const turnFails = defineModel<boolean>('turnFails', { required: true })
-const needsPermission = defineModel<boolean>('needsPermission', { required: true })
+const asksForCredential = defineModel<boolean>('asksForCredential', { required: true })
 /** The agent's own notifications, `jush notify send`. */
 const agentNotifies = defineModel<boolean>('agentNotifies', { required: true })
 /** The end of a turn does not notify while the user is on another device. */
@@ -140,9 +140,9 @@ async function turn(value: boolean): Promise<void> {
           :disabled-reason="t('notifications.when.turnOnFirst')"
         />
       </SettingsRow>
-      <SettingsRow :label="t('notifications.when.needsPermission')">
+      <SettingsRow :label="t('notifications.when.asksForCredential')">
         <Switch
-          v-model="needsPermission"
+          v-model="asksForCredential"
           :disabled="!on"
           :disabled-reason="t('notifications.when.turnOnFirst')"
         />

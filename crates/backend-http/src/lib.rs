@@ -38,6 +38,7 @@ mod cloud;
 mod connection;
 mod content;
 mod conversations;
+mod credential_requests;
 mod cookies;
 mod cost;
 mod debug;
@@ -64,7 +65,6 @@ mod pins;
 mod push;
 mod page_client;
 mod work;
-mod permissions;
 mod plugins;
 mod port_forwards;
 mod provider_cli;
@@ -601,8 +601,8 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             get(saved::read).put(saved::write).delete(saved::remove),
         )
         .route(
-            "/conversations/{id}/permissions/requests/{request}",
-            post(permissions::decide),
+            "/conversations/{id}/credential-requests/{request}",
+            post(credential_requests::answer),
         )
         .route(
             "/conversations/{id}/plugins/{plugin}/calls/{method}",

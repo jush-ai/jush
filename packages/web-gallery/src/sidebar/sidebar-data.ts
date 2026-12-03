@@ -193,7 +193,7 @@ export function demoConversations(): SidebarConversation[] {
       projectId: null,
       pinned: false,
       unread: 'answered',
-      // A permission request waits: the yellow mark wins over the finished one.
+      // A credential request waits: the yellow mark wins over the finished one.
       needsYou: true,
     },
     {

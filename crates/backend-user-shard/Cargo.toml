@@ -27,7 +27,7 @@ jush-backend-providers = { path = "../backend-providers" }
 jush-backend-runners = { path = "../backend-runners" }
 jush-backend-database = { path = "../backend-database" }
 jush-backend-page-sync = { path = "../backend-page-sync" }
-jush-backend-permissions = { path = "../backend-permissions" }
+jush-backend-credential-requests = { path = "../backend-credential-requests" }
 jush-command-package-subscription-cli-protocol = { path = "../command-package-subscription-cli-protocol" }
 jush-plugin-host = { path = "../plugin-host" }
 jush-plugin-interface = { path = "../plugin-interface" }

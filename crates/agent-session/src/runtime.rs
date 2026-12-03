@@ -213,19 +213,6 @@ pub trait SessionRuntime {
         Box::pin(std::future::pending())
     }
 
-    /// Whether `command`, which a `shell` call left running, waits for the
-    /// user's answer, as it changes: it reports no progress meanwhile.
-    ///
-    /// Resolves once its job has started; none for a command that the node's
-    /// shells do not hold or that ended without a job, and by default.
-    fn awaits_user<'a>(
-        &'a self,
-        command: &'a CommandId,
-    ) -> LocalBoxFuture<'a, Option<tokio::sync::watch::Receiver<bool>>> {
-        let _ = command;
-        Box::pin(std::future::ready(None))
-    }
-
     /// How long `command` has printed nothing, while its node's shells hold
     /// it; none when they do not, and by default.
     fn quiet(&self, command: &CommandId) -> Option<Duration> {

@@ -1,0 +1,24 @@
+{
+  "request": {
+    "decline": "Recusar",
+    "save": "Salvar",
+    "updateCredential": "Atualizar a credencial",
+    "saveCredential": "Salvar uma credencial",
+    "kept": {
+      "1h": "Mantida por 1 hora",
+      "1d": "Mantida por 1 dia",
+      "30d": "Mantida por 30 dias",
+      "always": "Mantida até você removê-la"
+    },
+    "needsValues": "Todos os campos precisam de um valor.",
+    "progress": "{position} / {count}"
+  },
+  "notificationsCard": {
+    "title": "O agente não pode notificar você",
+    "body": "Nenhum dos seus navegadores tem as notificações ativadas. Ative-as para saber quando o agente terminar ou precisar de você, mesmo com o Jush fechado.",
+    "blocked": "As notificações estão bloqueadas nas configurações do site neste navegador.",
+    "unsupported": "Este navegador não é compatível com notificações.",
+    "dismiss": "Dispensar",
+    "turnOn": "Ativar notificações"
+  }
+}

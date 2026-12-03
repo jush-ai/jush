@@ -49,7 +49,7 @@ export interface SidebarConversation {
    */
   unread: UnreadEnd | null
   /**
-   * A permission request waits for the user's decision and has not been read: the yellow dot. A
+   * A credential request waits for the user's answer and has not been read: the yellow dot. A
    * request read but not answered still waits in the conversation, but its row is settled.
    */
   needsYou?: boolean

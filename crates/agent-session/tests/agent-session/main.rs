@@ -78,8 +78,6 @@ struct TestCommands {
     reports: RefCell<std::collections::HashMap<CommandId, u32>>,
     /// The commands that ended as lost.
     lost: RefCell<std::collections::HashSet<CommandId>>,
-    /// Whether each waits for the user's answer.
-    awaits: RefCell<std::collections::HashMap<CommandId, tokio::sync::watch::Sender<bool>>>,
 }
 
 impl TestCommands {
@@ -91,9 +89,6 @@ impl TestCommands {
             .borrow_mut()
             .insert(command.clone(), tokio::sync::watch::Sender::new(false));
         self.titles.borrow_mut().insert(command.clone(), title.to_owned());
-        self.awaits
-            .borrow_mut()
-            .insert(command.clone(), tokio::sync::watch::Sender::new(false));
         command
     }
 
@@ -222,19 +217,6 @@ impl SessionRuntime for TestRuntime {
                 let _ = ended.wait_for(|ended| *ended).await;
             }
         })
-    }
-
-    fn awaits_user<'a>(
-        &'a self,
-        command: &'a CommandId,
-    ) -> LocalBoxFuture<'a, Option<tokio::sync::watch::Receiver<bool>>> {
-        let awaits = self
-            .commands
-            .awaits
-            .borrow()
-            .get(command)
-            .map(tokio::sync::watch::Sender::subscribe);
-        Box::pin(std::future::ready(awaits))
     }
 
     /// The nth progress report, as having run n seconds, and the end once

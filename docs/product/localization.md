@@ -75,8 +75,8 @@ Jush never translates the following:
 
 ### The product's name
 
-In a sentence, the name is *Jush*, as in *Jush needs permission* and *Add Jush
-to Your Home Screen*. The copyright holder's name, *The Jush Authors*, is
+In a sentence, the name is *Jush*, as in *Jush is up to date* and *Add Jush to
+Your Home Screen*. The copyright holder's name, *The Jush Authors*, is
 written the same way.
 
 Where the name stands alone as the product's mark, it is the wordmark *jush*,

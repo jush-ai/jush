@@ -55,7 +55,18 @@
       "conversationFinished": "Chat fertig",
       "conversationFailed": "Chat fehlgeschlagen",
       "conversationStopped": "Chat gestoppt",
-      "unnamed": "Agent {number}"
+      "unnamed": "Agent {number}",
+      "actions": {
+        "credentials_use": "deine Zugangsdaten zu verwenden",
+        "device_use": "deine Geräte zu verwenden",
+        "providers_manage": "Anbieter zu verwalten",
+        "agent_profiles": "Subagent-Profile zu ändern",
+        "agent_workflow": "seinen Workflow zu ändern",
+        "skills_manage": "Skills zu verwalten"
+      },
+      "useDevice": "„{name}“ zu verwenden",
+      "pair": "einen Computer zu koppeln und ihn zu erreichen",
+      "useCredential": "die Zugangsdaten „{name}“ zu verwenden"
     },
     "report": {
       "finished": "Befehl beendet",

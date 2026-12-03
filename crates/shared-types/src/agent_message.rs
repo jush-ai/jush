@@ -128,7 +128,8 @@ pub enum AgentMessageEvent {
         outcome: CompletionOutcome,
     },
     /// The decision on a permission request the recipient, or a subagent of
-    /// it that closed since, raised.
+    /// it that closed since, raised. Only releases that asked the user for
+    /// permissions sent it; transcripts still hold it.
     Permission {
         #[garde(skip)]
         outcome: PermissionOutcome,

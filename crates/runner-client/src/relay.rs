@@ -439,8 +439,6 @@ async fn run(
             stdin: stdin.as_ref().map(|pipe| pipe.id().to_owned()),
             stdout: stdout.id().to_owned(),
         }),
-        // The dispatch resolves the call's device.
-        brought: None,
     };
     let port = Rc::new(RelayPort {
         link: link.clone(),
@@ -504,8 +502,8 @@ async fn run(
     port.finish_stdout();
     // The calling process has read everything before the call exits, a
     // failed call's output too: the process was handed the stdout pipe, and
-    // one that comes for it after the handler failed at once, as a call the
-    // permission check refuses does, finds it ended rather than gone.
+    // one that comes for it after the handler failed at once, as a call with
+    // a usage error does, finds it ended rather than gone.
     let drained = tokio::select! {
         biased;
         () = entry.stopped.cancelled() => Err(entry.cause().map_or_else(String::new, |cause| cause.text().into())),
@@ -673,10 +671,6 @@ impl PortTransport for RelayPort {
                 PortRequest::ReadStdin {} => Ok(PortResponse::Input {
                     bytes: self.read_stdin().await?.map(B64Bytes::new),
                 }),
-                PortRequest::AwaitsUser { awaits } => {
-                    self.await_user(awaits);
-                    Ok(PortResponse::Written {})
-                }
                 PortRequest::Medium { facts, bytes } => {
                     self.write_medium(facts, bytes.into_bytes()).await?;
                     Ok(PortResponse::Written {})
@@ -703,23 +697,5 @@ impl RelayPort {
     /// has no input.
     fn untouched(&self) -> bool {
         matches!(*self.stdout.borrow(), Stdout::Held(_)) && self.stdin.borrow().is_none()
-    }
-
-    /// Says whether the call waits for the user's answer, under a key of the
-    /// call's own.
-    fn await_user(&self, awaits: bool) {
-        let key = format!("call:{}", self.call_id);
-        // A job the device no longer holds has ended, and its wait with it.
-        let _ = self
-            .link
-            .device_jobs()
-            .with(&self.entry.job_id, |job| job.shared.await_user(key, awaits));
-    }
-}
-
-impl Drop for RelayPort {
-    /// The call ended, however it ended: it waits no longer.
-    fn drop(&mut self) {
-        self.await_user(false);
     }
 }

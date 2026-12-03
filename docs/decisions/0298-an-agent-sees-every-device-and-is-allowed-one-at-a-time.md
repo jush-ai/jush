@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0393
 ---
 
 # An agent sees every device and is allowed one at a time

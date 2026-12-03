@@ -87,7 +87,7 @@ export function settingsSections(): SettingsNavGroup[] {
             { label: t('notifications.browser.quietWhileElsewhere'), keywords: words(t('sections.notifications.quietKeywords')) },
             { label: t('notifications.when.turnFinishes'), keywords: words(t('sections.notifications.finishesKeywords')) },
             { label: t('notifications.when.turnFails'), keywords: words(t('sections.notifications.failsKeywords')) },
-            { label: t('notifications.when.needsPermission'), keywords: words(t('sections.notifications.permissionKeywords')) },
+            { label: t('notifications.when.asksForCredential'), keywords: words(t('sections.notifications.credentialKeywords')) },
             { label: t('notifications.when.agentNotifies'), keywords: words(t('sections.notifications.agentKeywords')) },
             { label: t('notifications.homeScreen.row'), keywords: words(t('sections.notifications.homeScreenKeywords')) },
           ],

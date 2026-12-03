@@ -43,9 +43,8 @@
 //!   conversation's transcript, spawning or not. A chosen workflow's profiles
 //!   are in its element of the instructions block, which follows its file
 //!   already.
-//! - `create`, `edit` and `delete` change a setting every conversation reads,
-//!   so each needs the user's permission in each conversation. They go through
-//!   the settings page's path, with its checks and words.
+//! - `create`, `edit` and `delete` change a setting every conversation reads.
+//!   They go through the settings page's path, with its checks and words.
 
 use std::{num::NonZeroU32, rc::Rc};
 
@@ -70,7 +69,7 @@ const SUBAGENTS_OFF: &str = "subagents are turned off in settings; do this work 
 
 /// Why a spawn fails in a conversation whose Workflow menu says No
 /// Subagents.
-const OFF_HERE: &str = "subagents are turned off for this conversation; do this work in this session, or have Global Workflow or a workflow picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use global or use <id> once the user allows it.";
+const OFF_HERE: &str = "subagents are turned off for this conversation; do this work in this session, or have Global Workflow or a workflow picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use global or use <id>.";
 
 /// What a setup is for.
 ///
@@ -219,7 +218,7 @@ impl<H: DeviceResolver> Tree<H> {
         match profiles {
             ConversationProfiles::Off => unreachable!("an Off choice is a spawn's refusal or the user's settings"),
             ConversationProfiles::Unavailable { id, reason, .. } => Err(format!(
-                "this conversation's workflow \"{id}\" is unavailable: {reason}; do this work in this session, or have another picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use <id> once the user allows it."
+                "this conversation's workflow \"{id}\" is unavailable: {reason}; do this work in this session, or have another picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use <id>."
             )),
             ConversationProfiles::Workflow(workflow) => {
                 let Some(name) = name else {
@@ -660,10 +659,10 @@ impl ProfileListing {
                 "subagents are turned off in settings; jush agent spawn fails until the user turns them on".to_owned(),
             ),
             WorkflowChoice::None => Some(
-                "subagents are turned off for this conversation; jush agent spawn fails until Global Workflow or a workflow is picked in the composer's Workflow menu, or with jush agent workflows use global or use <id> once the user allows it".to_owned(),
+                "subagents are turned off for this conversation; jush agent spawn fails until Global Workflow or a workflow is picked in the composer's Workflow menu, or with jush agent workflows use global or use <id>".to_owned(),
             ),
             WorkflowChoice::Workflow { id, .. } if !self.enabled => Some(format!(
-                "this conversation's workflow \"{id}\" is unavailable: {}; jush agent spawn fails until another is picked in the composer's Workflow menu, or with jush agent workflows use <id> once the user allows it",
+                "this conversation's workflow \"{id}\" is unavailable: {}; jush agent spawn fails until another is picked in the composer's Workflow menu, or with jush agent workflows use <id>",
                 self.unavailable.as_deref().unwrap_or_default()
             )),
             WorkflowChoice::Workflow { .. } if self.users_off => Some(format!(

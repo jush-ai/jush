@@ -290,17 +290,6 @@ impl<H: DeviceResolver> AgentServer<H> {
         Connection::new(self.clone(), id, root, resolver)
     }
 
-    /// The commands a root node that opens now starts from.
-    ///
-    /// They are the product's current ones with the server's `jush agent` and
-    /// `jush shell` groups grafted, whose declarations, such as their
-    /// permission categories, the product reads beside its own.
-    pub async fn node_commands(self: &Rc<Self>) -> Result<Rc<CommandSet>, String> {
-        let toolset = self.toolset().await?;
-        self.runtime_commands(&toolset.commands, true)
-            .map_err(|error| error.to_string())
-    }
-
     /// Gives every live tree the product's toolset now, as the user's switch
     /// of a plugin asks (`crates/plugin-host/src/lib.rs`): each node's
     /// commands change, and its system prompt keeps the commands it opened

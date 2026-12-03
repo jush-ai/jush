@@ -2,8 +2,8 @@ import type { AgentMessage, Block } from '@jush-ai/protocol'
 import { inject, provide, type InjectionKey } from 'vue'
 import { homePath } from '../files/paths'
 import { codeText } from '../infra/errors'
-import { pairAction, useCredentialAction, useDeviceAction, wordedActions } from '../permissions/types'
-import { around, t } from './locales/text'
+import { pageLanguage } from '../i18n/text'
+import { around, find, t } from './locales/text'
 import { conversationTitle } from './conversation-title'
 import { agentName } from './subagents'
 
@@ -43,7 +43,7 @@ export function receiptRow(message: AgentMessage): ReceiptRow {
     ({ notice, title: senderName(message), inline: false, after: '', tag })
   switch (event.type) {
     // The decision on a permission request, which reached the agent as this
-    // message.
+    // message, kept from the releases that asked the user for permissions.
     case 'permission': {
       const action = permissionAction(event)
       switch (event.outcome) {
@@ -130,11 +130,18 @@ function mainAgentMessage(): ReceiptRow {
  */
 function permissionAction(event: Extract<AgentMessage['event'], { type: 'permission' }>): string {
   if (event.credential) {
-    return useCredentialAction(event.credential)
+    return t('transcript.receipt.useCredential', { name: event.credential })
   }
-  const devices = event.pairing ? [pairAction()] : event.device ? [useDeviceAction(event.device)] : []
-  const categories = event.categories ?? []
-  return (categories.length || devices.length ? wordedActions(categories, devices) : null) ?? event.action
+  const devices = event.pairing
+    ? [t('transcript.receipt.pair')]
+    : event.device
+      ? [t('transcript.receipt.useDevice', { name: event.device })]
+      : []
+  const categories = (event.categories ?? []).map((id) => find(`transcript.receipt.actions.${id.replaceAll('.', '_')}`))
+  if ((!categories.length && !devices.length) || categories.some((action) => action === null)) {
+    return event.action
+  }
+  return new Intl.ListFormat(pageLanguage(), { type: 'conjunction' }).format([...(categories as string[]), ...devices])
 }
 
 /**

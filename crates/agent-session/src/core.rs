@@ -1269,15 +1269,15 @@ impl SessionCore {
         }
     }
 
-    /// Opens a continuation for the user's decision on a permission request
-    /// when nothing runs or waits, also after the user stopped the last turn or
-    /// while the session is held.
+    /// Opens a continuation for a message the user or Jush sends, a move the
+    /// user told of or a failed move, when nothing runs or waits, also after
+    /// the user stopped the last turn or while the session is held.
     ///
-    /// The decision is the user's own next action.
-    fn wake_for_user(&mut self) {
+    /// The message follows the user's own action.
+    fn wake_for_product(&mut self) {
         if matches!(self.activity, Activity::Idle) && self.pending.is_empty() && !self.disposing {
             let turn = self.new_turn();
-            self.log_wakeup("user_decision");
+            self.log_wakeup("product_message");
             self.start_action(ActionKind::Continue, turn, None, 0);
         }
     }
@@ -2193,7 +2193,7 @@ impl SessionCore {
             message,
         }));
         if from_product {
-            self.wake_for_user();
+            self.wake_for_product();
         } else {
             self.wake();
         }

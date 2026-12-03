@@ -196,7 +196,7 @@ impl Shard {
         let waiting = sender.is_some_and(|record| record.owner == *self.user() && !record.archived());
         if waiting {
             let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
-            if let Err(error) = self.permission_shard().admit(&wake.sender, &wake.sender_node, &message).await {
+            if let Err(error) = self.admit_agent_message(&wake.sender, &wake.sender_node, &message).await {
                 // The notice stays; the next try delivers it.
                 tracing::warn!(event = "wake.undelivered", conversation = %wake.recipient, to_conversation = %wake.sender, %error, "a wake's notice was not delivered");
                 return;

@@ -426,16 +426,16 @@ pub(crate) fn waiting_for(
     let wanted: BTreeSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
     let mut conversations = BTreeSet::new();
     let mut statement = connection.prepare_cached(
-        "SELECT r.conversation_id, r.credential_name FROM permission_requests r
+        "SELECT r.conversation_id, r.name FROM credential_requests r
          JOIN conversations c ON c.id = r.conversation_id
-         WHERE c.user_id = ?1 AND r.kind = 'credential' AND r.decision IS NULL",
+         WHERE c.user_id = ?1",
     )?;
     let mut rows = statement.query([user.as_str()])?;
     while let Some(row) = rows.next()? {
-        let name: Option<String> = row.get(1)?;
-        if name.is_some_and(|name| wanted.contains(&name.to_lowercase())) {
+        let name: String = row.get(1)?;
+        if wanted.contains(&name.to_lowercase()) {
             conversations.insert(decode(
-                "permission_requests",
+                "credential_requests",
                 "conversation_id",
                 ConversationId::try_from(row.get::<_, String>(0)?.as_str()),
             )?);

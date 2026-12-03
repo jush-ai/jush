@@ -184,7 +184,7 @@
     "block_not_found": "Essa parte da conversa não foi encontrada.",
     "transcript_changed": "A conversa mudou. Recarregue-a para continuar.",
     "conversation_unreadable": "O servidor não conseguiu ler o histórico desta conversa.",
-    "permission_request_not_found": "Esta solicitação já foi respondida.",
+    "credential_request_not_found": "Esta solicitação já foi respondida.",
     "invalid_answer": "A resposta não corresponde à solicitação.",
     "invalid_answer_missing": "Digite um valor para “{field}”.",
     "credential_not_found": "A credencial não foi encontrada.",

@@ -80,7 +80,7 @@ jush skills list
 \`\`\`
 
 \`\`\`
-jush: this conversation needs the user's permission to manage skills; the request was sent to the user and this command failed.
+jush: no skill source acme/tools in Global or this conversation's workspace; \`jush skills list\` lists the sources of both, and \`jush skills add acme/tools\` adds it.
 \`\`\`
 
 \`\`\`

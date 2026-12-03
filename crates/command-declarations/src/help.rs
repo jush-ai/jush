@@ -230,10 +230,6 @@ impl<B> Node<B> {
                 if let Some(failure) = leaf.failure_output.as_ref().filter(|value| !value.is_empty()) {
                     notes.push(format!("Failure: {failure}"));
                 }
-                if let Some(permission) = &leaf.permission {
-                    let with = leaf.permission_field.as_ref().map_or_else(String::new, |field| format!("with --{field}, "));
-                    notes.push(format!("Permission: {with}needs the user's permission ({permission}) in each conversation; without it, the command asks the user and waits for the answer."));
-                }
                 if leaf.media {
                     notes.push("Media: shows you images, videos, audio and PDFs, attached to the result that reports the command's end, whatever its stdout is.".into());
                 }

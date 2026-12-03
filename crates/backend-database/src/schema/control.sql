@@ -52,7 +52,7 @@ CREATE TABLE push_subscriptions (
   auth             TEXT NOT NULL,
   turn_finishes    INTEGER NOT NULL CHECK (turn_finishes IN (0, 1)),
   turn_fails       INTEGER NOT NULL CHECK (turn_fails IN (0, 1)),
-  needs_permission INTEGER NOT NULL CHECK (needs_permission IN (0, 1)),
+  asks_for_credential INTEGER NOT NULL CHECK (asks_for_credential IN (0, 1)),
   agent_notifies   INTEGER NOT NULL CHECK (agent_notifies IN (0, 1)),
   created_at       INTEGER NOT NULL,
   quiet_while_elsewhere INTEGER NOT NULL CHECK (quiet_while_elsewhere IN (0, 1))
@@ -719,56 +719,22 @@ CREATE TABLE saved_sends (
 ) STRICT;
 CREATE INDEX saved_sends_by_age ON saved_sends (sent_at);
 
--- A conversation's requests (crates/backend-database/src/permissions.rs),
--- each of a kind: a permission request is a command an agent ran without the
--- grant of its category, a JSON array of its one id; a device request is a
--- command that brings in a device the conversation does not reach, the
--- device's id unreferenced, since a decided request outlives a removed device
--- until its message is delivered; a credential request
--- asks the user for a credential of a name, its ask a JSON document,
--- credential request format 1, `{ reason, fields: [{ name, label, kind }],
--- keep }`, and is gone once answered, since the command that asked waits for
--- the answer. A request is undecided until the user decides and then kept
--- until the decision's message is in the agent's checkpoint, and read once
--- the user has opened the conversation with the request waiting (the
--- sidebar's yellow mark settles then). The agent is the root when its number
--- and description are null.
-CREATE TABLE permission_requests (
-  id                TEXT PRIMARY KEY,
-  conversation_id   TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  kind              TEXT NOT NULL CHECK (kind IN ('permission', 'device', 'credential')),
-  categories        TEXT,
-  device_id         TEXT,
-  credential_name   TEXT,
-  ask               TEXT,
-  command           TEXT NOT NULL,
-  node_id           TEXT NOT NULL,
-  agent_number      INTEGER,
-  agent_description TEXT,
-  created_at        INTEGER NOT NULL,
-  -- 'reached', another conversation's message granting the category, only releases up to
-  -- 0.1.5960 decided, and the migration from it removed their requests.
-  decision          TEXT CHECK (decision IN ('allowed', 'denied', 'reached')),
-  decided_at        INTEGER,
-  read              INTEGER NOT NULL DEFAULT 0 CHECK (read IN (0, 1)),
-  CHECK ((kind = 'permission') = (categories IS NOT NULL)),
-  CHECK ((kind = 'device') = (device_id IS NOT NULL)),
-  CHECK ((kind = 'credential') = (credential_name IS NOT NULL)),
-  CHECK ((kind = 'credential') = (ask IS NOT NULL)),
-  CHECK (kind <> 'credential' OR decision IS NULL),
-  CHECK ((agent_number IS NULL) = (agent_description IS NULL)),
-  CHECK ((decision IS NULL) = (decided_at IS NULL))
-) STRICT;
-CREATE INDEX permission_requests_of_conversation ON permission_requests (conversation_id, created_at);
-
--- Each category the user allowed for a conversation, which covers a whole
--- capability, every object and every step of it, for the conversation's life.
-CREATE TABLE permission_grants (
+-- A conversation's credential requests
+-- (crates/backend-database/src/credential_requests.rs): an agent asks the
+-- user for a credential of a name, its ask a JSON document, credential
+-- request format 1, `{ reason, fields: [{ name, label, kind }], keep }`. A
+-- request is gone once answered or declined, or once its command stops
+-- waiting, and read once the user has opened the conversation with the
+-- request waiting (the sidebar's yellow mark settles then).
+CREATE TABLE credential_requests (
+  id              TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  category        TEXT NOT NULL,
-  granted_at      INTEGER NOT NULL,
-  PRIMARY KEY (conversation_id, category)
+  name            TEXT NOT NULL,
+  ask             TEXT NOT NULL,
+  created_at      INTEGER NOT NULL,
+  read            INTEGER NOT NULL DEFAULT 0 CHECK (read IN (0, 1))
 ) STRICT;
+CREATE INDEX credential_requests_of_conversation ON credential_requests (conversation_id, created_at);
 
 -- A conversation whose work a graceful shutdown began to interrupt, marked
 -- before the work was aborted, which the next start resumes once

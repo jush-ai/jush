@@ -24,10 +24,7 @@
 //!
 //! 1. checks the call against its live record of the job;
 //! 2. validates the arguments again;
-//! 3. checks the conversation's grant of the leaf's permission category;
-//! 4. dispatches in process to the invoking node's command set.
-//!
-//! A call without the grant ends with status 1 and reaches no handler.
+//! 3. dispatches in process to the invoking node's command set.
 //!
 //! Rules that span these paths:
 //!

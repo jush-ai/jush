@@ -231,7 +231,7 @@ const anatomy: [string, string][] = [
   ],
   [
     'Row',
-    'A title and one quiet dot: yellow while a permission request waits for the user and has not been read, over every other mark; otherwise the tone the conversation wears on its tab, the accent breathing while it runs, green once a turn the user asked for finished and red once it failed until the user reads it, and a faint ring once a finished answer, a failure or a request is read, when stopped or when nothing has run yet (Status Dots). An answer not yet read also shows in a brighter title. A cut title ends in an ellipsis and shows whole in its tooltip. Archive appears on hover, to the left of the device’s mark, with Unpin before it on a pinned row; rename is inline. A conversation in a linked worktree of its project shows the worktree’s mark after the bolt, its name, git’s, read aloud. The pin, the bolt, the worktree’s mark, the device’s mark and the buttons rest in one grey, on a selected row and in dark mode too; only the button under the pointer darkens and shows its fill, as Finder’s eject button does, and the marks never change on hover. A row, like every block of the sidebar, keeps 8px from both of its edges, whether the system shows scrollbars or overlays them: the list’s scrollbar floats over that margin and takes no room.'
+    'A title and one quiet dot: yellow while a credential request waits for the user and has not been read, over every other mark; otherwise the tone the conversation wears on its tab, the accent breathing while it runs, green once a turn the user asked for finished and red once it failed until the user reads it, and a faint ring once a finished answer, a failure or a request is read, when stopped or when nothing has run yet (Status Dots). An answer not yet read also shows in a brighter title. A cut title ends in an ellipsis and shows whole in its tooltip. Archive appears on hover, to the left of the device’s mark, with Unpin before it on a pinned row; rename is inline. A conversation in a linked worktree of its project shows the worktree’s mark after the bolt, its name, git’s, read aloud. The pin, the bolt, the worktree’s mark, the device’s mark and the buttons rest in one grey, on a selected row and in dark mode too; only the button under the pointer darkens and shows its fill, as Finder’s eject button does, and the marks never change on hover. A row, like every block of the sidebar, keeps 8px from both of its edges, whether the system shows scrollbars or overlays them: the list’s scrollbar floats over that margin and takes no room.'
   ],
   [
     'Selection',
@@ -590,7 +590,7 @@ function statusRows(): SidebarConversation[] {
 /**
  * The folded specimen's rows: in the projects only dotfiles' finished
  * conversation is new, so the folded label starts green, and a request comes
- * only from Ask for Permission in a Project. Jush's conversations only run, so
+ * only from Ask for a Credential in a Project. Jush's conversations only run, so
  * its folded row carries no dot.
  */
 function foldRows(): SidebarConversation[] {
@@ -600,7 +600,7 @@ function foldRows(): SidebarConversation[] {
       : { ...conversation, needsYou: false, unread: null }
   ))
 }
-/** The project conversation Ask for Permission in a Project makes wait, which is not the open one. */
+/** The project conversation Ask for a Credential in a Project makes wait, which is not the open one. */
 const FOLD_ASKER = 'c-thumbs'
 const foldConversations = ref(foldRows())
 const foldActive = ref<string | null>('c-cookie')
@@ -608,7 +608,7 @@ const foldGroups = ref<SidebarGroup[]>(['projects'])
 const foldProjects = ref<string[]>(['p-dotfiles', 'p-jush'])
 const foldAsking = computed(() => foldConversations.value.some((c) => c.id === FOLD_ASKER && c.needsYou))
 
-/** Asks for a permission in a project conversation, or answers it, as a subagent's request and the user's decision would. */
+/** Asks for a credential in a project conversation, or answers it, as a subagent's request and the user's answer would. */
 function toggleFoldAsk(): void {
   foldConversations.value = foldConversations.value.map((c) => (c.id === FOLD_ASKER ? { ...c, needsYou: !foldAsking.value } : c))
 }
@@ -620,7 +620,7 @@ function resetFold(): void {
   foldProjects.value = ['p-dotfiles', 'p-jush']
 }
 
-/** Opening a row reads it: its dot settles, and its request still waits for the user's decision. */
+/** Opening a row reads it: its dot settles, and its request still waits for the user's answer. */
 function selectFold(id: string): void {
   foldActive.value = id
   foldConversations.value = foldConversations.value.map((c) => (c.id === id ? read(c) : c))
@@ -931,13 +931,13 @@ onBeforeUnmount(() => {
 
     <GallerySection
       title="Folded Groups"
-      note="Conversations and Projects each fold under their label, as Finder’s sidebar sections do. Click a label, or the chevron after it, which shows while the pointer is over the label and always on a phone: it points down while the group is open and right while it is folded. A folded group shows its label alone, but keeps the open conversation under it, in Projects with its project’s row above it so its place still shows, and while a conversation the fold hides has news, the label carries the dot of the most urgent, red for a failure, then yellow for a request, then green for a finished turn not read yet, between the label and the chevron, so whatever the tab’s title counts has a dot to find; with no news it carries none, however many of them run, since a dot there says that going there is worth it; the open conversation shows its own dot. A folded project's row carries the same dot after its name, as dotfiles does once Projects is unfolded, and none while its conversations only run, as Jush. Here Projects starts folded with Cookie helper refactor open, its label green for dotfiles’ finished conversation; Ask for Permission in a Project makes Resize the product photos for the shop wait, and the label turns yellow, until Answer the Request or until it is opened and read, which settles its dot. The product keeps the folded groups per browser, across reloads. Reset gives the specimen its rows and folds again."
+      note="Conversations and Projects each fold under their label, as Finder’s sidebar sections do. Click a label, or the chevron after it, which shows while the pointer is over the label and always on a phone: it points down while the group is open and right while it is folded. A folded group shows its label alone, but keeps the open conversation under it, in Projects with its project’s row above it so its place still shows, and while a conversation the fold hides has news, the label carries the dot of the most urgent, red for a failure, then yellow for a request, then green for a finished turn not read yet, between the label and the chevron, so whatever the tab’s title counts has a dot to find; with no news it carries none, however many of them run, since a dot there says that going there is worth it; the open conversation shows its own dot. A folded project's row carries the same dot after its name, as dotfiles does once Projects is unfolded, and none while its conversations only run, as Jush. Here Projects starts folded with Cookie helper refactor open, its label green for dotfiles’ finished conversation; Ask for a Credential in a Project makes Resize the product photos for the shop wait, and the label turns yellow, until Answer the Request or until it is opened and read, which settles its dot. The product keeps the folded groups per browser, across reloads. Reset gives the specimen its rows and folds again."
     >
       <div class="specimen-row specimen-row-wide items-start">
         <GallerySpecimen variant="projects folded · live">
           <div class="flex flex-col gap-2">
             <div class="flex gap-2">
-              <Button variant="ghost" size="sm" @click="toggleFoldAsk">{{ foldAsking ? 'Answer the Request' : 'Ask for Permission in a Project' }}</Button>
+              <Button variant="ghost" size="sm" @click="toggleFoldAsk">{{ foldAsking ? 'Answer the Request' : 'Ask for a Credential in a Project' }}</Button>
               <Button variant="ghost" size="sm" @click="resetFold">Reset</Button>
             </div>
             <div class="gallery-frame flex h-[30rem] overflow-hidden">

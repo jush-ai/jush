@@ -16,7 +16,7 @@ pub mod cloud;
 pub mod instructions;
 mod device;
 pub mod lane;
-mod permissions;
+mod credential_requests;
 pub(crate) mod media;
 pub mod media_listings;
 pub(crate) mod media_jobs;
@@ -25,7 +25,6 @@ pub(crate) mod provider_commands;
 
 pub use self::adoption::KeptJobs;
 pub use self::media_jobs::start_media_followers;
-pub use self::permissions::deliver_decisions;
 mod plugins;
 
 pub use self::plugins::ReloadRefusal;
@@ -156,14 +155,14 @@ pub struct Shard {
     plugins: UserPlugins,
     /// What the shard remembers of its devices' plugin directories.
     plugin_installs: PluginInstalls,
-    /// How many times each conversation's permission requests changed
+    /// How many times each conversation's credential requests changed
     /// since the shard started.
-    permission_revisions: jush_backend_page_sync::Revisions,
+    credential_request_revisions: jush_backend_page_sync::Revisions,
     /// The project files its conversations use, kept current by the
     /// runner's file watch.
     project_files: ProjectFiles,
-    /// The calls that wait for the answers to their requests.
-    waits: jush_backend_permissions::Waits,
+    /// The commands that wait for the answers to their credential requests.
+    credential_waits: jush_backend_credential_requests::Waits,
     /// What rearms the expiry of the user's credentials.
     credential_expiry: credentials::CredentialExpiry,
     /// What the user's runners announced of their forwards, and the peers
@@ -266,9 +265,9 @@ impl Shard {
             subscription_cli: SubscriptionCli::default(),
             plugins,
             plugin_installs: PluginInstalls::default(),
-            permission_revisions: jush_backend_page_sync::Revisions::default(),
+            credential_request_revisions: jush_backend_page_sync::Revisions::default(),
             project_files,
-            waits: jush_backend_permissions::Waits::default(),
+            credential_waits: jush_backend_credential_requests::Waits::default(),
             credential_expiry: credentials::CredentialExpiry::default(),
             forwards: port_forwards::ForwardsHeld::default(),
             worktrees: worktrees::WorktreesHeld::default(),

@@ -72,11 +72,11 @@ pub struct ConversationRecord {
     /// The revision of the conversation's attached devices, raised by each
     /// change of them; 0 before the first.
     pub devices_revision: u64,
-    /// How many of the conversation's permission requests are undecided.
-    pub permission_requests: u64,
+    /// How many credential requests of the conversation wait for the user.
+    pub credential_requests: u64,
     /// How many of those the user has not read yet: none has been
     /// acknowledged since it was raised (`mark_conversation_read`).
-    pub unread_permission_requests: u64,
+    pub unread_credential_requests: u64,
     /// Whether it has a schedule, which the sidebar marks.
     pub scheduled: bool,
 }
@@ -292,8 +292,8 @@ const CONVERSATION_COLUMNS: &str = "id, user_id, workspace_id, title, title_orig
          OR project_id = (SELECT id FROM projects
                             WHERE id = conversations.target_project_id AND saved_scope = 'project')) AS saved,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
-     (SELECT count(*) FROM permission_requests WHERE conversation_id = conversations.id AND decision IS NULL) AS permission_requests,
-     (SELECT count(*) FROM permission_requests WHERE conversation_id = conversations.id AND decision IS NULL AND NOT read) AS unread_permission_requests,
+     (SELECT count(*) FROM credential_requests WHERE conversation_id = conversations.id) AS credential_requests,
+     (SELECT count(*) FROM credential_requests WHERE conversation_id = conversations.id AND NOT read) AS unread_credential_requests,
      EXISTS (SELECT 1 FROM schedules WHERE conversation_id = conversations.id) AS scheduled";
 
 /// A selection as its typed columns: the kind and what the kind names.
@@ -565,7 +565,7 @@ impl ControlService {
         .await
     }
 
-    /// Acknowledges the output up to `revision`, and the permission requests
+    /// Acknowledges the output up to `revision`, and the credential requests
     /// that wait; an acknowledgement never moves the read revision back. A
     /// request raised later is unread. Answers whether anything changed.
     pub async fn mark_conversation_read(
@@ -577,7 +577,7 @@ impl ControlService {
             let transaction = connection.transaction()?;
             let read = read_output(&transaction, &id, revision)?;
             let requests = transaction.execute(
-                "UPDATE permission_requests SET read = 1 WHERE conversation_id = ?1 AND decision IS NULL AND NOT read",
+                "UPDATE credential_requests SET read = 1 WHERE conversation_id = ?1 AND NOT read",
                 [id.as_str()],
             )?;
             transaction.commit()?;
@@ -684,9 +684,7 @@ impl ControlService {
             }
             match &change {
                 RecordChange::Archived(archived) => {
-                    // An archive withdraws the permission requests, decided ones
-                    // whose message was not delivered among them, and keeps the
-                    // grants.
+                    // An archive withdraws the credential requests.
                     if *archived {
                         archive_in(&transaction, &id, now)?;
                     } else {
@@ -1032,15 +1030,15 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "devices_revision",
             u64::try_from(row.get::<_, i64>("devices_revision")?),
         )?,
-        permission_requests: decode(
-            "permission_requests",
+        credential_requests: decode(
+            "credential_requests",
             "id",
-            u64::try_from(row.get::<_, i64>("permission_requests")?),
+            u64::try_from(row.get::<_, i64>("credential_requests")?),
         )?,
-        unread_permission_requests: decode(
-            "permission_requests",
+        unread_credential_requests: decode(
+            "credential_requests",
             "read",
-            u64::try_from(row.get::<_, i64>("unread_permission_requests")?),
+            u64::try_from(row.get::<_, i64>("unread_credential_requests")?),
         )?,
         scheduled: row.get("scheduled")?,
     })
@@ -1333,10 +1331,9 @@ impl ControlService {
 }
 
 /// Archives the conversation `id` at `now`; one archived already keeps its
-/// time. An archive withdraws the permission requests, decided ones whose
-/// message was not delivered among them, and keeps the grants.
+/// time. An archive withdraws the credential requests.
 pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
-    connection.execute("DELETE FROM permission_requests WHERE conversation_id = ?1", [id.as_str()])?;
+    connection.execute("DELETE FROM credential_requests WHERE conversation_id = ?1", [id.as_str()])?;
     connection.execute(
         "UPDATE conversations SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
         params![id.as_str(), now.as_millisecond()],
@@ -1475,12 +1472,8 @@ pub fn insert_attached_device(
 
 /// Whether the conversation reaches `device`: its primary device, the device of
 /// its project, the user's Cloud for a conversation there, or a device
-/// attached to it, which the user attached or allowed an agent to.
-///
-/// Any other device of the user's, the Cloud included, asks the user for that
-/// device before a call brings it in. Listing the user's devices asks
-/// nothing: seeing a device is not reaching it.
-pub fn reaches_device(
+/// attached to it.
+fn reaches_device(
     connection: &Connection,
     conversation: &ConversationId,
     device: &DeviceId,

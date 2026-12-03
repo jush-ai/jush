@@ -8,7 +8,7 @@ import InlineError from '../ui/InlineError.vue'
 import TextInput from '../ui/TextInput.vue'
 import { valueProblem } from '../settings/credential-fields'
 import RequestFrame from './RequestFrame.vue'
-import type { CredentialAnswer, CredentialRequestView, PermissionDecision } from './types'
+import type { CredentialRequestAnswer, CredentialRequestView } from './types'
 
 /**
  * The body of a credential request's card.
@@ -28,13 +28,13 @@ const props = defineProps<{
   /** How many requests wait, this one included. */
   count: number
   /** An answer is on its way: the form waits for it. */
-  deciding?: boolean
+  answering?: boolean
   /** What the backend refused the last answer for, such as values that do not match the fields. */
   error?: ShownError | null
 }>()
 
 const emit = defineEmits<{
-  decide: [id: string, decision: PermissionDecision, credential?: CredentialAnswer]
+  answer: [id: string, answer: CredentialRequestAnswer]
 }>()
 
 const title = computed(() => (props.request.renewal ? t('request.updateCredential') : t('request.saveCredential')))
@@ -52,10 +52,10 @@ const complete = computed(() =>
 )
 
 function save(): void {
-  if (!complete.value || props.deciding) {
+  if (!complete.value || props.answering) {
     return
   }
-  emit('decide', props.request.id, 'allow', { values: { ...values } })
+  emit('answer', props.request.id, { answer: 'save', values: { ...values } })
 }
 </script>
 
@@ -74,7 +74,7 @@ function save(): void {
             v-model="values[field.name]"
             :masked="field.kind === 'secret' ? 'secret' : undefined"
             literal
-            :disabled="deciding"
+            :disabled="answering"
             @keydown.enter.prevent="save"
           />
           <InlineError v-if="tooLarge(field.name)" :message="tooLarge(field.name)!" />
@@ -84,11 +84,11 @@ function save(): void {
       <InlineError v-if="error" :message="error.message" :request-id="error.requestId" />
     </form>
     <template #footer>
-      <Button size="sm" :disabled="deciding" @click="emit('decide', request.id, 'deny')">{{ t('request.decline') }}</Button>
+      <Button size="sm" :disabled="answering" @click="emit('answer', request.id, { answer: 'decline' })">{{ t('request.decline') }}</Button>
       <Button
         size="sm"
         variant="primary"
-        :disabled="!complete || deciding"
+        :disabled="!complete || answering"
         :disabled-reason="t('request.needsValues')"
         @click="save"
       >{{ t('request.save') }}</Button>

@@ -6,7 +6,7 @@ import type { SidebarConversation, UnreadEnd } from './types'
  * The tone of a conversation's sidebar dot, which the row and the browser tab both
  * read:
  *
- * - Yellow while a permission request waits unread, over every other mark.
+ * - Yellow while a credential request waits unread, over every other mark.
  * - The accent while it runs.
  * - Green or red by how the latest turn the user asked for ended, until it is read,
  *   whatever turns another conversation or a schedule started ran after it.

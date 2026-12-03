@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::ids::ConversationId;
-use crate::permissions::{PermissionCategory, PermissionRequestId};
+use crate::credential_requests::CredentialRequestId;
 
 /// `GET /push/key`: the key the page subscribes with, the uncompressed
 /// P-256 point in URL-safe base64 without padding.
@@ -206,7 +206,7 @@ pub struct PushSubscriptionKeys {
 pub struct PushEvents {
     pub turn_finishes: bool,
     pub turn_fails: bool,
-    pub needs_permission: bool,
+    pub asks_for_credential: bool,
     pub agent_notifies: bool,
 }
 
@@ -259,13 +259,14 @@ pub enum PushMessage {
         title: Option<String>,
         turn: String,
     },
-    /// The conversation asks the user for what `ask` says.
-    Permission {
+    /// An agent of the conversation asks the user to save the credential
+    /// `name`.
+    CredentialRequest {
         conversation_id: ConversationId,
         #[schemars(with = "Nullable<String>")]
         title: Option<String>,
-        request: PermissionRequestId,
-        ask: PushAsk,
+        request: CredentialRequestId,
+        name: String,
     },
     /// The agent ran `jush notify send`: its title and body, as it wrote
     /// them.
@@ -284,30 +285,13 @@ pub enum PushMessage {
 /// Bounded because the push services take a message of about 4 KB at most.
 pub const ANSWER_START_CHARS: usize = 400;
 
-/// What a permission request asks, as its card's title asks it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
-pub enum PushAsk {
-    /// The grant of a category. A push of an earlier release that asked for
-    /// a device and named no category does not parse, and shows as an
-    /// unreadable push does.
-    Permission {
-        #[schemars(length(min = 1))]
-        categories: Vec<PermissionCategory>,
-    },
-    /// To use the device `name`.
-    Device { name: String },
-    /// To save the credential `name`.
-    Credential { name: String },
-}
-
 impl PushMessage {
     /// The conversation it is of.
     pub fn conversation(&self) -> &ConversationId {
         match self {
             Self::TurnFinished { conversation_id, .. }
             | Self::TurnFailed { conversation_id, .. }
-            | Self::Permission { conversation_id, .. }
+            | Self::CredentialRequest { conversation_id, .. }
             | Self::Agent { conversation_id, .. } => conversation_id,
         }
     }
@@ -318,7 +302,7 @@ impl PushMessage {
     pub fn can_stay_quiet(&self) -> bool {
         match self {
             Self::TurnFinished { .. } | Self::TurnFailed { .. } => true,
-            Self::Permission { .. } | Self::Agent { .. } => false,
+            Self::CredentialRequest { .. } | Self::Agent { .. } => false,
         }
     }
 
@@ -327,7 +311,7 @@ impl PushMessage {
         match self {
             Self::TurnFinished { .. } => events.turn_finishes,
             Self::TurnFailed { .. } => events.turn_fails,
-            Self::Permission { .. } => events.needs_permission,
+            Self::CredentialRequest { .. } => events.asks_for_credential,
             Self::Agent { .. } => events.agent_notifies,
         }
     }

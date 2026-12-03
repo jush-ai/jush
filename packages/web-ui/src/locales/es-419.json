@@ -184,7 +184,7 @@
     "block_not_found": "No se encontró esa parte del chat.",
     "transcript_changed": "El chat cambió. Vuelve a cargarlo para continuar.",
     "conversation_unreadable": "El servidor no pudo leer el historial de este chat.",
-    "permission_request_not_found": "Esta solicitud ya se respondió.",
+    "credential_request_not_found": "Esta solicitud ya se respondió.",
     "invalid_answer": "La respuesta no corresponde a la solicitud.",
     "invalid_answer_missing": "Escribe un valor para “{field}”.",
     "credential_not_found": "No se encontró la credencial.",

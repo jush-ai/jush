@@ -9,5 +9,5 @@ import ptBR from './pt-BR.json'
 import zhHans from './zh-Hans.json'
 import zhHant from './zh-Hant.json'
 
-/** The conversation requests' text. */
-export const { t, find } = defineText('ui.permissions', { en, de, 'es-419': es419, fr, 'pt-BR': ptBR, 'zh-Hans': zhHans, 'zh-Hant': zhHant, ja, ko })
+/** The text of the cards that ask the user, above the composer. */
+export const { t } = defineText('ui.requests', { en, de, 'es-419': es419, fr, 'pt-BR': ptBR, 'zh-Hans': zhHans, 'zh-Hant': zhHant, ja, ko })

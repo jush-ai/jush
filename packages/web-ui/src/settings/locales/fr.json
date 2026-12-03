@@ -286,7 +286,7 @@
       "title": "Navigateur",
       "label": "Notifications du navigateur",
       "quietWhileElsewhere": "Silencieux quand j’utilise un autre appareil",
-      "quietWhileElsewhereDescription": "Les tours terminés ou en échec ne vous notifient pas ici pendant que vous utilisez Jush sur un autre appareil, tant que vous ne l’avez pas quitté depuis {minutes} minutes. Les demandes d’autorisation et les notifications de l’agent arrivent toujours.",
+      "quietWhileElsewhereDescription": "Les tours terminés ou en échec ne vous notifient pas ici pendant que vous utilisez Jush sur un autre appareil, tant que vous ne l’avez pas quitté depuis {minutes} minutes. Les demandes d’identifiant et les notifications de l’agent arrivent toujours.",
       "blocked": "Bloquées dans les paramètres de site de ce navigateur.",
       "thisBrowser": "Sur ce navigateur uniquement. Elles arrivent même quand Jush est fermé.",
       "unsupported": "Ce navigateur ne prend pas en charge les notifications."
@@ -295,7 +295,7 @@
       "title": "M’avertir quand",
       "turnFinishes": "Un tour se termine",
       "turnFails": "Un tour échoue",
-      "needsPermission": "Jush a besoin d’une autorisation",
+      "asksForCredential": "L’agent demande un identifiant",
       "turnOnFirst": "Activez d’abord les notifications du navigateur.",
       "agentNotifies": "L’agent envoie une notification"
     },
@@ -427,7 +427,7 @@
       "quietKeywords": "silencieux,autre appareil,téléphone,ordinateur,absent",
       "finishesKeywords": "terminé,fini",
       "failsKeywords": "erreur",
-      "permissionKeywords": "demande d’autorisation",
+      "credentialKeywords": "demande d’identifiant",
       "agentKeywords": "jush notify,notification de l’agent,push",
       "homeScreenKeywords": "écran d’accueil,iphone,ipad,sur l’écran d’accueil"
     },

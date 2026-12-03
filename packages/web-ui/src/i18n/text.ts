@@ -186,18 +186,6 @@ export function defineText<Schema extends object>(scope: string, catalogue: Cata
 }
 
 /**
- * The text at `path` among every package's, `plugins.skills.permissions.…`, filled
- * with `named`; null when no catalogue has it.
- *
- * It serves a text whose package the caller does not know, as a plugin's category,
- * which the plugin words under its own id.
- */
-export function findText(path: string, named: NamedValue = {}): string | null {
-  const { global } = page()
-  return global.te(path) ? global.t(path, named) : null
-}
-
-/**
  * A plugin's own text, under its plugin's id, which no other plugin has: a
  * plugin brings its text with it, and the shell knows none of it.
  */

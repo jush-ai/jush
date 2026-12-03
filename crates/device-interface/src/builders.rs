@@ -6,7 +6,7 @@
 use std::{future::Future, marker::PhantomData, rc::Rc};
 
 use jush_command_declarations::{
-    BringsDevice, Category, Group, Leaf, LeafKind, LeafOutput, NativeOperation, Node, Schema, StdinRead,
+    Group, Leaf, LeafKind, LeafOutput, NativeOperation, Node, Schema, StdinRead,
     command_schema_settings,
 };
 use futures_util::future::{LocalBoxFuture, ready};
@@ -22,7 +22,6 @@ pub struct GroupBuilder {
     summary: String,
     index_entry: Option<String>,
     details: Option<String>,
-    permissions: Vec<Category>,
     children: Vec<Declared>,
 }
 
@@ -33,7 +32,6 @@ impl GroupBuilder {
             summary: summary.into(),
             index_entry: None,
             details: None,
-            permissions: Vec::new(),
             children: Vec::new(),
         }
     }
@@ -49,23 +47,6 @@ impl GroupBuilder {
     /// the format of the files its commands read.
     pub fn details(mut self, details: impl Into<String>) -> Self {
         self.details = Some(details.into());
-        self
-    }
-
-    /// Declares a permission category the group's leaves may name: `id` is
-    /// `<group>.<name>`, `action` completes "Allow this conversation to
-    /// …", and `description` says what a grant allows.
-    pub fn permission(
-        mut self,
-        id: impl Into<String>,
-        action: impl Into<String>,
-        description: impl Into<String>,
-    ) -> Self {
-        self.permissions.push(Category {
-            id: id.into(),
-            action: action.into(),
-            description: description.into(),
-        });
         self
     }
 
@@ -104,7 +85,6 @@ impl From<GroupBuilder> for Declared {
                 summary: group.summary,
                 index_entry: group.index_entry,
                 details: group.details,
-                permissions: group.permissions,
                 subcommands,
             }),
             handlers,
@@ -152,9 +132,6 @@ impl LeafBuilder {
                 rest_field: None,
                 output: None,
                 media: false,
-                permission: None,
-                permission_field: None,
-                brings_device: None,
                 kind,
             },
             handler: None,
@@ -282,31 +259,6 @@ impl LeafBuilder {
             Ok(json) => self.leaf.output = Some(LeafOutput { json: Some(json) }),
             Err(error) => self.refuse(error),
         }
-        self
-    }
-
-    /// The permission category the command needs, which one of its groups
-    /// declares: the backend's dispatch runs the handler only in a
-    /// conversation the user allowed it for.
-    pub fn permission(mut self, category: impl Into<String>) -> Self {
-        self.leaf.permission = Some(category.into());
-        self
-    }
-
-    /// The permission category the command needs only in a call that gives
-    /// the input field `field`, which the call without it does not.
-    pub fn permission_when(mut self, category: impl Into<String>, field: impl Into<String>) -> Self {
-        self.leaf.permission = Some(category.into());
-        self.leaf.permission_field = Some(field.into());
-        self
-    }
-
-    /// The string field of the input that names a device the call may bring
-    /// into the conversation: the dispatch resolves it once, asks the user
-    /// for the user's devices when the conversation does not reach it yet,
-    /// and hands it to the handler as the invocation's `brought`.
-    pub fn brings_device(mut self, field: impl Into<String>) -> Self {
-        self.leaf.brings_device = Some(BringsDevice { field: field.into() });
         self
     }
 

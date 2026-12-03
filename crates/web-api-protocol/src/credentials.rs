@@ -243,17 +243,6 @@ pub struct CredentialFields(
     #[garde(length(min = 1), dive, custom(distinct_fields))] pub Vec<CredentialField>,
 );
 
-/// The answer to a credential request: every field's value by its name.
-/// The credential is kept as the request's `keep` says, which the agent
-/// chose.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RequestedValues {
-    /// Checked against the request's fields where it is answered.
-    #[garde(skip)]
-    pub values: BTreeMap<String, String>,
-}
-
 /// Each field's name once.
 pub fn distinct<'a>(names: impl IntoIterator<Item = &'a str>) -> garde::Result {
     let mut seen = BTreeSet::new();

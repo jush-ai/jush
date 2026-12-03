@@ -38,8 +38,6 @@
 //!   wait in their turn, as their training's tools hold a call until its
 //!   command ends, so a call holds that long and the tool's text names no
 //!   limit, which a model would plan around; a result that moved says why.
-//!   While the command waits for the user's permission, the call holds and
-//!   its window does not run: the user's allow, or a denial, ends the wait.
 //! - The user's send now ends a window at once. A steer, an agent's message,
 //!   a command report or another call of the step that returned end it once
 //!   the command has run [`ARRIVAL_WINDOW`]; each is read at the next
@@ -88,7 +86,7 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::{Arc, LazyLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use jush_agent_session::{
@@ -116,7 +114,7 @@ pub use result::{
     Look, Moved, VIEW_CHARS, interrupted_look, look_text, report_media, report_output, whole_look_text, whole_status,
 };
 pub use product::{
-    ChosenWorkflow, ContextAnswer, ContextSource, SeenBlock, ConversationProfiles, EFFORT_OFF, DeviceAsk, DeviceResolver,
+    ChosenWorkflow, ContextAnswer, ContextSource, SeenBlock, ConversationProfiles, EFFORT_OFF, DeviceResolver,
     ListedWorkflow, Named, WorkflowChild, WorkflowListing,
     ModelChoice, ModelEdit, NewProfileDraft, NodeContext, Profile, ProfileEdit, ProfileModel,
     SubagentSettings, SubagentSource, TIER_DEFAULT, Toolset, ToolsetSource, Unavailable, runs_on,
@@ -418,12 +416,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
                     root: self.root,
                     placement: placement.as_ref(),
                 };
-                let ask = DeviceAsk {
-                    device: &device.0,
-                    call: &call.tool_use_id,
-                    script: &input.script,
-                };
-                match self.devices.named_device(context, ask).await {
+                match self.devices.named_device(context, &device.0).await {
                     Ok(named) => named,
                     // A device that is not there, offline or refused runs
                     // nothing: the call's result says why.
@@ -636,12 +629,6 @@ impl Drop for CallStop {
 /// - something else waits for the agent, and the command has run
 ///   [`ARRIVAL_WINDOW`].
 ///
-/// While the command waits for the user's answer, neither time runs: each
-/// starts again from the moment the command goes on. A message the user sends
-/// now denies the request, and the call returns as any call does, with its
-/// command or when its window has passed; nothing else that arrives returns
-/// it while it waits.
-///
 /// Then returns its status, and what arrived when that ended the watch.
 /// Ending the watch never stops the command.
 async fn watch(
@@ -650,41 +637,13 @@ async fn watch(
     window_ms: Option<u32>,
     arrival: &Arrival,
 ) -> Result<(CommandStatus, Option<Moved>), ShellError> {
-    // Whether the command waits for the user, which its job tells once it has
-    // started; until then it does not.
-    let (told, awaits) = tokio::sync::watch::channel(false);
-    let telling = async {
-        if let Some(mut waits) = environment.awaits_user(command).await {
-            while told.send(*waits.borrow_and_update()).is_ok() && waits.changed().await.is_ok() {}
-        }
-        std::future::pending::<std::convert::Infallible>().await
-    };
-    let window = window(environment, command, window_ms, awaits.clone());
-    let sent_now = async {
-        arrival.sent_now_arrived().await;
-        // The message denies the request it arrives beside, and the
-        // command's end follows; it is read after the result.
-        if *awaits.borrow() {
-            std::future::pending::<()>().await;
-        }
-    };
     // What waits once the command has run its while, looked at then, so a
     // steer the user took back meanwhile counts for nothing.
     let other = async {
-        loop {
-            self::window(environment, command, Some(ARRIVAL_WINDOW), awaits.clone()).await?;
-            let mut asks = awaits.clone();
-            tokio::select! {
-                arrived = arrival.other_arrived() => {
-                    return Ok::<_, ShellError>(match arrived {
-                        Arrived::Input => Moved::Input,
-                        Arrived::Call => Moved::Call,
-                    });
-                }
-                // A command that waits for the user's answer holds its call,
-                // and runs its while again once it goes on.
-                _ = asks.wait_for(|awaits| *awaits) => {}
-            }
+        tokio::time::sleep(Duration::from_millis(ARRIVAL_WINDOW.into())).await;
+        match arrival.other_arrived().await {
+            Arrived::Input => Moved::Input,
+            Arrived::Call => Moved::Call,
         }
     };
     let mut moved = None;
@@ -692,64 +651,38 @@ async fn watch(
         ended = environment.ended(command) => {
             ended?;
         }
-        watched = window => watched?,
-        () = sent_now => moved = Some(Moved::SentNow),
-        arrived = other => moved = Some(arrived?),
-        never = telling => match never {},
+        watched = window(environment, command, window_ms) => watched?,
+        () = arrival.sent_now_arrived() => moved = Some(Moved::SentNow),
+        arrived = other => moved = Some(arrived),
     }
     Ok((environment.status(command)?, moved))
 }
 
-/// Resolves when the watch's time has passed (`watch`), which stands still
-/// while the command waits for the user's answer, `awaits`.
+/// Resolves when the watch's time has passed (`watch`).
 async fn window(
     environment: &dyn ShellEnvironment,
     command: &CommandId,
     window_ms: Option<u32>,
-    mut awaits: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ShellError> {
-    let time = window_ms.map_or(SERVICE_WINDOW, |window| Duration::from_millis(window.into()));
-    // When the command last went on after waiting for the user.
-    let mut resumed: Option<Instant> = None;
-    loop {
-        if *awaits.borrow_and_update() {
-            // The sender lives in the watch, which holds this window.
-            awaits.wait_for(|awaits| !*awaits).await.ok();
-            resumed = Some(Instant::now());
+    match window_ms {
+        Some(window) => {
+            tokio::time::sleep(Duration::from_millis(window.into())).await;
+            Ok(())
         }
-        let passes = async {
-            match window_ms {
-                Some(_) => {
-                    tokio::time::sleep(time).await;
-                    Ok(())
-                }
-                None => {
-                    tokio::select! {
-                        quiet = quiet(environment, command, resumed) => quiet,
-                        () = tokio::time::sleep(time) => Ok(()),
-                    }
-                }
+        None => {
+            tokio::select! {
+                quiet = quiet(environment, command) => quiet,
+                () = tokio::time::sleep(SERVICE_WINDOW) => Ok(()),
             }
-        };
-        tokio::select! {
-            passed = passes => return passed,
-            // The time starts again once the command goes on.
-            _ = awaits.wait_for(|awaits| *awaits) => {}
         }
     }
 }
 
-/// Resolves once `command`'s output has been quiet for [`QUIET`], counted from
-/// `resumed` when the command went on after waiting for the user; it waits for
-/// the moment the quiet would be reached, and looks again then.
-async fn quiet(
-    environment: &dyn ShellEnvironment,
-    command: &CommandId,
-    resumed: Option<Instant>,
-) -> Result<(), ShellError> {
+/// Resolves once `command`'s output has been quiet for [`QUIET`]; it waits
+/// for the moment the quiet would be reached, and looks again then.
+async fn quiet(environment: &dyn ShellEnvironment, command: &CommandId) -> Result<(), ShellError> {
     loop {
         let quiet = environment.quiet(command)?;
-        let quiet = resumed.map_or(quiet, |at| quiet.min(at.elapsed()));
         if quiet >= QUIET {
             return Ok(());
         }

@@ -1,12 +1,12 @@
 //! The product's `jush conversation` group
 //! (`crates/backend-device-access/src/device_commands.rs`).
 //!
-//! The group asks no permission. An agent renames its conversation at once:
-//! the title is the conversation's own, and the user renames it back as
-//! easily. Listing the user's projects and conversations, reading one's
-//! transcript (`history.rs`), sending a message to another's main agent and
-//! starting a conversation reach only the user's own conversations, all of
-//! which the user sees in the sidebar, stops and archives. An archived
+//! An agent renames its conversation at once: the title is the
+//! conversation's own, and the user renames it back as easily. Listing the
+//! user's projects and conversations, reading one's transcript
+//! (`history.rs`), sending a message to another's main agent and starting a
+//! conversation reach only the user's own conversations, all of which the
+//! user sees in the sidebar, stops and archives. An archived
 //! conversation is listed nowhere and receives nothing, so an archive keeps
 //! it out of the way. Where the conversation runs decides its project, so an
 //! agent moves it into or out of one with `jush device move`
@@ -268,6 +268,35 @@ struct Sender {
     origin: Option<BlockId>,
 }
 
+impl Shard {
+    /// Admits the message `message` builds for its recipient into the agent
+    /// `node` of the conversation, or into its nearest live ancestor when
+    /// that agent is closed: an agent's message to another conversation, and
+    /// the notice of its end (`wakes.rs`).
+    ///
+    /// Opens the conversation's tree, as an open does, when the tree is
+    /// closed. Answers the recipient once the message is in its checkpoint.
+    pub(crate) async fn admit_agent_message(
+        &self,
+        conversation: &ConversationId,
+        node: &NodeId,
+        message: &dyn Fn(&NodeId) -> AgentMessage,
+    ) -> Result<NodeId, String> {
+        let root = root_of(conversation);
+        if self.agent().tree(&root).is_none() {
+            // Counted before the open, so the close waits for it before the
+            // agent shuts down.
+            let _opening = self.tree_openers().token();
+            if self.is_closing() {
+                return Err("the backend is shutting down".into());
+            }
+            self.restore_tree(conversation).await?;
+        }
+        self.settle_failure_hold(conversation).await;
+        self.agent().admit_from_user(&root, node, message).await
+    }
+}
+
 /// Admits `content` into the main agent of the user's conversation `to`, an
 /// agent's message from `sender`, as `send` and `new` deliver one, and keeps
 /// the wake it asks for (`wakes.rs`).
@@ -287,7 +316,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, content: &
         event: AgentMessageEvent::Message {},
         origin: sender.origin.clone(),
     };
-    shard.permission_shard().admit(to, &root_of(to), &message).await?;
+    shard.admit_agent_message(to, &root_of(to), &message).await?;
     if sender.agent.conversation.as_ref().is_some_and(|conversation| conversation.wakes) {
         let wake = PendingWake {
             recipient: to.clone(),

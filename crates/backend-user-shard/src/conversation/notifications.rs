@@ -4,7 +4,7 @@
 //!
 //! - a turn of the root that the user asked for and that ends, with an
 //!   answer or an error, once the conversation no longer runs;
-//! - a request that asks the user;
+//! - an agent's request for a credential;
 //! - what the agent sends with `jush notify send`.
 //!
 //! Each goes, in the background and in the order they came, to the subscriptions
@@ -64,8 +64,8 @@ use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
 use jush_shared_types::BlockId;
 use jush_web_api_protocol::ids::ConversationId;
-use jush_web_api_protocol::permissions::PermissionRequestId;
-use jush_web_api_protocol::push::{ANSWER_START_CHARS, IN_USE_MINUTES, PushAsk, PushMessage};
+use jush_web_api_protocol::credential_requests::CredentialRequestId;
+use jush_web_api_protocol::push::{ANSWER_START_CHARS, IN_USE_MINUTES, PushMessage};
 use jush_web_api_protocol::sessions::SessionId;
 use tokio::time::Instant;
 
@@ -312,19 +312,20 @@ impl Shard {
         self.push(message, None);
     }
 
-    /// Notifies that the conversation asks the user what `ask` says.
-    pub(crate) fn notify_asked(&self, conversation: &ConversationId, request: PermissionRequestId, ask: PushAsk) {
+    /// Notifies that an agent of the conversation asks the user to save the
+    /// credential `name`.
+    pub(crate) fn notify_asked(&self, conversation: &ConversationId, request: CredentialRequestId, name: String) {
         let this = self.this();
         let conversation = conversation.clone();
         self.tasks().spawn_local(async move {
             let Some(title) = this.conversation_title(&conversation).await else {
                 return;
             };
-            let message = PushMessage::Permission {
+            let message = PushMessage::CredentialRequest {
                 conversation_id: conversation,
                 title,
                 request,
-                ask,
+                name,
             };
             this.push(message, None);
         });
@@ -400,7 +401,7 @@ impl Shard {
             let kind = match &message {
                 PushMessage::TurnFinished { .. } => "turn_finished",
                 PushMessage::TurnFailed { .. } => "turn_failed",
-                PushMessage::Permission { .. } => "ask",
+                PushMessage::CredentialRequest { .. } => "credential_request",
                 PushMessage::Agent { .. } => "agent",
             };
             let Recipients { now: recipients, shown: suppressed, elsewhere } = recipients;

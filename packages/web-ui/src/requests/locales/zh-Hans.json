@@ -1,0 +1,24 @@
+{
+  "request": {
+    "decline": "拒绝",
+    "save": "保存",
+    "updateCredential": "更新凭据",
+    "saveCredential": "保存凭据",
+    "kept": {
+      "1h": "保留 1 小时",
+      "1d": "保留 1 天",
+      "30d": "保留 30 天",
+      "always": "保留至你删除"
+    },
+    "needsValues": "每个字段都需要一个值。",
+    "progress": "{position} / {count}"
+  },
+  "notificationsCard": {
+    "title": "智能体无法通知你",
+    "body": "你的浏览器都没有开启通知。开启后，智能体完成或需要你时会提醒你，即使关闭 Jush 也会收到。",
+    "blocked": "通知已在此浏览器的网站设置中阻止。",
+    "unsupported": "此浏览器不支持通知。",
+    "dismiss": "忽略",
+    "turnOn": "开启通知"
+  }
+}

@@ -41,16 +41,15 @@ use std::rc::{Rc, Weak};
 
 use bytes::Bytes;
 use jush_backend_database::sequences;
-use jush_backend_device_access::device_commands::{reachable, resolve_device};
+use jush_backend_device_access::device_commands::reachable;
 use jush_backend_device_access::root_of;
 use jush_plugin_host::Lost;
 use jush_backend_database::server_log::ServerLog;
 use jush_runner_client::{CommandCatalog, DirectAdmission, ForwardEvent, DeviceLog, JobOrigin, LinkPolicy, PackageEvent};
 use jush_runner_protocol::wire::{DeviceLogLine, LinkedWorktree};
 use jush_backend_runners::device_key::conversation_of;
-use jush_backend_permissions::Need;
 use jush_command_protocol::ResidentSequence;
-use jush_device_interface::{BroughtDevice, RpcError, RpcInvocation, RpcPort};
+use jush_device_interface::{RpcError, RpcInvocation, RpcPort};
 use jush_shared_gates::{GateLease, Purpose};
 use jush_shared_types::{BlobRef, Sequence};
 use jush_web_api_protocol::devices::DeviceKind;
@@ -161,13 +160,7 @@ impl LinkPolicy for ShardPolicy {
         })
     }
 
-    /// Runs the call in its node's commands.
-    ///
-    /// Once the command set checked the call, what it needs is checked against the
-    /// conversation's grants before the handler runs: its leaf's category, or
-    /// the device its `bringsDevice` argument brings into the conversation, which
-    /// the grant of the user's devices covers. A call that lacks it waits for the
-    /// user's answer.
+    /// Runs the call in its node's commands, once the command set checked it.
     fn dispatch(
         &self,
         job: Rc<JobOrigin>,
@@ -178,47 +171,7 @@ impl LinkPolicy for ShardPolicy {
         Box::pin(async move {
             let shard = shard.map_err(RpcError::Failed)?;
             let commands = shard.commands().commands_of(&job).map_err(RpcError::Failed)?;
-            let path = invocation.path.clone();
-            // A usage error, the check's or the handler's, is told with the
-            // leaf's usage.
-            let run = async {
-                let checked = commands.check(&invocation)?;
-                let handler = checked.handler.clone();
-                // The device is resolved here once: the check asks for that very
-                // device, and the handler acts on it without reading the name
-                // again, so a rename meanwhile cannot make them differ.
-                let brought = match &checked.brings_device {
-                    Some(named) => {
-                        let conversation = ConversationId::try_from(invocation.context.conversation.as_str())
-                            .map_err(|_| RpcError::Failed("the call names no conversation".into()))?;
-                        let named = resolve_device(shard.device_shard(), &conversation, named).await?;
-                        Some(BroughtDevice {
-                            device: named.device.to_string(),
-                            name: named.name,
-                            cloud: named.cloud,
-                        })
-                    }
-                    None => None,
-                };
-                // A leaf declares a category or brings a device, never both
-                // (`command-declarations`).
-                let need = match (&brought, checked.category) {
-                    (Some(brought), _) => Some(Need::Device {
-                        id: DeviceId::try_from(brought.device.clone())
-                            .map_err(|_| RpcError::Failed("the resolved device has no id".into()))?,
-                        name: brought.name.clone(),
-                    }),
-                    (None, Some(category)) => Some(Need::Category(category)),
-                    (None, None) => None,
-                };
-                if let Some(need) = need {
-                    jush_backend_permissions::check(shard.permission_shard(), &invocation, need, &port).await?;
-                }
-                let mut invocation = invocation;
-                invocation.brought = brought;
-                handler.call(invocation, port).await
-            };
-            run.await.map_err(|error| commands.tell(&path, error))
+            commands.dispatch(invocation, port).await
         })
     }
 

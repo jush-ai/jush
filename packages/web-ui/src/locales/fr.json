@@ -184,7 +184,7 @@
     "block_not_found": "Cette partie de la conversation est introuvable.",
     "transcript_changed": "La conversation a changé. Rechargez-la pour continuer.",
     "conversation_unreadable": "Le serveur n’a pas pu lire l’historique de cette conversation.",
-    "permission_request_not_found": "Cette demande a déjà reçu une réponse.",
+    "credential_request_not_found": "Cette demande a déjà reçu une réponse.",
     "invalid_answer": "La réponse ne correspond pas à la demande.",
     "invalid_answer_missing": "Saisissez une valeur pour « {field} ».",
     "credential_not_found": "L’identifiant est introuvable.",

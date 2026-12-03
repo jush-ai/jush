@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AgentServer,
-    profile_commands::{PROFILES_CATEGORY, profiles_group},
-    workflow_commands::{WORKFLOW_CATEGORY, workflows_group},
+    profile_commands::profiles_group,
+    workflow_commands::workflows_group,
     shell_output::shell_group,
     tree::{ShownAgent, StartInput, Stop, Tree, TreeEntry, list_text},
 };
@@ -276,9 +276,6 @@ fn agent_group<H: DeviceResolver>(server: Weak<AgentServer<H>>, can_spawn: bool)
         "Agent tree communication: this session may not spawn subagents; send, list and show any live agent."
     };
     let mut group = GroupBuilder::new("agent", summary).index_entry(AGENT_ENTRY);
-    for (category, action, description) in [PROFILES_CATEGORY, WORKFLOW_CATEGORY] {
-        group = group.permission(category, action, description);
-    }
     if can_spawn {
         group = group.leaf(
             LeafBuilder::rpc("spawn", SPAWN_SUMMARY)

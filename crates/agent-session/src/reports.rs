@@ -19,8 +19,7 @@
 //! - A command still running after the silence limit with no output is the one
 //!   thing besides an end that wakes the node, and only once, so a hung command
 //!   reaches it and a slow one that prints nothing costs it one request. The
-//!   limit counts from the command's last output, and again from the moment a
-//!   command that waited for the user's answer goes on.
+//!   limit counts from the command's last output.
 //! - A report names its command by number and the title of the call that
 //!   started it, which the command's record keeps, so it reads the same
 //!   whatever became of the call or the process that watched it.
@@ -44,7 +43,6 @@ use std::{
 
 use jush_agent_store::{CommandWatch, Watch};
 use jush_shared_types::{CommandId, ReportEvent};
-use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{SessionShared, input::Opens};
@@ -239,43 +237,9 @@ async fn watch_command(session: Weak<SessionShared>, command: CommandId, watch: 
 }
 
 /// Waits until `command` has printed nothing for `silence`.
-///
-/// A command that waits for the user's answer is not silent, since nothing
-/// about it changes until the user answers. Its silence counts again from the
-/// moment it goes on.
 async fn next_silence(runtime: &dyn SessionRuntime, command: &CommandId, silence: Duration) {
-    // When the command last went on after waiting for the user.
-    let mut resumed: Option<Instant> = None;
-    loop {
-        let quiet = runtime.quiet(command).unwrap_or_default();
-        let quiet = resumed.map_or(quiet, |at| quiet.min(at.elapsed()));
-        let left = silence.saturating_sub(quiet);
-        // A job that has not started has not asked for anything.
-        let started = tokio::select! {
-            started = runtime.awaits_user(command) => started,
-            () = tokio::time::sleep(left) => return,
-        };
-        let Some(mut awaits) = started else {
-            tokio::time::sleep(left).await;
-            return;
-        };
-        if *awaits.borrow_and_update() {
-            // A job gone has ended, which the command's end tells.
-            if awaits.wait_for(|awaits| !*awaits).await.is_err() {
-                return std::future::pending().await;
-            }
-            resumed = Some(Instant::now());
-            continue;
-        }
-        tokio::select! {
-            () = tokio::time::sleep(left) => return,
-            began = awaits.wait_for(|awaits| *awaits) => {
-                if began.is_err() {
-                    return std::future::pending().await;
-                }
-            }
-        }
-    }
+    let quiet = runtime.quiet(command).unwrap_or_default();
+    tokio::time::sleep(silence.saturating_sub(quiet)).await;
 }
 
 /// Asks the node for `command`'s report now, and admits it as input when

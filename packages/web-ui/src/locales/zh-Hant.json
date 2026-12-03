@@ -184,7 +184,7 @@
     "block_not_found": "找不到對話的該部分。",
     "transcript_changed": "對話已變更。請重新載入以繼續。",
     "conversation_unreadable": "伺服器無法讀取此對話的紀錄。",
-    "permission_request_not_found": "此請求已獲得回覆。",
+    "credential_request_not_found": "此請求已獲得回覆。",
     "invalid_answer": "回覆與請求不符。",
     "invalid_answer_missing": "請為「{field}」輸入值。",
     "credential_not_found": "找不到憑證。",

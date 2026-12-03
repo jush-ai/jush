@@ -15,10 +15,9 @@
 //! - `move` makes a device and a directory where the conversation runs, at once,
 //!   and answers once it is made.
 //!
-//! Bringing in a device the conversation does not reach asks the user for
-//! that device (`bringsDevice`), and the call that brings it in attaches it.
-//! Pairing asks nothing: the agent pairs a computer it already runs commands
-//! on, and the pairing attaches it.
+//! A call that names a device the conversation does not reach attaches it,
+//! asking nothing, as the user attaches one on the page. Pairing attaches the
+//! computer the agent paired.
 //!
 //! A `shell` job carries its invoking job's command context, caller and
 //! commands. Its standard input and output are the calling command's. A script
@@ -60,7 +59,7 @@ use jush_runner_client::{JobEnd, JobStart, Pipe, RemoteJob, Withdrawal};
 use jush_command_declarations::MAX_STDIN_BODY;
 use jush_device_interface::{
     Call, GroupBuilder, LeafBuilder, ProcessEnd, RpcError,
-    BroughtDevice, RpcInvocation, RpcPort, TypedRpc,
+    RpcInvocation, RpcPort, TypedRpc,
 };
 use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_shared_types::{
@@ -97,13 +96,13 @@ const PAIR_SUMMARY: &str = "Pair the computer whose installer shows `<code>` wit
 
 const DETACH_SUMMARY: &str = "Detach an attached device, by name or id from `jush device list`, at once; this conversation's commands that run there end, except those of a subagent that works there.";
 
-const LIST_SUMMARY: &str = "List the user's devices and the Cloud, each with what it is to this conversation: name, id, status (a stopped Cloud wakes for work), role (primary, attached, subagent for a device only a subagent works on, or none), its system, CPU, memory and disk with how busy each is now, and the directory commands start in. A `shell` call's `device`, `jush device shell --device` and `jush device move` take any of them; one the conversation does not reach asks the user once.";
+const LIST_SUMMARY: &str = "List the user's devices and the Cloud, each with what it is to this conversation: name, id, status (a stopped Cloud wakes for work), role (primary, attached, subagent for a device only a subagent works on, or none), its system, CPU, memory and disk with how busy each is now, and the directory commands start in. A `shell` call's `device`, `jush device shell --device` and `jush device move` take any of them, attaching one the conversation does not reach.";
 
 const SHOW_SUMMARY: &str = "Show one device of `jush device list`, by name or id, in full: its system, processor, GPUs, memory, disk, uptime and runner release, with how busy it is now.";
 
 const CURRENT_SUMMARY: &str = "Show the primary device, where a `shell` call without `device` runs: its name, id, status, project and directory.";
 
-const SHELL_SUMMARY: &str = "Stream bytes between this device and another one's bash, as ssh does; to run a script on a device, a `shell` call with `device` runs it without this device in between. `jush device shell --device <name|id> <script>`, or without the script argument, the script on stdin, so one with quotes of its own needs no escaping (`jush device shell --device ci <<'EOF'` … `EOF`). Any device `jush device list` shows: one this conversation does not reach is attached first, which asks the user once. The script starts in that device's directory, which `jush device list` shows and no `cd` changes. With a script argument, this command's stdin and stdout are the script's, byte-faithfully and streaming, so archives pipe cleanly both ways (`jush device shell --device ci \"tar c -C /work .\" | tar x`, `tar c . | jush device shell --device ci \"tar x -C /work\"`); a script read from stdin has no stdin of its own. stderr and the exit code pass through.";
+const SHELL_SUMMARY: &str = "Stream bytes between this device and another one's bash, as ssh does; to run a script on a device, a `shell` call with `device` runs it without this device in between. `jush device shell --device <name|id> <script>`, or without the script argument, the script on stdin, so one with quotes of its own needs no escaping (`jush device shell --device ci <<'EOF'` … `EOF`). Any device `jush device list` shows: one this conversation does not reach is attached first. The script starts in that device's directory, which `jush device list` shows and no `cd` changes. With a script argument, this command's stdin and stdout are the script's, byte-faithfully and streaming, so archives pipe cleanly both ways (`jush device shell --device ci \"tar c -C /work .\" | tar x`, `tar c . | jush device shell --device ci \"tar x -C /work\"`); a script read from stdin has no stdin of its own. stderr and the exit code pass through.";
 
 /// The input of a leaf that takes none, such as `jush device list`.
 #[derive(Deserialize, JsonSchema)]
@@ -123,7 +122,6 @@ struct ShowArgs {
 #[serde(deny_unknown_fields)]
 struct AttachArgs {
     /// Device name or id from jush device list
-    #[expect(dead_code, reason = "the dispatch resolves it, as the call's `brought`")]
     device: String,
 }
 
@@ -159,7 +157,6 @@ struct PairArgs {
 #[serde(deny_unknown_fields)]
 struct MoveArgs {
     /// Device name or device id from jush device list; Cloud for the user's Cloud
-    #[expect(dead_code, reason = "the dispatch resolves it, as the call's `brought`")]
     device: String,
     /// An absolute directory on that device, which must exist
     #[schemars(length(min = 1))]
@@ -179,7 +176,6 @@ struct DetachArgs {
 #[serde(deny_unknown_fields)]
 struct ShellArgs {
     /// Device name or device id from jush device list; Cloud for the user's Cloud
-    #[expect(dead_code, reason = "the dispatch resolves it, as the call's `brought`")]
     device: String,
     /// One quoted shell script argument, to which stdin is streamed; without
     /// it, stdin is the script
@@ -215,7 +211,6 @@ pub fn device_group(shard: Weak<dyn DeviceShard>) -> GroupBuilder {
             LeafBuilder::rpc("shell", SHELL_SUMMARY)
                 .input::<ShellArgs>()
                 .positionals(["script"])
-                .brings_device("device")
                 .failure_output("writes the reason to stderr and exits non-zero (127 when the device cannot run bash)")
                 .bind(TypedRpc::new(verb(shard.clone(), shell))),
         )
@@ -234,7 +229,6 @@ pub fn device_group(shard: Weak<dyn DeviceShard>) -> GroupBuilder {
             LeafBuilder::rpc("attach", ATTACH_SUMMARY)
                 .input::<AttachArgs>()
                 .positionals(["device"])
-                .brings_device("device")
                 .bind(TypedRpc::new(verb(shard.clone(), attach))),
         )
         .leaf(
@@ -247,13 +241,12 @@ pub fn device_group(shard: Weak<dyn DeviceShard>) -> GroupBuilder {
             LeafBuilder::rpc("move", MOVE_SUMMARY)
                 .input::<MoveArgs>()
                 .positionals(["device", "directory"])
-                .brings_device("device")
                 .bind(TypedRpc::new(verb(shard, move_to))),
         )
 }
 
-/// A device a device name or id names, as `jush device move` and the dispatch
-/// read it: the device, and the name the user knows it by.
+/// A device a device name or id names: the device, and the name the user
+/// knows it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedDevice {
     pub device: DeviceId,
@@ -262,8 +255,7 @@ pub struct NamedDevice {
     pub cloud: bool,
 }
 
-/// The device `wanted` names, as a `bringsDevice` argument that names a device is
-/// resolved, once, by the dispatch.
+/// The device `wanted` names, as a command's device argument names it.
 ///
 /// Of the devices it may stand for, the first in this order wins:
 ///
@@ -287,14 +279,12 @@ pub async fn resolve_device(
 /// runs there (`crates/agent-tools/src/product.rs`).
 ///
 /// A device the conversation does not reach yet, or reaches only through a
-/// subagent, is attached first once `allowed` passes it, which asks the user
-/// as the dispatch asks for an `rpc` call's `bringsDevice` argument. Such
-/// calls take turns ([`ConversationSlot::bringing`](crate::access::ConversationSlot)).
+/// subagent, is attached first. Such calls take turns
+/// ([`ConversationSlot::bringing`](crate::access::ConversationSlot)).
 pub async fn call_device(
     shard: &dyn DeviceShard,
     conversation: &ConversationId,
     named: &NamedDevice,
-    allowed: impl AsyncFnOnce() -> Result<(), String>,
 ) -> Result<ReachableDevice, String> {
     let reached = async || {
         reachable(shard, conversation)
@@ -314,21 +304,12 @@ pub async fn call_device(
     if let Some(device) = reached().await? {
         return Ok(device);
     }
-    allowed().await?;
     attach_device(shard, conversation, &named.device, &named.name)
         .await
         .map_err(|error| error.to_string())?;
     reached()
         .await?
         .ok_or_else(|| format!("{}: not reachable from this conversation (see `jush device list`)", named.name))
-}
-
-/// The device the dispatch resolved for the call's `bringsDevice` argument.
-pub fn brought(invocation: &RpcInvocation) -> Result<&BroughtDevice, RpcError> {
-    invocation
-        .brought
-        .as_ref()
-        .ok_or_else(|| RpcError::Failed("the dispatch resolved no device for this call".into()))
 }
 
 /// Each of the user's devices `wanted` may name, in [`resolve_device`]'s order.
@@ -649,12 +630,10 @@ async fn attach(
     call: Call<AttachArgs>,
     port: RpcPort,
 ) -> Result<u8, RpcError> {
-    let Call { invocation, .. } = call;
+    let Call { invocation, args } = call;
     let conversation = conversation_of(&invocation)?;
-    let named = brought(&invocation)?;
-    let device = DeviceId::try_from(named.device.clone())
-        .map_err(|_| RpcError::Failed("the dispatch resolved no device".into()))?;
-    let attached = attach_device(&*shard, &conversation, &device, &named.name).await?;
+    let named = resolve_device(&*shard, &conversation, &args.device).await?;
+    let attached = attach_device(&*shard, &conversation, &named.device, &named.name).await?;
     port.stdout(format!(
         "Attached {} as {attached}; run commands there with a `shell` call's `device: {attached}`.\n",
         named.name
@@ -791,20 +770,18 @@ async fn detach(
 /// nothing.
 async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let Call {
-        args: MoveArgs { directory, .. },
+        args: MoveArgs { device, directory },
         invocation,
     } = call;
     let conversation = conversation_of(&invocation)?;
-    let brought = brought(&invocation)?;
-    let device = DeviceId::try_from(brought.device.clone())
-        .map_err(|_| RpcError::Failed("the dispatch resolved no device".into()))?;
-    let target = if brought.cloud {
+    let named = resolve_device(&*shard, &conversation, &device).await?;
+    let target = if named.cloud {
         ConversationTarget::Cloud {
             path: Some(directory),
         }
     } else {
         ConversationTarget::Device {
-            device_id: device,
+            device_id: named.device,
             path: directory,
         }
     };
@@ -820,7 +797,7 @@ async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort
     match moved.map_err(|refusal| RpcError::Failed(refusal.to_string()))? {
         None => port.stdout("This conversation runs there already.\n").await?,
         Some(switched) => {
-            port.stdout(format!("Moved to {} ({}).\n", brought.name, switched.switch.to.path()))
+            port.stdout(format!("Moved to {} ({}).\n", named.name, switched.switch.to.path()))
                 .await?;
         }
     }
@@ -910,7 +887,7 @@ async fn shell(
     port: RpcPort,
 ) -> Result<u8, RpcError> {
     let Call {
-        args: ShellArgs { script, .. },
+        args: ShellArgs { device, script },
         invocation,
     } = call;
     // Without a script argument stdin is the script, as `ssh host bash -s`
@@ -922,20 +899,17 @@ async fn shell(
         None => (script_from_stdin(&port).await?, false),
     };
     let conversation = conversation_of(&invocation)?;
-    let wanted = brought(&invocation)?;
-    // A device only a subagent works on is not the conversation's own: the
-    // dispatch asked for it as for any other, and attaching it keeps the
-    // answer.
+    let wanted = resolve_device(&*shard, &conversation, &device).await?;
+    // A device only a subagent works on is not the conversation's own, and
+    // is attached as any other.
     let reached = |devices: &[ReachableDevice]| {
         devices
             .iter()
-            .position(|each| each.device.as_str() == wanted.device && each.role != DeviceRole::Agent)
+            .position(|each| each.device == wanted.device && each.role != DeviceRole::Agent)
     };
     let mut devices = reachable(&*shard, &conversation).await?;
     if reached(&devices).is_none() {
-        let device = DeviceId::try_from(wanted.device.clone())
-            .map_err(|_| RpcError::Failed("the dispatch resolved no device".into()))?;
-        attach_device(&*shard, &conversation, &device, &wanted.name).await?;
+        attach_device(&*shard, &conversation, &wanted.device, &wanted.name).await?;
         devices = reachable(&*shard, &conversation).await?;
     }
     let Some(target) = reached(&devices).map(|at| &devices[at]) else {

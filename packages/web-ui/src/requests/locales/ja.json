@@ -1,0 +1,24 @@
+{
+  "request": {
+    "decline": "拒否",
+    "save": "保存",
+    "updateCredential": "認証情報を更新",
+    "saveCredential": "認証情報を保存",
+    "kept": {
+      "1h": "1 時間保持",
+      "1d": "1 日間保持",
+      "30d": "30 日間保持",
+      "always": "削除するまで保持"
+    },
+    "needsValues": "すべての項目に値が必要です。",
+    "progress": "{position} / {count}"
+  },
+  "notificationsCard": {
+    "title": "エージェントから通知できません",
+    "body": "どのブラウザーでも通知がオフになっています。オンにすると、エージェントの完了時や対応が必要なときに、Jush を閉じていても通知されます。",
+    "blocked": "通知はこのブラウザーのサイト設定でブロックされています。",
+    "unsupported": "このブラウザーは通知に対応していません。",
+    "dismiss": "閉じる",
+    "turnOn": "通知をオンにする"
+  }
+}

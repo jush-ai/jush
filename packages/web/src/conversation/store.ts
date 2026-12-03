@@ -417,7 +417,7 @@ export const useConversations = defineStore('conversations', () => {
       | 'revision'
       | 'readRevision'
       | 'unread'
-      | 'unreadPermissionRequests'
+      | 'unreadCredentialRequests'
       | 'createdAt'
       | 'updatedAt'
     >,
@@ -438,7 +438,7 @@ export const useConversations = defineStore('conversations', () => {
       readRevision: record.readRevision,
       unread: record.unread,
       // The sidebar's mark settles once the request is read, though it still waits.
-      needsYou: record.unreadPermissionRequests > 0,
+      needsYou: record.unreadCredentialRequests > 0,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     }
@@ -911,8 +911,8 @@ export const useConversations = defineStore('conversations', () => {
           // A draft is created where the page chose, never in a worktree.
           worktree: null,
           scheduled: false,
-          permissionRequests: 0,
-          unreadPermissionRequests: 0,
+          credentialRequests: 0,
+          unreadCredentialRequests: 0,
           status: 'idle',
           revision: 0,
           readRevision: 0,
@@ -2848,8 +2848,8 @@ export const useConversations = defineStore('conversations', () => {
       revision: 0,
       readRevision: 0,
       unread: null,
-      permissionRequests: 0,
-      unreadPermissionRequests: 0,
+      credentialRequests: 0,
+      unreadCredentialRequests: 0,
       createdAt: now,
       updatedAt: now,
       status: 'idle',
@@ -3058,7 +3058,7 @@ export const useConversations = defineStore('conversations', () => {
         const readRevision = Math.max(record.readRevision, revision)
         // Read through the entry's revision, the page read the end its mark
         // stands for; read short of it, the backend's next entry says.
-        return { ...record, readRevision, unread: record.revision > readRevision ? record.unread : null, unreadPermissionRequests: 0 }
+        return { ...record, readRevision, unread: record.revision > readRevision ? record.unread : null, unreadCredentialRequests: 0 }
       }))
     const waiting = acknowledgements.get(id)
     if (waiting) {

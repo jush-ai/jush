@@ -55,7 +55,18 @@
       "conversationFinished": "チャットが完了しました",
       "conversationFailed": "チャットが失敗しました",
       "conversationStopped": "チャットが停止しました",
-      "unnamed": "エージェント {number}"
+      "unnamed": "エージェント {number}",
+      "actions": {
+        "credentials_use": "認証情報の使用",
+        "device_use": "デバイスの使用",
+        "providers_manage": "プロバイダーの管理",
+        "agent_profiles": "サブエージェントプロファイルの変更",
+        "agent_workflow": "ワークフローの変更",
+        "skills_manage": "スキルの管理"
+      },
+      "useDevice": "「{name}」の使用",
+      "pair": "コンピューターのペアリングとアクセス",
+      "useCredential": "認証情報「{name}」の使用"
     },
     "report": {
       "finished": "コマンドが完了しました",

@@ -71,7 +71,7 @@
 //!   |-- backend-providers (the credential vault)
 //!   `-- backend-http (the HTTP edge)
 //!         `-- backend-user-shard (the user's shard, conversations)
-//!               |-- backend-permissions (conversation permissions)
+//!               |-- backend-credential-requests (an agent's credential requests)
 //!               |-- backend-device-access --> backend-cloud, backend-runners
 //!               |-- backend-cloud -------> backend-runners, backend-providers,
 //!               |                          backend-idle-watch

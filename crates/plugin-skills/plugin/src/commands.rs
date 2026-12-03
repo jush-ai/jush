@@ -1,9 +1,5 @@
 //! `jush skills`: the agent's only way to manage the user's skills, acting as
 //! the page's methods do and failing as they would.
-//!
-//! Every command but `list` names the category Manage Skills, so the backend's
-//! dispatch runs it only in a conversation the user allowed it for. The plugin
-//! never sees a permission.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -22,15 +18,10 @@ use crate::origin::Origin;
 use crate::sources::{self, Source, SourceState};
 use crate::{Fetched, State};
 
-/// The group's category: what the user allows a conversation.
-const MANAGE: &str = "skills.manage";
-
 const SUMMARY: &str = "The user's skills: list, add, update, remove, enable, disable. A source is Global, whose skills every conversation receives, or a workspace's, whose skills that workspace's conversations receive; these commands see Global's and this conversation's workspace's. Jush sees only the skills these commands install; one another tool installs reaches no other device and no other conversation. Name a source by its repository, owner/repo for GitHub or an https URL; any spelling of one repository names the same source.";
 
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "The user's skills: list, add, update, remove, enable, disable; a skill is installed only this way.";
-
-const MANAGE_DESCRIPTION: &str = "Manage Skills lets the agents of this conversation add, update and remove skill sources and turn skills on or off. Global skills reach every conversation and a workspace's skills reach that workspace's conversations, and the skills that are on are installed on the devices those conversations use.";
 
 const REFUSED_OUTPUT: &str =
     "writes the reason to stderr and exits non-zero, having changed nothing the reason does not name";
@@ -76,7 +67,6 @@ struct RepositoryArgs {
 pub(crate) fn commands() -> CommandPlugin {
     let group = GroupBuilder::new("skills", SUMMARY)
         .index_entry(ENTRY)
-        .permission(MANAGE, "manage skills", MANAGE_DESCRIPTION)
         .leaf(
             LeafBuilder::rpc("list", "The skill sources of Global and of this conversation's workspace with their skills, whether each is on, and whether an update is available.")
                 .input::<ListArgs>()
@@ -89,7 +79,6 @@ pub(crate) fn commands() -> CommandPlugin {
                 .input::<AddArgs>()
                 .positionals(["repository"])
                 .describe("skill", "A skill of the source to turn on; the others stay off")
-                .permission(MANAGE)
                 .success_output("the commit pinned and the skills turned on and left off")
                 .failure_output(format!("a repository that is not owner/repo, an https URL or an SSH address, one added already in any place, naming the place, an SSH address without --fetch-with, a --fetch-with device that is not paired or is offline, a failed fetch (the source stays, showing its failure), or a --skill the commit lacks or whose name a skill that is on has (the source stays, its skills as a new source's start); {REFUSED_OUTPUT}"))
                 .bind(PortHandled),
@@ -98,7 +87,6 @@ pub(crate) fn commands() -> CommandPlugin {
             LeafBuilder::rpc("update", "Fetch a source again, pin its newest commit, and wait for the fetch.")
                 .input::<RepositoryArgs>()
                 .positionals(["repository"])
-                .permission(MANAGE)
                 .success_output("the commit pinned and the skills turned on or off, or that nothing changed")
                 .failure_output(format!("a repository neither Global nor this conversation's workspace has, a source whose device is offline or no longer paired, or a failed fetch; {REFUSED_OUTPUT}"))
                 .bind(PortHandled),
@@ -107,7 +95,6 @@ pub(crate) fn commands() -> CommandPlugin {
             LeafBuilder::rpc("remove", "Remove a source and its skills.")
                 .input::<RepositoryArgs>()
                 .positionals(["repository"])
-                .permission(MANAGE)
                 .success_output("the source and the skills removed")
                 .failure_output(format!("a repository neither Global nor this conversation's workspace has; {REFUSED_OUTPUT}"))
                 .bind(PortHandled),
@@ -117,7 +104,6 @@ pub(crate) fn commands() -> CommandPlugin {
                 .input::<SkillsArgs>()
                 .positionals(["repository"])
                 .describe("skill", "A skill of the source to turn on; every skill when none is given")
-                .permission(MANAGE)
                 .success_output("the skills turned on")
                 .failure_output(format!("a repository neither Global nor this conversation's workspace has, a skill the source lacks, or a skill whose name a skill that is on in any place has, naming that skill's source and place; {REFUSED_OUTPUT}"))
                 .bind(PortHandled),
@@ -127,7 +113,6 @@ pub(crate) fn commands() -> CommandPlugin {
                 .input::<SkillsArgs>()
                 .positionals(["repository"])
                 .describe("skill", "A skill of the source to turn off; every skill when none is given")
-                .permission(MANAGE)
                 .success_output("the skills turned off")
                 .failure_output(format!("a repository neither Global nor this conversation's workspace has, or a skill the source lacks; {REFUSED_OUTPUT}"))
                 .bind(PortHandled),

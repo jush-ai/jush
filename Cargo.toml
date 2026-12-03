@@ -29,7 +29,7 @@ members = [
   "crates/server",
   "crates/supervisor-protocol",
   "crates/backend-page-sync",
-  "crates/backend-permissions",
+  "crates/backend-credential-requests",
   "crates/plugin-browser/protocol",
   "crates/plugin-mobile/protocol",
   "crates/plugin-mobile/command",

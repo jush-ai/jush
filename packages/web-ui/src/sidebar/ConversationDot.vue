@@ -6,7 +6,7 @@ import CornerDot from '@jush-ai/web-ui/ui/CornerDot.vue'
 import { conversationDotTone } from './conversation-dot'
 import type { SidebarConversation } from './types'
 
-// One quiet mark: yellow while a permission request waits for the user and has
+// One quiet mark: yellow while a credential request waits for the user and has
 // not been read, the same size as every other dot and with nothing around it,
 // over every other mark. Otherwise it is the tone the conversation's state wears
 // on its tab too: the accent breathing while it runs, green once finished and

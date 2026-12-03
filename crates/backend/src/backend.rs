@@ -68,7 +68,6 @@ use jush_backend_user_shard::conversation::search::{follow_resets, index_at_star
 use jush_backend_user_shard::conversation::{
     arm_idle_compactions, finish_deletions, recover_forks, resume_after_restart,
 };
-use jush_backend_user_shard::shard::deliver_decisions;
 use jush_backend_user_shard::services::{
     CloseError, ProviderSetup, ServiceKeys, ServiceSettings, Services, ServicesError, Storage,
 };
@@ -565,10 +564,6 @@ impl Backend {
         // when it starts, and the next start withdraws the requests.
         start_step("credential_requests", services.control.withdraw_credential_requests()).await;
         start_step("expired_credentials", services.control.expire_all_user_credentials()).await;
-        // Each permission decision whose message a restart cut off reaches
-        // the agent that asked. A failure does not stop the start: the next
-        // start delivers it.
-        start_step("permission_decisions", deliver_decisions(&services.control, &shards.shards())).await;
         // Each root's turn the last shutdown interrupted goes on, in the
         // background, as the user's Resume would, and so do the subagents it
         // interrupted while their root rested, unless the user turned that

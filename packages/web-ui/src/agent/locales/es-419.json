@@ -55,7 +55,18 @@
       "conversationFinished": "El chat terminó",
       "conversationFailed": "El chat falló",
       "conversationStopped": "El chat se detuvo",
-      "unnamed": "Agente {number}"
+      "unnamed": "Agente {number}",
+      "actions": {
+        "credentials_use": "usar tus credenciales",
+        "device_use": "usar tus dispositivos",
+        "providers_manage": "administrar proveedores",
+        "agent_profiles": "cambiar los perfiles de subagentes",
+        "agent_workflow": "cambiar su flujo de trabajo",
+        "skills_manage": "administrar habilidades"
+      },
+      "useDevice": "usar “{name}”",
+      "pair": "vincular una computadora y acceder a ella",
+      "useCredential": "usar la credencial “{name}”"
     },
     "report": {
       "finished": "El comando terminó",

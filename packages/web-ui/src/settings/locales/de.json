@@ -286,7 +286,7 @@
       "title": "Browser",
       "label": "Browserbenachrichtigungen",
       "quietWhileElsewhere": "Still, während ich ein anderes Gerät verwende",
-      "quietWhileElsewhereDescription": "Fertige oder fehlgeschlagene Runden benachrichtigen hier nicht, während du Jush auf einem anderen Gerät verwendest, bis du {minutes} Minuten davon weg warst. Berechtigungsanfragen und die Benachrichtigungen des Agenten kommen immer.",
+      "quietWhileElsewhereDescription": "Fertige oder fehlgeschlagene Runden benachrichtigen hier nicht, während du Jush auf einem anderen Gerät verwendest, bis du {minutes} Minuten davon weg warst. Anfragen nach Zugangsdaten und die Benachrichtigungen des Agenten kommen immer.",
       "blocked": "In den Website-Einstellungen dieses Browsers blockiert.",
       "thisBrowser": "Nur in diesem Browser. Sie kommen auch bei geschlossenem Jush.",
       "unsupported": "Dieser Browser unterstützt keine Benachrichtigungen."
@@ -295,7 +295,7 @@
       "title": "Benachrichtigen, wenn",
       "turnFinishes": "Eine Runde endet",
       "turnFails": "Eine Runde fehlschlägt",
-      "needsPermission": "Jush eine Berechtigung braucht",
+      "asksForCredential": "Der Agent nach Zugangsdaten fragt",
       "turnOnFirst": "Aktiviere zuerst Browserbenachrichtigungen.",
       "agentNotifies": "Der Agent benachrichtigt"
     },
@@ -427,7 +427,7 @@
       "quietKeywords": "still,anderes Gerät,Telefon,Computer,abwesend,quiet",
       "finishesKeywords": "fertig,abgeschlossen,done",
       "failsKeywords": "Fehler,error",
-      "permissionKeywords": "Berechtigungsanfrage,permission",
+      "credentialKeywords": "Zugangsdaten anfragen,credential",
       "agentKeywords": "jush notify,Agent-Benachrichtigung,Push",
       "homeScreenKeywords": "Home-Bildschirm,iPhone,iPad,Zum Home-Bildschirm"
     },
