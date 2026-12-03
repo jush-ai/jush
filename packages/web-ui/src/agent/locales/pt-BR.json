@@ -211,6 +211,7 @@
     },
     "forkedFrom": "Ramificado de {agent}",
     "inherited": "Herdado desta conversa",
+    "profileUnavailable": "Perfil indisponível. Mantém as últimas configurações usadas.",
     "fast": "Rápido",
     "stopAgent": "Parar agente",
     "copyId": "Copiar ID do agente",

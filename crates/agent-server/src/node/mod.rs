@@ -57,7 +57,7 @@ use jush_agent_session::{
     ToolInvocation,
 };
 use jush_agent_store::{
-    AgentTreeStore, Checkpoint, NodeRecord, Placement, RunningCommand, StoreError,
+    AgentTreeStore, Checkpoint, NodeRecord, NodeSetup, Placement, RunningCommand, StoreError,
     StoredCommand, StoredOutput,
     media::store_result,
 };
@@ -188,6 +188,18 @@ impl<H: DeviceResolver> Node<H> {
     pub(crate) async fn set_placement(&self, placement: Placement) -> Result<(), StoreError> {
         self.runtime.store.set_placement(&self.runtime.node, &placement).await?;
         self.runtime.record.borrow_mut().placement = Some(placement);
+        Ok(())
+    }
+
+    /// The child runs on `setup` from its next request on, with `preamble`
+    /// naming its spawning right: recorded, then the node's. Its session
+    /// takes the model by its own switch, and its commands are replaced by
+    /// the caller.
+    pub(crate) async fn take_setup(&self, setup: NodeSetup, preamble: String) -> Result<(), StoreError> {
+        self.runtime.store.set_setup(&self.runtime.node, &setup).await?;
+        self.runtime.instructions.borrow_mut().added = setup.instructions.as_deref().map(Rc::from);
+        self.runtime.preamble.replace(Some(preamble));
+        self.runtime.record.borrow_mut().take_setup(setup);
         Ok(())
     }
 
@@ -414,10 +426,10 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.inherited.borrow().clone()
     }
 
-    /// The instructions of the node's system prompt, which a child without
+    /// The instructions of the node's system prompt now, which a child without
     /// a profile inherits whole.
-    pub(crate) fn instructions(&self) -> &Instructions {
-        &self.runtime.instructions
+    pub(crate) fn instructions(&self) -> Instructions {
+        self.runtime.instructions.borrow().clone()
     }
 
     /// Held by each start and close of the node's children, and reserved by
@@ -525,14 +537,16 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     /// child's place in it.
     record: RefCell<NodeRecord>,
     devices: Rc<H>,
-    /// The instructions of its system prompt.
-    instructions: Instructions,
+    /// The instructions of its system prompt: a child's added ones change
+    /// with its setup.
+    instructions: RefCell<Instructions>,
     /// The product's harness guide.
     guide: Rc<str>,
     /// The capability index of its commands, rendered once.
     index: CapabilityIndex,
-    /// A child's identity, the text before each of its user turns.
-    preamble: Option<String>,
+    /// A child's identity, the text before each of its user turns; it names
+    /// its spawning right, which changes with its setup.
+    preamble: RefCell<Option<String>>,
     /// The product's context sources, in their order.
     context: Rc<[Rc<dyn ContextSource>]>,
     inherited: RefCell<Rc<CommandSet>>,
@@ -827,8 +841,8 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         })
     }
 
-    /// The layers rendered at assembly, and the line naming `model` with
-    /// the family of the entry that serves it.
+    /// The layers, with the instructions a child's setup adds now, and the
+    /// line naming `model` with the family of the entry that serves it.
     fn system_prompt<'a>(
         &'a self,
         model: &'a ModelSelection,
@@ -844,12 +858,13 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 family: &family,
                 id: &model.model.id,
             };
+            let instructions = self.instructions.borrow();
             Ok(system_prompt(
-                &self.instructions.identity,
+                &instructions.identity,
                 &self.guide,
                 &self.index,
                 identity,
-                self.instructions.added.as_deref(),
+                instructions.added.as_deref(),
             ))
         })
     }
@@ -866,7 +881,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     }
 
     fn preamble(&self) -> LocalBoxFuture<'_, Option<String>> {
-        let text = self.preamble.clone();
+        let text = self.preamble.borrow().clone();
         Box::pin(async move { text })
     }
 
@@ -1340,10 +1355,10 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         providers,
         record: RefCell::new(record.clone()),
         devices,
-        instructions,
+        instructions: RefCell::new(instructions),
         guide,
         index,
-        preamble,
+        preamble: RefCell::new(preamble),
         context,
         inherited: RefCell::new(inherited),
         commands: RefCell::new(commands),

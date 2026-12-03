@@ -6,8 +6,7 @@
 //!
 //! Nothing is kept between two reads, so a change in settings, in the choice or
 //! in a workflow's file reaches the next spawn of every tree, an open one
-//! included. A child keeps what it was spawned with, so a profile changed or
-//! deleted afterwards changes no child.
+//! included. A child that exists follows its profile as `setups` says.
 //!
 //! A profile never replaces the product's prompt (the child is always Jush) and
 //! never changes the commands. With the user's profiles, a spawn without
@@ -54,6 +53,7 @@ use jush_agent_tools::{
     ChosenWorkflow, ConversationProfiles, EFFORT_OFF, DeviceResolver, NewProfileDraft, Profile,
     ProfileEdit, SubagentSettings, Unavailable, WorkflowChild, WorkflowListing,
 };
+use jush_agent_store::NodeSetup;
 use jush_shared_types::{
     ModelSelection, THINKING_OFF, WorkflowChoice, context_word, offers_context,
     output::{Cell, Fields, Table},
@@ -96,15 +96,11 @@ impl SetupFor {
 /// What a spawn makes its child of: the profile's settings, or the
 /// parent's for the inherit profile.
 pub(super) struct Setup {
-    pub(super) model: ModelSelection,
-    /// The instructions the child's system prompt adds to the product's: the
-    /// profile's, or the parent's own for the inherit profile; none when
-    /// there are none.
-    pub(super) instructions: Option<String>,
-    /// The Context the profile chose, in tokens, in place of the user's
-    /// limit; none for the user's. With the parent's model, the parent's.
-    pub(super) context_limit: Option<u32>,
-    pub(super) can_spawn: bool,
+    /// What the child runs on. Its instructions are the ones its system
+    /// prompt adds to the product's: the profile's, or the parent's own for
+    /// the inherit profile. Its Context is the profile's, in place of the
+    /// user's limit; with the parent's model, the parent's.
+    pub(super) child: NodeSetup,
     /// The limits the settings set at that moment, which the spawn checks
     /// next ([`Limits`]).
     pub(super) limits: Limits,
@@ -173,7 +169,7 @@ pub(crate) struct ListedProfile {
 }
 
 /// An effort as `profiles` prints it: Jush's word for thinking off.
-fn effort_word(effort: &str) -> String {
+pub(super) fn effort_word(effort: &str) -> String {
     if effort == THINKING_OFF { EFFORT_OFF } else { effort }.to_owned()
 }
 
@@ -209,23 +205,10 @@ impl<H: DeviceResolver> Tree<H> {
         // The parent's model comes with the parent's Context, for the
         // inherit profile and for a profile without a model of its own
         // alike.
-        //
-        // A child's own record is where its model, instructions and Context
-        // are; only the root's come from its session.
-        let parents = || {
-            let record = owner.record();
-            let model = record.model.clone().unwrap_or_else(|| owner.session().model());
-            (model, record.context_limit)
-        };
-        let inherit = || {
-            let (model, context_limit) = parents();
-            Setup {
-                model,
-                instructions: owner.record().instructions.clone(),
-                context_limit,
-                can_spawn: true,
-                limits,
-            }
+        let parents = || parents_model(owner);
+        let inherit = || Setup {
+            child: inherited(owner),
+            limits,
         };
         let omitting = purpose.omitting();
         let profiles = match self.conversation_profiles(server).await? {
@@ -254,7 +237,7 @@ impl<H: DeviceResolver> Tree<H> {
                         return Err(users_off(&workflow));
                     }
                     let mut setup = user_setup(server, profile, omit, parents, limits).await?;
-                    setup.instructions = workflow.child_instructions(setup.instructions.as_deref());
+                    setup.child.instructions = workflow.child_instructions(setup.child.instructions.as_deref());
                     return Ok(setup);
                 };
                 let (model, context_limit) = match &child.model {
@@ -265,10 +248,12 @@ impl<H: DeviceResolver> Tree<H> {
                     }
                 };
                 Ok(Setup {
-                    model,
-                    instructions: workflow.child_instructions(child.instructions.as_deref()),
-                    context_limit,
-                    can_spawn: child.can_spawn,
+                    child: NodeSetup {
+                        model,
+                        instructions: workflow.child_instructions(child.instructions.as_deref()),
+                        context_limit,
+                        can_spawn_subagents: child.can_spawn,
+                    },
                     limits,
                 })
             }
@@ -758,12 +743,35 @@ async fn user_setup<H: DeviceResolver>(
         None => parents(),
     };
     Ok(Setup {
-        model,
-        instructions: profile.instructions.clone(),
-        context_limit,
-        can_spawn: profile.can_spawn,
+        child: NodeSetup {
+            model,
+            instructions: profile.instructions.clone(),
+            context_limit,
+            can_spawn_subagents: profile.can_spawn,
+        },
         limits,
     })
+}
+
+/// The model `owner` runs on now, with its Context, which a child that takes
+/// its parent's model takes: a child's from its record, the root's the
+/// selection its next request lands with.
+fn parents_model<H: DeviceResolver>(owner: &Node<H>) -> (ModelSelection, Option<u32>) {
+    let record = owner.record();
+    let model = record.model.clone().unwrap_or_else(|| owner.session().latest_model());
+    (model, record.context_limit)
+}
+
+/// What a child of `owner` that inherits runs on: the parent's model,
+/// Context and own instructions, now.
+pub(super) fn inherited<H: DeviceResolver>(owner: &Node<H>) -> NodeSetup {
+    let (model, context_limit) = parents_model(owner);
+    NodeSetup {
+        model,
+        instructions: owner.record().instructions.clone(),
+        context_limit,
+        can_spawn_subagents: true,
+    }
 }
 
 /// Whether the user's switch lets a setup for `purpose` take the user's

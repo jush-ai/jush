@@ -211,6 +211,7 @@
     },
     "forkedFrom": "Forked from {agent}",
     "inherited": "Inherited from this conversation",
+    "profileUnavailable": "Profile unavailable. Keeps the settings it last used.",
     "fast": "Fast",
     "stopAgent": "Stop Agent",
     "copyId": "Copy Agent ID",

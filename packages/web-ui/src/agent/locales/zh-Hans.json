@@ -211,6 +211,7 @@
     },
     "forkedFrom": "分叉自 {agent}",
     "inherited": "继承自此对话",
+    "profileUnavailable": "配置不可用，沿用上次的设置。",
     "fast": "快速",
     "stopAgent": "停止智能体",
     "copyId": "复制智能体 ID",

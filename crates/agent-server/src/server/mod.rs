@@ -44,7 +44,7 @@ pub use connection::{Connection, Follows, FrameRx, Outgoing};
 pub use content::{ContentError, ContentResolver, FileReference, ResolvedFiles, resolve_content};
 pub use tree::{AskError, KeptAgents, SideCard, Tree, side_instruction};
 
-use tree::OpenError;
+use tree::{OpenError, Reach};
 
 use crate::Node;
 
@@ -514,7 +514,8 @@ impl<H: DeviceResolver> AgentServer<H> {
     }
 
     /// Switches the conversation `root`'s live tree to a prepared switch; it
-    /// lands at the root's next provider request.
+    /// lands at the root's next provider request, and at each inheriting
+    /// child's next (`tree/setups.rs`).
     ///
     /// With no tree live, or one that is closing, the switch's runtime is
     /// closed: the conversation's next open takes the selection from its
@@ -528,6 +529,7 @@ impl<H: DeviceResolver> AgentServer<H> {
                     // The next request is known but for its input
                     // (`crates/provider-claude-code/src/prepared.rs`).
                     session.prepare_ahead(Ahead::Chosen);
+                    tree.follow_later(root.clone(), Reach::Changed);
                 }
                 refused
             }
@@ -535,6 +537,15 @@ impl<H: DeviceResolver> AgentServer<H> {
         };
         if let Some(switch) = refused {
             switch.discard().await;
+        }
+    }
+
+    /// The user saved, deleted or renamed one of their subagent profiles:
+    /// each live child of every open tree takes its setup as it is now
+    /// (`tree/setups.rs`).
+    pub fn profiles_changed(&self) {
+        for tree in self.trees.borrow().values() {
+            tree.follow_later(tree.root().id().clone(), Reach::All);
         }
     }
 
@@ -555,6 +566,12 @@ impl<H: DeviceResolver> AgentServer<H> {
         let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
         let mut current = asking.clone();
         loop {
+            // A message reaches a child on its setup as it is now, taken
+            // before the check that it is live, so nothing comes between
+            // that check and the message's admission.
+            if &current != root && tree.live_agent(&current).is_some() {
+                tree.follow_from(&current, Reach::Changed).await;
+            }
             if let Some(node) = tree.live_agent(&current) {
                 match node.session().accept_agent_message(message(&current)).await {
                     Ok(()) => return Ok(current),

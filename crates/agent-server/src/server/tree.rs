@@ -28,6 +28,7 @@ mod following;
 mod live;
 mod profiles;
 mod reading;
+mod setups;
 mod sides;
 mod supervisor;
 mod told;
@@ -57,6 +58,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 pub use self::agents::{KeptAgents, SideCard};
 pub(crate) use self::following::{Following, compare_stored};
 pub(crate) use self::profiles::{Deleted, ListedProfile, ProfileAnswer};
+pub(crate) use self::setups::Reach;
 pub use self::sides::{AskError, side_instruction};
 pub(crate) use self::supervisor::{ShownAgent, StartInput, Stop, TreeEntry, list_text};
 use self::{agents::Agents, live::LiveOutput, reading::OutputReadings, sides::Side, supervisor::{Child, Summary}};
@@ -91,6 +93,10 @@ pub struct Tree<H: DeviceResolver> {
     changes: watch::Sender<u64>,
     /// Serializes the starts of each node's children.
     starts: KeyedSerialGate<NodeId>,
+    /// Serializes the passes that bring children's setups current (`setups`).
+    setups: tokio::sync::Mutex<()>,
+    /// One more at each of those passes.
+    setups_epoch: Cell<u64>,
     /// The starts under way past their owner's check, by owner: a node
     /// with one is not quiescent, as if the child were live already.
     starting: RefCell<HashMap<NodeId, usize>>,
@@ -466,6 +472,7 @@ impl<H: DeviceResolver> Tree<H> {
                     record: stored.record,
                     runs_on,
                     started_on_path: stored.started_on_path,
+                    profile_unavailable: false,
                 },
             );
         }
@@ -590,6 +597,8 @@ impl<H: DeviceResolver> Tree<H> {
                 summaries: RefCell::new(summaries),
                 changes,
                 starts: KeyedSerialGate::new(),
+                setups: tokio::sync::Mutex::new(()),
+                setups_epoch: Cell::new(0),
                 starting: RefCell::new(HashMap::new()),
                 delivering: RefCell::new(HashMap::new()),
                 admitted: Cell::new(0),
@@ -1290,7 +1299,7 @@ pub(super) fn stored_agents(
     agents.set_resuming(resuming);
     agents.put(agents::resting(root.clone(), AgentRole::Root));
     for (stored, runs_on) in subagents {
-        let role = agents::subagent_role(&stored.record, runs_on, placement.as_ref(), stored.started_on_path);
+        let role = agents::subagent_role(&stored.record, runs_on, placement.as_ref(), stored.started_on_path, false);
         agents.put(agents::resting(stored.record.id.clone(), role));
     }
     for record in sides {

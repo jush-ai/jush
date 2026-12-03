@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use jush_agent_store::{AgentTreeStore, RunningCommand, SessionStore, StoredCommand, StoredOutput, StoredSubagent, Switched};
 use jush_agent_store::{
-    Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, Reprofile,
+    Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, NodeSetup, Reprofile,
     Placement, Rows, SavedVersions, SideOf, StoreError, StoredPrefix, SwitchedBefore, media::BlobStore,
 };
 use jush_runner_client::decode_output;
@@ -563,17 +563,10 @@ impl AgentTreeStore for SqliteTreeStore {
                     )?;
                     if let Some(reprofile) = reprofile {
                         transaction.execute(
-                            "UPDATE nodes SET profile = ?2, instructions = ?3, context_limit = ?4, can_spawn = ?5, model = ?6
-                             WHERE id = ?1",
-                            params![
-                                node.as_str(),
-                                reprofile.name,
-                                reprofile.instructions,
-                                reprofile.context_limit,
-                                reprofile.can_spawn_subagents,
-                                to_json(&reprofile.model),
-                            ],
+                            "UPDATE nodes SET profile = ?2 WHERE id = ?1",
+                            params![node.as_str(), reprofile.profile],
                         )?;
+                        write_setup(&transaction, &node, &reprofile.setup)?;
                     }
                     transaction.commit()?;
                     Ok(true)
@@ -581,6 +574,27 @@ impl AgentTreeStore for SqliteTreeStore {
                 .await
                 .map_err(store_error)?;
             if !found {
+                return Err(missing(id));
+            }
+            (self.saved)(id, None);
+            Ok(())
+        })
+    }
+
+    fn set_setup<'a>(
+        &'a self,
+        id: &'a NodeId,
+        setup: &'a NodeSetup,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        let node = id.clone();
+        let setup = setup.clone();
+        Box::pin(async move {
+            let changed = self
+                .db
+                .call(move |connection| Ok(write_setup(connection, &node, &setup)?))
+                .await
+                .map_err(store_error)?;
+            if changed == 0 {
                 return Err(missing(id));
             }
             (self.saved)(id, None);
@@ -1487,6 +1501,22 @@ const NODE_COLUMNS: &str =
 
 /// The nodes with what a side question's node asks about.
 const NODES: &str = "nodes LEFT JOIN side_questions ON side_questions.node_id = nodes.id";
+
+/// Writes the subagent `id`'s setup; answers how many nodes it changed, none
+/// for the root, a side question or a node the tree does not have.
+fn write_setup(connection: &Connection, id: &NodeId, setup: &NodeSetup) -> Result<usize, rusqlite::Error> {
+    connection.execute(
+        "UPDATE nodes SET instructions = ?2, context_limit = ?3, can_spawn = ?4, model = ?5
+         WHERE id = ?1 AND parent_id IS NOT NULL AND number IS NOT NULL",
+        params![
+            id.as_str(),
+            setup.instructions,
+            setup.context_limit,
+            setup.can_spawn_subagents,
+            to_json(&setup.model),
+        ],
+    )
+}
 
 fn node_by_id(connection: &Connection, id: &NodeId) -> Result<Option<NodeRecord>, StorageError> {
     let mut statement =

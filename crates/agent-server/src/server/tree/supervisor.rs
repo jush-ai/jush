@@ -123,7 +123,8 @@ use tokio::sync::{Notify, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{StoppingShells, Tree, agents, cut_path, note_agent, note_running, unended_views};
-use super::profiles::{Limits, SetupFor};
+use super::profiles::{Limits, SetupFor, effort_word};
+use super::setups::Reach;
 use crate::{
     Node,
     node::{self, Instructions, NodeRole, NodeSpec, Origin},
@@ -159,16 +160,19 @@ pub(crate) struct Summary {
     /// as it was when the parent last was live; a live parent's session
     /// tells it now.
     pub(super) started_on_path: bool,
+    /// Whether it cannot follow its profile now (`setups.rs`).
+    pub(super) profile_unavailable: bool,
 }
 
 /// A live child: its node, and what its supervision keeps about it.
 pub(crate) struct Child<H: DeviceResolver> {
-    node: Rc<Node<H>>,
-    /// What its round runs on, resolved when the round started.
-    runs_on: JobModel,
+    pub(super) node: Rc<Node<H>>,
+    /// What its next request runs on, resolved when the round started and
+    /// again whenever it follows its setup (`setups.rs`).
+    pub(super) runs_on: RefCell<JobModel>,
     /// Set in the one step that decides the child closes; a message sent to
     /// it after that step is refused.
-    closing: Cell<bool>,
+    pub(super) closing: Cell<bool>,
     /// The failure of an action that failed for good, which closes it.
     failure: RefCell<Option<String>>,
     /// Wakes its supervision when an action failed.
@@ -297,7 +301,7 @@ impl<H: DeviceResolver> Tree<H> {
     }
 
     /// The live children of `owner`, in spawn order.
-    fn children_of(&self, owner: &NodeId) -> Vec<Rc<Child<H>>> {
+    pub(super) fn children_of(&self, owner: &NodeId) -> Vec<Rc<Child<H>>> {
         let mut children: Vec<Rc<Child<H>>> = self
             .children
             .borrow()
@@ -509,6 +513,7 @@ impl<H: DeviceResolver> Tree<H> {
             return Err("this session may not spawn subagents".to_owned());
         }
         let server = self.server.upgrade().ok_or("the agent server is gone")?;
+        let epoch = self.setups_epoch();
         let setup = self
             .spawn_setup(&server, owner, profile_name.as_deref(), SetupFor::Spawn)
             .await?;
@@ -520,7 +525,7 @@ impl<H: DeviceResolver> Tree<H> {
         self.check_depth(owner, setup.limits).await?;
         let slot = self.reserve_live(&server, setup.limits)?;
         let runtime = self
-            .child_runtime(&server, owner, &setup.model)
+            .child_runtime(&server, owner, &setup.child.model)
             .await
             .map_err(RuntimeError::reason)?;
         let number = self
@@ -528,18 +533,19 @@ impl<H: DeviceResolver> Tree<H> {
             .next_number(Sequence::Agent)
             .await
             .map_err(|error| error.to_string())?;
+        let child = setup.child;
         let record = NodeRecord {
             id: self.new_node_id(),
             number,
             parent: Some(owner.id().clone()),
             description,
             profile: profile_name,
-            instructions: setup.instructions,
-            context_limit: setup.context_limit,
-            model: Some(setup.model.clone()),
+            instructions: child.instructions,
+            context_limit: child.context_limit,
+            model: Some(child.model.clone()),
             round: 1,
             started_at: self.clock.now(),
-            can_spawn_subagents: setup.can_spawn,
+            can_spawn_subagents: child.can_spawn_subagents,
             closed: None,
             delivered: false,
             forked_from: None,
@@ -549,10 +555,10 @@ impl<H: DeviceResolver> Tree<H> {
         };
         let origin = Origin::New {
             record,
-            model: setup.model,
+            model: child.model,
             first_message: Some(self.text_message(prompt)),
         };
-        self.start_child(&server, owner, origin, runtime, None, Some(slot))
+        self.start_child(&server, owner, origin, runtime, None, Some(slot), epoch)
             .await?;
         Ok(number)
     }
@@ -564,7 +570,7 @@ impl<H: DeviceResolver> Tree<H> {
     /// The runtime serves `from` while the history may need compacting with it
     /// first, and the switch brings `to`'s when `to` belongs to another
     /// provider entry. Either entry failing refuses the start.
-    async fn runtime_for(
+    pub(super) async fn runtime_for(
         &self,
         server: &AgentServer<H>,
         owner: &Node<H>,
@@ -626,13 +632,16 @@ impl<H: DeviceResolver> Tree<H> {
     /// the message queued, and restores it from its preserved transcript.
     /// Answers its number.
     ///
-    /// With `profile_name` the child moves to that profile: the record takes
-    /// its model, instructions, Context and spawning right in the same commit.
-    /// The round switches from the model its history was last requested with
-    /// to the record's at its first request, compacting first as a model
-    /// switch does. The profile is resolved, and the runtime of its model built,
-    /// before anything changes, so a refused one leaves the child archived as
-    /// it was. The switches that guard a spawn do not guard a resume.
+    /// With `profile_name` the child moves to that profile; without, it goes
+    /// on with its own profile, or its parent's setup when it inherits, as
+    /// they are now, and with the setup its record holds when it cannot
+    /// (`setups.rs`). The record takes the model, instructions, Context and
+    /// spawning right in the same commit. The round switches from the model
+    /// its history was last requested with to the record's at its first
+    /// request, compacting first as a model switch does. The profile is
+    /// resolved, and the runtime of its model built, before anything changes,
+    /// so a refused one leaves the child archived as it was. The switches that
+    /// guard a spawn do not guard a resume.
     async fn reopen(
         self: &Rc<Self>,
         owner: &Rc<Node<H>>,
@@ -664,37 +673,73 @@ impl<H: DeviceResolver> Tree<H> {
             return Err("The previous completion is not saved by the parent yet; retry resume after receiving it".to_owned());
         }
         let server = self.server.upgrade().ok_or("the agent server is gone")?;
-        let setup = match profile_name.as_deref() {
-            Some(name) => Some(self.spawn_setup(&server, owner, Some(name), SetupFor::Resume).await?),
-            None => None,
-        };
-        let limits = match &setup {
-            Some(setup) => setup.limits,
-            None => self.limits(&server).await?,
+        let epoch = self.setups_epoch();
+        let (named, limits) = match profile_name {
+            Some(name) => {
+                let setup = self.spawn_setup(&server, owner, Some(&name), SetupFor::Resume).await?;
+                let reprofile = Reprofile {
+                    profile: Some(name),
+                    setup: setup.child,
+                };
+                (Some(reprofile), setup.limits)
+            }
+            None => (None, self.limits(&server).await?),
         };
         let slot = self.reserve_live(&server, limits)?;
         // The runtimes come first: a child whose model's provider entry is
         // gone stays archived.
         let archived = self.stored(&id).await?;
-        // What the round runs on is the record's: the profile's when one is
-        // named, else the one the record holds.
-        let target = match &setup {
-            Some(setup) => &setup.model,
-            None => archived.target(),
-        };
-        let (runtime, switch) = self
-            .runtime_for(&server, owner, archived.model(), target)
-            .await
-            .map_err(RuntimeError::reason)?;
-        let reprofile = match (setup, profile_name) {
-            (Some(setup), Some(name)) => Some(Reprofile {
-                name,
-                model: setup.model,
-                instructions: setup.instructions,
-                context_limit: setup.context_limit,
-                can_spawn_subagents: setup.can_spawn,
-            }),
-            _ => None,
+        let (reprofile, runtime, switch) = match named {
+            // A named profile's model must start, or the resume fails.
+            Some(reprofile) => {
+                let (runtime, switch) = self
+                    .runtime_for(&server, owner, archived.model(), &reprofile.setup.model)
+                    .await
+                    .map_err(RuntimeError::reason)?;
+                self.followed(&record);
+                (Some(reprofile), runtime, switch)
+            }
+            // Its own profile, or its parent's setup, as they are now when
+            // its model starts; else the setup the record holds.
+            None => {
+                let now = match self.setup_now(&server, owner, &record).await {
+                    Ok(setup) if record.setup().as_ref() != Some(&setup) => {
+                        match self.runtime_for(&server, owner, archived.model(), &setup.model).await {
+                            Ok(started) => Some((setup, started)),
+                            Err(RuntimeError::OwnerClosing) => return Err(OWNER_CLOSING.to_owned()),
+                            Err(RuntimeError::Unbuilt(reason)) => {
+                                self.unfollowed(&record, &reason);
+                                None
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        self.followed(&record);
+                        None
+                    }
+                    Err(reason) => {
+                        self.unfollowed(&record, &reason);
+                        None
+                    }
+                };
+                match now {
+                    Some((setup, (runtime, switch))) => {
+                        self.followed(&record);
+                        let reprofile = Reprofile {
+                            profile: record.profile.clone(),
+                            setup,
+                        };
+                        (Some(reprofile), runtime, switch)
+                    }
+                    None => {
+                        let (runtime, switch) = self
+                            .runtime_for(&server, owner, archived.model(), archived.target())
+                            .await
+                            .map_err(RuntimeError::reason)?;
+                        (None, runtime, switch)
+                    }
+                }
+            }
         };
         let round = record.round + 1;
         let started_at = self.clock.now();
@@ -710,13 +755,13 @@ impl<H: DeviceResolver> Tree<H> {
             .map_err(|error| error.to_string())?;
         // The reopen queued the message in its checkpoint.
         let reopened = self.stored(&id).await?;
-        self.start_child(&server, owner, reopened, runtime, switch, Some(slot))
+        self.start_child(&server, owner, reopened, runtime, switch, Some(slot), epoch)
             .await?;
         Ok(number)
     }
 
     /// What the store holds of the child `id`, which it must hold.
-    async fn stored(&self, id: &NodeId) -> Result<Origin, String> {
+    pub(super) async fn stored(&self, id: &NodeId) -> Result<Origin, String> {
         Origin::stored(self.store.as_ref(), id)
             .await
             .map_err(|error| error.to_string())?
@@ -752,6 +797,8 @@ impl<H: DeviceResolver> Tree<H> {
     ///    was last requested with another, at its first request.
     /// 3. Its place in the directory and its frames.
     /// 4. What it has yet to run, its own children, and its supervision.
+    /// 5. Its setup as it is now, when a pass ran since `epoch`, at which its
+    ///    caller resolved the one it starts on (`setups.rs`).
     ///
     /// A start's `slot` ends once the child is in the directory, which counts
     /// it from then on; a restore takes none, since it brings back what was
@@ -764,6 +811,7 @@ impl<H: DeviceResolver> Tree<H> {
         runtime: Box<dyn ProviderRuntime>,
         switch: Option<ModelSwitch>,
         slot: Option<LiveSlot<H>>,
+        epoch: u64,
     ) -> Result<NodeId, String> {
         let deps = &server.deps;
         // A round runs on the record's model, which the switch lands at its
@@ -772,8 +820,8 @@ impl<H: DeviceResolver> Tree<H> {
         let activity = self.admission.enter(Purpose::Demand).await;
         let record = origin.record();
         // A child has the product's prompt with what its record says its
-        // profile added, or what its parent's had when it inherited: never what
-        // its parent has now.
+        // profile added, or its parent's own when it inherits, as it last took
+        // them (`setups.rs`).
         let instructions = Instructions {
             identity: deps.instructions.clone(),
             added: record.instructions.as_deref().map(Rc::from),
@@ -832,6 +880,7 @@ impl<H: DeviceResolver> Tree<H> {
         drop(activity);
         self.restore_children(&child.node).await;
         self.supervise(&child);
+        self.follow_after_start(&id, epoch).await;
         Ok(id)
     }
 
@@ -890,8 +939,16 @@ impl<H: DeviceResolver> Tree<H> {
     /// Shows the child `record`, whose round runs on `runs_on`, in its agent
     /// entry: what it is, where it works and whether it is on its parent's
     /// path; a closed one rests, with nothing pending.
-    fn show_subagent(&self, record: &NodeRecord, runs_on: &JobModel) {
-        let role = agents::subagent_role(record, runs_on.clone(), self.agents.placement().as_ref(), self.on_path(record));
+    pub(super) fn show_subagent(&self, record: &NodeRecord, runs_on: &JobModel) {
+        // A closed child follows nothing.
+        let unavailable = record.closed.is_none() && self.profile_unavailable(record.number);
+        let role = agents::subagent_role(
+            record,
+            runs_on.clone(),
+            self.agents.placement().as_ref(),
+            self.on_path(record),
+            unavailable,
+        );
         let mut entry = self
             .agents
             .entry(&record.id)
@@ -980,7 +1037,7 @@ impl<H: DeviceResolver> Tree<H> {
             .set_placement(placement)
             .await
             .map_err(|error| error.to_string())?;
-        self.remember(&child.node.record(), &child.runs_on);
+        self.remember(&child.node.record(), &child.runs_on.borrow());
         Ok(cwd)
     }
 
@@ -1031,7 +1088,7 @@ impl<H: DeviceResolver> Tree<H> {
             });
             Child {
                 node: node.clone(),
-                runs_on,
+                runs_on: RefCell::new(runs_on),
                 closing: Cell::new(false),
                 failure: RefCell::new(None),
                 wake: Rc::new(Notify::new()),
@@ -1044,7 +1101,7 @@ impl<H: DeviceResolver> Tree<H> {
         self.children
             .borrow_mut()
             .insert(child.id().clone(), child.clone());
-        self.remember(&child.node.record(), &child.runs_on);
+        self.remember(&child.node.record(), &child.runs_on.borrow());
         let session = child.node.session();
         self.agents.change(child.id(), |entry| {
             entry.phase = session.phase();
@@ -1056,8 +1113,9 @@ impl<H: DeviceResolver> Tree<H> {
     }
 
     /// Brings `owner`'s children back from the store
-    /// (`crates/agent-store/src/lib.rs`) from what each was spawned with, never
-    /// from the user's profiles.
+    /// (`crates/agent-store/src/lib.rs`), each live one on its setup as it is
+    /// now when its model can start, else on the one its record holds
+    /// (`setups.rs`).
     ///
     /// - A closed child whose completion never reached the owner is delivered
     ///   now.
@@ -1112,6 +1170,7 @@ impl<H: DeviceResolver> Tree<H> {
                     node = %id,
                     "a live subagent is being restored"
                 );
+                let epoch = self.setups_epoch();
                 let origin = match self.stored(&id).await {
                     Ok(origin) => origin,
                     Err(error) => {
@@ -1119,20 +1178,19 @@ impl<H: DeviceResolver> Tree<H> {
                         continue;
                     }
                 };
-                // A child whose round ended before its first request landed
-                // its switch still has the record's model to land.
-                let (runtime, switch) = match self.runtime_for(&server, owner, origin.model(), origin.target()).await {
+                // It goes on with its setup as it is now when it can (`setups.rs`).
+                let (origin, runtime, switch) = match self.restore_on_setup_now(&server, owner, origin).await {
                     Ok(started) => started,
                     // The owner is going away; the child stays live in the
                     // store for the next restore.
-                    Err(RuntimeError::OwnerClosing) => return,
-                    Err(RuntimeError::Unbuilt(reason)) => {
+                    Err((_, RuntimeError::OwnerClosing)) => return,
+                    Err((origin, RuntimeError::Unbuilt(reason))) => {
                         let runs_on = runs_on(server.deps.subagents.as_ref(), origin.target()).await;
                         self.close_unbuilt(owner, record, runs_on, reason).await;
                         continue;
                     }
                 };
-                if let Err(error) = self.start_child(&server, owner, origin, runtime, switch, None).await {
+                if let Err(error) = self.start_child(&server, owner, origin, runtime, switch, None, epoch).await {
                     self.close_unrebuilt(owner, record, error).await;
                     continue;
                 }
@@ -1476,7 +1534,7 @@ impl<H: DeviceResolver> Tree<H> {
         // In the step it leaves the directory: its entry shows it closed
         // from then on.
         if committed.is_ok() {
-            self.remember(&closed, &child.runs_on);
+            self.remember(&closed, &child.runs_on.borrow());
         }
         self.bump();
         match committed {
@@ -1671,6 +1729,12 @@ impl<H: DeviceResolver> Tree<H> {
         if &recipient_id == caller {
             return Err("cannot message your own session".to_owned());
         }
+        // A message reaches a child on its setup as it is now (`setups.rs`),
+        // taken before the check that it is live, so nothing comes between
+        // that check and the message's admission.
+        if &recipient_id != self.root.id() {
+            self.follow_from(&recipient_id, Reach::Changed).await;
+        }
         let recipient = if &recipient_id == self.root.id() {
             self.root.clone()
         } else {
@@ -1710,20 +1774,21 @@ impl<H: DeviceResolver> Tree<H> {
 
     /// Keeps `record` as its child's summary now, with what its round runs
     /// on, and shows it in its agent entry.
-    fn remember(&self, record: &NodeRecord, runs_on: &JobModel) {
+    pub(super) fn remember(&self, record: &NodeRecord, runs_on: &JobModel) {
         {
             let mut summaries = self.summaries.borrow_mut();
             // Whether its start is on its parent's path stays; a new child's
-            // start is.
-            let started_on_path = summaries
-                .get(&record.number)
-                .is_none_or(|summary| summary.started_on_path);
+            // start is. So does whether it can follow its profile.
+            let held = summaries.get(&record.number);
+            let started_on_path = held.is_none_or(|summary| summary.started_on_path);
+            let profile_unavailable = held.is_some_and(|summary| summary.profile_unavailable);
             summaries.insert(
                 record.number,
                 Summary {
                     record: record.clone(),
                     runs_on: runs_on.clone(),
                     started_on_path,
+                    profile_unavailable,
                 },
             );
         }
@@ -1787,6 +1852,8 @@ impl<H: DeviceResolver> Tree<H> {
                     parent: Some(number),
                     description: record.description.clone(),
                     profile: record.profile.clone(),
+                    profile_unavailable: false,
+                    runs_on: RunsOn::of(record.model.as_ref().ok_or("a child's record names its model")?),
                     place: Some(place(placement, record.own_placement(), self.device_elsewhere(&record, placement).await.as_deref())),
                     id: record.id,
                 });
@@ -1802,6 +1869,8 @@ impl<H: DeviceResolver> Tree<H> {
                         kind: EntryKind::Live,
                         description: record.description.clone(),
                         profile: record.profile.clone(),
+                        profile_unavailable: self.profile_unavailable(record.number),
+                        runs_on: RunsOn::of(&child.node.session().latest_model()),
                         phase: Some(JobPhase::Running),
                         started_at: Some(record.started_at),
                         closed_at: None,
@@ -1817,6 +1886,8 @@ impl<H: DeviceResolver> Tree<H> {
                     kind: EntryKind::Root,
                     description: String::new(),
                     profile: None,
+                    profile_unavailable: false,
+                    runs_on: RunsOn::of(&self.root.session().latest_model()),
                     phase: None,
                     started_at: None,
                     closed_at: None,
@@ -1859,11 +1930,13 @@ impl<H: DeviceResolver> Tree<H> {
             ClosePhase::Error { ref failure } => Some(bounded(failure).to_owned()),
             ClosePhase::Completed | ClosePhase::Aborted => None,
         };
+        let runs_on = RunsOn::of(record.model.as_ref().ok_or("a child's record names its model")?);
         let archived = ArchivedSnapshot {
             id: record.number,
             parent,
             description: record.description,
             profile: record.profile,
+            runs_on,
             status: close.phase.job_phase(),
             started_at: record.started_at,
             closed_at: close.at,
@@ -2131,7 +2204,7 @@ fn completion(record: &NodeRecord, close: &NodeClose, origin: Option<BlockId>, w
 }
 
 /// What one round on `model` runs on.
-async fn runs_on(subagents: &dyn SubagentSource, model: &ModelSelection) -> JobModel {
+pub(super) async fn runs_on(subagents: &dyn SubagentSource, model: &ModelSelection) -> JobModel {
     subagents
         .runs_on(std::slice::from_ref(model))
         .await
@@ -2145,7 +2218,7 @@ fn bounded(text: &str) -> &str {
 }
 
 /// The child's preamble, after the one it inherits (`crates/agent-server/src/node/mod.rs`).
-fn subagent_preamble(child: u64, parent: u64, can_spawn: bool) -> String {
+pub(super) fn subagent_preamble(child: u64, parent: u64, can_spawn: bool) -> String {
     let spawning = if can_spawn {
         "`jush agent spawn` spawns your own children."
     } else {
@@ -2290,6 +2363,10 @@ struct ListNode {
     kind: EntryKind,
     description: String,
     profile: Option<String>,
+    profile_unavailable: bool,
+    /// What its next request runs on, what an archived child's last round
+    /// ran on.
+    runs_on: RunsOn,
     /// A child's phase, how an archived one closed; none for the root.
     phase: Option<JobPhase>,
     started_at: Option<Timestamp>,
@@ -2327,6 +2404,14 @@ pub(crate) struct TreeEntry {
     status: Option<JobPhase>,
     /// Null for the parent's.
     profile: Option<String>,
+    /// Its profile was deleted or cannot be used now, so it runs on what it
+    /// last took of it; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    profile_unavailable: bool,
+    /// What its next request runs on, what an archived child's last round
+    /// ran on.
+    #[serde(flatten)]
+    runs_on: RunsOn,
     description: String,
     /// A child's working directory, relative to the conversation's when
     /// inside it; null for the root.
@@ -2365,6 +2450,8 @@ impl Listing {
                 kind: node.kind,
                 status: node.phase,
                 profile: node.profile.clone(),
+                profile_unavailable: node.profile_unavailable,
+                runs_on: node.runs_on.clone(),
                 description: node.description.clone(),
                 cwd: node.place.clone(),
                 started_at: node.started_at,
@@ -2390,6 +2477,8 @@ pub(crate) fn list_text(entries: &[TreeEntry]) -> String {
         "parent",
         "status",
         "profile",
+        "model",
+        "effort",
         "execution",
         "elapsed (s)",
         "idle (s)",
@@ -2400,7 +2489,9 @@ pub(crate) fn list_text(entries: &[TreeEntry]) -> String {
             entry.id.into(),
             entry.parent.into(),
             entry.status.map(|phase| phase.to_string()).into(),
-            entry.profile.as_deref().into(),
+            profile_cell(entry.profile.as_deref(), entry.profile_unavailable).as_deref().into(),
+            entry.runs_on.model.as_str().into(),
+            entry.runs_on.effort.as_deref().into(),
             entry.execution.map(Execution::as_str).into(),
             entry.elapsed_ms.map(seconds).into(),
             entry.idle_ms.map(seconds).into(),
@@ -2419,6 +2510,12 @@ pub(crate) struct AgentSnapshot {
     parent: u64,
     description: String,
     profile: Option<String>,
+    /// Its profile was deleted or cannot be used now, so it runs on what it
+    /// last took of it (`setups.rs`); absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    profile_unavailable: bool,
+    #[serde(flatten)]
+    runs_on: RunsOn,
     status: JobPhase,
     started_at: Timestamp,
     elapsed_ms: u64,
@@ -2456,6 +2553,9 @@ pub(crate) struct ArchivedSnapshot {
     parent: u64,
     description: String,
     profile: Option<String>,
+    /// What its last round ran on.
+    #[serde(flatten)]
+    runs_on: RunsOn,
     /// How it closed: `completed`, `error` or `aborted`.
     status: JobPhase,
     started_at: Timestamp,
@@ -2468,6 +2568,25 @@ pub(crate) struct ArchivedSnapshot {
     /// it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     device: Option<String>,
+}
+
+/// What an agent's next request runs on, as `jush agent profiles list` names
+/// a profile's: the model's id and its effort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunsOn {
+    model: String,
+    /// The effort it runs at, or `off`; null for a model that lists none.
+    effort: Option<String>,
+}
+
+impl RunsOn {
+    fn of(selection: &ModelSelection) -> Self {
+        Self {
+            model: selection.model.id.clone(),
+            effort: selection.thinking_effort().map(effort_word),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -2496,7 +2615,18 @@ impl<H: DeviceResolver> Tree<H> {
             Execution::Idle if !self.children_of(child.id()).is_empty() => Execution::Waiting,
             execution => execution,
         };
-        snapshot(child, parent, now, execution, device)
+        let mut snapshot = snapshot(child, parent, now, execution, device);
+        snapshot.profile_unavailable = self.profile_unavailable(snapshot.id);
+        snapshot
+    }
+
+    /// Whether the child the model knows by `number` cannot follow its
+    /// profile now (`setups.rs`).
+    fn profile_unavailable(&self, number: u64) -> bool {
+        self.summaries
+            .borrow()
+            .get(&number)
+            .is_some_and(|summary| summary.profile_unavailable)
     }
 
     /// The name of the device of `record`, a child, when that is not the
@@ -2532,6 +2662,8 @@ fn snapshot<H: DeviceResolver>(
         parent,
         description: record.description.clone(),
         profile: record.profile.clone(),
+        profile_unavailable: false,
+        runs_on: RunsOn::of(&child.node.session().latest_model()),
         status: JobPhase::Running,
         started_at: record.started_at,
         elapsed_ms: age(now, record.started_at.as_millisecond()),
@@ -2570,6 +2702,12 @@ fn more(number: u64, last_text: Option<usize>) -> String {
     )
 }
 
+/// A profile's name as `list` and `show` print it, marked when the child
+/// cannot follow it now.
+fn profile_cell(profile: Option<&str>, unavailable: bool) -> Option<String> {
+    profile.map(|name| if unavailable { format!("{name} (unavailable)") } else { name.to_owned() })
+}
+
 /// `jush agent show`'s text of a live child.
 fn show_text(snapshot: &AgentSnapshot, more: &str) -> String {
     let mut fields = Fields::new();
@@ -2577,7 +2715,9 @@ fn show_text(snapshot: &AgentSnapshot, more: &str) -> String {
         .field("ID", snapshot.id)
         .field("Parent", snapshot.parent)
         .field("Status", snapshot.status.to_string())
-        .field("Profile", snapshot.profile.as_deref())
+        .field("Profile", profile_cell(snapshot.profile.as_deref(), snapshot.profile_unavailable).as_deref())
+        .field("Model", snapshot.runs_on.model.as_str())
+        .field("Effort", snapshot.runs_on.effort.as_deref())
         .field("Description", snapshot.description.as_str())
         .field("Directory", snapshot.cwd.as_str())
         .field("Device", snapshot.device.as_deref())
@@ -2610,6 +2750,8 @@ fn archived_text(archived: &ArchivedSnapshot, more: &str) -> String {
         .field("Parent", archived.parent)
         .field("Status", archived.status.to_string())
         .field("Profile", archived.profile.as_deref())
+        .field("Model", archived.runs_on.model.as_str())
+        .field("Effort", archived.runs_on.effort.as_deref())
         .field("Description", archived.description.as_str())
         .field("Directory", archived.cwd.as_str())
         .field("Device", archived.device.as_deref())

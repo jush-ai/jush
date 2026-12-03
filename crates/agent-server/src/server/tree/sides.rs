@@ -458,7 +458,7 @@ impl<H: DeviceResolver> Tree<H> {
             runtime,
             providers: deps.providers.clone(),
             devices: deps.devices.clone(),
-            instructions: self.root.instructions().clone(),
+            instructions: self.root.instructions(),
             guide: deps.guide.clone(),
             preamble: None,
             context: deps.context.clone(),

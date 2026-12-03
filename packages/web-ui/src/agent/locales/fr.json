@@ -211,6 +211,7 @@
     },
     "forkedFrom": "Bifurqué depuis {agent}",
     "inherited": "Hérité de cette conversation",
+    "profileUnavailable": "Profil indisponible. Garde les derniers réglages utilisés.",
     "fast": "Rapide",
     "stopAgent": "Arrêter l’agent",
     "copyId": "Copier l’ID de l’agent",

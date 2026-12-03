@@ -111,6 +111,12 @@ pub struct Subagent {
     #[schemars(with = "Nullable<String>")]
     #[garde(skip)]
     pub profile: Option<String>,
+    /// Its profile was deleted or cannot be used now, so it runs on what it
+    /// last took of it (`crates/agent-server/src/server/tree/setups.rs`).
+    /// Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[garde(skip)]
+    pub profile_unavailable: bool,
     /// What the round runs on, from the profile or the parent.
     #[garde(dive)]
     pub model: JobModel,

@@ -1,5 +1,5 @@
 ---
-status: accepted, superseded in part by 0043
+status: accepted, superseded in part by 0043 and 0388
 ---
 
 # A resume may change the profile

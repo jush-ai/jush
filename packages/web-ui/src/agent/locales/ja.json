@@ -211,6 +211,7 @@
     },
     "forkedFrom": "{agent} から分岐",
     "inherited": "このチャットから継承",
+    "profileUnavailable": "プロファイルを使用できません。最後に使用した設定を引き続き使います。",
     "fast": "高速",
     "stopAgent": "エージェントを停止",
     "copyId": "エージェント ID をコピー",

@@ -11,10 +11,11 @@
 //! never by a key path.
 //!
 //! Nothing about a node depends on a device: a device executes, the store
-//! remembers, so a node is readable while its target is offline. A child is
-//! rebuilt on restore and resume from what it was spawned with (its profile's
-//! name, the instructions the profile added, the spawn restriction) and its
-//! state row, never from the user's profiles.
+//! remembers, so a node is readable while its target is offline. A child's
+//! record holds its profile's name and the setup it last took of it (its
+//! model, the instructions the profile added, its Context, the spawn
+//! restriction), which a restore or resume brings current when it can
+//! (`crates/agent-server/src/server/tree/setups.rs`).
 //!
 //! What the commits guarantee:
 //!
@@ -225,8 +226,8 @@ pub trait AgentTreeStore {
     /// Makes a closed node live again in one commit: a new round, which
     /// starts at `started_at`, and the reviving message, if any, queued in
     /// its checkpoint; a side question's Retry revives it with none. A
-    /// `reprofile` replaces the profile, with what it chose, that the node
-    /// runs on from this round on.
+    /// `reprofile` replaces the profile, and the setup it gives, that the
+    /// node runs on from this round on.
     fn reopen_node<'a>(
         &'a self,
         id: &'a NodeId,
@@ -234,6 +235,14 @@ pub trait AgentTreeStore {
         started_at: Timestamp,
         message: Option<QueuedMessage>,
         reprofile: Option<Reprofile>,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+
+    /// Changes the child `id`'s setup to `setup`, which its profile or its
+    /// parent gives it now (`crates/agent-server/src/server/tree/setups.rs`).
+    fn set_setup<'a>(
+        &'a self,
+        id: &'a NodeId,
+        setup: &'a NodeSetup,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
 
     /// Changes the child `id`'s placement to `placement`, as `jush agent cwd` asks
@@ -400,21 +409,21 @@ pub struct NodeRecord {
     /// The name of the profile the node was spawned with; none for the root
     /// and for a node that inherits its parent's setup.
     pub profile: Option<String>,
-    /// The instructions added to its system prompt when it was spawned: its
-    /// profile's, or its parent's own when it inherited.
+    /// The instructions added to its system prompt: its profile's, or its
+    /// parent's own when it inherits, as the node last took them.
     ///
-    /// None when none were added. Every round, restore and resume read them
-    /// here, never from the user's profiles or the parent now.
+    /// None when none were added. The profile or the parent owns them; the
+    /// record keeps what the node runs on while it cannot follow them
+    /// (`crates/agent-server/src/server/tree/setups.rs`).
     pub instructions: Option<String>,
     /// The Context its profile chose, in tokens.
     ///
     /// Its sessions use it in place of the user's limit while its model's
     /// window offers it (`crates/agent-server/src/server/tree/profiles.rs`);
-    /// none for the user's limit. Kept here as the instructions are, so restore
-    /// and resume use what it was spawned with.
+    /// none for the user's limit. Kept here as the instructions are.
     pub context_limit: Option<u32>,
     /// The model selection a child's rounds run on: its profile's, or its
-    /// parent's at its spawn. It is the one owner of what a child runs on.
+    /// parent's when it inherits, as the node last took it.
     ///
     /// The checkpoint's selection is only what its history was last
     /// requested with, so a child whose record names another selection
@@ -453,15 +462,22 @@ pub struct NodeRecord {
     pub side: Option<SideOf>,
 }
 
-/// The profile a resume moves a node to: the fields of its record a profile
-/// chooses, which replace the ones the node was spawned with.
+/// What a child runs on: the fields of its record its profile chooses, or
+/// its parent gives one that inherits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reprofile {
-    pub name: String,
+pub struct NodeSetup {
     pub model: ModelSelection,
     pub instructions: Option<String>,
     pub context_limit: Option<u32>,
     pub can_spawn_subagents: bool,
+}
+
+/// The profile a resume moves a node to, none for its parent's, with the
+/// setup it gives now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reprofile {
+    pub profile: Option<String>,
+    pub setup: NodeSetup,
 }
 
 /// What a side question asks about.
@@ -498,6 +514,25 @@ pub struct Placement {
 }
 
 impl NodeRecord {
+    /// What a child runs on; none for the root and a side question, which
+    /// take their model from elsewhere.
+    pub fn setup(&self) -> Option<NodeSetup> {
+        Some(NodeSetup {
+            model: self.model.clone()?,
+            instructions: self.instructions.clone(),
+            context_limit: self.context_limit,
+            can_spawn_subagents: self.can_spawn_subagents,
+        })
+    }
+
+    /// The child runs on `setup` from now on.
+    pub fn take_setup(&mut self, setup: NodeSetup) {
+        self.model = Some(setup.model);
+        self.instructions = setup.instructions;
+        self.context_limit = setup.context_limit;
+        self.can_spawn_subagents = setup.can_spawn_subagents;
+    }
+
     /// A child as the conversation's agents describe it
     /// (`crates/agent-server/src/server/tree.rs`).
     ///
@@ -512,6 +547,7 @@ impl NodeRecord {
             parent,
             description: self.description.clone(),
             profile: self.profile.clone(),
+            profile_unavailable: false,
             model,
             round: self.round,
             forked_from: self.forked_from,

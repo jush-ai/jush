@@ -18,6 +18,11 @@ export type SubagentPhase = JobPhase
 export interface AgentRun {
   /** The profile's name; null for the inherit profile. */
   profile: string | null
+  /**
+   * Its profile was deleted or cannot be used now, so it runs on what it last
+   * took of it (`crates/agent-server/src/server/tree/setups.rs`).
+   */
+  profileUnavailable?: boolean
   model: JobModel
   /** 1 for the spawn's round, one more at each resume. */
   round: number
@@ -130,6 +135,7 @@ export function subagentEntryFields(entry: AgentEntry, child: Subagent, received
     name: child.description,
     onPath: child.onPath,
     profile: child.profile,
+    profileUnavailable: child.profileUnavailable,
     model: child.model,
     round: child.round,
     forkedFrom: child.forkedFrom,
