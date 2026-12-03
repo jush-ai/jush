@@ -66,18 +66,28 @@ const props = withDefaults(defineProps<{
   path: string | null
   /**
    * The line the file was opened at, 1-based, which the view scrolls to and marks
-   * for a moment as a search result is, in the file's text. Markdown and SVG show
-   * their source for it, as GitHub shows a file's plain text for a link to a line
-   * of it, until Preview is chosen.
+   * for a moment as a search result is, in the file's text. Markdown, SVG and
+   * HTML stay in the view chosen, Preview unless Source is: the line shows once
+   * Source is chosen.
    */
   line?: number | null
   /** The width at the end that a tree shown over the file covers: the bar's controls and the centred states stay beside it. */
   overlap?: number
   /** What the bar says on its left in place of the file's kind and facts. */
   label?: string
-}>(), { line: null, overlap: 0, label: undefined })
+  /**
+   * Preview or Source of the file shown, where the host keeps it with the
+   * file's place, as the File view's address does; absent, the view keeps it
+   * itself (`mode` below).
+   */
+  mode?: 'preview' | 'source'
+}>(), { line: null, overlap: 0, label: undefined, mode: undefined })
 
-const emit = defineEmits<{ open: [path: string] }>()
+const emit = defineEmits<{
+  open: [path: string]
+  /** Preview or Source was chosen for the file shown. */
+  'update:mode': [mode: 'preview' | 'source']
+}>()
 
 // The view shows its loading state until the editor is there, whose load starts now.
 const { load: editorLoad, retry: retryEditor } = useEditor()
@@ -85,8 +95,19 @@ const editorReady = computed(() => editorLoad.value.phase === 'ready')
 /** The path of the file whose editor is built, which draws its text with its colors. */
 const builtPath = ref<string | null>(null)
 
-/** Markdown, SVG and HTML only: their rendered view, or their text. */
-const mode = defineModel<'preview' | 'source'>('mode', { default: 'preview' })
+/** The choice made here, for the file it was made for. */
+const chosen = ref<{ path: string | null; mode: 'preview' | 'source' } | null>(null)
+/**
+ * Markdown, SVG and HTML only: their rendered view, or their text. Each file
+ * opens in Preview, at a line too; Source holds for the file it was chosen for.
+ */
+const mode = computed<'preview' | 'source'>({
+  get: () => props.mode ?? (chosen.value?.path === props.path ? chosen.value.mode : 'preview'),
+  set: (choice) => {
+    chosen.value = { path: props.path, mode: choice }
+    emit('update:mode', choice)
+  },
+})
 
 const kind = computed(() => props.path === null ? 'text' : previewKind(props.path))
 /** The file's contents, when they show it as a page: an HTML file's, where the source shows pages. */
@@ -95,25 +116,12 @@ const htmlContents = computed(() => {
   return props.path !== null && isHtml(props.path) && contents?.htmlUrl ? { ...contents, htmlUrl: contents.htmlUrl } : null
 })
 const sourceView = computed(() => props.path !== null && (hasSourceView(props.path) || htmlContents.value !== null))
-/** The source shows for the line the file was opened at, over the Preview chosen, until another choice. */
-const sourceForLine = ref(false)
-watch(() => [props.path, props.line], () => {
-  sourceForLine.value = props.line != null
-}, { immediate: true })
-/** What Markdown, SVG and HTML show: the choice, or their source for a line. */
-const shownMode = computed<'preview' | 'source'>({
-  get: () => sourceForLine.value ? 'source' : mode.value,
-  set: (chosen) => {
-    sourceForLine.value = false
-    mode.value = chosen
-  },
-})
 /** An image, video, audio file or PDF shown from its bytes, SVG only while Preview shows. */
 const media = computed(() => {
   const shown = kind.value
   if (shown === 'text' || shown === 'markdown' || !props.source.contents)
     return null
-  return sourceView.value && shownMode.value === 'source' ? null : shown
+  return sourceView.value && mode.value === 'source' ? null : shown
 })
 
 type TextState =
@@ -331,14 +339,14 @@ const scrolls = new Map<string, StateEffect<unknown>>()
 
 /** Rendered Markdown, unless Source is chosen or the document is too large to render. */
 const markdown = computed(() => kind.value === 'markdown' &&
-  shownMode.value === 'preview' &&
+  mode.value === 'preview' &&
   state.value.phase === 'ready' &&
   renderable(state.value.text))
 /** The page an HTML file describes, unless Source is chosen, at the text read's version. */
 const htmlShown = computed(() => {
   const contents = htmlContents.value
   const entry = shown.entry.value
-  if (contents === null || shownMode.value !== 'preview' || state.value.phase !== 'ready')
+  if (contents === null || mode.value !== 'preview' || state.value.phase !== 'ready')
     return null
   return { contents, version: entry?.value?.version ?? null }
 })
@@ -390,9 +398,8 @@ function download(): void {
     downloadUrl(props.source.contents.url(props.path, { download: true }), baseName(props.path))
 }
 
-/** Shows the line the file was opened at again, its source over a Preview chosen since, as opening it there did. */
+/** Shows the line the file was opened at again, where the file shows its text. */
 function revealLine(line: number): void {
-  sourceForLine.value = true
   editor.value?.reveal(line)
 }
 
@@ -403,7 +410,7 @@ defineExpose({ readOpenedLink, revealLine })
 <div class="flex h-full min-h-0 flex-col">
   <FileBar
     v-if="bar"
-    v-model:mode="shownMode"
+    v-model:mode="mode"
     :bar="bar"
     :too-large-to-render="tooLargeToRender"
     :overlap="overlap"

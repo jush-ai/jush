@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { FileView, PaneReading, treeLayout, usePage, usePaneReady, type TabUpdate } from '@jush-ai/plugin-sdk'
-import { fileView, locateFolder, searchShown, shownPath, showDirectory, showFile, showMode, treeShown, type FileData } from './data'
+import { locateFolder, searchShown, shownPath, showDirectory, showFile, showMode, treeShown, type FileData } from './data'
 
 /**
  * The File view of one conversation: one file of its device beside the device's
@@ -45,9 +45,8 @@ function locate(folder: string | null): void {
   }
 }
 
-/** Preview or Source, chosen here: the user's choice from now on, and this file's in the address. */
+/** Preview or Source, chosen here for the file shown, in the address. */
 function choose(chosen: 'preview' | 'source'): void {
-  fileView.value = chosen
   emit('update', showMode(props.data, chosen), { replace: true })
 }
 
@@ -76,7 +75,7 @@ watch([() => props.data.search, view], ([search, shown]) => {
     ref="view"
     v-model:tree="treeLayout.open.value"
     v-model:tree-width="treeLayout.width.value"
-    :mode="data.view ?? fileView"
+    :mode="data.view ?? 'preview'"
     :folder="data.folder ?? null"
     :source="tree.source"
     :root="root"

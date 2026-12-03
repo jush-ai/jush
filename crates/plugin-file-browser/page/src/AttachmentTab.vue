@@ -1,11 +1,3 @@
-<script lang="ts">
-import { ref } from 'vue'
-
-// Markdown and SVG: whether an attachment shows rendered or as source holds
-// across attachments for the page's lifetime, as the File view's choice does.
-const mode = ref<'preview' | 'source'>('preview')
-</script>
-
 <script setup lang="ts">
 import { AttachmentView } from '@jush-ai/plugin-sdk'
 import type { AttachmentData } from './attachment'
@@ -20,5 +12,5 @@ defineProps<{
 </script>
 
 <template>
-  <AttachmentView v-model:mode="mode" :name="data.name" :size="data.size" :url="data.url" />
+  <AttachmentView :name="data.name" :size="data.size" :url="data.url" />
 </template>

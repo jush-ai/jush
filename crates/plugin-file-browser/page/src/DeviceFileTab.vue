@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { FileView, parentPath, treeLayout, usePage, type TabUpdate } from '@jush-ai/plugin-sdk'
-import { fileView } from './data'
 import type { DeviceFileData } from './device-file'
 
 /**
@@ -29,7 +28,6 @@ function open(path: string, line?: number): void {
   <FileView
     v-model:tree="treeLayout.open.value"
     v-model:tree-width="treeLayout.width.value"
-    v-model:mode="fileView"
     :source="source"
     :root="parentPath(data.path)"
     :path="data.path"

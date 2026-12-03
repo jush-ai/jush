@@ -7,9 +7,7 @@ import { formatBytes } from './format'
 /**
  * An attachment previewed in the conversation's windows as the File view previews a file, from
  * the attachment's stored copy: the same previews under the same bar, which names the
- * file and its size and offers Download.
- *
- * The host keeps the Preview or Source choice (v-model), as the File view's does.
+ * file and its size and offers Download. It opens in Preview.
  */
 const props = defineProps<{
   name: string
@@ -19,8 +17,6 @@ const props = defineProps<{
   url: string
 }>()
 
-const mode = defineModel<'preview' | 'source'>('mode', { default: 'preview' })
-
 const source = computed(() => attachmentSource({ name: props.name, size: props.size, url: props.url }))
 const label = computed(() => `${props.name} · ${formatBytes(props.size)}`)
 </script>
@@ -28,7 +24,6 @@ const label = computed(() => `${props.name} · ${formatBytes(props.size)}`)
 <template>
   <!-- A link in a document names a file of no device, so it opens nothing. -->
   <FileContent
-    v-model:mode="mode"
     :source="source"
     root="/"
     :path="attachmentPath({ name })"

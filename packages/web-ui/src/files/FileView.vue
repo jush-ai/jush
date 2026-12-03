@@ -21,8 +21,9 @@ import type { FileBrowserSource, FileDirectory } from './types'
  * file tree with the file selected.
  *
  * The tree docks, hides and shows over the file as its frame (`TreeFrame`)
- * decides. The host keeps whether it is open, its width, and the Preview or
- * Source choice (v-model), so they hold across the files it shows.
+ * decides. The host keeps whether it is open and its width (v-model), so they
+ * hold across the files it shows. Each file opens in Preview; a host that
+ * keeps the choice with the file's place passes it (`mode`).
  *
  * What asks the host to show another file here:
  *
@@ -40,7 +41,7 @@ import type { FileBrowserSource, FileDirectory } from './types'
  *
  * A source that searches offers Search in Files in the tree's caption, which
  * floats a field over the view (`FileSearch`); a file it opens shows at the
- * line it was found at.
+ * line it was found at, in its text.
  */
 
 const props = defineProps<{
@@ -55,14 +56,14 @@ const props = defineProps<{
   path: string | null
   /**
    * The line the file was opened at, 1-based, which the view scrolls to and marks
-   * for a moment as a search result is, in the file's text. Markdown and SVG show
-   * their source for it, as GitHub shows a file's plain text for a link to a line
-   * of it, until Preview is chosen.
+   * for a moment as a search result is, in the file's text (`FileContent`).
    */
   line?: number | null
   /** Whether the host can go back or forward from what this view shows. */
   canBack?: boolean
   canForward?: boolean
+  /** Preview or Source of the file shown, where the host keeps it (`FileContent`). */
+  mode?: 'preview' | 'source'
 }>()
 
 const emit = defineEmits<{
@@ -72,14 +73,13 @@ const emit = defineEmits<{
   forward: []
   /** The tree's caption chose another of `directories`. */
   switchDirectory: [directory: string]
+  /** Preview or Source was chosen for the file shown. */
+  'update:mode': [mode: 'preview' | 'source']
 }>()
 
 const tree = defineModel<boolean>('tree', { default: true })
 
 const treeWidth = defineModel<number>('treeWidth', { default: TREE_WIDTH.default })
-
-/** Markdown and SVG only: their rendered view, or their text. */
-const mode = defineModel<'preview' | 'source'>('mode', { default: 'preview' })
 
 const content = ref<InstanceType<typeof FileContent> | null>(null)
 
@@ -251,7 +251,8 @@ onBeforeUnmount(() => {
       <template #default="{ overlap }">
         <FileContent
           ref="content"
-          v-model:mode="mode"
+          :mode="mode"
+          @update:mode="emit('update:mode', $event)"
           :source="source"
           :root="root"
           :path="path"
