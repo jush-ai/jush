@@ -5446,7 +5446,9 @@ async fn encrypted_reasoning_burst_triggers_compaction_cuts_response_and_retries
     let provider = ScriptedRuntime::new([
         burst_turn,
         // Compaction attempt 1 (cache-warm with signed reasoning) exhausts its
-        // transient retries (`max_attempts = 2`) with deterministic overloaded.
+        // transient retries with deterministic overloaded: the first failure
+        // is retried at once, and the second has spent its attempt's time
+        // failing, past the nanosecond `max_failing` allows.
         overloaded(),
         overloaded(),
         // Compaction attempt 2 (fresh runtime without signed reasoning) succeeds.
@@ -5457,7 +5459,7 @@ async fn encrypted_reasoning_burst_triggers_compaction_cuts_response_and_retries
     let store = MemoryTreeStore::new();
     let config = SessionConfig {
         retry: jush_agent_session::RetryPolicy {
-            max_attempts: 2,
+            max_failing: std::time::Duration::from_nanos(1),
             base_delay: std::time::Duration::ZERO,
             max_delay: std::time::Duration::from_secs(1),
         },
@@ -5787,7 +5789,7 @@ async fn interrupted_oversized_response_without_response_block_can_compact_and_r
     let store = MemoryTreeStore::new();
     let config = SessionConfig {
         retry: jush_agent_session::RetryPolicy {
-            max_attempts: 1,
+            max_failing: std::time::Duration::ZERO,
             base_delay: std::time::Duration::ZERO,
             max_delay: std::time::Duration::from_secs(1),
         },
@@ -5847,7 +5849,7 @@ async fn compaction_fallback_respects_retry_after_exceeding_max_delay() {
     let config = SessionConfig {
         compaction: only_when_asked(),
         retry: jush_agent_session::RetryPolicy {
-            max_attempts: 3,
+            max_failing: std::time::Duration::from_secs(60),
             base_delay: std::time::Duration::ZERO,
             max_delay: std::time::Duration::from_secs(30),
         },

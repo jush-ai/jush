@@ -66,10 +66,12 @@ async fn a_message_after_a_failure_that_passed_opens_a_turn() {
     assert_eq!(provider.requests().len(), 3, "the new failure holds again");
 }
 
-fn fast_retry_config(max_attempts: u32) -> SessionConfig {
+/// A session whose failed requests are retried at once for up to
+/// `max_failing`; none with no time to fail.
+fn fast_retry_config(max_failing: std::time::Duration) -> SessionConfig {
     SessionConfig {
         retry: jush_agent_session::RetryPolicy {
-            max_attempts,
+            max_failing,
             base_delay: std::time::Duration::ZERO,
             max_delay: std::time::Duration::from_secs(1),
         },
@@ -116,7 +118,7 @@ async fn mid_stream_overloaded_after_drafted_tool_call_unwinds_and_retries_clean
         }
     });
     let retries = Rc::new(Cell::new(0_u32));
-    let session = start(&provider, vec![work], &store, fast_retry_config(3)).await;
+    let session = start(&provider, vec![work], &store, fast_retry_config(std::time::Duration::from_secs(60))).await;
     let _sub = session.subscribe({
         let retries = retries.clone();
         move |event| {
@@ -168,7 +170,7 @@ async fn terminal_stream_failure_after_drafted_tool_call_strips_unexecuted_call_
             Box::pin(async { Ok(output("ok")) })
         }
     });
-    let session = start(&provider, vec![work], &store, fast_retry_config(1)).await;
+    let session = start(&provider, vec![work], &store, fast_retry_config(std::time::Duration::ZERO)).await;
 
     let err = session.send(text("do work"), turn("t1")).unwrap().await.unwrap_err();
     assert_eq!(err.code.as_deref(), Some("overloaded"));
@@ -212,7 +214,7 @@ async fn terminal_stream_failure_after_visible_text_keeps_text_and_strips_unexec
             Box::pin(async { Ok(output("ok")) })
         }
     });
-    let session = start(&provider, vec![work], &store, fast_retry_config(3)).await;
+    let session = start(&provider, vec![work], &store, fast_retry_config(std::time::Duration::from_secs(60))).await;
 
     let err = session.send(text("check"), turn("t1")).unwrap().await.unwrap_err();
     assert_eq!(err.code.as_deref(), Some("overloaded"));
@@ -289,7 +291,7 @@ async fn stripping_first_drafted_tool_call_recomputes_run_of_retained_steps() {
     ])]);
     let store = MemoryTreeStore::new();
     let work = tool("work", |_| Box::pin(async { Ok(output("ok")) }));
-    let session = start(&provider, vec![work], &store, fast_retry_config(1)).await;
+    let session = start(&provider, vec![work], &store, fast_retry_config(std::time::Duration::ZERO)).await;
 
     let err = session.send(text("go"), turn("t1")).unwrap().await.unwrap_err();
     assert_eq!(err.code.as_deref(), Some("overloaded"));
@@ -447,7 +449,7 @@ async fn failed_cleanup_save_preserves_original_provider_failure() {
             store: failing_store,
             ids: Rc::new(SequentialIds::new("id")),
             clock: Arc::new(FixedClock(Timestamp::UNIX_EPOCH)),
-            config: fast_retry_config(1),
+            config: fast_retry_config(std::time::Duration::ZERO),
         },
     );
     tree.create_node(
