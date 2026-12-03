@@ -102,15 +102,16 @@ export function ownGroupRuns(group: Group): boolean {
 export type StopOutcome = 'not running' | 'stopped' | 'killed'
 
 /**
- * Stops `group`: SIGTERM, which lets a server stop what it started, then
- * SIGKILL for whatever still runs after `graceMs`. A group that no longer
- * runs, or whose id now names another process, is left alone.
+ * Stops `group`: `signal`, SIGTERM unless named, which lets a server stop
+ * what it started, then SIGKILL for whatever still runs after `graceMs`. A
+ * group that no longer runs, or whose id now names another process, is left
+ * alone.
  */
-export async function stopGroup(group: Group, graceMs: number): Promise<StopOutcome> {
+export async function stopGroup(group: Group, graceMs: number, signal: NodeJS.Signals = 'SIGTERM'): Promise<StopOutcome> {
   if (!ownGroupRuns(group)) {
     return 'not running'
   }
-  signalGroup(group.pgid, 'SIGTERM')
+  signalGroup(group.pgid, signal)
   if (await groupEnds(group.pgid, graceMs)) {
     return 'stopped'
   }

@@ -30,6 +30,13 @@ const RUNNER_MS = 60_000
 const STOP_MS = 15_000
 
 /**
+ * What stops the slot's runner with the commands it runs: a SIGTERM would
+ * leave them running for the next runner, out of the group, whose later
+ * SIGKILL then misses them.
+ */
+export const RUNNER_STOP_SIGNAL: NodeJS.Signals = 'SIGINT'
+
+/**
  * `backend` is the address the runner reaches the backend at, the slot's
  * backend unless it names another, such as a proxy in front of it that
  * stands for an edge.
@@ -59,7 +66,7 @@ async function act(tool: Tool, request: RunnerRequest, backend?: string): Promis
     case 'nothing paired':
       throw new Failure('The slot has no paired runner to start; jush.runner() pairs one')
     case 'stop': {
-      const outcome = running === undefined ? 'not running' : await stopGroup(running, STOP_MS)
+      const outcome = running === undefined ? 'not running' : await stopGroup(running, STOP_MS, RUNNER_STOP_SIGNAL)
       updateState(slot, (current) => {
         delete current.servers.runner
       })
@@ -77,7 +84,7 @@ async function act(tool: Tool, request: RunnerRequest, backend?: string): Promis
     case 'pair':
       requireServers(tool)
       if (step.stop && running !== undefined) {
-        await stopGroup(running, STOP_MS)
+        await stopGroup(running, STOP_MS, RUNNER_STOP_SIGNAL)
         tool.print(device === null
           ? 'Runner    stopped the slot\'s runner, whose pairing never ended, to pair it again'
           : `Runner    ${device} stopped; the backend keeps it as an offline device`)
