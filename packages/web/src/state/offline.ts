@@ -143,7 +143,7 @@ const conversationRecordSchema = z.object({
   format: z.string(),
   userId: z.string(),
   metadata: conversationMetadataSchema,
-  /** The backend's run the metadata was read in, whose count its permission requests' and plugin states' revisions are of. */
+  /** The backend's run the metadata was read in, whose count its credential requests' and plugin states' revisions are of. */
   run: z.string().nullable(),
   /**
    * The web app's build that wrote the metadata's plugin states, which are

@@ -2,8 +2,7 @@
 //! (`crates/agent-server/src/server/tree/profiles.rs`).
 //!
 //! It lists, shows, creates, edits and deletes the user's profiles through the
-//! product's settings path. The changes need the user's permission, the
-//! category [`PROFILES_CATEGORY`] names.
+//! product's settings path.
 
 use std::rc::Weak;
 
@@ -19,31 +18,20 @@ use super::{
     tree::{Deleted, ListedProfile, ProfileAnswer},
 };
 
-/// The permission category the profile changes need, which the `agent` group
-/// declares (`crates/agent-server/src/server/tree/profiles.rs`).
-///
-/// It holds the category's id, its action and what a grant allows. The changes
-/// are to a setting every conversation of the user's reads.
-pub(super) const PROFILES_CATEGORY: (&str, &str, &str) = (
-    "agent.profiles",
-    "change subagent profiles",
-    "Create, edit and delete the subagent profiles every conversation of yours can use.",
-);
-
 /// The `--model` value that makes a profile inherit the parent's model.
 const PARENT: &str = "parent";
 
-const PROFILES_GROUP: &str = "The user's subagent profiles: list them, show one, and create, edit or delete them; a change needs the user's permission and reaches every conversation.";
+const PROFILES_GROUP: &str = "The user's subagent profiles: list them, show one, and create, edit or delete them; a change reaches every conversation.";
 
 const LIST_SUMMARY: &str = "List the profiles this conversation's agents may spawn with, as they are now: the chosen workflow's, then the user's enabled ones unless the workflow keeps them out, each with its source (the workflow's name or user), the model and effort its children run (inherited for the parent's), and when to use it. profiles show tells what an unavailable one is missing; a warning on stderr says when subagents are off. A read, not a wait.";
 
 const SHOW_SUMMARY: &str = "Show every field of one profile profiles list lists, or of one of the user's, enabled or not: name, source (the workflow's name or user), description, status, model (- for the parent's, or the model with its provider entry, effort and tier), context, spawning, enabled, and its instructions in full. A read.";
 
-const CREATE_SUMMARY: &str = "Create a subagent profile, enabled unless --disabled. Without --model it inherits the parent's model. Its instructions, added to a child's system prompt, are stdin when given, else none. While this conversation runs a workflow that keeps the user's profiles out, a spawn here cannot take it, and a warning says so. Needs the user's permission.";
+const CREATE_SUMMARY: &str = "Create a subagent profile, enabled unless --disabled. Without --model it inherits the parent's model. Its instructions, added to a child's system prompt, are stdin when given, else none. While this conversation runs a workflow that keeps the user's profiles out, a spawn here cannot take it, and a warning says so.";
 
-const EDIT_SUMMARY: &str = "Change the fields the options name and keep the others. --model parent inherits the parent's model again; --effort or --tier alone change those of the profile's own model. Stdin replaces the instructions; --no-instructions removes them. Needs the user's permission.";
+const EDIT_SUMMARY: &str = "Change the fields the options name and keep the others. --model parent inherits the parent's model again; --effort or --tier alone change those of the profile's own model. Stdin replaces the instructions; --no-instructions removes them.";
 
-const DELETE_SUMMARY: &str = "Delete a subagent profile; a child already running on it goes on. Needs the user's permission.";
+const DELETE_SUMMARY: &str = "Delete a subagent profile; a child already running on it goes on.";
 
 const NAME: &str = "The profile's name, the --profile value of spawn: 1 to 40 lowercase letters, digits and hyphens, starting with a letter; not default.";
 const DESCRIPTION: &str = "When an agent should use the profile: one line of 1 to 500 characters, which `jush agent profiles list` shows.";
@@ -113,10 +101,8 @@ struct EditArgs {
     instructions: Option<String>,
 }
 
-/// The `profiles` group of every node: its reads, and its changes under
-/// the category the `agent` group declares.
+/// The `profiles` group of every node.
 pub(super) fn profiles_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> GroupBuilder {
-    let (category, _, _) = PROFILES_CATEGORY;
     GroupBuilder::new("profiles", PROFILES_GROUP)
         .leaf(
             LeafBuilder::rpc("list", LIST_SUMMARY)
@@ -146,7 +132,6 @@ pub(super) fn profiles_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) ->
                 .positionals(["name"])
                 .stdin_field("instructions")
                 .json_output::<ProfileAnswer>()
-                .permission(category)
                 .bind(TypedRpc::new(verb(server.clone(), create))),
         )
         .leaf(
@@ -167,7 +152,6 @@ pub(super) fn profiles_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) ->
                 .stdin_field("instructions")
                 .stdin_unless(["no-instructions"])
                 .json_output::<ProfileAnswer>()
-                .permission(category)
                 .bind(TypedRpc::new(verb(server.clone(), edit))),
         )
         .leaf(
@@ -176,7 +160,6 @@ pub(super) fn profiles_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) ->
                 .describe("name", "The profile's name.")
                 .positionals(["name"])
                 .json_output::<Deleted>()
-                .permission(category)
                 .bind(TypedRpc::new(verb(server, delete))),
         )
 }

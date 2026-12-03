@@ -5,7 +5,6 @@ import { errorFields, reportError } from '@jush-ai/web-ui/infra/errors'
 import { logStorageFailed, pageLog } from '@jush-ai/web-ui/infra/log'
 import { conversationTitle } from '@jush-ai/web-ui/agent/conversation-title'
 import { pageLanguage } from '@jush-ai/web-ui/i18n/text'
-import { requestTitleWords } from '@jush-ai/web-ui/permissions/types'
 import { FRAME_INPUT, USER_INPUT_EVENTS } from '@jush-ai/web-ui/ui/user-input'
 import { t } from './locales/text'
 import { ApiError, apiRequest, jsonBody, readResponse } from '../api/client'
@@ -45,16 +44,24 @@ import { useProduct } from './product'
  * out before shows after another signs in.
  */
 
-const settingsSchema = z.object({
-  /** The user turned notifications on in this browser. */
-  enabled: z.boolean(),
-  turnFinishes: z.boolean(),
-  turnFails: z.boolean(),
-  needsPermission: z.boolean(),
-  agentNotifies: z.boolean(),
-  /** The end of a turn does not notify while the user is on another device; on for a setting stored before it. */
-  quietWhileElsewhere: z.boolean().default(true),
-})
+const settingsSchema = z.preprocess(
+  // A setting stored before the switch took its name keeps its value: the
+  // switch it had, for the user's permission, covered credential requests too.
+  (stored) =>
+    typeof stored === 'object' && stored !== null && 'needsPermission' in stored && !('asksForCredential' in stored)
+      ? { ...stored, asksForCredential: stored.needsPermission }
+      : stored,
+  z.object({
+    /** The user turned notifications on in this browser. */
+    enabled: z.boolean(),
+    turnFinishes: z.boolean(),
+    turnFails: z.boolean(),
+    asksForCredential: z.boolean(),
+    agentNotifies: z.boolean(),
+    /** The end of a turn does not notify while the user is on another device; on for a setting stored before it. */
+    quietWhileElsewhere: z.boolean().default(true),
+  }),
+)
 export type NotificationSettings = z.infer<typeof settingsSchema>
 
 /** Off until turned on; once on, everything notifies. */
@@ -62,7 +69,7 @@ const DEFAULT_SETTINGS: NotificationSettings = {
   enabled: false,
   turnFinishes: true,
   turnFails: true,
-  needsPermission: true,
+  asksForCredential: true,
   agentNotifies: true,
   quietWhileElsewhere: true,
 }
@@ -143,7 +150,7 @@ function eventsOf(settings: NotificationSettings): PushEvents {
   return {
     turnFinishes: settings.turnFinishes,
     turnFails: settings.turnFails,
-    needsPermission: settings.needsPermission,
+    asksForCredential: settings.asksForCredential,
     agentNotifies: settings.agentNotifies,
   }
 }
@@ -154,7 +161,6 @@ function notificationWords(): NotificationWords {
     untitled: conversationTitle(null),
     turnStopped: t('notifications.turnStopped'),
     saveCredential: t('notifications.saveCredential', { name: '{name}' }),
-    ...requestTitleWords(),
   }
 }
 

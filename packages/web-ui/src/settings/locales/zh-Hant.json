@@ -286,7 +286,7 @@
       "title": "瀏覽器",
       "label": "瀏覽器通知",
       "quietWhileElsewhere": "在其他裝置上使用時不提醒",
-      "quietWhileElsewhereDescription": "你在其他裝置上使用 Jush 時，這裡不提醒輪次完成或失敗；離開那台裝置 {minutes} 分鐘後恢復。權限請求和智慧體的通知一律會提醒。",
+      "quietWhileElsewhereDescription": "你在其他裝置上使用 Jush 時，這裡不提醒輪次完成或失敗；離開那台裝置 {minutes} 分鐘後恢復。憑證請求和智慧體的通知一律會提醒。",
       "blocked": "已在此瀏覽器的網站設定中封鎖。",
       "thisBrowser": "僅限此瀏覽器。即使關閉 Jush 也會收到。",
       "unsupported": "此瀏覽器不支援通知。"
@@ -295,7 +295,7 @@
       "title": "在以下情況通知我",
       "turnFinishes": "輪次完成",
       "turnFails": "輪次失敗",
-      "needsPermission": "Jush 需要權限",
+      "asksForCredential": "智慧體向你索取憑證",
       "turnOnFirst": "請先開啟瀏覽器通知。",
       "agentNotifies": "智慧體傳送通知給你"
     },
@@ -427,7 +427,7 @@
       "quietKeywords": "不提醒,其他裝置,手機,電腦,離開",
       "finishesKeywords": "完成,結束",
       "failsKeywords": "錯誤,出錯",
-      "permissionKeywords": "權限請求,請求許可",
+      "credentialKeywords": "憑證請求,索取憑證",
       "agentKeywords": "jush notify,智慧體通知,推播",
       "homeScreenKeywords": "主畫面,iPhone,iPad,加入主畫面"
     },

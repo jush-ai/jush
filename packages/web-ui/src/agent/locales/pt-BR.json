@@ -55,7 +55,18 @@
       "conversationFinished": "Conversa concluída",
       "conversationFailed": "Falha da conversa",
       "conversationStopped": "Conversa parada",
-      "unnamed": "Agente {number}"
+      "unnamed": "Agente {number}",
+      "actions": {
+        "credentials_use": "usar suas credenciais",
+        "device_use": "usar seus dispositivos",
+        "providers_manage": "gerenciar provedores",
+        "agent_profiles": "alterar os perfis de subagentes",
+        "agent_workflow": "alterar o fluxo de trabalho dela",
+        "skills_manage": "gerenciar habilidades"
+      },
+      "useDevice": "usar “{name}”",
+      "pair": "parear um computador e acessá-lo",
+      "useCredential": "usar a credencial “{name}”"
     },
     "report": {
       "finished": "Comando concluído",

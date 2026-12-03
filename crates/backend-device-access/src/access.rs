@@ -125,8 +125,7 @@ pub struct ConversationSlot {
     pub settings: SerialGate,
     /// Orders the `shell` calls that bring a device into the conversation,
     /// one at a time, so a call that names a device another call is bringing
-    /// in finds it attached rather than asking the user again, which would
-    /// replace the other call's request.
+    /// in finds it attached rather than attaching it a second time.
     pub bringing: SerialGate,
     /// Its running shell jobs, each with its device, the admission it holds
     /// when it holds one, and the request that stops it when that device is

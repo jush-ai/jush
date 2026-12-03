@@ -91,9 +91,9 @@ import { latestBlocks, shownWindow, transcriptEnd, windowEdges, type TranscriptR
 import { provideBlockReader, type BlockReader } from './whole-blocks'
 import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
 import { useHeldFor } from '../composables/useHeldFor'
-import RequestCard from '../permissions/RequestCard.vue'
-import NotificationsCard, { type NotificationsCardView } from '../permissions/NotificationsCard.vue'
-import type { CredentialAnswer, PermissionDecision, RequestView } from '../permissions/types'
+import CredentialRequestCard from '../requests/CredentialRequestCard.vue'
+import NotificationsCard, { type NotificationsCardView } from '../requests/NotificationsCard.vue'
+import type { CredentialRequestAnswer, CredentialRequestView } from '../requests/types'
 
 const props = withDefaults(defineProps<{
   conversation: ChatSessionState
@@ -170,12 +170,13 @@ const props = withDefaults(defineProps<{
    */
   primaryDevice?: MenuDevice | null
   /**
-   * The conversation's undecided requests of any kind, oldest first, which the
-   * card above the composer shows.
+   * The conversation's credential requests, oldest first: the card above the
+   * composer shows the first, and says which one of how many it is while
+   * several wait.
    */
-  permissionRequests?: readonly RequestView[]
-  /** A decision on a request is on its way. */
-  decidingPermission?: boolean
+  credentialRequests?: readonly CredentialRequestView[]
+  /** An answer to a credential request is on its way. */
+  answeringRequest?: boolean
   /**
    * The card that asks the user to turn notifications on, which shows above
    * the composer once no request waits; absent while the conversation does
@@ -361,7 +362,7 @@ const emit = defineEmits<{
   /** Show the `to`th version at the place of the block `blockId`. */
   switchVersion: [blockId: string, to: number]
   saveScroll: [id: string, state: PersistedScrollState | null]
-  decidePermission: [id: string, decision: PermissionDecision, credential?: CredentialAnswer]
+  answerCredentialRequest: [id: string, answer: CredentialRequestAnswer]
   turnOnNotifications: []
   dismissNotificationsCard: []
   /** The block `reveal` names is in view. */
@@ -1148,13 +1149,16 @@ watch(
               :output-speed="outputSpeed"
               @scroll-to-bottom="scrollToBottom"
             >
-              <template v-if="dockShown && (permissionRequests?.length || notificationsCard)" #above>
-                <RequestCard
-                  v-if="permissionRequests?.length"
-                  :requests="permissionRequests"
-                  :deciding="decidingPermission"
+              <template v-if="dockShown && (credentialRequests?.length || notificationsCard)" #above>
+                <!-- Keyed by request: the next one starts with its own empty form. -->
+                <CredentialRequestCard
+                  v-if="credentialRequests?.[0]"
+                  :key="credentialRequests[0].id"
+                  :request="credentialRequests[0]"
+                  :count="credentialRequests.length"
+                  :answering="answeringRequest"
                   :error="requestError"
-                  @decide="(id, decision, credential) => emit('decidePermission', id, decision, credential)"
+                  @answer="(id, answer) => emit('answerCredentialRequest', id, answer)"
                 />
                 <NotificationsCard
                   v-else-if="notificationsCard"

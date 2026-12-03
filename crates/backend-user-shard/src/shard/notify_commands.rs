@@ -3,10 +3,10 @@
 //! - `send` sends the user a notification from the conversation.
 //! - `status` says whether one would reach the user.
 //!
-//! Neither needs a permission, and no command changes which events notify, which
-//! each browser chooses. When either finds that no browser takes the agent's
-//! notifications, the conversation shows the user a card that turns them on,
-//! unless the user dismissed it there.
+//! No command changes which events notify, which each browser chooses. When
+//! either finds that no browser takes the agent's notifications, the
+//! conversation shows the user a card that turns them on, unless the user
+//! dismissed it there.
 
 
 use std::rc::{Rc, Weak};

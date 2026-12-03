@@ -10,8 +10,7 @@
 //! and a new setting needs no new option.
 //!
 //! A change goes through the settings page's path, with its checks and its words
-//! (`provider_settings`), and needs the user's permission, the category
-//! [`MANAGE`].
+//! (`provider_settings`).
 //!
 //! No command takes a key as an argument or prints one. `add` and `edit` read a
 //! key from stdin with `--api-key-stdin` alone, from a credential the agent
@@ -51,14 +50,7 @@ use crate::conversation::organize::verb;
 use crate::conversation::product::entries;
 use crate::provider_settings::ProviderRefusal;
 
-/// The permission category of the commands that change the user's entries.
-pub(crate) const MANAGE: &str = "providers.manage";
-
-const MANAGE_ACTION: &str = "manage providers";
-
-const MANAGE_DESCRIPTION: &str = "Add, change and remove your provider entries and their models, which every conversation of yours can use.";
-
-const SUMMARY: &str = "The user's provider entries and their models: list and show them; add, edit and remove entries; turn an entry or a model off and on in the model menu; choose and order a subscription's accounts; and search models.dev to add models to an entry's list. A change needs the user's permission and reaches every conversation.";
+const SUMMARY: &str = "The user's provider entries and their models: list and show them; add, edit and remove entries; turn an entry or a model off and on in the model menu; choose and order a subscription's accounts; and search models.dev to add models to an entry's list. A change reaches every conversation.";
 
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "The user's model providers and their models.";
@@ -67,37 +59,37 @@ const LIST_SUMMARY: &str = "List each provider entry: its id, its name in Settin
 
 const SHOW_SUMMARY: &str = "Show every setting of one entry, as Settings > Providers has it (never its key): with --json the entry `edit` changes, field by field, beside its status, whether it is hidden, its accounts by label and under catalog each model it offers with every field: context window and output limit in tokens, default effort and efforts (off when thinking can be turned off), service tiers, the files it reads, and whether you run on it. A read.";
 
-const ADD_SUMMARY: &str = "Add a provider entry: --vendor, a models.dev vendor; --family alone, the family's own vendor; or --family with --wire and --base-url, a compatible API. Without --label it is named after its vendor or family, or Compatible API, with (2), (3) when that name is taken. A vendor's entry without a key joins the list incomplete until the user adds the key in Settings > Providers; a compatible API's key is optional. `edit` sets the rest. Needs the user's permission.";
+const ADD_SUMMARY: &str = "Add a provider entry: --vendor, a models.dev vendor; --family alone, the family's own vendor; or --family with --wire and --base-url, a compatible API. Without --label it is named after its vendor or family, or Compatible API, with (2), (3) when that name is taken. A vendor's entry without a key joins the list incomplete until the user adds the key in Settings > Providers; a compatible API's key is optional. `edit` sets the rest.";
 
-const EDIT_SUMMARY: &str = "Change any setting of an entry that Settings > Providers changes, by a JSON merge patch on stdin of the entry `jush providers show --json` prints: a field given takes its value, a field left out stays, a list is replaced whole, and null removes a setting `show` can print as null, such as cacheTtl or throughDevice, or the key with apiKey. A field that holds the value shown changes nothing, and what `show` prints beside the entry (status, hidden, accounts, modelsFrom, catalog) is left as it is, so the printed entry, edited, may go back whole. --api-key-stdin reads the key alone instead. Needs the user's permission.";
+const EDIT_SUMMARY: &str = "Change any setting of an entry that Settings > Providers changes, by a JSON merge patch on stdin of the entry `jush providers show --json` prints: a field given takes its value, a field left out stays, a list is replaced whole, and null removes a setting `show` can print as null, such as cacheTtl or throughDevice, or the key with apiKey. A field that holds the value shown changes nothing, and what `show` prints beside the entry (status, hidden, accounts, modelsFrom, catalog) is left as it is, so the printed entry, edited, may go back whole. --api-key-stdin reads the key alone instead.";
 
-const CONTEXT_SUMMARY: &str = "Set the context window Jush uses for one of an entry's models, in every conversation, as the model menu's Context row does: a size up to the model's window, such as 350K, 1M or 272000, which Jush compacts the conversation to fit, or full for the model's whole window, as its own size is. Needs the user's permission.";
+const CONTEXT_SUMMARY: &str = "Set the context window Jush uses for one of an entry's models, in every conversation, as the model menu's Context row does: a size up to the model's window, such as 350K, 1M or 272000, which Jush compacts the conversation to fit, or full for the model's whole window, as its own size is.";
 
-const HIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, off in the user's model menu, as Settings > Providers' Show in Model Menu does. Needs the user's permission.";
+const HIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, off in the user's model menu, as Settings > Providers' Show in Model Menu does.";
 
-const UNHIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, back on in the user's model menu. Needs the user's permission.";
+const UNHIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, back on in the user's model menu.";
 
 const ACCOUNTS_SUMMARY: &str = "A subscription entry's accounts: list them, choose the one it infers with, and put them in the order In Order takes them. Signing in to an account is the user's, in Settings > Providers.";
 
 const ACCOUNTS_LIST_SUMMARY: &str = "List a subscription entry's accounts in their order: each one's id, label and whether the entry infers with it now. A read.";
 
-const ACCOUNTS_ACTIVATE_SUMMARY: &str = "Make one of a subscription entry's accounts the one it infers with. Needs the user's permission.";
+const ACCOUNTS_ACTIVATE_SUMMARY: &str = "Make one of a subscription entry's accounts the one it infers with.";
 
-const ACCOUNTS_ORDER_SUMMARY: &str = "Put a subscription entry's accounts in the order given, which In Order takes them in; name every account once. Needs the user's permission.";
+const ACCOUNTS_ORDER_SUMMARY: &str = "Put a subscription entry's accounts in the order given, which In Order takes them in; name every account once.";
 
-const ORDER_SUMMARY: &str = "Put the entries in an order, the one Settings > Providers shows and generated images, videos and audio try them in, subscriptions before keys: the entries named come first, in the order given, and the others keep theirs after them. Needs the user's permission.";
+const ORDER_SUMMARY: &str = "Put the entries in an order, the one Settings > Providers shows and generated images, videos and audio try them in, subscriptions before keys: the entries named come first, in the order given, and the others keep theirs after them.";
 
-const REMOVE_SUMMARY: &str = "Remove an entry with its accounts, as Settings does. Needs the user's permission.";
+const REMOVE_SUMMARY: &str = "Remove an entry with its accounts, as Settings does.";
 
 const MODELS_SUMMARY: &str = "The models of an entry's own list: search models.dev, and add, edit and remove models. A subscription entry lists its own models.";
 
 const SEARCH_SUMMARY: &str = "Search models.dev for models whose name or id holds each word, newest first, at most 20: each match's <vendor>/<model id>, name, context window, output limit, efforts and the files it reads. `jush providers models add` takes the <vendor>/<model id>. A read.";
 
-const MODEL_ADD_SUMMARY: &str = "Add a model to an entry's list, filled from a search match; the options set or override fields, and without a match they are the whole model. An entry that follows its vendor's list starts a list of its own from the vendor's models and this one, and no longer follows models.dev. Needs the user's permission.";
+const MODEL_ADD_SUMMARY: &str = "Add a model to an entry's list, filled from a search match; the options set or override fields, and without a match they are the whole model. An entry that follows its vendor's list starts a list of its own from the vendor's models and this one, and no longer follows models.dev.";
 
-const MODEL_EDIT_SUMMARY: &str = "Change the fields of a model of an entry's list that the options name. Needs the user's permission.";
+const MODEL_EDIT_SUMMARY: &str = "Change the fields of a model of an entry's list that the options name.";
 
-const MODEL_REMOVE_SUMMARY: &str = "Remove a model from an entry's list. Needs the user's permission.";
+const MODEL_REMOVE_SUMMARY: &str = "Remove a model from an entry's list.";
 
 const ALL: &str = "Also list the entries and models the user turned off in Settings > Providers.";
 const VENDOR: &str = "A models.dev vendor's id, such as google, as Settings > Providers offers it.";
@@ -419,12 +411,10 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .describe("entry", ENTRY_ARG)
                 .positionals(["entry", "model"])
                 .json_output::<ConfiguredModel>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), remove_model))),
         );
     GroupBuilder::new("providers", SUMMARY)
         .index_entry(ENTRY)
-        .permission(MANAGE, MANAGE_ACTION, MANAGE_DESCRIPTION)
         .leaf(
             LeafBuilder::rpc("list", LIST_SUMMARY)
                 .input::<ListArgs>()
@@ -453,7 +443,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .stdin_field("api-key")
                 .stdin_with(["api-key-stdin"])
                 .json_output::<ShownEntry>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), add))),
         )
         .leaf(
@@ -465,7 +454,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .positionals(["entry"])
                 .stdin_field("patch")
                 .json_output::<ShownEntry>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), edit))),
         )
         .leaf(
@@ -474,7 +462,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .describe("entry", ENTRY_ARG)
                 .positionals(["entry", "model", "size"])
                 .json_output::<ModelContext>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), set_context))),
         )
         .leaf(
@@ -483,7 +470,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .describe("entry", ENTRY_ARG)
                 .positionals(["entry"])
                 .json_output::<ShownEntry>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), hide))),
         )
         .leaf(
@@ -492,7 +478,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .describe("entry", ENTRY_ARG)
                 .positionals(["entry"])
                 .json_output::<ShownEntry>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), unhide))),
         )
         .leaf(
@@ -501,7 +486,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .describe("entry", ENTRY_ARG)
                 .positionals(["entry"])
                 .json_output::<RemovedEntry>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), remove))),
         )
         .leaf(
@@ -510,7 +494,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                 .describe("entry", ENTRIES)
                 .positionals(["entry"])
                 .json_output::<Vec<ListedEntry>>()
-                .permission(MANAGE)
                 .bind(TypedRpc::new(verb(shard.clone(), order))),
         )
         .group(models)
@@ -530,7 +513,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                         .describe("entry", ENTRY_ARG)
                         .positionals(["entry", "account"])
                         .json_output::<Vec<ListedAccount>>()
-                        .permission(MANAGE)
                         .bind(TypedRpc::new(verb(shard.clone(), activate_account))),
                 )
                 .leaf(
@@ -539,7 +521,6 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
                         .describe("entry", ENTRY_ARG)
                         .positionals(["entry", "account"])
                         .json_output::<Vec<ListedAccount>>()
-                        .permission(MANAGE)
                         .bind(TypedRpc::new(verb(shard, order_accounts))),
                 ),
         )
@@ -560,7 +541,6 @@ fn model_leaf<A: JsonSchema>(name: &str, summary: &str) -> LeafBuilder {
         .describe("thinking", THINKING)
         .describe("interleaved-thinking", INTERLEAVED_THINKING)
         .json_output::<ConfiguredModel>()
-        .permission(MANAGE)
 }
 
 fn failed(error: impl ToString) -> RpcError {

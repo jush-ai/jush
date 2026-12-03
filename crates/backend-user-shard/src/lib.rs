@@ -8,8 +8,8 @@
 //!   pages' product state and synchronization channels.
 //!
 //! The shard implements what the Cloud, the conversations' device access, the
-//! conversation permissions and the plugin host need of it (`CloudShard`,
-//! `DeviceShard`, `PermissionShard`, `ProductPort`).
+//! credential requests and the plugin host need of it (`CloudShard`,
+//! `DeviceShard`, `CredentialRequestShard`, `ProductPort`).
 //!
 //! A user's conversations, devices, projects and attachments belong to that
 //! user alone in both instance modes. An administrator's role gives no access to

@@ -286,7 +286,7 @@
       "title": "브라우저",
       "label": "브라우저 알림",
       "quietWhileElsewhere": "다른 기기 사용 중에는 알리지 않음",
-      "quietWhileElsewhereDescription": "다른 기기에서 Jush를 사용하는 동안에는 턴 완료나 실패를 여기서 알리지 않습니다. 그 기기를 {minutes}분 동안 사용하지 않으면 다시 알립니다. 권한 요청과 에이전트의 알림은 항상 받습니다.",
+      "quietWhileElsewhereDescription": "다른 기기에서 Jush를 사용하는 동안에는 턴 완료나 실패를 여기서 알리지 않습니다. 그 기기를 {minutes}분 동안 사용하지 않으면 다시 알립니다. 자격 증명 요청과 에이전트의 알림은 항상 받습니다.",
       "blocked": "이 브라우저의 사이트 설정에서 차단되었습니다.",
       "thisBrowser": "이 브라우저에서만 적용됩니다. Jush를 닫아도 받습니다.",
       "unsupported": "이 브라우저는 알림을 지원하지 않습니다."
@@ -295,7 +295,7 @@
       "title": "알림 받을 때",
       "turnFinishes": "턴이 끝날 때",
       "turnFails": "턴이 실패할 때",
-      "needsPermission": "Jush가 권한을 요청할 때",
+      "asksForCredential": "에이전트가 자격 증명을 요청할 때",
       "turnOnFirst": "먼저 브라우저 알림을 켜십시오.",
       "agentNotifies": "에이전트가 알림을 보낼 때"
     },
@@ -427,7 +427,7 @@
       "quietKeywords": "알리지 않음,다른 기기,휴대폰,컴퓨터,자리 비움",
       "finishesKeywords": "완료,끝",
       "failsKeywords": "오류",
-      "permissionKeywords": "권한 요청",
+      "credentialKeywords": "자격 증명 요청",
       "agentKeywords": "jush notify,에이전트 알림,푸시",
       "homeScreenKeywords": "홈 화면,iPhone,iPad,홈 화면에 추가"
     },

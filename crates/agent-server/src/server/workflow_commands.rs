@@ -6,10 +6,6 @@
 //! they differ, checks a file with the parser that reads them, and picks one for the
 //! conversation as the menu does. Its help is where the file format is
 //! written.
-//!
-//! A pick needs the user's permission in each conversation, the category
-//! [`WORKFLOW_CATEGORY`] names, because a workflow applies only when the user
-//! agrees in that conversation: a repository is often someone else's.
 
 use std::rc::Weak;
 
@@ -27,14 +23,6 @@ use super::{
     commands::{Invoked, fail, json, out, verb},
 };
 
-/// The permission category `jush agent workflows use` needs, which the
-/// `agent` group declares: its id, its action and what a grant allows.
-pub(super) const WORKFLOW_CATEGORY: (&str, &str, &str) = (
-    "agent.workflow",
-    "change its workflow",
-    "Choose the workflow this conversation works with, as the composer's Workflow menu does.",
-);
-
 /// The `use` values of the menu's two items that are no project workflow.
 const GLOBAL: &str = "global";
 const NONE: &str = "none";
@@ -45,7 +33,7 @@ const LIST_SUMMARY: &str = "List the workflows of this conversation's project as
 
 const CHECK_SUMMARY: &str = "Check a workflow file with the parser that reads it: prints its name and profiles, with a warning on stderr when the name does not read as a menu item, or fails naming the line and the field that are wrong. Run it on every workflow file you write or change before you report it.";
 
-const USE_SUMMARY: &str = "Pick this conversation's workflow as the composer's Workflow menu does, which shows it at once: a workflow by its id, the project's or with --worktree the git worktree's this conversation works in (the worktree's when only it has the id), global for Global Workflow (the user's own profiles) or none for No Subagents. Spawns take its profiles from then on, with the user's unless it keeps them out, and its instructions reach the leading agent from its next request. A workflow that cannot be used fails with why and the choice stays. Needs the user's permission.";
+const USE_SUMMARY: &str = "Pick this conversation's workflow as the composer's Workflow menu does, which shows it at once: a workflow by its id, the project's or with --worktree the git worktree's this conversation works in (the worktree's when only it has the id), global for Global Workflow (the user's own profiles) or none for No Subagents. Spawns take its profiles from then on, with the user's unless it keeps them out, and its instructions reach the leading agent from its next request. A workflow that cannot be used fails with why and the choice stays.";
 
 /// The input of `jush agent workflows use`.
 #[derive(Deserialize, JsonSchema)]
@@ -69,10 +57,8 @@ struct CheckArgs {
     file: String,
 }
 
-/// The `workflows` group of every node: reads, which need no permission,
-/// and the pick, under the category the `agent` group declares.
+/// The `workflows` group of every node: its reads, and the pick.
 pub(super) fn workflows_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> GroupBuilder {
-    let (category, _, _) = WORKFLOW_CATEGORY;
     GroupBuilder::new("workflows", WORKFLOWS_GROUP)
         .details(WORKFLOWS_HELP)
         .leaf(
@@ -95,7 +81,6 @@ pub(super) fn workflows_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) -
                 .describe("workflow", "A workflow's id, as jush agent workflows list lists it; global for Global Workflow; none for No Subagents.")
                 .positionals(["workflow"])
                 .json_output::<Used>()
-                .permission(category)
                 .bind(TypedRpc::new(verb(server, use_workflow))),
         )
 }

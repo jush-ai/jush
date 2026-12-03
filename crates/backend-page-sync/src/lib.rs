@@ -488,7 +488,7 @@ impl Drop for Registration {
 }
 
 /// Counts, for each conversation, how many times one of its parts changed since
-/// its shard started, such as its permission requests.
+/// its shard started, such as its credential requests.
 ///
 /// The conversation's metadata carries the count. A conversation without an
 /// entry has changed none. The counts live on the user's shard, which nothing

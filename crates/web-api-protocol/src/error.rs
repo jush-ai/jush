@@ -207,13 +207,11 @@ pub enum ErrorCode {
     PageNotConnected,
     /// The code the page runs did not settle in the time the request gave it.
     RunTimedOut,
-    /// The conversation has no undecided permission request of that id:
-    /// another page decided it, an Allow of its category did, or a newer
-    /// request replaced it.
-    PermissionRequestNotFound,
+    /// The conversation has no credential request of that id: another page
+    /// answered it, or its command stopped waiting.
+    CredentialRequestNotFound,
     /// The answer does not fit the request: a credential request is
-    /// answered with a value for each of its fields and how long to keep
-    /// it, and only a credential request is.
+    /// answered with a value for each of its fields.
     InvalidAnswer,
     /// The caller has no credential of that id.
     CredentialNotFound,

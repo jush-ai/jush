@@ -54,14 +54,6 @@
 //! declaration names the package and the operation ([`NativeOperation`]). The
 //! manifest a runner receives pins each to the descriptor that serves it
 //! ([`Binding`]), and [`Node::pin`] turns the one into the other.
-//!
-//! # Permissions
-//!
-//! A group may declare permission categories. A leaf names the one it needs as
-//! its `permission`, and the input field that may bring a device into the
-//! conversation as its `bringsDevice`. The declaration is all a command does
-//! about permissions, which the backend's dispatch checks before a handler
-//! runs.
 
 mod help;
 mod input;
@@ -157,31 +149,7 @@ pub struct Group<B = Binding> {
     /// parent's help lists the summary alone.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     pub details: Option<String>,
-    /// The permission categories the group's leaves name.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub permissions: Vec<Category>,
     pub subcommands: Vec<Node<B>>,
-}
-
-/// One power over Jush itself that a user allows for a conversation.
-///
-/// It is what the user decides on, so it never changes meaning while a grant of
-/// it may exist: a group that needs a broader power declares a new category.
-///
-/// A leaf of a `native` command names none. It runs on the device, where it can
-/// act only on the device and never on Jush itself, and its dispatch on the
-/// runner has no grants to check.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Category {
-    /// Unique in the command set; it starts with its group's name and a
-    /// dot, such as `skills.manage`.
-    pub id: String,
-    /// A lowercase verb phrase that completes "Allow this conversation to
-    /// …", such as `manage skills`.
-    pub action: String,
-    /// What a grant allows, including its reach beyond the conversation.
-    pub description: String,
 }
 
 /// A command: its help texts, the JSON Schema of its input object, where its
@@ -213,26 +181,7 @@ pub struct Leaf<B = Binding> {
     pub output: Option<LeafOutput>,
     /// Whether the command may return media (`crates/runner-jobs/src/commands/command_output.rs`).
     pub media: bool,
-    /// The id of the permission category the command needs, which one of
-    /// its groups declares; only an `rpc` leaf names one.
-    pub permission: Option<String>,
-    /// The input field that makes the command need its permission: when
-    /// set, only a call that gives the field needs it, as `--conversation`
-    /// does for a history read; without one, every call needs it.
-    pub permission_field: Option<String>,
-    /// The string input field that names a device the call may bring into
-    /// the conversation, which the dispatch resolves once and hands to the
-    /// handler; only an `rpc` leaf names one.
-    pub brings_device: Option<BringsDevice>,
     pub kind: LeafKind<B>,
-}
-
-/// A leaf's input field that names a device the call may bring into the
-/// conversation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BringsDevice {
-    pub field: String,
 }
 
 /// When a leaf reads its stdin field, by the options the command line gives.
@@ -427,39 +376,9 @@ impl<B> Node<B> {
         }
     }
 
-    /// The permission categories the tree's groups declare, depth first.
-    pub fn categories(&self) -> Vec<&Category> {
-        match self {
-            Self::Group(group) => group
-                .permissions
-                .iter()
-                .chain(group.subcommands.iter().flat_map(Node::categories))
-                .collect(),
-            Self::Leaf(_) => Vec::new(),
-        }
-    }
-
     /// Checks the tree's rules: names, groups with distinctly named
-    /// subcommands, each leaf's input declaration, and
-    /// the permission categories: each declared once, and a leaf's
-    /// `permission` naming one its groups declare, on an `rpc` leaf only.
+    /// subcommands, and each leaf's input declaration.
     pub fn validate(&self) -> Result<(), DeclarationError> {
-        self.validate_at(&mut Vec::new())?;
-        let mut ids = HashSet::new();
-        for category in self.categories() {
-            if !ids.insert(category.id.as_str()) {
-                return Err(invalid(format!(
-                    "permission category {} is declared twice",
-                    category.id
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// `declared` holds the ids of the categories the groups above this
-    /// node declare.
-    fn validate_at<'a>(&'a self, declared: &mut Vec<&'a str>) -> Result<(), DeclarationError> {
         if !is_command_name(self.name()) {
             return Err(invalid(format!("invalid command name: {}", self.name())));
         }
@@ -471,80 +390,16 @@ impl<B> Node<B> {
                         group.name
                     )));
                 }
-                for category in &group.permissions {
-                    category.validate(&group.name)?;
-                }
-                let above = declared.len();
-                declared.extend(group.permissions.iter().map(|category| category.id.as_str()));
                 let mut names = HashSet::new();
-                let mut checked = Ok(());
                 for child in &group.subcommands {
                     if !names.insert(child.name()) {
-                        checked = Err(invalid(format!("duplicate command name: {}", child.name())));
-                        break;
+                        return Err(invalid(format!("duplicate command name: {}", child.name())));
                     }
-                    checked = child.validate_at(declared);
-                    if checked.is_err() {
-                        break;
-                    }
-                }
-                declared.truncate(above);
-                checked
-            }
-            Self::Leaf(leaf) => {
-                leaf.validate()?;
-                if let Some(BringsDevice { field, .. }) = &leaf.brings_device {
-                    if matches!(leaf.kind, LeafKind::Native(_)) {
-                        return Err(invalid(format!(
-                            "native command {} names a bringsDevice field; only an rpc command can",
-                            leaf.name
-                        )));
-                    }
-                    if leaf.property_type(field) != Some("string") {
-                        return Err(invalid(format!(
-                            "command {} names {field} as bringsDevice, which is no string field of its input",
-                            leaf.name
-                        )));
-                    }
-                }
-                let Some(permission) = &leaf.permission else {
-                    if leaf.permission_field.is_some() {
-                        return Err(invalid(format!(
-                            "command {} names a permission field and no permission",
-                            leaf.name
-                        )));
-                    }
-                    return Ok(());
-                };
-                if let Some(field) = &leaf.permission_field {
-                    if leaf.property_type(field).is_none() {
-                        return Err(invalid(format!(
-                            "command {} names {field} as its permission field, which is no field of its input",
-                            leaf.name
-                        )));
-                    }
-                }
-                // A request asks the user for one thing.
-                if leaf.brings_device.is_some() {
-                    return Err(invalid(format!(
-                        "command {} names a permission and a bringsDevice field; a command needs one of the two",
-                        leaf.name
-                    )));
-                }
-                if matches!(leaf.kind, LeafKind::Native(_)) {
-                    return Err(invalid(format!(
-                        "native command {} names a permission; only an rpc command can",
-                        leaf.name
-                    )));
-                }
-                if !declared.contains(&permission.as_str()) {
-                    return Err(invalid(format!(
-                        "command {} names permission category {permission}, which none of its groups declares",
-                        leaf.name
-                    )));
+                    child.validate()?;
                 }
                 Ok(())
             }
+            Self::Leaf(leaf) => leaf.validate(),
         }
     }
 }
@@ -562,7 +417,6 @@ impl Node<NativeOperation> {
                 summary: group.summary.clone(),
                 index_entry: group.index_entry.clone(),
                 details: group.details.clone(),
-                permissions: group.permissions.clone(),
                 subcommands: group
                     .subcommands
                     .iter()
@@ -583,9 +437,6 @@ impl Node<NativeOperation> {
                 rest_field: leaf.rest_field.clone(),
                 output: leaf.output.clone(),
                 media: leaf.media,
-                permission: leaf.permission.clone(),
-                permission_field: leaf.permission_field.clone(),
-                brings_device: leaf.brings_device.clone(),
                 kind: match &leaf.kind {
                     LeafKind::Rpc => LeafKind::Rpc,
                     LeafKind::Native(operation) => LeafKind::Native(Binding {
@@ -596,30 +447,6 @@ impl Node<NativeOperation> {
                 },
             }),
         })
-    }
-}
-
-impl Category {
-    /// A category's id names its group, and its texts are not blank.
-    fn validate(&self, group: &str) -> Result<(), DeclarationError> {
-        let named = self
-            .id
-            .strip_prefix(group)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .is_some_and(is_command_name);
-        if !named {
-            return Err(invalid(format!(
-                "permission category {} of group {group} must be named {group}.<name>",
-                self.id
-            )));
-        }
-        if self.action.trim().is_empty() || self.description.trim().is_empty() {
-            return Err(invalid(format!(
-                "permission category {} has no action or no description",
-                self.id
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -908,24 +735,6 @@ struct RawLeaf<B> {
     output: Option<LeafOutput>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     media: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    permission: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    permission_field: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    brings_device: Option<BringsDevice>,
     kind: RawKind,
     #[serde(
         default,
@@ -966,9 +775,6 @@ impl<B> TryFrom<RawLeaf<B>> for Leaf<B> {
             rest_field: raw.rest_field,
             output: raw.output,
             media: raw.media,
-            permission: raw.permission,
-            permission_field: raw.permission_field,
-            brings_device: raw.brings_device,
             kind,
         })
     }
@@ -994,9 +800,6 @@ impl<B> From<Leaf<B>> for RawLeaf<B> {
             rest_field: leaf.rest_field,
             output: leaf.output,
             media: leaf.media,
-            permission: leaf.permission,
-            permission_field: leaf.permission_field,
-            brings_device: leaf.brings_device,
             kind,
             binding,
         }

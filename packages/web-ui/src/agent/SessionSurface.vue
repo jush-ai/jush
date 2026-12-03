@@ -14,7 +14,7 @@ const { height: dockFootprint } = useElementSize(
   { box: 'border-box' }
 )
 /**
- * What stands over the dock's top, such as a permission card; the dock sets it.
+ * What stands over the dock's top, such as a credential card; the dock sets it.
  */
 const coverHeight = ref(0)
 provide(sessionCoverKey, coverHeight)

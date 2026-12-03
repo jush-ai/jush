@@ -1,0 +1,24 @@
+{
+  "request": {
+    "decline": "Decline",
+    "save": "Save",
+    "updateCredential": "Update the Credential",
+    "saveCredential": "Save a Credential",
+    "kept": {
+      "1h": "Kept for 1 hour",
+      "1d": "Kept for 1 day",
+      "30d": "Kept for 30 days",
+      "always": "Kept until you remove it"
+    },
+    "needsValues": "Every field needs a value.",
+    "progress": "{position} / {count}"
+  },
+  "notificationsCard": {
+    "title": "The agent can’t notify you",
+    "body": "None of your browsers has notifications on. Turn them on to hear when the agent finishes or needs you, even with Jush closed.",
+    "blocked": "Notifications are blocked in this browser’s site settings.",
+    "unsupported": "This browser doesn’t support notifications.",
+    "dismiss": "Dismiss",
+    "turnOn": "Turn On Notifications"
+  }
+}

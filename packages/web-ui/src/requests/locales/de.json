@@ -1,0 +1,24 @@
+{
+  "request": {
+    "decline": "Ablehnen",
+    "save": "Speichern",
+    "updateCredential": "Zugangsdaten aktualisieren",
+    "saveCredential": "Zugangsdaten speichern",
+    "kept": {
+      "1h": "1 Stunde behalten",
+      "1d": "1 Tag behalten",
+      "30d": "30 Tage behalten",
+      "always": "Behalten, bis du sie entfernst"
+    },
+    "needsValues": "Jedes Feld braucht einen Wert.",
+    "progress": "{position} / {count}"
+  },
+  "notificationsCard": {
+    "title": "Der Agent kann dich nicht benachrichtigen",
+    "body": "In keinem deiner Browser sind Benachrichtigungen aktiviert. Aktiviere sie, um zu erfahren, wenn der Agent fertig ist oder dich braucht, auch wenn Jush geschlossen ist.",
+    "blocked": "Benachrichtigungen sind in den Website-Einstellungen dieses Browsers blockiert.",
+    "unsupported": "Dieser Browser unterstützt keine Benachrichtigungen.",
+    "dismiss": "Ausblenden",
+    "turnOn": "Benachrichtigungen aktivieren"
+  }
+}

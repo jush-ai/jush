@@ -21,11 +21,7 @@
 //! user turns it on, since a subscription's model searches with its vendor's
 //! own search, and fetch on, since every model reads pages with it.
 //!
-//! # Permissions and reading
-//!
-//! Neither asks the user for permission: a search spends the user's own search
-//! account or the anonymous allowance, and a fetch does what the agent's `curl`
-//! already may.
+//! # Reading
 //!
 //! No small model reads a page first: the agent reads what it fetched and
 //! decides what matters, so nothing is lost on the way.

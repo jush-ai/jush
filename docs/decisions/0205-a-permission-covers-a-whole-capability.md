@@ -1,5 +1,5 @@
 ---
-status: proposed, superseded in part by 0250, 0298
+status: superseded by 0250, 0298 and 0393
 ---
 
 # A permission covers a whole capability

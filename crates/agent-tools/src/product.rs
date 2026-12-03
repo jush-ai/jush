@@ -432,18 +432,6 @@ impl SubagentSource for SubagentSettings {
     }
 }
 
-/// A `shell` call that names the device it runs on.
-#[derive(Debug, Clone, Copy)]
-pub struct DeviceAsk<'a> {
-    /// The device as the call names it: a name or an id from
-    /// `jush device list`.
-    pub device: &'a str,
-    /// The provider's id of the call, which a request to the user names.
-    pub call: &'a str,
-    /// The call's script, which a request to the user shows.
-    pub script: &'a str,
-}
-
 /// Where a `shell` call that names a device runs.
 pub enum Named<D> {
     /// The node's own device, as if the call named none.
@@ -501,14 +489,13 @@ pub trait DeviceResolver: 'static {
         self.device(context).await
     }
 
-    /// Where a `shell` call that names a device runs: the device `ask`
-    /// names, by its name or id among the user's devices, and the directory
-    /// a shell starts in there; [`Named::Own`] for the node's own device,
-    /// where the call runs as one that names none. A device the conversation
-    /// does not reach yet is attached first, which asks the user and holds
-    /// the call until they answer; one that is offline fails the call. By
-    /// default there is none.
-    async fn named_device(&self, _context: NodeContext<'_>, _ask: DeviceAsk<'_>) -> Result<Named<Self::Device>, DeviceError> {
+    /// Where a `shell` call that names `device` runs: that device, by its
+    /// name or id among the user's devices (`jush device list`), and the
+    /// directory a shell starts in there; [`Named::Own`] for the node's own
+    /// device, where the call runs as one that names none. A device the
+    /// conversation does not reach yet is attached first; one that is offline
+    /// fails the call. By default there is none.
+    async fn named_device(&self, _context: NodeContext<'_>, _device: &str) -> Result<Named<Self::Device>, DeviceError> {
         Err(DeviceError::new(
             DeviceErrorKind::Unavailable,
             "this agent runs no shell tools",

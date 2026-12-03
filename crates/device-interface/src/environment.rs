@@ -75,13 +75,6 @@ pub trait ShellEnvironment {
     /// hold.
     fn outliving(&self, command: &CommandId) -> Vec<String>;
 
-    /// Whether a call of `command` waits for the user's answer, as it
-    /// changes: the shell call that runs it does not return meanwhile, and
-    /// such a command reports no progress. Resolves once its job has
-    /// started; none for a command that ended without one, or that the
-    /// environment does not hold.
-    fn awaits_user<'a>(&'a self, command: &'a CommandId) -> LocalBoxFuture<'a, Option<watch::Receiver<bool>>>;
-
     /// How long the device of `command`, which runs, has been unreachable as
     /// far as the environment knows, and how long its runner keeps it so
     /// (`crates/agent-session/src/reports.rs`); none while its connection serves

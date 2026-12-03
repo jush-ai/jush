@@ -101,7 +101,7 @@ pub struct ProductState {
     pub server_upgrade: Option<crate::server_upgrade::ServerUpgrade>,
     /// This run of the backend, an id it chooses when it starts. The
     /// revisions it counts in memory, such as a conversation's list of
-    /// permission requests, compare only within one run: a page holding
+    /// credential requests, compare only within one run: a page holding
     /// one of another run reads again.
     pub run: String,
     /// The version of the product state this read is current as of: the page

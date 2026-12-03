@@ -382,8 +382,8 @@ impl Shard {
         self.titles().abort(id);
         self.suggested_replies().stop(id);
         self.stop_idle(id);
-        jush_backend_permissions::changed(self.permission_shard(), id);
-        jush_backend_permissions::withdrawn(self.permission_shard(), id);
+        jush_backend_credential_requests::changed(self.credential_request_shard(), id);
+        jush_backend_credential_requests::withdrawn(self.credential_request_shard(), id);
         // Its schedules wake nothing now; what they had under way drops.
         let shard = self.this();
         let id = id.clone();

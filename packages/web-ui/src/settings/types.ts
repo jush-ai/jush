@@ -14,7 +14,7 @@ import type { DeviceState } from '../devices/state'
 import type { DirectStatus } from '../devices/direct'
 import type { DeviceReport } from '../devices/report'
 import type { DeviceStart } from '../devices/installation'
-import type { CredentialFieldView } from '../permissions/types'
+import type { CredentialFieldView } from '../requests/types'
 import type { HandoffHost } from '../auth/handoff'
 import type { VerificationHost } from '../auth/verification'
 

@@ -30,10 +30,10 @@ import { useProduct } from '../state/product'
 import { usePreferences } from '../state/preferences'
 import { useWork } from './work'
 import { useSessionWork } from './session-work'
-import { usePermissions } from './permissions'
+import { useCredentialRequests } from './credential-requests'
 import { useNotifications } from '../state/notifications'
 import { APP_ICON } from '@jush-ai/web-ui/assets/app-icon'
-import type { NotificationsCardView } from '@jush-ai/web-ui/permissions/NotificationsCard.vue'
+import type { NotificationsCardView } from '@jush-ai/web-ui/requests/NotificationsCard.vue'
 import { useSideQuestions } from './side-questions'
 import { conversationFiles } from './files'
 import type { EditSelectionHandler } from '@jush-ai/web-ui/agent/edit-selection'
@@ -65,7 +65,7 @@ const resources = useResources()
 const product = useProduct()
 const preferences = usePreferences()
 const work = useWork()
-const permissions = usePermissions()
+const credentialRequests = useCredentialRequests()
 const notifications = useNotifications()
 /** The card that asks the user to turn notifications on, while the conversation shows it, as this browser can answer it. */
 const notificationsCard = computed((): NotificationsCardView | null =>
@@ -196,12 +196,12 @@ watch(
   },
   { immediate: true },
 )
-// A conversation the backend has a record of has permissions to read.
+// A conversation the backend has a record of has credential requests to read.
 watch(
   () => conversation.value?.persistence === 'synced' ? conversation.value.id : null,
   (id) => {
     if (id) {
-      permissions.follow(id)
+      credentialRequests.follow(id)
     }
   },
   { immediate: true },
@@ -431,10 +431,10 @@ async function fork(request: MessageForkRequest): Promise<void> {
     :asking="asking"
     :files="files"
     :primary-device="primaryDevice"
-    :permission-requests="permissions.stateFor(conversation.id).requests"
-    :deciding-permission="permissions.stateFor(conversation.id).deciding"
-    :request-error="permissions.stateFor(conversation.id).error"
-    @decide-permission="(id, decision, credential) => permissions.decide(conversation!.id, id, decision, credential)"
+    :credential-requests="credentialRequests.stateFor(conversation.id).requests"
+    :answering-request="credentialRequests.stateFor(conversation.id).answering"
+    :request-error="credentialRequests.stateFor(conversation.id).error"
+    @answer-credential-request="(id, answer) => credentialRequests.answer(conversation!.id, id, answer)"
     :notifications-card="notificationsCard"
     @turn-on-notifications="void notifications.turnOnForAgent()"
     @dismiss-notifications-card="void notifications.dismissCard(conversation!.id)"

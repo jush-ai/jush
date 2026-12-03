@@ -111,7 +111,7 @@ const step = computed(() => {
         @recall-steer="productWould('Edit the Steer')"
         @interrupt-pending-steer="productWould('Send the Steer Now')"
         @regenerate="productWould('Regenerate the Answer')"
-        @decide-permission="productWould('Decide the Request')"
+        @answer-credential-request="productWould('Answer the Credential Request')"
         @reveal="productWould('Show the Message')"
         @read-subagent="productWould('Read the Agent’s Transcript')"
         @compact-subagent="productWould('Compact the Agent’s Context')"

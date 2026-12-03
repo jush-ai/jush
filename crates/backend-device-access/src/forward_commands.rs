@@ -2,8 +2,7 @@
 //!
 //! `list` needs nothing. `add` and `remove` act only on a forward whose devices
 //! the conversation reaches, since a forward outlives the conversation and
-//! lets any program on its listening device reach the address it connects to:
-//! the user allowed each of those devices when it was attached.
+//! lets any program on its listening device reach the address it connects to.
 
 use std::rc::{Rc, Weak};
 
@@ -196,7 +195,7 @@ async fn ends_reached<'a>(
         if !devices.iter().any(|reached| reached.device == *end) {
             let name = names.name(end);
             return Err(RpcError::Failed(format!(
-                "{name}: this conversation does not reach it; `jush device attach \"{name}\"` attaches it, which asks the user first"
+                "{name}: this conversation does not reach it; `jush device attach \"{name}\"` attaches it"
             )));
         }
     }

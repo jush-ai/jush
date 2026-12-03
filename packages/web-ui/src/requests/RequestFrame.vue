@@ -24,7 +24,7 @@ defineProps<{
 
 <template>
   <section
-    class="permission-card overlay-window flex w-full flex-col gap-2.5 rounded-lg bg-surface-raised p-3 text-chrome"
+    class="overlay-window flex w-full flex-col gap-2.5 rounded-lg bg-surface-raised p-3 text-chrome"
     role="alertdialog"
     :aria-label="title"
   >

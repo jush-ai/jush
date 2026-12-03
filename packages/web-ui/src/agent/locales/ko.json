@@ -55,7 +55,18 @@
       "conversationFinished": "대화가 작업을 마쳤습니다",
       "conversationFailed": "대화가 실패했습니다",
       "conversationStopped": "대화가 중지되었습니다",
-      "unnamed": "에이전트 {number}"
+      "unnamed": "에이전트 {number}",
+      "actions": {
+        "credentials_use": "자격 증명 사용",
+        "device_use": "기기 사용",
+        "providers_manage": "제공업체 관리",
+        "agent_profiles": "서브에이전트 프로필 변경",
+        "agent_workflow": "워크플로 변경",
+        "skills_manage": "스킬 관리"
+      },
+      "useDevice": "“{name}” 사용",
+      "pair": "컴퓨터 페어링 및 접근",
+      "useCredential": "“{name}” 자격 증명 사용"
     },
     "report": {
       "finished": "명령이 완료되었습니다",

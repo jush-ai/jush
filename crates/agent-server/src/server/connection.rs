@@ -249,8 +249,7 @@ impl<H: DeviceResolver> Connection<H> {
     /// Answers whether the session took what the frame asks of it: a `send`
     /// it admitted, a `steer` it accepted, a stop it carried out, an edit or a
     /// retry it began. The backend needs to know it of a message saved for
-    /// later and of an action that denies the requests of the agent's calls
-    /// that wait for the user.
+    /// later.
     pub async fn handle(&self, frame: ClientFrame) -> bool {
         let command = frame.kind();
         self.handle_as(frame, command).await

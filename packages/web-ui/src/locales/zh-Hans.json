@@ -184,7 +184,7 @@
     "block_not_found": "未找到对话的该部分。",
     "transcript_changed": "对话已更改。请重新加载以继续。",
     "conversation_unreadable": "服务器无法读取此对话的记录。",
-    "permission_request_not_found": "此请求已得到答复。",
+    "credential_request_not_found": "此请求已得到答复。",
     "invalid_answer": "答复与请求不符。",
     "invalid_answer_missing": "请为“{field}”输入值。",
     "credential_not_found": "未找到凭据。",

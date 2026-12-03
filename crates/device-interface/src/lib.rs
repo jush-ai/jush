@@ -39,7 +39,7 @@ mod rpc;
 
 pub use files::{EntryKind, DeviceEntry, DeviceFile, DeviceRead};
 pub use builders::{Call, GroupBuilder, LeafBuilder, TypedRpc};
-pub use commands::{Checked, CommandSet, JUSH_ROOT, Declared, RegisterError};
+pub use commands::{CommandSet, JUSH_ROOT, Declared, RegisterError};
 pub use jush_command_declarations::{CapabilityIndex, IndexGroup};
 pub use environment::{
     BinaryOutput, CommandState, CommandStatus, DEFAULT_BINARY_LIMIT_BYTES,
@@ -60,6 +60,6 @@ pub use output::{
 pub use record::{CommandRecord, Ending, PageState, PageView, TAIL_CHARS};
 pub use reserved::{RESERVED_NAMES, is_reserved};
 pub use rpc::{
-    BroughtDevice, PortError, PortRequest, PortResponse, PortTransport, RelayedPipes, RpcError, RpcHandler,
+    PortError, PortRequest, PortResponse, PortTransport, RelayedPipes, RpcError, RpcHandler,
     RpcInvocation, RpcPort,
 };

@@ -55,7 +55,18 @@
       "conversationFinished": "对话已完成",
       "conversationFailed": "对话失败",
       "conversationStopped": "对话已停止",
-      "unnamed": "智能体 {number}"
+      "unnamed": "智能体 {number}",
+      "actions": {
+        "credentials_use": "使用你的凭据",
+        "device_use": "使用你的设备",
+        "providers_manage": "管理供应商",
+        "agent_profiles": "更改子智能体配置",
+        "agent_workflow": "更改工作流",
+        "skills_manage": "管理技能"
+      },
+      "useDevice": "使用“{name}”",
+      "pair": "配对一台电脑并访问它",
+      "useCredential": "使用凭据“{name}”"
     },
     "report": {
       "finished": "命令已完成",

@@ -21,7 +21,7 @@ export interface PageState {
   /**
    * The topmost layer over the page, such as `dialog "Add Device"` or
    * `menu`: a modal dialog, or a menu or popover open over it. A dialog in
-   * the page's flow, such as a permission card, covers nothing; null when
+   * the page's flow, such as a credential card, covers nothing; null when
    * nothing covers the page.
    */
   layer: string | null

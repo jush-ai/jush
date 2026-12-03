@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: superseded by 0393
 ---
 
 # A conversation another one reaches may answer it

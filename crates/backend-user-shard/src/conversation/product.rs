@@ -12,7 +12,7 @@
 use std::rc::{Rc, Weak};
 
 use jush_agent_tools::{
-    ContextAnswer, ContextSource, ConversationProfiles, DeviceAsk, DeviceResolver, Named, NewProfileDraft, NodeContext,
+    ContextAnswer, ContextSource, ConversationProfiles, DeviceResolver, Named, NewProfileDraft, NodeContext,
     Profile, SeenBlock, WorkflowListing,
     ProfileEdit, ProfileModel, SubagentSettings, SubagentSource, Toolset, ToolsetSource,
     runs_on as job_model,
@@ -304,13 +304,13 @@ impl DeviceResolver for ShardDevices {
         }
     }
 
-    async fn named_device(&self, context: NodeContext<'_>, ask: DeviceAsk<'_>) -> Result<Named<RemoteDevice>, DeviceError> {
+    async fn named_device(&self, context: NodeContext<'_>, device: &str) -> Result<Named<RemoteDevice>, DeviceError> {
         let shard = self
             .shard
             .upgrade()
             .ok_or_else(|| DeviceError::offline("the backend is shutting down"))?;
         let conversation = conversation_of(context.root);
-        let named = resolve_device(shard.device_shard(), &conversation, ask.device)
+        let named = resolve_device(shard.device_shard(), &conversation, device)
             .await
             .map_err(|error| DeviceError::failed(None, error.to_string()))?;
         if own_device(&shard, &conversation, context.placement).await?.as_ref() == Some(&named.device) {
@@ -329,20 +329,9 @@ impl DeviceResolver for ShardDevices {
         if record.kind == DeviceKind::User && !shard.device_shard().devices().reached(&named.device).await {
             return Err(shard.device_shard().offline(&record));
         }
-        let reached = call_device(shard.device_shard(), &conversation, &named, async || {
-            jush_backend_permissions::check_device(
-                shard.permission_shard(),
-                &conversation,
-                context.node,
-                ask.call.to_owned(),
-                ask.script.to_owned(),
-                named.device.clone(),
-                named.name.clone(),
-            )
+        let reached = call_device(shard.device_shard(), &conversation, &named)
             .await
-        })
-        .await
-        .map_err(|error| DeviceError::failed(None, error))?;
+            .map_err(|error| DeviceError::failed(None, error))?;
         let device = shard.device_shard().agent_device(&conversation, &reached.device).await?;
         Ok(Named::Other {
             device,

@@ -286,7 +286,7 @@
       "title": "Browser",
       "label": "Browser notifications",
       "quietWhileElsewhere": "Quiet while I’m on another device",
-      "quietWhileElsewhereDescription": "Turns that finish or fail don’t notify here while you’re using Jush on another device, until you’ve been away from it for {minutes} minutes. Permission requests and the agent’s notifications always come.",
+      "quietWhileElsewhereDescription": "Turns that finish or fail don’t notify here while you’re using Jush on another device, until you’ve been away from it for {minutes} minutes. Credential requests and the agent’s notifications always come.",
       "blocked": "Blocked in this browser’s site settings.",
       "thisBrowser": "On this browser only. They come even with Jush closed.",
       "unsupported": "This browser doesn’t support notifications."
@@ -295,7 +295,7 @@
       "title": "Notify me when",
       "turnFinishes": "A turn finishes",
       "turnFails": "A turn fails",
-      "needsPermission": "Jush needs permission",
+      "asksForCredential": "The agent asks for a credential",
       "turnOnFirst": "Turn on browser notifications first.",
       "agentNotifies": "The agent notifies"
     },
@@ -427,7 +427,7 @@
       "quietKeywords": "quiet,other device,phone,computer,away",
       "finishesKeywords": "done,complete",
       "failsKeywords": "error",
-      "permissionKeywords": "permission request",
+      "credentialKeywords": "credential request",
       "agentKeywords": "jush notify,agent notification,push",
       "homeScreenKeywords": "home screen,iphone,ipad,add to home screen"
     },

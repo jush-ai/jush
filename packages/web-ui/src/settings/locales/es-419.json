@@ -286,7 +286,7 @@
       "title": "Navegador",
       "label": "Notificaciones del navegador",
       "quietWhileElsewhere": "Silenciar mientras uso otro dispositivo",
-      "quietWhileElsewhereDescription": "Los turnos que terminan o fallan no te notifican aquí mientras usas Jush en otro dispositivo, hasta que pasen {minutes} minutos sin usarlo. Las solicitudes de permiso y las notificaciones del agente siempre llegan.",
+      "quietWhileElsewhereDescription": "Los turnos que terminan o fallan no te notifican aquí mientras usas Jush en otro dispositivo, hasta que pasen {minutes} minutos sin usarlo. Las solicitudes de credenciales y las notificaciones del agente siempre llegan.",
       "blocked": "Bloqueadas en la configuración del sitio de este navegador.",
       "thisBrowser": "Solo en este navegador. Llegan incluso con Jush cerrado.",
       "unsupported": "Este navegador no admite notificaciones."
@@ -295,7 +295,7 @@
       "title": "Notificarme cuando",
       "turnFinishes": "Un turno termina",
       "turnFails": "Un turno falla",
-      "needsPermission": "Jush necesita permiso",
+      "asksForCredential": "El agente pide una credencial",
       "turnOnFirst": "Primero activa las notificaciones del navegador.",
       "agentNotifies": "El agente notifica"
     },
@@ -427,7 +427,7 @@
       "quietKeywords": "silencio,otro dispositivo,teléfono,computadora,ausente",
       "finishesKeywords": "listo,completado",
       "failsKeywords": "error",
-      "permissionKeywords": "solicitud de permiso",
+      "credentialKeywords": "solicitud de credencial",
       "agentKeywords": "jush notify,notificación del agente,push",
       "homeScreenKeywords": "pantalla de inicio,iphone,ipad,agregar a inicio"
     },

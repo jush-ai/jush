@@ -17,7 +17,7 @@ use crate::query::StrictBool;
 use crate::drafts::ConversationDraft;
 use crate::attached_devices::ConversationDevices;
 use crate::work::{HeldState, Work};
-use crate::permissions::ConversationPermissions;
+use crate::credential_requests::ConversationCredentialRequests;
 use crate::saved::SavedListing;
 use crate::shares::ConversationShare;
 use crate::workflows::ConversationWorkflowList;
@@ -222,16 +222,16 @@ pub struct ConversationSummary {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<UnreadEnd>")]
     pub unread: Option<UnreadEnd>,
-    /// How many permission requests of the conversation wait for the user,
+    /// How many credential requests of the conversation wait for the user,
     /// which the sidebar shows as the needs-you mark.
     #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub permission_requests: u64,
+    pub credential_requests: u64,
     /// How many of those the user has not read: the sidebar's needs-you mark
     /// shows while this is above zero, and settles once the user reads the
     /// conversation, as it does for an answer. The read acknowledgement reads
     /// them with the output.
     #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub unread_permission_requests: u64,
+    pub unread_credential_requests: u64,
     /// Whether the conversation has a schedule, which the sidebar marks with
     /// an alarm clock; its schedules are in its metadata.
     #[garde(skip)]
@@ -323,10 +323,10 @@ pub struct ConversationMetadata {
     /// it holds, counted in memory.
     #[garde(dive)]
     pub plugin_revisions: Vec<PluginRevision>,
-    /// The conversation's undecided permission requests, under a revision
-    /// that rises with each change of them in this run of the backend.
+    /// The conversation's credential requests, under a revision that rises
+    /// with each change of them in this run of the backend.
     #[garde(dive)]
-    pub permissions: ConversationPermissions,
+    pub credential_requests: ConversationCredentialRequests,
     /// The conversation's schedules, which wake it, newest first.
     #[garde(skip)]
     pub schedules: Vec<crate::schedules::ConversationSchedule>,

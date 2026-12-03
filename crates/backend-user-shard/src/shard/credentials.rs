@@ -142,7 +142,7 @@ impl Shard {
     /// requests again, whose renewal follows it.
     fn saved(&self, saved: Saved) -> CredentialDto {
         for conversation in &saved.conversations {
-            jush_backend_permissions::changed(self.permission_shard(), conversation);
+            jush_backend_credential_requests::changed(self.credential_request_shard(), conversation);
         }
         self.mark_credentials();
         saved.credential
@@ -158,7 +158,7 @@ impl Shard {
             .await?
             .ok_or(CredentialRefusal::NotFound)?;
         for conversation in &removed {
-            jush_backend_permissions::changed(self.permission_shard(), conversation);
+            jush_backend_credential_requests::changed(self.credential_request_shard(), conversation);
         }
         self.mark_credentials();
         Ok(())
@@ -179,7 +179,7 @@ impl Shard {
                     if expired.removed {
                         self.services().sync.mark(self.user(), Part::Credentials);
                         for conversation in &expired.conversations {
-                            jush_backend_permissions::changed(self.permission_shard(), conversation);
+                            jush_backend_credential_requests::changed(self.credential_request_shard(), conversation);
                         }
                     }
                     expired.next

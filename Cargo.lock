@@ -5030,6 +5030,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-backend-credential-requests"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-backend-database",
+ "jush-backend-page-sync",
+ "jush-device-interface",
+ "jush-web-api-protocol",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "jush-backend-database"
 version = "0.1.65"
 dependencies = [
@@ -5128,10 +5143,10 @@ dependencies = [
  "jush-backend-accounts",
  "jush-backend-blobs",
  "jush-backend-cloud",
+ "jush-backend-credential-requests",
  "jush-backend-database",
  "jush-backend-device-access",
  "jush-backend-page-sync",
- "jush-backend-permissions",
  "jush-backend-providers",
  "jush-backend-runners",
  "jush-backend-user-shard",
@@ -5189,24 +5204,6 @@ dependencies = [
  "jush-plugin-host",
  "jush-web-api-protocol",
  "tokio",
-]
-
-[[package]]
-name = "jush-backend-permissions"
-version = "0.1.65"
-dependencies = [
- "futures-util",
- "jush-backend-database",
- "jush-backend-page-sync",
- "jush-command-declarations",
- "jush-device-interface",
- "jush-shared-types",
- "jush-web-api-protocol",
- "shlex",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -5290,11 +5287,11 @@ dependencies = [
  "jush-backend-accounts",
  "jush-backend-blobs",
  "jush-backend-cloud",
+ "jush-backend-credential-requests",
  "jush-backend-database",
  "jush-backend-device-access",
  "jush-backend-idle-watch",
  "jush-backend-page-sync",
- "jush-backend-permissions",
  "jush-backend-providers",
  "jush-backend-runners",
  "jush-command-declarations",

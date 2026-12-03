@@ -16,8 +16,7 @@
 //!   would drown what was said.
 //!
 //! The commands reach no device, but for the one write of a saved attachment,
-//! and need no permission, not even to read another conversation of the
-//! user's (`--conversation`).
+//! and read another conversation of the user's with `--conversation`.
 //!
 //! A block is named by its index in the agent's transcript, written bare: a word
 //! that starts with `#` is a comment to a shell, so that every line the commands

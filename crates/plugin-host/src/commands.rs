@@ -14,9 +14,6 @@
 //! A group with a `native` leaf whose package or operation the startup catalog
 //! does not serve is left out whole, and the log says which. So a plugin needs
 //! no check of its own for a deployment without, say, a browser release.
-//!
-//! A group's permission categories are checked by the backend's dispatch before
-//! a call reaches the plugin, which never sees a permission.
 
 use std::rc::Rc;
 

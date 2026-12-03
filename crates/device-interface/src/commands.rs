@@ -6,7 +6,7 @@
 use std::{collections::HashMap, rc::Rc};
 
 use jush_command_declarations::{
-    CapabilityIndex, Category, Group, Leaf, LeafKind, NativeOperation, Node, check_input_subset,
+    CapabilityIndex, Group, Leaf, LeafKind, NativeOperation, Node, check_input_subset,
     render_index,
 };
 
@@ -44,15 +44,6 @@ impl Declared {
     }
 }
 
-/// An `rpc` call the command set accepts: the permission category its leaf
-/// needs, if any, the device its `bringsDevice` argument names, if it gives
-/// one, and the handler that runs it.
-pub struct Checked<'a> {
-    pub category: Option<&'a Category>,
-    pub brings_device: Option<String>,
-    pub handler: &'a Rc<dyn RpcHandler>,
-}
-
 /// A declaration the command set refuses; the text names the command and,
 /// when a field is at fault, the field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -78,8 +69,7 @@ impl CommandSet {
 
     /// Adds a root command. It is refused, and the set unchanged, when its
     /// name is reserved or taken, when the tree breaks a declaration rule or
-    /// the input subset, when an `rpc` leaf has no handler, or when it
-    /// declares a permission category another root declares.
+    /// the input subset, or when an `rpc` leaf has no handler.
     pub fn register(&mut self, root: impl Into<Declared>) -> Result<(), RegisterError> {
         let declared = root.into();
         let name = declared.tree.name().to_owned();
@@ -94,35 +84,8 @@ impl CommandSet {
             )));
         }
         check(&declared)?;
-        self.check_categories(&declared.tree, None)?;
         self.handlers.extend(declared.handlers);
         self.roots.push(declared.tree);
-        Ok(())
-    }
-
-    /// Refuses `tree` when it declares a permission category that a root
-    /// other than the one at `replacing` declares: an id is unique in the
-    /// command set.
-    fn check_categories(
-        &self,
-        tree: &Node<NativeOperation>,
-        replacing: Option<usize>,
-    ) -> Result<(), RegisterError> {
-        let others = self
-            .roots
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| Some(*index) != replacing)
-            .flat_map(|(_, root)| root.categories());
-        for other in others {
-            if tree.categories().iter().any(|category| category.id == other.id) {
-                return Err(RegisterError(format!(
-                    "\"{}\": permission category {} is declared twice",
-                    tree.name(),
-                    other.id
-                )));
-            }
-        }
         Ok(())
     }
 
@@ -177,7 +140,6 @@ impl CommandSet {
             error: declared.error,
         };
         check(&grafted)?;
-        self.check_categories(&grafted.tree, Some(index))?;
         self.handlers.retain(|path, _| !in_root(path));
         self.handlers.extend(grafted.handlers);
         self.roots[index] = grafted.tree;
@@ -229,8 +191,6 @@ impl CommandSet {
     ///
     /// - The arguments arrived as JSON and are validated as they are: no text
     ///   is converted, so `"7"` for a number is a usage error.
-    /// - The leaf's permission is not checked here: the backend's dispatch
-    ///   checks it between [`CommandSet::check`] and the handler.
     /// - A usage error is told in clap's shape ([`CommandSet::tell`]).
     pub async fn dispatch(&self, invocation: RpcInvocation, port: RpcPort) -> Result<u8, RpcError> {
         let path = invocation.path.clone();
@@ -242,7 +202,7 @@ impl CommandSet {
     /// for a set whose caller's dispatcher tells it, as a plugin's own set
     /// is behind the backend's.
     pub async fn run(&self, invocation: RpcInvocation, port: RpcPort) -> Result<u8, RpcError> {
-        let handler = self.check(&invocation)?.handler.clone();
+        let handler = self.check(&invocation)?.clone();
         handler.call(invocation, port).await
     }
 
@@ -250,30 +210,13 @@ impl CommandSet {
     /// arguments are valid against its input, as [`CommandSet::dispatch`]
     /// checks them; a usage error holds the message alone, for
     /// [`CommandSet::tell`].
-    pub fn check(&self, invocation: &RpcInvocation) -> Result<Checked<'_>, RpcError> {
+    pub fn check(&self, invocation: &RpcInvocation) -> Result<&Rc<dyn RpcHandler>, RpcError> {
         let (leaf, handler) = self
             .leaf(&invocation.path)
             .zip(self.handlers.get(&invocation.path))
             .ok_or_else(|| RpcError::Failed("not an rpc command of this conversation".into()))?;
         leaf.check_input(&invocation.args).map_err(RpcError::Usage)?;
-        // A leaf may need its category only when the call gives a field.
-        let category = leaf
-            .permission
-            .as_deref()
-            .filter(|_| leaf.permission_field.as_ref().is_none_or(|field| leaf.given(&invocation.args, field)))
-            .map(|id| {
-                self.category(id)
-                    .expect("registration checked that a group declares the leaf's category")
-            });
-        let brings_device = leaf.brings_device.as_ref().and_then(|brings| {
-            let named = invocation.args.get(&brings.field)?.as_str()?;
-            Some(named.to_owned())
-        });
-        Ok(Checked {
-            category,
-            brings_device,
-            handler,
-        })
+        Ok(handler)
     }
 
     /// The failure of a call to the `rpc` leaf `path` names as its caller
@@ -286,14 +229,6 @@ impl CommandSet {
             }
             (error, _) => error,
         }
-    }
-
-    /// The permission category `id` that a group of the set declares.
-    pub fn category(&self, id: &str) -> Option<&Category> {
-        self.roots
-            .iter()
-            .flat_map(Node::categories)
-            .find(|category| category.id == id)
     }
 
     fn leaf(&self, path: &[String]) -> Option<&Leaf<NativeOperation>> {
@@ -438,7 +373,6 @@ fn keep_leaves(
                     summary: group.summary.clone(),
                     index_entry: group.index_entry.clone(),
                     details: group.details.clone(),
-                    permissions: group.permissions.clone(),
                     subcommands,
                 })
             })

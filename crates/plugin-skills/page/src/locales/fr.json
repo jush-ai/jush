@@ -59,12 +59,6 @@
     "switchSkills": "Impossible de basculer les compétences",
     "setFetcher": "Impossible de modifier ce qui récupère la source"
   },
-  "permissions": {
-    "skills_manage": {
-      "action": "gérer les compétences",
-      "description": "Permet aux agents de cette conversation d’ajouter, de mettre à jour et de supprimer des sources de compétences, et d’activer ou de désactiver des compétences. Les compétences globales atteignent toutes les conversations et celles d’un espace de travail les conversations de cet espace, et les compétences activées sont installées sur les appareils qu’utilisent ces conversations."
-    }
-  },
   "problems": {
     "fetch": {
       "no_commit": "Le dépôt n’a aucun commit.",

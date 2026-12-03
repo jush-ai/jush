@@ -41,7 +41,7 @@ pub enum PutPush {
 }
 
 const COLUMNS: &str = "p.session_id, p.endpoint, p.p256dh, p.auth, p.turn_finishes, p.turn_fails,
-     p.needs_permission, p.agent_notifies, p.quiet_while_elsewhere";
+     p.asks_for_credential, p.agent_notifies, p.quiet_while_elsewhere";
 
 impl ControlService {
     /// Keeps `subscription` for `user`'s session, replacing what the session
@@ -80,13 +80,13 @@ impl ControlService {
             }
             transaction.execute(
                 "INSERT INTO push_subscriptions (session_id, endpoint, user_id, p256dh, auth,
-                     turn_finishes, turn_fails, needs_permission, agent_notifies, created_at,
+                     turn_finishes, turn_fails, asks_for_credential, agent_notifies, created_at,
                      quiet_while_elsewhere)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (session_id) DO UPDATE SET endpoint = excluded.endpoint,
                      p256dh = excluded.p256dh, auth = excluded.auth,
                      turn_finishes = excluded.turn_finishes, turn_fails = excluded.turn_fails,
-                     needs_permission = excluded.needs_permission,
+                     asks_for_credential = excluded.asks_for_credential,
                      agent_notifies = excluded.agent_notifies,
                      quiet_while_elsewhere = excluded.quiet_while_elsewhere,
                      created_at = CASE WHEN push_subscriptions.endpoint = excluded.endpoint
@@ -99,7 +99,7 @@ impl ControlService {
                     String::from(keys.auth),
                     events.turn_finishes,
                     events.turn_fails,
-                    events.needs_permission,
+                    events.asks_for_credential,
                     events.agent_notifies,
                     now.as_millisecond(),
                     quiet_while_elsewhere,
@@ -250,7 +250,7 @@ fn subscription(row: &Row<'_>) -> Result<StoredPushSubscription, StorageError> {
         events: PushEvents {
             turn_finishes: row.get("turn_finishes")?,
             turn_fails: row.get("turn_fails")?,
-            needs_permission: row.get("needs_permission")?,
+            asks_for_credential: row.get("asks_for_credential")?,
             agent_notifies: row.get("agent_notifies")?,
         },
         quiet_while_elsewhere: row.get("quiet_while_elsewhere")?,

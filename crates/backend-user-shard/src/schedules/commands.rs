@@ -2,9 +2,8 @@
 //!
 //! The agent lists, shows, creates, changes and deletes the schedules of the
 //! conversation it works in, and runs one now. It acts on this conversation's
-//! schedules only, which is what guards it: a schedule wakes no one but this
-//! conversation's agent, as a command's end does, so it asks for no
-//! permission.
+//! schedules only: a schedule wakes no one but this conversation's agent, as
+//! a command's end does.
 
 use std::rc::{Rc, Weak};
 

@@ -473,7 +473,7 @@ function resetShortcuts(): void {
       v-model:enabled="notifications.settings.enabled"
       v-model:turn-finishes="notifications.settings.turnFinishes"
       v-model:turn-fails="notifications.settings.turnFails"
-      v-model:needs-permission="notifications.settings.needsPermission"
+      v-model:asks-for-credential="notifications.settings.asksForCredential"
       v-model:agent-notifies="notifications.settings.agentNotifies"
       v-model:quiet-while-elsewhere="notifications.settings.quietWhileElsewhere"
       :permission="notifications.permission"

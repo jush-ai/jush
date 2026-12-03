@@ -1,0 +1,24 @@
+{
+  "request": {
+    "decline": "Refuser",
+    "save": "Enregistrer",
+    "updateCredential": "Mettre à jour l’identifiant",
+    "saveCredential": "Enregistrer un identifiant",
+    "kept": {
+      "1h": "Conservé 1 heure",
+      "1d": "Conservé 1 jour",
+      "30d": "Conservé 30 jours",
+      "always": "Conservé jusqu’à ce que vous le supprimiez"
+    },
+    "needsValues": "Chaque champ doit avoir une valeur.",
+    "progress": "{position} / {count}"
+  },
+  "notificationsCard": {
+    "title": "L’agent ne peut pas vous notifier",
+    "body": "Aucun de vos navigateurs n’a activé les notifications. Activez-les pour savoir quand l’agent a terminé ou a besoin de vous, même lorsque Jush est fermé.",
+    "blocked": "Les notifications sont bloquées dans les paramètres de site de ce navigateur.",
+    "unsupported": "Ce navigateur ne prend pas en charge les notifications.",
+    "dismiss": "Ignorer",
+    "turnOn": "Activer les notifications"
+  }
+}

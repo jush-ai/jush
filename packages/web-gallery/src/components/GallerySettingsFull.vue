@@ -338,7 +338,7 @@ function resetShortcuts() {
     v-model:enabled="s.notifications.enabled"
     v-model:turn-finishes="s.notifications.turnFinishes"
     v-model:turn-fails="s.notifications.turnFails"
-    v-model:needs-permission="s.notifications.needsPermission"
+    v-model:asks-for-credential="s.notifications.asksForCredential"
     v-model:agent-notifies="s.notifications.agentNotifies"
     v-model:quiet-while-elsewhere="s.notifications.quietWhileElsewhere"
     :permission="s.notifications.iphone ? 'unsupported' : s.notifications.permission"

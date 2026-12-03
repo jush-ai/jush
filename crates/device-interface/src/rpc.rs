@@ -88,27 +88,6 @@ pub struct RpcInvocation {
         with = "unwrap_or_skip"
     )]
     pub pipes: Option<RelayedPipes>,
-    /// The device the leaf's `bringsDevice` argument names, as the dispatch
-    /// resolved it once and checked it; the handler acts on it and
-    /// never resolves the name again.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    pub brought: Option<BroughtDevice>,
-}
-
-/// A device a call brings into its conversation, as the dispatch resolved it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BroughtDevice {
-    /// The device's id.
-    pub device: String,
-    /// The name the user knows it by: Cloud for the user's Cloud.
-    pub name: String,
-    /// Whether it is the user's Cloud.
-    pub cloud: bool,
 }
 
 /// The ids of a call's relayed pipes.
@@ -194,11 +173,6 @@ pub enum PortRequest {
     },
     /// The next chunk of the call's standard input.
     ReadStdin {},
-    /// Whether the call waits for the user's answer, until it ends or says it
-    /// no longer does: meanwhile the shell call that runs its job does not
-    /// return and its window does not run (`crates/agent-tools/src/lib.rs`),
-    /// and the job reports no progress.
-    AwaitsUser { awaits: bool },
     /// A medium the call hands its job, which keeps it and shows it to the
     /// model as it does one `jush file view` hands it
     /// (`crates/runner-jobs/src/job_media.rs`); only a leaf that declares
@@ -287,13 +261,6 @@ impl RpcPort {
     /// ([`PortRequest::Resumable`]).
     pub async fn resumable(&self) -> Result<(), PortError> {
         written(self.transport.request(PortRequest::Resumable {}).await?, "resumable")
-    }
-
-    /// Says whether the call waits for the user's answer
-    /// ([`PortRequest::AwaitsUser`]).
-    pub async fn awaits_user(&self, awaits: bool) -> Result<(), PortError> {
-        let request = PortRequest::AwaitsUser { awaits };
-        written(self.transport.request(request).await?, "awaits_user")
     }
 
     /// Hands the calling job a medium that `facts` describe

@@ -184,7 +184,7 @@
     "block_not_found": "Dieser Teil des Chats wurde nicht gefunden.",
     "transcript_changed": "Der Chat hat sich geändert. Lade ihn neu, um fortzufahren.",
     "conversation_unreadable": "Der Server konnte den Verlauf dieses Chats nicht lesen.",
-    "permission_request_not_found": "Diese Anfrage wurde bereits beantwortet.",
+    "credential_request_not_found": "Diese Anfrage wurde bereits beantwortet.",
     "invalid_answer": "Die Antwort passt nicht zur Anfrage.",
     "invalid_answer_missing": "Gib einen Wert für „{field}“ ein.",
     "credential_not_found": "Die Zugangsdaten wurden nicht gefunden.",

@@ -7,7 +7,7 @@
 //! cost of its rows of no agent, and each list its view shows whole under its
 //! revision: its messages saved for later as the composer lists them, the
 //! states plugins hold for its work's tabs, its attached devices, its
-//! directory's workflows, its permission requests and the commands its
+//! directory's workflows, its credential requests and the commands its
 //! calls left running that ended. Each is read with an indexed query that
 //! touches no transcript row. The work's tabs are the
 //! entry's, so the page draws the work as soon as the conversation is listed.
@@ -104,8 +104,8 @@ impl Shard {
             created_at: record.created_at,
             updated_at: record.updated_at,
             revision: facts.revision,
-            permission_requests: record.permission_requests,
-            unread_permission_requests: record.unread_permission_requests,
+            credential_requests: record.credential_requests,
+            unread_credential_requests: record.unread_credential_requests,
             scheduled: record.scheduled,
             work,
         })
@@ -152,7 +152,7 @@ impl Shard {
             .tab_states(record.id.clone(), CancellationToken::new())
             .await
             .map_err(StorageError::from)?;
-        let permissions = jush_backend_permissions::read(self.permission_shard(), &record.id).await?;
+        let credential_requests = jush_backend_credential_requests::read(self.credential_request_shard(), &record.id).await?;
         let other_cost = services
             .control
             .conversation_costs(record.id.clone())
@@ -185,7 +185,7 @@ impl Shard {
             pins,
             last_attachment: facts.last_attachment,
             plugin_revisions: self.plugins().plugin_revisions(&record.id),
-            permissions,
+            credential_requests,
             schedules,
             ended_commands,
             id: record.id,

@@ -184,7 +184,7 @@
     "block_not_found": "チャットのその部分が見つかりませんでした。",
     "transcript_changed": "チャットが変更されました。続けるには再読み込みしてください。",
     "conversation_unreadable": "サーバーはこのチャットの履歴を読み取れませんでした。",
-    "permission_request_not_found": "このリクエストにはすでに回答済みです。",
+    "credential_request_not_found": "このリクエストにはすでに回答済みです。",
     "invalid_answer": "回答がリクエストに合っていません。",
     "invalid_answer_missing": "「{field}」の値を入力してください。",
     "credential_not_found": "認証情報が見つかりませんでした。",

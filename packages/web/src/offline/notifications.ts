@@ -1,7 +1,6 @@
 import { z } from 'zod'
 import { fillText, truncate } from '@jush-ai/utils'
 import { markdownPlainText } from '@jush-ai/web-ui/markdown/plain-text'
-import { deviceTitleIn, requestTitleIn } from '@jush-ai/web-ui/permissions/title-words'
 import { pushMessageSchema, type PushMessage } from '../api/generated/web-api'
 
 /**
@@ -32,16 +31,12 @@ const ANSWER_START_CHARS = 120
 
 /**
  * The words a notification is said in: a conversation without a title,
- * a failed turn's line, a credential to save, with `{name}` for its name,
- * and the requests' cards' titles (`RequestTitleWords`).
+ * a failed turn's line, and a credential to save, with `{name}` for its name.
  */
 export const notificationWordsSchema = z.object({
   untitled: z.string(),
   turnStopped: z.string(),
   saveCredential: z.string(),
-  allow: z.string(),
-  actions: z.record(z.string(), z.string()),
-  useDevice: z.string(),
 })
 export type NotificationWords = z.infer<typeof notificationWordsSchema>
 
@@ -75,22 +70,13 @@ export function notificationOf(message: PushMessage, words: NotificationWords): 
       }
     case 'turn_failed':
       return { title, options: options(`turn:${message.conversationId}:${message.turn}`, words.turnStopped) }
-    case 'permission':
-      return { title, options: options(`permission:${message.request}`, askOf(message.ask, words)) }
+    case 'credential_request':
+      return {
+        title,
+        options: options(`credential_request:${message.request}`, fillText(words.saveCredential, { name: message.name })),
+      }
     case 'agent':
       return { title, options: options(`agent:${message.id}`, message.body) }
-  }
-}
-
-/** What a request asks the user, as its card's title asks it. */
-function askOf(ask: Extract<PushMessage, { kind: 'permission' }>['ask'], words: NotificationWords): string {
-  switch (ask.kind) {
-    case 'permission':
-      return requestTitleIn(words, ask)
-    case 'device':
-      return deviceTitleIn(words, ask.name)
-    case 'credential':
-      return fillText(words.saveCredential, { name: ask.name })
   }
 }
 
@@ -101,10 +87,7 @@ function askOf(ask: Extract<PushMessage, { kind: 'permission' }>['ask'], words: 
 const NO_WORDS: NotificationWords = {
   untitled: 'jush',
   turnStopped: '',
-  saveCredential: '',
-  allow: '',
-  actions: {},
-  useDevice: '{name}',
+  saveCredential: '{name}',
 }
 
 /**

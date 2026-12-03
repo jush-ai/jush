@@ -18,9 +18,9 @@
 //! reading it from the message, where it would sit in the transcript and reach
 //! the model's vendor. One it can reach on the device, such as a key in a file,
 //! it pipes into `save`: never into an argument, since the shell expands it
-//! there and the permission card shows and stores the expanded command line.
-//! A save, a replacement of a saved one's values included, asks nothing
-//! beyond the group's grant: an agent can already use any value it can pipe.
+//! there, into the call the backend receives. A save, a replacement of a
+//! saved one's values included, asks nothing: an agent can already use any
+//! value it can pipe.
 //!
 //! `read` writes the value to its standard output, wherever that goes: Jush
 //! refuses and masks nothing, and how the value is passed on is the agent's
@@ -33,11 +33,7 @@
 //! a log or a frame to the page, but a visible field's in Settings' list. A
 //! value enters the transcript only when an agent's command prints it.
 //!
-//! # Permission and keeping
-//!
-//! Every command of the group needs the grant of the user's credentials
-//! ([`CREDENTIALS`]), which the user gives once for a conversation and which
-//! then covers every credential, for every agent of its tree.
+//! # Keeping
 //!
 //! How long a credential is kept is the agent's decision, with the request's
 //! `--keep`, since it knows what the secret is for. The card offers no choice,
@@ -47,8 +43,8 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use jush_backend_database::credentials::StoredCredential;
-use jush_backend_database::permissions::CredentialAsk;
-use jush_backend_permissions::{Answer, ask_credential, read_credential, save_credential};
+use jush_backend_credential_requests::{Answer, ask_credential, read_credential, save_credential};
+use jush_backend_database::credential_requests::CredentialAsk;
 use jush_device_interface::{
     Call, GroupBuilder, LeafBuilder, RpcError, RpcInvocation, RpcPort, TypedRpc,
 };
@@ -68,14 +64,7 @@ use super::Shard;
 use super::credentials::CredentialError;
 use crate::conversation::organize::{failed, verb};
 
-/// The permission category every command of the group needs.
-pub(crate) const CREDENTIALS: &str = "credentials.use";
-
-const CREDENTIALS_ACTION: &str = "use your credentials";
-
-const CREDENTIALS_DESCRIPTION: &str = "Use Your Credentials lets the agents of this conversation list, read, save, replace and remove your saved credentials, and ask you for new ones.";
-
-const SUMMARY: &str = "The user's credentials: named secrets such as API keys, tokens and passwords, each with fields. Ask the user for one, pass a field's value on without reading it, list and show them, or remove one. Every command needs the user's permission once for the conversation.";
+const SUMMARY: &str = "The user's credentials: named secrets such as API keys, tokens and passwords, each with fields. Ask the user for one, pass a field's value on without reading it, list and show them, or remove one.";
 
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "The user's named secrets: request one on a card, or save one piped from the device; read a field into a pipe or a file. A secret is asked for this way, never in the conversation. A reply shows one to the user with `<credential name=\"…\" />` on its own line, `field=\"…\"` naming one of several.";
@@ -182,12 +171,10 @@ struct Shown {
 pub(crate) fn credentials_group(shard: Weak<Shard>) -> GroupBuilder {
     GroupBuilder::new("credentials", SUMMARY)
         .index_entry(ENTRY)
-        .permission(CREDENTIALS, CREDENTIALS_ACTION, CREDENTIALS_DESCRIPTION)
         .leaf(
             LeafBuilder::rpc("list", LIST_SUMMARY)
                 .input::<NoArgs>()
                 .json_output::<Vec<Listed>>()
-                .permission(CREDENTIALS)
                 .bind(TypedRpc::new(verb(shard.clone(), list))),
         )
         .leaf(
@@ -196,7 +183,6 @@ pub(crate) fn credentials_group(shard: Weak<Shard>) -> GroupBuilder {
                 .describe("name", "The credential's name.")
                 .positionals(["name"])
                 .json_output::<Shown>()
-                .permission(CREDENTIALS)
                 .bind(TypedRpc::new(verb(shard.clone(), show))),
         )
         .leaf(
@@ -215,7 +201,6 @@ pub(crate) fn credentials_group(shard: Weak<Shard>) -> GroupBuilder {
                 .positionals(["name"])
                 .running_hint(RUNNING_HINT)
                 .json_output::<Listed>()
-                .permission(CREDENTIALS)
                 .bind(TypedRpc::new(verb(shard.clone(), request))),
         )
         .leaf(
@@ -229,7 +214,6 @@ pub(crate) fn credentials_group(shard: Weak<Shard>) -> GroupBuilder {
                 .positionals(["name"])
                 .stdin_field("values")
                 .json_output::<Listed>()
-                .permission(CREDENTIALS)
                 .bind(TypedRpc::new(verb(shard.clone(), save))),
         )
         .leaf(
@@ -238,7 +222,6 @@ pub(crate) fn credentials_group(shard: Weak<Shard>) -> GroupBuilder {
                 .describe("name", "The credential's name.")
                 .describe("field", "The field's name.")
                 .positionals(["name", "field"])
-                .permission(CREDENTIALS)
                 .bind(TypedRpc::new(verb(shard.clone(), read))),
         )
         .leaf(
@@ -246,7 +229,6 @@ pub(crate) fn credentials_group(shard: Weak<Shard>) -> GroupBuilder {
                 .input::<NameArgs>()
                 .describe("name", "The credential's name.")
                 .positionals(["name"])
-                .permission(CREDENTIALS)
                 .bind(TypedRpc::new(verb(shard, remove))),
         )
 }
@@ -492,14 +474,7 @@ async fn request(shard: Rc<Shard>, call: Call<RequestArgs>, port: RpcPort) -> Re
         keep,
     } = call.args;
     let (name, ask) = asked(name, &field, reason, keep)?;
-    let answer = ask_credential(
-        shard.permission_shard(),
-        &call.invocation,
-        name.clone(),
-        ask,
-        port.cancelled(),
-    )
-    .await?;
+    let answer = ask_credential(shard.credential_request_shard(), &call.invocation, name.clone(), ask, &port).await?;
     match answer {
         Answer::Saved { credential, .. } => print_saved(&call.invocation, &port, &credential).await,
         Answer::Declined => Err(failed(format!(
@@ -522,7 +497,7 @@ async fn save(shard: Rc<Shard>, call: Call<SaveArgs>, port: RpcPort) -> Result<u
     let (name, ask) = asked(name, &field, reason, keep)?;
     let values = values.ok_or_else(|| failed("pipe the values on standard input".to_owned()))?;
     let values = piped_values(&ask.fields, &values)?;
-    let saved = save_credential(shard.permission_shard(), &call.invocation, name, ask, values).await?;
+    let saved = save_credential(shard.credential_request_shard(), &call.invocation, name, ask, values).await?;
     print_saved(&call.invocation, &port, &saved.credential).await
 }
 
@@ -538,7 +513,7 @@ async fn print_saved(invocation: &RpcInvocation, port: &RpcPort, credential: &St
 
 async fn read(shard: Rc<Shard>, call: Call<ReadArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let value = read_credential(
-        shard.permission_shard(),
+        shard.credential_request_shard(),
         &call.invocation,
         call.args.name,
         call.args.field,

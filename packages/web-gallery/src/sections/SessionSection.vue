@@ -28,27 +28,18 @@ import GalleryStepPlaces from '../components/GalleryStepPlaces.vue'
 import { stepPlaces } from '../fixtures/step-places'
 import GalleryEditSelection from '../components/GalleryEditSelection.vue'
 import GalleryFilePills from '../components/GalleryFilePills.vue'
-import RequestCard from '@jush-ai/web-ui/permissions/RequestCard.vue'
-import NotificationsCard from '@jush-ai/web-ui/permissions/NotificationsCard.vue'
+import CredentialRequestCard from '@jush-ai/web-ui/requests/CredentialRequestCard.vue'
+import NotificationsCard from '@jush-ai/web-ui/requests/NotificationsCard.vue'
 import { APP_ICON } from '@jush-ai/web-ui/assets/app-icon'
+import type { CredentialRequestAnswer, CredentialRequestView } from '@jush-ai/web-ui/requests/types'
 import {
-  afterDecision,
-  type PermissionDecision,
-  type RequestView,
-} from '@jush-ai/web-ui/permissions/types'
-import {
-  credentialsRequest,
-  deviceRequest,
   FIELDS_DIFFER,
   deployTokenRequest,
   googleKeyRequest,
   INVALID_ANSWER,
-  queuedRequests,
   renewalRequest,
-  rootRequest,
   signInRequest,
-  subagentRequest,
-} from '../fixtures/permissions'
+} from '../fixtures/credential-requests'
 import { readGalleryEdit } from '../fixtures/blobs'
 import ErrorBlock from '@jush-ai/web-ui/agent/blocks/ErrorBlock.vue'
 import ToolShellBlock from '@jush-ai/web-ui/agent/blocks/ToolShellBlock.vue'
@@ -270,12 +261,6 @@ const reportsTogether = severalReports()
 /** One step of each kind, shown in each place it stands. */
 const stepPlaceCases = stepPlaces()
 
-/**
- * The permission card's specimens, each over its own requests: a decision
- * drops what the product's would (an allow every request of its category, a
- * deny that one) and says what the product would tell the agent; Show Again
- * brings the requests back.
- */
 /** The notifications card in each state of the browser it shows in; Turn On and Dismiss act on the specimen. */
 const notificationsCardSpecimens = reactive(
   (
@@ -302,54 +287,43 @@ function turnOnNotifications(specimen: { shown: boolean; turning: boolean }): vo
   }, 800)
 }
 
-const permissionSpecimens = reactive<
+/**
+ * The credential card's specimens, each over its own requests: an answer
+ * drops the request as the product's would and says what the product would
+ * tell the agent; Show Again brings the requests back.
+ */
+const credentialSpecimens = reactive<
   {
     variant: string
-    fixture: () => RequestView[]
-    requests: RequestView[]
-    /** What the backend refused the last credential answer for; a new answer clears it, Show Again brings `refusal` back. */
+    fixture: () => CredentialRequestView[]
+    requests: CredentialRequestView[]
+    /** What the backend refused the last answer for; a new answer clears it, Show Again brings `refusal` back. */
     error: ShownError | null
     refusal: ShownError | null
   }[]
 >([
-  { variant: 'one request', fixture: () => [rootRequest()], requests: [rootRequest()], error: null, refusal: null },
-  { variant: 'a queue of three', fixture: queuedRequests, requests: queuedRequests(), error: null, refusal: null },
-  { variant: 'a subagent asked', fixture: () => [subagentRequest()], requests: [subagentRequest()], error: null, refusal: null },
-  { variant: 'a device', fixture: () => [deviceRequest()], requests: [deviceRequest()], error: null, refusal: null },
-  { variant: 'the user’s credentials', fixture: () => [credentialsRequest()], requests: [credentialsRequest()], error: null, refusal: null },
-  { variant: 'credential · one hidden field, kept for an hour', fixture: () => [googleKeyRequest()], requests: [googleKeyRequest()], error: null, refusal: null },
-  { variant: 'credential · a visible and a hidden field, kept for 30 days', fixture: () => [signInRequest()], requests: [signInRequest()], error: null, refusal: null },
-  { variant: 'credential · kept until the user removes it', fixture: () => [deployTokenRequest()], requests: [deployTokenRequest()], error: null, refusal: null },
-  { variant: 'credential · renewal of a saved one', fixture: () => [renewalRequest()], requests: [renewalRequest()], error: null, refusal: null },
-  { variant: 'credential · the values refused', fixture: () => [googleKeyRequest()], requests: [googleKeyRequest()], error: correction(INVALID_ANSWER), refusal: correction(INVALID_ANSWER) },
-  { variant: 'credential · other fields than the saved ones', fixture: () => [renewalRequest()], requests: [renewalRequest()], error: correction(FIELDS_DIFFER), refusal: correction(FIELDS_DIFFER) },
+  { variant: 'one hidden field, kept for an hour', fixture: () => [googleKeyRequest()], requests: [googleKeyRequest()], error: null, refusal: null },
+  { variant: 'a visible and a hidden field, kept for 30 days', fixture: () => [signInRequest()], requests: [signInRequest()], error: null, refusal: null },
+  { variant: 'kept until the user removes it', fixture: () => [deployTokenRequest()], requests: [deployTokenRequest()], error: null, refusal: null },
+  { variant: 'renewal of a saved one', fixture: () => [renewalRequest()], requests: [renewalRequest()], error: null, refusal: null },
+  { variant: 'the values refused', fixture: () => [googleKeyRequest()], requests: [googleKeyRequest()], error: correction(INVALID_ANSWER), refusal: correction(INVALID_ANSWER) },
+  { variant: 'other fields than the saved ones', fixture: () => [renewalRequest()], requests: [renewalRequest()], error: correction(FIELDS_DIFFER), refusal: correction(FIELDS_DIFFER) },
   {
-    variant: 'a queue of both kinds',
-    fixture: () => [credentialsRequest(), googleKeyRequest()],
-    requests: [credentialsRequest(), googleKeyRequest()],
+    variant: 'a queue of two',
+    fixture: () => [googleKeyRequest(), signInRequest()],
+    requests: [googleKeyRequest(), signInRequest()],
     error: null,
     refusal: null,
   },
 ])
-function decidePermission(
-  requests: RequestView[],
+/** The requests left once the user answered `id`, saying what the product would tell the agent. */
+function answerRequest(
+  requests: CredentialRequestView[],
   id: string,
-  decision: PermissionDecision,
-): RequestView[] {
-  const decided = requests.find((request) => request.id === id)
-  const kind = decided?.kind
-  productWould(
-    kind === 'credential'
-      ? decision === 'allow'
-        ? 'Save the Credential and Tell the Agent'
-        : 'Tell the Agent the User Declined'
-      : decision === 'deny'
-        ? 'Tell the Agent the Request Was Denied'
-        : decided?.kind === 'permission' && decided.device
-          ? 'Pass the device’s Calls, Which Attach It, and Tell Each Agent That Asked'
-          : 'Allow the Category and Tell Each Agent That Asked',
-  )
-  return afterDecision(requests, id, decision)
+  answer: CredentialRequestAnswer,
+): CredentialRequestView[] {
+  productWould(answer.answer === 'save' ? 'Save the Credential and Tell the Agent' : 'Tell the Agent the User Declined')
+  return requests.filter((request) => request.id !== id)
 }
 /** A receipt specimen's name: what the message is. */
 function receiptVariant(message: AgentMessage): string {
@@ -374,30 +348,30 @@ function receiptVariant(message: AgentMessage): string {
  * product would open.
  */
 const dockSpecimens = reactive([
-  { variant: 'card, no chips', asks: true, requests: [rootRequest()], chips: false, offline: false, device: false, deviceName: 'Old Laptop' },
-  { variant: 'card over chips', asks: true, requests: [rootRequest()], chips: true, offline: false, device: false, deviceName: 'Old Laptop' },
+  { variant: 'card, no chips', asks: true, requests: [googleKeyRequest()], chips: false, offline: false, device: false, deviceName: 'Old Laptop' },
+  { variant: 'card over chips', asks: true, requests: [googleKeyRequest()], chips: true, offline: false, device: false, deviceName: 'Old Laptop' },
   {
     variant: 'offline card over chips · Resume waits for the primary device, and goes after a move',
     asks: false,
-    requests: [] as RequestView[],
+    requests: [] as CredentialRequestView[],
     chips: true,
     offline: true,
     device: true,
     deviceName: 'Old Laptop',
   },
   {
-    variant: 'permission card and offline card over chips',
+    variant: 'credential card and offline card over chips',
     asks: true,
-    requests: [rootRequest()],
+    requests: [googleKeyRequest()],
     chips: true,
     offline: true,
     device: true,
     deviceName: 'Old Laptop',
   },
-  { variant: 'chips alone', asks: false, requests: [] as RequestView[], chips: true, offline: false, device: false, deviceName: 'Old Laptop' },
+  { variant: 'chips alone', asks: false, requests: [] as CredentialRequestView[], chips: true, offline: false, device: false, deviceName: 'Old Laptop' },
 ])
-// The product session opens with the root's request waiting, above its chips.
-const sessionRequests = ref<RequestView[]>([rootRequest()])
+// The product session opens with the root's credential request waiting, above its chips.
+const sessionRequests = ref<CredentialRequestView[]>([googleKeyRequest()])
 // A first message the server never confirmed. Retry sends it again with the
 // same id; this time it arrives and its turn runs.
 const deliveryFlow = useTurnFlow({ id: 'gallery-delivery' })
@@ -2193,25 +2167,27 @@ onBeforeUnmount(() => {
       </GallerySection>
 
       <GallerySection
-        title="RequestCard"
-        note="An agent’s command needs the user’s answer: the oldest request waits above the composer, below the transcript and over the dock’s chips, while the transcript and the composer stay usable. It says what the conversation would be allowed, the command the agent ran, the subagent that ran it, what a grant allows, and which one of how many it is. A category covers a whole capability, every object and every step of it: a command that brings in a device the conversation does not reach yet, or pairs a computer, asks to use the user’s devices, and any credentials command asks to use the user’s credentials. Allow for This Conversation grants the request’s category and decides every request of it; Deny decides this one, and the next takes its place. A category the user’s command set no longer declares shows its id. A credential request (Save a Credential) shows the credential’s name, the agent’s reason and one input per field under its label, a hidden one with an eye that shows what was typed, and how long it is kept (Kept for 1 hour, Kept until you remove it), which the agent decided, so the card only says it; Save waits until every field has a value, and Decline answers the agent that the user declined. A renewal of a saved credential says Update the Credential and asks for its fields empty. A refusal of the values shows under the form, which keeps what was typed."
+        title="CredentialRequestCard"
+        note="An agent asks the user for a credential with jush credentials request and waits for the answer: the oldest request waits above the composer, below the transcript and over the dock’s chips, while the transcript and the composer stay usable, and says which one of how many it is. It shows the credential’s name (Save a Credential), the agent’s reason and one input per field under its label, a hidden one with an eye that shows what was typed, and how long it is kept (Kept for 1 hour, Kept until you remove it), which the agent decided, so the card only says it. Save waits until every field has a value, and Decline answers the agent that the user declined; the next request takes its place. A renewal of a saved credential says Update the Credential and asks for its fields empty. A refusal of the values shows under the form, which keeps what was typed."
       >
         <div class="specimen-stack">
           <GallerySpecimen
-            v-for="specimen in permissionSpecimens"
+            v-for="specimen in credentialSpecimens"
             :key="specimen.variant"
             :variant="specimen.variant"
             wide
           >
             <div class="w-full max-w-[44rem]">
-              <RequestCard
-                v-if="specimen.requests.length"
-                :requests="specimen.requests"
+              <CredentialRequestCard
+                v-if="specimen.requests[0]"
+                :key="specimen.requests[0].id"
+                :request="specimen.requests[0]"
+                :count="specimen.requests.length"
                 :error="specimen.error"
-                @decide="(id, decision) => { specimen.error = null; specimen.requests = decidePermission(specimen.requests, id, decision) }"
+                @answer="(id, answer) => { specimen.error = null; specimen.requests = answerRequest(specimen.requests, id, answer) }"
               />
               <div v-else class="flex items-center gap-3 text-chrome text-fg-subtle">
-                Every request is decided.
+                Every request is answered.
                 <Button size="sm" @click="specimen.requests = specimen.fixture(); specimen.error = specimen.refusal">Show Again</Button>
               </div>
             </div>
@@ -2272,7 +2248,7 @@ onBeforeUnmount(() => {
 
       <GallerySection
         title="SessionDock"
-        note="What waits over the composer stacks one 8px step apart: the cards, then the chips, then the composer. The chips sit directly on the composer and nothing comes between them: a permission card, the offline device’s card or a notice stands above the chips. A part that is not there takes no room, so without chips a card sits one step above the composer, as the chips do without a card. The permission card stands over the dock’s top rather than in it: the transcript keeps clear of it, and a window over the dock keeps its place under it (Window Under a Permission Card). The scroll-to-bottom control follows the chips, or stands at the row’s left end with none, and takes no room either: without a row it floats over the transcript where the row would be."
+        note="What waits over the composer stacks one 8px step apart: the cards, then the chips, then the composer. The chips sit directly on the composer and nothing comes between them: a credential card, the offline device’s card or a notice stands above the chips. A part that is not there takes no room, so without chips a card sits one step above the composer, as the chips do without a card. The credential card stands over the dock’s top rather than in it: the transcript keeps clear of it, and a window over the dock keeps its place under it. The scroll-to-bottom control follows the chips, or stands at the row’s left end with none, and takes no room either: without a row it floats over the transcript where the row would be."
       >
         <div class="specimen-stack">
           <GallerySpecimen
@@ -2286,8 +2262,8 @@ onBeforeUnmount(() => {
                 v-if="specimen.asks && !specimen.requests.length"
                 class="flex items-center gap-3 text-chrome text-fg-subtle"
               >
-                Every request is decided.
-                <Button size="sm" @click="specimen.requests = [rootRequest()]">Show Again</Button>
+                Every request is answered.
+                <Button size="sm" @click="specimen.requests = [googleKeyRequest()]">Show Again</Button>
               </div>
               <!-- The primary device comes back: its card goes and Resume may go, as in the product. -->
               <div v-if="specimen.device">
@@ -2295,17 +2271,19 @@ onBeforeUnmount(() => {
                   {{ specimen.offline ? 'Connect Runner' : 'Disconnect Runner' }}
                 </Button>
               </div>
-              <!-- The permission card stands over the dock's top and takes no room in it: the frame leaves
+              <!-- The credential card stands over the dock's top and takes no room in it: the frame leaves
                    it room above, over the offline card too where one shows. -->
               <div
                 class="flex flex-col justify-end rounded-lg bg-surface p-3"
                 :class="specimen.asks ? specimen.offline ? 'min-h-[30rem]' : 'min-h-[24rem]' : ''"
               >
                 <SessionDock>
-                  <template v-if="specimen.requests.length" #above>
-                    <RequestCard
-                      :requests="specimen.requests"
-                      @decide="(id, decision) => (specimen.requests = decidePermission(specimen.requests, id, decision))"
+                  <template v-if="specimen.requests[0]" #above>
+                    <CredentialRequestCard
+                      :key="specimen.requests[0].id"
+                      :request="specimen.requests[0]"
+                      :count="specimen.requests.length"
+                      @answer="(id, answer) => (specimen.requests = answerRequest(specimen.requests, id, answer))"
                     />
                   </template>
                   <template #chips>
@@ -4572,8 +4550,8 @@ onBeforeUnmount(() => {
         :select-edit="(selection) => { frameWork.selectEdit(selection); view = 'frame' }"
         :files="sessionFiles"
         :edit-version="editVersion"
-        :permission-requests="sessionRequests"
-        @decide-permission="(id, decision) => (sessionRequests = decidePermission(sessionRequests, id, decision))"
+        :credential-requests="sessionRequests"
+        @answer-credential-request="(id, answer) => (sessionRequests = answerRequest(sessionRequests, id, answer))"
         v-model:message-edit="messageEdit"
         @regenerate="regenerateMessage(editHost, $event)"
         :pending-submissions="sessionFlow.pendingSubmissions.value"
