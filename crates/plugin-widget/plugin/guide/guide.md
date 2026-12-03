@@ -71,13 +71,15 @@ draws again in the reader's theme. Load anything else from a CDN.
   page draws no background, border or title bar around itself, and fills the
   card; what it shows inside, a phone's outline or a mockup's own cards, it
   draws as it would anywhere.
+- The card's top row shows the page's `<title>`, so give every page a short
+  one and do not repeat it on the page.
 - Keep 24px of room inside the card's edges (`<body class="p-6">`); only what
   is meant to reach them, such as a picture, a map or a mockup's own
   background, goes to the edge.
-- A header: a small capitalized label (`text-[11px] font-semibold uppercase
-  tracking-wider text-fg-subtle`), one large number (`text-[34px] font-bold
-  tracking-tight text-fg-emphasis tabular-nums`) and a change pill or a quiet
-  note.
+- A header: a small capitalized label that names the number (`text-[11px]
+  font-semibold uppercase tracking-wider text-fg-subtle`), one large number
+  (`text-[34px] font-bold tracking-tight text-fg-emphasis tabular-nums`) and a
+  change pill or a quiet note.
 - One subject in the accent (`accent-fill`); the rest the same color faded
   (`color-mix(in oklch, var(--color-accent-fill) 30%, transparent)`) or gray.
   Categories that must be told apart take `series-1` onward instead.
