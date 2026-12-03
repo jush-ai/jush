@@ -85,7 +85,7 @@ watch(() => props.reloads, reload)
   <ScrollArea ref="scrollArea" class="h-full bg-surface" @click="follow">
     <!-- eslint-disable-next-line vue/no-v-html -- sanitized by the document renderer -->
     <article
-      class="markdown-body markdown-document mx-auto max-w-[860px] select-text px-8 py-6 text-conversation text-fg-body"
+      class="markdown-body markdown-document select-text px-8 py-6 text-conversation text-fg-body"
       @error.capture="onImageError"
       v-html="html"
     />

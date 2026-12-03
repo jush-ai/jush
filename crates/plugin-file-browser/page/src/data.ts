@@ -1,4 +1,3 @@
-import { ref } from 'vue'
 import { z } from 'zod'
 import { FolderOpen } from '@lucide/vue'
 import { definePlace, isAbsoluteDevicePath, joinPath, type IntentPayloads, type WindowKind } from '@jush-ai/plugin-sdk'
@@ -25,9 +24,9 @@ export const fileDataSchema = z.object({
   /** The line the file was opened at, which the view scrolls to and marks for a moment; absent for none. */
   line: z.number().int().positive().optional(),
   /**
-   * Whether a Markdown or SVG file shows its preview or its source, as the
-   * address records it for the file shown; absent, the view the user last
-   * chose anywhere (`fileView`), which the address records with the file.
+   * Whether a Markdown, SVG or HTML file shows its preview or its source, as
+   * the address records it for the file shown; absent, its preview. Each file
+   * opens in its preview: Source is chosen for the file shown.
    */
   view: z.enum(['preview', 'source']).optional(),
   /**
@@ -56,12 +55,6 @@ export type FileData = z.infer<typeof fileDataSchema>
 export function shownPath(root: string, path: string): string {
   return isAbsoluteDevicePath(path) ? path : joinPath(root, path)
 }
-
-/**
- * Markdown and SVG: the view the user last chose, Preview or Source, for the
- * page's lifetime, in which a file the address names no view for shows.
- */
-export const fileView = ref<'preview' | 'source'>('preview')
 
 /** The view as a conversation's work first shows it: no file. */
 export function firstFileData(): FileData {
@@ -103,6 +96,10 @@ export function locateFolder(data: FileData, folder: string): FileData {
 
 /** The view showing its file as `mode` says: a change of how the file is seen, not of the file. */
 export function showMode(data: FileData, mode: 'preview' | 'source'): FileData {
+  if (mode === 'preview') {
+    const { view: _shown, ...rest } = data
+    return data.view === undefined ? data : rest
+  }
   return data.view === mode ? data : { ...data, view: mode }
 }
 
@@ -129,9 +126,8 @@ export function searchShown(data: FileData): FileData {
 /**
  * The File view's place in the page's address: the file, its directory, its
  * line, the folder its tree went to, and whether it shows the preview or the
- * source, as `?tab=file&path=/work/README.md&view=source`. A file opened
- * without a view is written with the one last chosen (`fileView`), in the
- * same move.
+ * source, as `?tab=file&path=/work/README.md&view=source`; a file in its
+ * preview names no view.
  */
 export const filePlace = definePlace({
   schema: z.object({
@@ -145,7 +141,7 @@ export const filePlace = definePlace({
     path: data.path === '' ? undefined : data.path,
     root: data.root,
     line: data.line === undefined ? undefined : String(data.line),
-    view: data.path === '' ? undefined : data.view ?? fileView.value,
+    view: data.path === '' ? undefined : data.view,
     folder: data.folder,
   }),
   read: (place, current) => {
@@ -154,7 +150,8 @@ export const filePlace = definePlace({
       path,
       ...(place.root === undefined ? {} : { root: place.root }),
       ...(place.line === undefined ? {} : { line: place.line }),
-      ...(place.view === undefined ? {} : { view: place.view }),
+      // An older page wrote Preview too.
+      ...(place.view === 'source' ? { view: place.view } : {}),
       ...(place.folder === undefined ? {} : { folder: place.folder }),
       // Show in Files is asked of the file it was asked for.
       ...(current.tree && current.path === path ? { tree: true as const } : {}),
