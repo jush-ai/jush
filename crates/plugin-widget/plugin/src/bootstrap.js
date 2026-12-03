@@ -23,26 +23,64 @@
   // what is positioned out of the flow; what an element that clips holds,
   // a scroller's rows, is its own and counts no further than it does.
   const clips = (element) => getComputedStyle(element).overflowY !== 'visible'
-  const height = () => {
-    let bottom = document.body.getBoundingClientRect().bottom
-    const walk = (element) => {
-      for (const child of element.children) {
-        bottom = Math.max(bottom, child.getBoundingClientRect().bottom)
-        if (!clips(child)) walk(child)
+  // The content's height, with the viewport it was measured in, as the page
+  // lays out at the frame's whole width. A scrollbar that takes room, as one
+  // does with a mouse, narrows the page while it is taller than the frame,
+  // and a page that fits once narrowed would report that it fits and keep a
+  // scrollbar that scrolls nothing. Laid out without one, the page decides
+  // its scrollbar again as it shows it.
+  const measure = () => {
+    const scrollbar = innerWidth > root.clientWidth
+    const overflow = root.style.getPropertyValue('overflow-y')
+    const priority = root.style.getPropertyPriority('overflow-y')
+    const top = scrollY
+    if (scrollbar) root.style.setProperty('overflow-y', 'hidden', 'important')
+    try {
+      let bottom = document.body.getBoundingClientRect().bottom
+      const walk = (element) => {
+        for (const child of element.children) {
+          bottom = Math.max(bottom, child.getBoundingClientRect().bottom)
+          if (!clips(child)) walk(child)
+        }
+      }
+      // The body's overflow is the viewport's, which clips nothing it holds.
+      walk(document.body)
+      const viewport = window.visualViewport
+      return {
+        height: Math.ceil(bottom + scrollY),
+        width: viewport?.width ?? innerWidth,
+        viewport: viewport?.height ?? innerHeight,
+      }
+    } finally {
+      if (scrollbar) {
+        root.style.setProperty('overflow-y', overflow, priority)
+        // A layout without the scrollbar may be lower, which moves the
+        // scroll back up.
+        if (scrollY !== top) scrollTo(scrollX, top)
       }
     }
-    // The body's overflow is the viewport's, which clips nothing it holds.
-    walk(document.body)
-    return Math.ceil(bottom + scrollY)
   }
-  const report = () => parent.postMessage({ widget: 'height', height: height() }, '*')
-  // Reported as the page loads and as its body changes size; a body of no
-  // height, whose content is all positioned, gets no first observation.
+  // Reported in a task of its own, once for what asked in the same task:
+  // a measure inside a ResizeObserver's callback that drops a scrollbar
+  // would change the size the callback observed.
+  let queued = false
+  const report = () => {
+    if (queued) return
+    queued = true
+    setTimeout(() => {
+      queued = false
+      parent.postMessage({ widget: 'height', ...measure() }, '*')
+    })
+  }
+  // Reported as the page loads, as its body changes size, and as its frame
+  // does, which can leave a scrollbar the page no longer needs. A body of
+  // no height, whose content is all positioned, gets no first observation.
   addEventListener('DOMContentLoaded', () => {
     report()
     new ResizeObserver(report).observe(document.body)
   })
   addEventListener('load', report)
+  addEventListener('resize', report)
 
   // The picture: the frame's box as the page draws it now, at twice its CSS
   // pixels, on the surface the page draws on. The frame's parent cannot draw

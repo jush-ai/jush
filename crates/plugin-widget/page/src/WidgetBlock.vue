@@ -12,13 +12,13 @@
  *   attachments a reply names, and the block asks nothing of the plugin.
  *   One that declares none starts 320px
  *   high and follows the height the page reports, at most the window's. A
- *   page whose content reports more than the height it declared, as text
- *   wraps at a narrower reply, grows its frame to hold it, once in the
- *   page's life and at most to the window's height: content is not cut, and
- *   a page measured right at the screenshots' width rarely grows. A frame of an
- *   aspect ratio scales with its width, and is as wide as the reply however
- *   its declared bounds pull its height. Whatever the widget shows instead,
- *   its room stays.
+ *   page whose content reports more than the height its frame declares at
+ *   its width, as text wraps or a header stays while a drawing scales at a
+ *   narrower reply, grows its frame to hold it, at most to the window's
+ *   height: content is not cut, and a page measured right at the
+ *   screenshots' width rarely grows. A frame of an aspect ratio scales with
+ *   its width, and is as wide as the reply however its declared bounds pull
+ *   its height. Whatever the widget shows instead, its room stays.
  * - A widget the user does not have says so in its room, as does one whose
  *   document its route could not serve, and so does a plugin turned off,
  *   while the block shows or before, in the room the widget had; turned on
@@ -35,20 +35,19 @@
  */
 
 /**
- * The content's height each widget's page last reported, kept for the page's
+ * The height each widget's frame takes from its page, kept for the page's
  * life, so a frame its content grew keeps its room when the list unmounts
  * its reply and draws it again, or while its plugin is off.
  */
 const knownHeights = new Map<string, number>()
 
 /**
- * The widgets whose frame grew past their declared height, which a frame does
- * once in the page's life: a page sized by its viewport reports more each time
- * its frame grows, and would grow it, at each width and each mount, up to the
- * window's height. After that the frame only shrinks back toward it, and
- * content a narrower reply makes taller scrolls inside it.
+ * The widgets whose page follows its frame's height, as a page sized by its
+ * viewport does: once its frame grew to hold it, it was taller than the frame
+ * by as much as before, and would grow it up to the window's height. Their
+ * frame keeps its own height from then on, and the rest scrolls inside it.
  */
-const grown = new Set<string>()
+const following = new Set<string>()
 </script>
 
 <script setup lang="ts">
@@ -87,58 +86,101 @@ const state = computed<'shown' | 'missing' | 'off'>(() => {
   return widget.value && !unavailable.value ? 'shown' : 'missing'
 })
 
-/** The height the page last reported, for a frame that follows it; it stays while the page draws again. */
-const reported = ref<number | null>(knownHeights.get(props.id) ?? null)
+/**
+ * The height the frame takes from its page: the height the page last
+ * reported, for a frame that follows it, or that of content taller than a
+ * declared frame's own height at its width, which grows the frame; it stays
+ * while the page draws again. A whole widget's box is no reply's width, so
+ * it neither takes nor keeps the height a reply's frame keeps.
+ */
+const held = ref<number | null>(props.whole ? null : knownHeights.get(props.id) ?? null)
 watch(() => props.id, (id) => {
-  reported.value = knownHeights.get(id) ?? null
+  held.value = props.whole ? null : knownHeights.get(id) ?? null
+  growth = null
 })
 // A block drawn again, for another widget or with its plugin turned on again, asks for its document again.
 watch(() => [props.id, page.plugin.enabled.value] as const, () => {
   unavailable.value = false
 })
 
-function onHeight(height: number): void {
-  const declaredHeight = declared.value?.height
-  if (declaredHeight != null && height > Math.max(reported.value ?? 0, declaredHeight)) {
-    if (grown.has(props.id))
-      return
-    grown.add(props.id)
+/**
+ * The frame's growth the page has not reported on yet: the width it grew
+ * at, the frame's height before it, and how much taller than the frame the
+ * page then was. The page reports again as its frame grows; a report it
+ * measured before, as the page's load repeats the one before, says nothing
+ * of it.
+ */
+let growth: { width: number, from: number, over: number } | null = null
+
+/** Takes the page's `height`, measured in a viewport of `viewport`'s size. */
+function onHeight(height: number, viewport: { width: number, height: number }): void {
+  const size = declared.value
+  const own = size && ownHeight(size, viewport.width)
+  if (own == null) {
+    held.value = height
+    if (!props.whole)
+      knownHeights.set(props.id, height)
+    return
   }
-  reported.value = height
-  knownHeights.set(props.id, height)
+  const over = height - viewport.height
+  if (growth != null && (growth.width !== viewport.width || viewport.height > growth.from)) {
+    if (growth.width === viewport.width && over > 0 && Math.abs(over - growth.over) <= 1)
+      following.add(props.id)
+    growth = null
+  }
+  // A page that fits its frame's own height leaves it, so a frame that
+  // narrows shrinks with a page sized by its viewport.
+  const taller = height > Math.ceil(own) && !following.has(props.id) ? height : null
+  if (taller != null && over > 0 && growth == null)
+    growth = { width: viewport.width, from: viewport.height, over }
+  held.value = taller
+  if (props.whole)
+    return
+  if (taller == null)
+    knownHeights.delete(props.id)
+  else
+    knownHeights.set(props.id, taller)
 }
 
 /** The frame the page declares, which the reply's data brought; it stays while the plugin is off. */
 const declared = computed<FrameSize | null>(() => widget.value?.frame ?? null)
 
+/**
+ * The height `size` gives the frame at `width`, as CSS lays it out; null
+ * for a frame that declares no height and no aspect ratio, which follows
+ * its page.
+ */
+function ownHeight(size: FrameSize, width: number): number | null {
+  const ratio = size.aspectRatio
+  const height = size.height ?? (ratio != null ? width * ratio.height / ratio.width : null)
+  if (height == null)
+    return null
+  return Math.max(size.minHeight ?? 0, Math.min(height, size.maxHeight ?? Infinity))
+}
+
 /** The frame's size, as CSS lays out what the page declares. */
 const frameStyle = computed<Record<string, string>>(() => {
   const size = declared.value
   if (size?.height != null || size?.aspectRatio != null) {
-    // Content taller than a declared height grows the frame to hold it, up
-    // to the window's height and any declared maximum, rather than being cut.
-    // A frame of an aspect ratio scales with its width as a drawing does.
-    const grows = size.height != null && size.aspectRatio == null && reported.value != null
-    const grownTo = grows ? Math.min(reported.value!, windowHeight.value, size.maxHeight ?? Infinity) : 0
+    // Content taller than the frame's own height grows the frame to hold
+    // it, up to the window's height and any declared maximum, rather than
+    // being cut. A frame of an aspect ratio scales with its width as a
+    // drawing does.
+    const grownTo = held.value != null ? Math.min(held.value, windowHeight.value, size.maxHeight ?? Infinity) : 0
     const least = Math.max(size.minHeight ?? 0, grownTo)
-    // Whole, a floor would hold the frame past its box, which a flex item
-    // cannot shrink below: a frame of a height takes the one it would hold
-    // to, and either shrinks to the box from there.
-    if (props.whole) {
-      return {
-        ...(size.height != null ? { height: `${Math.max(size.height, least)}px` } : {}),
-        ...(size.aspectRatio != null ? { aspectRatio: `${size.aspectRatio.width} / ${size.aspectRatio.height}` } : {}),
-        ...(size.maxHeight != null ? { maxHeight: `${Math.max(size.maxHeight, least)}px` } : {}),
-      }
-    }
+    // A grown frame takes the height it holds, in place of its own.
+    const height = size.height != null ? Math.max(size.height, least) : grownTo > 0 ? least : null
     return {
-      ...(size.height != null ? { height: `${size.height}px` } : {}),
+      ...(height != null ? { height: `${height}px` } : {}),
       ...(size.aspectRatio != null ? { aspectRatio: `${size.aspectRatio.width} / ${size.aspectRatio.height}` } : {}),
-      ...(least > 0 ? { minHeight: `${least}px` } : {}),
+      // Whole, a floor would hold the frame past its box, which a flex item
+      // cannot shrink below: a frame takes the height it would hold to, and
+      // shrinks to the box from there.
+      ...(!props.whole && height == null && least > 0 ? { minHeight: `${least}px` } : {}),
       ...(size.maxHeight != null ? { maxHeight: `${Math.max(size.maxHeight, least)}px` } : {}),
     }
   }
-  return { height: `${Math.min(reported.value ?? UNDECLARED_PX, windowHeight.value)}px` }
+  return { height: `${Math.min(held.value ?? UNDECLARED_PX, windowHeight.value)}px` }
 })
 
 /** What the block says in the widget's room when it shows no page. */

@@ -25,12 +25,13 @@ first moment, so nothing in the reply moves:
 
 A chart takes a height; a drawing that scales as a whole takes an aspect ratio
 with bounds. Only `height`, `aspect-ratio`, `min-height` and `max-height`, in
-`px`, count, and a height counts the page's room at its edges. A height is where
-the frame starts: content taller than it grows the frame once the page loads,
-which moves the reply below it, so declare what holds the content at the
-screenshots' width. Without one the frame takes the page's height after it
-loads, which moves the reply below it. Never size the page by the viewport
-(`vh`, `h-screen`) unless it declares an aspect ratio.
+`px`, count, and a height counts the page's room at its edges. The declared
+size is where the frame starts: content taller than it grows the frame once the
+page loads, which moves the reply below it, so declare what holds the content
+at the screenshots' width, and size a page of an aspect ratio by its frame.
+Without one the frame takes the page's height after it loads, which moves the
+reply below it. Never size the page by the viewport (`vh`, `h-screen`) unless it
+declares an aspect ratio.
 
 The frame is as wide as the reply, which follows the reader's window: from
 about 320px on a phone to 734px in the conversation's column at its widest,
