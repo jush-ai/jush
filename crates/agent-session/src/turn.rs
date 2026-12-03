@@ -384,6 +384,9 @@ async fn stream(
     s.update(|core| core.set_stage(TurnStage::Streaming));
     let policy = s.config.retry;
     let mut attempt = 1;
+    // The time the request has spent failing since its first failure
+    // (`RetryPolicy::max_failing`); none before it failed.
+    let mut failing: Option<std::time::Duration> = None;
     let mut refusal_passes = 0;
     loop {
         // A retry, or the request after a refusal's pass, is built with the
@@ -395,6 +398,7 @@ async fn stream(
         let request = request(s, cancel, window).await?;
         let request_id = request.request_id.clone();
         let start = s.read(|core| core.transcript.len());
+        let attempt_started = tokio::time::Instant::now();
         let mut runtime = s
             .update(|core| core.take_runtime())
             .expect("the provider runtime is in its slot between runs");
@@ -454,14 +458,23 @@ async fn stream(
                 continue;
             }
         }
-        if !(unwindable && policy.retries(attempt, &failure)) {
+        let wrote = s.read(|core| core.transcript.len() > start);
+        let spent = match failing {
+            None => std::time::Duration::ZERO,
+            Some(spent) if wrote => spent,
+            Some(spent) => spent + attempt_started.elapsed(),
+        };
+        let retry = unwindable
+            .then(|| policy.retry(attempt, spent, &failure))
+            .flatten();
+        let Some(delay) = retry else {
             let report = ErrorReport::from(&failure);
             s.update(|core| core.record_failure(&report));
             return Err(TurnError::Failed(Box::new(report)));
-        }
+        };
         let unwound_blocks = s.read(|core| core.transcript.len().saturating_sub(start));
         drop_attempt(s, start).await?;
-        let delay = policy.delay(attempt, failure.retry_after);
+        failing = Some(spent + delay);
         s.read(|core| {
             session_log!(
                 core,
