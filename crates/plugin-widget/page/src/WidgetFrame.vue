@@ -12,9 +12,10 @@
  *   are made by a script it loads and its markup would show first without
  *   them, and the box shows a spinner once loading takes longer than
  *   `SPINNER_AFTER_MS`.
- * - It emits `height` with each height the page reports for its content, and
- *   `unavailable` when the route could not serve the document, as the page it
- *   answered then says (`{ replyBlock: "unavailable" }`).
+ * - It emits `height` with each height the page reports for its content and
+ *   the size of the viewport it measured it in, and `unavailable` when the
+ *   route could not serve the document, as the page it answered then says
+ *   (`{ replyBlock: "unavailable" }`).
  * - `picture()` asks the page for a PNG of what the frame shows now, which
  *   the page draws itself (`crates/plugin-widget/plugin/src/bootstrap.js`):
  *   the frame's parent cannot read an opaque origin.
@@ -25,7 +26,7 @@ import { useLook } from './look'
 import { t } from './locales/text'
 
 const props = defineProps<{ id: string, title: string }>()
-const emit = defineEmits<{ height: [height: number], unavailable: [] }>()
+const emit = defineEmits<{ height: [height: number, viewport: { width: number, height: number }], unavailable: [] }>()
 const page = usePage()
 
 /**
@@ -100,8 +101,13 @@ function onMessage(event: MessageEvent): void {
       waiting?.reject(new Error(String(event.data.error)))
   } else if (event.data?.replyBlock === 'unavailable')
     emit('unavailable')
-  else if (event.data?.widget === 'height' && typeof event.data.height === 'number')
-    emit('height', event.data.height)
+  else if (
+    event.data?.widget === 'height'
+    && typeof event.data.height === 'number'
+    && typeof event.data.width === 'number'
+    && typeof event.data.viewport === 'number'
+  )
+    emit('height', event.data.height, { width: event.data.width, height: event.data.viewport })
 }
 onMounted(() => addEventListener('message', onMessage))
 onBeforeUnmount(() => {

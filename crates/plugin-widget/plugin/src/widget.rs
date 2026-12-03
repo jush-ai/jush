@@ -108,15 +108,21 @@ async fn screenshots(
             && frame.height_at(PAGE_WIDTH).is_some()
             && drawn.content_height > drawn.height
         {
+            let grows = match frame.max_height {
+                Some(max) if max < drawn.content_height => {
+                    format!("the frame grows only to its max-height of {max}px, so the rest scrolls inside it")
+                }
+                _ => "the frame grows to hold it once the page loads, which moves the reply below it".to_owned(),
+            };
             rpc.stderr(format!(
-                "{CREATE}: the page's content is {content}px tall at {PAGE_WIDTH}px wide, {over}px more than its frame's {height}px: {what}\n",
+                "{CREATE}: the page's content is {content}px tall at {PAGE_WIDTH}px wide, {over}px more than its frame's {height}px: {grows}; {what}\n",
                 content = drawn.content_height,
                 over = drawn.content_height - drawn.height,
                 height = drawn.height,
-                what = if frame.height.is_some() && frame.aspect_ratio.is_none() {
-                    format!("the frame grows to hold it once the page loads, which moves the reply below it; declare at least {}px", drawn.content_height)
+                what = if frame.height.is_some() {
+                    format!("declare at least {}px", drawn.content_height)
                 } else {
-                    "a frame of an aspect ratio keeps it, so the rest scrolls inside it; size the page by the frame".to_owned()
+                    "size the page by the frame".to_owned()
                 },
             ))
             .await?;
