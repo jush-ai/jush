@@ -264,7 +264,7 @@ export function shownTurns(question: ShownSideQuestion): HeldBlock[] {
     ...block,
     content: [],
     comments: [{
-      id: `${block.id}-quote`, blockId: question.blockId, start: question.start, end: question.end, at: 0,
+      id: `${block.id}-quote`, on: { kind: 'reply', blockId: question.blockId }, start: question.start, end: question.end, at: 0,
       quote: question.quote, ...(question.picture ? { picture: question.picture } : {}), content: question.question,
     }],
   })

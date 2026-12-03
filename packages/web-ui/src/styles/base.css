@@ -2714,8 +2714,9 @@ html[data-theme="light"] .file-pill {
 }
 
 /* A document's image is scaled down to the document's width alone; a tall one makes it longer, as on GitHub.
-   One its `width` and `height` both size keeps its proportions when it is scaled down. */
-.markdown-document img {
+   One its `width` and `height` both size keeps its proportions when it is scaled down. A comment's box
+   standing in the document is none of it, and its pictures keep their own look. */
+.markdown-document img:not([data-remark-place] img) {
   max-width: 100%;
   max-height: none;
   border-radius: 0;
@@ -2728,7 +2729,7 @@ html[data-theme="light"] .file-pill {
    attributes size it, which preflight's `height: auto` would override. Rolling
    back this layer leaves the browser's own rules and the attributes. */
 @layer base {
-  .markdown-document img {
+  .markdown-document img:not([data-remark-place] img) {
     display: revert-layer;
     vertical-align: revert-layer;
     height: revert-layer;

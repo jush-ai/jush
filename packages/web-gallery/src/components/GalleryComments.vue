@@ -8,8 +8,14 @@ import WaitingComments from '@jush-ai/web-ui/agent/comments/WaitingComments.vue'
 import { anchorOfText, pictureAnchor, picturesOf } from '@jush-ai/web-ui/agent/comments/anchors'
 import { inReadingOrder, sentComments as commentsOf, type EditedComments, type ReplyCommenting, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
 import { useMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
+import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
 import { COMMENTED_REPLY_ID, REPLY_PICTURE, REPLY_PICTURE_SOURCE, TWO_COMMENTS, commentedConversation } from '../fixtures/comments'
-import { PROJECT_ROOT } from '../fixtures/project'
+import { GALLERY_DEVICE } from '../fixtures/devices'
+import { galleryConversationFiles } from '../fixtures/message-files'
+import { PROJECT_ROOT, createGalleryProject } from '../fixtures/project'
+import { gallerySessionWork } from '../fixtures/session-work'
+import { galleryFiles, useGalleryWork } from '../fixtures/work'
+import { productWould } from '../product-would'
 import { useTurnFlow, type SentMessage } from '../turn-flow'
 import GalleryComposer from './GalleryComposer.vue'
 
@@ -28,18 +34,42 @@ import GalleryComposer from './GalleryComposer.vue'
  *   opens the same field; the picture is then outlined yellow with the box
  *   under it, and the bubble shows a small copy of it as the quote.
  *
+ * - A Markdown document the windows preview takes comments as the reply does,
+ *   in the same draft and pill: its box stands under its line in the
+ *   document, the pill opens the document to show it, and the bubble names
+ *   the document over its run of comments.
+ *
  * `seed` pins a state: two waiting comments, two sent with a message, the
- * two sent while an edit of their message is open, or a comment on the
- * picture, waiting or sent. Comments stay in the specimen, where the product
- * keeps them in the conversation's draft.
+ * two sent while an edit of their message is open, a comment on the
+ * picture, waiting or sent, or a comment on the reply and one on a document
+ * open in Files, waiting or sent. Comments stay in the specimen, where the
+ * product keeps them in the conversation's draft.
  */
 const props = defineProps<{
-  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent'
+  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent'
 }>()
 
 const flow = useTurnFlow({ id: `comments-${props.seed}`, title: 'Slow uploads', cwd: PROJECT_ROOT, blocks: commentedConversation() })
 const session = flow.state
 const messageFiles = useMessageFiles()
+
+// --- A document's comments: the plan opens in Files, in the conversation's windows.
+
+const onDocument = props.seed === 'document-waiting' || props.seed === 'document-sent'
+/** The plan the agent wrote, which the document seeds comment on. */
+const ROLLOUT = `${PROJECT_ROOT}/docs/rollout.md`
+const DOCUMENT_COMMENT = {
+  quote: 'then 10% of users in week two',
+  text: '10% is too much at once: start at 1%.',
+}
+const project = onDocument ? createGalleryProject() : null
+const work = project ? useGalleryWork(null, { files: galleryFiles(project) }) : null
+/** The windows the document opens in, beside the conversation. */
+const sessionWork = work ? gallerySessionWork(work) : null
+/** The conversation's files: a link, a pill's comment or a bubble's document opens in the windows. */
+const documentFiles = project && work
+  ? galleryConversationFiles(project.source, (target) => work.openIn(fileIntent(target)), () => productWould('Open the Commit in the Change View'))
+  : null
 const waiting = ref<WaitingComment[]>([])
 /**
  * The comments an open edit of the sent message holds, which the product's
@@ -110,6 +140,58 @@ const send = carrying(flow.turn)
 const steer = carrying(flow.steer)
 const queue = carrying(flow.queue)
 
+/**
+ * The rendered plan in the seed's windows, once its preview shows `quote`, as
+ * the file's read takes the fixture's latency.
+ */
+function renderedPlan(quote: string): Promise<HTMLElement> {
+  const seedRoot = document.querySelector<HTMLElement>(`[data-comments-seed="${props.seed}"]`)
+  const find = () => {
+    const article = seedRoot?.querySelector<HTMLElement>('article.markdown-document') ?? null
+    return article?.textContent?.includes(quote) ? article : null
+  }
+  return new Promise((resolve) => {
+    const found = find()
+    if (found || !seedRoot) {
+      if (found)
+        resolve(found)
+      return
+    }
+    const watcher = new MutationObserver(() => {
+      const article = find()
+      if (article) {
+        watcher.disconnect()
+        resolve(article)
+      }
+    })
+    watcher.observe(seedRoot, { childList: true, subtree: true, characterData: true })
+  })
+}
+
+/**
+ * A comment on the reply's first quote and one on the plan's words, as the
+ * conversation reads them: the reply's first.
+ */
+async function documentSeed(reply: HTMLElement): Promise<void> {
+  work?.openIn({ intent: 'file', payload: { path: ROLLOUT } })
+  const plan = await renderedPlan(DOCUMENT_COMMENT.quote)
+  const first = TWO_COMMENTS[0]
+  const onReply = first ? anchorOfText(reply, first.quote) : null
+  const onPlan = anchorOfText(plan, DOCUMENT_COMMENT.quote)
+  if (!first || !onReply || !onPlan)
+    return
+  const anchors = [
+    { id: `${props.seed}-reply`, on: { kind: 'reply' as const, blockId: COMMENTED_REPLY_ID }, ...onReply, at: onReply.start, quote: first.quote, text: first.text },
+    { id: `${props.seed}-plan`, on: { kind: 'file' as const, device: GALLERY_DEVICE, path: ROLLOUT }, ...onPlan, at: onPlan.start, quote: DOCUMENT_COMMENT.quote, text: DOCUMENT_COMMENT.text },
+  ]
+  if (props.seed === 'document-waiting') {
+    waiting.value = anchors.map(({ text, ...anchor }) => ({ ...anchor, content: { text, fileIds: [] } }))
+    return
+  }
+  const comments = anchors.map(({ text, ...anchor }): MessageComment => ({ ...anchor, content: [{ type: 'text', text }] }))
+  flow.turn([{ type: 'text', text: 'Update the plan with these.' }], { text: 'Update the plan with these.', attachments: [] }, comments)
+}
+
 // The seed's comments are found by the words they quote once the reply has rendered.
 onMounted(async () => {
   await nextTick()
@@ -117,6 +199,10 @@ onMounted(async () => {
   const root = document.querySelector<HTMLElement>(`[data-comments-seed="${props.seed}"] [data-reply-text="${COMMENTED_REPLY_ID}"] .markdown-body`)
   if (!root)
     return
+  if (onDocument) {
+    await documentSeed(root)
+    return
+  }
   if (props.seed === 'picture-waiting' || props.seed === 'picture-sent') {
     // Where the reply's first picture stands, as its menu's Comment reads it.
     const picture = picturesOf(root)[0]
@@ -125,7 +211,7 @@ onMounted(async () => {
       return
     const comment = {
       id: `${props.seed}-picture`,
-      blockId: COMMENTED_REPLY_ID,
+      on: { kind: 'reply' as const, blockId: COMMENTED_REPLY_ID },
       ...anchor,
       quote: REPLY_PICTURE.quote,
       picture: REPLY_PICTURE_SOURCE,
@@ -139,7 +225,7 @@ onMounted(async () => {
   }
   const anchors = TWO_COMMENTS.flatMap((each, index) => {
     const anchor = anchorOfText(root, each.quote)
-    return anchor ? [{ id: `${props.seed}-${index}`, blockId: COMMENTED_REPLY_ID, ...anchor, at: anchor.start, quote: each.quote, text: each.text }] : []
+    return anchor ? [{ id: `${props.seed}-${index}`, on: { kind: 'reply' as const, blockId: COMMENTED_REPLY_ID }, ...anchor, at: anchor.start, quote: each.quote, text: each.text }] : []
   })
   if (props.seed === 'waiting') {
     waiting.value = anchors.map(({ text, ...anchor }) => ({ ...anchor, content: { text, fileIds: [] } }))
@@ -160,10 +246,11 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div :data-comments-seed="seed" class="h-full">
+  <div :data-comments-seed="seed" class="flex h-full">
     <ChatSession @show-subagent="() => {}"
       :conversation="session"
-      :files="messageFiles()"
+      :files="documentFiles ?? messageFiles()"
+      :work="sessionWork ?? undefined"
       :commenting="commenting"
       has-provider
       @rename="session.title = $event"

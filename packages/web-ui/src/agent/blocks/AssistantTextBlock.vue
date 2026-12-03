@@ -13,6 +13,7 @@ import { answerActions, answerMenuEntries } from '../answer-actions'
 import { quotedWords, sendEntry, useSendTargets } from '../send-to-conversation'
 import { useReplySelectionTools } from '../reply-selection'
 import { pictureWords, useKeepPicture } from '../comments/pictures'
+import { onReply, type CommentedText } from '../comments/comments'
 import { useSuggestedReplies } from '../suggested-replies'
 import SuggestedReplies from './SuggestedReplies.vue'
 
@@ -57,6 +58,12 @@ const suggested = computed(() => {
   return now && now.blockId === props.blockId ? now : null
 })
 
+/** The reply's rendered text, which its selection's tools act on; none without a block. */
+function commented(): CommentedText | null {
+  const text = root.value?.querySelector<HTMLElement>('.markdown-body')
+  return props.blockId && text ? { on: onReply(props.blockId), text } : null
+}
+
 /**
  * The answer's menu holds what its footer shows at that moment
  * (`answerActions`). Text in the middle of a reply, which has no footer, has no
@@ -68,18 +75,26 @@ const menu: ContextMenuDeclaration = {
   text: true,
   // The page's own tools act on the reply in place and come first; Send to
   // Conversation, which opens a submenu, last.
-  selectionEntries: (selected) => [
-    ...(tools && props.blockId && root.value ? tools.selection({ blockId: props.blockId, root: root.value }, selected, () => props.isStreaming) : []),
-    ...(targets ? [sendEntry(targets, () => quotedWords(selected.text))] : []),
-  ],
-  selectionField: (selected) =>
-    tools && props.blockId && root.value ? tools.field({ blockId: props.blockId, root: root.value }, selected, () => props.isStreaming) : null,
+  selectionEntries: (selected) => {
+    const text = commented()
+    return [
+      ...(tools && text ? tools.selection(text, selected, () => props.isStreaming) : []),
+      ...(targets ? [sendEntry(targets, () => quotedWords(selected.text))] : []),
+    ]
+  },
+  selectionField: (selected) => {
+    const text = commented()
+    return tools && text ? tools.field(text, selected, () => props.isStreaming) : null
+  },
   // A picture takes a comment and a side question as words do, and goes to
   // another conversation as a file.
-  pictureEntries: (image) => [
-    ...(tools && props.blockId && root.value ? tools.picture({ blockId: props.blockId, root: root.value }, image, () => props.isStreaming) : []),
-    ...(targets ? [sendEntry(targets, () => pictureWords(image, keepPicture))] : []),
-  ],
+  pictureEntries: (image) => {
+    const text = commented()
+    return [
+      ...(tools && text ? tools.picture(text, image, () => props.isStreaming) : []),
+      ...(targets ? [sendEntry(targets, () => pictureWords(image, keepPicture))] : []),
+    ]
+  },
 }
 </script>
 

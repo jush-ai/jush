@@ -6,7 +6,7 @@ import { inject, onBeforeUnmount, provide, type InjectionKey } from 'vue'
  * saved to the draft leaves its sending, or a suggested reply's Edit its
  * words: the surface (`ChatSession`) holds it, its composer
  * (`SessionComposer`) takes it while it shows, and the transcript's comments
- * (`ReplyComments`) and suggested replies call it.
+ * (`CommentLayer`) and suggested replies call it.
  */
 export interface ComposerFocus {
   /**

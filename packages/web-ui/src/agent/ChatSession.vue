@@ -8,7 +8,7 @@ import { provideResumeAtRetry } from './resume-at-retry'
 import { provideCredentialKinds, type CredentialKinds } from './credential-kinds'
 import { provideMessageFiles } from '../markdown/message-files'
 import type { ConversationFiles } from '../markdown/types'
-import { computed, nextTick, ref, toRaw, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, toRaw, watch } from 'vue'
 import { useResizeObserver } from '@vueuse/core'
 import { AlarmClock, ArrowRightLeft, ChevronDown, Ellipsis, Menu as MenuLines, MessageCircleQuestionMark, Play, Search, Settings2, Share, TextCursorInput } from '@lucide/vue'
 import type { InstructionEntry, Version } from '@jush-ai/protocol'
@@ -42,7 +42,9 @@ import { provideLiveCalls } from './live-calls'
 import { useCallTerminals, useDockTerminals, type TerminalRecord } from './terminals'
 import { provideCommandRevealer } from './command-reports'
 import { provideOriginRevealer } from './agent-receipts'
-import { provideCommentRevealer, type CommentPlace } from './comments/comments'
+import { provideCommentRevealer, sentByMessages, type CommentPlace, type ShownComment } from './comments/comments'
+import { provideConversationComments } from './comments/document-comments'
+import { highlightFound } from '../ui/found-highlight'
 import { agentLinkWindow, findAgent, provideMessageAgents } from './agent-links'
 import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
 import type { ChatSessionState, PendingSubmissionState } from './types'
@@ -238,7 +240,8 @@ const props = withDefaults(defineProps<{
   resumeAtRetry?: boolean
   /**
    * The comments waiting in the draft and what to do with them, which the
-   * replies take. Absent, they take none.
+   * replies and the documents the windows preview take. Absent, they take
+   * none.
    */
   commenting?: ReplyCommenting
   /**
@@ -730,7 +733,7 @@ provideEditLastMessage(() => {
 const list = ref<{
   isAtBottom: boolean
   scrollToBottom: () => void
-  revealComment: (comment: CommentPlace) => boolean
+  revealComment: (comment: { id: string; blockId: string }) => boolean
   waiting: readonly WaitingSend[]
 }>()
 // Return in an empty composer sends the next waiting message, as its Send does.
@@ -743,11 +746,67 @@ provideSendNextWaiting(() => {
     ? () => emit('interruptPendingSteer', next.id)
     : () => emit('sendQueued', next.id)
 })
+/**
+ * The comments the conversation's messages sent, which the replies and the
+ * documents mark dimmer; none while the page takes no comments.
+ */
+const sentComments = keptComputed<ShownComment[]>(() => props.commenting
+  ? sentByMessages({
+    blocks: props.conversation.history.windows.flatMap((window) => window.blocks),
+    edited: props.commenting.edited ?? null,
+    waiting: [...props.conversation.pendingSteers, ...props.conversation.queue],
+    submitting: props.pendingSubmissions ?? [],
+  })
+  : [])
+/** The comment on a document the pill last asked to show (`ConversationComments.revealing`). */
+const revealingComment = shallowRef<{ comment: CommentPlace } | null>(null)
+// The documents the windows preview take comments as the replies do.
+provideConversationComments(() => props.commenting
+  ? { commenting: props.commenting, sent: sentComments.value, device: props.files?.device ?? null, revealing: revealingComment.value }
+  : null)
+
+const session = ref<HTMLElement | null>(null)
+let revealingDocument: AbortController | null = null
+/**
+ * Opens the document `comment` stands on in the windows, as its link or card
+ * opens it, in Preview, then brings its box into view and marks it once the
+ * document's preview draws it. An attachment the page has not read yet opens
+ * nothing, and a tab already showing it still shows its box.
+ */
+async function revealOnDocument(comment: CommentPlace): Promise<void> {
+  const { on } = comment
+  const files = props.files
+  if (on.kind === 'reply' || !files)
+    return
+  if (on.kind === 'file') {
+    files.open?.({ path: on.path, line: null, ...(on.device === files.device ? {} : { device: on.device }) })
+  } else {
+    const lookup = files.attachment?.(on.id)
+    if (lookup?.state === 'found')
+      files.openAttachment?.(on.id, lookup.attachment)
+  }
+  revealingComment.value = { comment }
+  revealingDocument?.abort()
+  const revealing = new AbortController()
+  revealingDocument = revealing
+  // The window shows the document after the render its opening asks for.
+  await nextTick()
+  if (session.value && !revealing.signal.aborted)
+    highlightFound(session.value, `[data-comment-id="${CSS.escape(comment.id)}"]`, revealing.signal)
+}
+onBeforeUnmount(() => revealingDocument?.abort())
+
 // The comments pill shows each comment's box in turn. A box on a block the
-// list does not hold waits for the host to read the window around it.
+// list does not hold waits for the host to read the window around it; one on
+// a document opens it.
 provideCommentRevealer((comment) => {
-  if (!list.value?.revealComment(comment))
-    emit('reveal', { node: null, blockId: comment.blockId })
+  const { on } = comment
+  if (on.kind !== 'reply') {
+    void revealOnDocument(comment)
+    return
+  }
+  if (!list.value?.revealComment({ id: comment.id, blockId: on.blockId }))
+    emit('reveal', { node: null, blockId: on.blockId })
 })
 /**
  * The button's way to the end: to the latest window when another is shown, then
@@ -900,6 +959,7 @@ watch(
 
 <template>
   <section
+    ref="session"
     class="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface md:rounded-tl-xl"
   >
     <header
@@ -1115,6 +1175,7 @@ watch(
               :share="share ? shareAnswer : undefined"
               :edit-target-id="messageEdit?.kind === 'message' ? messageEdit.request.targetBlockId : undefined"
               :commenting="commenting"
+              :sent-comments="sentComments"
               :asking="shownAsking"
               @edit-submission="(id) => emit('editSubmission', id)"
               @delete-unsent="(id) => emit('deleteUnsent', id)"

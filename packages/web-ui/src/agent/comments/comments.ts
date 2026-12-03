@@ -1,18 +1,19 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { HeldTranscript } from '../../transport/protocol'
 import { z } from 'zod'
-import { messageCommentSchema, type MediaSource, type MessageComment } from '@jush-ai/protocol'
+import { messageCommentSchema, type CommentOn, type MediaSource, type MessageComment } from '@jush-ai/protocol'
 import { ATTACHMENT_MARK } from '../../markdown/user-markdown'
 import type { PasteHost } from '../message-input/copied-message'
 import { contentMessage, type MessageCapsule, type TransferContext } from '../message-editor/capsules'
 
 /**
- * Comments on a reply's words or pictures. A comment is a message beside the
- * composer's, with the place it stands on: the composer's draft holds its own
- * message and the comments waiting with it, each written the same way, its
- * files uploaded the same way, and Send sends them together as one message,
- * the comments before the text. The reply shows the marks of the waiting and
- * the sent ones, a sent one dimmer.
+ * Comments on rendered text: a reply's words or pictures, or a Markdown
+ * document's words in its preview. A comment is a message beside the
+ * composer's, with the place it stands on (`CommentOn`): the composer's draft
+ * holds its own message and the comments waiting with it, each written the
+ * same way, its files uploaded the same way, and Send sends them together as
+ * one message, the comments before the text. The reply or the document shows
+ * the marks of the waiting and the sent ones, a sent one dimmer.
  */
 
 /**
@@ -32,8 +33,36 @@ export const waitingCommentSchema = messageCommentSchema.omit({ content: true })
 })
 export type WaitingComment = z.infer<typeof waitingCommentSchema>
 
-/** Where a comment stands: the reply's words or picture it quotes. */
+/** Where a comment stands: the words or the picture it quotes, and what they are in. */
 export type CommentAnchor = Omit<MessageComment, 'content' | 'id'>
+
+/** Rendered text that takes comments: what it is, and its `.markdown-body`. */
+export interface CommentedText {
+  on: CommentOn
+  text: HTMLElement
+}
+
+/** A comment's place on the reply's text block `blockId`. */
+export function onReply(blockId: string): CommentOn {
+  return { kind: 'reply', blockId }
+}
+
+/** Whether `a` and `b` are the same reply's block or the same document. */
+export function sameOn(a: CommentOn, b: CommentOn): boolean {
+  switch (a.kind) {
+    case 'reply':
+      return b.kind === 'reply' && a.blockId === b.blockId
+    case 'file':
+      return b.kind === 'file' && a.device === b.device && a.path === b.path
+    case 'attachment':
+      return b.kind === 'attachment' && a.id === b.id && a.name === b.name
+  }
+}
+
+/** The reply's block a comment stands on; null for a comment on a document. */
+export function replyOf(on: CommentOn): string | null {
+  return on.kind === 'reply' ? on.blockId : null
+}
 
 /**
  * A comment the transcript marks: one waiting in the draft, or one a message
@@ -108,7 +137,7 @@ export interface EditedComments {
  * replies after it on the conversation's path, which Regenerate or an edit of
  * the message `blockId`, or a switch to another version of the block,
  * replaces. A comment whose reply `history` does not hold is not among them:
- * where its reply stands is not known.
+ * where its reply stands is not known. A comment on a document stays.
  */
 export function commentsReplaced(history: HeldTranscript, comments: readonly CommentPlace[], blockId: string): string[] {
   const place = (id: string): number | null => {
@@ -123,15 +152,16 @@ export function commentsReplaced(history: HeldTranscript, comments: readonly Com
   if (target === null)
     return []
   return comments.flatMap((comment) => {
-    const at = place(comment.blockId)
+    const reply = replyOf(comment.on)
+    const at = reply === null ? null : place(reply)
     return at !== null && at >= target ? [comment.id] : []
   })
 }
 
-/** Where a comment stands: its id, and the reply's block it is on. */
+/** Where a comment stands: its id, and the reply's block or the document it is on. */
 export interface CommentPlace {
   id: string
-  blockId: string
+  on: CommentOn
 }
 
 /** Brings a comment's box into view and marks it (`WaitingComments.vue`). */
@@ -144,7 +174,7 @@ export function provideCommentRevealer(revealer: CommentRevealer): void {
   provide(commentRevealerKey, revealer)
 }
 
-/** The way to show a comment's box; none where no transcript is shown. */
+/** The way to show a comment's box; none where no conversation is shown. */
 export function useCommentRevealer(): CommentRevealer | null {
   return inject(commentRevealerKey, null)
 }
@@ -160,6 +190,34 @@ export function saysSomething(message: DraftMessage): boolean {
  */
 export function sentComments(block: { type: string; comments?: readonly MessageComment[] }): readonly MessageComment[] {
   return block.type === 'user' || block.type === 'steer' ? block.comments ?? [] : []
+}
+
+/**
+ * The comments the conversation's messages sent, those still on their way or
+ * waiting for the agent included, which mark what they stand on dimmer: each
+ * once, as a message the session took is also the page's until the
+ * transcript holds it. An open edit of a sent message shows the comments it
+ * holds in place of those the message sent.
+ */
+export function sentByMessages(messages: {
+  /** The transcript's blocks the page holds. */
+  blocks: readonly { id: string; type: string; comments?: readonly MessageComment[] }[]
+  edited: EditedComments | null
+  /** The messages waiting for the agent: steers and the queue. */
+  waiting: readonly { comments?: readonly MessageComment[] }[]
+  /** The messages on their way, as the page shows them. */
+  submitting: readonly { comments?: readonly ShownComment[] }[]
+}): ShownComment[] {
+  const { blocks, edited, waiting, submitting } = messages
+  const all = [
+    ...blocks.flatMap((block) => (block.id === edited?.blockId ? [] : sentComments(block))).map(shownComment),
+    // Whether the page holds the edited message or not: its boxes stand on
+    // what its comments quote.
+    ...(edited?.comments ?? []).map(shownComment),
+    ...waiting.flatMap((message) => message.comments ?? []).map(shownComment),
+    ...submitting.flatMap((message) => message.comments ?? []),
+  ]
+  return all.filter((comment, index) => all.findIndex((each) => each.id === comment.id) === index)
 }
 
 /**
@@ -180,14 +238,20 @@ export function shownComment({ content, ...comment }: MessageComment): ShownComm
 /**
  * `comments` as one message before a message's own, as the model reads them:
  * each quoted text as a `>` quote, or each quoted picture as its capsule,
- * then the comment's message, a blank line between each. The page's twin of
- * the backend's `comments_content`, by which Copy Message and Send to
- * Conversation take a message's comments, their files as files.
+ * then the comment's message, a blank line between each, and a line that
+ * names the document before a run of comments on one (`documentHeading`).
+ * The page's twin of the backend's `comments_content`, by which Copy Message
+ * and Send to Conversation take a message's comments, their files as files.
  */
 export function commentsMessage(comments: readonly ShownComment[]): { markdown: string; capsules: MessageCapsule[] } {
   const parts: string[] = []
   const capsules: MessageCapsule[] = []
+  let previous: CommentOn | null = null
   for (const comment of comments) {
+    const heading = previous && sameOn(previous, comment.on) ? null : documentHeading(comment.on)
+    if (heading !== null)
+      parts.push(heading)
+    previous = comment.on
     if (comment.picture) {
       const picture = contentMessage([{ type: 'image', source: comment.picture }])
       parts.push(picture.markdown)
@@ -201,6 +265,25 @@ export function commentsMessage(comments: readonly ShownComment[]): { markdown: 
   return { markdown: parts.filter((part) => part !== '').join('\n\n'), capsules }
 }
 
+/**
+ * The line that names the document `on` before the comments on it, the
+ * page's twin of the backend's `CommentOn::heading`: a file as
+ * `` `device:<id>/abs/path`: ``, a Windows path as `device:<id>/C:/Users/…`,
+ * an attachment as `` `plan.md` (attachment a7): ``; null for a reply.
+ */
+export function documentHeading(on: CommentOn): string | null {
+  switch (on.kind) {
+    case 'reply':
+      return null
+    case 'file':
+      return on.path.startsWith('/')
+        ? `\`device:${on.device}${on.path}\`:`
+        : `\`device:${on.device}/${on.path.replaceAll('\\', '/')}\`:`
+    case 'attachment':
+      return `\`${on.name}\` (attachment ${on.id}):`
+  }
+}
+
 /** `text` as a Markdown quote, each line after `> `, an empty one as `>`. */
 function quoted(text: string): string {
   const lines = text.split('\n').map((line) => line.replace(/\r$/, ''))
@@ -212,15 +295,28 @@ function quoted(text: string): string {
 }
 
 /**
- * `comments` in the order the conversation reads: by the place of their reply
- * among `blockIds`, then by where each stands in the block's reading order,
- * words and pictures together (`at`). A picture comes before the words right
- * after it. A comment whose reply the list does not hold goes last, in the
- * order given.
+ * `comments` in the order the conversation reads: the replies' first, by the
+ * place of their reply among `blockIds`, a comment whose reply the list does
+ * not hold after them; then the documents', each document in the order its
+ * first comment has among `comments`. On one reply or document, by where each
+ * stands in its reading order, words and pictures together (`at`); a picture
+ * comes before the words right after it.
  */
 export function inReadingOrder<T extends CommentAnchor>(comments: readonly T[], blockIds: readonly string[]): T[] {
   const place = new Map(blockIds.map((id, index) => [id, index]))
-  const block = (comment: T) => place.get(comment.blockId) ?? blockIds.length
+  const documents: CommentOn[] = []
+  const rank = (comment: T): number => {
+    const reply = replyOf(comment.on)
+    if (reply !== null)
+      return place.get(reply) ?? blockIds.length
+    let at = documents.findIndex((on) => sameOn(on, comment.on))
+    if (at < 0)
+      at = documents.push(comment.on) - 1
+    return blockIds.length + 1 + at
+  }
   const words = (comment: T) => (comment.picture ? 0 : 1)
-  return [...comments].sort((a, b) => block(a) - block(b) || a.at - b.at || words(a) - words(b))
+  return comments
+    .map((comment) => ({ comment, rank: rank(comment) }))
+    .sort((a, b) => a.rank - b.rank || a.comment.at - b.comment.at || words(a.comment) - words(b.comment))
+    .map(({ comment }) => comment)
 }
