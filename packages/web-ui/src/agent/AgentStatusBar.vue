@@ -217,9 +217,15 @@ const forkedSentence = computed(() => around('subagents.forkedFrom', 'agent'))
       </template>
     </div>
     <div class="ml-auto flex min-w-0 items-stretch">
-      <StatusBarSegment v-if="run.profile" class="hidden @min-[28rem]:flex">
+      <StatusBarSegment v-if="run.profile && !run.profileUnavailable" class="hidden @min-[28rem]:flex">
         <Tag>{{ run.profile }}</Tag>
       </StatusBarSegment>
+      <!-- A profile it cannot follow now: it runs on what it last took. -->
+      <Tooltip v-else-if="run.profile" tag="span" class="hidden @min-[28rem]:flex" :content="t('subagents.profileUnavailable')">
+        <StatusBarSegment>
+          <Tag tone="warning">{{ run.profile }}</Tag>
+        </StatusBarSegment>
+      </Tooltip>
       <Tooltip tag="span" class="flex min-w-0" wide>
         <StatusBarSegment class="min-w-0">
           <!--

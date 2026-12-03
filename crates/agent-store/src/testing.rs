@@ -19,7 +19,7 @@ use jush_conversation_lane_protocol::Versions;
 
 use crate::{
     AgentTreeStore, Checkpoint, CheckpointState, CheckpointUpdate, EarlierRows, Kind, NodeClose,
-    NodeRecord, Placement, Reprofile, Rows, RunningCommand, SessionStore, StoreError, StoredCommand, StoredPrefix, StoredSubagent, Switched, SwitchedBefore,
+    NodeRecord, NodeSetup, Placement, Reprofile, Rows, RunningCommand, SessionStore, StoreError, StoredCommand, StoredPrefix, StoredSubagent, Switched, SwitchedBefore,
     media::BlobStore,
     versions::{Sibling, version_rows, versions_of},
 };
@@ -736,11 +736,8 @@ impl AgentTreeStore for MemoryTreeStore {
             let mut stored = self.stored.borrow_mut();
             let node = stored.nodes.get_mut(id).ok_or_else(|| missing(id))?;
             if let Some(reprofile) = reprofile {
-                node.record.profile = Some(reprofile.name);
-                node.record.model = Some(reprofile.model);
-                node.record.instructions = reprofile.instructions;
-                node.record.context_limit = reprofile.context_limit;
-                node.record.can_spawn_subagents = reprofile.can_spawn_subagents;
+                node.record.profile = reprofile.profile;
+                node.record.take_setup(reprofile.setup);
             }
             node.record.closed = None;
             node.record.delivered = false;
@@ -749,6 +746,24 @@ impl AgentTreeStore for MemoryTreeStore {
             if let Some(message) = message {
                 node.state.queue = vec![message];
             }
+            Ok(())
+        })
+    }
+
+    fn set_setup<'a>(
+        &'a self,
+        id: &'a NodeId,
+        setup: &'a NodeSetup,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut stored = self.stored.borrow_mut();
+            // A subagent's alone, as the database's.
+            let node = stored
+                .nodes
+                .get_mut(id)
+                .filter(|node| node.record.parent.is_some() && node.record.side.is_none())
+                .ok_or_else(|| missing(id))?;
+            node.record.take_setup(setup.clone());
             Ok(())
         })
     }

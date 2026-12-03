@@ -211,6 +211,7 @@
     },
     "forkedFrom": "Bifurcado de {agent}",
     "inherited": "Heredado de este chat",
+    "profileUnavailable": "Perfil no disponible. Conserva la última configuración que usó.",
     "fast": "Rápido",
     "stopAgent": "Detener agente",
     "copyId": "Copiar ID del agente",

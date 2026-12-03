@@ -211,6 +211,7 @@
     },
     "forkedFrom": "Abgezweigt von {agent}",
     "inherited": "Von diesem Chat übernommen",
+    "profileUnavailable": "Profil nicht verfügbar. Behält die zuletzt verwendeten Einstellungen.",
     "fast": "Schnell",
     "stopAgent": "Agent stoppen",
     "copyId": "Agent-ID kopieren",

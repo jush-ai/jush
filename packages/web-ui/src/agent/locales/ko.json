@@ -211,6 +211,7 @@
     },
     "forkedFrom": "{agent}에서 포크함",
     "inherited": "이 대화에서 상속됨",
+    "profileUnavailable": "프로필을 사용할 수 없습니다. 마지막으로 사용한 설정을 유지합니다.",
     "fast": "빠름",
     "stopAgent": "에이전트 중지",
     "copyId": "에이전트 ID 복사",

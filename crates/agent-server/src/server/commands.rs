@@ -56,7 +56,7 @@ const ABORT_SUMMARY: &str = "Abort your own running children, each with its whol
 
 const RESUME_SUMMARY: &str = "Reopen one of your archived children with a new message. It keeps its transcript, number and description, and goes on with its profile or the one you name. When it ends, you receive what it wrote since and how it ended.";
 
-const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the root down, each node's children after it: status, profile, execution, seconds since start and since the last event, and description; --all adds the archived children (finished, revivable by their parent).";
+const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the root down, each node's children after it: status, profile, the model and effort its next request runs on, execution, seconds since start and since the last event, and description; --all adds the archived children (finished, revivable by their parent).";
 
 /// The `--profile` option's description, which names no profile: the help
 /// is rendered once per tree, and the profiles change with the user's
@@ -67,7 +67,7 @@ const PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` l
 /// for the reason [`PROFILE_OPTION`]'s does not.
 const RESUME_PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` lists, with when to use each, to go on with. Without it the child goes on with the profile it runs on.";
 
-const SHOW_SUMMARY: &str = "Bounded snapshot of any agent in the tree (root excluded): for a live one, execution state and recent tool titles with durations; for an archived one, how and when it closed, with the reason if it failed. Idle (s), the seconds since its last event, and Execution for (s) tell motion from stall. Omits what it said, tool outputs, file contents, and older turns: its last line is the history read that prints its latest blocks. Several ids show each in order; --json takes one.";
+const SHOW_SUMMARY: &str = "Bounded snapshot of any agent in the tree (root excluded): its profile and the model and effort it runs on; for a live one, execution state and recent tool titles with durations; for an archived one, how and when it closed, with the reason if it failed. Idle (s), the seconds since its last event, and Execution for (s) tell motion from stall. Omits what it said, tool outputs, file contents, and older turns: its last line is the history read that prints its latest blocks. Several ids show each in order; --json takes one.";
 
 /// The input of `jush agent spawn`.
 #[derive(Deserialize, JsonSchema)]

@@ -433,9 +433,18 @@ pub(crate) fn resting(id: NodeId, role: AgentRole) -> AgentEntry {
 }
 
 /// The role of the child `record`, whose round runs on `runs_on`, while the
-/// conversation works at `placement`.
-pub(crate) fn subagent_role(record: &NodeRecord, runs_on: JobModel, placement: Option<&Placement>, on_path: bool) -> AgentRole {
-    AgentRole::Subagent(record.child(runs_on, placement, on_path).expect("a subagent's record names its parent"))
+/// conversation works at `placement`; `profile_unavailable` when it cannot
+/// follow its profile now.
+pub(crate) fn subagent_role(
+    record: &NodeRecord,
+    runs_on: JobModel,
+    placement: Option<&Placement>,
+    on_path: bool,
+    profile_unavailable: bool,
+) -> AgentRole {
+    let mut child = record.child(runs_on, placement, on_path).expect("a subagent's record names its parent");
+    child.profile_unavailable = profile_unavailable;
+    AgentRole::Subagent(child)
 }
 
 /// The role of the side question that asked `of`; its card is the product's.
