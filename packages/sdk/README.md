@@ -218,6 +218,16 @@ for (const listed of core.state.devices) {
 }
 ```
 
+A runner that gets `SIGTERM`, or whose channel ends, leaves the commands it
+runs to the next runner of its device, as when your program or a service
+manager restarts it for an update. They go on meanwhile, and the next
+runner, of the same release or a later one, takes them over and reports
+their output and exit; a command's own `jush` calls wait up to 30 seconds
+for it. Signal the runner's process alone: a service manager that signals
+every process of the service, as systemd does unless the unit says
+`KillMode=process`, stops the commands too. `SIGINT`, as Ctrl-C sends, stops
+the commands with the runner, and so does revoking the device.
+
 ### The language and time zone of the agents' work
 
 Commands run in the time zone and languages of the browser that last

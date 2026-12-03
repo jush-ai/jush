@@ -92,11 +92,21 @@ pub struct Options {
     /// The registration with the system's service manager that this runner
     /// keeps, for an installation an installer made (`crates/runner/src/autostart.rs`).
     pub autostart: Option<crate::autostart::Registration>,
+    /// Cancelled before the stop by a `TERM` that terminates the runner,
+    /// whose jobs go on for the runner that starts next
+    /// (`crates/runner/src/main.rs`).
+    pub terminated: CancellationToken,
 }
 
 /// How a registration ended.
 pub enum Ending {
+    /// The runner was stopped, and its jobs with it.
     Stopped,
+    /// A `TERM` ended a runner that is neither an installation's nor a
+    /// backend's, such as a program's that a service manager restarts for an
+    /// update: its jobs go on for the runner that starts next in the
+    /// installation to take over, as after its channel's end.
+    Terminated,
     /// The backend runs another runner release, which is in place: the
     /// successor starts once this registration has let everything go
     /// (`crates/runner/src/update.rs`).
@@ -133,6 +143,7 @@ pub enum Ending {
 }
 
 pub async fn run(options: Options, stop: CancellationToken) -> io::Result<Ending> {
+    let terminated = options.terminated.clone();
     let state = RunnerState::open(options.directory.clone()).await?;
     let Some(mut lease) = state.try_lock()? else {
         crate::console::line(crate::console::runner_line(
@@ -334,11 +345,18 @@ pub async fn run(options: Options, stop: CancellationToken) -> io::Result<Ending
         outcome = reconnect(&registered, &mut kept) => outcome,
         never = revocation_window(&registered) => match never {},
     };
+    let outcome = match outcome {
+        Ok(Ending::Stopped) if terminated.is_cancelled() => Ok(Ending::Terminated),
+        outcome => outcome,
+    };
     // A runner that updates leaves its jobs to its successor, as one that
-    // hands over to its elevated self does, and one whose channel ended to
-    // the next runner; one that ends otherwise stops them
-    // (`crates/runner/src/connection/kept.rs`).
-    if matches!(outcome, Ok(Ending::Replaced(_) | Ending::Elevated | Ending::ChannelEnded)) {
+    // hands over to its elevated self does, and one whose channel ended or
+    // that was terminated to the next runner; one that ends otherwise stops
+    // them (`crates/runner/src/connection/kept.rs`).
+    if matches!(
+        outcome,
+        Ok(Ending::Replaced(_) | Ending::Elevated | Ending::ChannelEnded | Ending::Terminated)
+    ) {
         kept.leave().await;
     } else {
         kept.close().await;
@@ -365,6 +383,7 @@ pub async fn run(options: Options, stop: CancellationToken) -> io::Result<Ending
         event = "runner.stopped",
         cause = match &outcome {
             Ok(Ending::Stopped) => "stopped",
+            Ok(Ending::Terminated) => "terminated",
             Ok(Ending::Replaced(_)) => "replaced",
             Ok(Ending::Removed(_)) => "removed",
             Ok(Ending::Uninstalled(_)) => "uninstalled",

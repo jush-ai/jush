@@ -23,10 +23,12 @@
 //! - A backend that refuses the runner (the device was revoked or removed) has
 //!   them stopped as a stop does, since nobody will read them again.
 //! - A runner that is stopped, drained or removed stops them. One that
-//!   crashes or updates leaves them running in their shells' processes, and
-//!   the runner that starts next takes them over
-//!   (`crates/runner-shell/src/remote/mod.rs`). A Cloud's stop ends them with
-//!   the Cloud.
+//!   crashes, updates, loses its channel or is terminated leaves them running
+//!   in their shells' processes, and the runner that starts next takes them
+//!   over (`crates/runner-shell/src/remote/mod.rs`). A `TERM` terminates a
+//!   runner that is neither an installation's nor a backend's, such as a
+//!   program's that a service manager restarts, and stops the others
+//!   (`crates/runner/src/main.rs`). A Cloud's stop ends them with the Cloud.
 //!
 //! The hello lists the jobs with the runner's instance, a number each start
 //! draws, so that the backend tells a runner that kept its jobs from one that

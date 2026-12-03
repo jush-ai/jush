@@ -1,6 +1,6 @@
 //! A job's shell in a process of its own, which outlives the runner that
-//! started it: a runner that updates or crashes leaves its jobs running, and
-//! the runner that starts next takes them over.
+//! started it: a runner that updates, crashes or is terminated leaves its jobs
+//! running, and the runner that starts next takes them over.
 //!
 //! ```text
 //! runner                                  shell process (one per job)

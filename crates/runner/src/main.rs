@@ -744,6 +744,13 @@ async fn runner(cli: Cli) -> io::Result<u8> {
         }
         managed.prune().await;
     }
+    // A `TERM` terminates a runner that is neither an installation's nor a
+    // backend's, such as a program's in a container that a service manager
+    // restarts for an update: its jobs go on for the runner that starts next,
+    // as after the end of its channel. Ctrl-C stops them, and so does a `TERM`
+    // to an installation's runner, which its user stops, to one a backend
+    // manages, whose machine ends with it, and to one that `uninstall` runs.
+    let terminates = runner.managed != Some(true) && installed.is_none() && !removing;
     let installation_directory = directory.clone();
     // A Cloud's runner reaches its backend through the socket the machine
     // manager mounted, or the abstract socket its boot names
@@ -762,6 +769,8 @@ async fn runner(cli: Cli) -> io::Result<u8> {
         (Some(_), None) => Backend::through(backend, PathBuf::from(BACKEND_SOCKET)),
         (None, None) => Backend::at(backend),
     };
+    let stop = CancellationToken::new();
+    let terminated = CancellationToken::new();
     let options = Options {
         backend,
         log: log.follower(),
@@ -792,14 +801,17 @@ async fn runner(cli: Cli) -> io::Result<u8> {
         removal,
         removing,
         autostart,
+        terminated: terminated.clone(),
     };
-    let stop = CancellationToken::new();
     let running = registration::run(options, stop.clone());
     tokio::pin!(running);
     let outcome = tokio::select! {
         result = &mut running => result,
         result = signal() => match result {
-            Ok(()) => {
+            Ok(received) => {
+                if received == Signal::Terminate && terminates {
+                    terminated.cancel();
+                }
                 stop.cancel();
                 running.await
             }
@@ -835,9 +847,12 @@ async fn runner(cli: Cli) -> io::Result<u8> {
         // the service manager's, or whose installation another runner
         // holds, or whose state no start can change, or whose backend no
         // longer knows its device or protocol: only a backend's own failure
-        // may pass (`crates/runner/src/autostart.rs`).
+        // may pass (`crates/runner/src/autostart.rs`). A runner that was
+        // terminated or whose channel ended is started again by whoever
+        // ended it.
         Ok(
             Ending::Stopped
+            | Ending::Terminated
             | Ending::Uninstalled(_)
             | Ending::Held
             | Ending::HandedOver
@@ -984,18 +999,30 @@ fn identity(home_dir: String, scratch_root: String) -> io::Result<wire::DeviceId
     })
 }
 
-async fn signal() -> io::Result<()> {
+/// A signal that asks the process to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    /// Ctrl-C.
+    Interrupt,
+    /// What a service manager or a container's runtime sends to stop or
+    /// restart a process.
+    Terminate,
+}
+
+async fn signal() -> io::Result<Signal> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
-        Ok(())
+        Ok(tokio::select! {
+            _ = interrupt.recv() => Signal::Interrupt,
+            _ = terminate.recv() => Signal::Terminate,
+        })
     }
     #[cfg(windows)]
     {
-        tokio::signal::ctrl_c().await
+        tokio::signal::ctrl_c().await.map(|()| Signal::Interrupt)
     }
 }
 

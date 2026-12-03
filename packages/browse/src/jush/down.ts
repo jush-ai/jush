@@ -15,6 +15,7 @@
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { stopGroup } from '../processes'
+import { RUNNER_STOP_SIGNAL } from './runner'
 import { slotPaths } from '../slot'
 import { readState, updateState, type ServerName } from '../state'
 import { Failure, type Tool } from '../tool'
@@ -46,7 +47,7 @@ export async function down(tool: Tool, args: DownArgument[]): Promise<void> {
     if (!group) {
       continue
     }
-    const outcome = await stopGroup(group, GRACE_MS[name])
+    const outcome = await stopGroup(group, GRACE_MS[name], name === 'runner' ? RUNNER_STOP_SIGNAL : 'SIGTERM')
     updateState(tool.slot, (current) => {
       delete current.servers[name]
     })

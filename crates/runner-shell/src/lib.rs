@@ -18,8 +18,8 @@
 //! when it exits (edit tracking).
 //!
 //! Each job has a process of its own, which outlives the runner, so a runner
-//! that updates or crashes leaves it running, and one shell that fails ends
-//! its own job alone:
+//! that updates, crashes or is terminated leaves it running, and one shell
+//! that fails ends its own job alone:
 //!
 //! ```text
 //! Runner process          Job A's shell process   Job B's shell process
