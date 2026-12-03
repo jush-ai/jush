@@ -414,6 +414,15 @@ the ones the app has:
 | `resume()` | Finishes a turn that did not finish |
 | `compact()` | Summarizes the conversation so far, to free its context |
 
+A model request that fails in a way waiting can fix, such as a gateway that
+refuses connections while it restarts, an HTTP 5xx or throttling, is sent
+again until it has spent 3 minutes failing, after random waits below a cap
+that doubles from 1 second to 30. A service still away then fails the turn,
+also one a schedule or another conversation woke: the conversation's
+`status` in `core.state` becomes `error`, its `error` block's `code` says
+why, such as `overloaded`, and `resume()` finishes the turn once the
+service is back.
+
 `send` and `steer` take an id after the input. Give one when you may send
 the same message again, such as after a lost answer: while the conversation
 holds input under an id, queued, waiting or in its history, anything sent
