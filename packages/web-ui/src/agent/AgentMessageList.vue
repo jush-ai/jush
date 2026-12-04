@@ -685,16 +685,18 @@ function tellShownNow(): void {
     return
   }
   // At the end of a window that holds the transcript from its start the
-  // reader needs nothing but the latest. A window that does not reach the
-  // start is held around the block in view even at its end, or the page read
-  // before it, which the reader's few folded rows ask for, would be let go as
-  // it arrives and read again.
+  // reader follows the latest. A window that does not reach the start is held
+  // around the block in view even at its end. Either way the host holds what
+  // the view's reach covers, from the last block when it follows the latest:
+  // else a transcript that folds into few rows lets go of the page it just
+  // read before, which the view asks for again, and again.
   const whole = props.atEnd && props.atStart && isAtBottom.value
   const shown = whole ? null : blockInView()
   if (shown === undefined) {
     return
   }
-  const within = shown === null ? 0 : blocksWithinReach(shown)
+  const from = shown ?? props.blocks.at(-1)?.id
+  const within = from === undefined ? 0 : blocksWithinReach(from)
   if (shown === toldShown && within === toldWithin) {
     return
   }
@@ -703,7 +705,9 @@ function tellShownNow(): void {
   emit('shown', shown, within)
 }
 const tellShown = useDebounceFn(tellShownNow, SHOWN_SETTLE_MS)
-watch(scrollOffset, () => {
+// The reach changes as the reader scrolls, and as blocks arrive while the view
+// stays put: steps that fold into a row already shown move nothing.
+watch([scrollOffset, () => props.blocks.length], () => {
   void tellShown()
 })
 
@@ -719,10 +723,11 @@ function blockInView(): string | undefined {
 }
 
 /**
- * How many held blocks lie between the block `anchor`, in view, and the
- * farthest block that a row within the reach of the view holds, on either
- * side: what the host holds beyond, so that a transcript that folds into few
- * rows is not let go of within the reach the list asks pages for.
+ * How many held blocks lie between the block `anchor`, in view, or the last
+ * one while the view follows the latest, and the farthest block that a row
+ * within the reach of the view holds, on either side: what the host holds
+ * beyond, so that a transcript that folds into few rows is not let go of
+ * within the reach the list asks pages for.
  */
 function blocksWithinReach(anchor: string): number {
   const near = rowsNear(PREFETCH_SCREENS * viewportHeight.value)
