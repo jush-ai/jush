@@ -46,8 +46,11 @@ use super::columns::{json, to_json};
 use super::contents::{self, Hash, LEVEL};
 
 /// The format of the blocks records hold (`blocks.body: transcript block
-/// format 20` in the schema). A release reads each format it knows:
+/// format 21` in the schema). A release reads each format it knows:
 ///
+/// - format 20 is format 21 whose comments each name the reply's block they
+///   stand on as `blockId`, where format 21 names what they stand on as `on`
+///   ([`comments_placed`]);
 /// - format 19 is format 20 that calls a device a host: in an agent message's
 ///   event, in a move's refusal code, in an error's code, in a reply picture's
 ///   failure and in a file reference's address ([`devices_named`]);
@@ -58,7 +61,7 @@ use super::contents::{self, Hash, LEVEL};
 ///   ([`entries_owned`]);
 /// - format 16 is format 17 without the times a block's parts started and
 ///   ended, which read as null ([`times_unkept`]).
-pub(crate) const FORMAT: i64 = 20;
+pub(crate) const FORMAT: i64 = 21;
 
 /// A value of at least this many bytes is a content. A shorter one costs
 /// less inline than its marker and the lookup of its bytes.
@@ -395,6 +398,9 @@ impl<'c> Codec<'c> {
         if stored.format <= 19 {
             devices_named(&mut value);
         }
+        if stored.format <= 20 {
+            comments_placed(&mut value);
+        }
         Ok(value)
     }
 
@@ -495,6 +501,21 @@ fn references_named(value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(references_named),
         _ => {}
+    }
+}
+
+/// A block of format 20 as format 21 reads it: each comment of a `user` or
+/// `steer` block stands on the reply's block it named.
+fn comments_placed(block: &mut Value) {
+    let Some(Value::Array(comments)) = block.get_mut("comments") else {
+        return;
+    };
+    for comment in comments {
+        if let Value::Object(fields) = comment
+            && let Some(block_id) = fields.remove("blockId")
+        {
+            fields.insert("on".to_owned(), serde_json::json!({ "kind": "reply", "blockId": block_id }));
+        }
     }
 }
 

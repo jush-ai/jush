@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FileView, PaneReading, treeLayout, usePage, usePaneReady, type TabUpdate } from '@jush-ai/plugin-sdk'
+import { FileView, PaneReading, provideCommentedDocument, treeLayout, usePage, usePaneReady, type TabUpdate } from '@jush-ai/plugin-sdk'
 import { locateFolder, searchShown, shownPath, showDirectory, showFile, showMode, treeShown, type FileData } from './data'
 
 /**
@@ -10,7 +10,8 @@ import { locateFolder, searchShown, shownPath, showDirectory, showFile, showMode
  * goes to is found in the tree, each a step of the web browser's history,
  * which the view's Back and Forward take while they stay in the
  * conversation's work. Until the conversation's working directory is known,
- * which its opening brings, the pane says it reads.
+ * which its opening brings, the pane says it reads. A Markdown file's
+ * preview takes comments on its words.
  */
 const props = defineProps<{
   conversation: string
@@ -22,6 +23,7 @@ const emit = defineEmits<{ update: [data: FileData, how?: TabUpdate] }>()
 
 const page = usePage()
 const files = page.files(props.conversation)
+provideCommentedDocument(() => ({ kind: 'file' }))
 const tree = computed(() => files.tree)
 usePaneReady(() => tree.value !== null)
 

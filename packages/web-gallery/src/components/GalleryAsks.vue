@@ -364,7 +364,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div ref="root" :data-asks-seed="seed" class="h-full">
+  <div ref="root" :data-asks-seed="seed" class="flex h-full">
     <ChatSession @show-subagent="() => {}"
       :conversation="session"
       :files="messageFiles()"

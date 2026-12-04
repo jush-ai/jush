@@ -103,6 +103,23 @@ export function anchorOfText(root: HTMLElement, text: string): TextAnchor | null
 }
 
 /**
+ * The anchor of the place `text` stands in `root`'s own text nearest to
+ * `near`, its offset there before the text changed; null when the text no
+ * longer holds it. A comment's words found so after the text above them
+ * changed, as a document the agent edited, keep their mark, as Hypothesis
+ * finds a note's quote again in a page that changed.
+ */
+export function anchorNear(root: HTMLElement, text: string, near: number): TextAnchor | null {
+  const whole = textNodes(root).map((node) => node.data).join('')
+  let best: number | null = null
+  for (let at = whole.indexOf(text); at >= 0; at = whole.indexOf(text, at + 1)) {
+    if (best === null || Math.abs(at - near) < Math.abs(best - near))
+      best = at
+  }
+  return best === null ? null : { start: best, end: best + text.length }
+}
+
+/**
  * `range` as it stands: the same words, still where they were.
  *
  * A list's rows are moved in the page as a whole, as a window opening beside

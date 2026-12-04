@@ -150,7 +150,7 @@ export const README_SCENES: Record<string, ReadmeScene> = {
       const text = await shown<HTMLElement>(c, `[data-reply-text="${reply}"] .markdown-body`)
       const commentAt = anchorOfText(text, COMMENT.quote)!
       const askAt = anchorOfText(text, ASK.quote)!
-      const comment = { id: 'comment-1', blockId: reply, ...commentAt, at: commentAt.start, quote: COMMENT.quote }
+      const comment = { id: 'comment-1', on: { kind: 'reply' as const, blockId: reply }, ...commentAt, at: commentAt.start, quote: COMMENT.quote }
       // The user comments on words of the reply on the computer, then asks of
       // others; the side question runs and answers on its own.
       await c.wait(250)

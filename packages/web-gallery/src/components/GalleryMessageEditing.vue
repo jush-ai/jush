@@ -118,8 +118,8 @@ function userBlock(id: string, content: UserContentBlock[], comments: MessageCom
 /** Two comments on the words of `reply`, as the message an edit opens sent them with its text. */
 function testComments(reply: string): MessageComment[] {
   return [
-    { id: `${reply}-c2`, blockId: reply, start: 0, end: 15, at: 0, quote: 'The test checks', content: [{ type: 'text', text: 'Name the test after the request it checks.' }] },
-    { id: `${reply}-c1`, blockId: reply, start: 16, end: 49, at: 16, quote: 'the request received by the model', content: [{ type: 'text', text: 'Check the system prompt too.' }] },
+    { id: `${reply}-c2`, on: { kind: 'reply', blockId: reply }, start: 0, end: 15, at: 0, quote: 'The test checks', content: [{ type: 'text', text: 'Name the test after the request it checks.' }] },
+    { id: `${reply}-c1`, on: { kind: 'reply', blockId: reply }, start: 16, end: 49, at: 16, quote: 'the request received by the model', content: [{ type: 'text', text: 'Check the system prompt too.' }] },
   ]
 }
 

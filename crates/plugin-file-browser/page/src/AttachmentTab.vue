@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { AttachmentView } from '@jush-ai/plugin-sdk'
+import { AttachmentView, provideCommentedDocument } from '@jush-ai/plugin-sdk'
 import type { AttachmentData } from './attachment'
 
-/** An attachment's tab: its stored copy, previewed as the File view previews a file. */
-defineProps<{
+/**
+ * An attachment's tab: its stored copy, previewed as the File view previews a
+ * file, a Markdown file's words taking comments.
+ */
+const props = defineProps<{
   conversation: string
   tabId: string
   data: AttachmentData
   shown: boolean
 }>()
+provideCommentedDocument(() => ({ kind: 'attachment', id: props.data.id, name: props.data.name }))
 </script>
 
 <template>

@@ -50,9 +50,10 @@ import { useMediaViewer } from '../files/media-viewer'
 import { versionPlaces, type VersionChoice } from './versions'
 import type { HeldBlock } from '@jush-ai/conversation-client'
 import type { StepsNotSharedRow } from './pending-steers'
-import ReplyComments from './comments/ReplyComments.vue'
+import CommentLayer from './comments/CommentLayer.vue'
 import DrawnSelection from '../ui/DrawnSelection.vue'
-import { sentComments, shownComment, type CommentPlace, type ReplyCommenting, type ShownComment } from './comments/comments'
+import type { CommentOn } from '@jush-ai/protocol'
+import { replyOf, type ReplyCommenting, type ShownComment } from './comments/comments'
 import type { ReplyAsking } from './comments/asks'
 import { provideReplySelectionTools } from './reply-selection'
 
@@ -168,10 +169,12 @@ const props = withDefaults(defineProps<{
   /**
    * The comments waiting in the conversation's draft and what to do with them.
    * The replies take comments and show the marks of these and of the ones its
-   * messages sent. Absent, as on a share's page or in a subagent's window, the
-   * replies take none and show no mark.
+   * messages sent (`sentComments`). Absent, as on a share's page or in a
+   * subagent's window, the replies take none and show no mark.
    */
   commenting?: ReplyCommenting
+  /** The comments the conversation's messages sent, which mark their replies dimmer. */
+  sentComments?: readonly ShownComment[]
   /**
    * The transcript's side questions and what to do with them. The replies take
    * questions and show each one's words, card and fold. Absent, they take none.
@@ -234,26 +237,13 @@ const { states: forkStates, run: forkMessage } = useMessageForks(() => props.for
 
 /** Where the rows stand, which the comments' marks are drawn over. */
 const rowsRoot = ref<HTMLElement | null>(null)
-const comments = ref<InstanceType<typeof ReplyComments>>()
-/**
- * The comments the messages sent, those still on their way or waiting for the
- * agent included, which mark their replies dimmer: each once, as a message
- * the session took is also the page's until the transcript holds it.
- */
-const sent = keptComputed<ShownComment[]>(() => {
-  // An open edit of a sent message shows the comments it holds in place of
-  // those the message sent.
-  const edited = props.commenting?.edited ?? null
-  const all = [
-    ...props.blocks.flatMap((block) => (block.id === edited?.blockId ? [] : sentComments(block))).map(shownComment),
-    // Whether the window holds the edited message or not: its boxes stand on
-    // the replies its comments quote.
-    ...(edited?.comments ?? []).map(shownComment),
-    ...[...props.pendingSteers, ...props.queue].flatMap((message) => message.comments ?? []).map(shownComment),
-    ...(props.pendingSubmissions ?? []).flatMap((message) => message.comments ?? []),
-  ]
-  return all.filter((comment, index) => all.findIndex((each) => each.id === comment.id) === index)
-})
+const comments = ref<InstanceType<typeof CommentLayer>>()
+/** The rendered text of the reply a comment stands on, while the list draws its row. */
+function replyText(on: CommentOn): HTMLElement | null {
+  const reply = replyOf(on)
+  return reply === null ? null : rowsRoot.value?.querySelector<HTMLElement>(`[data-reply-text="${CSS.escape(reply)}"] .markdown-body`) ?? null
+}
+const onReplies = (on: CommentOn): boolean => on.kind === 'reply'
 // A reply's selection offers Comment while the list takes comments.
 provideReplySelectionTools({
   selection: (reply, selected, streaming) => comments.value?.selectionTools(reply, selected, streaming) ?? [],
@@ -520,11 +510,17 @@ function revealAndMark(id: string): boolean {
   return true
 }
 
+/** A comment on the reply's text block `blockId`, which the pill shows. */
+interface ReplyComment {
+  id: string
+  blockId: string
+}
+
 /**
  * The comment the pill asked for whose block the list did not hold, which the
  * host reads in (`revealBlockId`); it is marked in place of the block.
  */
-let awaitedComment: CommentPlace | null = null
+let awaitedComment: ReplyComment | null = null
 
 /**
  * Brings the comment's box into view and marks it: the list places the box,
@@ -532,7 +528,7 @@ let awaitedComment: CommentPlace | null = null
  * Returns false when the list does not hold the block, which the host reads
  * in.
  */
-function revealComment(comment: CommentPlace): boolean {
+function revealComment(comment: ReplyComment): boolean {
   const scroller = scrollContainer.value
   const target = scroller && props.blocks.some((block) => block.id === comment.blockId) ? runs.reveal(comment.blockId) : null
   if (!scroller || !target) {
@@ -832,7 +828,17 @@ defineExpose({
       >
         <div ref="rowsRoot" class="relative w-full" :style="{ height: `${totalSize - rowsShift}px` }">
           <DrawnSelection :root="rowsRoot" />
-          <ReplyComments v-if="commenting" ref="comments" :root="rowsRoot" :commenting="commenting" :sent="sent" :asking="asking" :hold-for-reader="holdForReader" />
+          <CommentLayer
+            v-if="commenting"
+            ref="comments"
+            :root="rowsRoot"
+            :draws="onReplies"
+            :text-of="replyText"
+            :commenting="commenting"
+            :sent="sentComments ?? []"
+            :asking="asking"
+            :hold-for-reader="holdForReader"
+          />
           <!--
             The rows slide to their places (`moveRows`): the clip keeps a sliding
             row from enlarging the scrollable height, which would scroll the list.

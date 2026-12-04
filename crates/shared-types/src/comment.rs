@@ -1,30 +1,64 @@
-//! A comment on a reply's words or on a picture in it: what the user selected
-//! in a text block of the agent's reply and what they wrote about it, waiting
-//! in the conversation's draft and then sent with a message.
+//! A comment on rendered text: what the user selected in a text block of the
+//! agent's reply, or in a Markdown document's preview, and what they wrote
+//! about it, waiting in the conversation's draft and then sent with a
+//! message.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockId, MAX_SAFE_INTEGER, MediaSource, UserContentBlock, is_blank};
+use crate::{BlockId, DeviceId, MAX_SAFE_INTEGER, MediaSource, UserContentBlock, is_blank};
+
+/// What a comment stands on: rendered text the page shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(context(()))]
+pub enum CommentOn {
+    /// A text block of the agent's reply.
+    Reply {
+        #[garde(skip)]
+        block_id: BlockId,
+    },
+    /// A file of a device, by its absolute path, as Files or another
+    /// device's tab previews it.
+    File {
+        #[garde(skip)]
+        device: DeviceId,
+        #[garde(length(min = 1))]
+        path: String,
+    },
+    /// An attachment of the conversation, by its number such as `a7`, and
+    /// its file's name, previewed from its stored copy.
+    Attachment {
+        #[garde(length(min = 1, max = 64))]
+        id: String,
+        #[garde(length(min = 1))]
+        name: String,
+    },
+}
 
 /// One comment, whose content is a message's, as each stage of a message
 /// holds its content: the transcript's and the queue's [`MessageComment`],
 /// the frame's that sends it, and the draft's that waits.
 ///
-/// `block_id`, `start` and `end` say where its marks stand: the reply's text
-/// block and the selection's character offsets in the block's text as the
+/// `on`, `start` and `end` say where its marks stand: the reply's text block
+/// or the document, and the selection's character offsets in its text as the
 /// page renders it. `quote` is the text it quotes, which the model reads and
-/// the message's bubble shows whatever became of the block.
+/// the message's bubble shows whatever became of the text.
 ///
 /// A comment on a picture has `picture`, the picture it quotes: `start` is the
 /// picture's place among the block's pictures as the page renders them, from 0,
 /// `end` the next place, and `quote` the picture's alt text or name, which a
 /// reader without the picture reads.
 ///
-/// `at` is where the comment stands in the block's reading order, text and
-/// pictures together: a comment on words its `start`, a comment on a
+/// `at` is where the comment stands in the reading order of what it is on,
+/// text and pictures together: a comment on words its `start`, a comment on a
 /// picture the offset in the block's rendered text where the picture stands.
-/// The comments of one block go in the order of `at`.
+/// The comments on one place go in the order of `at`.
 ///
 /// `content` is what was written about it, text and files as a message's:
 /// something, a word or a file.
@@ -40,8 +74,8 @@ pub struct Comment<Stage: CommentStage> {
     /// The page's id for the comment, unique in its draft.
     #[garde(length(min = 1, max = 64))]
     pub id: String,
-    #[garde(skip)]
-    pub block_id: BlockId,
+    #[garde(dive)]
+    pub on: CommentOn,
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub start: u64,
     #[garde(range(max = MAX_SAFE_INTEGER), custom(after_start(&self.start)))]
@@ -65,7 +99,7 @@ impl<Stage: CommentStage> Comment<Stage> {
     pub fn with_content<Next: CommentStage>(self, content: Next::Content) -> Comment<Next> {
         Comment {
             id: self.id,
-            block_id: self.block_id,
+            on: self.on,
             start: self.start,
             end: self.end,
             at: self.at,
@@ -153,10 +187,18 @@ fn says_something<Stage: CommentStage>(content: &Stage::Content, _: &()) -> gard
 /// each quoted text as a Markdown quote, or each quoted picture as an image
 /// the message carries, with the comment's content after it, its text joined
 /// to the text around it by a blank line; none for a message without
-/// comments.
+/// comments. A run of comments on one document follows a line that names it
+/// ([`CommentOn::heading`]); a comment on a reply names nothing.
 pub fn comments_content(comments: &[MessageComment]) -> Vec<UserContentBlock> {
     let mut content = Vec::new();
+    let mut previous: Option<&CommentOn> = None;
     for comment in comments {
+        if previous != Some(&comment.on)
+            && let Some(heading) = comment.on.heading()
+        {
+            push_text(&mut content, &heading);
+        }
+        previous = Some(&comment.on);
         match &comment.picture {
             None => push_text(&mut content, &markdown_quote(&comment.quote)),
             Some(source) => content.push(UserContentBlock::Image { source: source.clone() }),
@@ -169,6 +211,30 @@ pub fn comments_content(comments: &[MessageComment]) -> Vec<UserContentBlock> {
         }
     }
     content
+}
+
+impl CommentOn {
+    /// The line that names a document before the comments on it, as the model
+    /// reads it: a file as a link to a device's file names it,
+    /// `` `device:<id>/abs/path`: ``, its device named even when it is the
+    /// conversation's, which a move changes and a transcript does not record,
+    /// and a Windows path after a slash with forward slashes, as a `file:`
+    /// URL writes it: `device:<id>/C:/Users/alex/plan.md`; an attachment by
+    /// its name and number, `` `plan.md` (attachment a7): ``. None for a reply,
+    /// which the model wrote and knows.
+    pub fn heading(&self) -> Option<String> {
+        match self {
+            Self::Reply { .. } => None,
+            Self::File { device, path } => {
+                if path.starts_with('/') {
+                    Some(format!("`device:{device}{path}`:"))
+                } else {
+                    Some(format!("`device:{device}/{}`:", path.replace('\\', "/")))
+                }
+            }
+            Self::Attachment { id, name } => Some(format!("`{name}` (attachment {id}):")),
+        }
+    }
 }
 
 /// Puts `text` after the content's last text, a blank line between them, or

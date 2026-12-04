@@ -3861,6 +3861,16 @@ onBeforeUnmount(() => {
           <GalleryComments seed="picture-sent" />
         </div>
       </GallerySection>
+      <GallerySection title="Comments on a Document" note="A Markdown file in Files, its Preview, takes comments as a reply does: select its words, write a comment in the same field and press Return. The words are marked yellow and the box stands under the line they end on, in the document, with Edit and Delete. A comment on the reply and one on docs/rollout.md wait together, and the pill counts both: a click steps through the reply's first, then the document's, opening the document in Files when it is not shown. Source takes no comment, nor does a document too large to render, nor a phone. A file of another device and an attachment's copy take them the same way.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryComments seed="document-waiting" />
+        </div>
+      </GallerySection>
+      <GallerySection title="Sent Comments on a Document" note="The two comments sent with a message: the bubble shows the reply's comment as before, then the document's name as a file link over the comments on it, once for a run of them, which opens the document; the model reads a line naming the file, as device:&lt;id&gt;/path, before them. The document keeps its comment's mark and box, dimmer, while it still holds the words they quote.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryComments seed="document-sent" />
+        </div>
+      </GallerySection>
       <GallerySection title="Ask" note="A side question on a reply's words, live from scratch: select words of the reply, write a question in the field under them and choose Ask. The words turn purple with a purple underline, and a card opens under the line they end on, on the page's background, its border the line color: a purple question mark, the title in secondary text, Ask until the small model's title arrives, and two ghost icon buttons, ↗ Open Full Conversation and a chevron that folds it; then the question in bold and one status line while the answer is made, the step it runs, and the short answer. The conversation's own agent never learns of it. The answers are scripted.">
         <div class="h-[40rem] overflow-hidden rounded-xl border border-line">
           <GalleryAsks seed="live" />

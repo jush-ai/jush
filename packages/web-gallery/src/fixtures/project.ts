@@ -162,6 +162,16 @@ describe('session cookie', () => {
 })
 `
 
+/** The plan a conversation's agent wrote, whose words the comments specimens comment on. */
+const rolloutPlan = `# Rollout
+
+The new upload path ships behind a flag. Internal accounts get it first, then 10% of users in week two, and everyone after the error rate holds under 0.1% for three days.
+
+## Rollback
+
+Turning the flag off sends every upload back to the old path within a minute. Uploads already under way finish on the path they started on.
+`
+
 const readme = `---
 title: jush
 tags: [agents, cloud]
@@ -408,6 +418,7 @@ function tree(): MemoryDirectory {
         'sessions-and-targets.md', 'storage.md', 'web-application.md',
       ])),
       guides: dir(files('docs/guides', ['getting-started.md', 'deploying.md'])),
+      'rollout.md': textFile(rolloutPlan, at),
       'guide.pdf': assetFile('/fixtures/preview/guide.pdf', 734, at),
     }),
     packages: dir({

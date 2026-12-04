@@ -26,6 +26,8 @@ import { hasAnswered } from './file-cache'
 import { useShowing } from './showing'
 import { useTextStart } from './text-start'
 import type { FileBrowserSource } from './types'
+import { sameOn } from '../agent/comments/comments'
+import { useConversationComments, useDocumentOn } from '../agent/comments/document-comments'
 
 /**
  * One file of a source as the File view shows it, under the bar that says what
@@ -108,6 +110,16 @@ const mode = computed<'preview' | 'source'>({
     emit('update:mode', choice)
   },
 })
+
+// The pill showing a comment on this document shows it in Preview, which alone
+// draws the comment's box.
+const conversationComments = useConversationComments()
+const documentOn = useDocumentOn()
+watch(() => conversationComments()?.revealing, (revealing) => {
+  const on = revealing && props.path !== null ? documentOn(props.path) : null
+  if (revealing && on && sameOn(on, revealing.comment.on) && mode.value === 'source')
+    mode.value = 'preview'
+}, { immediate: true })
 
 const kind = computed(() => props.path === null ? 'text' : previewKind(props.path))
 /** The file's contents, when they show it as a page: an HTML file's, where the source shows pages. */

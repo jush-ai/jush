@@ -63,7 +63,7 @@ const table = [
 /** A comment on a reply's picture, its words under the picture. */
 const pictureComment: ShownComment = shownComment({
   id: 'lengths-picture-comment',
-  blockId: 'lengths-reply',
+  on: { kind: 'reply', blockId: 'lengths-reply' },
   start: 0,
   end: 1,
   at: 0,

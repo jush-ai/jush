@@ -654,7 +654,7 @@ fn lost() -> ReportEvent {
 fn comment_on(reply: &str, id: &str, text: &str) -> jush_shared_types::MessageComment {
     jush_shared_types::MessageComment {
         id: id.to_owned(),
-        block_id: BlockId::try_from(reply).unwrap(),
+        on: jush_shared_types::CommentOn::Reply { block_id: BlockId::try_from(reply).unwrap() },
         start: 0,
         end: 8,
         at: 0,

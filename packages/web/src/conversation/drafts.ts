@@ -146,7 +146,7 @@ export type SavedFile = z.infer<typeof fileSchema>
  * record's shape, whose upgrade turns the previous release's records into
  * the new one.
  */
-const DRAFTS_VERSION = 8
+const DRAFTS_VERSION = 9
 
 /** A message on its way as release 0.1.21 stored it: one per conversation, or none. */
 const pendingSendV1Schema = z.looseObject({
@@ -287,6 +287,43 @@ function draftV7ToV8(value: unknown): unknown {
   }
 }
 
+/** A comment as version 8 stored it, which named the reply's block it stood on. */
+const commentV8Schema = z.looseObject({ blockId: z.string() })
+
+/** The comment `value` of version 8 as version 9: it stands on the reply's block it named. */
+function commentV8ToV9(value: unknown): unknown {
+  const old = commentV8Schema.safeParse(value)
+  if (!old.success || 'on' in old.data) {
+    return value
+  }
+  const { blockId, ...rest } = old.data
+  return { ...rest, on: { kind: 'reply', blockId } }
+}
+
+/**
+ * The record `value` of version 8 as version 9: each comment, waiting in the
+ * draft, carried by a message on its way, or kept by an edit in progress,
+ * names what it stands on as `on`, where it named the reply's block.
+ */
+function draftV8ToV9(value: unknown): unknown {
+  const old = draftV6Schema.safeParse(value)
+  if (!old.success) {
+    return value
+  }
+  const record = old.data
+  const request = record.messageEdit?.request
+  return {
+    ...record,
+    ...(record.comments ? { comments: record.comments.map(commentV8ToV9) } : {}),
+    ...(record.pendingSends
+      ? { pendingSends: record.pendingSends.map((pending) => pending.comments ? { ...pending, comments: pending.comments.map(commentV8ToV9) } : pending) }
+      : {}),
+    ...(record.messageEdit && request?.comments
+      ? { messageEdit: { ...record.messageEdit, request: { ...request, comments: request.comments.map(commentV8ToV9) } } }
+      : {}),
+  }
+}
+
 /** A message's file as the record stores a composer's. */
 function storedFile(file: z.infer<typeof draftFileSchema>): z.infer<typeof fileSchema> | z.infer<typeof remoteSchema> {
   const id = crypto.randomUUID()
@@ -352,6 +389,8 @@ function draftV5ToV6(value: unknown): unknown {
  *   files, before a comment held files.
  * - One of version 7 names the device of each file on one `device`, which it
  *   called `host`.
+ * - One of version 8 gives each comment what it stands on as `on`, which
+ *   named the reply's block as `blockId`.
  *
  * A record of another shape stays as it was, and its read drops it.
  */
@@ -405,6 +444,9 @@ function upgradeDrafts(request: IDBOpenDBRequest, oldVersion: number): void {
     }
     if (oldVersion < 8) {
       value = draftV7ToV8(value)
+    }
+    if (oldVersion < 9) {
+      value = draftV8ToV9(value)
     }
     if (value !== cursor.value) {
       cursor.update(value)
@@ -607,17 +649,20 @@ const lastWordsSchema = z.object({
 export type LastWords = z.infer<typeof lastWordsSchema>
 
 /**
- * What a page of version 6 left as it closed, as version 7 reads it: each
- * comment of a message on its way holds its words as a message.
+ * What an earlier page left as it closed, as this one reads it: each comment
+ * of a message on its way holds its words as a message (version 7) and names
+ * what it stands on (version 9).
  */
-function lastWordsV6ToV7(value: unknown): unknown {
+function lastWordsUpgraded(value: unknown): unknown {
   const old = z.looseObject({ pendingSends: z.array(z.looseObject({ comments: z.array(z.unknown()).optional() })) }).safeParse(value)
   if (!old.success) {
     return value
   }
   return {
     ...old.data,
-    pendingSends: old.data.pendingSends.map((pending) => pending.comments ? { ...pending, comments: pending.comments.map(commentV6ToV7) } : pending),
+    pendingSends: old.data.pendingSends.map((pending) => pending.comments
+      ? { ...pending, comments: pending.comments.map((comment) => commentV8ToV9(commentV6ToV7(comment))) }
+      : pending),
   }
 }
 
@@ -643,7 +688,7 @@ export function takeLastWords(userId: string, conversationId: string): LastWords
   try {
     const kept = localStorage.getItem(key)
     localStorage.removeItem(key)
-    return kept === null ? null : lastWordsSchema.parse(lastWordsV6ToV7(JSON.parse(kept)))
+    return kept === null ? null : lastWordsSchema.parse(lastWordsUpgraded(JSON.parse(kept)))
   } catch {
     // Unreadable storage, or an entry that is not ours: the IndexedDB record
     // stands, as it would had the page left nothing here.

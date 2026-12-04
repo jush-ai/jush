@@ -9,7 +9,8 @@ import { useCopy } from '../../composables/useCopy'
 import { vContextMenu, type ContextMenuDeclaration } from '../../ui/context-menu'
 import { sendEntry, textWords, useSendTargets } from '../send-to-conversation'
 import { contentCopy, messageClipboard, type CopiedMessage } from '../message-input/copied-message'
-import { commentsMessage, type ShownComment } from '../comments/comments'
+import { commentsMessage, sameOn, type ShownComment } from '../comments/comments'
+import CommentDocumentLink from '../comments/CommentDocumentLink.vue'
 import { messageSchema } from '../message-editor/extensions'
 import { useMessageClipboard } from '../message-editor/message-clipboard'
 import { parseTypedMarkdown } from '../../markdown/user-markdown'
@@ -140,6 +141,18 @@ function copySource(): CopySource {
   }
   const schema = messageSchema()
   return clipboard.item(clipboard.forms(schema, withComments().content))
+}
+
+/**
+ * Whether the comment at `index` starts a run of comments on one place, over
+ * which a document's name stands: the first, or one on another place than the
+ * comment before it.
+ */
+function startsRun(index: number): boolean {
+  const comments = props.comments ?? []
+  const on = comments[index]?.on
+  const before = comments[index - 1]?.on
+  return !!on && !(before && sameOn(before, on))
 }
 
 /** The message with its comments before its text, as the model reads them, their files before its own. */
@@ -477,7 +490,8 @@ watch(() => props.pending, measure, { flush: 'post' })
               as Markdown again.
             -->
             <div v-if="comments?.length" class="markdown-body" data-sent-comments>
-              <template v-for="comment in comments" :key="comment.id">
+              <template v-for="(comment, index) in comments" :key="comment.id">
+                <CommentDocumentLink v-if="comment.on.kind !== 'reply' && startsRun(index)" :on="comment.on" />
                 <blockquote v-if="comment.picture" data-comment-picture>
                   <img :src="mediaAddress(comment.picture)" :alt="comment.quote" class="max-h-24 max-w-40 rounded-md object-contain">
                 </blockquote>

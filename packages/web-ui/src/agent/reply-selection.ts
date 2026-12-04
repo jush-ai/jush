@@ -1,10 +1,11 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { ContextMenuEntry, ResolvedSelection, SelectionFieldActions } from '../ui/context-menu'
+import type { CommentedText } from './comments/comments'
 
 /**
  * Tools the transcript adds for what the user picks in an agent's reply, the
- * reply's text block `blockId`, whose element is `root`, such as Comment and
- * Ask (`ReplyComments`):
+ * rendered text of the reply's text block, such as Comment and Ask
+ * (`CommentLayer`):
  *
  * - for selected text, the reply's own text the page's selection takes, as the
  *   page read it (`readSelection`), after Copy and before Send to Conversation
@@ -19,9 +20,9 @@ import type { ContextMenuEntry, ResolvedSelection, SelectionFieldActions } from 
  * provides none adds nothing.
  */
 export interface ReplySelectionTools {
-  selection: (reply: { blockId: string; root: HTMLElement }, selected: ResolvedSelection, streaming: () => boolean) => readonly ContextMenuEntry[]
-  field: (reply: { blockId: string; root: HTMLElement }, selected: ResolvedSelection, streaming: () => boolean) => SelectionFieldActions | null
-  picture: (reply: { blockId: string; root: HTMLElement }, image: HTMLImageElement, streaming: () => boolean) => readonly ContextMenuEntry[]
+  selection: (reply: CommentedText, selected: ResolvedSelection, streaming: () => boolean) => readonly ContextMenuEntry[]
+  field: (reply: CommentedText, selected: ResolvedSelection, streaming: () => boolean) => SelectionFieldActions | null
+  picture: (reply: CommentedText, image: HTMLImageElement, streaming: () => boolean) => readonly ContextMenuEntry[]
 }
 
 const replySelectionKey: InjectionKey<ReplySelectionTools> = Symbol('replySelectionTools')
