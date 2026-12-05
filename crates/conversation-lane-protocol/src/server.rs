@@ -463,7 +463,7 @@ pub enum AgentCode {
     OpenFailed,
     /// The session's work could not be saved.
     SaveFailed,
-    /// A subagent could not be started, resumed or closed.
+    /// A subagent could not be started, reopened or closed.
     SubagentFailed,
     /// A page's stop did not reach its command.
     ShellStopFailed,

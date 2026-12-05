@@ -1752,7 +1752,7 @@ fn close_columns(close: Option<&NodeClose>) -> (Option<&'static str>, Option<i64
 }
 
 /// A count as the INTEGER column holds it: an agent's number counts spawns,
-/// a round resumes and a revision saves, so none comes near `i64::MAX`.
+/// a round reopens and a revision saves, so none comes near `i64::MAX`.
 fn integer(value: u64) -> i64 {
     i64::try_from(value).expect("a count fits the column")
 }

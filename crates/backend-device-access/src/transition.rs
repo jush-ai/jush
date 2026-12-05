@@ -465,7 +465,7 @@ impl dyn DeviceShard + '_ {
     /// Releases every device the conversation keeps work tabs or plugin
     /// reports of but no longer reaches, and where none of its jobs runs:
     /// what a release missed, its task having ended with the backend, or a
-    /// device a resumed subagent worked on. A read that fails leaves every
+    /// device a reopened subagent worked on. A read that fails leaves every
     /// device as it is.
     pub async fn release_unreached(&self, id: &ConversationId) {
         let Ok(held) = self.control().held_devices(id.clone()).await else {
@@ -502,7 +502,7 @@ impl dyn DeviceShard + '_ {
                 if changed {
                     self.summary_changed(id);
                 }
-                // A subagent resumed there meanwhile works on.
+                // A subagent reopened there meanwhile works on.
                 if !works_there(self) {
                     self.tell_release(id, std::slice::from_ref(device), false);
                 }

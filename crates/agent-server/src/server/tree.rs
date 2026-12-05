@@ -74,8 +74,12 @@ pub struct Tree<H: DeviceResolver> {
     root: Rc<Node<H>>,
     /// Every live child at any depth, by id; with the root, the agent
     /// directory (`crates/agent-server/src/server/tree/supervisor.rs`). A
-    /// closing child stays until its close is complete.
+    /// closing child stays until its close is committed.
     children: RefCell<HashMap<NodeId, Rc<Child<H>>>>,
+    /// The children that left the directory and whose close is not complete
+    /// yet, its notice on its way to the parent: a send waits for one here
+    /// as for one closing in the directory, before it reopens it.
+    leaving: RefCell<HashMap<NodeId, Rc<Child<H>>>>,
     /// Every live side question, by its node: beside the agent directory, never
     /// in it.
     sides: RefCell<HashMap<NodeId, Rc<Side<H>>>>,
@@ -591,6 +595,7 @@ impl<H: DeviceResolver> Tree<H> {
                 server: Rc::downgrade(server),
                 root: Rc::new(assembled.node),
                 children: RefCell::new(HashMap::new()),
+                leaving: RefCell::new(HashMap::new()),
                 sides: RefCell::new(HashMap::new()),
                 closed_sides: RefCell::new(HashMap::new()),
                 agents,

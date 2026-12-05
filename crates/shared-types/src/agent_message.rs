@@ -86,7 +86,7 @@ pub struct Sender {
     /// The sender's description; `root session` for the root.
     #[garde(skip)]
     pub description: String,
-    /// The sender's round: 1 for its first run, one more at each resume.
+    /// The sender's round: 1 for its first run, one more at each reopen.
     #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
     pub round: u64,
     /// The conversation the sender is an agent of, when it is not the

@@ -25,8 +25,8 @@
 //!   not choose. A disabled profile is the user's choice, so one that is also
 //!   unavailable is reported disabled.
 //! - The switch blocks spawns only. Running children go on, and `send`,
-//!   `abort`, `resume`, `list` and `show` keep working, because they act on
-//!   agents that exist. A resume continues a child the parent already has,
+//!   `abort`, `list` and `show` keep working, because they act on agents that
+//!   exist. A send that reopens a child continues one the parent already has,
 //!   and one that names a profile reads the profile's settings, not the
 //!   switch, so a child whose provider failed can be moved on while subagents
 //!   are off.
@@ -74,12 +74,12 @@ const OFF_HERE: &str = "subagents are turned off for this conversation; do this 
 /// What a setup is for.
 ///
 /// A spawn makes a child and answers to the switches that guard making one;
-/// a resume moves a child that exists to another profile, which the switches do
+/// a reopen moves a child that exists to another profile, which the switches do
 /// not guard (`Tree::spawn_setup`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SetupFor {
     Spawn,
-    Resume,
+    Reopen,
 }
 
 impl SetupFor {
@@ -87,7 +87,7 @@ impl SetupFor {
     fn omitting(self) -> &'static str {
         match self {
             Self::Spawn => "inherit the parent",
-            Self::Resume => "go on with the profile the child runs on",
+            Self::Reopen => "go on with the profile the child runs on",
         }
     }
 }
@@ -174,7 +174,7 @@ pub(super) fn effort_word(effort: &str) -> String {
 
 impl<H: DeviceResolver> Tree<H> {
     /// What a spawn by `owner` with the profile `name` makes its child of; for
-    /// a resume, what the child the resume moves to the profile is made of.
+    /// a reopen, what the child the reopen moves to the profile is made of.
     ///
     /// `name` is none for the inherit profile, which only a spawn with the
     /// user's profiles takes; a workflow's spawn without it fails. The
@@ -189,7 +189,7 @@ impl<H: DeviceResolver> Tree<H> {
     ///
     /// A workflow's own profiles answer to no switch of the user's; the
     /// user's profiles it offers come after them and answer to the switch.
-    /// A resume in a conversation that says No Subagents names the user's
+    /// A reopen in a conversation that says No Subagents names the user's
     /// profiles, which are the ones left. The limits the call checks next come
     /// with the answer.
     pub(super) async fn spawn_setup(
@@ -225,8 +225,8 @@ impl<H: DeviceResolver> Tree<H> {
                     return Err(unnamed_in(&workflow, &settings));
                 };
                 let Some(child) = workflow.profiles.iter().find(|child| child.name == name) else {
-                    // A workflow's spawn has no profile to fall back on; a resume goes on with the child's.
-                    let omit = (purpose == SetupFor::Resume).then_some(omitting);
+                    // A workflow's spawn has no profile to fall back on; a reopen goes on with the child's.
+                    let omit = (purpose == SetupFor::Reopen).then_some(omitting);
                     let profile = workflow
                         .user_profiles
                         .then(|| settings.profiles.iter().find(|profile| profile.name == name))
@@ -299,7 +299,7 @@ impl<H: DeviceResolver> Tree<H> {
             .await
     }
 
-    /// The limits the user's settings set now, which a resume checks.
+    /// The limits the user's settings set now, which a reopen checks.
     pub(super) async fn limits(&self, server: &AgentServer<H>) -> Result<Limits, String> {
         Ok(Limits::of(&read(server).await?))
     }
@@ -777,7 +777,7 @@ pub(super) fn inherited<H: DeviceResolver>(owner: &Node<H>) -> NodeSetup {
 /// profiles: it guards making a child, not moving one, as under Global
 /// Workflow.
 fn takes_users(settings: &SubagentSettings, purpose: SetupFor) -> bool {
-    settings.enabled || purpose == SetupFor::Resume
+    settings.enabled || purpose == SetupFor::Reopen
 }
 
 /// The user's enabled profiles a setup for `purpose` under `workflow` takes
@@ -879,7 +879,7 @@ fn unnamed_in(workflow: &ChosenWorkflow, settings: &SubagentSettings) -> String 
     )
 }
 
-/// Why a spawn or a resume names no profile the conversation's workflow
+/// Why a spawn or a reopen names no profile the conversation's workflow
 /// takes: with the names it takes, and what an omitted `--profile` does where
 /// it does anything.
 fn unknown_in(

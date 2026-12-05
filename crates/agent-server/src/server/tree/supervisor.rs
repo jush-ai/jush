@@ -3,7 +3,7 @@
 //! The operations are:
 //!
 //! - the agent directory of its live nodes;
-//! - starting children (spawn, resume and restore);
+//! - starting children (spawn, reopen and restore);
 //! - closing them (a completion, a failure or an abort);
 //! - delivering their completions;
 //! - messages between agents;
@@ -18,17 +18,21 @@
 //! child starts empty.
 //!
 //! ```text
-//!  root --spawn, resume, abort--> child --(same verbs)--> grandchild
+//!  root --spawn, abort, send--> child --(same verbs)--> grandchild
 //!    ^                                    |
 //!    '------ the notice of its end, with its texts ---'
 //!  any live node --send, show, list--> any live node  (the agent directory)
 //! ```
 //!
+//! A send to a child that has ended reopens it when its parent sends: one
+//! verb gives an agent a message whatever its state, which changes on its
+//! own, at a moment the sender does not see.
+//!
 //! Authority is split by verb, never by depth. Whoever spawns an agent owns its
-//! life, so the lifecycle verbs act only on the caller's own children. `send`,
-//! `show` and `list` reach any live agent through the directory with no routing
-//! along the tree. No command is stripped at a depth; the user's limits fail a
-//! spawn instead.
+//! life, so the lifecycle verbs act only on the caller's own children, and a
+//! send reopens only the caller's own child. `send`, `show` and `list` reach
+//! any live agent through the directory with no routing along the tree. No
+//! command is stripped at a depth; the user's limits fail a spawn instead.
 //!
 //! # Guarantees
 //!
@@ -39,7 +43,7 @@
 //!   after it is refused.
 //! - The close is saved before its completion goes to the parent. The
 //!   completion's id names the round (`subagent:<child>:<round>`), so no older
-//!   completion acknowledges the next round of a resumed child.
+//!   completion acknowledges the next round of a reopened child.
 //! - A completion is the notice of how the round ended, finished, failed or
 //!   stopped, with every text the child wrote since the round began, whole and
 //!   in order, so no later answer of its own replaces an earlier one. A failed
@@ -70,7 +74,7 @@
 //!   child from ending, and it is stopped when the child ends, as an abort
 //!   stops it. Told to leave a server running, a child detached it from its
 //!   job (`nohup`, then `setsid`), which left a process no command stands for.
-//! - A child goes on with another profile by `resume --profile`, the same
+//! - A child goes on with another profile by `send --profile`, the same
 //!   child with its whole history; no command copies a child's history into a
 //!   second child.
 //! - `show` and `list` are supervisor reads and never messages to the target. A
@@ -82,7 +86,7 @@
 //! - Children that stay idle waiting for mail (an accepted message only defers a
 //!   close).
 //! - `send --wait`: reciprocal waits would block each other, and ask-and-answer
-//!   is a close then `resume`.
+//!   is a close then another `send`.
 //! - `wait` or `result` verbs: the child's texts come with the notice of its
 //!   end.
 //! - Lifecycle authority over other agents' children.
@@ -219,13 +223,61 @@ pub(crate) enum StartInput {
         /// caller's own.
         cwd: Option<String>,
     },
-    /// `jush agent resume`; `profile_name` moves the child to another
-    /// profile for this round on, none keeps the one it runs on.
-    Resume {
+    /// `jush agent send` to a child that has ended; `profile_name` moves the
+    /// child to another profile for this round on, none keeps the one it
+    /// runs on.
+    Reopen {
         id: NodeId,
         message: String,
         profile_name: Option<String>,
     },
+}
+
+/// Why a start did not start its child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartError {
+    /// The child a reopen names is live: another send reopened it first, and
+    /// it takes a message as it is.
+    Live,
+    /// A refusal or a failure, as the caller reads it.
+    Refused(String),
+}
+
+impl StartError {
+    /// What the caller reads.
+    pub(crate) fn reason(self) -> String {
+        match self {
+            Self::Live => "the subagent is running".to_owned(),
+            Self::Refused(reason) => reason,
+        }
+    }
+}
+
+impl From<String> for StartError {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for StartError {
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.to_owned())
+    }
+}
+
+/// The refusal of a send to the agent `number`, which has ended and is
+/// another agent's child.
+fn ended_elsewhere(number: u64) -> String {
+    format!("agent {number} has ended; only its parent can go on with it")
+}
+
+/// What a send did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sent {
+    /// The recipient's number.
+    pub(crate) number: u64,
+    /// Whether the recipient had ended, and goes on with the message.
+    pub(crate) reopened: bool,
 }
 
 /// Who stops a child, which decides whether its parent is told.
@@ -408,7 +460,7 @@ impl<H: DeviceResolver> Tree<H> {
         Ok(())
     }
 
-    /// Check 6 of a spawn, and of a resume: the user is under the limit of live
+    /// Check 6 of a spawn, and of a reopen: the user is under the limit of live
     /// subagents.
     ///
     /// The limit counts across all the conversations of `server`, the user's
@@ -448,7 +500,8 @@ impl<H: DeviceResolver> Tree<H> {
         self.children.borrow().len() + self.admitted.get()
     }
 
-    /// Starts a child of `caller` for `jush agent spawn` or `resume`.
+    /// Starts a child of `caller` for `jush agent spawn`, or reopens one for
+    /// `send`.
     ///
     /// It creates or reopens the child in a task of the tree, so the start runs
     /// to its end even when the call is cancelled. Starts of one owner take
@@ -457,7 +510,7 @@ impl<H: DeviceResolver> Tree<H> {
         self: &Rc<Self>,
         caller: &NodeId,
         input: StartInput,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, StartError> {
         let tree = self.clone();
         let caller = caller.clone();
         let started = self.lifecycle.spawn_local(async move {
@@ -469,7 +522,7 @@ impl<H: DeviceResolver> Tree<H> {
                 .try_enter(Purpose::Maintenance)
                 .ok_or("Cannot change children while a transcript edit is being prepared")?;
             if tree.disposing.get() {
-                return Err(OWNER_CLOSING.to_owned());
+                return Err(OWNER_CLOSING.into());
             }
             match input {
                 StartInput::Spawn {
@@ -477,11 +530,8 @@ impl<H: DeviceResolver> Tree<H> {
                     profile_name,
                     description,
                     cwd,
-                } => {
-                    tree.spawn(&owner, prompt, profile_name, description, cwd)
-                        .await
-                }
-                StartInput::Resume {
+                } => Ok(tree.spawn(&owner, prompt, profile_name, description, cwd).await?),
+                StartInput::Reopen {
                     id,
                     message,
                     profile_name,
@@ -491,7 +541,7 @@ impl<H: DeviceResolver> Tree<H> {
         .in_current_span());
         started
             .await
-            .map_err(|error| format!("the start of a subagent failed: {error}"))?
+            .map_err(|error| StartError::Refused(format!("the start of a subagent failed: {error}")))?
     }
 
     /// Spawns a child of `owner` with the next agent number and `prompt`
@@ -628,7 +678,7 @@ impl<H: DeviceResolver> Tree<H> {
         }
     }
 
-    /// Revives an archived child of `owner` in one commit, a new round with
+    /// Reopens an archived child of `owner` in one commit, a new round with
     /// the message queued, and restores it from its preserved transcript.
     /// Answers its number.
     ///
@@ -641,14 +691,15 @@ impl<H: DeviceResolver> Tree<H> {
     /// request, compacting first as a model switch does. The profile is
     /// resolved, and the runtime of its model built, before anything changes,
     /// so a refused one leaves the child archived as it was. The switches that
-    /// guard a spawn do not guard a resume.
+    /// guard a spawn do not guard a reopen; the right to spawn does, since a
+    /// reopen makes a child live as a spawn does.
     async fn reopen(
         self: &Rc<Self>,
         owner: &Rc<Node<H>>,
         id: NodeId,
         message: String,
         profile_name: Option<String>,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, StartError> {
         let stored = self
             .store
             .node(&id)
@@ -656,27 +707,34 @@ impl<H: DeviceResolver> Tree<H> {
             .map_err(|error| error.to_string())?;
         let Some(record) = stored.filter(|record| record.parent.as_ref() == Some(owner.id()))
         else {
-            return Err("no such subagent of yours (see `jush agent list`)".to_owned());
+            return Err("no such subagent of yours (see `jush agent list`)".into());
         };
         let number = record.number;
         if self.is_live(&id) {
-            return Err(format!(
-                "subagent {number} is still running; send it a message instead"
-            ));
+            return Err(StartError::Live);
         }
-        if record.closed.is_none() {
+        if !owner.record().can_spawn_subagents {
             return Err(format!(
-                "no archived subagent {number} (see `jush agent list`)"
-            ));
+                "agent {number} has ended, and this session may not spawn subagents, so it cannot go on with it"
+            )
+            .into());
+        }
+        // A close that did not commit, or a restore that has not brought the
+        // child back yet.
+        if record.closed.is_none() {
+            return Err(format!("agent {number} cannot go on yet; send again in a moment").into());
         }
         if !record.delivered {
-            return Err("The previous completion is not saved by the parent yet; retry resume after receiving it".to_owned());
+            return Err(format!(
+                "the notice of agent {number}'s end has not reached you yet; send again once it has"
+            )
+            .into());
         }
         let server = self.server.upgrade().ok_or("the agent server is gone")?;
         let epoch = self.setups_epoch();
         let (named, limits) = match profile_name {
             Some(name) => {
-                let setup = self.spawn_setup(&server, owner, Some(&name), SetupFor::Resume).await?;
+                let setup = self.spawn_setup(&server, owner, Some(&name), SetupFor::Reopen).await?;
                 let reprofile = Reprofile {
                     profile: Some(name),
                     setup: setup.child,
@@ -690,7 +748,7 @@ impl<H: DeviceResolver> Tree<H> {
         // gone stays archived.
         let archived = self.stored(&id).await?;
         let (reprofile, runtime, switch) = match named {
-            // A named profile's model must start, or the resume fails.
+            // A named profile's model must start, or the reopen fails.
             Some(reprofile) => {
                 let (runtime, switch) = self
                     .runtime_for(&server, owner, archived.model(), &reprofile.setup.model)
@@ -706,7 +764,7 @@ impl<H: DeviceResolver> Tree<H> {
                     Ok(setup) if record.setup().as_ref() != Some(&setup) => {
                         match self.runtime_for(&server, owner, archived.model(), &setup.model).await {
                             Ok(started) => Some((setup, started)),
-                            Err(RuntimeError::OwnerClosing) => return Err(OWNER_CLOSING.to_owned()),
+                            Err(RuntimeError::OwnerClosing) => return Err(OWNER_CLOSING.into()),
                             Err(RuntimeError::Unbuilt(reason)) => {
                                 self.unfollowed(&record, &reason);
                                 None
@@ -1530,7 +1588,9 @@ impl<H: DeviceResolver> Tree<H> {
         // The child's completion is on its way from the step it leaves the
         // live children until its parent accepted it.
         let _delivering = Delivering::start(self, &child.parent());
-        self.children.borrow_mut().remove(&record.id);
+        if let Some(leaving) = self.children.borrow_mut().remove(&record.id) {
+            self.leaving.borrow_mut().insert(record.id.clone(), leaving);
+        }
         // In the step it leaves the directory: its entry shows it closed
         // from then on.
         if committed.is_ok() {
@@ -1544,12 +1604,13 @@ impl<H: DeviceResolver> Tree<H> {
                 }
             }
             // Its parent aborted it and needs no notice, so the round counts
-            // as delivered: resume is refused until it does.
+            // as delivered: a reopen is refused until it does.
             Ok(()) => self.settle_unnotified(&record).await,
             // The child stays live and quiescent in the store: the next
             // restore closes it again.
             Err(error) => self.report(format!("subagent {} did not close: {error}", record.id)),
         }
+        self.leaving.borrow_mut().remove(&record.id);
         child.closed.send_replace(true);
     }
 
@@ -1685,6 +1746,117 @@ impl<H: DeviceResolver> Tree<H> {
         Ok((sender, node.session().call_block(call)))
     }
 
+    /// Gives the agent `target` names, by its number or as `parent`, a
+    /// message from `caller`, the content of its `shell` call `call`.
+    ///
+    /// A live agent takes it as a message. One of the caller's children that
+    /// has ended goes on with it as the first message of a new round, on the
+    /// profile `profile_name` names or its own. One that is closing, in the
+    /// directory or leaving it, is waited for first, as an abort waits for it,
+    /// and goes on only when it completed: one the user stopped, or that
+    /// failed, as the message came, is the parent's to decide on once it
+    /// reads the notice. Any other agent that has ended is its own parent's
+    /// to reopen. `profile_name` applies to a reopen alone.
+    pub(crate) async fn send(
+        self: &Rc<Self>,
+        caller: &NodeId,
+        call: &str,
+        target: &str,
+        content: String,
+        profile_name: Option<String>,
+    ) -> Result<Sent, String> {
+        if self.is_side(caller) {
+            return Err(SIDE_SENDS.to_owned());
+        }
+        let number = target
+            .parse::<u64>()
+            .ok()
+            .filter(|number| *number != self.root.record().number);
+        let own = match number {
+            Some(number) => self
+                .child_record_of(caller, number)
+                .await?
+                .map(|record| (number, record.id)),
+            None => None,
+        };
+        let Some((number, id)) = own else {
+            if profile_name.is_some() {
+                return Err("--profile applies to a child of yours that has ended".to_owned());
+            }
+            return match self.send_message(caller, call, target, content).await {
+                Ok(number) => Ok(Sent { number, reopened: false }),
+                Err(error) => match number {
+                    Some(number) if self.has_ended(number).await => Err(ended_elsewhere(number)),
+                    _ => Err(error),
+                },
+            };
+        };
+        let mut waited = false;
+        loop {
+            let present = self.child(&id).or_else(|| self.leaving.borrow().get(&id).cloned());
+            if let Some(child) = present {
+                if !child.closing.get() {
+                    if profile_name.is_some() {
+                        return Err(format!("agent {number} is running; --profile applies when it has ended"));
+                    }
+                    match self.send_message(caller, call, target, content.clone()).await {
+                        Ok(number) => return Ok(Sent { number, reopened: false }),
+                        // It began to close while the message was on its way.
+                        Err(_) if child.closing.get() => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let mut closed = child.closed.subscribe();
+                // The sender lives in the child this call holds.
+                let _ = closed.wait_for(|closed| *closed).await;
+                waited = true;
+                continue;
+            }
+            if waited {
+                let close = self
+                    .store
+                    .node(&id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .and_then(|record| record.closed);
+                match close.map(|close| close.phase) {
+                    Some(ClosePhase::Aborted) => {
+                        return Err(format!(
+                            "agent {number} was stopped as your message came, which it did not take; send again to have it go on"
+                        ));
+                    }
+                    Some(ClosePhase::Error { .. }) => {
+                        return Err(format!(
+                            "agent {number} failed as your message came, which it did not take; send again to have it go on"
+                        ));
+                    }
+                    Some(ClosePhase::Completed) | None => {}
+                }
+            }
+            let input = StartInput::Reopen {
+                id: id.clone(),
+                message: content.clone(),
+                profile_name: profile_name.clone(),
+            };
+            match self.start(caller, input).await {
+                Ok(number) => return Ok(Sent { number, reopened: true }),
+                Err(StartError::Live) => {}
+                Err(StartError::Refused(reason)) => return Err(reason),
+            }
+        }
+    }
+
+    /// Whether the agent `number`, a child at any depth, has ended or is
+    /// closing.
+    async fn has_ended(&self, number: u64) -> bool {
+        if self.child_numbered(number).is_some_and(|child| child.closing.get())
+            || self.leaving.borrow().values().any(|child| child.node.record().number == number)
+        {
+            return true;
+        }
+        matches!(self.stored_child(number).await, Ok(Some((record, _))) if record.closed.is_some())
+    }
+
     /// Sends a message from `caller` to any live agent of the tree, which
     /// `target` names by its number, or to its parent.
     ///
@@ -1704,11 +1876,7 @@ impl<H: DeviceResolver> Tree<H> {
         let sender = self
             .node(caller)
             .ok_or("this session is not in the agent directory")?;
-        let no_live = || {
-            format!(
-                "no live agent \"{target}\" (see `jush agent list`; an archived child is revived only by its parent via resume)"
-            )
-        };
+        let no_live = || format!("no agent \"{target}\" (see `jush agent list`)");
         let recipient_id = if target == "parent" {
             sender
                 .record()
@@ -1996,17 +2164,6 @@ impl<H: DeviceResolver> Tree<H> {
             .values()
             .find(|child| child.node.record().number == number)
             .cloned()
-    }
-
-    /// The child of `owner` the model knows by `number`, live or archived;
-    /// none when `owner` has no such child.
-    pub(crate) async fn child_of(
-        &self,
-        owner: &NodeId,
-        number: u64,
-    ) -> Result<Option<NodeId>, String> {
-        let record = self.child_record_of(owner, number).await?;
-        Ok(record.map(|record| record.id))
     }
 
     /// The record of the child of `owner` the model knows by `number`, live
