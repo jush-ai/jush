@@ -120,7 +120,7 @@ pub struct Subagent {
     /// What the round runs on, from the profile or the parent.
     #[garde(dive)]
     pub model: JobModel,
-    /// The round: 1 for the spawn's, one more at each resume.
+    /// The round: 1 for the spawn's, one more at each reopen.
     #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
     pub round: u64,
     /// The number of the agent it was forked from; null for a child that

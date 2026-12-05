@@ -15,12 +15,12 @@
 //! - when a message reaches it (`jush agent send`, a grant's notice); a
 //!   workflow's profile lives in its file on a device, which is read then,
 //!   not watched;
-//! - when a resume revives it, and when its tree restores it;
+//! - when a send reopens it, and when its tree restores it;
 //! - and whenever its parent's setup changed by any of these, so an
 //!   inheriting child follows its parent.
 //!
 //! A profile's name means what the conversation's Workflow menu means by it
-//! now, as `jush agent resume --profile` reads it: a child of a workflow's
+//! now, as `jush agent send --profile` reads it: a child of a workflow's
 //! profile whose conversation chose another workflow follows that one's
 //! profile of the name, or the user's, and keeps its setup when none has it.
 //!
@@ -43,7 +43,7 @@
 //!
 //! One pass runs at a time in a tree, so two never write one child's record
 //! in turn with what each read before the other. A child that starts, by a
-//! spawn, a resume or a restore, resolves its setup before it joins the tree,
+//! spawn, a reopen or a restore, resolves its setup before it joins the tree,
 //! and follows once it has joined when a pass ran meanwhile.
 
 use std::rc::Rc;
@@ -86,7 +86,7 @@ impl<H: DeviceResolver> Tree<H> {
     ) -> Result<NodeSetup, String> {
         match record.profile.as_deref() {
             Some(name) => Ok(self
-                .spawn_setup(server, owner, Some(name), SetupFor::Resume)
+                .spawn_setup(server, owner, Some(name), SetupFor::Reopen)
                 .await?
                 .child),
             None => Ok(inherited(owner)),

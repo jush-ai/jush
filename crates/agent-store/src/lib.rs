@@ -14,7 +14,7 @@
 //! remembers, so a node is readable while its target is offline. A child's
 //! record holds its profile's name and the setup it last took of it (its
 //! model, the instructions the profile added, its Context, the spawn
-//! restriction), which a restore or resume brings current when it can
+//! restriction), which a restore or reopen brings current when it can
 //! (`crates/agent-server/src/server/tree/setups.rs`).
 //!
 //! What the commits guarantee:
@@ -30,7 +30,7 @@
 //!   delivered in the same commit, so a stale completion cannot mark a newer
 //!   round delivered.
 //! - A closed child is archived, never pruned: it lives exactly as long as its
-//!   root, so a revivable ID stays revivable. Reopening one is a commit too,
+//!   root, so its ID can always be reopened. Reopening one is a commit too,
 //!   which starts the next round with the message queued.
 //!
 //! Beside the contract, the crate holds:
@@ -224,8 +224,8 @@ pub trait AgentTreeStore {
     fn delete_node<'a>(&'a self, id: &'a NodeId) -> LocalBoxFuture<'a, Result<(), StoreError>>;
 
     /// Makes a closed node live again in one commit: a new round, which
-    /// starts at `started_at`, and the reviving message, if any, queued in
-    /// its checkpoint; a side question's Retry revives it with none. A
+    /// starts at `started_at`, and the reopening message, if any, queued in
+    /// its checkpoint; a side question's Retry reopens it with none. A
     /// `reprofile` replaces the profile, and the setup it gives, that the
     /// node runs on from this round on.
     fn reopen_node<'a>(
@@ -432,7 +432,7 @@ pub struct NodeRecord {
     /// for a side question, which keeps its checkpoint's.
     pub model: Option<ModelSelection>,
     /// The node's current round: 1 for its first run, one more at each
-    /// resume.
+    /// reopen.
     pub round: u64,
     /// When the current round started.
     pub started_at: Timestamp,
@@ -472,7 +472,7 @@ pub struct NodeSetup {
     pub can_spawn_subagents: bool,
 }
 
-/// The profile a resume moves a node to, none for its parent's, with the
+/// The profile a reopen moves a node to, none for its parent's, with the
 /// setup it gives now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reprofile {

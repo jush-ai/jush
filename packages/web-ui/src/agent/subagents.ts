@@ -24,7 +24,7 @@ export interface AgentRun {
    */
   profileUnavailable?: boolean
   model: JobModel
-  /** 1 for the spawn's round, one more at each resume. */
+  /** 1 for the spawn's round, one more at each reopen. */
   round: number
   /** The number of the agent it was forked from; null for one not forked. */
   forkedFrom: number | null
@@ -228,7 +228,7 @@ export function formatSubagentDuration(
 }
 
 /**
- * A child's task brief, the `user` block its spawn or resume writes in the
+ * A child's task brief, the `user` block its spawn or reopen writes in the
  * child's transcript `node`: Markdown an agent wrote, which renders as an
  * answer does. Null for a `user` block
  * of the conversation's own transcript, which the user typed and which keeps

@@ -12,10 +12,10 @@
 //!
 //! Design decisions:
 //!
-//! - `spawn` and `resume` answer once the child exists and its message
-//!   is queued, because the supervisor owns the child independently of the
-//!   invoking job. The outcome arrives as a message, so there is no `wait`
-//!   verb.
+//! - `spawn`, and a `send` that reopens a child, answer once the child exists
+//!   and its message is queued, because the supervisor owns the child
+//!   independently of the invoking job. The outcome arrives as a message, so
+//!   there is no `wait` verb.
 //! - Briefs and messages come from stdin only, so a long text never meets
 //!   quoting or argument limits.
 //! - There is no `--model` option: a child's model comes from its profile or
@@ -50,22 +50,20 @@ const SPAWN_PROMPT: &str = "The first message the child receives; it sees nothin
 
 const SPAWN_SUMMARY: &str = "Start a child agent and return its id at once. When it ends, you receive what it wrote and how it ended.";
 
-const SEND_SUMMARY: &str = "Send a message to a live agent of the tree, or to your parent: a busy one receives it at its next step, an idle one wakes. Returns once it is accepted. An archived agent is reopened by its parent with resume.";
+const SEND_SUMMARY: &str = "Send a message to an agent of the tree, or to your parent: a busy one receives it at its next step, an idle one wakes, and one of your children that has ended goes on with its history, its texts coming back when it ends. --profile moves an ended child to another profile. Returns once it is accepted.";
 
 const ABORT_SUMMARY: &str = "Abort your own running children, each with its whole subtree. Siblings are untouched; only the spawning session may abort a child. --json takes one id.";
 
-const RESUME_SUMMARY: &str = "Reopen one of your archived children with a new message. It keeps its transcript, number and description, and goes on with its profile or the one you name. When it ends, you receive what it wrote since and how it ended.";
-
-const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the root down, each node's children after it: status, profile, the model and effort its next request runs on, execution, seconds since start and since the last event, and description; --all adds the archived children (finished, revivable by their parent).";
+const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the root down, each node's children after it: status, profile, the model and effort its next request runs on, execution, seconds since start and since the last event, and description; --all adds the archived children (finished; their parent's send has one go on).";
 
 /// The `--profile` option's description, which names no profile: the help
 /// is rendered once per tree, and the profiles change with the user's
 /// settings.
 const PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` lists, with when to use each. Required while the conversation runs a project's workflow; otherwise, without it the child inherits your model, prompt, device and commands.";
 
-/// The `--profile` option's description of a resume, which names no profile
+/// The `--profile` option's description of a send, which names no profile
 /// for the reason [`PROFILE_OPTION`]'s does not.
-const RESUME_PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` lists, with when to use each, to go on with. Without it the child goes on with the profile it runs on.";
+const SEND_PROFILE_OPTION: &str = "For one of your children that has ended: the name of a profile `jush agent profiles list` lists, with when to use each, to go on with. Without it the child goes on with the profile it runs on.";
 
 const SHOW_SUMMARY: &str = "Bounded snapshot of any agent in the tree (root excluded): its profile and the model and effort it runs on; for a live one, execution state and recent tool titles with durations; for an archived one, how and when it closed, with the reason if it failed. Idle (s), the seconds since its last event, and Execution for (s) tell motion from stall. Omits what it said, tool outputs, file contents, and older turns: its last line is the history read that prints its latest blocks. Several ids show each in order; --json takes one.";
 
@@ -100,6 +98,7 @@ struct SendArgs {
     id: String,
     /// Message body.
     message: String,
+    profile: Option<String>,
 }
 
 /// The input of `jush agent abort`.
@@ -109,17 +108,6 @@ struct AbortArgs {
     /// subagentIds from spawn stdout, aborted in order
     #[schemars(length(min = 1))]
     id: Vec<u64>,
-}
-
-/// The input of `jush agent resume`.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ResumeArgs {
-    /// subagentId of an archived child
-    id: u64,
-    /// The reviving user message.
-    message: String,
-    profile: Option<String>,
 }
 
 /// The input of `jush agent list`.
@@ -140,9 +128,9 @@ struct ShowArgs {
 }
 
 /// The group's entry in the model's capability index.
-const AGENT_ENTRY: &str = "Subagents with a fresh context each, run in parallel: spawn, send, resume (onto another profile too), abort, list, show; profiles; workflows.";
+const AGENT_ENTRY: &str = "Subagents with a fresh context each, run in parallel: spawn, send (going on with an ended one, onto another profile too), abort, list, show; profiles; workflows.";
 
-/// `jush agent spawn --json` and `resume --json`.
+/// `jush agent spawn --json`.
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Started {
@@ -154,6 +142,8 @@ struct Started {
 struct Sent {
     id: u64,
     accepted: bool,
+    /// Whether the recipient had ended, and goes on with the message.
+    reopened: bool,
 }
 
 /// `jush agent abort --json`.
@@ -271,7 +261,7 @@ pub(crate) fn with_runtime_groups<H: DeviceResolver>(
 /// when the node may not spawn.
 fn agent_group<H: DeviceResolver>(server: Weak<AgentServer<H>>, can_spawn: bool) -> GroupBuilder {
     let summary = if can_spawn {
-        "Agent tree: spawn, resume and manage your own children; send, list and show any live agent."
+        "Agent tree: spawn and manage your own children; send, list and show any live agent, and send to one of your children that has ended to have it go on."
     } else {
         "Agent tree communication: this session may not spawn subagents; send, list and show any live agent."
     };
@@ -298,28 +288,19 @@ fn agent_group<H: DeviceResolver>(server: Weak<AgentServer<H>>, can_spawn: bool)
         LeafBuilder::rpc("send", SEND_SUMMARY)
             .input::<SendArgs>()
             .positionals(["id"])
+            .describe("profile", SEND_PROFILE_OPTION)
             .stdin_field("message")
             .json_output::<Sent>()
             .bind(TypedRpc::new(verb(server.clone(), send))),
     );
     if can_spawn {
-        group = group
-            .leaf(
-                LeafBuilder::rpc("abort", ABORT_SUMMARY)
-                    .input::<AbortArgs>()
-                    .positionals(["id"])
-                    .json_output::<Aborted>()
-                    .bind(TypedRpc::new(verb(server.clone(), abort))),
-            )
-            .leaf(
-                LeafBuilder::rpc("resume", RESUME_SUMMARY)
-                    .input::<ResumeArgs>()
-                    .positionals(["id"])
-                    .describe("profile", RESUME_PROFILE_OPTION)
-                    .stdin_field("message")
-                    .json_output::<Started>()
-                    .bind(TypedRpc::new(verb(server.clone(), resume))),
-            );
+        group = group.leaf(
+            LeafBuilder::rpc("abort", ABORT_SUMMARY)
+                .input::<AbortArgs>()
+                .positionals(["id"])
+                .json_output::<Aborted>()
+                .bind(TypedRpc::new(verb(server.clone(), abort))),
+        );
     }
     group
         .leaf(
@@ -415,7 +396,7 @@ async fn spawn<H: DeviceResolver>(
     };
     match call.tree.start(&call.caller, input).await {
         Ok(child) => started(&port, call.json, child).await,
-        Err(error) => fail(&error),
+        Err(error) => fail(&error.reason()),
     }
 }
 
@@ -432,34 +413,6 @@ async fn cwd<H: DeviceResolver>(call: Invoked<H, CwdArgs>, port: RpcPort) -> Res
     }
 }
 
-async fn resume<H: DeviceResolver>(
-    call: Invoked<H, ResumeArgs>,
-    port: RpcPort,
-) -> Result<u8, RpcError> {
-    let message = trim(&call.args.message);
-    if message.is_empty() {
-        return refuse("message must not be empty");
-    }
-    let number = call.args.id;
-    let id = match call.tree.child_of(&call.caller, number).await {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            let reason = format!("no archived subagent {number} (see `jush agent list`)");
-            return fail(&reason);
-        }
-        Err(error) => return fail(&error),
-    };
-    let input = StartInput::Resume {
-        id,
-        message: message.to_owned(),
-        profile_name: call.args.profile,
-    };
-    match call.tree.start(&call.caller, input).await {
-        Ok(child) => started(&port, call.json, child).await,
-        Err(error) => fail(&error),
-    }
-}
-
 async fn send<H: DeviceResolver>(call: Invoked<H, SendArgs>, port: RpcPort) -> Result<u8, RpcError> {
     if is_blank(&call.args.message) {
         return refuse("message must not be empty");
@@ -467,20 +420,24 @@ async fn send<H: DeviceResolver>(call: Invoked<H, SendArgs>, port: RpcPort) -> R
     let message = trim(&call.args.message).to_owned();
     match call
         .tree
-        .send_message(&call.caller, &call.call, &call.args.id, message)
+        .send(&call.caller, &call.call, &call.args.id, message, call.args.profile)
         .await
     {
-        Ok(target) if call.json => {
+        Ok(sent) if call.json => {
             json(
                 &port,
                 &Sent {
-                    id: target,
+                    id: sent.number,
                     accepted: true,
+                    reopened: sent.reopened,
                 },
             )
             .await
         }
-        Ok(target) => out(&port, format!("sent to {target}\n")).await,
+        Ok(sent) if sent.reopened => {
+            out(&port, format!("sent to {}, which had ended and goes on now\n", sent.number)).await
+        }
+        Ok(sent) => out(&port, format!("sent to {}\n", sent.number)).await,
         Err(error) => fail(&error),
     }
 }
