@@ -66,11 +66,19 @@
 //! The result waits for that answer: given before `agy` took the prompt, the
 //! model answers it without the images first (measured).
 //!
+//! The user messages the transcript gained after the result in the same
+//! turn, such as a steer, a command's report or a context block, go in that
+//! prompt too, after the images: the model reads them after the result,
+//! where the transcript has them. A process replaced for them would load a
+//! history written from the transcript, which Google's cache does not hold.
+//!
 //! A kept process goes on with a later request only where it continues what
 //! the process received, with the same system prompt: new user messages
-//! after a turn's end, or the result of the call it holds. A steer that comes
-//! with a result is answered by a new process, whose history holds the
-//! result.
+//! after a turn's end, or the result of the call it holds, with any user
+//! messages after it, in the call's turn. A turn that a Stop ended gives the
+//! held call's result in the next turn, which a new process answers, so that
+//! no call the model made before the Stop runs after it. Why a kept process
+//! does not go on is logged as it is replaced.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -129,9 +137,9 @@ pub(crate) struct Live {
     held_call: Option<ToolCall>,
     /// The prompt in flight.
     prompting: Option<Prompting>,
-    /// The prompt a prompt with a result's images took the turn over from,
-    /// whose answer comes once `agy` took the images, and the result, which
-    /// the channel delivers then.
+    /// The prompt that a prompt with a result's images or the messages after
+    /// it took the turn over from, whose answer comes once `agy` took the new
+    /// one, and the result, which the channel delivers then.
     replaced: Option<(u64, String, CallToolResult)>,
     next_id: u64,
     /// The tokens the session holds after its latest model request, as `agy`
@@ -164,7 +172,7 @@ pub(crate) struct Live {
     /// The tokens of a `usage_update` that came before the model said
     /// anything, which the run checks for a compaction.
     unanswered_usage: Option<u64>,
-    /// The text of the latest turn, every run's since its prompt.
+    /// The text of the latest turn since its last user message, every run's.
     answer: String,
     /// Where the session the process leaves when it closes between turns is
     /// kept; none for a request that is no session's, such as a title's.
@@ -512,31 +520,46 @@ impl Live {
         Ok(live)
     }
 
-    /// Whether the process can go on with `request`: it still runs, with the
-    /// same system prompt, the transcript continues what it received, and the
-    /// request gives it its input, the result of the call it holds or new user
-    /// messages after its turn's end.
-    pub(crate) fn serves(&self, request: &InferenceRequest) -> bool {
-        let running = self.exit.clone().now_or_never().is_none();
+    /// Whether the process can go on with `request`, and if not, why: it
+    /// goes on while it runs, with the same system prompt, the transcript
+    /// continues what it received, and the request gives it its input, the
+    /// result of the call it holds, with any user messages after it in the
+    /// call's turn, or new user messages after its turn's end.
+    pub(crate) fn serves(&self, request: &InferenceRequest) -> Result<(), &'static str> {
         let messages: Vec<&Vec<UserPart>> = user_messages(&request.items).collect();
         let continues = messages.len() >= self.sent.len()
             && messages.iter().zip(&self.sent).all(|(message, sent)| *message == sent);
         let gains = match &self.held_call {
-            Some(call) => {
-                messages.len() == self.sent.len()
-                    && result_of(&request.items, &call.tool_use_id).is_some()
-            }
+            Some(call) => result_of(&request.items, &call.tool_use_id).is_some(),
             None => {
                 self.prompting.is_none()
                     && messages.len() > self.sent.len()
                     && input_start(&request.items).is_some()
             }
         };
-        running && self.system_prompt == request.system_prompt && continues && gains
+        let another_turn = self.held_call.is_some()
+            && messages.len() > self.sent.len()
+            && self
+                .prompting
+                .as_ref()
+                .is_some_and(|prompt| prompt.turn_id != request.turn_id);
+        if self.exit.clone().now_or_never().is_some() {
+            Err("exited")
+        } else if self.system_prompt != request.system_prompt {
+            Err("system_prompt")
+        } else if !continues {
+            Err("messages")
+        } else if another_turn {
+            Err("another_turn")
+        } else if !gains {
+            Err("no_input")
+        } else {
+            Ok(())
+        }
     }
 
-    /// Gives the process `request`'s input: the held call's result, or the
-    /// new user messages as the next prompt.
+    /// Gives the process `request`'s input: the held call's result, with the
+    /// user messages after it, or the new user messages as the next prompt.
     pub(crate) async fn give(
         &mut self,
         shared: &Arc<Shared>,
@@ -551,7 +574,8 @@ impl Live {
                     .ok_or_else(|| failure(format!("The result of the call {} is missing", call.tool_use_id)))?;
                 let (output, images) = images_apart(output);
                 let result = tool_result(&output, is_error);
-                if images.is_empty() {
+                let (messages, message_blocks) = self.unsent(request);
+                if images.is_empty() && messages.is_empty() {
                     self.channel.deliver(vec![(call.tool_use_id, result)]);
                     return Ok(());
                 }
@@ -560,9 +584,19 @@ impl Live {
                     .take()
                     .ok_or_else(|| failure("A call's result came with no prompt in flight".to_owned()))?;
                 let id = self.id();
-                self.write(acp::prompt(id, &self.session, images)).await?;
+                let blocks = images.into_iter().chain(message_blocks).collect();
+                self.write(acp::prompt(id, &self.session, blocks)).await?;
+                // The turn's answer is what follows its last user message.
+                if !messages.is_empty() {
+                    self.answer.clear();
+                }
+                self.sent.extend(messages);
                 self.replaced = Some((prompt.id, call.tool_use_id, result));
-                self.prompting = Some(Prompting { id, ..prompt });
+                self.prompting = Some(Prompting {
+                    id,
+                    sent_at: shared.clock.now(),
+                    ..prompt
+                });
                 Ok(())
             }
             None => self.prompt(shared, request).await,
@@ -582,11 +616,7 @@ impl Live {
             self.ask(shared, id, acp::set_model(id, &self.session, &model)).await?;
             self.model = Some(model);
         }
-        let messages: Vec<Vec<UserPart>> = user_messages(&request.items)
-            .skip(self.sent.len())
-            .cloned()
-            .collect();
-        let blocks: Vec<Value> = messages.iter().flat_map(|content| prompt_blocks(content)).collect();
+        let (messages, blocks) = self.unsent(request);
         let id = self.id();
         let line = acp::prompt(id, &self.session, blocks);
         self.write(line).await?;
@@ -594,6 +624,7 @@ impl Live {
         self.prompting = Some(Prompting {
             id,
             model_id: request.model_id.clone(),
+            turn_id: request.turn_id.clone(),
             sent_at: shared.clock.now(),
         });
         self.thinking = false;
@@ -604,6 +635,17 @@ impl Live {
         self.settled = false;
         self.answer.clear();
         Ok(())
+    }
+
+    /// The user messages of `request` the process has not received, and
+    /// their content as a prompt's.
+    fn unsent(&self, request: &InferenceRequest) -> (Vec<Vec<UserPart>>, Vec<Value>) {
+        let messages: Vec<Vec<UserPart>> = user_messages(&request.items)
+            .skip(self.sent.len())
+            .cloned()
+            .collect();
+        let blocks = messages.iter().flat_map(|content| prompt_blocks(content)).collect();
+        (messages, blocks)
     }
 
     /// What the process does next for the run.
@@ -687,7 +729,7 @@ impl Live {
                     if self.replaced.as_ref().is_some_and(|(replaced, ..)| id == Value::from(*replaced)) {
                         if let Some((_, tool_use_id, result)) = self.replaced.take() {
                             if let Err(refusal) = &answer {
-                                tracing::warn!(event = "antigravity.replaced_prompt_refused", node = %self.node, refusal = %refusal.message, "the prompt a result's images took the turn over from was refused");
+                                tracing::warn!(event = "antigravity.replaced_prompt_refused", node = %self.node, refusal = %refusal.message, "the prompt a result's images or the messages after it took the turn over from was refused");
                             }
                             self.channel.deliver(vec![(tool_use_id, result)]);
                         }
@@ -1173,10 +1215,11 @@ fn images_apart(output: &[ResultPart]) -> (Vec<ResultPart>, Vec<Value>) {
 }
 
 /// A prompt in flight: its request's id, the model it runs, by Jush's id,
-/// and when it was sent.
+/// the turn it answers, and when it was sent.
 struct Prompting {
     id: u64,
     model_id: String,
+    turn_id: String,
     sent_at: Timestamp,
 }
 
