@@ -4,8 +4,8 @@
 //!
 //! The model keeps its own place in each command's output, and a result shows
 //! the output since its last look; what the pages are sent never moves it. A
-//! result is cut once, where it is made, by one rule for every model, so replay
-//! sends it unchanged.
+//! result is cut once, where it is made, within the text budget of the model
+//! the call runs on ([`TextBudget`]), so replay sends it unchanged.
 //!
 //! `idleMs` counts from the last time the output grew, also beyond the first 8
 //! KiB the backend holds (the runner reports such growth within seconds), so a
@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use jush_agent_session::ToolOutcome;
 use jush_agent_store::images;
-use jush_agent_transcript::REPLAY_CHARS;
+use jush_agent_transcript::TextBudget;
 use jush_device_interface::{
     BinaryOutput, CommandMedium, CommandState, CommandStatus, Newest, OutputText,
     Piece, Seen, Streams, Unreachable, WholeOutput, WholeView,
@@ -54,7 +54,7 @@ use jush_shared_types::{
     ShellViewStatus, StreamView, ToolView, model_media_type_for,
 };
 
-use super::PAGE_CHARS;
+use super::page_budget;
 
 /// The characters of merged output a shell view keeps, from the end.
 ///
@@ -112,7 +112,6 @@ pub(super) async fn shell_outcome(
     look: Look,
 ) -> ToolOutcome {
     let text = unseen_output(status);
-    let mut output = vec![ResultPart::Text(result_text(status, &text, look))];
     let ended_with = match &status.state {
         CommandState::Exited {
             binary_stdout,
@@ -122,13 +121,18 @@ pub(super) async fn shell_outcome(
         CommandState::Lost { media, .. } => Some((media, None)),
         CommandState::Running { .. } | CommandState::Aborted => None,
     };
-    if let Some((media, binary_stdout)) = ended_with {
-        let (parts, lines) = attached_media(media, binary_stdout, model, limits).await;
-        output.extend(parts);
-        if !lines.is_empty() {
-            output.push(ResultPart::Text(lines.join("\n")));
-        }
-    }
+    let (media, lines) = match ended_with {
+        Some((media, binary_stdout)) => attached_media(media, binary_stdout, model, limits).await,
+        None => (Vec::new(), Vec::new()),
+    };
+    // The lines about the media are text of the same result, which a
+    // vendor that counts bytes counts with the output.
+    let lines = (!lines.is_empty()).then(|| lines.join("\n"));
+    let budget = TextBudget::of(&limits);
+    let budget = budget.less(lines.as_deref().map_or(0, |lines| budget.measure(lines) + 1));
+    let mut output = vec![ResultPart::Text(result_text(status, &text, look, budget))];
+    output.extend(media);
+    output.extend(lines.map(ResultPart::Text));
     let is_error = match status.state {
         CommandState::Running { .. } => false,
         CommandState::Exited { exit_code, .. } => exit_code != 0,
@@ -145,7 +149,7 @@ pub(super) async fn shell_outcome(
 /// What a look at a command shows the model, as a result shows it: the text
 /// of `jush shell status`.
 pub fn look_text(status: &CommandStatus, look: Look) -> String {
-    result_text(status, &unseen_output(status), look)
+    result_text(status, &unseen_output(status), look, TextBudget::REPLAY)
 }
 
 /// What a look at `command` shows the model from its whole output `whole`, from
@@ -227,11 +231,11 @@ fn unseen_output(status: &CommandStatus) -> OutputText {
 /// In order, they are:
 ///
 /// 1. the status, the handles and timings that matter;
-/// 2. the output since the model's last look within the replay bound, while the
+/// 2. the output since the model's last look within `budget`, while the
 ///    command runs each stream's newest lines beyond its start;
 /// 3. the next step, after the line that says why the command moved to the
 ///    background when the call returned while it ran.
-fn result_text(status: &CommandStatus, text: &OutputText, look: Look) -> String {
+fn result_text(status: &CommandStatus, text: &OutputText, look: Look, budget: TextBudget) -> String {
     let command = &status.command_id;
     let running = matches!(status.state, CommandState::Running { .. });
     let unreachable = look.unreachable.filter(|_| running);
@@ -275,15 +279,15 @@ fn result_text(status: &CommandStatus, text: &OutputText, look: Look) -> String 
         CommandState::Exited { .. } | CommandState::Aborted | CommandState::Lost { .. } => {}
     }
     // The other lines, the output's label among them, each with its newline.
-    let markers: usize = newest.iter().map(|newest| newest_marker(newest).chars().count() + 1).sum();
+    let markers: usize = newest.iter().map(|newest| budget.measure(&newest_marker(newest)) + 1).sum();
     let others: usize = before
         .iter()
         .chain(&after)
-        .map(|line| line.chars().count() + 1)
+        .map(|line| budget.measure(line) + 1)
         .sum::<usize>()
         + markers
         + "output:\n".len();
-    let output = output_lines(text, command, &newest, REPLAY_CHARS.saturating_sub(others));
+    let output = output_lines(text, command, &newest, budget.less(others));
     let mut lines = before;
     if output.is_empty() {
         lines.push("output: (empty)".to_owned());
@@ -315,15 +319,15 @@ fn status_line(state: &CommandState, unreachable: Option<Unreachable>) -> String
 /// (`crates/agent-session/src/reports.rs`).
 ///
 /// It is the output since the node's last look as a result shows it, within
-/// `budget` characters, the lines that name what it leaves out among them;
-/// empty when there is none.
-pub fn report_output(status: &CommandStatus, budget: usize) -> String {
+/// `budget`, the lines that name what it leaves out among them; empty when
+/// there is none.
+pub fn report_output(status: &CommandStatus, budget: TextBudget) -> String {
     let text = unseen_output(status);
     let newest = newest_of(status);
     let unreceived = unreceived_line(status, &newest);
-    let markers: usize = newest.iter().map(|newest| newest_marker(newest).chars().count() + 1).sum();
-    let reserved = markers + unreceived.iter().map(|line| line.chars().count() + 1).sum::<usize>();
-    let mut lines = output_lines(&text, &status.command_id, &newest, budget.saturating_sub(reserved));
+    let markers: usize = newest.iter().map(|newest| budget.measure(&newest_marker(newest)) + 1).sum();
+    let reserved = markers + unreceived.iter().map(|line| budget.measure(line) + 1).sum::<usize>();
+    let mut lines = output_lines(&text, &status.command_id, &newest, budget.less(reserved));
     lines.extend(unreceived);
     lines.join("\n")
 }
@@ -332,8 +336,8 @@ pub fn report_output(status: &CommandStatus, budget: usize) -> String {
 /// the command it watched (`crates/agent-session/src/core.rs`).
 ///
 /// It is the command's output since the node's last look as a report carries
-/// it, within `budget` characters, and the user's view of the call.
-pub fn interrupted_look(status: &CommandStatus, budget: usize) -> (String, ShellToolView) {
+/// it, within `budget`, and the user's view of the call.
+pub fn interrupted_look(status: &CommandStatus, budget: TextBudget) -> (String, ShellToolView) {
     (report_output(status, budget), shell_view(status, &unseen_output(status)))
 }
 
@@ -360,24 +364,24 @@ fn unreceived_line(status: &CommandStatus, newest: &[&Newest]) -> Option<String>
     })
 }
 
-/// The output lines a result shows within `budget` characters.
+/// The output lines a result shows within `budget`.
 ///
 /// They are the output since the model's last look from its start, and each
 /// stream's newest lines after the line that counts what lies between, each
 /// part within half of the budget when there are newest lines.
-fn output_lines(text: &OutputText, command: &CommandId, newest: &[&Newest], budget: usize) -> Vec<String> {
+fn output_lines(text: &OutputText, command: &CommandId, newest: &[&Newest], budget: TextBudget) -> Vec<String> {
     // The start takes all of the bound, or half of it beside newest lines.
     let start_budget = if newest.is_empty() {
         budget
     } else {
-        budget / 2
+        budget.sized(budget.size() / 2)
     };
     let mut lines = text
         .unseen_line()
         .map_or_else(Vec::new, |from| cut(text, from, command, start_budget));
-    let used: usize = lines.iter().map(|line| line.chars().count() + 1).sum();
+    let used: usize = lines.iter().map(|line| budget.measure(line) + 1).sum();
     if !newest.is_empty() {
-        let each = budget.saturating_sub(used) / newest.len();
+        let each = budget.sized(budget.less(used).size() / newest.len());
         for newest in newest {
             lines.push(newest_marker(newest));
             lines.extend(newest_tail(newest, each));
@@ -411,10 +415,10 @@ fn newest_marker(newest: &Newest) -> String {
     )
 }
 
-/// A stream's newest whole lines that fit in `budget` characters, from the
-/// end: a line cut at their start is left out, and the last line alone shows
-/// its end when it is too long.
-fn newest_tail(newest: &Newest, budget: usize) -> Vec<String> {
+/// A stream's newest whole lines that fit in `budget`, from the end: a line
+/// cut at their start is left out, and the last line alone shows its end
+/// when it is too long.
+fn newest_tail(newest: &Newest, budget: TextBudget) -> Vec<String> {
     let text = match newest.text.split_once('\n') {
         Some((_, rest)) if newest.left_out > 0 && !rest.is_empty() => rest,
         _ => newest.text.as_str(),
@@ -437,39 +441,40 @@ fn binary_length(status: &CommandStatus) -> Option<u64> {
 /// where its bytes start and how many there are.
 struct Shown {
     text: String,
-    chars: usize,
+    /// Its size in the budget's measure.
+    size: usize,
     line: Option<(usize, usize)>,
 }
 
 impl Shown {
-    fn new(piece: &Piece<'_>) -> Self {
+    fn new(piece: &Piece<'_>, budget: TextBudget) -> Self {
         let text = piece.text();
         let line = match piece {
             Piece::Line { offset, bytes, .. } => Some((*offset, bytes.len())),
             Piece::Note(_) => None,
         };
         Self {
-            chars: text.chars().count(),
+            size: budget.measure(&text),
             text,
             line,
         }
     }
 }
 
-/// The lines of `text` from line `from` on within `budget` characters, each
-/// with its newline.
+/// The lines of `text` from line `from` on within `budget`, each with its
+/// newline.
 ///
 /// All of them when they fit. Otherwise as many whole lines from the start and
 /// from the end as fit in half each of what the budget leaves after the line
 /// between them, which names what it leaves out and the command that prints it.
 /// A single line too long for its half shows in part.
-fn cut(text: &OutputText, from: u64, command: &CommandId, budget: usize) -> Vec<String> {
+fn cut(text: &OutputText, from: u64, command: &CommandId, budget: TextBudget) -> Vec<String> {
     let mut all = Vec::new();
     let mut used = 0;
     for piece in text.forward(from) {
-        let shown = Shown::new(&piece);
-        used += shown.chars + 1;
-        if used > budget {
+        let shown = Shown::new(&piece, budget);
+        used += shown.size + 1;
+        if used > budget.size() {
             return cut_middle(text, from, command, budget);
         }
         all.push(shown.text);
@@ -477,36 +482,37 @@ fn cut(text: &OutputText, from: u64, command: &CommandId, budget: usize) -> Vec<
     all
 }
 
-fn cut_middle(text: &OutputText, from: u64, command: &CommandId, budget: usize) -> Vec<String> {
+fn cut_middle(text: &OutputText, from: u64, command: &CommandId, budget: TextBudget) -> Vec<String> {
     // Room for the line between, with the largest numbers it could name.
     let length = text.bytes().len();
+    let part = page_budget(budget).chars();
     let widest = [
         lines_marker(command, text.last_line(), text.last_line(), length),
-        chars_marker(command, text.last_line(), length, length),
+        chars_marker(command, text.last_line(), length, length, part),
     ]
     .iter()
-    .map(|marker| marker.chars().count() + 1)
+    .map(|marker| budget.measure(marker) + 1)
     .max()
     .unwrap_or(0);
-    let half = budget.saturating_sub(widest) / 2;
+    let half = budget.sized(budget.less(widest).size() / 2);
     let (head, hidden_start) = take_start(text, from, half);
     let (tail, hidden_end) = take_end(text, half);
-    let marker = marker(text, command, hidden_start, hidden_end.max(hidden_start));
+    let marker = marker(text, command, hidden_start, hidden_end.max(hidden_start), part);
     head.into_iter().chain([marker]).chain(tail).collect()
 }
 
-/// The pieces from line `from` on that fit in `half` characters, whole, or
-/// the start of the first when it alone is too long; and where the bytes
-/// they leave out start.
-fn take_start(text: &OutputText, from: u64, half: usize) -> (Vec<String>, usize) {
+/// The pieces from line `from` on that fit in `half`, whole, or the start of
+/// the first when it alone is too long; and where the bytes they leave out
+/// start.
+fn take_start(text: &OutputText, from: u64, half: TextBudget) -> (Vec<String>, usize) {
     let mut lines = Vec::new();
     let mut used = 0;
     let mut end = text.line_offset(from);
     let mut whole_lines = 0;
     for piece in text.forward(from) {
-        let shown = Shown::new(&piece);
-        if used + shown.chars < half {
-            used += shown.chars + 1;
+        let shown = Shown::new(&piece, half);
+        if used + shown.size < half.size() {
+            used += shown.size + 1;
             if let Some((offset, bytes)) = shown.line {
                 whole_lines += 1;
                 end = offset + bytes;
@@ -520,7 +526,7 @@ fn take_start(text: &OutputText, from: u64, half: usize) -> (Vec<String>, usize)
         if whole_lines == 0
             && let Some((offset, bytes)) = shown.line
         {
-            let part: String = shown.text.chars().take(half.saturating_sub(1)).collect();
+            let part = half.head(&shown.text, half.size().saturating_sub(used + 1)).to_owned();
             end = offset + part.len().min(bytes);
             lines.push(part);
         }
@@ -529,18 +535,17 @@ fn take_start(text: &OutputText, from: u64, half: usize) -> (Vec<String>, usize)
     (lines, end)
 }
 
-/// The pieces from the end that fit in `half` characters, whole, or the end
-/// of the last when it alone is too long; and where the bytes they show
-/// start.
-fn take_end(text: &OutputText, half: usize) -> (Vec<String>, usize) {
+/// The pieces from the end that fit in `half`, whole, or the end of the last
+/// when it alone is too long; and where the bytes they show start.
+fn take_end(text: &OutputText, half: TextBudget) -> (Vec<String>, usize) {
     let mut lines = Vec::new();
     let mut used = 0;
     let mut start = text.bytes().len();
     let mut whole_lines = 0;
     for piece in text.backward() {
-        let shown = Shown::new(&piece);
-        if used + shown.chars < half {
-            used += shown.chars + 1;
+        let shown = Shown::new(&piece, half);
+        if used + shown.size < half.size() {
+            used += shown.size + 1;
             if let Some((offset, _)) = shown.line {
                 whole_lines += 1;
                 start = offset;
@@ -551,8 +556,7 @@ fn take_end(text: &OutputText, half: usize) -> (Vec<String>, usize) {
         if whole_lines == 0
             && let Some((offset, bytes)) = shown.line
         {
-            let skip = shown.chars.saturating_sub(half.saturating_sub(1));
-            let part: String = shown.text.chars().skip(skip).collect();
+            let part = half.tail(&shown.text, half.size().saturating_sub(used + 1)).to_owned();
             start = offset + bytes - part.len().min(bytes);
             lines.push(part);
         }
@@ -564,8 +568,9 @@ fn take_end(text: &OutputText, half: usize) -> (Vec<String>, usize) {
 
 /// The line between the start and the end a result shows of an output,
 /// for the bytes from `start` to `end` it leaves out: the lines they fall
-/// in, or, within one line, its characters.
-fn marker(text: &OutputText, command: &CommandId, start: usize, end: usize) -> String {
+/// in, or, within one line, its characters, the first `part` of which a
+/// page reads.
+fn marker(text: &OutputText, command: &CommandId, start: usize, end: usize, part: usize) -> String {
     let first = text.line_of(start);
     let last = text.line_of(end.saturating_sub(1).max(start));
     let whole = text.is_line_start(start) && text.is_line_start(end);
@@ -578,7 +583,7 @@ fn marker(text: &OutputText, command: &CommandId, start: usize, end: usize) -> S
     } else {
         text.column(end)
     };
-    chars_marker(command, first, text.column(start) + 1, through)
+    chars_marker(command, first, text.column(start) + 1, through, part)
 }
 
 fn lines_marker(command: &CommandId, first: u64, last: u64, bytes: usize) -> String {
@@ -587,8 +592,8 @@ fn lines_marker(command: &CommandId, first: u64, last: u64, bytes: usize) -> Str
     )
 }
 
-fn chars_marker(command: &CommandId, line: u64, from: usize, to: usize) -> String {
-    let part_end = to.min(from + PAGE_CHARS - 1);
+fn chars_marker(command: &CommandId, line: u64, from: usize, to: usize, part: usize) -> String {
+    let part_end = to.min(from + part - 1);
     format!(
         "[... characters {from}-{to} of line {line} not shown; read them: jush shell output {command} --raw | sed -n {line}p | cut -c {from}-{part_end} ...]"
     )

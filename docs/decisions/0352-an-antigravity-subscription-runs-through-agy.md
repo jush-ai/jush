@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0395
 ---
 
 # An Antigravity subscription runs through Jush's copy of Google's agy

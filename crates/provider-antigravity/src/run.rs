@@ -16,12 +16,12 @@
 //! context the next request carries, which the agent compacts by. A run that
 //! made no request, as one that delivers a result while `agy` runs the next
 //! call of the same response, reports none. The input the usage ledger
-//! counts misses the requests `agy` makes inside a run, such as one that
-//! reads a saved result, since counting two requests in one response would
-//! read as twice the context. A run whose transcript was not read reports
-//! what ACP gives: each request's tokens together, and a turn's split into
-//! them only at its end, summed over its requests, so its last run splits its
-//! input as the turn's is split and reports the turn's output.
+//! counts misses the requests `agy` makes inside a run, since counting two
+//! requests in one response would read as twice the context. A run whose
+//! transcript was not read reports what ACP gives: each request's tokens
+//! together, and a turn's split into them only at its end, summed over its
+//! requests, so its last run splits its input as the turn's is split and
+//! reports the turn's output.
 //!
 //! The model's context window is no larger than the limit at which `agy`
 //! compacts by itself (`models.rs`), so the agent compacts first. A
@@ -92,13 +92,16 @@ impl ProviderRuntime for AgyRuntime {
             .idle(&*self.placement, &self.shared.entry, self.shared.auth.account().ok());
     }
 
-    /// `agy` documents no limit of a request's size. It takes an image in a
-    /// prompt and, as MCP image content, in a tool's result; its model reads
-    /// any other medium as a file (`media.rs`).
+    /// `agy` documents no limit of a request's size. It takes images and no
+    /// other medium in a prompt, which also carries a tool result's images
+    /// (`live.rs`). It gives the model the text of an MCP result over 10,240
+    /// bytes as its start and end only, around a line that names a file of
+    /// the whole, which the model has no tool to read (measured).
     fn request_limits(&self, _model: &Model) -> RequestLimits {
         RequestLimits {
-            messages: MediaKinds::ALL,
-            tool_results: MediaKinds::ALL,
+            messages: MediaKinds::IMAGES,
+            tool_results: MediaKinds::IMAGES,
+            tool_result_bytes: Some(10_240),
             ..RequestLimits::default()
         }
     }

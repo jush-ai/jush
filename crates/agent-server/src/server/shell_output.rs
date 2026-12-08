@@ -16,8 +16,9 @@
 //!
 //! `output` is sized for the model:
 //!
-//! - A page never exceeds `PAGE_CHARS`, so its own result is never cut, and a
-//!   long line shows in part so it cannot fill a page.
+//! - A page fits in the calling agent's tool result with room for the
+//!   result's own lines (`page_budget`), so its own result is never cut, and
+//!   a long line shows in part so it cannot fill a page.
 //! - `--raw` is the bytes with the pages' line numbering, so `grep -n` on it
 //!   gives the numbers `--lines` takes. The command has no search of its own.
 //! - It reads a running command from its device through device access and an ended
@@ -32,8 +33,9 @@ use std::{rc::{Rc, Weak}, sync::Arc};
 use bytes::Bytes;
 use jush_agent_store::{AgentTreeStore, StoredCommand, StoredOutput};
 use jush_agent_tools::{
-    DeviceResolver, Look, PAGE_CHARS, Stopper, look_text, whole_look_text,
+    DeviceResolver, Look, Stopper, look_text, page_budget, whole_look_text,
 };
+use jush_agent_transcript::TextBudget;
 use jush_device_interface::{
     CommandState, Ending, GroupBuilder, LeafBuilder, OutputText, Piece, RpcError, RpcPort, Seen,
     ShellError, Streams, TypedRpc, WholeOutput,
@@ -556,11 +558,16 @@ async fn output<H: DeviceResolver>(
         return fail(&format!("the stdout of {id} is binary; save it: jush shell output {id} --raw --stdout > <file>"));
     }
     let text = found.output.text(streams, binary, Seen::default());
+    let result = call
+        .tree
+        .node(&call.caller)
+        .map_or(TextBudget::REPLAY, |node| TextBudget::of(&node.session().request_limits()));
     let page = Page {
         text: &text,
         id,
         streams,
         end: found.end,
+        budget: page_budget(result),
     };
     let last = text.last_line();
     let printed = match reading {
@@ -585,9 +592,9 @@ impl<H: DeviceResolver> AgentServer<H> {
     /// A page is `head`, the line that names the call, on every page, then the
     /// script after `$ `, then the whole output, both streams, its lines as
     /// `jush shell output` shows them under its header. All of it is cut into
-    /// pages of [`PAGE_CHARS`] less `reserve`, the line the caller adds under a
-    /// page. One pass over the output finds both. A page past the last fails,
-    /// naming how many there are.
+    /// pages of a page's budget less `reserve`, the line the caller adds
+    /// under a page. One pass over the output finds both. A page past the
+    /// last fails, naming how many there are.
     pub async fn command_page(
         &self,
         root: &NodeId,
@@ -607,11 +614,12 @@ impl<H: DeviceResolver> AgentServer<H> {
             id: id.as_str(),
             streams: Streams::Both,
             end: found.end,
-            };
+            budget: page_budget(TextBudget::REPLAY),
+        };
         let last = text.last_line();
         // Every page holds the head and room for the output's header.
         let header = shown.header(Some((last, last))).chars().count() + 1;
-        let budget = PAGE_CHARS.saturating_sub(reserve + head.chars().count() + 1 + header);
+        let budget = shown.budget.size().saturating_sub(reserve + head.chars().count() + 1 + header);
         let lead = script_lines(script).into_iter().map(|line| Entry {
             lines: vec![line],
             number: None,
@@ -769,13 +777,16 @@ struct Page<'a> {
     streams: Streams,
     /// How the command ended; none while it runs.
     end: Option<CommandEnd>,
+    /// What the page takes at most, its header and the next page's command
+    /// among it.
+    budget: TextBudget,
 }
 
 impl Page<'_> {
     /// The lines from `from` through `to`, as many as fit, with the header
     /// and, when lines of the range remain, the command for the next page.
     fn forward(&self, from: u64, to: u64) -> String {
-        let budget = PAGE_CHARS - self.reserved(to);
+        let budget = self.budget.size().saturating_sub(self.reserved(to));
         let mut lines = Vec::new();
         let mut used = 0;
         let mut shown = None;
@@ -787,7 +798,7 @@ impl Page<'_> {
                 Piece::Note(_) => None,
             };
             let rendered = self.render(&piece);
-            let cost = chars(&rendered);
+            let cost = self.size(&rendered);
             if used + cost > budget && !lines.is_empty() {
                 next = number;
                 break;
@@ -814,7 +825,7 @@ impl Page<'_> {
     fn tail(&self, count: u64) -> String {
         let last = self.text.last_line();
         let first = last.saturating_sub(count.saturating_sub(1)).max(1);
-        let budget = PAGE_CHARS - self.reserved(last);
+        let budget = self.budget.size().saturating_sub(self.reserved(last));
         let mut lines = Vec::new();
         let mut used = 0;
         let mut shown = None;
@@ -825,7 +836,7 @@ impl Page<'_> {
                 Piece::Note(_) => None,
             };
             let rendered = self.render(&piece);
-            let cost = chars(&rendered);
+            let cost = self.size(&rendered);
             if used + cost > budget && !lines.is_empty() {
                 break;
             }
@@ -889,8 +900,8 @@ impl Page<'_> {
         }
     }
 
-    /// The characters the header and the next page's command take at most
-    /// on a page that ends by line `to`, with their newlines.
+    /// What the header and the next page's command take at most on a page
+    /// that ends by line `to`, with their newlines.
     fn reserved(&self, to: u64) -> usize {
         let header = self.header(Some((to, to)));
         let next = format!(
@@ -898,7 +909,12 @@ impl Page<'_> {
             self.id,
             self.flags()
         );
-        header.chars().count() + next.chars().count() + 2
+        self.budget.measure(&header) + self.budget.measure(&next) + 2
+    }
+
+    /// What `lines` take of the page, each with its newline.
+    fn size(&self, lines: &[String]) -> usize {
+        lines.iter().map(|line| self.budget.measure(line) + 1).sum()
     }
 
     /// The flags that select the page's streams.

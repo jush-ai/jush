@@ -13,15 +13,12 @@
 //!   process of the account shares one sign-in.
 //! - A session's processes run Jush's agent, a custom agent whose prompt is
 //!   the request's system prompt, whose one MCP server is Jush's
-//!   (`tools.rs`) and whose one tool of `agy`'s reads back what `agy` saved
-//!   of a long tool result; the process that makes a session for its history
-//!   to be written into has the agent and no server (`history.rs`).
+//!   (`tools.rs`) and which has none of `agy`'s own tools; the process that
+//!   makes a session for its history to be written into has the agent and
+//!   no server (`history.rs`).
 //! - `agy` asks before every call it does not allow by itself, and Jush
-//!   allows only its own tools' and a read of a path where nothing is
-//!   (`live.rs`): the machine holds every account's sign-in, which no model
-//!   may read. The session's workspace, whose files `agy` reads without
-//!   asking, holds only the media Jush gives the model as files
-//!   (`media.rs`), none of the process's own.
+//!   allows only its own tools' (`live.rs`): the machine holds every
+//!   account's sign-in, which no model may read.
 //! - A usage read runs `agy --print /usage`, which prints the account's usage
 //!   and ends (`quota.rs`).
 //! - No API key in the machine's environment reaches `agy`, so the account
@@ -52,11 +49,6 @@ const AGENT_FILE: &str = ".agents/agents/jush.md";
 
 /// Where `agy` keeps its sessions' databases in its `HOME`.
 pub(crate) const CONVERSATIONS: &str = ".gemini/antigravity-cli/conversations";
-/// What the agent's prompt says of its one tool of `agy`'s, after the
-/// request's system prompt: without it the model reads the user's files with
-/// it, which Jush denies (measured).
-const READ_FILE: &str = "Your read_file tool reads only the files in your workspace and the files Antigravity saves on its own machine when a tool result is too long for it; read anything else with shell.";
-
 /// The request that starts `agy`'s own sign-in at `site`, in its new
 /// directory. It prints the link to sign in at and reads the code Google's
 /// page gives from its input.
@@ -160,7 +152,7 @@ pub(crate) fn turn(site: &CliSite, system_prompt: &str, session: Option<(&str, B
 }
 
 /// The directory of the process `site` starts: its `HOME`.
-pub(crate) fn home(site: &CliSite) -> String {
+fn home(site: &CliSite) -> String {
     format!("{}/{}/{}", site.config_dir, CLI.process_parent, site.process_dir)
 }
 
@@ -202,13 +194,14 @@ fn agent_args() -> Vec<String> {
     ["--agent", AGENT].map(String::from).to_vec()
 }
 
-/// Jush's agent: `agy`'s `view_file`, which the model calls `read_file`,
-/// Jush's MCP server, never a subagent of another, and `system_prompt` as its
-/// prompt, with what it says of `read_file`.
+/// Jush's agent: Jush's MCP server and none of `agy`'s tools, never a
+/// subagent of another, and `system_prompt` as its prompt.
 ///
-/// `agy` gives the model a tool's result up to 10,240 bytes, and saves a
-/// larger image or the whole of a longer text to a file of its own;
-/// `read_file` is the only way the model reads it.
+/// `agy`'s `read_file` would read only the machine `agy` runs on, never the
+/// user's devices, yet the model takes it for a reader of the user's files.
+/// The one thing only it reads is what `agy` saves of a tool result over
+/// 10,240 bytes: an image of a result reaches the model in a prompt instead
+/// (`live.rs`).
 ///
 /// `excludeDefaultComponents` leaves out the parts `agy` adds to every
 /// agent's prompt, about 2,100 tokens a request (measured): its workspace,
@@ -216,10 +209,10 @@ fn agent_args() -> Vec<String> {
 /// directories and ways and contradict Jush's prompt.
 fn agent(system_prompt: &str) -> Bytes {
     let header = format!(
-        "---\nname: {AGENT}\ndescription: Jush's agent.\ntools: [view_file]\nmcpServers:\n  - name: {}\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\n---\n",
+        "---\nname: {AGENT}\ndescription: Jush's agent.\ntools: []\nmcpServers:\n  - name: {}\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\n---\n",
         tools::SERVER
     );
-    Bytes::from(format!("{header}{system_prompt}\n\n{READ_FILE}\n"))
+    Bytes::from(format!("{header}{system_prompt}\n"))
 }
 
 /// The environment of a process whose `HOME` is `home`.

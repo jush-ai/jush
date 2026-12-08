@@ -20,7 +20,7 @@ use jush_agent_store::{
     media::{self, HeldMedia, ModelView},
 };
 use jush_agent_transcript::{RequestTimes, 
-    DirtyRows, INTERRUPTED_CODE, INTERRUPTED_TURN_MESSAGE, IdSource, REPLAY_CHARS, RequestView,
+    DirtyRows, INTERRUPTED_CODE, INTERRUPTED_TURN_MESSAGE, IdSource, RequestView, TextBudget,
     TranscriptLog, kept, labelled_output,
     estimate::{OutputEstimate, anchor_tokens, blocks_tokens, context_anchor},
     replay,
@@ -1808,9 +1808,9 @@ impl SessionCore {
             let mut text = interrupted_text(end, started.as_ref().map(|started| &started.command));
             let view = started.as_ref().map(|started| {
                 // The call shows how far its command got, as a result does.
-                let others = text.chars().count() + "\noutput:\n".len();
-                let budget = REPLAY_CHARS.saturating_sub(others);
-                let look = self.runtime.look(&started.command, budget);
+                let budget = TextBudget::of(&self.request_limits());
+                let others = budget.measure(&text) + "\noutput:\n".len();
+                let look = self.runtime.look(&started.command, budget.less(others));
                 let mut view = match look {
                     Some(CommandLook { output, view }) => {
                         text.push('\n');

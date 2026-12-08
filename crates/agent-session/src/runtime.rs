@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use jush_agent_transcript::TextBudget;
 use jush_provider_common::{RequestLimits, ResultPart, ToolDefinition};
 use jush_shared_gates::{GateLease, Reservation};
 use jush_shared_types::{
@@ -255,10 +256,10 @@ pub trait SessionRuntime {
     /// other than its tool ended the call (`crates/agent-session/src/core.rs`).
     ///
     /// It is the command's output since the node's last look, as a result shows
-    /// it within `budget` characters, which moves the node's place in it, and
-    /// the user's view of the call. None when the node's shells do not hold the
-    /// command, and by default.
-    fn look(&self, command: &CommandId, budget: usize) -> Option<CommandLook> {
+    /// it within `budget`, which moves the node's place in it, and the user's
+    /// view of the call. None when the node's shells do not hold the command,
+    /// and by default.
+    fn look(&self, command: &CommandId, budget: TextBudget) -> Option<CommandLook> {
         let _ = (command, budget);
         None
     }

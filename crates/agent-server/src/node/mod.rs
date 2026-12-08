@@ -67,7 +67,7 @@ use jush_agent_tools::{
     fill_output, interrupted_look, progress_report, report_media, runs_together, stored_running_commands,
     system_prompt, whole_status,
 };
-use jush_agent_transcript::IdSource;
+use jush_agent_transcript::{IdSource, TextBudget};
 use jush_device_interface::{
     CapabilityIndex, CommandSet, CommandState, CommandStatus, Ending, FileKind, Device, DeviceError, Numbers, PageFeed, PageState, PageView, Seen,
     ShellEnvironment,
@@ -1142,7 +1142,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
 
     /// Looks at a command an environment holds as a result shows it,
     /// which moves the node's place in its output.
-    fn look(&self, command: &CommandId, budget: usize) -> Option<CommandLook> {
+    fn look(&self, command: &CommandId, budget: TextBudget) -> Option<CommandLook> {
         let status = self.environments.owning(command)?.status(command).ok()?;
         let (output, view) = interrupted_look(&status, budget);
         Some(CommandLook { output, view })

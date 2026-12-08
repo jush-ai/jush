@@ -65,6 +65,102 @@ const TAIL_CHARS: usize = 8_000;
 /// The longest text replay sends unchanged.
 pub const REPLAY_CHARS: usize = HEAD_CHARS + TAIL_CHARS;
 
+/// How much text a tool result shows the model whole, counted as the
+/// model's vendor counts it.
+///
+/// [`REPLAY_CHARS`] characters, or UTF-8 bytes where the vendor shows only
+/// the start and the end of a longer result, at most as many: a text within
+/// the bytes is within as many characters, so a result made for such a
+/// vendor stays whole when replay sends it to another.
+///
+/// A part of the result, such as its output beside its other lines, has a
+/// budget of its own and keeps the whole result's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextBudget {
+    size: usize,
+    bytes: bool,
+    whole: usize,
+}
+
+impl TextBudget {
+    /// [`REPLAY_CHARS`] characters.
+    pub const REPLAY: Self = Self { size: REPLAY_CHARS, bytes: false, whole: REPLAY_CHARS };
+
+    /// The budget of a tool result for a model whose vendor takes requests
+    /// within `limits`.
+    pub fn of(limits: &RequestLimits) -> Self {
+        match limits.tool_result_bytes {
+            Some(bytes) => {
+                let size = bytes.min(REPLAY_CHARS);
+                Self { size, bytes: true, whole: size }
+            }
+            None => Self::REPLAY,
+        }
+    }
+
+    /// The size the budget allows.
+    pub fn size(self) -> usize {
+        self.size
+    }
+
+    /// The budget of the whole result this one is a part of.
+    #[must_use]
+    pub fn whole(self) -> Self {
+        Self { size: self.whole, ..self }
+    }
+
+    /// The most characters a text within the budget may hold: its size, or a
+    /// quarter of its bytes, since a character takes at most four.
+    pub fn chars(self) -> usize {
+        if self.bytes { self.size / 4 } else { self.size }
+    }
+
+    /// The size of `text` in the budget's measure.
+    pub fn measure(self, text: &str) -> usize {
+        if self.bytes { text.len() } else { text.chars().count() }
+    }
+
+    /// What is left of the budget once `used` of it is taken.
+    #[must_use]
+    pub fn less(self, used: usize) -> Self {
+        Self { size: self.size.saturating_sub(used), ..self }
+    }
+
+    /// The same measure with a size of `size`.
+    #[must_use]
+    pub fn sized(self, size: usize) -> Self {
+        Self { size, ..self }
+    }
+
+    /// The start of `text` that measures at most `size`.
+    pub fn head(self, text: &str, size: usize) -> &str {
+        let end = if self.bytes {
+            let mut end = size.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        } else {
+            char_offset(text, size)
+        };
+        &text[..end]
+    }
+
+    /// The end of `text` that measures at most `size`.
+    pub fn tail(self, text: &str, size: usize) -> &str {
+        let start = if self.bytes {
+            let mut start = text.len().saturating_sub(size);
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            start
+        } else {
+            char_offset(text, text.chars().count().saturating_sub(size))
+        };
+        &text[start..]
+    }
+}
+
 /// What a request carries of a transcript.
 pub struct Replay {
     /// The inference items of the blocks, in order.

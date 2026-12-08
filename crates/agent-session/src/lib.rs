@@ -106,7 +106,7 @@ use jush_agent_transcript::{
     Earlier, ForkEnd, IdSource, TranscriptLog, last_answer, last_failure, nothing_to_clear,
 };
 use jush_conversation_lane_protocol::{AbortResult, AgentCode, Refusal, RequestOutput, TranscriptPatch, Version};
-use jush_provider_common::{Ahead, ProviderFailure, ProviderRuntime};
+use jush_provider_common::{Ahead, ProviderFailure, ProviderRuntime, RequestLimits};
 use jush_shared_gates::SerialGate;
 use jush_shared_types::{
     MessageComment,
@@ -960,6 +960,11 @@ impl AgentSession {
     /// The model selection current now.
     pub fn model(&self) -> ModelSelection {
         self.shared.read(|core| core.model.clone())
+    }
+
+    /// What the vendor of the model current now takes in one request.
+    pub fn request_limits(&self) -> RequestLimits {
+        self.shared.read(|core| core.request_limits())
     }
 
     /// The transcript's version, without copying its blocks.
