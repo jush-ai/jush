@@ -42,22 +42,35 @@
 //! its turn waits for the call's result, which the next run delivers. The
 //! prompt's answer ends the turn.
 //!
-//! A call of one of `agy`'s own tools, such as `read_file`, is `agy`'s to run:
-//! it arrives as `session/update`s, which the run reports as a vendor's step.
+//! The agent has none of `agy`'s own tools, but `agy` keeps a few that no
+//! setting removes, which ask nothing and reach no file (measured). A call of
+//! one arrives as `session/update`s, which the run reports as a vendor's step.
 //! Before a call `agy` does not allow by itself, `agy` asks Jush, which allows
-//! a call of its own MCP server, and a `read_file` of a path where nothing is
-//! on the process's machine, which fails with `file does not exist` and
-//! leaves the turn going: `read_file` then reads only what `agy` saved of a
-//! result and the media Jush puts in the session's workspace (`media.rs`),
-//! which it reads without asking. `agy`'s other tools ask nothing and reach
-//! no file (measured). A denial ends the turn with no answer, which fails the
-//! run.
+//! a call of its own MCP server alone. A denial ends the turn with no answer,
+//! which fails the run.
+//!
+//! `agy` gives the model no image of an MCP tool's result over 10,240 bytes,
+//! only the path of a file it saved the image to, which the model cannot
+//! read. A prompt carries an image of any size, and one sent while a call
+//! runs joins the turn, which the model reads after the call (measured). So
+//! a result with images reaches the model in two parts, the images first:
+//!
+//! ```text
+//! session/prompt   [the images of the tool result above, in its order]
+//!                  + the image
+//!                  agy answers the turn's prompt: the new one took it over
+//! MCP result       ... [image 1: shown to you, not to the user; ...]
+//! model            reads the result, then the image, in one request
+//! ```
+//!
+//! The result waits for that answer: given before `agy` took the prompt, the
+//! model answers it without the images first (measured).
 //!
 //! A kept process goes on with a later request only where it continues what
 //! the process received, with the same system prompt: new user messages
-//! after a turn's end, or the result of the call it holds. `agy` takes input
-//! only between turns, so a steer that comes with a result is answered by a
-//! new process, whose history holds the result.
+//! after a turn's end, or the result of the call it holds. A steer that comes
+//! with a result is answered by a new process, whose history holds the
+//! result.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,13 +93,13 @@ use jush_provider_subscription_cli::{
     Unanswered, exit_message, tool_result,
 };
 use jush_shared_types::{OpaqueStatus, OpaqueView, Timestamp, text_tokens};
+use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp::{self, Line, Output, Refusal};
 use crate::failure::{self, Reported};
 use crate::history;
-use crate::media;
 use crate::models;
 use crate::start::{self, CONVERSATIONS};
 use crate::tools::{self, Channel, ChannelEvent};
@@ -103,10 +116,6 @@ pub(crate) struct Live {
     exit: SharedFuture<LocalBoxFuture<'static, ProcessEnd>>,
     output: Output,
     channel: Channel,
-    /// The process's directory, its `HOME`, on its machine.
-    home: String,
-    /// The media the process was given as files.
-    files: media::Files,
     /// `agy`'s id of the session.
     session: String,
     /// The conversation's session the process serves, which the logs name.
@@ -120,6 +129,10 @@ pub(crate) struct Live {
     held_call: Option<ToolCall>,
     /// The prompt in flight.
     prompting: Option<Prompting>,
+    /// The prompt a prompt with a result's images took the turn over from,
+    /// whose answer comes once `agy` took the images, and the result, which
+    /// the channel delivers then.
+    replaced: Option<(u64, String, CallToolResult)>,
     next_id: u64,
     /// The tokens the session holds after its latest model request, as `agy`
     /// reports them.
@@ -440,8 +453,6 @@ impl Live {
             exit,
             output: Output::new(output),
             channel: Channel::start(companion, request.tools.clone()),
-            home: start::home(&site),
-            files: media::Files::default(),
             session: String::new(),
             node: request.session_id.clone(),
             system_prompt: request.system_prompt.clone(),
@@ -449,6 +460,7 @@ impl Live {
             sent: Vec::new(),
             held_call: None,
             prompting: None,
+            replaced: None,
             next_id: acp::FIRST_FREE,
             context: None,
             thinking: false,
@@ -537,9 +549,20 @@ impl Live {
             Some(call) => {
                 let (output, is_error) = result_of(&request.items, &call.tool_use_id)
                     .ok_or_else(|| failure(format!("The result of the call {} is missing", call.tool_use_id)))?;
-                let output = self.files.result(own_dir(&self.held)?, &self.home, output).await?;
-                self.channel
-                    .deliver(vec![(call.tool_use_id, tool_result(&output, is_error))]);
+                let (output, images) = images_apart(output);
+                let result = tool_result(&output, is_error);
+                if images.is_empty() {
+                    self.channel.deliver(vec![(call.tool_use_id, result)]);
+                    return Ok(());
+                }
+                let prompt = self
+                    .prompting
+                    .take()
+                    .ok_or_else(|| failure("A call's result came with no prompt in flight".to_owned()))?;
+                let id = self.id();
+                self.write(acp::prompt(id, &self.session, images)).await?;
+                self.replaced = Some((prompt.id, call.tool_use_id, result));
+                self.prompting = Some(Prompting { id, ..prompt });
                 Ok(())
             }
             None => self.prompt(shared, request).await,
@@ -563,11 +586,7 @@ impl Live {
             .skip(self.sent.len())
             .cloned()
             .collect();
-        let mut blocks: Vec<Value> = Vec::new();
-        for content in &messages {
-            let content = self.files.message(own_dir(&self.held)?, &self.home, content).await?;
-            blocks.extend(prompt_blocks(&content));
-        }
+        let blocks: Vec<Value> = messages.iter().flat_map(|content| prompt_blocks(content)).collect();
         let id = self.id();
         let line = acp::prompt(id, &self.session, blocks);
         self.write(line).await?;
@@ -654,11 +673,7 @@ impl Live {
                 Line::Notification { .. } => {}
                 Line::Request { id, method, params } => {
                     let line = if method == "session/request_permission" {
-                        let allow = tokio::select! {
-                            () = cancel.cancelled() => return Next::Cancelled,
-                            allow = allows(self.held.dir(), &params["toolCall"]) => allow,
-                        };
-                        let (line, allowed) = acp::permission(id, &params, allow);
+                        let (line, allowed) = acp::permission(id, &params, own_call(&params["toolCall"]));
                         self.denied |= !allowed;
                         line
                     } else {
@@ -669,6 +684,15 @@ impl Live {
                     }
                 }
                 Line::Answer { id, answer } => {
+                    if self.replaced.as_ref().is_some_and(|(replaced, ..)| id == Value::from(*replaced)) {
+                        if let Some((_, tool_use_id, result)) = self.replaced.take() {
+                            if let Err(refusal) = &answer {
+                                tracing::warn!(event = "antigravity.replaced_prompt_refused", node = %self.node, refusal = %refusal.message, "the prompt a result's images took the turn over from was refused");
+                            }
+                            self.channel.deliver(vec![(tool_use_id, result)]);
+                        }
+                        continue;
+                    }
                     if let Some(prompt) = self.prompting.take_if(|prompt| id == Value::from(prompt.id)) {
                         return self.answered(shared, &prompt, answer).await;
                     }
@@ -820,7 +844,7 @@ impl Live {
         self.turn = TurnUsage::of(&result);
         match result.get("stopReason").and_then(Value::as_str) {
             Some("end_turn") if self.denied => Next::Failed(failure(
-                "Antigravity ended the turn because Jush did not let its model read a file outside the tool results it saved."
+                "Antigravity ended the turn because Jush did not let its model use one of Antigravity's own tools."
                     .to_owned(),
             )),
             Some("end_turn") => {
@@ -1125,38 +1149,27 @@ fn own_call(call: &Value) -> bool {
         .is_some_and(tools::is_server_tool)
 }
 
-/// Whether Jush allows the call `call` that `agy` asks about: one of its own
-/// MCP server, or a `read_file` of paths where nothing is on the machine of
-/// the process's directory `dir`, which reveals nothing of the machine.
-async fn allows(dir: Option<&dyn ConfigDir>, call: &Value) -> bool {
-    if own_call(call) {
-        return true;
-    }
-    if call.get("name").and_then(Value::as_str) != Some("read_file") {
-        return false;
-    }
-    let (Some(dir), Some(paths)) = (dir, read_paths(call)) else {
-        return false;
-    };
-    for path in paths {
-        if !matches!(dir.exists(path).await, Ok(false)) {
-            return false;
+/// A tool's `output` without its images, and the prompt that gives them in
+/// order, empty when it has none. The result's own lines name each image,
+/// so the result gains no text a vendor that counts bytes would count.
+fn images_apart(output: &[ResultPart]) -> (Vec<ResultPart>, Vec<Value>) {
+    let mut parts = Vec::with_capacity(output.len());
+    let mut images = Vec::new();
+    for part in output {
+        match part {
+            ResultPart::Image(bytes) => images.push(json!({
+                "type": "image",
+                "data": STANDARD.encode(&bytes.data),
+                "mimeType": bytes.media_type,
+            })),
+            _ => parts.push(part.clone()),
         }
     }
-    true
-}
-
-/// The paths a `read_file` call names: the model's, and each `agy` resolved,
-/// the file it reads, with `..` and every link, `/proc/self` among them,
-/// resolved (measured). None when it names no resolved path, which is the
-/// one that counts, or one is not an absolute path of the machine, which
-/// runs Linux.
-fn read_paths(call: &Value) -> Option<Vec<&str>> {
-    let mut paths = vec![call.get("rawInput")?.get("Path")?.as_str()?];
-    for location in call.get("locations")?.as_array()? {
-        paths.push(location.get("path")?.as_str()?);
+    if images.is_empty() {
+        return (parts, images);
     }
-    (paths.len() > 1 && paths.iter().all(|path| path.starts_with('/'))).then_some(paths)
+    let label = json!({ "type": "text", "text": "[the images of the tool result above, in its order]" });
+    (parts, [label].into_iter().chain(images).collect())
 }
 
 /// A prompt in flight: its request's id, the model it runs, by Jush's id,
@@ -1287,8 +1300,7 @@ fn agy_model(request: &InferenceRequest) -> String {
 }
 
 /// A user message as ACP content: text, and an image with its bytes; any
-/// other medium is named in text, a file in the workspace once it is one
-/// (`media.rs`).
+/// other medium is named in text.
 fn prompt_blocks(content: &[UserPart]) -> Vec<Value> {
     content
         .iter()

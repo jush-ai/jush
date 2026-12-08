@@ -265,6 +265,9 @@ pub struct RequestLimits {
     pub messages: MediaKinds,
     /// The kinds of media the vendor's wire carries in a tool result.
     pub tool_results: MediaKinds,
+    /// The most bytes of text a tool result reaches the model with whole;
+    /// the vendor shows only the start and the end of a longer one.
+    pub tool_result_bytes: Option<usize>,
 }
 
 /// The kinds of media a provider's wire carries in one place of a request,
@@ -346,6 +349,7 @@ impl RequestLimits {
         images: Some(1_500),
         messages: MediaKinds::IMAGES_AND_DOCUMENTS,
         tool_results: MediaKinds::NONE,
+        tool_result_bytes: None,
     };
 
     /// The Anthropic Messages API's for `model`, which Claude Code's CLI
@@ -363,6 +367,7 @@ impl RequestLimits {
             images: Some(images),
             messages: MediaKinds::IMAGES_AND_DOCUMENTS,
             tool_results: MediaKinds::NONE,
+            tool_result_bytes: None,
         }
     }
 }

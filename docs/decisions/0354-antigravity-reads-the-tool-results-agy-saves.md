@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0395
 ---
 
 # Antigravity's model reads the tool results agy saves, and its turns report their output

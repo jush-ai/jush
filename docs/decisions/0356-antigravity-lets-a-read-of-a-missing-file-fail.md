@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: superseded by 0395
 ---
 
 # Antigravity lets its model's read of a missing file fail, and the turn goes on

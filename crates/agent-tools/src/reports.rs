@@ -10,7 +10,7 @@
 //! transcript, so a report dropped because a look showed the end first moves
 //! nothing.
 
-use jush_agent_transcript::{REPLAY_CHARS, report_text};
+use jush_agent_transcript::{TextBudget, report_text};
 use jush_device_interface::CommandStatus;
 use jush_shared_types::{CommandId, CommandReport, ReportEvent, StoppedBy};
 
@@ -81,7 +81,7 @@ pub fn end_report(
 pub fn fill_output(report: &mut CommandReport, status: &CommandStatus) {
     report.output.clear();
     let others = report_text(report).chars().count();
-    report.output = report_output(status, REPLAY_CHARS.saturating_sub(others));
+    report.output = report_output(status, TextBudget::REPLAY.less(others));
 }
 
 /// A report of `event`, without output yet.

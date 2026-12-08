@@ -216,6 +216,7 @@ impl ProviderRuntime for GoogleRuntime {
             // `functionResponse` (`crates/provider-common/src/contract.rs`).
             messages: MediaKinds::ALL,
             tool_results: MediaKinds::ALL,
+            tool_result_bytes: None,
         }
     }
 }

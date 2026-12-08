@@ -110,6 +110,7 @@ pub use frames::{shell_output, shell_status, stored_running_commands};
 use input::{Hold, ShellInput, parse};
 pub use reports::{EndOf, end_report, fill_output, progress_report};
 pub use jush_agent_transcript::duration;
+use jush_agent_transcript::{REPLAY_CHARS, TextBudget};
 pub use result::{
     Look, Moved, VIEW_CHARS, interrupted_look, look_text, report_media, report_output, whole_look_text, whole_status,
 };
@@ -130,6 +131,14 @@ pub use workflow::{
 ///
 /// A page goes into the model's context window, which the vendor limits.
 pub const PAGE_CHARS: usize = 12_000;
+
+/// The budget of a page of `jush shell output` for an agent whose tool
+/// results have the budget `result`, or a part of it: the room a result's
+/// own lines take beside a page of [`PAGE_CHARS`] stays free, so the page is
+/// never cut.
+pub fn page_budget(result: TextBudget) -> TextBudget {
+    result.whole().less(REPLAY_CHARS - PAGE_CHARS)
+}
 
 /// The conversation's command numbers, as its tree store gives
 /// them out.
