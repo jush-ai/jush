@@ -115,8 +115,10 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
         // The machine stays awake from the action's first request to its
         // end, however long its process waits on a tool's result.
         runtime.slot.act(&*runtime.placement);
-        let mut live = match runtime.slot.take() {
-            Some(mut live) if live.serves(&request) => {
+        let kept = runtime.slot.take();
+        let declined = kept.as_ref().and_then(|live| live.serves(&request).err());
+        let mut live = match kept {
+            Some(mut live) if declined.is_none() => {
                 match cancel.run_until_cancelled(live.give(&runtime.shared, &request)).await {
                     None => {
                         live.close().await;
@@ -132,6 +134,12 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
             }
             previous => {
                 if let Some(previous) = previous {
+                    tracing::info!(
+                        event = "antigravity.process_replaced",
+                        node = %request.session_id,
+                        reason = declined,
+                        "a kept process could not go on with the request; a new one opens the session's history"
+                    );
                     previous.close().await;
                 }
                 let started = Live::start(&runtime.shared, &*runtime.placement, &request, &runtime.parking);
