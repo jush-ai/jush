@@ -426,6 +426,22 @@ impl RemoteDevice {
         Ok((entries, read_at))
     }
 
+    /// The device's Windows logical drives, empty on Unix, with the device's
+    /// number before it listed.
+    pub async fn list_drives(
+        &self,
+    ) -> Result<(Vec<jush_runner_protocol::files::Drive>, ReadAt), DeviceError> {
+        let link = self.link()?;
+        let _lease = self.admit()?;
+        let answer = link
+            .call(Expected::Fs("drives"), |id| Inbound::FsDrives { id })
+            .await?;
+        let Answer::Fs(FsResult::Drives(drives), read_at) = answer else {
+            return Err(mismatch());
+        };
+        Ok((drives, read_at))
+    }
+
     /// A pipe to the device's runner that this process fills.
     pub fn write_pipe(&self) -> Result<Pipe, DeviceError> {
         let link = self.link()?;

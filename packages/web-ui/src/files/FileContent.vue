@@ -20,7 +20,7 @@ import { formatByteRatio, linkSentence } from './format'
 import { t as shared } from '../locales/text'
 import { t } from './locales/text'
 import { baseName } from '@jush-ai/utils'
-import { parentPath } from './paths'
+import { isWindowsPath, parentPath, sameEntryName } from './paths'
 import { hasSourceView, isHtml, missingFile, previewKind, tooLargeNote } from './preview'
 import { hasAnswered } from './file-cache'
 import { useShowing } from './showing'
@@ -163,7 +163,11 @@ const folder = useShowing(
 /** The file as its folder's listing names it; undefined before the listing, or when it does not name it. */
 const listed = computed(() => {
   const path = props.path
-  return path === null ? undefined : folder.entry.value?.value?.find((entry) => entry.name === baseName(path))
+  if (path === null)
+    return undefined
+  const windows = props.source.platform === 'windows' || isWindowsPath(path)
+  const name = baseName(path)
+  return folder.entry.value?.value?.find((entry) => sameEntryName(entry.name, name, windows))
 })
 /** The file, when it is a link whose target cannot be reached, as its folder's listing says. */
 const brokenLink = computed(() => listed.value?.link?.broken ? listed.value.link : null)

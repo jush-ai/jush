@@ -8,7 +8,7 @@ import DeviceMenu from '@jush-ai/web-ui/targets/DeviceMenu.vue'
 import ProjectDirectoryMenu from '@jush-ai/web-ui/targets/ProjectDirectoryMenu.vue'
 import MoveConversationDialog from '@jush-ai/web-ui/targets/MoveConversationDialog.vue'
 import { useMoveQuestion } from '@jush-ai/web-ui/targets/move-question'
-import { homePath } from '@jush-ai/web-ui/files/paths'
+import { baseName, homePath } from '@jush-ai/web-ui/files/paths'
 import type { DeviceOption, MenuDevice } from '@jush-ai/web-ui/targets/types'
 import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
 import { useMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
@@ -74,7 +74,9 @@ const folder = ref<{ deviceId: string; path: string; worktree: { name: string; p
  * the move makes a project as the product's does.
  */
 const projectDirectories = ref(fileDevices.flatMap((device) =>
-  (device.places.find((group) => group.label === 'Recent')?.places ?? []).map((place) => ({ deviceId: device.id, path: place.path })),
+  (device.places.find((group) => group.label === 'Recent')?.places ?? [])
+    .filter((place): place is typeof place & { path: string } => place.path !== null)
+    .map((place) => ({ deviceId: device.id, path: place.path })),
 ))
 /** The projects on the session's device, which the directory menu lists. */
 const deviceProjects = computed(() => {
@@ -104,7 +106,7 @@ function settle(deviceId: string, path: string): void {
     projectDirectories.value = [...projectDirectories.value, { deviceId, path }]
   }
 }
-const projectName = computed(() => folder.value.path.split('/').filter(Boolean).at(-1) ?? null)
+const projectName = computed(() => baseName(folder.value.path) || null)
 const primaryDevice = computed<MenuDevice>(() => {
   const device = devices.find((candidate) => candidate.id === folder.value.deviceId)
   return device

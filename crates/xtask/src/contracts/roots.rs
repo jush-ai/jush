@@ -258,6 +258,7 @@ pub fn web() -> Vec<Root> {
         receives::<attachments::AttachmentCheckAnswer>(),
         receives::<attachments::ConversationAttachment>(),
         receives::<files::Directory>(),
+        receives::<files::DeviceDrives>(),
         sends::<files::DirectoryLists>(),
         receives::<files::ListedDirectories>(),
         sends::<files::SearchRequest>(),
@@ -324,5 +325,6 @@ pub fn web() -> Vec<Root> {
         receives::<direct::TextOpened>(),
         receives::<direct::VideoOpened>(),
         receives::<direct::Listed>(),
+        receives::<direct::DrivesListed>(),
     ]
 }

@@ -161,11 +161,11 @@ function keydown(event: KeyboardEvent): void {
 }
 
 function fileName(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1)
+  return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1)
 }
 
 function folderOf(path: string): string {
-  const slash = path.lastIndexOf('/')
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
   return slash < 0 ? '' : path.slice(0, slash)
 }
 

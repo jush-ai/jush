@@ -1,3 +1,4 @@
+import { baseName } from '@jush-ai/utils'
 import { z } from 'zod'
 import { schemaRefusal, workflowChoiceSchema } from '@jush-ai/protocol'
 import { waitingCommentSchema } from '@jush-ai/web-ui/agent/comments/comments'
@@ -340,7 +341,7 @@ function storedFile(file: z.infer<typeof draftFileSchema>): z.infer<typeof fileS
   return {
     kind: 'reference',
     id,
-    name: file.path.split('/').pop() || file.path,
+    name: baseName(file.path) || file.path,
     device: file.deviceId,
     path: file.path,
     deviceId: file.deviceId,

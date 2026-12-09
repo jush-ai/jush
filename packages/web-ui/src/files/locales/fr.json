@@ -17,6 +17,7 @@
     "enclosingFolders": "Dossiers parents",
     "device": "Appareil",
     "up": "Remonter",
+    "thisPc": "Ce PC",
     "places": "Emplacements",
     "newFolder": "Nouveau dossier",
     "hideHidden": "Masquer les fichiers cachés",
@@ -28,6 +29,7 @@
     "selectedFolder": "Dossier sélectionné :",
     "selectedFile": "Fichier sélectionné :",
     "selectFile": "Sélectionnez un fichier",
+    "selectFolderPrompt": "Sélectionnez un dossier",
     "selectFolderOrUse": "Sélectionnez un dossier ou utilisez",
     "linkReadFailed": "Impossible de relire le lien.",
     "folderNotCreated": "Impossible de créer « {name} ».",
@@ -39,16 +41,20 @@
   "list": {
     "name": "Nom",
     "dateModified": "Date de modification",
+    "freeSpace": "Espace libre",
     "size": "Taille",
     "files": "Fichiers",
     "folders": "Dossiers",
+    "drives": "Lecteurs",
     "newFolderName": "Nom du nouveau dossier",
     "newFolderDefault": "Nouveau dossier",
     "empty": "Dossier vide",
+    "noDrives": "Aucun lecteur trouvé",
     "notFound": "Ce dossier n’existe pas.",
     "noPermission": "Vous n’avez pas l’autorisation d’ouvrir ce dossier.",
     "offline": "L’appareil est hors ligne.",
-    "unreadable": "Impossible de lire ce dossier."
+    "unreadable": "Impossible de lire ce dossier.",
+    "unreadableDrives": "Impossible de lister les lecteurs."
   },
   "directoryMenu": {
     "noAccess": "Aucun accès",

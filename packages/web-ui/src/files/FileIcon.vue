@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, type Component } from 'vue'
 import { File, Folder } from '@lucide/vue'
 import { regionForm } from '../infra/region-wait'
 import { ensureFileIconTheme, fileIconTheme, iconPicture } from './file-icon-theme'
@@ -21,6 +21,8 @@ const props = withDefaults(
     isDirectory: boolean
     /** A theme icon id that overrides what the name resolves to. */
     icon?: string
+    /** A Lucide/custom icon component drawn in place of the theme glyph (such as a drive icon). */
+    glyph?: Component
     size?: number
   }>(),
   { size: 16 },
@@ -50,8 +52,9 @@ const form = computed(() => regionForm(
     class="inline-flex shrink-0 items-center justify-center"
     :style="{ width: `${size}px`, height: `${size}px` }"
   >
+    <component :is="props.glyph" v-if="props.glyph" :size="size - 2" class="text-fg-muted" />
     <img
-      v-if="src && form === 'final'"
+      v-else-if="src && form === 'final'"
       :src="src"
       :width="size"
       :height="size"

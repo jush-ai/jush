@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use jush_shared_types::ReadAt;
 
-use crate::files::{DirectoryEntry, FileWatchRequest};
+use crate::files::{DirectoryEntry, Drive, FileWatchRequest};
 
 /// The most bytes of one binary message on a channel: a data channel's own
 /// messages are limited by the browsers and by SCTP.
@@ -328,6 +328,13 @@ pub enum ChannelHeader {
         #[garde(inner(length(min = 1), custom(without_nul)))]
         path: Option<String>,
     },
+    /// The device's Windows logical drives; empty on Unix.
+    Drives {
+        #[garde(custom(conversation_name))]
+        conversation: String,
+        #[garde(length(min = 1), custom(without_nul))]
+        cwd: String,
+    },
     /// Makes a directory with its parents.
     Mkdir {
         #[garde(custom(conversation_name))]
@@ -381,6 +388,7 @@ impl ChannelHeader {
         | Self::Write { conversation, cwd, .. }
         | Self::Text { conversation, cwd, .. }
         | Self::List { conversation, cwd, .. }
+        | Self::Drives { conversation, cwd }
         | Self::Mkdir { conversation, cwd, .. }
         | Self::Delete { conversation, cwd, .. }
         | Self::Search { conversation, cwd, .. }
@@ -575,6 +583,16 @@ pub struct Listed {
     #[schemars(with = "jush_shared_types::Nullable<String>")]
     pub home: Option<String>,
     pub entries: Vec<DirectoryEntry>,
+    pub read_at: ReadAt,
+}
+
+/// A `drives` answer, the relay's `{ drives }`, with the device's number
+/// before it listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DrivesListed {
+    pub ok: bool,
+    pub drives: Vec<Drive>,
     pub read_at: ReadAt,
 }
 

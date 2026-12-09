@@ -21,6 +21,7 @@ use super::{
     DirEntry, FileHash, FileRead, FileStat, GitBranches, GitChanges, GitCommit, GitLog, GitRepositories, Looked,
     OpenedFile,
 };
+use crate::files::Drive;
 
 /// A successful fs call's reply.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +51,7 @@ pub enum FsResult {
     Stat(FileStat),
     Lstat(FileStat),
     Readdir(Vec<DirEntry>),
+    Drives(Vec<Drive>),
     Mkdir,
     Rm,
     Cp,
@@ -80,6 +82,7 @@ impl FsResult {
             Self::Stat(_) => "stat",
             Self::Lstat(_) => "lstat",
             Self::Readdir(_) => "readdir",
+            Self::Drives(_) => "drives",
             Self::Mkdir => "mkdir",
             Self::Rm => "rm",
             Self::Cp => "cp",
@@ -147,6 +150,7 @@ impl Serialize for FsOk {
                 reply.serialize_field("result", stat)?;
             }
             FsResult::Readdir(entries) => reply.serialize_field("result", entries)?,
+            FsResult::Drives(drives) => reply.serialize_field("result", drives)?,
             FsResult::WriteFile(name)
             | FsResult::Readlink(name)
             | FsResult::Realpath(name)
@@ -234,6 +238,7 @@ impl ReplyResult for FsResult {
             "stat" => Self::Stat(map.next_value()?),
             "lstat" => Self::Lstat(map.next_value()?),
             "readdir" => Self::Readdir(map.next_value()?),
+            "drives" => Self::Drives(map.next_value()?),
             "mkdir" => none(map, Self::Mkdir)?,
             "rm" => none(map, Self::Rm)?,
             "cp" => none(map, Self::Cp)?,

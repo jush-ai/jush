@@ -135,6 +135,22 @@ export interface FileText {
 /** The operating system behind a source; picks the root glyph. */
 export type FileBrowserPlatform = 'macos' | 'linux' | 'windows'
 
+/** What kind of volume a Windows drive letter refers to. */
+export type FileBrowserDriveKind = 'fixed' | 'removable' | 'network' | 'optical' | 'ram' | 'other'
+
+/** One logical drive of a Windows device (`C:\`, `D:\`). */
+export interface FileBrowserDrive {
+  /** Drive root path, uppercase letter with trailing backslash (`C:\`). */
+  path: string
+  /** Nonempty volume label when reported by the system, such as `Workspace`. */
+  label?: string
+  kind: FileBrowserDriveKind
+  /** Total capacity in bytes, when reported. */
+  size?: number
+  /** Free bytes available to the user, when reported. */
+  available?: number
+}
+
 /**
  * The directory tree behind one file browser: where it starts, what runs it and how
  * it reads.
@@ -151,6 +167,10 @@ export interface FileBrowserSource {
   list(path: string): Promise<FileBrowserEntry[]>
   /** Shows one directory's listing until released. */
   showListing(path: string): Showing<FileBrowserEntry[]>
+  /** Lists the Windows device's logical drives once; absent on Unix and sources without drive browsing. */
+  listDrives?(): Promise<FileBrowserDrive[]>
+  /** Shows the Windows device's logical drives until released; present with `listDrives`. */
+  showDrives?(): Showing<FileBrowserDrive[]>
   /**
    * Makes the directory at `path` and any missing above it; one already
    * there is left as it is. Absent when the source cannot create
@@ -224,10 +244,11 @@ export interface FileDirectory {
   name?: string
 }
 
-/** A shortcut in the sidebar: a home, a recent project, a pinned directory. */
+/** A shortcut in the sidebar: a home, This PC on Windows, a recent project, a pinned directory. */
 export interface FileBrowserPlace {
-  path: string
-  /** Defaults to the last segment of the path. */
+  /** Real directory path, or `null` for the Windows drives view (This PC). */
+  path: string | null
+  /** Defaults to the last segment of the path, or This PC when `path` is null. */
   label?: string
   /** A Material Icon Theme id in place of the one the path's name resolves to, e.g. `folder-home`. */
   icon?: string

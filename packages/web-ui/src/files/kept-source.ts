@@ -14,11 +14,12 @@ import { reactive } from 'vue'
 import { goneMessage, type Answered, type DeviceFiles, type KeptSpec, type Read, type Showing } from './file-cache'
 import { baseName } from '@jush-ai/utils'
 import { t } from './locales/text'
-import { parentPath } from './paths'
+import { isWindowsPath, joinPath, parentPath, sameEntryName, samePath } from './paths'
 import type { ChangeSetSource, ChangeSides, WorkingTreeChange } from './changes'
 import type { BranchList, CommitDetails, CommitHistorySource, CommitLogPage } from './history'
 import type { WatchChannel } from './watch-channel'
 import type {
+  FileBrowserDrive,
   FileBrowserEntry,
   FileBrowserSource,
   FileContents,
@@ -42,6 +43,8 @@ export interface ContentReads {
  */
 export interface FileReads extends Pick<FileBrowserSource, 'platform' | 'home' | 'createDirectory' | 'upload' | 'remove' | 'search'> {
   list(path: string): Promise<Answered<FileBrowserEntry[]>>
+  /** Lists the Windows device's logical drives; absent on Unix and sources without drive browsing. */
+  listDrives?(): Promise<Answered<FileBrowserDrive[]>>
   /**
    * A file's text with its version. A read the browser's cache does not
    * hold, as a direct channel's, answers unchanged when the file still has
@@ -71,6 +74,15 @@ function listingSpec(reads: FileReads, path: string, { watch, details }: KeptSou
     read: () => reads.list(path),
     // Its names are its text.
     size: (entries) => entries.reduce((sum, entry) => sum + entry.name.length, 0),
+  }
+}
+
+function drivesSpec(listDrives: NonNullable<FileReads['listDrives']>): KeptSpec<FileBrowserDrive[]> {
+  return {
+    kind: 'drives',
+    path: '',
+    read: () => listDrives(),
+    size: (drives) => drives.reduce((sum, drive) => sum + drive.path.length + (drive.label?.length ?? 0), 0),
   }
 }
 
@@ -124,24 +136,33 @@ export function keptSource(reads: FileReads, options: KeptSourceOptions): FileBr
    * and each folder above it is in its own: a write makes the folders it
    * needs, and a folder listed already keeps what was listed of it.
    */
+  const windows = reads.platform === 'windows' || isWindowsPath(reads.home)
   const added = (directory: string, entry: FileBrowserEntry) => {
-    files.amend(listing(directory), (entries) => [...entries.filter((kept) => kept.name !== entry.name), entry])
-    for (let folder = directory; parentPath(folder) !== folder; folder = parentPath(folder)) {
+    files.amend(listing(directory), (entries) => [...entries.filter((kept) => !sameEntryName(kept.name, entry.name, windows)), entry])
+    for (let folder = directory; !samePath(parentPath(folder), folder); folder = parentPath(folder)) {
       const made: FileBrowserEntry = { name: baseName(folder), isDirectory: true }
       files.amend(listing(parentPath(folder)), (entries) =>
-        entries.some((kept) => kept.name === made.name) ? entries : [...entries, made])
+        entries.some((kept) => sameEntryName(kept.name, made.name, windows)) ? entries : [...entries, made])
     }
   }
   /** Nothing is at `path` now. */
   const removed = (path: string) => {
-    files.amend(listing(parentPath(path)), (entries) => entries.filter((kept) => kept.name !== baseName(path)))
+    const name = baseName(path)
+    files.amend(listing(parentPath(path)), (entries) => entries.filter((kept) => !sameEntryName(kept.name, name, windows)))
   }
+  const listDrives = reads.listDrives
   const readText = reads.readText
   return {
     platform: reads.platform,
     home: reads.home,
     list: (path) => files.get(listing(path)),
     showListing: (path) => files.show(listing(path)),
+    ...(listDrives
+      ? {
+          listDrives: () => files.get(drivesSpec(listDrives)),
+          showDrives: () => files.show(drivesSpec(listDrives)),
+        }
+      : {}),
     ...(readText
       ? {
           read: async (path: string) => (await files.get(textSpec(readText, path, watch))).text,
@@ -218,7 +239,7 @@ export function keptChangeSet(
 ): ChangeSetSource & { refresh(): void; show(): Showing<ChangesList> } {
   const { files } = options
   const watch = options.watch ?? null
-  const absolute = (path: string) => `${root.replace(/\/$/, '')}/${path}`
+  const absolute = (path: string) => joinPath(root, path)
   const listSpec: KeptSpec<ChangesList> = {
     kind: 'changes',
     path: root,
@@ -318,7 +339,7 @@ export function keptHistory(reads: HistoryReads, root: string, options: KeptSour
     ...(immutable ? { immutable, subjects: () => [] } : { subjects: head }),
   })
   const messages = (commits: readonly { message: string }[]) => commits.reduce((sum, commit) => sum + commit.message.length, 0)
-  const absolute = (path: string) => `${root.replace(/\/$/, '')}/${path}`
+  const absolute = (path: string) => joinPath(root, path)
   const contents = new Map<string, FileContents>()
   return {
     showBranches: () => files.show(answer('branches', () => reads.branches(), (list) => list.branches.length)),

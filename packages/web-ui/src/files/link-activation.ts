@@ -7,7 +7,7 @@
  * that found.
  */
 import { baseName } from '@jush-ai/utils'
-import { parentPath } from './paths'
+import { isWindowsPath, parentPath, sameEntryName } from './paths'
 import { FileBrowserError, type FileBrowserEntry, type FileBrowserSource } from './types'
 
 /**
@@ -37,7 +37,9 @@ export async function readLinkAgain(
     const failure = showing.entry.failure
     if (failure)
       throw new FileBrowserError(failure.kind, failure.message, { requestId: failure.requestId ?? null })
-    return showing.entry.value?.find((entry) => entry.name === baseName(path))
+    const name = baseName(path)
+    const windows = isWindowsPath(path)
+    return showing.entry.value?.find((entry) => sameEntryName(entry.name, name, windows))
   } finally {
     showing.release()
   }

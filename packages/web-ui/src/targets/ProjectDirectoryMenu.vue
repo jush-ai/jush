@@ -13,6 +13,8 @@ import MenuDivider from '@jush-ai/web-ui/ui/MenuDivider.vue'
 import FileBrowserDialog from '@jush-ai/web-ui/files/FileBrowserDialog.vue'
 import DirectoryChoice from '@jush-ai/web-ui/files/DirectoryChoice.vue'
 import type { OverlayStore } from '@jush-ai/web-ui/overlay/overlayStore'
+import { baseName } from '@jush-ai/utils'
+import { isRootPath, normalizePath } from '../files/paths'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import { COMPACT_LABEL_CLASS, useRoomLabel } from '../ui/label-room'
 import type {
@@ -52,9 +54,14 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ selectProject: [id: string] }>()
 const directoryOpen = ref(false)
-const directoryName = computed(
-  () => props.projectName ?? props.path?.split('/').filter(Boolean).at(-1) ?? '/',
-)
+const directoryName = computed(() => {
+  if (props.projectName)
+    return props.projectName
+  if (!props.path)
+    return '/'
+  const normalized = normalizePath(props.path)
+  return isRootPath(normalized) ? normalized : baseName(normalized) || '/'
+})
 // The directory gives up its name before the device does: its tooltip already says the whole path.
 const directoryLabel = ref<HTMLElement | null>(null)
 const directoryCompact = useRoomLabel(directoryLabel, () => directoryName.value, 1)

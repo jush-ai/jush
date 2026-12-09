@@ -1,21 +1,41 @@
-import { landmarkIcon } from './file-icons'
-import { pathSegments } from './paths'
+import type { Component } from 'vue'
+import { driveGlyphForPath, landmarkIcon } from './file-icons'
+import { isDrivePath, pathSegments } from './paths'
 import type { FileBrowserSource } from './types'
 
-/** One crumb of a path bar: a directory on the way to the path, or the path itself. */
+/** One crumb of a path bar: This PC, a drive root, a directory on the way to the path, or the path itself. */
 export interface Crumb {
   name: string
-  path: string
-  /** The root's and the home's landmark glyph, which the crumb wears in place of a folder's. */
+  /** Real path, or `null` for the Windows drives view (This PC). */
+  path: string | null
+  /** Landmark theme icon id (`folder-windows`, `folder-home`, `folder-macos`, `folder-linux`). */
   icon: string | undefined
+  /** Custom glyph component when the crumb wears one instead of a theme folder (drive roots). */
+  glyph?: Component
 }
 
 /**
- * A path bar's crumbs: the whole path, from the device's root down to the path
- * itself, the root and the home wearing their glyphs.
+ * A path bar's crumbs: the whole path, from the device's root (or This PC on
+ * Windows with drive listing) down to the path itself.
  */
-export function pathCrumbs(path: string, source: Pick<FileBrowserSource, 'platform' | 'home'>): Crumb[] {
-  return pathSegments(path).map((segment) => ({ ...segment, icon: landmarkIcon(segment.path, source) }))
+export function pathCrumbs(
+  path: string | null,
+  source: Pick<FileBrowserSource, 'platform' | 'home'> & Partial<Pick<FileBrowserSource, 'showDrives'>>,
+  thisPcLabel: string,
+): Crumb[] {
+  const hasDrives = source.platform === 'windows' && source.showDrives !== undefined
+  if (path === null) {
+    return [{ name: thisPcLabel, path: null, icon: landmarkIcon(null, source) }]
+  }
+  const segments: Crumb[] = pathSegments(path).map((segment) => ({
+    ...segment,
+    icon: landmarkIcon(segment.path, source),
+    glyph: driveGlyphForPath(segment.path),
+  }))
+  if (hasDrives && isDrivePath(path)) {
+    return [{ name: thisPcLabel, path: null, icon: landmarkIcon(null, source) }, ...segments]
+  }
+  return segments
 }
 
 /** A crumb's width with its name, and as its glyph alone. */

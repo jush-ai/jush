@@ -22,7 +22,7 @@ use jush_web_api_protocol::devices::{
 };
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::files::{
-    CreateDeviceDirectory, CreatedDirectory, DeviceDirectoryQuery, Directory,
+    CreateDeviceDirectory, CreatedDirectory, DeviceDirectoryQuery, DeviceDrives, Directory,
 };
 use jush_web_api_protocol::ids::DeviceId;
 use jush_web_api_protocol::workflows::{KeptWorkflowList, WorkflowsQuery};
@@ -185,6 +185,29 @@ pub(super) async fn browse(
         .await??;
     let (directory, read_at) = listed;
     Ok(super::files::read_answer(&read_at, Json(directory)))
+}
+
+/// A paired Windows device's logical drives, empty on Unix, read at the
+/// device's number it answers.
+pub(super) async fn drives(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    let device = owned_device(&state, &user.id, &id, Some(DeviceKind::User)).await?;
+    let (drives, read_at) = state
+        .shards
+        .of(&user.id)
+        .call(move |shard, _| async move {
+            let remote = shard
+                .devices()
+                .device_access(&device.id)
+                .await
+                .ok_or_else(ApiError::device_offline)?;
+            remote.list_drives().await.map_err(device_fs_error)
+        })
+        .await??;
+    Ok(super::files::read_answer(&read_at, Json(DeviceDrives { drives })))
 }
 
 /// `GET /devices/:id/workflows?directory=`: the Workflow menu's list for a new

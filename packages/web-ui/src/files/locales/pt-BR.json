@@ -17,6 +17,7 @@
     "enclosingFolders": "Pastas superiores",
     "device": "Dispositivo",
     "up": "Subir",
+    "thisPc": "Este computador",
     "places": "Locais",
     "newFolder": "Nova pasta",
     "hideHidden": "Ocultar arquivos ocultos",
@@ -28,6 +29,7 @@
     "selectedFolder": "Pasta selecionada:",
     "selectedFile": "Arquivo selecionado:",
     "selectFile": "Selecione um arquivo",
+    "selectFolderPrompt": "Selecione uma pasta",
     "selectFolderOrUse": "Selecione uma pasta ou use",
     "linkReadFailed": "Não foi possível ler o link novamente.",
     "folderNotCreated": "Não foi possível criar “{name}”.",
@@ -39,16 +41,20 @@
   "list": {
     "name": "Nome",
     "dateModified": "Data de modificação",
+    "freeSpace": "Espaço livre",
     "size": "Tamanho",
     "files": "Arquivos",
     "folders": "Pastas",
+    "drives": "Unidades",
     "newFolderName": "Nome da nova pasta",
     "newFolderDefault": "Nova pasta",
     "empty": "Pasta vazia",
+    "noDrives": "Nenhuma unidade encontrada",
     "notFound": "Esta pasta não existe.",
     "noPermission": "Você não tem permissão para abrir esta pasta.",
     "offline": "O dispositivo está offline.",
-    "unreadable": "Não foi possível ler esta pasta."
+    "unreadable": "Não foi possível ler esta pasta.",
+    "unreadableDrives": "Não foi possível listar as unidades."
   },
   "directoryMenu": {
     "noAccess": "Sem acesso",

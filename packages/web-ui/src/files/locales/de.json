@@ -17,6 +17,7 @@
     "enclosingFolders": "Übergeordnete Ordner",
     "device": "Gerät",
     "up": "Nach oben",
+    "thisPc": "Dieser PC",
     "places": "Orte",
     "newFolder": "Neuer Ordner",
     "hideHidden": "Versteckte Dateien ausblenden",
@@ -28,6 +29,7 @@
     "selectedFolder": "Ausgewählter Ordner:",
     "selectedFile": "Ausgewählte Datei:",
     "selectFile": "Wähle eine Datei aus",
+    "selectFolderPrompt": "Wähle einen Ordner aus",
     "selectFolderOrUse": "Wähle einen Ordner aus oder verwende",
     "linkReadFailed": "Der Link konnte nicht erneut gelesen werden.",
     "folderNotCreated": "„{name}“ konnte nicht erstellt werden.",
@@ -39,16 +41,20 @@
   "list": {
     "name": "Name",
     "dateModified": "Änderungsdatum",
+    "freeSpace": "Freier Speicher",
     "size": "Größe",
     "files": "Dateien",
     "folders": "Ordner",
+    "drives": "Laufwerke",
     "newFolderName": "Name des neuen Ordners",
     "newFolderDefault": "Neuer Ordner",
     "empty": "Leerer Ordner",
+    "noDrives": "Keine Laufwerke gefunden",
     "notFound": "Dieser Ordner existiert nicht.",
     "noPermission": "Du hast keine Berechtigung, diesen Ordner zu öffnen.",
     "offline": "Das Gerät ist offline.",
-    "unreadable": "Dieser Ordner konnte nicht gelesen werden."
+    "unreadable": "Dieser Ordner konnte nicht gelesen werden.",
+    "unreadableDrives": "Laufwerke konnten nicht aufgelistet werden."
   },
   "directoryMenu": {
     "noAccess": "Kein Zugriff",

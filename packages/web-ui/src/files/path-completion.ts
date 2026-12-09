@@ -11,21 +11,31 @@ import { computed, ref, watch, type ComputedRef } from 'vue'
 import { stepHighlight } from '../composables/list-highlight'
 import fuzzysort from 'fuzzysort'
 import { compareFileNames } from './file-browser-state'
-import { expandHome, isHiddenName, normalizePath, resolveDevicePath } from './paths'
+import {
+  expandHome,
+  isAbsoluteDevicePath,
+  isHiddenName,
+  isWindowsPath,
+  normalizePath,
+  resolveDevicePath,
+  sameEntryName,
+} from './paths'
 import { useShowing } from './showing'
-import type { FileBrowserEntry, FileBrowserSource } from './types'
+import type { FileBrowserDrive, FileBrowserDriveKind, FileBrowserEntry, FileBrowserSource } from './types'
 
 /** What a field offers: directories only, as a project's folder, or files too, as an address bar. */
 export type PathCompletionKind = 'directory' | 'any'
 
-/** Where the caret stands in a path: the directory it lists and the query that filters it. */
+/** Where the caret stands in a path: the directory it lists (or `null` for Windows drives) and the query that filters it. */
 export interface CompletionSpot {
-  /** The directory whose entries are offered, absolute and normalized. */
-  directory: string
-  /** What follows the last slash before the caret. */
+  /** The directory whose entries are offered, absolute and normalized; `null` when completing Windows drive roots. */
+  directory: string | null
+  /** What follows the last separator before the caret. */
   query: string
   /** Where the query starts in the text; the caret ends it. */
   start: number
+  /** Separator appended to a completed directory (`\` on Windows, `/` on POSIX). */
+  separator: '/' | '\\'
 }
 
 /** A field's text and where its caret sits, after an edit. */
@@ -37,29 +47,65 @@ export interface PathEdit {
 /** One row of the menu: an entry and the characters of its name the query matched. */
 export interface Completion {
   entry: FileBrowserEntry
+  /** Nonempty volume label when completing a Windows drive. */
+  label?: string
+  /** Drive kind when completing a Windows drive. */
+  driveKind?: FileBrowserDriveKind
   indexes: readonly number[]
 }
 
 /**
  * The spot the caret stands at in `text`. The text before the caret splits at its
- * last slash: up to and including it is the directory, the rest the query.
+ * last separator: up to and including it is the directory, the rest the query.
  *
- * A leading `~/` is `home`. A relative directory starts from `base`, and without a
- * base it offers nothing.
+ * A leading `~/` or `~\` is `home`. A relative directory starts from `base`;
+ * without a base on Windows, a drive letter prefix (`C`, `C:`) completes from
+ * the device's drives.
  */
 export function completionSpot(
   text: string,
   caret: number,
-  places: { home: string; base?: string },
+  places: { home: string; base?: string; platform?: FileBrowserSource['platform'] },
 ): CompletionSpot | null {
   const before = text.slice(0, caret)
-  const start = before.lastIndexOf('/') + 1
+  const windows = places.platform === 'windows' ||
+    isWindowsPath(places.home) ||
+    (places.base !== undefined && isWindowsPath(places.base)) ||
+    isWindowsPath(before)
+  const lastSep = windows
+    ? Math.max(before.lastIndexOf('/'), before.lastIndexOf('\\'))
+    : before.lastIndexOf('/')
+  const start = lastSep + 1
+  if (lastSep === -1) {
+    // A drive prefix with a colon (`D:`) cannot be a Windows entry name, so it
+    // always completes drives even when relative paths resolve against `base`.
+    if (windows && /^[A-Za-z]:$/.test(before))
+      return { directory: null, query: before, start: 0, separator: '\\' }
+    if (places.base === undefined) {
+      if (windows && /^[A-Za-z]$/.test(before))
+        return { directory: null, query: before, start: 0, separator: '\\' }
+      return null
+    }
+    const directory = normalizePath(places.base)
+    return {
+      directory,
+      query: before,
+      start: 0,
+      separator: isWindowsPath(directory) ? '\\' : '/',
+    }
+  }
   const typed = before.slice(0, start)
   const expanded = expandHome(typed, places.home)
-  if (places.base === undefined && !expanded.startsWith('/'))
+  if (places.base === undefined && !isAbsoluteDevicePath(expanded))
     return null
   const absolute = places.base === undefined ? expanded : resolveDevicePath(places.base, expanded)
-  return { directory: normalizePath(absolute), query: before.slice(start), start }
+  const directory = normalizePath(absolute)
+  return {
+    directory,
+    query: before.slice(start),
+    start,
+    separator: isWindowsPath(directory) ? '\\' : '/',
+  }
 }
 
 /**
@@ -97,24 +143,45 @@ export function rankCompletions(
  * caret stays as it was; the caret ends the name.
  */
 export function completeWith(text: string, caret: number, spot: CompletionSpot, entry: FileBrowserEntry): PathEdit {
-  const name = entry.isDirectory ? `${entry.name}/` : entry.name
+  const needsSeparator = entry.isDirectory && !entry.name.endsWith(spot.separator)
+  const name = needsSeparator ? `${entry.name}${spot.separator}` : entry.name
   return {
     text: `${text.slice(0, spot.start)}${name}${text.slice(caret)}`,
     caret: spot.start + name.length,
   }
 }
 
+function rankDriveCompletions(drives: readonly FileBrowserDrive[], query: string): Completion[] {
+  const results = fuzzysort.go(query, drives, { key: 'path', threshold: 0, limit: 0 })
+  return [...results]
+    .sort((a, b) => (b.score - a.score) || compareFileNames(a.obj.path, b.obj.path))
+    .map((result) => ({
+      entry: { name: result.obj.path, isDirectory: true },
+      label: result.obj.label,
+      driveKind: result.obj.kind,
+      indexes: [...result.indexes],
+    }))
+}
+
 /** Shows the listing of `directory` while it is the one asked for; a source without listings shows none. */
 function useListing(
   source: () => Partial<Pick<FileBrowserSource, 'showListing'>>,
-  directory: () => string | undefined,
+  directory: () => string | null | undefined,
 ) {
-  return useShowing(source, directory, (shown, path) => shown.showListing?.(path))
+  return useShowing(source, () => directory() ?? undefined, (shown, path) => shown.showListing?.(path))
+}
+
+/** Shows the Windows drives while completing a drive prefix. */
+function useDrives(
+  source: () => Partial<Pick<FileBrowserSource, 'showDrives'>>,
+  active: () => boolean,
+) {
+  return useShowing(source, () => (active() ? 'drives' : undefined), (shown) => shown.showDrives?.())
 }
 
 export interface PathCompletionOptions {
   /** Lists the directories and names the home; without `showListing` nothing is offered. */
-  source: () => Pick<FileBrowserSource, 'home'> & Partial<Pick<FileBrowserSource, 'showListing'>>
+  source: () => Pick<FileBrowserSource, 'home'> & Partial<Pick<FileBrowserSource, 'platform' | 'showListing' | 'showDrives'>>
   /** Where a relative path starts; without it a relative path is offered nothing. */
   base: () => string | undefined
   kind: () => PathCompletionKind
@@ -139,12 +206,19 @@ export function usePathCompletion(options: PathCompletionOptions) {
   // Escape put the menu away until the caret's spot changes.
   const dismissed = ref(false)
   const listing = useListing(options.source, () => spot.value?.directory)
+  const drives = useDrives(options.source, () => spot.value !== null && spot.value.directory === null)
 
   const rows = computed(() => {
     const at = spot.value
+    if (!at)
+      return []
+    if (at.directory === null) {
+      const listed = drives.entry.value?.value
+      return listed ? rankDriveCompletions(listed, at.query) : []
+    }
     // A directory that cannot be listed offers nothing; why is the file browser's to say.
     const entries = listing.entry.value?.value
-    return at && entries ? rankCompletions(entries, at.query, options.kind()) : []
+    return entries ? rankCompletions(entries, at.query, options.kind()) : []
   })
   const isOpen = computed(() => !dismissed.value && rows.value.length > 0)
   // The list opens, or its rows change, with its first row selected: the one Tab takes.
@@ -160,9 +234,16 @@ export function usePathCompletion(options: PathCompletionOptions) {
   /** Follows the caret: `caret` is null while the field has no caret, a range selected or focus gone. */
   function follow(text: string, caret: number | null): void {
     const source = options.source()
-    const next = caret === null ? null : completionSpot(text, caret, { home: source.home, base: options.base() })
+    const next = caret === null
+      ? null
+      : completionSpot(text, caret, { home: source.home, base: options.base(), platform: source.platform })
     const current = spot.value
-    if (next?.directory === current?.directory && next?.query === current?.query && next?.start === current?.start)
+    if (
+      next?.directory === current?.directory &&
+      next?.query === current?.query &&
+      next?.start === current?.start &&
+      next?.separator === current?.separator
+    )
       return
     spot.value = next
     dismissed.value = false
@@ -218,7 +299,7 @@ export function usePathCompletion(options: PathCompletionOptions) {
     return { kind: 'pass' }
   }
 
-  return { rows, highlighted, isOpen, follow, keydown, accept, highlight }
+  return { rows, highlighted, isOpen, spot, follow, keydown, accept, highlight }
 }
 
 /**
@@ -235,16 +316,28 @@ export function usePathCompletion(options: PathCompletionOptions) {
 export function useDirectoryExistence(options: Pick<PathCompletionOptions, 'source' | 'base'> & { text: () => string }): ComputedRef<boolean | null> {
   const spot = computed(() => {
     const text = options.text()
-    return completionSpot(text, text.length, { home: options.source().home, base: options.base() })
+    const source = options.source()
+    return completionSpot(text, text.length, { home: source.home, base: options.base(), platform: source.platform })
   })
   const listing = useListing(options.source, () => spot.value?.directory)
+  const drives = useDrives(options.source, () => spot.value !== null && spot.value.directory === null)
   return computed(() => {
     const at = spot.value
+    if (!at)
+      return null
+    if (at.directory === null) {
+      const shown = drives.entry.value
+      if (!shown || shown.value === undefined)
+        return null
+      const wanted = `${at.query.replace(/:$/, '').toUpperCase()}:\\`
+      return shown.value.some((drive) => drive.path.toUpperCase() === wanted)
+    }
     const shown = listing.entry.value
-    if (!at || !shown)
+    if (!shown)
       return null
     if (shown.value === undefined)
       return shown.answer === 'gone' ? false : null
-    return at.query === '' || shown.value.some((entry) => entry.isDirectory && entry.name === at.query)
+    const windows = isWindowsPath(at.directory)
+    return at.query === '' || shown.value.some((entry) => entry.isDirectory && sameEntryName(entry.name, at.query, windows))
   })
 }

@@ -676,6 +676,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             "/devices/{id}/fs",
             get(devices::browse).post(devices::make_directory),
         )
+        .route("/devices/{id}/fs/drives", get(devices::drives))
         .route("/devices/{id}/workflows", get(devices::workflows))
         .route(
             "/conversations/{id}/fs",
@@ -683,6 +684,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
                 .post(files::make_directory)
                 .delete(files::remove),
         )
+        .route("/conversations/{id}/fs/drives", get(files::drives))
         .route("/conversations/{id}/fs/lists", post(files::lists))
         .route("/conversations/{id}/fs/search", post(files::search))
         .route("/conversations/{id}/fs/html", post(html_view::grant))
@@ -698,6 +700,10 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route(
             "/conversations/{id}/devices/{device}/fs",
             get(files::list_on_device).post(files::make_directory_on_device),
+        )
+        .route(
+            "/conversations/{id}/devices/{device}/fs/drives",
+            get(files::drives_on_device),
         )
         .route("/conversations/{id}/devices/{device}/fs/file", get(files::text_on_device))
         .route("/conversations/{id}/devices/{device}/fs/raw", get(files::raw_on_device))

@@ -5,6 +5,7 @@ use std::{
 };
 
 use jush_runner_process::private_files::chmod;
+use jush_runner_protocol::files::Drive;
 use jush_runner_protocol::wire::{self, Frame, FsOk, FsResult, Inbound, Outbound, Timestamp};
 use futures_util::future::BoxFuture;
 use tokio::fs;
@@ -84,6 +85,7 @@ pub async fn call(
         } => {
             FsResult::Readdir(list(&path(value, cwd)?, cancel).await?)
         }
+        FsDrives { .. } => FsResult::Drives(drives(cancel).await?),
         FsMkdir {
             path: value,
             cwd,
@@ -336,6 +338,168 @@ pub(crate) fn link_target(followed: io::Result<(bool, bool)>) -> wire::LinkTarge
             reason: jush_command_sdk::errors::reason(&error),
         },
     }
+}
+
+/// The device's Windows logical drives (`C:\`, `D:\`), empty on Unix.
+pub(crate) async fn drives(cancel: &CancellationToken) -> io::Result<Vec<Drive>> {
+    check_cancelled(cancel)?;
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+    #[cfg(windows)]
+    {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || windows_drives(&cancel))
+            .await
+            .map_err(io::Error::other)?
+    }
+}
+
+#[cfg(windows)]
+fn windows_drives(cancel: &CancellationToken) -> io::Result<Vec<Drive>> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+
+    use jush_runner_protocol::files::{DriveKind, MAX_SAFE_INTEGER};
+    use windows_sys::Win32::Foundation::ERROR_NOT_READY;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+    };
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
+    };
+
+    /// Suppresses Windows' modal "Insert a disk" dialogs while probing drives,
+    /// restoring the thread's previous error mode on exit.
+    struct ErrorModeGuard {
+        previous: u32,
+        restore: bool,
+    }
+    impl Drop for ErrorModeGuard {
+        fn drop(&mut self) {
+            if self.restore {
+                // SAFETY: `self.previous` was returned by `SetThreadErrorMode`
+                // on this thread, and a null `lpOldMode` is permitted.
+                unsafe {
+                    SetThreadErrorMode(self.previous, ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    let mut previous = 0u32;
+    // SAFETY: `previous` is a valid aligned out-pointer for the call's duration.
+    let restore = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut previous) != 0 };
+    let _guard = ErrorModeGuard { previous, restore };
+
+    // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit mask,
+    // or 0 on failure (in which case `GetLastError` holds the error).
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut result = Vec::new();
+    for i in 0u8..26 {
+        if mask & (1u32 << i) == 0 {
+            continue;
+        }
+        check_cancelled(cancel)?;
+        let letter = (b'A' + i) as char;
+        let root = [b'A' as u16 + u16::from(i), b':' as u16, b'\\' as u16, 0];
+        // SAFETY: `root` is a NUL-terminated UTF-16 drive root string (`X:\`).
+        let raw_kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+        if raw_kind == DRIVE_NO_ROOT_DIR {
+            continue;
+        }
+        let kind = match raw_kind {
+            DRIVE_FIXED => DriveKind::Fixed,
+            DRIVE_REMOVABLE => DriveKind::Removable,
+            DRIVE_REMOTE => DriveKind::Network,
+            DRIVE_CDROM => DriveKind::Optical,
+            DRIVE_RAMDISK => DriveKind::Ram,
+            _ => DriveKind::Other,
+        };
+        let path = format!("{letter}:\\");
+        // An unreachable mapped SMB share can block volume and space queries
+        // for tens of seconds, so network drives list without probing them.
+        if kind == DriveKind::Network {
+            result.push(Drive {
+                path,
+                label: None,
+                kind,
+                size: None,
+                available: None,
+            });
+            continue;
+        }
+
+        let mut volume = [0u16; 261];
+        // SAFETY: `root` is NUL-terminated UTF-16, `volume` is a writable
+        // 261-element UTF-16 buffer matching its length argument, and all other
+        // optional out-pointers are null.
+        let got_volume = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                volume.as_mut_ptr(),
+                volume.len() as u32,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+            ) != 0
+        };
+        let label = if got_volume {
+            let end = volume.iter().position(|&c| c == 0).unwrap_or(volume.len());
+            let name = OsString::from_wide(&volume[..end])
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            (!name.is_empty()).then_some(name)
+        } else {
+            let err = io::Error::last_os_error().raw_os_error();
+            // Empty removable and optical slots match File Explorer's default
+            // "Hide empty drives"; locked fixed drives still appear.
+            if matches!(kind, DriveKind::Removable | DriveKind::Optical)
+                && err == Some(ERROR_NOT_READY as i32)
+            {
+                continue;
+            }
+            None
+        };
+
+        let mut available_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        // SAFETY: `root` is NUL-terminated UTF-16, `available_bytes` and
+        // `total_bytes` are valid writable out-pointers, and the fourth
+        // out-pointer is optional and null.
+        let got_space = unsafe {
+            GetDiskFreeSpaceExW(
+                root.as_ptr(),
+                &mut available_bytes,
+                &mut total_bytes,
+                ptr::null_mut(),
+            ) != 0
+        };
+        // Values past JavaScript's safe integer range are omitted so JSON
+        // validation never rejects an unusually large cluster or virtual volume.
+        let size = (got_space && total_bytes <= MAX_SAFE_INTEGER).then_some(total_bytes);
+        let available = (got_space && available_bytes <= MAX_SAFE_INTEGER).then_some(available_bytes);
+
+        result.push(Drive {
+            path,
+            label,
+            kind,
+            size,
+            available,
+        });
+    }
+    Ok(result)
 }
 
 /// Out of open files, reading a directory waits for one (`crates/command-sdk/src/descriptors.rs`).

@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use jush_runner_protocol::direct::{
-    ChannelError, ChannelErrorCode, ChannelHeader, ChannelRefusal, Introduction, Listed,
-    MESSAGE_BYTES, Opened, QUEUE_BYTES, ReadOpened, ResidentBinding, StreamWatched, TextOpened,
-    WATCH_HEARTBEAT, WriteEnd,
+    ChannelError, ChannelErrorCode, ChannelHeader, ChannelRefusal, DrivesListed, Introduction,
+    Listed, MESSAGE_BYTES, Opened, QUEUE_BYTES, ReadOpened, ResidentBinding, StreamWatched,
+    TextOpened, WATCH_HEARTBEAT, WriteEnd,
 };
 use jush_live_view_protocol::{FrameSplitter, VIDEO_FRAME, raw_kind};
-use jush_runner_protocol::files::{DirectoryEntry, FileWatchMessage, FileWatchRequest};
+use jush_runner_protocol::files::{DirectoryEntry, Drive, FileWatchMessage, FileWatchRequest};
 use jush_runner_protocol::search::SearchQuery;
 use jush_runner_protocol::wire::ReadAt;
 use futures_util::{Stream, StreamExt, future::BoxFuture};
@@ -70,6 +70,12 @@ pub struct Listing {
     pub read_at: ReadAt,
 }
 
+/// The device's Windows logical drives, with the device's number before it listed.
+pub struct DrivesListing {
+    pub drives: Vec<Drive>,
+    pub read_at: ReadAt,
+}
+
 /// A user stream to open: the operation its name binds, with the arguments
 /// the page gave and the locale of the introducing user.
 pub struct StreamRequest {
@@ -99,6 +105,8 @@ pub trait Operations: Send + Sync + 'static {
     fn text(&self, scope: Scope, path: String, held: Option<String>) -> Answer<FileText>;
     /// A directory's entries; the conversation's directory without a path.
     fn list(&self, scope: Scope, path: Option<String>) -> Answer<Listing>;
+    /// The device's Windows logical drives; empty on Unix.
+    fn drives(&self, scope: Scope) -> Answer<DrivesListing>;
     fn mkdir(&self, scope: Scope, path: String) -> Answer<()>;
     fn delete(&self, scope: Scope, path: String) -> Answer<()>;
     /// Searches the text of the files under `root`
@@ -391,6 +399,19 @@ async fn carry_out(
                     path: listing.path,
                     home: listing.home,
                     entries: listing.entries,
+                    read_at: listing.read_at,
+                };
+                out.answer(&listed).await;
+            }
+            Err(error) => {
+                out.refuse(error).await;
+            }
+        },
+        ChannelHeader::Drives { .. } => match operations.drives(scope).await {
+            Ok(listing) => {
+                let listed = DrivesListed {
+                    ok: true,
+                    drives: listing.drives,
                     read_at: listing.read_at,
                 };
                 out.answer(&listed).await;

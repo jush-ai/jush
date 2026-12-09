@@ -17,6 +17,7 @@
     "enclosingFolders": "상위 폴더",
     "device": "기기",
     "up": "상위 폴더",
+    "thisPc": "내 PC",
     "places": "위치",
     "newFolder": "새 폴더",
     "hideHidden": "숨김 파일 숨기기",
@@ -28,6 +29,7 @@
     "selectedFolder": "선택한 폴더:",
     "selectedFile": "선택한 파일:",
     "selectFile": "파일 선택",
+    "selectFolderPrompt": "폴더 선택",
     "selectFolderOrUse": "폴더를 선택하거나 다음을 사용",
     "linkReadFailed": "링크를 다시 읽을 수 없습니다.",
     "folderNotCreated": "“{name}” 폴더를 만들 수 없습니다.",
@@ -39,16 +41,20 @@
   "list": {
     "name": "이름",
     "dateModified": "수정일",
+    "freeSpace": "사용 가능한 공간",
     "size": "크기",
     "files": "파일",
     "folders": "폴더",
+    "drives": "드라이브",
     "newFolderName": "새 폴더 이름",
     "newFolderDefault": "새 폴더",
     "empty": "빈 폴더",
+    "noDrives": "드라이브가 없습니다",
     "notFound": "이 폴더가 없습니다.",
     "noPermission": "이 폴더를 열 권한이 없습니다.",
     "offline": "기기가 오프라인 상태입니다.",
-    "unreadable": "이 폴더를 읽을 수 없습니다."
+    "unreadable": "이 폴더를 읽을 수 없습니다.",
+    "unreadableDrives": "드라이브 목록을 불러올 수 없습니다."
   },
   "directoryMenu": {
     "noAccess": "액세스 권한 없음",

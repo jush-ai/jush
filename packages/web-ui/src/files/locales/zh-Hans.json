@@ -17,6 +17,7 @@
     "enclosingFolders": "上层文件夹",
     "device": "设备",
     "up": "上一级",
+    "thisPc": "此电脑",
     "places": "位置",
     "newFolder": "新建文件夹",
     "hideHidden": "不显示隐藏文件",
@@ -28,6 +29,7 @@
     "selectedFolder": "已选择的文件夹：",
     "selectedFile": "已选择的文件：",
     "selectFile": "选择文件",
+    "selectFolderPrompt": "选择文件夹",
     "selectFolderOrUse": "选择文件夹，或使用",
     "linkReadFailed": "无法再次读取该链接。",
     "folderNotCreated": "无法创建“{name}”。",
@@ -39,16 +41,20 @@
   "list": {
     "name": "名称",
     "dateModified": "修改日期",
+    "freeSpace": "可用空间",
     "size": "大小",
     "files": "文件",
     "folders": "文件夹",
+    "drives": "磁盘",
     "newFolderName": "新文件夹名称",
     "newFolderDefault": "新建文件夹",
     "empty": "空文件夹",
+    "noDrives": "未找到磁盘",
     "notFound": "此文件夹不存在。",
     "noPermission": "没有打开此文件夹的权限。",
     "offline": "设备已离线。",
-    "unreadable": "无法读取此文件夹。"
+    "unreadable": "无法读取此文件夹。",
+    "unreadableDrives": "无法列出磁盘。"
   },
   "directoryMenu": {
     "noAccess": "无访问权限",

@@ -34,21 +34,30 @@ import Tooltip from '../ui/Tooltip.vue'
 import TruncatedText from '../ui/TruncatedText.vue'
 import SidebarNavItem from '../sidebar/SidebarNavItem.vue'
 import FileBrowserAddressBar from './FileBrowserAddressBar.vue'
-import FileBrowserList from './FileBrowserList.vue'
+import FileBrowserList, { type FileBrowserRow } from './FileBrowserList.vue'
 import DirectoryLabel from './DirectoryLabel.vue'
 import FileIcon from './FileIcon.vue'
-import { landmarkIcon } from './file-icons'
+import { driveGlyphForPath, driveIcon, landmarkIcon } from './file-icons'
 import {
   createFileBrowserHistory,
   DEFAULT_SORT,
   filterEntries,
   nextSort,
+  sortDrives,
   sortEntries,
+  type FileBrowserDriveSortKey,
   type FileBrowserSort,
   type FileBrowserSortKey,
 } from './file-browser-state'
-import { baseName } from '@jush-ai/utils'
-import { directoryParts, joinPath, normalizePath, parentPath } from './paths'
+import {
+  directoryParts,
+  isDriveRoot,
+  isRootPath,
+  joinPath,
+  normalizePath,
+  parentPath,
+  samePath,
+} from './paths'
 import { readLinkAgain } from './link-activation'
 import { linkSentence } from './format'
 import { t as shared } from '../locales/text'
@@ -90,8 +99,8 @@ const props = withDefaults(
   defineProps<{
     mode: FileBrowserMode
     source: FileBrowserSource
-    /** Where to open; the source's home when absent. */
-    initialPath?: string
+    /** Where to open; `null` opens on This PC when the source lists drives; the source's home when absent. */
+    initialPath?: string | null
     places?: FileBrowserPlaceGroup[]
     /** The devices the address bar's picker offers; none means no picker. */
     devices?: FileBrowserDevice[]
@@ -122,16 +131,35 @@ const emit = defineEmits<{
 
 const showHidden = defineModel<boolean>('showHidden', { default: false })
 
-const path = ref(normalizePath(props.initialPath ?? props.source.home))
-const history = createFileBrowserHistory(path.value)
+function initialLocation(source: FileBrowserSource, initialPath: string | null | undefined): string | null {
+  if (initialPath === null && source.showDrives)
+    return null
+  return normalizePath(initialPath ?? source.home)
+}
+
+/** Current location: a normalized directory path, or `null` for the Windows drives view (This PC). */
+const path = ref<string | null>(initialLocation(props.source, props.initialPath))
+const history = createFileBrowserHistory<string | null>(path.value)
 const canBack = ref(false)
 const canForward = ref(false)
-// The directory's listing as the source keeps it: a directory seen a moment
-// ago shows at once, and one read again replaces its rows in place.
-const listing = useShowing(() => props.source, () => path.value, (source, shown) => source.showListing(shown))
+const atDrives = computed(() => path.value === null)
+// The directory's listing (or drives list) as the source keeps it: a view seen
+// a moment ago shows at once, and one read again replaces its rows in place.
+const listing = useShowing(
+  () => props.source,
+  () => path.value ?? undefined,
+  (source, shown) => source.showListing(shown),
+)
+const drivesListing = useShowing(
+  () => props.source,
+  () => (atDrives.value ? 'drives' : undefined),
+  (source) => source.showDrives?.(),
+)
+const activeListing = computed(() => (atDrives.value ? drivesListing.entry.value : listing.entry.value))
 const entries = computed(() => listing.entry.value?.value ?? [])
-const loading = computed(() => listing.entry.value?.answer == null && listing.entry.value?.failure == null)
-const failure = computed(() => failureShown(listing.entry.value))
+const drives = computed(() => drivesListing.entry.value?.value ?? [])
+const loading = computed(() => activeListing.value?.answer == null && activeListing.value?.failure == null)
+const failure = computed(() => failureShown(activeListing.value))
 const sort = ref<FileBrowserSort>(DEFAULT_SORT)
 const selected = ref<string | null>(null)
 const error = ref<ShownError | null>(null)
@@ -139,20 +167,33 @@ const folderCreation = ref<'idle' | 'naming' | 'saving'>('idle')
 const list = ref<InstanceType<typeof FileBrowserList>>()
 let pending: AbortController | null = null
 
-/** The rows in view, each folder carrying the glyph its place earns (the home under `/Users`). */
-const visible = computed(() =>
-  sortEntries(
+/** The rows in view: drives when at This PC, or the current directory's entries with landmark glyphs. */
+const visible = computed<FileBrowserRow[]>(() => {
+  if (atDrives.value) {
+    const driveSortKey: FileBrowserDriveSortKey | null =
+      sort.value.key === 'modifiedAt' ? 'available' : sort.value.key
+    return sortDrives(drives.value, { key: driveSortKey, direction: sort.value.direction }).map((drive) => ({
+      name: drive.path,
+      isDirectory: true,
+      size: drive.size,
+      available: drive.available,
+      detail: drive.label,
+      glyph: driveIcon(drive.kind),
+    }))
+  }
+  const current = path.value!
+  return sortEntries(
     filterEntries(entries.value, '', showHidden.value),
     sort.value,
   ).map((entry) =>
     entry.isDirectory
       ? {
           ...entry,
-          icon: landmarkIcon(joinPath(path.value, entry.name), props.source),
+          icon: landmarkIcon(joinPath(current, entry.name), props.source),
         }
       : entry,
-  ),
-)
+  )
+})
 const selectedEntry = computed(
   () => visible.value.find((entry) => entry.name === selected.value) ?? null,
 )
@@ -169,9 +210,19 @@ function deviceIndicator(device: FileBrowserDevice) {
   return device.mark || device.id === CLOUD_DEVICE_ID || device.canWake ? undefined : DEVICE_STATE_TONE[device.state]
 }
 const hasRail = computed(() => props.places.length > 0)
-/** A place's name: the label its caller gave it, or its directory's own. */
+function placeKey(place: FileBrowserPlace): string {
+  return place.path === null ? '\0drives' : place.path
+}
+/** A place's name: the label its caller gave it, This PC for null, or its directory's own. */
 function placeName(place: FileBrowserPlace): string {
-  return place.label ?? directoryParts(place.path, props.source.home).name
+  if (place.label)
+    return place.label
+  return place.path === null ? t('browser.thisPc') : directoryParts(place.path, props.source.home).name
+}
+function isPlacePressed(place: FileBrowserPlace): boolean {
+  if (place.path === null)
+    return path.value === null
+  return path.value !== null && samePath(path.value, place.path)
 }
 /** The names that more than one place goes by, which the rail tells apart by location. */
 const sharedNames = computed(() => {
@@ -179,19 +230,29 @@ const sharedNames = computed(() => {
   for (const group of props.places) {
     for (const place of group.places) {
       const name = placeName(place)
-      seen.set(name, (seen.get(name) ?? new Set()).add(normalizePath(place.path)))
+      const id = place.path === null ? '\0drives' : normalizePath(place.path).toLowerCase()
+      seen.set(name, (seen.get(name) ?? new Set()).add(id))
     }
   }
   return new Set([...seen].filter(([, paths]) => paths.size > 1).map(([name]) => name))
 })
 /** A place's glyph: the theme folder its name resolves to, or the id the caller names. */
 function placeIcon(place: FileBrowserPlace): Component {
+  if (place.path === null) {
+    return () =>
+      h(FileIcon, {
+        name: placeName(place),
+        isDirectory: true,
+        icon: place.icon ?? landmarkIcon(null, props.source),
+      })
+  }
   const target = normalizePath(place.path)
   return () =>
     h(FileIcon, {
-      name: baseName(target) || '/',
+      name: directoryParts(target, props.source.home).name,
       isDirectory: true,
       icon: place.icon ?? landmarkIcon(target, props.source),
+      glyph: place.icon ? undefined : driveGlyphForPath(target),
     })
 }
 
@@ -208,20 +269,29 @@ const canConfirm = computed(() => {
   if (selectedEntry.value) {
     return true
   }
-  return props.mode === 'directory' && !failure.value
+  return props.mode === 'directory' && !atDrives.value && !failure.value
 })
 /** The status row: what is selected, or what can be. */
 const status = computed(() => {
   const entry = selectedEntry.value
   if (entry) {
-    const icon = entry.isDirectory
-      ? landmarkIcon(joinPath(path.value, entry.name), props.source)
-      : undefined
+    if (atDrives.value) {
+      return {
+        lead: t('browser.selectedFolder'),
+        isDirectory: true,
+        name: entry.detail ? `${entry.name} (${entry.detail})` : entry.name,
+        icon: undefined,
+        glyph: entry.glyph,
+      }
+    }
+    const target = joinPath(path.value!, entry.name)
+    const icon = entry.isDirectory ? landmarkIcon(target, props.source) : undefined
     return {
       lead: entry.isDirectory ? t('browser.selectedFolder') : t('browser.selectedFile'),
       isDirectory: entry.isDirectory,
       name: entry.name,
       icon,
+      glyph: undefined,
     }
   }
   if (props.mode === 'file') {
@@ -230,13 +300,25 @@ const status = computed(() => {
       isDirectory: false,
       name: null,
       icon: undefined,
+      glyph: undefined,
     }
   }
+  if (atDrives.value) {
+    return {
+      lead: t('browser.selectFolderPrompt'),
+      isDirectory: true,
+      name: null,
+      icon: undefined,
+      glyph: undefined,
+    }
+  }
+  const current = path.value!
   return {
     lead: t('browser.selectFolderOrUse'),
     isDirectory: true,
-    name: baseName(path.value) || '/',
-    icon: landmarkIcon(path.value, props.source),
+    name: directoryParts(current, props.source.home).name,
+    icon: landmarkIcon(current, props.source),
+    glyph: driveGlyphForPath(current),
   }
 })
 
@@ -258,7 +340,7 @@ function syncHistory() {
   canForward.value = history.canForward
 }
 
-function show(target: string) {
+function show(target: string | null) {
   path.value = target
   selected.value = null
   error.value = null
@@ -268,7 +350,7 @@ function show(target: string) {
 /** Shows the folder at `target`; the one shown now is listed again, as its path entered again asks. */
 function goTo(target: string) {
   const next = normalizePath(target)
-  if (next === path.value) {
+  if (path.value !== null && samePath(next, path.value)) {
     void listing.retry()
   } else {
     history.push(next)
@@ -277,11 +359,31 @@ function goTo(target: string) {
   show(next)
 }
 
+/** Shows the Windows drives view (This PC); already there refreshes it. */
+function goToDrives() {
+  if (!props.source.showDrives)
+    return
+  if (path.value === null) {
+    void drivesListing.retry()
+  } else {
+    history.push(null)
+    syncHistory()
+  }
+  show(null)
+}
+
+function goToPlace(place: FileBrowserPlace) {
+  if (place.path === null)
+    goToDrives()
+  else
+    goTo(place.path)
+}
+
 function back() {
   const previous = history.back()
   syncHistory()
   if (previous !== null) {
-    show(previous)
+    show(previous.value)
   }
 }
 
@@ -289,14 +391,26 @@ function forward() {
   const next = history.forward()
   syncHistory()
   if (next !== null) {
-    show(next)
+    show(next.value)
   }
 }
 
+const canUp = computed(() => {
+  if (path.value === null)
+    return false
+  if (!isRootPath(path.value))
+    return true
+  return isDriveRoot(path.value) && props.source.showDrives !== undefined
+})
+
 function up() {
-  if (path.value !== '/') {
-    goTo(parentPath(path.value))
+  if (!canUp.value || path.value === null)
+    return
+  if (isDriveRoot(path.value) && props.source.showDrives) {
+    goToDrives()
+    return
   }
+  goTo(parentPath(path.value))
 }
 
 // Ends a link's reading again when the browser goes away, or to another source or folder.
@@ -313,7 +427,7 @@ onBeforeUnmount(() => following.abort())
  * (`readLinkAgain`); undefined when the browser moved on meanwhile.
  */
 async function current(entry: FileBrowserEntry): Promise<FileBrowserEntry | undefined> {
-  if (!entry.link)
+  if (!entry.link || path.value === null)
     return entry
   const { signal } = following
   try {
@@ -328,6 +442,10 @@ async function current(entry: FileBrowserEntry): Promise<FileBrowserEntry | unde
   }
 }
 
+function entryPath(name: string): string {
+  return path.value === null ? normalizePath(name) : joinPath(path.value, name)
+}
+
 /**
  * Answers a file chosen in file mode: a link whose target is missing or
  * cannot be read, as it is now, gives nothing, and its sentence shows where
@@ -338,16 +456,16 @@ function choose(entry: FileBrowserEntry): void {
     error.value = { message: linkSentence(entry.link), requestId: null }
     return
   }
-  emit('select', joinPath(path.value, entry.name))
+  emit('select', entryPath(entry.name))
 }
 
-/** Opens a folder; confirms a file in file mode; a link as what it leads to now. */
+/** Opens a folder or drive; confirms a file in file mode; a link as what it leads to now. */
 async function activate(entry: FileBrowserEntry) {
   const now = await current(entry)
   if (!now)
     return
   if (now.isDirectory) {
-    goTo(joinPath(path.value, now.name))
+    goTo(entryPath(now.name))
   } else if (props.mode === 'file') {
     choose(now)
   }
@@ -360,22 +478,22 @@ async function confirm() {
     if (!now)
       return
     if (props.mode === 'file' && now.isDirectory) {
-      goTo(joinPath(path.value, now.name))
+      goTo(entryPath(now.name))
     } else if (props.mode === 'file') {
       choose(now)
     } else if (now.isDirectory) {
-      emit('select', joinPath(path.value, now.name))
+      emit('select', entryPath(now.name))
     }
     return
   }
-  if (props.mode === 'directory' && !failure.value) {
+  if (props.mode === 'directory' && path.value !== null && !failure.value) {
     emit('select', path.value)
   }
 }
 
 async function createFolder(folderName: string) {
   const create = props.source.createDirectory
-  if (!create || folderCreation.value === 'saving') {
+  if (!create || path.value === null || folderCreation.value === 'saving') {
     return
   }
   folderCreation.value = 'saving'
@@ -416,7 +534,7 @@ watch(selected, (next) => {
 watch(
   () => props.source,
   (source) => {
-    const start = normalizePath(props.initialPath ?? source.home)
+    const start = initialLocation(source, props.initialPath)
     history.reset(start)
     syncHistory()
     show(start)
@@ -498,7 +616,7 @@ onBeforeUnmount(() => pending?.abort())
             :icon="ArrowUp"
             variant="ghost"
             :aria-label="t('browser.up')"
-            :disabled="path === '/'"
+            :disabled="!canUp"
             @click="up"
           />
         </Tooltip>
@@ -509,6 +627,7 @@ onBeforeUnmount(() => pending?.abort())
         class="order-1 min-w-0 basis-full @md:order-none @md:flex-1 @md:basis-0"
         :path="path"
         @navigate="goTo"
+        @navigate-drives="goToDrives"
       />
       <div class="flex shrink-0 items-center gap-0.5">
         <!-- The rail's places, as a menu where the rail has no room. -->
@@ -536,13 +655,19 @@ onBeforeUnmount(() => pending?.abort())
               >
                 <MenuItem
                   v-for="place in group.places"
-                  :key="place.path"
+                  :key="placeKey(place)"
                   :icon="placeIcon(place)"
                   :label="placeName(place)"
-                  :hint="place.path"
-                  @select="goTo(place.path)"
+                  :hint="place.path ?? undefined"
+                  @select="goToPlace(place)"
                 >
-                  <DirectoryLabel :path="place.path" :home="source.home" :name="placeName(place)" />
+                  <DirectoryLabel
+                    v-if="place.path !== null"
+                    :path="place.path"
+                    :home="source.home"
+                    :name="placeName(place)"
+                  />
+                  <span v-else class="truncate">{{ placeName(place) }}</span>
                 </MenuItem>
               </MenuGroup>
             </Menu>
@@ -553,7 +678,7 @@ onBeforeUnmount(() => pending?.abort())
             :icon="FolderPlus"
             variant="ghost"
             :aria-label="t('browser.newFolder')"
-            :disabled="!!failure || loading"
+            :disabled="atDrives || !!failure || loading"
             @click="folderCreation = 'naming'"
           />
         </Tooltip>
@@ -590,19 +715,21 @@ onBeforeUnmount(() => pending?.abort())
           </div>
           <SidebarNavItem
             v-for="place in group.places"
-            :key="place.path"
+            :key="placeKey(place)"
             :icon="placeIcon(place)"
             :label="placeName(place)"
-            :pressed="path === normalizePath(place.path)"
-            :hint="place.path"
-            @click="goTo(place.path)"
+            :pressed="isPlacePressed(place)"
+            :hint="place.path ?? undefined"
+            @click="goToPlace(place)"
           >
             <DirectoryLabel
+              v-if="place.path !== null"
               :path="place.path"
               :home="source.home"
               :name="placeName(place)"
               :hide-location="!sharedNames.has(placeName(place))"
             />
+            <span v-else class="truncate">{{ placeName(place) }}</span>
           </SidebarNavItem>
         </nav>
       </ScrollArea>
@@ -614,6 +741,8 @@ onBeforeUnmount(() => pending?.abort())
         :sort="sort"
         :loading="loading"
         :failure="failure"
+        :drives="atDrives"
+        :platform="source.platform"
         :creating="folderCreation !== 'idle'"
         :create-pending="folderCreation === 'saving'"
         @activate="activate"
@@ -644,6 +773,7 @@ onBeforeUnmount(() => pending?.abort())
                 :name="status.name"
                 :is-directory="status.isDirectory"
                 :icon="status.icon"
+                :glyph="status.glyph"
               />
               <TruncatedText :text="status.name" />
             </span>

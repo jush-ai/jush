@@ -1,6 +1,6 @@
 import type { DeviceMark } from '@jush-ai/web-ui/devices/mark'
 import { GALLERY_MARKS, shownAmong } from './device-marks'
-import { createMemoryFileSource, dir, file, link, type MemoryDirectory } from '@jush-ai/web-ui/files/memory-source'
+import { createMemoryFileSource, dir, file, link, textFile, type MemoryDirectory, type MemoryDrive } from '@jush-ai/web-ui/files/memory-source'
 import type { FileBrowserDevice, FileBrowserPlaceGroup, FileBrowserSource } from '@jush-ai/web-ui/files/types'
 
 /**
@@ -192,10 +192,104 @@ export interface GalleryFileDevice extends FileBrowserDevice {
   places: FileBrowserPlaceGroup[]
 }
 
+const GIB = 1024 ** 3
+const TIB = 1024 ** 4
+
+/** Logical drives of an online Windows workstation: OS drive, work disk, media disk, and a mapped network share. */
+export function windowsWorkstationDrives(): MemoryDrive[] {
+  return [
+    {
+      path: 'C:\\',
+      kind: 'fixed',
+      size: 512 * GIB,
+      available: 184 * GIB,
+      root: dir({
+        'Program Files': dir({
+          Git: dir({ 'git-bash.exe': file(148_224, old(6, 12)) }, { modifiedAt: old(6, 12) }),
+        }, { modifiedAt: old(6, 12) }),
+        Users: dir({
+          alex: dir({
+            Desktop: dir({
+              'release-checklist.md': textFile('# Release Checklist\n\n- Verify Windows drive listing\n', day(7, 11)),
+            }, { modifiedAt: day(7, 11) }),
+            Documents: dir({
+              'notes.md': textFile('# Notes\n\nCode lives on `D:\\Code\\atlas`.\n', day(6)),
+            }, { modifiedAt: day(6) }),
+            Downloads: dir({
+              'jush-setup.exe': file(28_410_880, day(5)),
+            }, { modifiedAt: day(5) }),
+            '.gitconfig': textFile('[user]\n\tname = Alex\n', old(3, 3)),
+          }, { modifiedAt: day(7, 11) }),
+        }, { modifiedAt: old(1, 1) }),
+        Windows: dir({
+          System32: dir({}, { modifiedAt: old(1, 1) }),
+        }, { modifiedAt: old(1, 1) }),
+      }),
+    },
+    {
+      path: 'D:\\',
+      label: 'Work',
+      kind: 'fixed',
+      size: 2 * TIB,
+      available: Math.round(1.4 * TIB),
+      root: dir({
+        Code: dir({
+          atlas: dir({
+            src: dir({
+              'main.rs': textFile('fn main() {\n    println!("Atlas ready");\n}\n', day(7, 14)),
+              'paths.rs': textFile('pub fn is_drive(p: &str) -> bool {\n    p.as_bytes().get(1) == Some(&b\':\')\n}\n', day(7, 13)),
+            }, { modifiedAt: day(7, 14) }),
+            'Cargo.toml': textFile('[package]\nname = "atlas"\nversion = "0.1.0"\n', day(6)),
+            'README.md': textFile('# Atlas\n\nCross-drive workspace on `D:\\`.\n', day(7, 12)),
+          }, { modifiedAt: day(7, 14) }),
+          toolkit: project({
+            'cli.ts': 4_812,
+            'config.ts': 1_940,
+          }, day(5)),
+        }, { modifiedAt: day(7, 14) }),
+      }),
+    },
+    {
+      path: 'E:\\',
+      label: 'Media',
+      kind: 'fixed',
+      size: 1 * TIB,
+      available: 420 * GIB,
+      root: dir({
+        Archives: dir({
+          '2025-q4.zip': file(842_110_208, old(12, 28)),
+        }, { modifiedAt: old(12, 28) }),
+        Photos: dir({}, { modifiedAt: old(11, 5) }),
+      }),
+    },
+    {
+      path: 'Z:\\',
+      kind: 'network',
+      root: dir({
+        Shared: dir({
+          'specs.md': textFile('# Shared Specs\n', day(4)),
+        }, { modifiedAt: day(4) }),
+      }),
+    },
+  ]
+}
+
+export function createWindowsGallerySource(latencyMs = 150) {
+  const drives = windowsWorkstationDrives()
+  return createMemoryFileSource({
+    platform: 'windows',
+    home: 'C:\\Users\\alex',
+    root: drives[0]!.root,
+    drives,
+    latencyMs,
+  })
+}
+
 /** The marks the backend serves the file browser's devices, before a page shows them (`shownAmong`). */
 export const GALLERY_FILE_DEVICE_MARKS: Record<string, DeviceMark> = {
   mac: GALLERY_MARKS.mac,
   build: GALLERY_MARKS.ubuntu,
+  workstation: GALLERY_MARKS.windows,
   studio: GALLERY_MARKS.windows,
 }
 
@@ -262,15 +356,39 @@ export function createGalleryFileDevices(latencyMs = 250): GalleryFileDevice[] {
       ],
     },
     {
+      id: 'workstation',
+      label: 'workstation',
+      mark: GALLERY_FILE_DEVICE_MARKS.workstation,
+      state: 'online',
+      source: createWindowsGallerySource(latencyMs),
+      places: [
+        {
+          label: 'Quick Access',
+          places: [
+            { path: 'C:\\Users\\alex', label: 'Home' },
+            { path: null },
+          ],
+        },
+        {
+          label: 'Recent',
+          places: [
+            { path: 'D:\\Code\\atlas' },
+            { path: 'D:\\Code\\toolkit' },
+          ],
+        },
+      ],
+    },
+    {
       id: 'studio',
       label: 'studio',
       mark: GALLERY_FILE_DEVICE_MARKS.studio,
       state: 'offline',
       source: createMemoryFileSource(
         {
-          platform: 'linux',
-          home: '/home/alex',
+          platform: 'windows',
+          home: 'C:\\Users\\alex',
           root: dir({}),
+          drives: [],
           latencyMs,
           offline: true
         }
@@ -278,7 +396,10 @@ export function createGalleryFileDevices(latencyMs = 250): GalleryFileDevice[] {
       places: [
         {
           label: 'Quick Access',
-          places: [{ path: '/home/alex', label: 'Home' }]
+          places: [
+            { path: 'C:\\Users\\alex', label: 'Home' },
+            { path: null },
+          ]
         }
       ],
     },

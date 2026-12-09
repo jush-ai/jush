@@ -3,8 +3,11 @@
  * names, whole file names and extension suffixes to icon ids; this resolves the
  * way VS Code does, without touching the assets, so it can be tested anywhere.
  */
+import type { Component } from 'vue'
+import { Disc, HardDrive, Network, Usb } from '@lucide/vue'
 import { z } from 'zod'
-import type { FileBrowserSource } from './types'
+import { isDriveRoot, samePath } from './paths'
+import type { FileBrowserDriveKind, FileBrowserSource } from './types'
 
 /** The parts of the theme's manifest (`dist/material-icons.json`) this reads. */
 export const fileIconThemeSchema = z.object({
@@ -70,12 +73,33 @@ export function fileIconName(
  * - Anywhere else, the result is `undefined` and the name decides.
  */
 export function landmarkIcon(
-  path: string,
+  path: string | null,
   source: Pick<FileBrowserSource, 'platform' | 'home'>
 ): string | undefined {
+  if (path === null)
+    return `folder-${source.platform}`
   if (path === '/')
     return `folder-${source.platform}`
-  if (path === source.home)
+  if (samePath(path, source.home))
     return 'folder-home'
   return undefined
+}
+
+/** The Lucide icon for a Windows logical drive (`C:\`, `Z:\`). */
+export function driveIcon(kind?: FileBrowserDriveKind): Component {
+  switch (kind) {
+    case 'removable':
+      return Usb
+    case 'network':
+      return Network
+    case 'optical':
+      return Disc
+    default:
+      return HardDrive
+  }
+}
+
+/** The Lucide drive icon when `path` names a Windows drive root (`C:\`); undefined otherwise. */
+export function driveGlyphForPath(path: string | null): Component | undefined {
+  return path !== null && isDriveRoot(path) ? HardDrive : undefined
 }

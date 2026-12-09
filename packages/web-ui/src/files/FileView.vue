@@ -12,7 +12,7 @@ import TreeFrame from './TreeFrame.vue'
 import { TREE_WIDTH } from './file-view'
 import { t } from './locales/text'
 import { baseName } from '@jush-ai/utils'
-import { normalizePath, parentPath } from './paths'
+import { isRootPath, isWindowsPath, isWithinPath, normalizePath, parentPath, sameEntryName, samePath } from './paths'
 import type { FileBrowserSource, FileDirectory } from './types'
 
 /**
@@ -154,7 +154,7 @@ watch(() => props.path, (path) => {
  * read again here; `folderListed`, when the tree listed its folder again.
  */
 function openHere(path: string, folderListed = false): void {
-  if (path === props.path) {
+  if (props.path !== null && samePath(path, props.path)) {
     content.value?.readOpenedLink(!folderListed)
     return
   }
@@ -165,12 +165,14 @@ function openHere(path: string, folderListed = false): void {
 
 /** Whether `path` names a directory, by its parent's listing. */
 async function isDirectory(path: string): Promise<boolean> {
-  // The filesystem root has no parent to list.
-  if (path === '/')
+  // A filesystem root (`/`, `C:\`, `\\server\share\`) has no parent directory to list.
+  if (isRootPath(path))
     return true
   try {
     const entries = await props.source.list(parentPath(path))
-    return entries.some((entry) => entry.name === baseName(path) && entry.isDirectory)
+    const windows = props.source.platform === 'windows' || isWindowsPath(path)
+    const name = baseName(path)
+    return entries.some((entry) => sameEntryName(entry.name, name, windows) && entry.isDirectory)
   } catch {
     // Opened as a file instead, whose read says what is wrong.
     return false
@@ -195,7 +197,7 @@ async function go(target: string): Promise<void> {
     return
   }
   const root = normalizePath(props.root)
-  if (target !== root && !target.startsWith(`${root}/`)) {
+  if (!isWithinPath(target, root)) {
     showToast({ title: t('view.notInFolderTitle'), message: t('view.notInFolder', { name: props.rootName ?? root }), tone: 'neutral' })
     return
   }

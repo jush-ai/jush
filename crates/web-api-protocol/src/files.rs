@@ -2,8 +2,9 @@
 //! working tree.
 
 pub use jush_runner_protocol::files::{
-    DirectoryEntry, FileWatchMessage, FileWatchRequest, MAX_OUTSIDE_SUBSCRIPTIONS,
-    MAX_PAGE_SUBSCRIPTIONS, PageSubscription, RefusedReason, SubscriptionKind,
+    DirectoryEntry, Drive, DriveKind, FileWatchMessage, FileWatchRequest,
+    MAX_OUTSIDE_SUBSCRIPTIONS, MAX_PAGE_SUBSCRIPTIONS, PageSubscription, RefusedReason,
+    SubscriptionKind,
 };
 pub use jush_runner_protocol::search::{FoundLine, SearchLine, SearchQuery, TextRange};
 pub use jush_runner_protocol::wire::{GitBranches, GitCommit, GitLog, GitRepositories};
@@ -109,6 +110,12 @@ pub struct Directory {
     #[schemars(with = "Nullable<String>")]
     pub home: Option<String>,
     pub entries: Vec<DirectoryEntry>,
+}
+
+/// `{ drives }`: a Windows device's logical drives; empty on Unix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceDrives {
+    pub drives: Vec<Drive>,
 }
 
 /// `POST .../fs/lists { paths }`: directories to list together, as one request
