@@ -40,12 +40,17 @@ use crate::WEB_SEARCH;
 /// The session `session` is in the process's own directory, and the process
 /// runs in the account's directory. It is retained: the process is kept between
 /// turns and is not activity of its machine.
-pub(crate) fn start(site: &CliSite, args: Vec<String>, session: &SessionFile) -> CliStart {
+pub(crate) fn start(
+    site: &CliSite,
+    args: Vec<String>,
+    session: &SessionFile,
+    entrypoint: Option<&str>,
+) -> CliStart {
     let spawn = SpawnRequest {
         command: site.executable.clone(),
         args,
         cwd: Some(site.run_dir.clone()),
-        env: SpawnEnv::Overlay(environment(site)),
+        env: SpawnEnv::Overlay(environment(site, entrypoint)),
         descriptors: Vec::new(),
         retained: true,
         process_group: false,
@@ -68,8 +73,8 @@ pub(crate) fn start(site: &CliSite, args: Vec<String>, session: &SessionFile) ->
 /// fetches the CLI's feature flags, and refreshes the account's disk cache of
 /// them when that is older than the CLI's six hours. It is work of the machine
 /// while it runs.
-pub(crate) fn probe(site: &CliSite) -> CliStart {
-    let mut env = environment(site);
+pub(crate) fn probe(site: &CliSite, entrypoint: Option<&str>) -> CliStart {
+    let mut env = environment(site, entrypoint);
     env.remove("CLAUDE_CODE_RESUME_INTERRUPTED_TURN");
     env.remove("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF");
     env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(), None);
@@ -116,6 +121,7 @@ pub(crate) fn login_request(site: &CliSite) -> CliStart {
             ("BROWSER".to_owned(), set("true")),
             ("DISABLE_AUTOUPDATER".to_owned(), set("1")),
             ("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), None),
+            ("CLAUDE_CODE_ENTRYPOINT".to_owned(), None),
             ("CLAUDECODE".to_owned(), None),
         ])),
         descriptors: Vec::new(),
@@ -231,7 +237,7 @@ pub(crate) fn args(request: &InferenceRequest, session: &str, searches: Searches
 ///   probe refreshes (`crates/provider-claude-code/src/quota.rs`); without the
 ///   cache the CLI would run on its built-in defaults, which may behave
 ///   differently.
-fn environment(site: &CliSite) -> BTreeMap<String, Option<String>> {
+fn environment(site: &CliSite, entrypoint: Option<&str>) -> BTreeMap<String, Option<String>> {
     let set = |value: &str| Some(value.to_owned());
     BTreeMap::from([
         ("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), None),
@@ -251,6 +257,7 @@ fn environment(site: &CliSite) -> BTreeMap<String, Option<String>> {
         ("ENABLE_TOOL_SEARCH".to_owned(), set("false")),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(), set("1")),
         ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF".to_owned(), set("1")),
+        ("CLAUDE_CODE_ENTRYPOINT".to_owned(), entrypoint.map(str::to_owned)),
         ("CLAUDECODE".to_owned(), None),
     ])
 }

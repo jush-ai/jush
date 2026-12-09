@@ -37,13 +37,23 @@ use jush_web_api_protocol::providers::{CredentialKind, LoginMethod};
 /// The families built into the backend, whose CLI families read their machine
 /// from `machine`.
 pub fn builtin(machine: MachineSlot) -> FamilyRegistry {
+    builtin_with_claude_code_entrypoint(machine, None)
+}
+
+pub(crate) fn builtin_with_claude_code_entrypoint(
+    machine: MachineSlot,
+    claude_code_entrypoint: Option<String>,
+) -> FamilyRegistry {
     FamilyRegistry::default()
         .with_compatible_audio(Arc::new(|args: CompatibleAudioArgs| {
             jush_provider_openai_api::compatible_audio(args.name, args.key, &args.base, args.models, args.clock)
         }))
         .with("anthropic", AnthropicFamily)
         .with("antigravity", AntigravityFamily(machine.clone()))
-        .with("claude-code", ClaudeCodeFamily::new(machine))
+        .with(
+            "claude-code",
+            ClaudeCodeFamily::new(machine, claude_code_entrypoint),
+        )
         .with("codex", CodexFamily::default())
         .with("google", GoogleFamily)
         .with("grok-build", GrokBuildFamily::new())
@@ -504,13 +514,15 @@ pub struct ClaudeCodeFamily {
     /// What the family keeps of the machine, which every provider it builds
     /// shares.
     state: Arc<MachineState>,
+    entrypoint: Option<String>,
 }
 
 impl ClaudeCodeFamily {
-    fn new(machine: MachineSlot) -> Self {
+    fn new(machine: MachineSlot, entrypoint: Option<String>) -> Self {
         Self {
             machine,
             state: Arc::default(),
+            entrypoint,
         }
     }
 
@@ -527,6 +539,7 @@ impl ClaudeCodeFamily {
             self.state.clone(),
         );
         config.searches = args.searches;
+        config.entrypoint = self.entrypoint.clone();
         Ok(ClaudeCodeProvider::new(
             config,
             subscription.pool,

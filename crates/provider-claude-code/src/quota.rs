@@ -58,6 +58,7 @@ pub(crate) struct ClaudeQuota {
     pub(crate) state: Arc<MachineState>,
     /// The provider entry the probe is work of.
     pub(crate) entry: String,
+    pub(crate) entrypoint: Option<String>,
 }
 
 /// When each account's feature flags were last fetched on the Subscriptions
@@ -120,12 +121,13 @@ impl QuotaSource for ClaudeQuota {
             if let CliWork::Account { account, .. } = &account.work {
                 self.state.flags.refreshed(account);
             }
+            let entrypoint = self.entrypoint.clone();
             let usage = probe(
                 &*machine,
                 &CLI,
                 self.entry.clone(),
                 account.work,
-                Arc::new(cli::probe),
+                Arc::new(move |site| cli::probe(site, entrypoint.as_deref())),
                 Box::new(|probed| Box::pin(ask_usage(probed))),
             )
             .await

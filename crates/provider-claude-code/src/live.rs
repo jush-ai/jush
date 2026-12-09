@@ -371,10 +371,11 @@ impl LiveCli {
             CliWork::Login => None,
         };
         let args = cli::args(request, &file.id.to_string(), shared.searches);
+        let entrypoint = shared.entrypoint.clone();
         let start = Arc::new(move |site: &CliSite| {
             // The spawn request, its environment and arguments, is never
             // logged: the machine's own environment may hold anything.
-            cli::start(site, args.clone(), &file)
+            cli::start(site, args.clone(), &file, entrypoint.as_deref())
         });
         let Placed {
             process,
