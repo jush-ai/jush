@@ -854,6 +854,8 @@ impl RemoteDevice {
 
     /// One question, one answer: opens a resident stream, sends `input` as its
     /// whole input, and returns its whole output, at most `max_bytes` of it.
+    /// Answers bounded within [`wire::RESIDENT_ANSWER_BYTES`] travel inline in
+    /// `resident_done`; larger caps stream stdout over an output pipe.
     /// An invocation that exits nonzero fails with its code, its standard
     /// error's tail and its output.
     pub async fn call_resident(
@@ -865,13 +867,24 @@ impl RemoteDevice {
         let link = self.link()?;
         let to_resident = link.pipes().to_device(link.device());
         let mut writer = to_resident.writer().map_err(pipe_error)?;
+        let piped = if max_bytes > wire::RESIDENT_ANSWER_BYTES {
+            let from_resident = link.pipes().from_device(link.device());
+            let reader = from_resident.reader().map_err(pipe_error)?;
+            Some((from_resident, reader))
+        } else {
+            None
+        };
+        let output_ref = piped.as_ref().map(|(pipe, _)| pipe.wire_ref());
         let mut stream = match self
-            .open_resident(request, to_resident.wire_ref(), None)
+            .open_resident(request, to_resident.wire_ref(), output_ref)
             .await
         {
             Ok(stream) => stream,
             Err(error) => {
                 to_resident.fail("resident call failed");
+                if let Some((from_resident, _)) = piped {
+                    from_resident.fail("resident call failed");
+                }
                 return Err(match error.kind {
                     // The runner's `resident_error`: the resident did not
                     // start, or the runner refused it.
@@ -880,6 +893,41 @@ impl RemoteDevice {
                 });
             }
         };
+        if let Some((from_resident, mut reader)) = piped {
+            let send = async {
+                if let Err(failure) = writer.write(input).await {
+                    to_resident.fail("resident call failed");
+                    return Err(ResidentCallError::from(broken(&link, failure)));
+                }
+                writer.end();
+                Ok(())
+            };
+            let read = async {
+                let mut bytes = BytesMut::new();
+                while let Some(chunk) = reader.next().await {
+                    let chunk = chunk
+                        .map_err(|failure| ResidentCallError::from(broken(&link, failure)))?;
+                    if bytes.len() + chunk.len() > max_bytes {
+                        from_resident.fail("resident answer exceeded limit");
+                        return Err(ResidentCallError::TooLarge(max_bytes));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(bytes.freeze())
+            };
+            let (sent, stdout) = tokio::join!(send, read);
+            let stdout = stdout?;
+            sent?;
+            let end = stream.done().await?;
+            if end.exit_code != 0 {
+                return Err(ResidentCallError::Exited {
+                    exit_code: end.exit_code,
+                    stderr: end.stderr,
+                    stdout,
+                });
+            }
+            return Ok(stdout);
+        }
         let sent = writer.write(input).await;
         if let Err(failure) = sent {
             to_resident.fail("resident call failed");

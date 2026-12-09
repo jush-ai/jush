@@ -55,7 +55,8 @@ use jush_web_api_protocol::ids::CredentialId;
 use jush_runner_client::{Link, RemoteDevice, ResidentCallError, ResidentRequest, WeakLink};
 use jush_backend_runners::command_context::{command_context, provider_context};
 use jush_command_package_subscription_cli_protocol::{
-    Installed, Operation, PACKAGE, Release, Reply, Status, StatusRequest,
+    Installed, Operation, PACKAGE, Release, Reply, SqliteQueryRequest, SqliteRows, SqliteValue,
+    Status, StatusRequest,
 };
 use jush_command_protocol::{CommandCaller, CommandContext};
 use jush_device_interface::{
@@ -65,7 +66,7 @@ use jush_device_interface::{
 };
 use jush_provider_subscription_cli::{
     AccountMachine, AccountWork, Cli, CliReleases, CliSite, CliStart, CliStarter, CliSystem, CliWork,
-    ConfigDir, IdleProcesses, LeftSessions, Placed, Placement, ReleaseError, StartError, StartStage, StartSteps,
+    ConfigDir, IdleProcesses, Placed, Placement, ReleaseError, StartError, StartStage, StartSteps,
     Tail, WorkLease, close_process,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
@@ -87,6 +88,12 @@ use crate::shard::{Shard, Shards};
 ///
 /// Bounded because the answer is read into memory from a package's process.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// The most bytes one `subscription-cli.query-sqlite` answer may carry over
+/// its output pipe: enough for a prompt carrying multiple `MAX_MEDIUM_BYTES`
+/// (16 MiB) images base64-encoded while bounding backend memory against a
+/// runaway query.
+const MAX_SQLITE_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Why the machine has no usable copy of the CLI `cli`, with the version that
 /// was wanted.
@@ -181,9 +188,6 @@ pub struct SubscriptionsMachine {
     master: Arc<tokio::sync::OnceCell<UserId>>,
     /// The machine's idle processes, of every user's runtimes.
     idle: Arc<IdleProcesses>,
-    /// What the machine's processes left for the next runtime of their
-    /// session, of every user's runtimes.
-    left: Arc<LeftSessions>,
 }
 
 impl SubscriptionsMachine {
@@ -193,7 +197,6 @@ impl SubscriptionsMachine {
             control,
             master: Arc::default(),
             idle: Arc::default(),
-            left: Arc::default(),
         }
     }
 
@@ -430,10 +433,6 @@ impl Placement for CrossPlacement {
     fn idle(&self) -> Arc<IdleProcesses> {
         self.machine.idle.clone()
     }
-
-    fn left(&self) -> Arc<LeftSessions> {
-        self.machine.left.clone()
-    }
 }
 
 /// The placement of a shard that has no Subscriptions machine to reach, as in
@@ -456,11 +455,6 @@ impl Placement for Unplaced {
 
     fn idle(&self) -> Arc<IdleProcesses> {
         // Nothing starts, so nothing is idle.
-        Arc::default()
-    }
-
-    fn left(&self) -> Arc<LeftSessions> {
-        // Nothing starts, so nothing is left.
         Arc::default()
     }
 }
@@ -566,6 +560,12 @@ impl ProcessControl for RelayedControl {
 enum DirOrder {
     Read(String, oneshot::Sender<Result<Bytes, DeviceError>>),
     Output(String, Vec<String>, oneshot::Sender<Result<Bytes, String>>),
+    QuerySqlite(
+        String,
+        String,
+        Vec<SqliteValue>,
+        oneshot::Sender<Result<Vec<Vec<SqliteValue>>, String>>,
+    ),
 }
 
 /// The user's side of a relayed process's own directory, which the relay
@@ -595,6 +595,27 @@ impl ConfigDir for RelayedDir {
             let args = args.iter().map(|arg| (*arg).to_owned()).collect();
             self.0
                 .send(DirOrder::Output(command.to_owned(), args, answer))
+                .map_err(|_| gone())?;
+            answered.await.unwrap_or_else(|_| Err(gone()))
+        })
+    }
+
+    fn query_sqlite<'a>(
+        &'a self,
+        name: &'a str,
+        sql: &'a str,
+        params: &'a [SqliteValue],
+    ) -> LocalBoxFuture<'a, Result<Vec<Vec<SqliteValue>>, String>> {
+        Box::pin(async move {
+            let (answer, answered) = oneshot::channel();
+            let gone = || "the directory's relay ended".to_owned();
+            self.0
+                .send(DirOrder::QuerySqlite(
+                    name.to_owned(),
+                    sql.to_owned(),
+                    params.to_vec(),
+                    answer,
+                ))
                 .map_err(|_| gone())?;
             answered.await.unwrap_or_else(|_| Err(gone()))
         })
@@ -667,6 +688,9 @@ fn relay(shard: &Shard, placed: Placed, hold: Option<AccountHold>) -> Relayed {
                         DirOrder::Output(command, args, answer) => {
                             let args: Vec<&str> = args.iter().map(String::as_str).collect();
                             let _ = answer.send(config.output(&command, &args).await);
+                        }
+                        DirOrder::QuerySqlite(name, sql, params, answer) => {
+                            let _ = answer.send(config.query_sqlite(&name, &sql, &params).await);
                         }
                     }
                 }
@@ -1019,7 +1043,13 @@ impl MachinePlacement {
                     fs.mkdir(&path, MkdirOptions { recursive: true })
                         .await
                         .map_err(|error| made("process's directory", error))?;
-                    let dir = MachineDir::new(&self.shard, &access.remote, path, None);
+                    let dir = MachineDir::new(
+                        &self.shard,
+                        &access.remote,
+                        self.context.clone(),
+                        path,
+                        None,
+                    );
                     (account_dir, name, dir, Some(hold))
                 }
                 CliWork::Login => {
@@ -1030,7 +1060,13 @@ impl MachinePlacement {
                     fs.chmod(&path, 0o700)
                         .await
                         .map_err(|error| made("sign-in's directory", error))?;
-                    let dir = MachineDir::new(&self.shard, &access.remote, path.clone(), Some(accounts));
+                    let dir = MachineDir::new(
+                        &self.shard,
+                        &access.remote,
+                        self.context.clone(),
+                        path.clone(),
+                        Some(accounts),
+                    );
                     (path, "jush".to_owned(), dir, None)
                 }
             };
@@ -1171,11 +1207,6 @@ impl Placement for MachinePlacement {
         // A sign-in or a probe is never kept, nor prepared ahead.
         Arc::default()
     }
-
-    fn left(&self) -> Arc<LeftSessions> {
-        // A sign-in or a probe leaves no session.
-        Arc::default()
-    }
 }
 
 /// The directory of the account `account` among `accounts`: its id names
@@ -1258,6 +1289,7 @@ async fn hand_over(
 struct MachineDir {
     shard: Weak<Shard>,
     device: RemoteDevice,
+    context: CommandContext,
     path: String,
     /// For a sign-in, the directory of accounts its directory joins when
     /// it succeeds.
@@ -1268,10 +1300,17 @@ struct MachineDir {
 }
 
 impl MachineDir {
-    fn new(shard: &Weak<Shard>, device: &RemoteDevice, path: String, accounts: Option<String>) -> Self {
+    fn new(
+        shard: &Weak<Shard>,
+        device: &RemoteDevice,
+        context: CommandContext,
+        path: String,
+        accounts: Option<String>,
+    ) -> Self {
         Self {
             shard: shard.clone(),
             device: device.clone(),
+            context,
             path,
             accounts,
             exit: None,
@@ -1385,6 +1424,48 @@ impl ConfigDir for MachineDir {
                 ProcessEnd::NotStarted(error) => Err(format!("{command} did not start ({})", error.kind)),
                 ProcessEnd::Lost(reason) => Err(format!("The machine went away: {reason}")),
             }
+        })
+    }
+
+    fn query_sqlite<'a>(
+        &'a self,
+        name: &'a str,
+        sql: &'a str,
+        params: &'a [SqliteValue],
+    ) -> LocalBoxFuture<'a, Result<Vec<Vec<SqliteValue>>, String>> {
+        Box::pin(async move {
+            let relative = std::path::Path::new(name);
+            if relative.as_os_str().is_empty()
+                || !relative
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+            {
+                return Err(format!("invalid database path inside process directory: {name}"));
+            }
+            let shard = self
+                .shard
+                .upgrade()
+                .ok_or_else(|| "the backend is shutting down".to_owned())?;
+            let path = std::path::PathBuf::from(&self.path).join(relative);
+            let request = SqliteQueryRequest {
+                path,
+                sql: sql.to_owned(),
+                params: params.to_vec(),
+            };
+            let input = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+            let rows: SqliteRows = call_resident_op(
+                shard.services(),
+                &self.device,
+                &self.context,
+                &self.path,
+                Operation::QuerySqlite,
+                Bytes::from(input),
+                MAX_SQLITE_ANSWER_BYTES,
+                PACKAGE,
+                "this deployment does not carry the jush.subscription-cli package serving subscription-cli.query-sqlite",
+            )
+            .await?;
+            Ok(rows.rows)
         })
     }
 
@@ -2003,59 +2084,78 @@ async fn call<T: DeserializeOwned>(
     input: Bytes,
     version: Option<&str>,
 ) -> Result<T, CliError> {
-    let failed = |reason: String| CliError {
+    call_resident_op(
+        services,
+        &target.remote,
+        &target.context,
+        &target.home,
+        operation,
+        input,
+        MAX_ANSWER_BYTES,
+        "the installer",
+        "this deployment does not carry the jush.subscription-cli package, which installs it",
+    )
+    .await
+    .map_err(|reason| CliError {
         cli: target.cli.name,
         version: version.map(str::to_owned),
         reason,
-    };
-    let served = Operation::ALL.map(Operation::name);
+    })
+}
+
+/// Runs `operation` of `jush.subscription-cli` on `remote` with `input` and
+/// decodes the one JSON reply document it answers.
+async fn call_resident_op<T: DeserializeOwned>(
+    services: &Services,
+    remote: &RemoteDevice,
+    context: &CommandContext,
+    cwd: &str,
+    operation: Operation,
+    input: Bytes,
+    max_bytes: usize,
+    subject: &str,
+    missing: &str,
+) -> Result<T, String> {
+    let served = [operation.name()];
     let Some(package) = services
         .native
         .package(PACKAGE)
         .filter(|_| services.native.serves(PACKAGE, &served))
     else {
-        return Err(failed(
-            "this deployment does not carry the jush.subscription-cli package, which installs it".into(),
-        ));
+        return Err(missing.to_owned());
     };
     let request = ResidentRequest {
-        context: target.context.clone(),
+        context: context.clone(),
         package: package.clone(),
         operation: operation.name().to_owned(),
         args: None,
         json: None,
-        cwd: target.home.clone(),
+        cwd: cwd.to_owned(),
         resolver: services.native.resolver(&services.public_url),
     };
-    let (output, exit) = match target
-        .remote
-        .call_resident(request, input, MAX_ANSWER_BYTES)
-        .await
-    {
+    let (output, exit) = match remote.call_resident(request, input, max_bytes).await {
         Ok(output) => (output, None),
         Err(ResidentCallError::Exited {
             exit_code,
             stderr,
             stdout,
         }) => (stdout, Some((exit_code, stderr))),
-        Err(error) => return Err(failed(format!("the installer failed: {error}"))),
+        Err(error) => return Err(format!("{subject} failed: {error}")),
     };
     if output.iter().all(u8::is_ascii_whitespace) {
         let reason = match exit {
-            Some((code, stderr)) => format!("the installer exited with {code}: {}", stderr.trim()),
-            None => "the installer gave no answer".into(),
+            Some((code, stderr)) => format!("{subject} exited with {code}: {}", stderr.trim()),
+            None => format!("{subject} gave no answer"),
         };
-        return Err(failed(reason));
+        return Err(reason);
     }
     match (serde_json::from_slice::<Reply<T>>(&output), exit) {
-        (Ok(Reply::Failed(failure)), _) => Err(failed(failure.message)),
+        (Ok(Reply::Failed(failure)), _) => Err(failure.message),
         (Ok(Reply::Done(answer)), None) => Ok(answer),
-        (Ok(Reply::Done(_)), Some((code, _))) => Err(failed(format!(
-            "the installer answered and exited with {code}"
-        ))),
-        (Err(error), _) => Err(failed(format!(
-            "the installer's answer cannot be read: {error}"
-        ))),
+        (Ok(Reply::Done(_)), Some((code, _))) => {
+            Err(format!("{subject} answered and exited with {code}"))
+        }
+        (Err(error), _) => Err(format!("{subject}'s answer cannot be read: {error}")),
     }
 }
 

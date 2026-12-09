@@ -26,6 +26,8 @@ pub enum OperationError {
     UnsupportedPlatform(String),
     #[error("installation failed: {0}")]
     InstallFailed(String),
+    #[error("query failed: {0}")]
+    QueryFailed(String),
     #[error("cancelled")]
     Cancelled,
 }
@@ -39,6 +41,7 @@ impl OperationError {
             Self::InvalidRequest(_) => ErrorCode::InvalidRequest,
             Self::UnsupportedPlatform(_) => ErrorCode::UnsupportedPlatform,
             Self::InstallFailed(_) => ErrorCode::InstallFailed,
+            Self::QueryFailed(_) => ErrorCode::QueryFailed,
             Self::Cancelled => return None,
         })
     }

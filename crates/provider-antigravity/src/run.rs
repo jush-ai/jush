@@ -43,7 +43,7 @@ use jush_provider_common::{
 use jush_provider_subscription_cli::{Placement, ProcessSlot};
 use jush_shared_types::{Model, TokenUsage};
 
-use crate::live::{Live, Next, Parking, StepLine, TurnUsage};
+use crate::live::{Live, Next, StepLine, TurnUsage};
 use crate::{CLI, Shared};
 
 /// A session's runtime.
@@ -52,22 +52,14 @@ pub(crate) struct AgyRuntime {
     placement: Rc<dyn Placement>,
     /// The process kept from the last run.
     slot: ProcessSlot<Live>,
-    /// Where the session the last process closed between turns left is kept.
-    parking: Parking,
 }
 
 impl AgyRuntime {
     pub(crate) fn new(shared: Arc<Shared>, placement: Rc<dyn Placement>) -> Self {
-        let parking = Parking::new(
-            placement.left(),
-            shared.entry.clone(),
-            shared.auth.account().ok().map(str::to_owned),
-        );
         Self {
             shared,
             placement,
             slot: ProcessSlot::default(),
-            parking,
         }
     }
 }
@@ -142,7 +134,7 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
                     );
                     previous.close().await;
                 }
-                let started = Live::start(&runtime.shared, &*runtime.placement, &request, &runtime.parking);
+                let started = Live::start(&runtime.shared, &*runtime.placement, &request, true);
                 match cancel.run_until_cancelled(started).await {
                     // Giving the start up drops what it started, which
                     // closes it.
@@ -157,37 +149,92 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
         };
         // The tokens of the request before the run's, for a compaction `agy`
         // makes before the run's first request.
-        let before = live.context();
+        let mut before = live.context();
+        let mut emitted_output = false;
         loop {
             match live.next(&runtime.shared, &cancel).await {
-                Next::Text(text) => yield ProviderEvent::TextDelta(text),
-                Next::Reasoning { opens, text } => {
-                    if opens {
-                        yield ProviderEvent::ThinkingStart;
-                    }
-                    yield ProviderEvent::ThinkingDelta(text);
+                Next::Text(text) => {
+                    live.confirm_recorded();
+                    emitted_output = true;
+                    let event = ProviderEvent::TextDelta(text);
+                    live.observe(&event);
+                    yield event;
                 }
-                Next::Step(step) => yield ProviderEvent::Opaque(step),
+                Next::Reasoning { opens, text } => {
+                    live.confirm_recorded();
+                    emitted_output = true;
+                    if opens {
+                        let start = ProviderEvent::ThinkingStart;
+                        live.observe(&start);
+                        yield start;
+                    }
+                    let delta = ProviderEvent::ThinkingDelta(text);
+                    live.observe(&delta);
+                    yield delta;
+                }
+                Next::Step(step) => {
+                    live.confirm_recorded();
+                    emitted_output = true;
+                    let event = ProviderEvent::Opaque(step);
+                    live.observe(&event);
+                    yield event;
+                }
                 Next::Called(call) => {
+                    live.confirm_recorded();
                     let usage = match live.transcript().await {
                         Some(lines) => read_usage(&lines, &request, before),
                         None => usage(live.context(), None),
                     };
+                    let call_id = call.tool_use_id.clone();
+                    let event = ProviderEvent::ToolCall(call);
+                    live.observe(&event);
+                    yield event;
+                    let entries = live.record_steps(&request, Some(&call_id)).await;
                     runtime.slot.keep(live);
-                    yield ProviderEvent::ToolCall(call);
+                    for entry in entries {
+                        yield entry;
+                    }
                     yield ProviderEvent::response(usage, CLI.name, &request.model_id);
                     return;
                 }
                 Next::Answered => {
+                    live.confirm_recorded();
                     let usage = match live.transcript().await {
                         Some(lines) => read_usage(&lines, &request, before),
                         None => usage(live.context(), live.turn()),
                     };
+                    let entries = live.record_steps(&request, None).await;
                     runtime.slot.keep(live);
+                    for entry in entries {
+                        yield entry;
+                    }
                     yield ProviderEvent::response(usage, CLI.name, &request.model_id);
                     return;
                 }
                 Next::Failed(failure) => {
+                    if !emitted_output && live.unproven_recorded() && failure.code.is_none() {
+                        tracing::warn!(
+                            event = "antigravity.recorded_history_refused",
+                            node = %request.session_id,
+                            error = %failure.message,
+                            "first model request on recorded steps failed; retrying once with synthesized steps"
+                        );
+                        live.close().await;
+                        let started =
+                            Live::start(&runtime.shared, &*runtime.placement, &request, false);
+                        match cancel.run_until_cancelled(started).await {
+                            None => return,
+                            Some(Err(fallback_failure)) => {
+                                yield ProviderEvent::Error(fallback_failure);
+                                return;
+                            }
+                            Some(Ok(fallback_live)) => {
+                                live = fallback_live;
+                                before = live.context();
+                                continue;
+                            }
+                        }
+                    }
                     yield ProviderEvent::Error(failure);
                     live.close().await;
                     return;

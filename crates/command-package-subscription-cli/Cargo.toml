@@ -17,11 +17,14 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 jush-command-package-subscription-cli-protocol = { path = "../command-package-subscription-cli-protocol" }
 jush-command-protocol = { path = "../command-protocol" }
 jush-command-sdk = { path = "../command-sdk" }
 jush-shared-cli = { path = "../shared-cli", features = ["device-allocator"] }
+# Read-only queries of a CLI's local SQLite state (`sqlite.rs`).
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -6,22 +6,16 @@
 //!
 //! - with no history, as in a conversation's first turn, the process makes
 //!   the session itself;
-//! - with the history the session's last process left, the database it left
-//!   ([`Parked`]), the process loads that database as it is, so its first
-//!   request starts with the bytes the last one sent, which Google's cache
-//!   holds;
-//! - with any other history, a first process makes the session with Jush's
-//!   agent and ends, the provider writes the history into the session's
-//!   database, and the turn's process loads it.
+//! - with history, a first process makes an empty session with Jush's agent
+//!   and ends, the provider writes the history into its database—replaying
+//!   recorded `antigravity:` steps kept on Jush's transcript blocks verbatim
+//!   (`record.rs`) and synthesizing only blocks without them (`history.rs`)—
+//!   and the turn's process loads it.
 //!
-//! A process closed between turns, as the machine closes an idle one or its
-//! runtime goes, ends, and `agy` writes its write-ahead log into its database;
-//! the provider reads that database before the directory goes and keeps it,
-//! the session's last, with the machine, by the session ([`Parking`]), until a
-//! process of the session opens. So the runtime that replaces the session's
-//! goes on from it too: a subagent's runtime goes when its turn ends, and the
-//! next turn opens one of its own. The machine is up when its process closes,
-//! and a directory lasts no longer than its process, as before.
+//! After each successful run (`Next::Called` or `Next::Answered`), the
+//! process queries `agy`'s database on the Subscriptions machine for newly
+//! written rows of `steps` (`ConfigDir::query_sqlite`) and emits them as
+//! `ProviderEvent::Entries` on the transcript blocks that produced them.
 //!
 //! `agy` never answers from a summary of its own: a history at or over the
 //! limit at which it compacts by itself is refused as too long, which the
@@ -93,11 +87,11 @@ use jush_device_interface::{Process, ProcessEnd};
 use jush_provider_common::openai_request::reasoning_effort;
 use jush_provider_common::quota::ProbeAsk;
 use jush_provider_common::{
-    ErrorCode, InferenceItem, InferenceRequest, Medium, OpaqueStep, PromptCache, ProviderFailure, ResultPart,
-    ToolCall, UserPart, encode_body,
+    ErrorCode, InferenceItem, InferenceRequest, Medium, OpaqueStep, PromptCache, ProviderEvent,
+    ProviderFailure, ResultPart, ToolCall, UserPart, encode_body,
 };
 use jush_provider_subscription_cli::{
-    CliStarter, CliWork, ConfigDir, HeldProcess, KeptProcess, LeftKey, LeftSessions, Placed, Placement,
+    CliStarter, CliWork, ConfigDir, HeldProcess, KeptProcess, Placed, Placement, SqliteValue,
     Unanswered, exit_message, tool_result,
 };
 use jush_shared_types::{OpaqueStatus, OpaqueView, Timestamp, text_tokens};
@@ -107,8 +101,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp::{self, Line, Output, Refusal};
 use crate::failure::{self, Reported};
-use crate::history;
+use crate::history::{self, FillStats};
 use crate::models;
+use crate::record::{self, Recorder};
 use crate::start::{self, CONVERSATIONS};
 use crate::tools::{self, Channel, ChannelEvent};
 use crate::{CLI, Shared};
@@ -161,10 +156,6 @@ pub(crate) struct Live {
     steps: HashMap<String, (String, OpaqueStatus)>,
     /// What `agy` reported of the latest turn when it ended.
     turn: Option<TurnUsage>,
-    /// Whether the latest turn ended with the model's answer, and nothing
-    /// was given since: the session's database then holds a conversation the
-    /// next process can go on with.
-    settled: bool,
     /// Whether the model said anything of its request since the process was
     /// last given input or ran a call of its own: a `usage_update` before it
     /// may be a compaction's.
@@ -172,116 +163,29 @@ pub(crate) struct Live {
     /// The tokens of a `usage_update` that came before the model said
     /// anything, which the run checks for a compaction.
     unanswered_usage: Option<u64>,
-    /// The text of the latest turn since its last user message, every run's.
-    answer: String,
-    /// Where the session the process leaves when it closes between turns is
-    /// kept; none for a request that is no session's, such as a title's.
-    parking: Option<Parking>,
+    /// Tracks new rows of `agy`'s `steps` table to keep on Jush's blocks.
+    recorder: Recorder,
+    /// True after opening a session filled with recorded steps until the first
+    /// model request produces output or finishes cleanly, so a rejection of
+    /// recorded steps can fall back once to synthesized steps.
+    unproven_recorded: bool,
     /// How far the session's transcript was read.
     transcript: Transcript,
 }
 
-/// The session a process closed between turns left: its database, which
-/// holds the session as the process ended it, and what the process held.
-pub(crate) struct Parked {
-    session: String,
-    database: Bytes,
-    /// How many steps the database holds.
-    steps: u64,
-    system_prompt: String,
-    sent: Vec<Vec<UserPart>>,
-    /// The text the session's last turn answered with.
-    answer: String,
+/// Why [`Live::open_session`] failed: distinguishes `session/load` refusing a
+/// recorded database from placement, authentication or MCP startup failures.
+enum OpenError {
+    LoadRefused(ProviderFailure),
+    Other(ProviderFailure),
 }
 
-/// How long the machine keeps the session a closed process left, for the
-/// next runtime of its session.
-///
-/// The session is worth loading for Google's cache of its prefix: a
-/// conversation's request read its history from the cache 2.7 hours after
-/// the request before, and another did not 2.9 hours after (measured).
-const KEEP_LEFT: Duration = Duration::from_secs(3 * 60 * 60);
-
-/// Where a runtime keeps the session its last process left between turns:
-/// with the machine, by the entry, the account and the session.
-///
-/// A copy of the session, such as a compaction's, keeps its own there too,
-/// in the session's place. That session never continues what the session
-/// sends next, so the next process makes a new one and lets it go.
-#[derive(Clone)]
-pub(crate) struct Parking {
-    left: Arc<LeftSessions>,
-    entry: String,
-    account: Option<String>,
-}
-
-impl Parking {
-    pub(crate) fn new(left: Arc<LeftSessions>, entry: String, account: Option<String>) -> Self {
-        Self { left, entry, account }
-    }
-
-    /// The session `node`'s processes left, if any.
-    fn get(&self, node: &str) -> Option<Arc<Parked>> {
-        self.left.get::<Parked>(&self.key(node))
-    }
-
-    /// Keeps `parked` for the next process of the session `node`.
-    fn put(&self, node: &str, parked: Parked) {
-        self.left.put(self.key(node), parked, KEEP_LEFT);
-    }
-
-    /// Lets what the session `node`'s processes left go.
-    fn remove(&self, node: &str) {
-        self.left.remove(&self.key(node));
-    }
-
-    fn key(&self, node: &str) -> LeftKey {
-        LeftKey {
-            entry: self.entry.clone(),
-            account: self.account.clone(),
-            node: node.to_owned(),
+impl OpenError {
+    fn into_failure(self) -> ProviderFailure {
+        match self {
+            Self::LoadRefused(failure) | Self::Other(failure) => failure,
         }
     }
-}
-
-impl Parked {
-    /// What keeps `request`, whose input starts at `input`, from going on
-    /// from the session, if anything: it goes on with the same system prompt,
-    /// a history that holds the user messages the process received and none
-    /// after them, and ends with the answer its last turn gave. A history that
-    /// switched to another version of an answer holds the same messages, and
-    /// another answer.
-    fn differs(&self, request: &InferenceRequest, input: usize) -> Option<&'static str> {
-        let history = &request.items[..input];
-        let messages: Vec<&Vec<UserPart>> = user_messages(history).collect();
-        if self.system_prompt != request.system_prompt {
-            Some("system_prompt")
-        } else if messages.len() != self.sent.len()
-            || messages.iter().zip(&self.sent).any(|(message, sent)| *message != sent)
-        {
-            Some("messages")
-        } else if last_answer(history) != self.answer {
-            Some("answer")
-        } else {
-            None
-        }
-    }
-}
-
-/// The text of the last turn `items` hold: their text after the last user
-/// message or steer.
-fn last_answer(items: &[InferenceItem]) -> String {
-    let start = items
-        .iter()
-        .rposition(|item| matches!(item, InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. }))
-        .map_or(0, |last| last + 1);
-    items[start..]
-        .iter()
-        .filter_map(|item| match item {
-            InferenceItem::AssistantText { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// How far a session's transcript was read: the bytes read, and the last step
@@ -375,60 +279,89 @@ pub(crate) enum Next {
 
 impl Live {
     /// Starts a process for `request` and gives it the request's input.
+    ///
+    /// When `use_recorded` is true and history carries recorded `antigravity:`
+    /// steps, a `session/load` refusal falls back once to synthesized steps.
     pub(crate) async fn start(
         shared: &Arc<Shared>,
         placement: &dyn Placement,
         request: &InferenceRequest,
-        parking: &Parking,
+        use_recorded: bool,
     ) -> Result<Self, ProviderFailure> {
         let work = shared.auth.work().await.map_err(|failure| failure.failure())?;
         let input = input_start(&request.items).ok_or_else(no_input)?;
-        // A request that is no session's, such as a title's, shares its
-        // session's id: it neither takes what the session left nor leaves
-        // anything in its place.
-        let parking = matches!(request.prompt_cache, PromptCache::Session { .. }).then_some(parking);
-        let left = parking.filter(|_| input > 0).and_then(|parking| parking.get(&request.session_id));
-        let differs = left.as_ref().and_then(|left| left.differs(request, input));
-        let parked = left.filter(|_| differs.is_none());
-        let resumes = parked.is_some();
-        if input > 0 && parking.is_some() {
-            let source = if resumes { "left" } else { "written" };
+        if input == 0 {
+            let mut live = Self::open_session(shared, placement, request, work, input, None, false)
+                .await
+                .map_err(OpenError::into_failure)?;
+            live.prompt(shared, request).await?;
+            return Ok(live);
+        }
+        let (session, filled, stats) =
+            make_session(shared, placement, work.clone(), request, input, use_recorded).await?;
+        let (mut live, stats, fallback) = match Self::open_session(
+            shared,
+            placement,
+            request,
+            work.clone(),
+            input,
+            Some((session, filled, stats.total)),
+            stats.recorded > 0,
+        )
+        .await
+        {
+            Ok(live) => (live, stats, !use_recorded),
+            Err(OpenError::LoadRefused(error)) if stats.recorded > 0 => {
+                tracing::warn!(
+                    event = "antigravity.recorded_history_refused",
+                    node = %request.session_id,
+                    recorded_steps = stats.recorded,
+                    error = %error.message,
+                    "agy refused session/load on recorded steps; retrying with synthesized steps"
+                );
+                let (session, filled, fallback_stats) =
+                    make_session(shared, placement, work.clone(), request, input, false).await?;
+                let live = Self::open_session(
+                    shared,
+                    placement,
+                    request,
+                    work,
+                    input,
+                    Some((session, filled, fallback_stats.total)),
+                    false,
+                )
+                .await
+                .map_err(OpenError::into_failure)?;
+                (live, fallback_stats, true)
+            }
+            Err(error) => return Err(error.into_failure()),
+        };
+        if matches!(request.prompt_cache, PromptCache::Session { .. }) {
             tracing::info!(
                 event = "antigravity.session_opened",
                 node = %request.session_id,
-                source,
-                differs,
-                "a process opened its session's history: the database the last one left, or one written from the transcript"
+                recorded_steps = stats.recorded,
+                synthesized_steps = stats.synthesized,
+                fallback,
+                "a process opened its session's history built from Jush's transcript blocks"
             );
         }
-        let session = match parked {
-            Some(parked) => Some((parked.session.clone(), parked.database.clone(), parked.steps)),
-            None if input == 0 => None,
-            None => Some(make_session(shared, placement, work.clone(), request, input).await?),
-        };
-        let started = Self::open(shared, placement, request, parking.cloned(), work, input, session).await;
-        // A start given up leaves the session kept; one that failed after
-        // taking it lets it go, so that the next writes the history instead.
-        if let Some(parking) = parking
-            && (started.is_ok() || resumes)
-        {
-            parking.remove(&request.session_id);
-        }
-        started
+        live.prompt(shared, request).await?;
+        Ok(live)
     }
 
     /// Starts the turn's process with `session`, the id, database and step
-    /// count of the session it loads, if any, and gives it the request's
-    /// input, which starts at `input`.
-    async fn open(
+    /// count of the session it loads, if any, and waits for its MCP tools to
+    /// be listed.
+    async fn open_session(
         shared: &Arc<Shared>,
         placement: &dyn Placement,
         request: &InferenceRequest,
-        parking: Option<Parking>,
         work: CliWork,
         input: usize,
         session: Option<(String, Bytes, u64)>,
-    ) -> Result<Self, ProviderFailure> {
+        unproven_recorded: bool,
+    ) -> Result<Self, OpenError> {
         let loaded = session.as_ref().map(|(id, _, _)| id.clone());
         let first = session.as_ref().map_or(0, |(_, _, steps)| *steps);
         let system_prompt = request.system_prompt.clone();
@@ -445,7 +378,7 @@ impl Live {
         } = placement
             .start(work, start, &|_| {})
             .await
-            .map_err(|error| ProviderFailure::no_answer(error.0))?;
+            .map_err(|error| OpenError::Other(ProviderFailure::no_answer(error.0)))?;
         let Process {
             output,
             control,
@@ -454,7 +387,9 @@ impl Live {
         let exit = exit.shared();
         let held = HeldProcess::of(control, exit.clone(), Some(config));
         let companion = companion.ok_or_else(|| {
-            ProviderFailure::no_answer("Antigravity's MCP channel was not started")
+            OpenError::Other(ProviderFailure::no_answer(
+                "Antigravity's MCP channel was not started",
+            ))
         })?;
         let mut live = Self {
             held,
@@ -477,11 +412,10 @@ impl Live {
             denied: false,
             steps: HashMap::new(),
             turn: None,
-            settled: false,
             answering: false,
             unanswered_usage: None,
-            answer: String::new(),
-            parking,
+            recorder: Recorder::new(first),
+            unproven_recorded,
             transcript: Transcript {
                 first,
                 ..Transcript::default()
@@ -494,10 +428,16 @@ impl Live {
             loaded.as_deref(),
         )
         .await;
-        let opened = answered(shared, opened).await?;
+        let opened = answered(shared, opened).await.map_err(|error| {
+            if loaded.is_some() && error.code != Some(ErrorCode::AuthExpired) {
+                OpenError::LoadRefused(error)
+            } else {
+                OpenError::Other(error)
+            }
+        })?;
         live.session = match loaded {
             Some(id) => id,
-            None => session_id(&opened)?,
+            None => session_id(&opened).map_err(OpenError::Other)?,
         };
         // What `agy` wrote of the history it loaded is not the run's.
         live.transcript.offset = live.transcript_size().await.unwrap_or(0);
@@ -506,7 +446,7 @@ impl Live {
         // once the session is made: a turn takes the tools it has as it starts.
         let exited = tokio::select! {
             listed = live.channel.listed() => {
-                listed.map_err(failure)?;
+                listed.map_err(|error| OpenError::Other(failure(error)))?;
                 false
             }
             _ = live.exit.clone() => true,
@@ -514,10 +454,20 @@ impl Live {
         if exited {
             // What `agy` wrote last says why it ended.
             while live.output.line().await.is_some() {}
-            return Err(live.ended().await);
+            return Err(OpenError::Other(live.ended().await));
         }
-        live.prompt(shared, request).await?;
         Ok(live)
+    }
+
+    /// Whether this process opened with recorded steps and has not yet
+    /// succeeded on its first model request.
+    pub(crate) fn unproven_recorded(&self) -> bool {
+        self.unproven_recorded
+    }
+
+    /// Marks the loaded recorded history as accepted by the model.
+    pub(crate) fn confirm_recorded(&mut self) {
+        self.unproven_recorded = false;
     }
 
     /// Whether the process can go on with `request`, and if not, why: it
@@ -566,7 +516,6 @@ impl Live {
         request: &InferenceRequest,
     ) -> Result<(), ProviderFailure> {
         self.channel.offer(request.tools.clone());
-        self.settled = false;
         self.answering = false;
         match self.held_call.take() {
             Some(call) => {
@@ -574,8 +523,15 @@ impl Live {
                     .ok_or_else(|| failure(format!("The result of the call {} is missing", call.tool_use_id)))?;
                 let (output, images) = images_apart(output);
                 let result = tool_result(&output, is_error);
-                let (messages, message_blocks) = self.unsent(request);
-                if images.is_empty() && messages.is_empty() {
+                let (indices, messages, message_blocks) = self.unsent(request);
+                let had_result_images = !images.is_empty();
+                self.recorder.begin_run(
+                    &request.turn_id,
+                    indices,
+                    Some(call.tool_use_id.clone()),
+                    had_result_images,
+                );
+                if !had_result_images && messages.is_empty() {
                     self.channel.deliver(vec![(call.tool_use_id, result)]);
                     return Ok(());
                 }
@@ -586,10 +542,6 @@ impl Live {
                 let id = self.id();
                 let blocks = images.into_iter().chain(message_blocks).collect();
                 self.write(acp::prompt(id, &self.session, blocks)).await?;
-                // The turn's answer is what follows its last user message.
-                if !messages.is_empty() {
-                    self.answer.clear();
-                }
                 self.sent.extend(messages);
                 self.replaced = Some((prompt.id, call.tool_use_id, result));
                 self.prompting = Some(Prompting {
@@ -616,7 +568,8 @@ impl Live {
             self.ask(shared, id, acp::set_model(id, &self.session, &model)).await?;
             self.model = Some(model);
         }
-        let (messages, blocks) = self.unsent(request);
+        let (indices, messages, blocks) = self.unsent(request);
+        self.recorder.begin_run(&request.turn_id, indices, None, false);
         let id = self.id();
         let line = acp::prompt(id, &self.session, blocks);
         self.write(line).await?;
@@ -632,25 +585,74 @@ impl Live {
         self.denied = false;
         self.steps.clear();
         self.turn = None;
-        self.settled = false;
-        self.answer.clear();
         Ok(())
     }
 
-    /// The user messages of `request` the process has not received, and
-    /// their content as a prompt's.
-    fn unsent(&self, request: &InferenceRequest) -> (Vec<Vec<UserPart>>, Vec<Value>) {
-        let messages: Vec<Vec<UserPart>> = user_messages(&request.items)
-            .skip(self.sent.len())
-            .cloned()
-            .collect();
+    /// The user messages of `request` the process has not received, their item
+    /// indices, and their content as a prompt's.
+    fn unsent(&self, request: &InferenceRequest) -> (Vec<usize>, Vec<Vec<UserPart>>, Vec<Value>) {
+        let mut indices = Vec::new();
+        let mut messages = Vec::new();
+        for (index, content) in indexed_user_messages(&request.items).skip(self.sent.len()) {
+            indices.push(index);
+            messages.push(content.clone());
+        }
         let blocks = messages.iter().flat_map(|content| prompt_blocks(content)).collect();
-        (messages, blocks)
+        (indices, messages, blocks)
+    }
+
+    /// Notes an output event the run yields so `record_steps` maps
+    /// `EntriesOf::Output` positions to the exact blocks the agent writes.
+    pub(crate) fn observe(&mut self, event: &ProviderEvent) {
+        self.recorder.observe(event);
+    }
+
+    /// Queries newly written rows of `agy`'s `steps` table on the
+    /// Subscriptions machine and turns them into `ProviderEvent::Entries` for
+    /// the blocks that produced them.
+    pub(crate) async fn record_steps(
+        &mut self,
+        request: &InferenceRequest,
+        called_tool_use_id: Option<&str>,
+    ) -> Vec<ProviderEvent> {
+        if !matches!(request.prompt_cache, PromptCache::Session { .. }) || self.recorder.is_broken()
+        {
+            return Vec::new();
+        }
+        let Ok(dir) = own_dir(&self.held) else {
+            self.recorder.disable();
+            return Vec::new();
+        };
+        let name = format!("{CONVERSATIONS}/{}.db", self.session);
+        let from = self.recorder.query_from();
+        let rows = match dir
+            .query_sqlite(
+                &name,
+                "SELECT idx, step_type, status, step_payload FROM steps WHERE idx >= ?1 ORDER BY idx",
+                &[SqliteValue::Integer(i64::try_from(from).unwrap_or(0))],
+            )
+            .await
+            .and_then(record::decode_rows)
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.recorder.disable();
+                tracing::warn!(
+                    event = "antigravity.steps_unread",
+                    node = %self.node,
+                    from,
+                    %error,
+                    "a session's new steps were not read from agy's database; recording paused for this process"
+                );
+                return Vec::new();
+            }
+        };
+        self.recorder.collect(rows, request, called_tool_use_id)
     }
 
     /// What the process does next for the run.
     pub(crate) async fn next(&mut self, shared: &Arc<Shared>, cancel: &CancellationToken) -> Next {
-        let next = match self.after.take() {
+        match self.after.take() {
             Some(next) => next,
             None => match self.event(shared, cancel).await {
                 Next::Text(text) => Next::Text(text),
@@ -664,11 +666,7 @@ impl Live {
                     None => next,
                 },
             },
-        };
-        if let Next::Text(text) = &next {
-            self.answer.push_str(text);
         }
-        next
     }
 
     /// The next event of the process for the run.
@@ -859,22 +857,18 @@ impl Live {
         Next::Failed(reported.failure())
     }
 
-    /// The type and payload of the session's last step, read from `agy`'s
-    /// database and its write-ahead log, which holds what `agy` has not
-    /// checkpointed yet.
+    /// The type and payload of the session's last step, queried directly on
+    /// the Subscriptions machine without copying the database or WAL.
     async fn last_step(&self) -> Result<Option<(u64, Vec<u8>)>, String> {
         let dir = own_dir(&self.held).map_err(|failure| failure.message)?;
         let name = format!("{CONVERSATIONS}/{}.db", self.session);
-        let database = dir.read(&name).await.map_err(|error| error.to_string())?;
-        // A log `agy` checkpointed and removed holds nothing more.
-        let wal = match dir.read(&format!("{name}-wal")).await {
-            Ok(wal) => Some(wal),
-            Err(error) if error.code() == Some("ENOENT") => None,
-            Err(error) => return Err(error.to_string()),
-        };
-        tokio::task::spawn_blocking(move || history::last_step(&database, wal.as_deref()))
-            .await
-            .map_err(|error| error.to_string())?
+        dir.query_sqlite(
+            &name,
+            "SELECT step_type, step_payload FROM steps ORDER BY idx DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .and_then(record::decode_last_step)
     }
 
     /// The end of the turn by the prompt's answer alone.
@@ -889,10 +883,7 @@ impl Live {
                 "Antigravity ended the turn because Jush did not let its model use one of Antigravity's own tools."
                     .to_owned(),
             )),
-            Some("end_turn") => {
-                self.settled = true;
-                Next::Answered
-            }
+            Some("end_turn") => Next::Answered,
             Some("max_tokens" | "max_turn_requests") => Next::Failed(ProviderFailure::ended_early(
                 jush_provider_common::EarlyEnd::OutputLimit,
                 "max_tokens",
@@ -920,36 +911,9 @@ impl Live {
         self.turn
     }
 
-    /// Closes the process, SIGTERM first, and waits for its end. A process
-    /// of a session between turns leaves the session's database with the
-    /// machine, for the next process to load the session from.
+    /// Closes the process, SIGTERM first, and waits for its end.
     pub(crate) async fn close(mut self) {
-        let between_turns = self.settled && self.held_call.is_none() && self.prompting.is_none();
-        let Some(parking) = self.parking.take().filter(|_| between_turns) else {
-            self.held.close().await;
-            return;
-        };
-        // The directory goes once its database was read.
-        let Some(dir) = self.held.close_keeping_dir().await else {
-            return;
-        };
-        match left_database(&*dir, &self.session).await {
-            Ok((database, steps)) => {
-                let parked = Parked {
-                    session: self.session,
-                    database,
-                    steps,
-                    system_prompt: self.system_prompt,
-                    sent: self.sent,
-                    answer: self.answer,
-                };
-                parking.put(&self.node, parked);
-            }
-            Err(error) => {
-                tracing::warn!(event = "antigravity.left_session_unread", node = %self.node, %error, "the session a closed process left was not read; the next process writes its history");
-            }
-        }
-        dir.remove().await;
+        self.held.close().await;
     }
 
     /// The lines `agy` added to the session's transcript since the last read,
@@ -1077,32 +1041,17 @@ fn transcript_path(session: &str) -> String {
     format!(".gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript.jsonl")
 }
 
-/// The database of the session `session` a closed process left in its
-/// directory `dir`, as one file, and how many steps it holds.
-async fn left_database(dir: &dyn ConfigDir, session: &str) -> Result<(Bytes, u64), String> {
-    let name = format!("{CONVERSATIONS}/{session}.db");
-    let database = dir.read(&name).await.map_err(|error| error.to_string())?;
-    let wal = match dir.read(&format!("{name}-wal")).await {
-        Ok(wal) => Some(wal),
-        Err(error) if error.code() == Some("ENOENT") => None,
-        Err(error) => return Err(error.to_string()),
-    };
-    tokio::task::spawn_blocking(move || history::settled(&database, wal.as_deref()))
-        .await
-        .map_err(|error| error.to_string())?
-}
-
 /// Makes a session of Jush's agent, with the request's system prompt, in a
 /// process of its own, and writes the history before `input` into its
-/// database: the session's id, the filled database and how many steps it
-/// holds.
+/// database: the session's id, the filled database and its step counts.
 async fn make_session(
     shared: &Arc<Shared>,
     placement: &dyn Placement,
     work: CliWork,
     request: &InferenceRequest,
     input: usize,
-) -> Result<(String, Bytes, u64), ProviderFailure> {
+    use_recorded: bool,
+) -> Result<(String, Bytes, FillStats), ProviderFailure> {
     // A history `agy` would compact before the first request is refused
     // before `agy` spends a summary on it.
     let limit = models::agy_limit(&request.model_id);
@@ -1158,10 +1107,13 @@ async fn make_session(
     held.close().await;
     let (session, database) = made?;
     let items = request.items.clone();
-    let (filled, steps) = encode_body(CLI.name, move || history::fill(&database, &items[..input]))
-        .await?
-        .map_err(failure)?;
-    Ok((session, filled, steps))
+    let blocks = request.blocks.clone();
+    let (filled, stats) = encode_body(CLI.name, move || {
+        history::fill(&database, &items, input, &blocks, use_recorded)
+    })
+    .await?
+    .map_err(failure)?;
+    Ok((session, filled, stats))
 }
 
 /// The refusal of a history of `tokens`, at or over `limit`, the tokens at
@@ -1313,12 +1265,19 @@ fn no_input() -> ProviderFailure {
     )
 }
 
-/// The user messages and steers of `items`, in order.
-fn user_messages(items: &[InferenceItem]) -> impl Iterator<Item = &Vec<UserPart>> {
-    items.iter().filter_map(|item| match item {
-        InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => Some(content),
+/// The user messages and steers of `items` with their item indices, in order.
+fn indexed_user_messages(items: &[InferenceItem]) -> impl Iterator<Item = (usize, &Vec<UserPart>)> {
+    items.iter().enumerate().filter_map(|(index, item)| match item {
+        InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
+            Some((index, content))
+        }
         _ => None,
     })
+}
+
+/// The user messages and steers of `items`, in order.
+fn user_messages(items: &[InferenceItem]) -> impl Iterator<Item = &Vec<UserPart>> {
+    indexed_user_messages(items).map(|(_, content)| content)
 }
 
 /// The latest result the transcript holds for `tool_use_id`.

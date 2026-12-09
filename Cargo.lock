@@ -6015,7 +6015,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -6728,11 +6727,13 @@ dependencies = [
 name = "jush-subscription-cli"
 version = "0.1.65"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "jush-command-package-subscription-cli-protocol",
  "jush-command-protocol",
  "jush-command-sdk",
  "jush-shared-cli",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.20",

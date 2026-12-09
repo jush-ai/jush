@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted, superseded in part by 0397
 ---
 
 # Antigravity keeps agy's own session record, and Jush compacts within agy's limit
