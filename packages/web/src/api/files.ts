@@ -4,6 +4,7 @@ import { keptSource, type ContentReads, type FileReads } from '@jush-ai/web-ui/f
 import type { ReadAt, WatchChannel } from '@jush-ai/web-ui/files/watch-channel'
 import {
   FileBrowserError,
+  type FileBrowserDrive,
   type FileBrowserEntry,
   type FileBrowserFailure,
   type FileBrowserLink,
@@ -13,6 +14,7 @@ import {
 import { z } from 'zod'
 import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, jsonBody, readResponse } from './client'
 import {
+  deviceDrivesSchema,
   directoryListsSchema,
   directorySchema,
   fileTextSchema,
@@ -206,6 +208,8 @@ export function rawFileContents(endpoint: string, fixed: Record<string, string> 
 export interface FileRoutes {
   /** Lists a directory, and makes one with `POST`. */
   directory: string | null
+  /** Lists a Windows device's logical drives (`GET`). */
+  drives?: string
   /** Lists several directories in one `POST`; without it each is listed by a request of its own. */
   lists?: string
   /** A file's text. */
@@ -223,13 +227,14 @@ export interface FileRoutes {
 }
 
 /**
- * A conversation's device file routes: its directory listing, file text and raw
- * bytes, uploads and deletes.
+ * A conversation's device file routes: its directory listing, drives, file text
+ * and raw bytes, uploads and deletes.
  */
 export function conversationFileRoutes(conversationId: string): Required<FileRoutes> {
   const base = `/conversations/${encodeURIComponent(conversationId)}/fs`
   return {
     directory: base,
+    drives: `${base}/drives`,
     lists: `${base}/lists`,
     text: `${base}/file`,
     raw: `${base}/raw`,
@@ -364,6 +369,7 @@ export function fileReads(
 ): FileReads {
   const {
     directory: endpoint,
+    drives: drivesEndpoint,
     lists: listsEndpoint,
     text: textEndpoint,
     raw: rawEndpoint,
@@ -385,10 +391,24 @@ export function fileReads(
     }
   }
   const list = endpoint && listsEndpoint ? listTogether(listsEndpoint, listOne) : listOne
+  const windows = device?.platform === 'windows'
   return {
     platform: device?.platform ?? 'linux',
     home: device?.home ?? '/',
     list,
+    ...(windows && drivesEndpoint
+      ? {
+          async listDrives(): Promise<Answered<FileBrowserDrive[]>> {
+            try {
+              const response = await apiRequest(drivesEndpoint)
+              const answer = await readResponse(response, deviceDrivesSchema)
+              return { value: answer.drives, readAt: readAtOf(response.headers) }
+            } catch (error) {
+              browserError(error)
+            }
+          },
+        }
+      : {}),
     ...(endpoint
       ? {
           async createDirectory(path: string, signal?: AbortSignal) {

@@ -22,9 +22,13 @@ function normalizeFilePath(rawPath: string): string {
     ? trimmedPath.slice('file://'.length)
     : trimmedPath
   const withoutLineRange = withoutScheme.replace(LINE_RANGE_SUFFIX_RE, '')
-  const withoutCurrentDirPrefix = withoutLineRange.replace(/^\.\/+/, '')
+  const withoutCurrentDirPrefix = withoutLineRange.replace(/^\.[\\/]+/, '')
 
-  if (withoutCurrentDirPrefix.length > 1 && withoutCurrentDirPrefix.endsWith('/')) {
+  if (
+    withoutCurrentDirPrefix.length > 1 &&
+    (withoutCurrentDirPrefix.endsWith('/') || withoutCurrentDirPrefix.endsWith('\\')) &&
+    !/^[A-Za-z]:[\\/]$/.test(withoutCurrentDirPrefix)
+  ) {
     return withoutCurrentDirPrefix.slice(0, -1)
   }
   return withoutCurrentDirPrefix
@@ -72,7 +76,7 @@ export function linkedCommit(target: string): LinkedCommit | null {
  */
 export function commitFolder(folder: string, places: MessagePlaces): string | null {
   const named = places.home ? expandHome(folder, places.home) : folder
-  if (named.startsWith('~/') || named === '~')
+  if (named.startsWith('~/') || named.startsWith('~\\') || named === '~')
     return null
   return resolveDevicePath(places.cwd, normalizeFilePath(named))
 }
@@ -109,8 +113,8 @@ export function messageDevicePath(target: string, places: MessagePlaces): string
   if (path === '')
     return null
   const named = places.home ? expandHome(path, places.home) : path
-  // Without the home, a `~/` path names nothing it could be read as.
-  if (named.startsWith('~/'))
+  // Without the home, a `~/` or `~\` path names nothing it could be read as.
+  if (named.startsWith('~/') || named.startsWith('~\\'))
     return null
   return resolveDevicePath(places.cwd, named)
 }

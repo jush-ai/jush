@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
-import { ChangeView, baseName, joinPath, treeLayout, usePage, usePaneReady, type RepositoryEntry, type TabUpdate } from '@jush-ai/plugin-sdk'
+import { ChangeView, baseName, isAbsoluteDevicePath, joinPath, treeLayout, usePage, usePaneReady, type RepositoryEntry, type TabUpdate } from '@jush-ai/plugin-sdk'
 import {
   changePath,
   changeView,
@@ -107,7 +107,7 @@ const agentRoot = computed(() => {
 
 /** A changed file opens in whatever shows files, by its absolute path, under the directory its agent worked in. */
 function open(path: string): void {
-  const absolute = path.startsWith('/') ? path : joinPath(root.value, path)
+  const absolute = isAbsoluteDevicePath(path) ? path : joinPath(root.value, path)
   const agent = agentRoot.value
   intents.open(props.conversation, { intent: 'file', payload: agent === undefined ? { path: absolute } : { path: absolute, root: agent } })
 }

@@ -6,6 +6,7 @@ import { computed, ref, useId, watch } from 'vue'
 import { FolderOpen, Plus, X } from '@lucide/vue'
 import { deviceIcon } from './icons'
 import { baseName } from '@jush-ai/utils'
+import { isAbsolutePathFor, normalizePath } from '../files/paths'
 import type { OverlayStore } from '../overlay/overlayStore'
 import AsyncRegion from '../ui/AsyncRegion.vue'
 import Button from '../ui/Button.vue'
@@ -144,7 +145,7 @@ const canCreate = computed(
     !creating.value &&
     (kind.value === 'cloud'
       ? !!name.value.trim()
-      : online.value && path.value.startsWith('/') && !!projectName.value),
+      : online.value && isAbsolutePathFor(path.value, browserSource.value.platform) && !!projectName.value),
 )
 
 // The form starts again each time it shows, after the devices have loaded,
@@ -190,7 +191,7 @@ function create(): unknown {
   return props.onCreate?.(
     kind.value === 'cloud'
       ? { kind: 'cloud', name: name.value.trim() }
-      : { kind: 'device', deviceId: deviceId.value, path: path.value.replace(/\/$/, '') || '/' },
+      : { kind: 'device', deviceId: deviceId.value, path: normalizePath(path.value) },
   )
 }
 function choose(): void {
@@ -240,7 +241,7 @@ function selectDevice(id: string, close: () => void): void {
         mode="directory"
         :source="browserSource"
         :initial-path="
-          path.startsWith('/') ? path.replace(/\/$/, '') || '/' : undefined
+          isAbsolutePathFor(path, browserSource.platform) ? normalizePath(path) : undefined
         "
         :places="browserPlaces"
         :devices="browserDevices"
@@ -347,7 +348,7 @@ function selectDevice(id: string, close: () => void): void {
                   :source="browserSource"
                   kind="directory"
                   :disabled="creating"
-                  placeholder="/path/to/project"
+                  :placeholder="browserSource.platform === 'windows' ? 'C:\\path\\to\\project' : '/path/to/project'"
                   :aria-labelledby="`${directoryId}-label`"
                   :aria-describedby="`${directoryId}-hint`"
                   class="min-w-0 flex-1"

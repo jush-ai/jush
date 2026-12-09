@@ -17,6 +17,7 @@
     "enclosingFolders": "内包しているフォルダ",
     "device": "デバイス",
     "up": "上の階層へ",
+    "thisPc": "PC",
     "places": "場所",
     "newFolder": "新しいフォルダー",
     "hideHidden": "隠しファイルを表示しない",
@@ -28,6 +29,7 @@
     "selectedFolder": "選択中のフォルダー:",
     "selectedFile": "選択中のファイル:",
     "selectFile": "ファイルを選択",
+    "selectFolderPrompt": "フォルダーを選択",
     "selectFolderOrUse": "フォルダーを選択するか、次を使用",
     "linkReadFailed": "リンクをもう一度読み取れませんでした。",
     "folderNotCreated": "「{name}」を作成できませんでした。",
@@ -39,16 +41,20 @@
   "list": {
     "name": "名前",
     "dateModified": "変更日",
+    "freeSpace": "空き領域",
     "size": "サイズ",
     "files": "ファイル",
     "folders": "フォルダー",
+    "drives": "ドライブ",
     "newFolderName": "新しいフォルダー名",
     "newFolderDefault": "新しいフォルダー",
     "empty": "空のフォルダー",
+    "noDrives": "ドライブが見つかりません",
     "notFound": "このフォルダーは存在しません。",
     "noPermission": "このフォルダーを開く権限がありません。",
     "offline": "デバイスはオフラインです。",
-    "unreadable": "このフォルダーを読み取れませんでした。"
+    "unreadable": "このフォルダーを読み取れませんでした。",
+    "unreadableDrives": "ドライブ一覧を取得できませんでした。"
   },
   "directoryMenu": {
     "noAccess": "アクセス権なし",

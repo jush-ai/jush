@@ -293,7 +293,7 @@ const heading = computed(() => {
   if (!change)
     return null
   const shown = relativePath(props.root, absolutePath.value)
-  const folder = shown.slice(0, shown.lastIndexOf('/') + 1)
+  const folder = shown.slice(0, Math.max(shown.lastIndexOf('/'), shown.lastIndexOf('\\')) + 1)
   const start = startEdit.value
   const renamed = mode.value === 'conversation' && start
     ? start.path !== change.path ? start.path : undefined

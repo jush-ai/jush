@@ -28,7 +28,7 @@ const props = defineProps<{
   source: FileBrowserSource
   /** Defaults to `Open File` or `Select Folder`. */
   title?: HeadlineText
-  initialPath?: string
+  initialPath?: string | null
   places?: FileBrowserPlaceGroup[]
   devices?: FileBrowserDevice[]
   deviceId?: string

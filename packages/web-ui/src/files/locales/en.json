@@ -17,6 +17,7 @@
     "enclosingFolders": "Enclosing Folders",
     "device": "Device",
     "up": "Up",
+    "thisPc": "This PC",
     "places": "Places",
     "newFolder": "New folder",
     "hideHidden": "Hide hidden files",
@@ -28,6 +29,7 @@
     "selectedFolder": "Selected folder:",
     "selectedFile": "Selected file:",
     "selectFile": "Select a file",
+    "selectFolderPrompt": "Select a folder",
     "selectFolderOrUse": "Select a folder, or use",
     "linkReadFailed": "Couldn’t read the link again.",
     "folderNotCreated": "Couldn’t create “{name}”.",
@@ -39,16 +41,20 @@
   "list": {
     "name": "Name",
     "dateModified": "Date Modified",
+    "freeSpace": "Free Space",
     "size": "Size",
     "files": "Files",
     "folders": "Folders",
+    "drives": "Drives",
     "newFolderName": "New folder name",
     "newFolderDefault": "New folder",
     "empty": "Empty folder",
+    "noDrives": "No drives found",
     "notFound": "This folder doesn’t exist.",
     "noPermission": "You don’t have permission to open this folder.",
     "offline": "The device is offline.",
-    "unreadable": "Couldn’t read this folder."
+    "unreadable": "Couldn’t read this folder.",
+    "unreadableDrives": "Couldn’t list drives."
   },
   "directoryMenu": {
     "noAccess": "No Access",

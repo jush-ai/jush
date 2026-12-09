@@ -32,6 +32,7 @@ import type {
   FileBrowserEntry,
   FileBrowserFailure,
   FileBrowserMode,
+  FileBrowserPlatform,
 } from './types'
 
 /**
@@ -47,6 +48,12 @@ import type {
 /** An entry with the glyph its place on the tree earns, when it earns one. */
 export interface FileBrowserRow extends FileBrowserEntry {
   icon?: string
+  /** Custom glyph component drawn in place of the theme folder icon (such as a Windows drive icon). */
+  glyph?: Component
+  /** Muted secondary label beside the name (such as a Windows volume label). */
+  detail?: string
+  /** Free space in bytes when showing Windows drives. */
+  available?: number
 }
 
 const GO_UP = { mac: ['⌥↑', '⌘↑'], pc: ['Alt+Up'] }
@@ -63,6 +70,10 @@ const props = defineProps<{
   sort: FileBrowserSort
   loading: boolean
   failure: FileBrowserFailure | null
+  /** Showing the Windows drives list (This PC): swaps the middle column to Free Space and shows capacity in Size. */
+  drives?: boolean
+  /** Device platform, for entry-name validation when creating a folder. */
+  platform?: FileBrowserPlatform
   /** A row for a folder about to be created; Enter confirms its name. */
   creating: boolean
   createPending?: boolean
@@ -86,7 +97,7 @@ const columns = computed<{
   class: string
 }[]>(() => [
   { key: 'name', label: t('list.name'), class: '' },
-  { key: 'modifiedAt', label: t('list.dateModified'), class: 'hidden @md:flex' },
+  { key: 'modifiedAt', label: props.drives ? t('list.freeSpace') : t('list.dateModified'), class: 'hidden @md:flex' },
   { key: 'size', label: t('list.size'), class: 'text-right' },
 ])
 
@@ -221,7 +232,7 @@ function onNewNameKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'Enter') {
     event.preventDefault()
-    if (isValidEntryName(newName.value)) emit('create', newName.value.trim())
+    if (isValidEntryName(newName.value, props.platform === 'windows')) emit('create', newName.value.trim())
   } else if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -271,7 +282,7 @@ const failureCopy = computed<{ icon: Component; title: HeadlineText } | null>(()
       icon: WifiOff,
       title: t('list.offline'),
     }
-  return { icon: FolderX, title: t('list.unreadable') }
+  return { icon: FolderX, title: props.drives ? t('list.unreadableDrives') : t('list.unreadable') }
 })
 
 defineExpose({
@@ -324,7 +335,7 @@ defineExpose({
         ref="listEl"
         class="flex min-h-full flex-col gap-px outline-none"
         role="listbox"
-        :aria-label="mode === 'file' ? t('list.files') : t('list.folders')"
+        :aria-label="drives ? t('list.drives') : mode === 'file' ? t('list.files') : t('list.folders')"
         tabindex="0"
         :aria-activedescendant="selectedIndex >= 0 ? `${listId}-${selectedIndex}` : undefined"
         @focus="onFocus"
@@ -378,27 +389,42 @@ defineExpose({
               :name="entry.name"
               :is-directory="entry.isDirectory"
               :icon="entry.icon"
+              :glyph="entry.glyph"
               :class="!pickable(entry) ? 'opacity-40' : isHiddenName(entry.name) ? 'faded' : ''"
             />
-            <TruncatedText :class="isHiddenName(entry.name) ? 'faded' : ''" :text="entry.name">
-              <HighlightText :text="entry.name" :indexes="highlightOf(entry)" />
-            </TruncatedText>
+            <span class="flex min-w-0 items-baseline gap-2">
+              <TruncatedText :class="isHiddenName(entry.name) ? 'faded' : ''" :text="entry.name">
+                <HighlightText :text="entry.name" :indexes="highlightOf(entry)" />
+              </TruncatedText>
+              <span v-if="entry.detail" class="truncate text-detail text-fg-subtle">{{ entry.detail }}</span>
+            </span>
             <LinkMark v-if="entry.link" class="ml-auto" :class="!pickable(entry) ? 'opacity-40' : ''" :link="entry.link" />
           </span>
           <span
             class="hidden truncate px-1 text-detail text-fg-subtle @md:block"
-            >{{ formatModified(entry.modifiedAt) }}</span
+            >{{
+              drives
+                ? entry.available != null
+                  ? formatBytes(entry.available)
+                  : '—'
+                : formatModified(entry.modifiedAt)
+            }}</span
           >
           <Tooltip
             class="truncate px-1 text-right text-detail text-fg-subtle"
             :content="entryKind(entry.name, entry.isDirectory)"
+            :disabled="drives"
           >
             {{
-              entry.isDirectory
-                ? ''
-                : entry.size != null
+              drives
+                ? entry.size != null
                   ? formatBytes(entry.size)
-                  : ''
+                  : '—'
+                : entry.isDirectory
+                  ? ''
+                  : entry.size != null
+                    ? formatBytes(entry.size)
+                    : ''
             }}
           </Tooltip>
         </div>
@@ -425,7 +451,7 @@ defineExpose({
           v-else-if="!entries.length && !creating"
           class="flex flex-1 select-none items-center justify-center py-10 text-chrome text-fg-subtle"
         >
-          {{ t('list.empty') }}
+          {{ drives ? t('list.noDrives') : t('list.empty') }}
         </div>
       </div>
       <TypeSelectHint :query="typeSelect.query.value" :matched="typeSelect.matched.value" />

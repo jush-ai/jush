@@ -17,6 +17,7 @@
     "enclosingFolders": "上層檔案夾",
     "device": "裝置",
     "up": "上一層",
+    "thisPc": "本機",
     "places": "位置",
     "newFolder": "新增資料夾",
     "hideHidden": "不顯示隱藏檔案",
@@ -28,6 +29,7 @@
     "selectedFolder": "已選取的資料夾：",
     "selectedFile": "已選取的檔案：",
     "selectFile": "選取檔案",
+    "selectFolderPrompt": "選取資料夾",
     "selectFolderOrUse": "選取資料夾，或使用",
     "linkReadFailed": "無法再次讀取該連結。",
     "folderNotCreated": "無法建立「{name}」。",
@@ -39,16 +41,20 @@
   "list": {
     "name": "名稱",
     "dateModified": "修改日期",
+    "freeSpace": "可用空間",
     "size": "大小",
     "files": "檔案",
     "folders": "資料夾",
+    "drives": "磁碟機",
     "newFolderName": "新資料夾名稱",
     "newFolderDefault": "新增資料夾",
     "empty": "空資料夾",
+    "noDrives": "找不到磁碟機",
     "notFound": "此資料夾不存在。",
     "noPermission": "沒有開啟此資料夾的權限。",
     "offline": "裝置已離線。",
-    "unreadable": "無法讀取此資料夾。"
+    "unreadable": "無法讀取此資料夾。",
+    "unreadableDrives": "無法列出磁碟機。"
   },
   "directoryMenu": {
     "noAccess": "沒有存取權限",

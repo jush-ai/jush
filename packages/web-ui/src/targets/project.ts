@@ -109,7 +109,7 @@ export type DeviceProjectAction = 'add' | 'create'
  * Call it in a component's setup: the listing it shows goes with the component.
  */
 export function useDeviceProjectAction(options: {
-  source: () => Pick<FileBrowserSource, 'home'> & Partial<Pick<FileBrowserSource, 'showListing'>>
+  source: () => Pick<FileBrowserSource, 'home'> & Partial<Pick<FileBrowserSource, 'platform' | 'showListing' | 'showDrives'>>
   path: () => string
 }): ComputedRef<DeviceProjectAction> {
   const exists = useDirectoryExistence({ source: options.source, base: () => undefined, text: options.path })

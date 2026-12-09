@@ -80,6 +80,7 @@ export function conversationDeviceSource(
   const base = `/conversations/${encodeURIComponent(conversationId)}/devices/${encodeURIComponent(deviceId)}/fs`
   return fileSource({
     directory: base,
+    drives: `${base}/drives`,
     text: `${base}/file`,
     raw: `${base}/raw`,
   }, resources.deviceById(deviceId), {

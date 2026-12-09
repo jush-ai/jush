@@ -11,12 +11,49 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
-use jush_shared_types::{MAX_SAFE_INTEGER, Timestamp};
+pub use jush_shared_types::MAX_SAFE_INTEGER;
+use jush_shared_types::Timestamp;
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::unwrap_or_skip;
 use typed_path::Utf8TypedPath;
+
+/// What kind of volume a Windows drive letter refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Network,
+    Optical,
+    Ram,
+    Other,
+}
+
+/// One logical drive of a Windows device (`C:\`, `D:\`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct Drive {
+    /// Drive root path: uppercase ASCII letter, colon and backslash (`C:\`).
+    pub path: String,
+    /// Nonempty volume label when the system reports one, such as `Workspace`.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    pub label: Option<String>,
+    pub kind: DriveKind,
+    /// Total capacity in bytes, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u64")]
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub size: Option<u64>,
+    /// Free bytes available to the user, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u64")]
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub available: Option<u64>,
+}
 
 /// One entry of a listing, with its own size and time, as `lstat` reports
 /// them. A symbolic link is no directory itself and carries `link`, where

@@ -89,13 +89,14 @@ export function goneMessage(): string {
  *
  * - A file's text or description: its `file`.
  * - A listing: its folder's names or details.
+ * - Drives: nothing (no OS watch; refreshes quietly on show).
  * - The changes list: its working tree.
  * - A changed file's sides: its `file` and its repository's `head`; its
  *   committed contents the `head` alone.
  * - An `answer` of the backend that reads several files, such as a project's
  *   workflows: what its last answer names (`KeptSpec.subjects`).
  */
-export type KeptKind = 'listing' | 'text' | 'description' | 'changes' | 'sides' | 'committed' | 'answer'
+export type KeptKind = 'listing' | 'drives' | 'text' | 'description' | 'changes' | 'sides' | 'committed' | 'answer'
 
 /**
  * What the last answer was: a value; nothing at the path; a file that is
@@ -396,6 +397,8 @@ class Entry<T> {
         return [{ kind: 'file', path }]
       case 'listing':
         return [{ kind: this.details ? 'folder_details' : 'folder_names', path }]
+      case 'drives':
+        return []
       case 'changes':
         return [{ kind: 'worktree', path }]
       case 'sides':

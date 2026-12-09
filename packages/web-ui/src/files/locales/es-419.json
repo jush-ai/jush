@@ -17,6 +17,7 @@
     "enclosingFolders": "Carpetas contenedoras",
     "device": "Dispositivo",
     "up": "Subir",
+    "thisPc": "Este equipo",
     "places": "Lugares",
     "newFolder": "Nueva carpeta",
     "hideHidden": "Ocultar archivos ocultos",
@@ -28,6 +29,7 @@
     "selectedFolder": "Carpeta seleccionada:",
     "selectedFile": "Archivo seleccionado:",
     "selectFile": "Selecciona un archivo",
+    "selectFolderPrompt": "Selecciona una carpeta",
     "selectFolderOrUse": "Selecciona una carpeta o usa",
     "linkReadFailed": "No se pudo volver a leer el enlace.",
     "folderNotCreated": "No se pudo crear “{name}”.",
@@ -39,16 +41,20 @@
   "list": {
     "name": "Nombre",
     "dateModified": "Fecha de modificación",
+    "freeSpace": "Espacio disponible",
     "size": "Tamaño",
     "files": "Archivos",
     "folders": "Carpetas",
+    "drives": "Unidades",
     "newFolderName": "Nombre de la nueva carpeta",
     "newFolderDefault": "Nueva carpeta",
     "empty": "Carpeta vacía",
+    "noDrives": "No se encontraron unidades",
     "notFound": "Esta carpeta no existe.",
     "noPermission": "No tienes permiso para abrir esta carpeta.",
     "offline": "El dispositivo está sin conexión.",
-    "unreadable": "No se pudo leer esta carpeta."
+    "unreadable": "No se pudo leer esta carpeta.",
+    "unreadableDrives": "No se pudieron listar las unidades."
   },
   "directoryMenu": {
     "noAccess": "Sin acceso",

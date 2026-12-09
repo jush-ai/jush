@@ -15,8 +15,10 @@ import { t } from './locales/text'
  * the device's watch (`packages/web-ui/src/files/file-cache.ts`).
  */
 export function fileSourceFor(device: Device | null): FileBrowserSource {
+  const base = device ? `/devices/${encodeURIComponent(device.id)}/fs` : null
   return fileSource({
-    directory: device ? `/devices/${encodeURIComponent(device.id)}/fs` : null,
+    directory: base,
+    ...(base ? { drives: `${base}/drives` } : {}),
   }, device, {
     details: true,
     watch: (files) => device ? deviceWatch(device.id, files, followDevice) : null,
@@ -34,8 +36,12 @@ export function placesFor(
       label: project.name,
     }))
   const groups: FileBrowserPlaceGroup[] = []
-  if (device?.home) {
-    groups.push({ label: t('places.quickAccess'), places: [{ path: device.home, label: t('places.home') }] })
+  const quickAccess = [
+    ...(device?.home ? [{ path: device.home, label: t('places.home') }] : []),
+    ...(device?.platform === 'windows' ? [{ path: null }] : []),
+  ]
+  if (quickAccess.length) {
+    groups.push({ label: t('places.quickAccess'), places: quickAccess })
   }
   if (places.length) {
     groups.push({ label: t('places.projects'), places })

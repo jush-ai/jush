@@ -125,8 +125,8 @@ pub use addresses::{Addresses, offered};
 pub use forward::{Forwarded, connect_target, give_up_on};
 pub use pair_channel::{ChannelGone, PairChannel, Received};
 pub use operation::{
-    Answer, ByteStream, FileRange, FileText, Listing, Operations, Scope, StreamActivity,
-    StreamRequest, WatchStream,
+    Answer, ByteStream, DrivesListing, FileRange, FileText, Listing, Operations, Scope,
+    StreamActivity, StreamRequest, WatchStream,
 };
 pub use pairs::{Dial, Opened, PairPeer, Pairs, Path, PathGuard};
 pub use peer::PeerStatus;

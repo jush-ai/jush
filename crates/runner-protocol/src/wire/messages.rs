@@ -643,6 +643,10 @@ pub enum Inbound {
         )]
         cwd: Option<String>,
     },
+    /// Lists the device's Windows logical drives; empty on Unix.
+    FsDrives {
+        id: String,
+    },
     FsMkdir {
         id: String,
         path: String,
@@ -1086,6 +1090,7 @@ impl Inbound {
             | Self::FsStat { .. }
             | Self::FsLstat { .. }
             | Self::FsReaddir { .. }
+            | Self::FsDrives { .. }
             | Self::FsMkdir { .. }
             | Self::FsRm { .. }
             | Self::FsCp { .. }
@@ -1139,6 +1144,7 @@ impl Inbound {
             | Self::FsStat { id, .. }
             | Self::FsLstat { id, .. }
             | Self::FsReaddir { id, .. }
+            | Self::FsDrives { id, .. }
             | Self::FsMkdir { id, .. }
             | Self::FsRm { id, .. }
             | Self::FsCp { id, .. }

@@ -291,6 +291,17 @@ const modeOptions = [
   { value: 'file', label: 'File' },
 ] as const satisfies readonly SegmentedOption<FileBrowserMode>[]
 
+// Windows drives: an online Windows device with C:, D:, E: and a mapped network share Z:.
+const windowsDevice = devices.find((each) => each.id === 'workstation')!
+const windowsMode = ref<FileBrowserMode>('directory')
+const windowsChosen = ref<string | null>(null)
+const windowsViewRoot = 'D:\\Code\\atlas'
+const windowsViewPath = ref<string | null>('D:\\Code\\atlas\\src\\main.rs')
+const windowsViewFolder = ref<string | null>(null)
+const windowsViewTree = ref(true)
+const windowsViewWidth = ref(200)
+const windowsAddressPath = 'D:\\Code\\atlas\\src\\main.rs'
+
 function selectDevice(target: 'folder' | 'file', id: string) {
   if (target === 'folder') {
     folderDeviceId.value = id
@@ -937,6 +948,48 @@ onMounted(() => {
       </GallerySection>
 
       <GallerySection
+        title="Windows Drives"
+        note="A Windows device adds This PC above its drive roots. Quick Access holds Home and This PC; Up from any drive root goes to This PC, where the middle column switches to Free Space and each row leads with its drive letter and muted volume label. A network share lists without waiting on volume or space queries. The File view beside it shows the Windows path from This PC through D:\; clicking This PC or D:\ lists every drive with its folders as submenus."
+      >
+        <div class="mb-3 flex flex-wrap items-center gap-3">
+          <Segmented v-model="windowsMode" :options="modeOptions" />
+        </div>
+        <div class="flex flex-col gap-6">
+          <GallerySpecimen variant="This PC · live" wide>
+            <div class="gallery-frame flex h-96 w-full max-w-3xl flex-col overflow-hidden">
+              <FileBrowser
+                :key="windowsMode"
+                :mode="windowsMode"
+                :source="windowsDevice.source"
+                :initial-path="null"
+                :places="windowsDevice.places"
+                @select="windowsChosen = $event"
+                @cancel="productWould('Close the File Browser')"
+              />
+            </div>
+          </GallerySpecimen>
+          <p class="select-none text-[12px] text-fg-subtle">
+            Chosen: <span class="select-text text-fg-muted">{{ windowsChosen ?? '—' }}</span>
+          </p>
+          <GallerySpecimen variant="File view on D:\ · live" wide>
+            <div class="gallery-frame flex h-96 w-full max-w-3xl flex-col overflow-hidden">
+              <FileView
+                v-model:tree="windowsViewTree"
+                v-model:tree-width="windowsViewWidth"
+                v-model:folder="windowsViewFolder"
+                :source="windowsDevice.source"
+                :root="windowsViewRoot"
+                :path="windowsViewPath"
+                @open="windowsViewPath = $event"
+                @back="productWould('Go Back')"
+                @forward="productWould('Go Forward')"
+              />
+            </div>
+          </GallerySpecimen>
+        </div>
+      </GallerySection>
+
+      <GallerySection
         title="Address Bar"
         note="One path at shrinking widths. Crumbs give up their names from the left, a hover shows each name; the widest name still shown is cut short with an ellipsis rather than leave the bar half empty, the file’s crumb keeps its name longest. When even the glyphs do not fit, the middle folders go behind one ellipsis item, as in Finder’s path bar, so the first and the last crumbs stay whole and no crumb is ever cut at an edge; then the file’s name is cut short, and in the narrowest bar only the ellipsis and the file remain. The ellipsis lists the folders it stands for, and one picked opens the entries beside it, as its crumb would. The last frame resizes from its corner. A crumb opens the entries beside it; the menu takes the keyboard, so typing a name moves to the first entry that starts with it and Enter opens it. The crumbs start at the device’s root, the root and the home wearing their glyphs. A click beside the crumbs turns the bar into a field with the whole path that completes as it is typed, a relative path starting at the project and ~ naming the home."
       >
@@ -950,6 +1003,21 @@ onMounted(() => {
               :source="addressProject.source"
               leaf="file"
               @navigate="productWould(`Show ${$event}`)"
+              @open="productWould(`Open ${$event}`)"
+            />
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="Windows path · This PC and drives" wide>
+          <div class="flex" style="width: 36rem">
+            <FileBrowserAddressBar
+              class="min-w-0 flex-1"
+              mode="browse"
+              :path="windowsAddressPath"
+              :base="windowsViewRoot"
+              :source="windowsDevice.source"
+              leaf="file"
+              @navigate="productWould(`Show ${$event}`)"
+              @navigate-drives="productWould('Show This PC')"
               @open="productWould(`Open ${$event}`)"
             />
           </div>

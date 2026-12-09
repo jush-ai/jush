@@ -22,7 +22,7 @@ use jush_runner_protocol::files::protected_path;
 use jush_shared_types::preview_media_type;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::files::{
-    AbsolutePath, ChangeSides, ChangesQuery, CommitName, CommitQuery, CommittedFileQuery, CreateDirectory, CreatedDirectory, Directory, DirectoryLists, DirectoryQuery, ListedDirectories, ListedDirectory, LogQuery,
+    AbsolutePath, ChangeSides, ChangesQuery, CommitName, CommitQuery, CommittedFileQuery, CreateDirectory, CreatedDirectory, DeviceDrives, Directory, DirectoryLists, DirectoryQuery, ListedDirectories, ListedDirectory, LogQuery,
     FileQuery, FileText, RawFileQuery, RemoveQuery, RepositoriesRequest, SearchRequest, TreeFileQuery,
     UploadQuery, WorkingTreeChanges,
 };
@@ -85,6 +85,41 @@ async fn list_on(
     })
     .await?;
     Ok(read_answer(&read_at, Json(directory)))
+}
+
+/// The logical drives of a conversation's primary Windows device, empty on Unix.
+pub(super) async fn drives(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    drives_on(&state, &user.id, &id, None).await
+}
+
+/// The logical drives of one of a conversation's attached Windows devices.
+pub(super) async fn drives_on_device(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((id, device)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    drives_on(&state, &user.id, &id, Some(&device)).await
+}
+
+async fn drives_on(
+    state: &AppState,
+    user: &UserId,
+    id: &str,
+    device: Option<&str>,
+) -> Result<Response, ApiError> {
+    let (drives, read_at) = on_device(state, user, id, device, async move |admitted| {
+        admitted
+            .device
+            .list_drives()
+            .await
+            .map_err(ApiError::device_operation)
+    })
+    .await?;
+    Ok(read_answer(&read_at, Json(DeviceDrives { drives })))
 }
 
 /// `answer` with the device's number before it was read, as every answer of

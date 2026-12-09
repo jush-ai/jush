@@ -14,7 +14,7 @@ import FileIcon from './FileIcon.vue'
 import PathInput from './PathInput.vue'
 import { useIconPx } from '../ui/icon-metrics'
 import { fitCrumbs, pathCrumbs, type CrumbFit } from './crumb-fit'
-import { parentPath, typedPath } from './paths'
+import { isDrivePath, isDriveRoot, parentPath, pathRoot, typedPath } from './paths'
 import { t } from './locales/text'
 import type { FileBrowserSource } from './types'
 
@@ -50,11 +50,18 @@ import type { FileBrowserSource } from './types'
  * The ellipsis lists the folders it stands for. One picked goes there in
  * `navigate` mode, and opens its own crumb's menu in `browse`.
  */
+const DRIVES_KEY = '\0drives'
+
+function crumbKey(path: string | null): string {
+  return path ?? DRIVES_KEY
+}
+
 const props = withDefaults(
   defineProps<{
-    path: string
+    /** Current path, or `null` for the Windows drives view (This PC). */
+    path: string | null
     /** Where the root and the home are, for their glyphs; `browse` also lists through it. */
-    source: Pick<FileBrowserSource, 'platform' | 'home'> & Partial<Pick<FileBrowserSource, 'showListing'>>
+    source: Pick<FileBrowserSource, 'platform' | 'home'> & Partial<Pick<FileBrowserSource, 'showListing' | 'showDrives'>>
     mode?: 'navigate' | 'browse'
     /** Where a relative path typed into the field starts; without it, the device's root. */
     base?: string
@@ -64,38 +71,59 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  /** A crumb picked in `navigate` mode, or a path typed into the field in either mode. */
+  /** A directory crumb picked in `navigate` mode, or a path typed into the field in either mode. */
   navigate: [path: string]
+  /** The This PC crumb picked in `navigate` mode. */
+  navigateDrives: []
   /** `browse`: a file picked from a crumb's menu. */
   open: [path: string]
 }>()
 
-// `browse`: the crumb whose menu is open, and what that menu lists: the root
-// crumb its own entries, any other the entries beside it.
+// `browse`: the crumb whose menu is open, and what that menu lists:
+// - This PC (`null`) or a drive root (`C:\`) when `showDrives` exists lists drives (`null`).
+// - The first crumb lists its own entries.
+// - Any other crumb lists its parent (the entries beside it).
 const crumbEls = new Map<string, HTMLElement>()
-const menuCrumb = ref<{ path: string; el: HTMLElement } | null>(null)
-const menuDirectory = computed(() => {
+const menuCrumb = ref<{ path: string | null; el: HTMLElement } | null>(null)
+const menuDirectory = computed<string | null | undefined>(() => {
   const crumb = menuCrumb.value
   if (!crumb) {
+    return undefined
+  }
+  if (crumb.path === null) {
+    return null
+  }
+  if (props.source.showDrives && isDriveRoot(crumb.path)) {
     return null
   }
   return crumb.path === crumbs.value[0]?.path ? crumb.path : parentPath(crumb.path)
 })
+/** The entry highlighted in the open menu: the active drive when listing drives, else the clicked crumb. */
+const menuCurrent = computed<string | null | undefined>(() => {
+  if (menuDirectory.value === null && props.path !== null && isDrivePath(props.path)) {
+    return pathRoot(props.path)
+  }
+  return menuCrumb.value?.path
+})
 
-function bindCrumb(path: string, el: unknown): void {
+function bindCrumb(path: string | null, el: unknown): void {
+  const key = crumbKey(path)
   if (el instanceof HTMLElement) {
-    crumbEls.set(path, el)
+    crumbEls.set(key, el)
   } else {
-    crumbEls.delete(path)
+    crumbEls.delete(key)
   }
 }
 
-function onCrumbClick(path: string): void {
+function onCrumbClick(path: string | null): void {
   if (props.mode === 'navigate') {
-    emit('navigate', path)
+    if (path === null)
+      emit('navigateDrives')
+    else
+      emit('navigate', path)
     return
   }
-  const el = crumbEls.get(path)
+  const el = crumbEls.get(crumbKey(path))
   if (!el) {
     return
   }
@@ -115,9 +143,9 @@ const hiddenCrumbs = computed(() => {
   return hidden ? crumbs.value.slice(hidden.from, hidden.from + hidden.count) : []
 })
 const hiddenItems = computed<MenuListItem[]>(() => hiddenCrumbs.value.map((crumb) => ({
-  id: crumb.path,
+  id: crumbKey(crumb.path),
   label: crumb.name,
-  icon: () => h(FileIcon, { name: crumb.name, isDirectory: true, icon: crumb.icon }),
+  icon: () => h(FileIcon, { name: crumb.name, isDirectory: true, icon: crumb.icon, glyph: crumb.glyph }),
 })))
 
 // A function ref: a plain one inside the crumbs' loop would collect an array.
@@ -136,10 +164,14 @@ function onEllipsisClick(): void {
   hiddenOpen.value = !open
 }
 
-function pickHidden(path: string): void {
+function pickHidden(id: string): void {
   hiddenOpen.value = false
+  const path = id === DRIVES_KEY ? null : id
   if (props.mode === 'navigate') {
-    emit('navigate', path)
+    if (path === null)
+      emit('navigateDrives')
+    else
+      emit('navigate', path)
     return
   }
   // In `browse` the folder opens what lies beside it, as its crumb would, under the ellipsis.
@@ -162,12 +194,15 @@ const input = ref<InstanceType<typeof PathInput>>()
 /** What the crumbs' menus list through: one object per source, so a menu keeps its listing. */
 const menuSource = computed(() => {
   const showListing = props.source.showListing
-  return showListing ? { showListing } : null
+  if (!showListing)
+    return null
+  const showDrives = props.source.showDrives
+  return showDrives ? { showListing, showDrives } : { showListing }
 })
 const bar = ref<HTMLElement>()
 const ruler = ref<HTMLElement>()
 
-const crumbs = computed(() => pathCrumbs(props.path, props.source))
+const crumbs = computed(() => pathCrumbs(props.path, props.source, t('browser.thisPc')))
 /**
  * What a crumb is laid out as, shown or measured: the classes that decide its
  * width. On a phone a crumb is a small button's size, 36 px tall and at least
@@ -213,7 +248,7 @@ const { width: rulerWidth } = useElementSize(ruler)
 watch([barWidth, rulerWidth, crumbs], measure, { flush: 'post', immediate: true })
 
 function startEdit() {
-  draft.value = props.path
+  draft.value = props.path ?? ''
   editing.value = true
   nextTick(() => {
     input.value?.focus()
@@ -228,7 +263,17 @@ function startEdit() {
  */
 function commit() {
   editing.value = false
-  emit('navigate', typedPath(draft.value, { home: props.source.home, root: props.base }))
+  if (props.path === null && draft.value.trim() === '')
+    return
+  const target = typedPath(draft.value, {
+    home: props.source.home,
+    root: props.base,
+    current: props.path,
+    platform: props.source.platform,
+  })
+  if (target === null)
+    return
+  emit('navigate', target)
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -256,6 +301,7 @@ watch(() => props.path, () => {
     :source="source"
     :base="base"
     kind="any"
+    :placeholder="source.platform === 'windows' ? 'C:\\path\\to\\folder' : undefined"
     :aria-label="t('browser.path')"
     @keydown="onKeydown"
     @complete-file="commit"
@@ -271,7 +317,7 @@ watch(() => props.path, () => {
   >
     <!-- Clipped, the row ends at its right edge, so what overflows is the left. -->
     <div class="flex min-w-0 items-center overflow-hidden" :class="fit.clipped ? 'justify-end' : ''">
-      <template v-for="(crumb, index) in crumbs" :key="crumb.path">
+      <template v-for="(crumb, index) in crumbs" :key="crumbKey(crumb.path)">
         <template v-if="fit.hidden?.from === index">
           <ChevronRight
             v-if="index > 0"
@@ -331,6 +377,7 @@ watch(() => props.path, () => {
               :name="crumb.name"
               :is-directory="!(leaf === 'file' && index === crumbs.length - 1)"
               :icon="crumb.icon"
+              :glyph="crumb.glyph"
             />
             <span
               v-if="index >= fit.collapsed"
@@ -346,13 +393,13 @@ watch(() => props.path, () => {
     <div ref="ruler" class="pointer-events-none invisible absolute left-0 top-0 flex w-max items-center" aria-hidden="true">
       <span data-separator class="flex shrink-0"><ChevronRight :size="icons.chip" /></span>
       <span data-ellipsis class="flex"><span :class="CRUMB_LAYOUT"><Ellipsis :size="icons.chip" /></span></span>
-      <span v-for="(crumb, index) in crumbs" :key="crumb.path" data-crumb class="flex">
+      <span v-for="(crumb, index) in crumbs" :key="crumbKey(crumb.path)" data-crumb class="flex">
         <span :class="CRUMB_LAYOUT">
-          <FileIcon :name="crumb.name" :is-directory="!(leaf === 'file' && index === crumbs.length - 1)" />
+          <FileIcon :name="crumb.name" :is-directory="!(leaf === 'file' && index === crumbs.length - 1)" :icon="crumb.icon" :glyph="crumb.glyph" />
           <span class="whitespace-nowrap">{{ crumb.name }}</span>
         </span>
         <span :class="CRUMB_LAYOUT">
-          <FileIcon :name="crumb.name" :is-directory="!(leaf === 'file' && index === crumbs.length - 1)" />
+          <FileIcon :name="crumb.name" :is-directory="!(leaf === 'file' && index === crumbs.length - 1)" :icon="crumb.icon" :glyph="crumb.glyph" />
         </span>
       </span>
     </div>
@@ -368,10 +415,10 @@ watch(() => props.path, () => {
       @close="closeMenu"
     >
       <DirectoryMenu
-        v-if="menuDirectory !== null"
+        v-if="menuDirectory !== undefined"
         :source="menuSource"
         :path="menuDirectory"
-        :current="menuCrumb?.path"
+        :current="menuCurrent"
         @pick="pick"
       />
     </Popover>

@@ -41,7 +41,7 @@ import {
 import type { TreeDropTarget, TreeRow } from './tree'
 import type { FileBrowserEntry, FileBrowserFailure, FileBrowserLink, FileBrowserSource, FileDirectory, Showing } from './types'
 import { baseName } from '@jush-ai/utils'
-import { joinPath, normalizePath, parentPath, relativePath } from './paths'
+import { isRootPath, isWindowsPath, isWithinPath, joinPath, normalizePath, parentPath, relativePath, samePath } from './paths'
 import { DEFAULT_SORT, sortEntries } from './file-browser-state'
 
 /**
@@ -123,12 +123,12 @@ const directoryOpen = ref(false)
 const directoryChoices = computed<readonly FileDirectory[]>(() => {
   const listed = props.directories ?? []
   const shown = normalizePath(props.root)
-  const choices = listed.some((directory) => normalizePath(directory.path) === shown) ? listed : [...listed, { path: props.root }]
+  const choices = listed.some((directory) => samePath(directory.path, shown)) ? listed : [...listed, { path: props.root }]
   return choices.length > 1 ? choices : []
 })
 function switchTo(path: string): void {
   directoryOpen.value = false
-  if (path !== normalizePath(props.root))
+  if (!samePath(path, props.root))
     emit('switch', path)
 }
 
@@ -162,11 +162,17 @@ let following = new AbortController()
 // Each unfolded directory's listing follows the device only while the tree is on screen.
 followOnScreen(() => [...listings.values()].map((entry) => entry.showing))
 
+function listingKey(path: string): string {
+  const normalized = normalizePath(path)
+  return isWindowsPath(normalized) ? normalized.toLowerCase() : normalized
+}
+
 function listing(path: string): Listing {
-  let entry = listings.get(path)
+  const key = listingKey(path)
+  let entry = listings.get(key)
   if (!entry) {
     entry = reactive({ open: false, showing: null })
-    listings.set(path, entry)
+    listings.set(key, entry)
   }
   return entry
 }
@@ -211,9 +217,9 @@ function toggle(path: string): void {
   }
 }
 
-/** Whether `path` is under the tree's root, its rows' place. */
+/** Whether `path` is strictly under the tree's root, its rows' place. */
 function inTree(path: string, root: string): boolean {
-  return root === '/' ? path !== '/' : path.startsWith(`${root}/`)
+  return !samePath(path, root) && isWithinPath(path, root)
 }
 
 // Ends the follow on its way, if any: its watch of the listings.
@@ -223,7 +229,7 @@ const awaitingRow = ref(false)
 
 /** Whether a listing has its first answer, or the reason there is none. */
 function listed(path: string): boolean {
-  return hasAnswered(listings.get(path)?.showing?.entry)
+  return hasAnswered(listings.get(listingKey(path))?.showing?.entry)
 }
 
 /**
@@ -238,13 +244,13 @@ function listed(path: string): boolean {
 function followProgress(chain: readonly string[]): 'waiting' | 'in' | 'out' {
   for (let at = 0; at < chain.length - 1; at++) {
     const dir = chain[at]!
-    const entry = listings.get(dir)
+    const entry = listings.get(listingKey(dir))
     if (!entry?.open)
       return 'out'
     if (!listed(dir))
       return 'waiting'
     const next = chain[at + 1]!
-    const row = entriesOf(entry).find((item) => joinPath(dir, item.name) === next)
+    const row = entriesOf(entry).find((item) => samePath(joinPath(dir, item.name), next))
     if (!row)
       return 'out'
     if (at + 2 < chain.length && !row.isDirectory)
@@ -277,10 +283,10 @@ function follow(path: string | null, isDirectory: boolean): void {
   if (target === null || !inTree(target, root))
     return
   const above: string[] = []
-  for (let dir = parentPath(target); dir !== root; dir = parentPath(dir))
+  for (let dir = parentPath(target); !samePath(dir, root) && !samePath(dir, parentPath(dir)); dir = parentPath(dir))
     above.unshift(dir)
   // The folders this follow opens, which no one had open.
-  const opened = above.filter((dir) => !listings.get(dir)?.open)
+  const opened = above.filter((dir) => !listings.get(listingKey(dir))?.open)
   for (const dir of above)
     open(dir)
   const chain = [root, ...above, target]
@@ -292,7 +298,10 @@ function follow(path: string | null, isDirectory: boolean): void {
     if (now === 'in') {
       if (isDirectory)
         open(target)
-      void nextTick(() => tree.value?.revealRow(target))
+      void nextTick(() => {
+        const canonical = rows.value.find((row) => samePath(row.path, target))?.path ?? target
+        tree.value?.revealRow(canonical)
+      })
     }
     return true
   }
@@ -339,13 +348,13 @@ const laidOut = computed(() => {
   const rows: TreeRow[] = []
   const links = new Map<string, FileBrowserLink>()
   const walk = (dir: string, depth: number, parent: string | null): void => {
-    const entry = listings.get(dir)
+    const entry = listings.get(listingKey(dir))
     if (!entry?.open) {
       return
     }
     for (const item of entriesOf(entry)) {
       const path = joinPath(dir, item.name)
-      const open = item.isDirectory && listings.get(path)?.open === true
+      const open = item.isDirectory && listings.get(listingKey(path))?.open === true
       rows.push({ path, name: item.name, isDirectory: item.isDirectory, depth, parent, open })
       if (item.link) {
         links.set(path, item.link)
@@ -369,8 +378,13 @@ onBeforeUnmount(() => {
   stopFollowing?.()
 })
 
-const selectedPath = computed(() => (props.selected ? normalizePath(props.selected) : null))
-const rootListing = computed(() => listings.get(normalizePath(props.root)))
+const selectedPath = computed(() => {
+  if (!props.selected)
+    return null
+  const normalized = normalizePath(props.selected)
+  return rows.value.find((row) => samePath(row.path, normalized))?.path ?? normalized
+})
+const rootListing = computed(() => listings.get(listingKey(props.root)))
 // The tree is in once the root is listed and the followed row has come.
 usePaneReady(() => listed(normalizePath(props.root)) && !awaitingRow.value)
 const rootFailure = computed(() => {
@@ -379,10 +393,10 @@ const rootFailure = computed(() => {
   // The root's own directory missing is the device's refusal, in its words.
   return shown && entry?.answer === 'gone' && entry.goneReason ? { ...shown, message: entry.goneReason } : shown
 })
-const rootName = computed(() => props.rootName ?? (baseName(props.root) || '/'))
+const rootName = computed(() => props.rootName ?? (isRootPath(props.root) ? normalizePath(props.root) : baseName(props.root)))
 
 function failureOf(row: TreeRow): FileBrowserFailure | null {
-  return row.isDirectory ? failureShown(listings.get(row.path)?.showing?.entry) : null
+  return row.isDirectory ? failureShown(listings.get(listingKey(row.path))?.showing?.entry) : null
 }
 
 /** A directory listed the first time; one listed again keeps its rows without a spinner. */
@@ -392,7 +406,7 @@ function firstListing(entry: Listing | undefined): boolean {
 }
 
 function isLoading(row: TreeRow): boolean {
-  return followed.has(row.path) || (row.isDirectory && firstListing(listings.get(row.path)))
+  return followed.has(row.path) || (row.isDirectory && firstListing(listings.get(listingKey(row.path))))
 }
 
 /** Why the directory could not be listed, for the whole row's tooltip and its dot. */
@@ -401,7 +415,7 @@ function failureText(row: TreeRow): string {
   if (!failure) {
     return ''
   }
-  const listed = listings.get(row.path)?.showing?.entry.value !== undefined
+  const listed = listings.get(listingKey(row.path))?.showing?.entry.value !== undefined
   const heading = listed
     ? t('tree.couldNotRefresh')
     : failure.kind === 'permission' ? t('tree.noAccess') : t('tree.unavailable')
@@ -593,7 +607,7 @@ onBeforeUnmount(() => {
 /** Where a drop over `path` goes: a directory takes it, a file's directory does, and the root the empty space's. */
 function dropDirectory(path: string): string {
   const root = normalizePath(props.root)
-  const row = rows.value.find((entry) => entry.path === path)
+  const row = rows.value.find((entry) => samePath(entry.path, path))
   if (!row)
     return root
   return row.isDirectory ? row.path : (row.parent ?? root)
@@ -604,7 +618,7 @@ const dropTarget = computed<TreeDropTarget | null>(() => {
   if (over === undefined)
     return null
   const directory = dropDirectory(over)
-  return directory === normalizePath(props.root) ? { kind: 'tree' } : { kind: 'row', path: directory }
+  return samePath(directory, props.root) ? { kind: 'tree' } : { kind: 'row', path: directory }
 })
 
 useFileDrop(() => tree.value?.$el, {

@@ -10,7 +10,8 @@ import Popover from '../ui/Popover.vue'
 import TextInput from '../ui/TextInput.vue'
 import { useMenuRowHeight } from '../ui/menu-context'
 import FileIcon from './FileIcon.vue'
-import { usePathCompletion, type PathCompletionKind } from './path-completion'
+import { driveIcon } from './file-icons'
+import { usePathCompletion, type Completion, type PathCompletionKind } from './path-completion'
 import type { FileBrowserEntry, FileBrowserSource } from './types'
 
 /**
@@ -35,7 +36,7 @@ import type { FileBrowserEntry, FileBrowserSource } from './types'
 defineOptions({ inheritAttrs: false })
 
 const props = withDefaults(defineProps<{
-  source: Pick<FileBrowserSource, 'home'> & Partial<Pick<FileBrowserSource, 'showListing'>>
+  source: Pick<FileBrowserSource, 'home'> & Partial<Pick<FileBrowserSource, 'platform' | 'showListing' | 'showDrives'>>
   /** Where a relative path starts; without it only absolute and `~/` paths complete. */
   base?: string
   kind?: PathCompletionKind
@@ -157,9 +158,17 @@ watch(completion.highlighted, (index) => {
   })
 })
 
-function iconFor(entry: FileBrowserEntry) {
-  return () => h(FileIcon, { name: entry.name, isDirectory: entry.isDirectory, size: 16 })
+function iconFor(row: Completion) {
+  return () =>
+    h(FileIcon, {
+      name: row.entry.name,
+      isDirectory: row.entry.isDirectory,
+      glyph: row.driveKind ? driveIcon(row.driveKind) : undefined,
+      size: 16,
+    })
 }
+
+const separator = computed(() => completion.spot.value?.separator ?? '/')
 
 const menuStyle = computed(() => ({
   width: `${frameWidth.value}px`,
@@ -207,7 +216,7 @@ defineExpose({
         <MenuItem
           v-for="(row, index) in completion.rows.value"
           :key="row.entry.name"
-          :icon="iconFor(row.entry)"
+          :icon="iconFor(row)"
           :label="row.entry.name"
           choice
           pointerless
@@ -215,7 +224,10 @@ defineExpose({
           @mousemove="completion.highlight(index)"
           @select="onRowClick(index)"
         >
-          <span class="min-w-0 truncate"><HighlightText :text="row.entry.name" :indexes="row.indexes" />{{ row.entry.isDirectory ? '/' : '' }}</span>
+          <span class="flex min-w-0 items-baseline gap-2">
+            <span class="min-w-0 truncate"><HighlightText :text="row.entry.name" :indexes="row.indexes" />{{ row.entry.isDirectory && !row.entry.name.endsWith(separator) ? separator : '' }}</span>
+            <span v-if="row.label" class="shrink-0 truncate text-[0.85em] text-fg-subtle">{{ row.label }}</span>
+          </span>
         </MenuItem>
       </Menu>
     </div>

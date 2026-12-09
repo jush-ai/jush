@@ -31,6 +31,8 @@ import { DeviceFiles } from './file-cache'
 import { keptSource, type FileReads } from './kept-source'
 import {
   FileBrowserError,
+  type FileBrowserDrive,
+  type FileBrowserDriveKind,
   type FileBrowserEntry,
   type FileBrowserFailure,
   type FileBrowserLinkBreak,
@@ -39,7 +41,17 @@ import {
   type FileContents,
   type FileSearchRange,
 } from './types'
-import { joinPath, normalizePath, parentPath, resolveDevicePath } from './paths'
+import {
+  isWindowsPath,
+  isWithinPath,
+  joinPath,
+  normalizePath,
+  parentPath,
+  pathRoot,
+  resolveDevicePath,
+  sameEntryName,
+  samePath,
+} from './paths'
 import { WatchChannel, type OpenWatchLink, type ReadAt, type Subject, type WatchLinkHandlers } from './watch-channel'
 
 export interface MemoryFile {
@@ -108,10 +120,23 @@ function firstLine(content: string, expression: RegExp): { number: number, text:
 /** How many links a path may pass before it counts as a loop, as Linux counts them. */
 const MAX_LINK_HOPS = 40
 
+/** One logical drive of a Windows memory source, owning its own directory tree. */
+export interface MemoryDrive {
+  /** Drive root path, e.g. `C:\`. */
+  path: string
+  label?: string
+  kind: FileBrowserDriveKind
+  size?: number
+  available?: number
+  root: MemoryDirectory
+}
+
 export interface MemoryFileSourceOptions {
   platform: FileBrowserPlatform
   home: string
   root: MemoryDirectory
+  /** Windows logical drives; when present, paths resolve within the matching drive's tree and `listDrives` lists them. */
+  drives?: readonly MemoryDrive[]
   /** Milliseconds each read takes; a real device is never instant. */
   latencyMs?: number
   /** Every read rejects with this: the whole device is unreachable. */
@@ -131,8 +156,7 @@ export const UNWATCHED_REASON = 'The file system reports no changes.'
 
 /** Whether `path` is `ancestor` or lies below it. */
 function within(path: string, ancestor: string): boolean {
-  const prefix = ancestor.endsWith('/') ? ancestor : `${ancestor}/`
-  return path === ancestor || path.startsWith(prefix)
+  return isWithinPath(path, ancestor)
 }
 
 /**
@@ -232,7 +256,7 @@ export class SimulatedWatch {
 
 /** Whether a change of `path` changes a subscription to `subject`; `entry` when an entry came or went. */
 function concerns({ kind, path: subject, suffix = '' }: Subject, path: string, entry: boolean): boolean {
-  const counted = parentPath(path) === subject && path.endsWith(suffix)
+  const counted = samePath(parentPath(path), subject) && path.endsWith(suffix)
   switch (kind) {
     case 'file':
       return within(subject, path)
@@ -312,8 +336,41 @@ export function memoryFileReads(options: MemoryFileSourceOptions, watch?: Simula
 }
 
 function memoryDevice(options: MemoryFileSourceOptions, watch?: SimulatedWatch): MemoryDevice {
-  const { root, latencyMs = 0, uploadRate } = options
+  const { root, drives, latencyMs = 0, uploadRate } = options
+  const windows = options.platform === 'windows' || drives !== undefined || isWindowsPath(options.home)
   const failing = new Map<string, FileBrowserFailure>()
+
+  function startOf(path: string): { rootNode: MemoryDirectory; rootPath: string; segments: string[] } | null {
+    const normalized = normalizePath(path)
+    if (drives) {
+      const targetRoot = pathRoot(normalized)
+      const drive = drives.find((item) => samePath(item.path, targetRoot))
+      if (!drive)
+        return null
+      const rootPath = normalizePath(drive.path)
+      return {
+        rootNode: drive.root,
+        rootPath,
+        segments: normalized.slice(rootPath.length).split('\\').filter(Boolean),
+      }
+    }
+    const separator = isWindowsPath(normalized) ? '\\' : '/'
+    const rootPath = pathRoot(normalized) || '/'
+    return {
+      rootNode: root,
+      rootPath,
+      segments: normalized.slice(rootPath.length).split(separator).filter(Boolean),
+    }
+  }
+
+  function childOf(directory: MemoryDirectory, segment: string): [string, MemoryNode] | null {
+    if (segment in directory.children)
+      return [segment, directory.children[segment]!]
+    if (!windows)
+      return null
+    const found = Object.entries(directory.children).find(([name]) => sameEntryName(name, segment, true))
+    return found ?? null
+  }
 
   /** What is at `path`, every link on the way followed, as a device's path lookup does; null for nothing there, or a loop of links. */
   function lookup(path: string): MemoryFile | MemoryDirectory | null {
@@ -323,29 +380,36 @@ function memoryDevice(options: MemoryFileSourceOptions, watch?: SimulatedWatch):
 
   /** What is at `path`, every link on the way followed: nothing there, or links that go round in a loop. */
   function follow(path: string): MemoryFile | MemoryDirectory | 'missing' | 'loop' {
-    let segments = normalizePath(path).split('/').filter(Boolean)
-    let node: MemoryFile | MemoryDirectory = root
-    let at = '/'
+    const initial = startOf(path)
+    if (!initial)
+      return 'missing'
+    let { segments } = initial
+    let node: MemoryFile | MemoryDirectory = initial.rootNode
+    let at = initial.rootPath
     let hops = 0
     while (segments.length > 0) {
       const [segment, ...rest] = segments as [string, ...string[]]
       if (node.kind !== 'directory')
         return 'missing'
-      const child: MemoryNode | undefined = node.children[segment]
-      if (!child)
+      const found = childOf(node, segment)
+      if (!found)
         return 'missing'
+      const [actualName, child] = found
       if (child.kind === 'link') {
         hops += 1
         if (hops > MAX_LINK_HOPS)
           return 'loop'
-        // The rest of the path goes on from the target, looked up from the root.
-        segments = [...normalizePath(resolveDevicePath(at, child.target)).split('/').filter(Boolean), ...rest]
-        node = root
-        at = '/'
+        // The rest of the path goes on from the target, looked up from its root.
+        const resolved = startOf(resolveDevicePath(at, child.target))
+        if (!resolved)
+          return 'missing'
+        segments = [...resolved.segments, ...rest]
+        node = resolved.rootNode
+        at = resolved.rootPath
         continue
       }
       node = child
-      at = joinPath(at, segment)
+      at = joinPath(at, actualName)
       segments = rest
     }
     return node
@@ -377,11 +441,15 @@ function memoryDevice(options: MemoryFileSourceOptions, watch?: SimulatedWatch):
 
   /** The directory at `path`, made down from the root with each one that is missing. */
   function makeDirectories(path: string): MemoryDirectory {
-    let node: MemoryDirectory = root
-    let at = '/'
-    for (const segment of normalizePath(path).split('/').filter(Boolean)) {
+    const initial = startOf(path)
+    if (!initial)
+      throw new FileBrowserError('not-found', `No such drive: ${normalizePath(path)}`)
+    let node: MemoryDirectory = initial.rootNode
+    let at = initial.rootPath
+    for (const segment of initial.segments) {
       at = joinPath(at, segment)
-      const child: MemoryNode | undefined = node.children[segment]
+      const found = childOf(node, segment)
+      const child: MemoryNode | undefined = found?.[1]
       if (child?.kind === 'link') {
         // A link to a folder is the folder, as a device's path is.
         const target = lookup(at)
@@ -436,6 +504,23 @@ function memoryDevice(options: MemoryFileSourceOptions, watch?: SimulatedWatch):
   const reads: FileReads = {
     platform: options.platform,
     home: normalizePath(options.home),
+    ...(drives
+      ? {
+          async listDrives() {
+            const at = readAt()
+            await wait()
+            if (options.offline)
+              throw new FileBrowserError('offline')
+            return {
+              value: drives.map(({ root: _root, ...drive }): FileBrowserDrive => ({
+                ...drive,
+                path: normalizePath(drive.path),
+              })),
+              readAt: at,
+            }
+          },
+        }
+      : {}),
     async list(path) {
       const at = readAt()
       await wait(path)
@@ -528,12 +613,15 @@ function memoryDevice(options: MemoryFileSourceOptions, watch?: SimulatedWatch):
         throw new FileBrowserError('offline')
       const parent = lookup(parentPath(path))
       const name = baseName(path)
-      if (!parent || parent.kind !== 'directory' || !parent.children[name])
+      if (!parent || parent.kind !== 'directory')
+        return
+      const found = childOf(parent, name)
+      if (!found)
         return
       // A directory that cannot be listed cannot be changed either.
       if (parent.failure)
         throw new FileBrowserError(parent.failure.kind, parent.failure.message)
-      delete parent.children[name]
+      delete parent.children[found[0]]
     },
     async *search(directory, text, signal) {
       await wait()

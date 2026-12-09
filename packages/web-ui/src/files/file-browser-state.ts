@@ -1,8 +1,9 @@
 /** The file browser's pure state: what is shown in which order, and where Back and Forward go. */
-import type { FileBrowserEntry } from './types'
+import type { FileBrowserDrive, FileBrowserEntry } from './types'
 import { isHiddenName } from './paths'
 
 export type FileBrowserSortKey = 'name' | 'modifiedAt' | 'size'
+export type FileBrowserDriveSortKey = 'name' | 'available' | 'size'
 
 /** `key: null` is the default order: folders first, then names. */
 export interface FileBrowserSort {
@@ -66,20 +67,45 @@ export function nextSort(current: FileBrowserSort, key: FileBrowserSortKey): Fil
   return { key: null, direction: 'asc' }
 }
 
-/** A history over visited directories, with Back and Forward as in a web browser. Navigating discards the forward stack. */
-export interface FileBrowserHistory {
-  readonly current: string
-  readonly canBack: boolean
-  readonly canForward: boolean
-  push(path: string): void
-  back(): string | null
-  forward(): string | null
-  /** Replaces the whole history, for a new source. */
-  reset(path: string): void
+/** Drives sorted by letter (default), free space, or total size; unknown sizes sort last, ties broken by drive path. */
+export function sortDrives(
+  drives: readonly FileBrowserDrive[],
+  sort: { key: FileBrowserDriveSortKey | null; direction: 'asc' | 'desc' },
+): FileBrowserDrive[] {
+  const sign = sort.direction === 'asc' ? 1 : -1
+  return [...drives].sort((a, b) => {
+    if (sort.key === null)
+      return compareFileNames(a.path, b.path)
+    if (sort.key === 'available' || sort.key === 'size') {
+      const av = a[sort.key]
+      const bv = b[sort.key]
+      if (av === undefined && bv === undefined)
+        return compareFileNames(a.path, b.path)
+      if (av === undefined)
+        return 1
+      if (bv === undefined)
+        return -1
+      const diff = (av - bv) * sign
+      return diff !== 0 ? diff : compareFileNames(a.path, b.path)
+    }
+    return compareFileNames(a.path, b.path) * sign
+  })
 }
 
-export function createFileBrowserHistory(initial: string): FileBrowserHistory {
-  let entries = [initial]
+/** A history over visited locations, with Back and Forward as in a web browser. Navigating discards the forward stack. */
+export interface FileBrowserHistory<T = string> {
+  readonly current: T
+  readonly canBack: boolean
+  readonly canForward: boolean
+  push(location: T): void
+  back(): { value: T } | null
+  forward(): { value: T } | null
+  /** Replaces the whole history, for a new source. */
+  reset(location: T): void
+}
+
+export function createFileBrowserHistory<T = string>(initial: T): FileBrowserHistory<T> {
+  let entries: T[] = [initial]
   let index = 0
   return {
     get current() {
@@ -91,26 +117,26 @@ export function createFileBrowserHistory(initial: string): FileBrowserHistory {
     get canForward() {
       return index < entries.length - 1
     },
-    push(path) {
-      if (path === entries[index])
+    push(location) {
+      if (location === entries[index])
         return
-      entries = [...entries.slice(0, index + 1), path]
+      entries = [...entries.slice(0, index + 1), location]
       index = entries.length - 1
     },
     back() {
       if (index === 0)
         return null
       index -= 1
-      return entries[index]!
+      return { value: entries[index]! }
     },
     forward() {
       if (index >= entries.length - 1)
         return null
       index += 1
-      return entries[index]!
+      return { value: entries[index]! }
     },
-    reset(path) {
-      entries = [path]
+    reset(location) {
+      entries = [location]
       index = 0
     },
   }

@@ -29,8 +29,8 @@ use bytes::Bytes;
 use jush_command_protocol::{CommandCaller, CommandContext, EDIT_FILE_BYTES, TextRefusal, text_of};
 use jush_command_sdk::{InputSource, paths::resolve};
 use jush_runner_direct::{
-    Answer, ByteStream, FileRange, FileText, Listing, Operations, Scope, StreamActivity,
-    StreamRequest, WatchStream,
+    Answer, ByteStream, DrivesListing, FileRange, FileText, Listing, Operations, Scope,
+    StreamActivity, StreamRequest, WatchStream,
 };
 use jush_runner_device::{
     files::{open_read, write_file},
@@ -256,6 +256,21 @@ impl Operations for DeviceOperations {
                 entries: entries.into_iter().filter_map(DirectoryEntry::from_wire).collect(),
                 read_at,
             })
+        })
+    }
+
+    fn drives(&self, scope: Scope) -> Answer<DrivesListing> {
+        let cancel = self.closed.clone();
+        Box::pin(async move {
+            let read_at = jush_runner_device::numbers::read_at();
+            let request = Inbound::FsDrives { id: String::new() };
+            let FsResult::Drives(drives) = fs::call(&request, Path::new(&scope.cwd), &cancel)
+                .await
+                .map_err(failed)?
+            else {
+                unreachable!("a drives call answers its drives");
+            };
+            Ok(DrivesListing { drives, read_at })
         })
     }
 

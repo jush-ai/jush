@@ -21,6 +21,7 @@ import { fileBrowserEntry, fileBrowserError } from '../api/files'
 import { searchEvents } from '../api/file-search'
 import { errorCodeSchema } from '@jush-ai/protocol'
 import {
+  drivesListedSchema,
   listedSchema,
   openedSchema,
   readOpenedSchema,
@@ -124,6 +125,16 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
         const listed = await channel.answer()
         return { value: listed.entries.map(fileBrowserEntry), readAt: listed.readAt }
       }, () => relay.list(path)),
+    ...(relay.listDrives
+      ? {
+          listDrives: () =>
+            either(async (peer, route) => {
+              const channel = await peer.open({ ...route.scope, op: 'drives' }, drivesListedSchema)
+              const listed = await channel.answer()
+              return { value: listed.drives, readAt: listed.readAt }
+            }, () => relay.listDrives!()),
+        }
+      : {}),
     ...(relay.contents
       ? {
           contents: {

@@ -39,6 +39,9 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 rustix = { version = "1", features = ["event", "fs"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_WindowsProgramming"] }
+
 # The working-tree watch's FSEvents stream (`src/tree_watch.rs`).
 [target.'cfg(target_os = "macos")'.dependencies]
 fsevent-sys = "4.1"
