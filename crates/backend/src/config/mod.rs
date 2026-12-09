@@ -110,6 +110,29 @@ impl std::str::FromStr for StunUrls {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClaudeCodeEntrypoint(pub Option<String>);
+
+impl std::str::FromStr for ClaudeCodeEntrypoint {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let value = text.trim();
+        if value.is_empty() {
+            return Ok(Self(None));
+        }
+        if !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "{value:?} may contain only ASCII letters, digits, `-`, `_` and `.`"
+            ));
+        }
+        Ok(Self(Some(value.to_owned())))
+    }
+}
+
 /// The configuration as flags or `JUSH_*` variables. Each value's name in
 /// `--help` and in every error is its variable, so an unusable value stops
 /// startup naming the variable.
@@ -248,6 +271,14 @@ pub struct Config {
         default_value = DEFAULT_RELEASES_URL
     )]
     pub claude_releases_url: Url,
+    #[arg(
+        long,
+        env = "JUSH_CLAUDE_CODE_ENTRYPOINT",
+        hide = true,
+        value_name = "JUSH_CLAUDE_CODE_ENTRYPOINT",
+        default_value = ""
+    )]
+    pub claude_code_entrypoint: ClaudeCodeEntrypoint,
     /// The Antigravity distribution whose newest release the CLI on the
     /// Subscriptions machine follows
     #[arg(
@@ -386,7 +417,12 @@ impl Config {
                     .map_err(|_| ConfigError::InstanceSecret)
             })
             .transpose()?;
-        let mut config = BackendConfig::new(data_dir, self.listen, self.machines_socket.clone());
+        let mut config = BackendConfig::build(
+            data_dir,
+            self.listen,
+            self.machines_socket.clone(),
+            self.claude_code_entrypoint.0.clone(),
+        );
         config.shared_subscriptions = self.shared_subscriptions;
         config.instance_secret = instance_secret;
         config.master_account = self
@@ -546,6 +582,15 @@ impl BackendConfig {
         address: SocketAddr,
         machines_socket: PathBuf,
     ) -> Self {
+        Self::build(data_dir, address, machines_socket, None)
+    }
+
+    fn build(
+        data_dir: PathBuf,
+        address: SocketAddr,
+        machines_socket: PathBuf,
+        claude_code_entrypoint: Option<String>,
+    ) -> Self {
         let subscriptions_machine = MachineSlot::default();
         let plugins = crate::plugins::builtin(&data_dir);
         Self {
@@ -567,7 +612,10 @@ impl BackendConfig {
             account_mail: None,
             clock: Arc::new(SystemClock),
             shards: ShardPlacement::Threads(NonZeroUsize::MIN),
-            families: crate::families::builtin(subscriptions_machine.clone()),
+            families: crate::families::builtin_with_claude_code_entrypoint(
+                subscriptions_machine.clone(),
+                claude_code_entrypoint,
+            ),
             subscriptions_machine,
             plugins,
             models_dev_url: ModelsDevClient::DEFAULT_URL

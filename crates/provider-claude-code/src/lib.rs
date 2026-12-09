@@ -131,6 +131,7 @@ pub struct ClaudeCodeConfig {
     pub state: Arc<MachineState>,
     /// The Anthropic search the entry turned on, which the CLI runs.
     pub searches: Searches,
+    pub entrypoint: Option<String>,
 }
 
 impl ClaudeCodeConfig {
@@ -149,6 +150,7 @@ impl ClaudeCodeConfig {
             machine,
             state,
             searches: Searches::default(),
+            entrypoint: None,
         }
     }
 }
@@ -169,6 +171,7 @@ struct Shared {
     id: String,
     display_name: String,
     searches: Searches,
+    entrypoint: Option<String>,
     pool: Arc<dyn CredentialPool>,
     clock: Arc<dyn Clock>,
     auth: Arc<ClaudeAuth>,
@@ -235,6 +238,7 @@ impl ClaudeCodeProvider {
             machine: config.machine.clone(),
             state: config.state.clone(),
             entry: config.id.clone(),
+            entrypoint: config.entrypoint.clone(),
         };
         let kit = CliKit {
             login: Arc::new(ClaudeLogin {
@@ -249,6 +253,7 @@ impl ClaudeCodeProvider {
                 id: config.id,
                 display_name: config.display_name,
                 searches: config.searches,
+                entrypoint: config.entrypoint,
                 pool: pool.clone(),
                 clock: clock.clone(),
                 auth,
