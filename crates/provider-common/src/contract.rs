@@ -949,6 +949,98 @@ pub enum EntriesOf {
     Output(usize),
 }
 
+/// The last output block kind a run wrote, for [`OutputBlocks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastOutputBlock {
+    Thinking { signed: bool },
+    Text { open: bool },
+    Other,
+}
+
+/// Counts the [`EntriesOf::Output`] positions a run's [`ProviderEvent`]s write,
+/// mirroring the agent's transcript block creation and tail-text completion
+/// rules so every CLI provider shares one implementation.
+#[derive(Debug, Default)]
+pub struct OutputBlocks {
+    written: usize,
+    last: Option<LastOutputBlock>,
+    turn_id: Option<String>,
+    opaque_calls: std::collections::HashSet<String>,
+}
+
+impl OutputBlocks {
+    /// Starts a new run in `turn_id`, resetting per-run counts and clearing
+    /// seen opaque `call_id`s when the turn changes.
+    pub fn begin_run(&mut self, turn_id: &str) {
+        if self.turn_id.as_deref() != Some(turn_id) {
+            self.turn_id = Some(turn_id.to_owned());
+            self.opaque_calls.clear();
+        }
+        self.written = 0;
+        self.last = None;
+    }
+
+    /// Notes `event` as the run yields it, returning the [`EntriesOf::Output`]
+    /// index if `event` opened a new block.
+    pub fn observe(&mut self, event: &ProviderEvent) -> Option<usize> {
+        if matches!(event, ProviderEvent::Entries { .. }) {
+            return None;
+        }
+        // Any event except more text or a thinking signature completes open
+        // text (`agent-session`'s `completes_text`).
+        if !matches!(
+            event,
+            ProviderEvent::TextDelta(_) | ProviderEvent::ThinkingSignature(_)
+        ) && let Some(LastOutputBlock::Text { open }) = &mut self.last
+        {
+            *open = false;
+        }
+        match event {
+            ProviderEvent::ThinkingStart => {
+                Some(self.push(LastOutputBlock::Thinking { signed: false }))
+            }
+            ProviderEvent::ThinkingDelta(_) => {
+                if self.last != Some(LastOutputBlock::Thinking { signed: false }) {
+                    Some(self.push(LastOutputBlock::Thinking { signed: false }))
+                } else {
+                    None
+                }
+            }
+            ProviderEvent::ThinkingSignature(_) => {
+                if let Some(LastOutputBlock::Thinking { signed }) = &mut self.last {
+                    *signed = true;
+                }
+                None
+            }
+            ProviderEvent::Opaque(step) => match &step.call_id {
+                Some(id) if !self.opaque_calls.insert(id.clone()) => None,
+                _ => Some(self.push(LastOutputBlock::Other)),
+            },
+            ProviderEvent::TextDelta(_) => {
+                if self.last != Some(LastOutputBlock::Text { open: true }) {
+                    Some(self.push(LastOutputBlock::Text { open: true }))
+                } else {
+                    None
+                }
+            }
+            ProviderEvent::ToolCall(_) => Some(self.push(LastOutputBlock::Other)),
+            _ => None,
+        }
+    }
+
+    /// The position of the latest block written in this run, if any.
+    pub fn last(&self) -> Option<usize> {
+        self.written.checked_sub(1)
+    }
+
+    fn push(&mut self, kind: LastOutputBlock) -> usize {
+        self.last = Some(kind);
+        let index = self.written;
+        self.written += 1;
+        index
+    }
+}
+
 /// The vendor's own searches an entry's models use: those its vendor has
 /// and the user turned on (`crates/provider-registry/src/entry.rs`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

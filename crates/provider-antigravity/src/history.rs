@@ -7,38 +7,33 @@
 //! session runs `agy`'s default agent, so `agy` makes the session, with Jush's
 //! agent, and the provider adds the steps:
 //!
-//! - a user message or a steer is a user step;
-//! - the model's text, with the calls that follow it, is a response step;
-//! - a call's result is an MCP tool step, which names the call again.
+//! - blocks carrying recorded `antigravity:` entries (`record.rs`) replay
+//!   their `agy` steps verbatim (with stripped image bytes restored from the
+//!   request's media), preserving timestamps, `<USER_SETTINGS_CHANGE>`,
+//!   thinking signatures, truncated previews, error statuses and restart
+//!   notices so Google's prompt cache hits across restarts;
+//! - blocks without recorded entries—such as older conversations, turns from
+//!   another provider, post-compaction summaries, edited messages, or a tool
+//!   result that arrived after a mid-turn crash—are synthesized into `agy`'s
+//!   step protobufs.
 //!
-//! Reasoning is left out: `agy` gives its text without Google's signature, and
-//! a step holds only what `agy` itself would send back. A medium is named in
-//! text, since the format of one in a step is unknown.
-//!
-//! A running session's last step is read back too, for the error step a
-//! failed model call ends a turn with (`failure.rs`), and the database a
-//! closed process left, for the next process to load as it is (`live.rs`).
-//!
-//! The format is `agy`'s own and undocumented; these are the fields its
-//! messages carry for each step (`agy` 1.5.13).
+//! The format is `agy`'s own and undocumented (`agy` 1.5.26).
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use jush_provider_common::{InferenceItem, Medium, ResultPart, UserPart};
+use jush_provider_common::{InferenceItem, Medium, RequestBlock, ResultPart, UserPart};
 use jush_shared_types::{ModelMediaKind, text_tokens};
-use rusqlite::{Connection, MAIN_DB, OptionalExtension};
+use rusqlite::{Connection, MAIN_DB};
 use serde_json::Value;
 
+use crate::record::{
+    self, DONE, ERROR_STATUS, GENERIC, Message, PLANNER_RESPONSE, SYSTEM_MESSAGE, StoredEntry,
+    TOOL_SOURCE_CUSTOMIZATION, USER_INPUT,
+};
 use crate::tools;
-
-/// The step types and the status of a finished step.
-const USER_INPUT: u64 = 14;
-const PLANNER_RESPONSE: u64 = 15;
-/// The step a turn ends with when a model call failed (`failure.rs`).
-pub(crate) const ERROR: u64 = 17;
-const MCP_TOOL: u64 = 132;
-const DONE: u64 = 3;
 
 /// The bytes of an SQLite header that name its journal: 2 for WAL, which
 /// `agy` uses, and 1 for a rollback journal, which an in-memory copy needs.
@@ -46,14 +41,25 @@ const JOURNAL_VERSIONS: std::ops::Range<usize> = 18..20;
 const WAL: u8 = 2;
 const ROLLBACK: u8 = 1;
 
-/// `database`, the one `agy` made for a session, with the steps of `items`,
-/// and how many steps it then holds.
-///
-/// The database is the file alone: `agy` checkpoints its write-ahead log into
-/// it when it ends (measured), and its process has ended before the file is
-/// read.
-pub(crate) fn fill(database: &[u8], items: &[InferenceItem]) -> Result<(Bytes, u64), String> {
-    let steps = steps(items);
+/// Counts of steps written into a fresh session database, for logging.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FillStats {
+    pub(crate) total: u64,
+    pub(crate) recorded: u64,
+    pub(crate) synthesized: u64,
+}
+
+/// `database`, the one `agy` made for a session, filled with the history of
+/// `items[..input]` using recorded `antigravity:` entries on `blocks` when
+/// `use_recorded` is true, and synthesized steps for everything else.
+pub(crate) fn fill(
+    database: &[u8],
+    items: &[InferenceItem],
+    input: usize,
+    blocks: &[RequestBlock],
+    use_recorded: bool,
+) -> Result<(Bytes, FillStats), String> {
+    let (steps, recorded, synthesized) = build_steps(items, input, blocks, use_recorded);
     let mut image = database.to_vec();
     let wal = image.get(JOURNAL_VERSIONS) == Some(&[WAL, WAL][..]);
     if wal {
@@ -64,137 +70,42 @@ pub(crate) fn fill(database: &[u8], items: &[InferenceItem]) -> Result<(Bytes, u
     connection
         .deserialize_read_exact(MAIN_DB, image.as_slice(), image.len(), false)
         .map_err(unreadable)?;
-    let count = {
+    let total = {
         let transaction = connection.transaction().map_err(unreadable)?;
         let first: i64 = transaction
             .query_row("SELECT COALESCE(MAX(idx) + 1, 0) FROM steps", [], |row| row.get(0))
             .map_err(unreadable)?;
-        let count = u64::try_from(first).unwrap_or(0) + steps.len() as u64;
+        let total = u64::try_from(first).unwrap_or(0) + steps.len() as u64;
         {
             let mut insert = transaction
                 .prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)")
                 .map_err(unreadable)?;
-            for (index, (kind, payload)) in (first..).zip(steps) {
+            for (index, step) in (first..).zip(steps) {
+                let payload = if step.from_record {
+                    record::align_step_index(step.payload, u64::try_from(index).unwrap_or(0))
+                } else {
+                    step.payload
+                };
                 insert
-                    .execute(rusqlite::params![index, kind as i64, DONE as i64, payload])
+                    .execute(rusqlite::params![index, step.kind as i64, step.status as i64, payload])
                     .map_err(unreadable)?;
             }
         }
         transaction.commit().map_err(unreadable)?;
-        count
+        total
     };
     let mut filled = connection.serialize(MAIN_DB).map_err(unreadable)?.to_vec();
     if wal && filled.len() >= JOURNAL_VERSIONS.end {
         filled[JOURNAL_VERSIONS].fill(WAL);
     }
-    Ok((Bytes::from(filled), count))
-}
-
-/// The database a closed process left, `database` with its write-ahead log
-/// `wal` when `agy` left one, as one file the next process loads, and how
-/// many steps it holds.
-///
-/// `agy` writes its log into the file when it ends (measured), so the log is
-/// normally gone; one that stayed, as after a process that was killed, is
-/// written into the file here.
-pub(crate) fn settled(database: &[u8], wal: Option<&[u8]>) -> Result<(Bytes, u64), String> {
-    let unreadable = |error: &dyn std::fmt::Display| format!("Antigravity's session cannot be read: {error}");
-    let dir = tempfile::tempdir().map_err(|error| unreadable(&error))?;
-    let file = dir.path().join("session.db");
-    std::fs::write(&file, database).map_err(|error| unreadable(&error))?;
-    if let Some(wal) = wal {
-        std::fs::write(dir.path().join("session.db-wal"), wal).map_err(|error| unreadable(&error))?;
-    }
-    let connection = Connection::open(&file).map_err(|error| unreadable(&error))?;
-    connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        .map_err(|error| unreadable(&error))?;
-    let count: i64 = connection
-        .query_row("SELECT COALESCE(MAX(idx) + 1, 0) FROM steps", [], |row| row.get(0))
-        .map_err(|error| unreadable(&error))?;
-    drop(connection);
-    let settled = std::fs::read(&file).map_err(|error| unreadable(&error))?;
-    Ok((Bytes::from(settled), u64::try_from(count).unwrap_or(0)))
-}
-
-/// The type and payload of the last step of `database`, a running session's,
-/// read with its write-ahead log `wal`, which holds the steps `agy` has not
-/// checkpointed into the file yet (measured): none for a session with no
-/// step.
-///
-/// SQLite reads a log only beside its database's file, so the two are copied
-/// into a private directory of their own, only the backend's user may read,
-/// which goes afterwards.
-pub(crate) fn last_step(database: &[u8], wal: Option<&[u8]>) -> Result<Option<(u64, Vec<u8>)>, String> {
-    let unreadable = |error: &dyn std::fmt::Display| format!("Antigravity's session cannot be read: {error}");
-    let dir = tempfile::tempdir().map_err(|error| unreadable(&error))?;
-    let file = dir.path().join("session.db");
-    std::fs::write(&file, database).map_err(|error| unreadable(&error))?;
-    if let Some(wal) = wal {
-        std::fs::write(dir.path().join("session.db-wal"), wal).map_err(|error| unreadable(&error))?;
-    }
-    let connection = Connection::open(&file).map_err(|error| unreadable(&error))?;
-    connection
-        .query_row("SELECT step_type, step_payload FROM steps ORDER BY idx DESC LIMIT 1", [], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
-        })
-        .optional()
-        .map(|last| last.map(|(kind, payload)| (kind as u64, payload.unwrap_or_default())))
-        .map_err(|error| unreadable(&error))
-}
-
-/// A field of a protobuf message as read: a varint's value or a
-/// length-delimited field's bytes.
-pub(crate) enum Field<'a> {
-    Varint(u64),
-    Bytes(&'a [u8]),
-}
-
-/// The fields of the protobuf message `message` numbered `number`, in order.
-/// A message that breaks off gives the fields before the break.
-pub(crate) fn fields(message: &[u8], number: u64) -> Vec<Field<'_>> {
-    let mut found = Vec::new();
-    let mut rest = message;
-    while let Some(key) = read_varint(&mut rest) {
-        let value = match key & 7 {
-            0 => match read_varint(&mut rest) {
-                Some(value) => Field::Varint(value),
-                None => break,
-            },
-            1 | 5 => {
-                let width = if key & 7 == 1 { 8 } else { 4 };
-                let Some(tail) = rest.get(width..) else { break };
-                rest = tail;
-                continue;
-            }
-            2 => {
-                let Some(length) = read_varint(&mut rest).and_then(|length| usize::try_from(length).ok()) else {
-                    break;
-                };
-                let Some(bytes) = rest.get(..length) else { break };
-                rest = &rest[length..];
-                Field::Bytes(bytes)
-            }
-            _ => break,
-        };
-        if key >> 3 == number {
-            found.push(value);
-        }
-    }
-    found
-}
-
-fn read_varint(rest: &mut &[u8]) -> Option<u64> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let (&byte, tail) = rest.split_first()?;
-        *rest = tail;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte < 0x80 {
-            return Some(value);
-        }
-    }
-    None
+    Ok((
+        Bytes::from(filled),
+        FillStats {
+            total,
+            recorded,
+            synthesized,
+        },
+    ))
 }
 
 /// The estimate of the tokens `agy` counts for the steps of `items`: their
@@ -216,76 +127,495 @@ pub(crate) fn tokens(items: &[InferenceItem]) -> u64 {
         .sum()
 }
 
-/// The steps of `items`, each its type and its payload.
-fn steps(items: &[InferenceItem]) -> Vec<(u64, Vec<u8>)> {
-    let mut steps = Vec::new();
-    // The response being written: its text and its calls.
-    let mut response: Option<Response> = None;
-    // Each call's message and input, by its id, which its result's step
-    // names again.
-    let mut calls: HashMap<&str, (Vec<u8>, &Value)> = HashMap::new();
-    for item in items {
-        match item {
-            InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
-                end_response(&mut response, &mut steps);
-                let text = user_text(content);
-                let body = Message::default()
-                    .text(2, &text)
-                    .message(3, Message::default().text(1, &text));
-                steps.push((USER_INPUT, step(USER_INPUT).message(19, body).0));
-            }
-            InferenceItem::AssistantText { text, .. } => {
-                // Text after a call starts a response of its own.
-                if response.as_ref().is_some_and(|response| !response.calls.is_empty()) {
-                    end_response(&mut response, &mut steps);
+/// One step to insert into `steps`.
+struct BuiltStep {
+    kind: u64,
+    status: u64,
+    payload: Vec<u8>,
+    from_record: bool,
+}
+
+/// What Pass 1 resolved for one `RequestBlock` inside `items[..input]`.
+struct ResolvedBlock {
+    range: std::ops::Range<usize>,
+    steps: Vec<(u64, u64, Vec<u8>)>,
+    call_link: Option<String>,
+    covered_by_next: bool,
+    is_user: bool,
+}
+
+/// Builds the step sequence for `items[..input]` from `blocks`, returning
+/// `(steps, recorded_count, synthesized_count)`.
+fn build_steps(
+    items: &[InferenceItem],
+    input: usize,
+    blocks: &[RequestBlock],
+    use_recorded: bool,
+) -> (Vec<BuiltStep>, u64, u64) {
+    let history = &items[..input];
+    let alone: Vec<RequestBlock>;
+    let blocks: &[RequestBlock] = if blocks.is_empty() {
+        alone = (0..history.len())
+            .map(|index| RequestBlock {
+                items: index..index + 1,
+                entries: Vec::new(),
+                kept_past_summary: false,
+            })
+            .collect();
+        &alone
+    } else {
+        blocks
+    };
+
+    let mut media: Option<HashMap<String, &[u8]>> = None;
+    let mut resolved = Vec::new();
+    for block in blocks {
+        if block.items.start >= input {
+            break;
+        }
+        let end = block.items.end.min(input);
+        if block.items.start >= end {
+            continue;
+        }
+        let range = block.items.start..end;
+        let slice = &items[range.clone()];
+        let is_user = !slice.is_empty()
+            && slice.iter().all(|item| {
+                matches!(
+                    item,
+                    InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. }
+                )
+            });
+        let has_tool = slice.iter().any(|item| {
+            matches!(
+                item,
+                InferenceItem::ToolUse { .. } | InferenceItem::ToolResult { .. }
+            )
+        });
+
+        let mut steps = Vec::new();
+        let mut call_link = None;
+        let mut covered_by_next = false;
+        let mut usable = use_recorded && !block.kept_past_summary;
+        if usable {
+            let stored_entries: Vec<StoredEntry> = block
+                .entries
+                .iter()
+                .filter_map(StoredEntry::from_entry)
+                .collect();
+            // Retry and Regenerate retain user, steer and context blocks while
+            // entries are append-only; keep only the latest recording
+            // generation so earlier attempts do not duplicate user steps.
+            let active = if is_user {
+                let start = stored_entries
+                    .iter()
+                    .rposition(|entry| {
+                        matches!(
+                            entry,
+                            StoredEntry::CoveredByNext
+                                | StoredEntry::Step {
+                                    step_type: USER_INPUT,
+                                    ..
+                                }
+                        )
+                    })
+                    .unwrap_or(0);
+                &stored_entries[start..]
+            } else {
+                &stored_entries[..]
+            };
+            for stored in active {
+                match stored {
+                    StoredEntry::Step {
+                        step_type,
+                        status,
+                        payload,
+                        media: refs,
+                    } => {
+                        let Ok(raw) = STANDARD.decode(payload.as_bytes()) else {
+                            usable = false;
+                            break;
+                        };
+                        let restored = if refs.is_empty() {
+                            raw
+                        } else {
+                            let map = media.get_or_insert_with(|| record::media_map(items));
+                            let Some(restored) = record::restore_user_media(&raw, refs, map) else {
+                                usable = false;
+                                break;
+                            };
+                            restored
+                        };
+                        steps.push((*step_type, *status, restored));
+                    }
+                    StoredEntry::CallLink { agy_call_id } => {
+                        call_link = Some(agy_call_id.clone());
+                    }
+                    StoredEntry::CoveredByNext => {
+                        covered_by_next = true;
+                    }
                 }
-                response.get_or_insert_default().text.push_str(text);
             }
-            InferenceItem::ToolUse {
-                tool_use_id,
-                tool_name,
-                input,
-                ..
-            } => {
-                let call = Message::default()
-                    .text(1, tool_use_id)
-                    .text(2, &tools::agy_name(tool_name))
-                    .text(3, &input.to_string())
-                    .0;
-                calls.insert(tool_use_id, (call.clone(), input));
-                response.get_or_insert_default().calls.push(call);
+        }
+        // A ToolCall block whose tool was later removed from `request.tools`
+        // replays as assistant text instead of ToolUse/ToolResult; drop its
+        // tool-linked recorded steps so synthesis writes the text cleanly.
+        if !usable || (call_link.is_some() && !has_tool) {
+            steps.clear();
+            call_link = None;
+            covered_by_next = false;
+        }
+
+        resolved.push(ResolvedBlock {
+            range,
+            steps,
+            call_link,
+            covered_by_next,
+            is_user,
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut recorded_count = 0u64;
+    let mut synthesized_count = 0u64;
+    let mut synth_response: Option<Response> = None;
+    let mut synth_calls: HashMap<&str, (Vec<u8>, &Value)> = HashMap::new();
+    let mut recorded_calls: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut pending_recorded_calls: Vec<String> = Vec::new();
+
+    for (pos, block) in resolved.iter().enumerate() {
+        // Honor `CoveredByNext` only when the target block after any chain of
+        // covered blocks actually carries a usable recorded step of the same
+        // role (so editing the later block cleanly re-synthesizes both).
+        if block.covered_by_next && block.steps.is_empty() && block.call_link.is_none() {
+            let expected = if block.is_user {
+                USER_INPUT
+            } else {
+                PLANNER_RESPONSE
+            };
+            let covered = resolved[pos + 1..]
+                .iter()
+                .find(|next| !(next.covered_by_next && next.steps.is_empty()))
+                .is_some_and(|target| target.steps.iter().any(|(kind, _, _)| *kind == expected));
+            if covered {
+                continue;
             }
-            InferenceItem::ToolResult {
-                tool_use_id,
-                output,
-                ..
-            } => {
-                end_response(&mut response, &mut steps);
-                // A result whose call is not in the history, as one a summary
-                // cut off from it, has no call to name.
-                let Some((call, input)) = calls.get(tool_use_id.as_str()) else {
-                    continue;
-                };
-                let mut arguments = Message::default();
-                for (name, value) in input.as_object().into_iter().flatten() {
-                    let value = match value {
-                        Value::String(text) => text.clone(),
-                        other => other.to_string(),
+        }
+
+        let block_items = &items[block.range.clone()];
+        // If this block carries tool result steps without a PLANNER_RESPONSE
+        // of its own and its call's PLANNER_RESPONSE was not replayed (for
+        // example an earlier block fell back to synthesis), do not emit an
+        // orphan result; let synthesis write the ToolUse/ToolResult pair.
+        let orphan_tool_block = !block.steps.is_empty()
+            && !block
+                .steps
+                .iter()
+                .any(|(kind, _, _)| *kind == PLANNER_RESPONSE)
+            && block.steps.iter().any(|(kind, _, payload)| {
+                !matches!(*kind, USER_INPUT | PLANNER_RESPONSE | SYSTEM_MESSAGE)
+                    && record::step_call_id(payload)
+                        .is_some_and(|agy_id| !recorded_calls.contains_key(&agy_id))
+            });
+        if !block.steps.is_empty() && !orphan_tool_block {
+            end_response(&mut synth_response, &mut out, &mut synthesized_count);
+            let mut emitted_tool_ids = Vec::new();
+            for (step_pos, (kind, status, payload)) in block.steps.iter().enumerate() {
+                if !matches!(*kind, USER_INPUT | PLANNER_RESPONSE | SYSTEM_MESSAGE) {
+                    if let Some(agy_id) = record::step_call_id(payload) {
+                        if !recorded_calls.contains_key(&agy_id) {
+                            continue;
+                        }
+                        pending_recorded_calls.retain(|id| id != &agy_id);
+                        emitted_tool_ids.push(agy_id);
+                    }
+                } else if matches!(*kind, USER_INPUT | PLANNER_RESPONSE) {
+                    flush_unanswered_recorded_calls(
+                        &mut pending_recorded_calls,
+                        &recorded_calls,
+                        &block.steps[step_pos + 1..],
+                        &resolved[pos + 1..],
+                        items,
+                        &mut out,
+                        &mut synthesized_count,
+                    );
+                }
+                if *kind == PLANNER_RESPONSE {
+                    for (agy_id, tc_bytes) in record::planner_tool_calls(payload) {
+                        recorded_calls.insert(agy_id.clone(), tc_bytes);
+                        pending_recorded_calls.push(agy_id);
+                    }
+                }
+                out.push(BuiltStep {
+                    kind: *kind,
+                    status: *status,
+                    payload: payload.clone(),
+                    from_record: true,
+                });
+                recorded_count += 1;
+            }
+            // Mid-turn crash recovery: this block recorded `PLANNER_RESPONSE`
+            // and `CallLink`, and now has a `ToolResult`, but `agy` died
+            // before writing its finished tool step.
+            if let Some(agy_id) = block.call_link.as_deref()
+                && !emitted_tool_ids.iter().any(|id| id == agy_id)
+                && let Some(tc_bytes) = recorded_calls.get(agy_id)
+                && let Some(step) = synthesize_linked_result(block_items, tc_bytes)
+            {
+                pending_recorded_calls.retain(|id| id != agy_id);
+                out.push(step);
+                synthesized_count += 1;
+            }
+            continue;
+        }
+
+        // Parallel tool call whose `PLANNER_RESPONSE` lives on an earlier
+        // block, linked via `CallLink`, that crashed before its `GENERIC` step
+        // was recorded.
+        if let Some(agy_id) = block.call_link.as_deref()
+            && let Some(tc_bytes) = recorded_calls.get(agy_id)
+        {
+            end_response(&mut synth_response, &mut out, &mut synthesized_count);
+            if let Some(step) = synthesize_linked_result(block_items, tc_bytes) {
+                pending_recorded_calls.retain(|id| id != agy_id);
+                out.push(step);
+                synthesized_count += 1;
+            }
+            continue;
+        }
+
+        // Synthesize blocks without recorded entries.
+        for item in block_items {
+            match item {
+                InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
+                    end_response(&mut synth_response, &mut out, &mut synthesized_count);
+                    flush_unanswered_recorded_calls(
+                        &mut pending_recorded_calls,
+                        &recorded_calls,
+                        &[],
+                        &resolved[pos + 1..],
+                        items,
+                        &mut out,
+                        &mut synthesized_count,
+                    );
+                    let text = user_text(content);
+                    let input_msg = Message::default()
+                        .text(2, &text)
+                        .message(3, Message::default().text(1, &text));
+                    out.push(BuiltStep {
+                        kind: USER_INPUT,
+                        status: DONE,
+                        payload: step(USER_INPUT, DONE).message(19, input_msg).0,
+                        from_record: false,
+                    });
+                    synthesized_count += 1;
+                }
+                InferenceItem::AssistantText { text, .. } => {
+                    flush_unanswered_recorded_calls(
+                        &mut pending_recorded_calls,
+                        &recorded_calls,
+                        &[],
+                        &resolved[pos + 1..],
+                        items,
+                        &mut out,
+                        &mut synthesized_count,
+                    );
+                    // Calls come after text in a response step, so text after a
+                    // call opens a new step.
+                    if synth_response
+                        .as_ref()
+                        .is_some_and(|open| !open.calls.is_empty())
+                    {
+                        end_response(&mut synth_response, &mut out, &mut synthesized_count);
+                    }
+                    let open = synth_response.get_or_insert_default();
+                    if !open.text.is_empty() {
+                        open.text.push('\n');
+                    }
+                    open.text.push_str(text);
+                }
+                InferenceItem::ToolUse {
+                    tool_use_id,
+                    tool_name,
+                    input: call_input,
+                    ..
+                } => {
+                    flush_unanswered_recorded_calls(
+                        &mut pending_recorded_calls,
+                        &recorded_calls,
+                        &[],
+                        &resolved[pos + 1..],
+                        items,
+                        &mut out,
+                        &mut synthesized_count,
+                    );
+                    let call = Message::default()
+                        .text(1, tool_use_id)
+                        .text(2, &tools::agy_name(tool_name))
+                        .text(3, &call_input.to_string())
+                        .0;
+                    synth_calls.insert(tool_use_id, (call.clone(), call_input));
+                    synth_response.get_or_insert_default().calls.push(call);
+                }
+                InferenceItem::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                } => {
+                    end_response(&mut synth_response, &mut out, &mut synthesized_count);
+                    // A result whose call is not in the history, as one a summary
+                    // cut off from it, has no call to name.
+                    let Some((call, call_input)) = synth_calls.get(tool_use_id.as_str()) else {
+                        continue;
                     };
-                    arguments = arguments.message(1, Message::default().text(1, name).text(2, &value));
+                    out.push(synthesize_generic(call, call_input, &result_text(output), *is_error));
+                    synthesized_count += 1;
                 }
-                let result = arguments.message(2, Message::default().text(1, &result_text(output)));
-                let payload = step(MCP_TOOL)
-                    .message(5, Message::default().bytes(4, call))
-                    .message(140, result)
-                    .0;
-                steps.push((MCP_TOOL, payload));
+                InferenceItem::AssistantThinking { .. } | InferenceItem::Opaque { .. } => {}
             }
-            InferenceItem::AssistantThinking { .. } | InferenceItem::Opaque { .. } => {}
         }
     }
-    end_response(&mut response, &mut steps);
-    steps
+
+    end_response(&mut synth_response, &mut out, &mut synthesized_count);
+    flush_unanswered_recorded_calls(
+        &mut pending_recorded_calls,
+        &recorded_calls,
+        &[],
+        &[],
+        items,
+        &mut out,
+        &mut synthesized_count,
+    );
+    (out, recorded_count, synthesized_count)
+}
+
+/// Synthesizes a `GENERIC` step for the `ToolResult` in `block_items`, bound
+/// to `tc_bytes` (the raw `ChatToolCall` from a recorded `PLANNER_RESPONSE`).
+fn synthesize_linked_result(block_items: &[InferenceItem], tc_bytes: &[u8]) -> Option<BuiltStep> {
+    let (output, is_error) = block_items.iter().find_map(|item| match item {
+        InferenceItem::ToolResult {
+            output, is_error, ..
+        } => Some((output.as_slice(), *is_error)),
+        _ => None,
+    })?;
+    let empty = Value::Object(Default::default());
+    let call_input = block_items
+        .iter()
+        .find_map(|item| match item {
+            InferenceItem::ToolUse { input, .. } => Some(input),
+            _ => None,
+        })
+        .unwrap_or(&empty);
+    Some(synthesize_generic(
+        tc_bytes,
+        call_input,
+        &result_text(output),
+        is_error,
+    ))
+}
+
+/// Whether `agy_id` is answered by a remaining recorded tool step in the
+/// current block or by a later resolved block (recorded tool step or
+/// `CallLink` with a `ToolResult`).
+fn is_call_answered_later(
+    agy_id: &str,
+    remaining_steps: &[(u64, u64, Vec<u8>)],
+    later_blocks: &[ResolvedBlock],
+    items: &[InferenceItem],
+) -> bool {
+    if remaining_steps.iter().any(|(kind, _, payload)| {
+        !matches!(*kind, USER_INPUT | PLANNER_RESPONSE | SYSTEM_MESSAGE)
+            && record::step_call_id(payload).as_deref() == Some(agy_id)
+    }) {
+        return true;
+    }
+    later_blocks.iter().any(|block| {
+        if block.steps.iter().any(|(kind, _, payload)| {
+            !matches!(*kind, USER_INPUT | PLANNER_RESPONSE | SYSTEM_MESSAGE)
+                && record::step_call_id(payload).as_deref() == Some(agy_id)
+        }) {
+            return true;
+        }
+        block.call_link.as_deref() == Some(agy_id)
+            && items[block.range.clone()]
+                .iter()
+                .any(|item| matches!(item, InferenceItem::ToolResult { .. }))
+    })
+}
+
+/// Closes any calls declared by a recorded `PLANNER_RESPONSE` that are not
+/// answered by any remaining step or later block (for example a second
+/// parallel call interrupted by a crash before running) with an `ERROR` step
+/// so every `functionCall` stays paired with a `functionResponse`. Calls whose
+/// results arrive after an interleaved steer or tool-result image stay pending
+/// until their block replays them.
+fn flush_unanswered_recorded_calls(
+    pending: &mut Vec<String>,
+    recorded_calls: &HashMap<String, Vec<u8>>,
+    remaining_steps: &[(u64, u64, Vec<u8>)],
+    later_blocks: &[ResolvedBlock],
+    items: &[InferenceItem],
+    out: &mut Vec<BuiltStep>,
+    synthesized_count: &mut u64,
+) {
+    let empty = Value::Object(Default::default());
+    let mut still_pending = Vec::new();
+    for agy_id in pending.drain(..) {
+        if is_call_answered_later(&agy_id, remaining_steps, later_blocks, items) {
+            still_pending.push(agy_id);
+        } else if let Some(tc_bytes) = recorded_calls.get(&agy_id) {
+            out.push(synthesize_generic(
+                tc_bytes,
+                &empty,
+                "Interrupted before execution",
+                true,
+            ));
+            *synthesized_count += 1;
+        }
+    }
+    *pending = still_pending;
+}
+
+/// Builds a `GENERIC` (132) step for `call` (`ChatToolCall` bytes) with
+/// `call_input` arguments and `text` as its result (`DONE`) or error (`ERROR`).
+fn synthesize_generic(call: &[u8], call_input: &Value, text: &str, is_error: bool) -> BuiltStep {
+    let mut arguments = Message::default();
+    for (name, value) in call_input.as_object().into_iter().flatten() {
+        let value = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        arguments = arguments.message(1, Message::default().text(1, name).text(2, &value));
+    }
+    let meta = Message::default()
+        .bytes(4, call)
+        .varint(38, TOOL_SOURCE_CUSTOMIZATION);
+    if is_error {
+        let err = Message::default().text(2, text).text(3, text);
+        let payload = step(GENERIC, ERROR_STATUS)
+            .message(5, meta)
+            .message(31, err)
+            .message(140, arguments)
+            .0;
+        BuiltStep {
+            kind: GENERIC,
+            status: ERROR_STATUS,
+            payload,
+            from_record: false,
+        }
+    } else {
+        let generic = arguments.message(2, Message::default().text(1, text));
+        let payload = step(GENERIC, DONE)
+            .message(5, meta)
+            .message(140, generic)
+            .0;
+        BuiltStep {
+            kind: GENERIC,
+            status: DONE,
+            payload,
+            from_record: false,
+        }
+    }
 }
 
 /// A response step being written: the model's text and the calls after it.
@@ -296,7 +626,11 @@ struct Response {
 }
 
 /// Writes the response being written, if any, as a step.
-fn end_response(response: &mut Option<Response>, steps: &mut Vec<(u64, Vec<u8>)>) {
+fn end_response(
+    response: &mut Option<Response>,
+    out: &mut Vec<BuiltStep>,
+    synthesized_count: &mut u64,
+) {
     let Some(Response { text, calls }) = response.take() else {
         return;
     };
@@ -304,12 +638,18 @@ fn end_response(response: &mut Option<Response>, steps: &mut Vec<(u64, Vec<u8>)>
     for call in &calls {
         body = body.bytes(7, call);
     }
-    steps.push((PLANNER_RESPONSE, step(PLANNER_RESPONSE).message(20, body).0));
+    out.push(BuiltStep {
+        kind: PLANNER_RESPONSE,
+        status: DONE,
+        payload: step(PLANNER_RESPONSE, DONE).message(20, body).0,
+        from_record: false,
+    });
+    *synthesized_count += 1;
 }
 
-/// The common fields of a step of `kind`: its type and its status.
-fn step(kind: u64) -> Message {
-    Message::default().varint(1, kind).varint(4, DONE)
+/// The common fields of a step of `kind` with `status`.
+fn step(kind: u64, status: u64) -> Message {
+    Message::default().varint(1, kind).varint(4, status)
 }
 
 /// A user message's content as one text, a medium named in it.
@@ -347,45 +687,3 @@ fn result_text(output: &[ResultPart]) -> String {
         .join("\n")
 }
 
-/// A protobuf message being written, field by field.
-#[derive(Default)]
-struct Message(Vec<u8>);
-
-impl Message {
-    fn key(&mut self, field: u64, wire: u64) {
-        write_varint(&mut self.0, (field << 3) | wire);
-    }
-
-    fn varint(mut self, field: u64, value: u64) -> Self {
-        self.key(field, 0);
-        write_varint(&mut self.0, value);
-        self
-    }
-
-    fn bytes(mut self, field: u64, bytes: &[u8]) -> Self {
-        self.key(field, 2);
-        write_varint(&mut self.0, bytes.len() as u64);
-        self.0.extend_from_slice(bytes);
-        self
-    }
-
-    fn text(self, field: u64, text: &str) -> Self {
-        self.bytes(field, text.as_bytes())
-    }
-
-    fn message(self, field: u64, message: Message) -> Self {
-        self.bytes(field, &message.0)
-    }
-}
-
-fn write_varint(into: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            into.push(byte);
-            return;
-        }
-        into.push(byte | 0x80);
-    }
-}

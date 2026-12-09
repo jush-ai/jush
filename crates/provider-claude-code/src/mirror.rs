@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use jush_provider_common::{EntriesOf, InferenceItem, InferenceRequest, ProviderEvent};
+use jush_provider_common::{EntriesOf, InferenceItem, InferenceRequest, OutputBlocks, ProviderEvent};
 use jush_shared_types::Entry;
 use serde_json::Value;
 use uuid::Uuid;
@@ -28,17 +28,6 @@ enum Spot {
     Item(usize),
     /// The block the run `run` wrote at `index`.
     Output { run: u64, index: usize },
-}
-
-/// The last block a run's events wrote, as the agent writes them
-/// ([`EntriesOf::Output`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Last {
-    /// Reasoning, which more reasoning goes on until it is signed.
-    Thinking { signed: bool },
-    /// Text, which more text goes on while nothing else came after it.
-    Text { open: bool },
-    Other,
 }
 
 /// Where an entry's block is, as far as it is known now.
@@ -61,11 +50,8 @@ pub(crate) struct Mirror {
     /// carried.
     run: u64,
     base: usize,
-    /// How many blocks the run's events wrote, and the last one.
-    written: usize,
-    last: Option<Last>,
-    /// A thinking start's block, which the next event opens.
-    starting: bool,
+    /// The output blocks the run's events wrote (`EntriesOf::Output`).
+    output: OutputBlocks,
     /// The run's latest block of each kind.
     thinking: Option<usize>,
     redacted: Option<usize>,
@@ -79,9 +65,6 @@ pub(crate) struct Mirror {
     /// a step of Anthropic's, which holds both its call's line and its
     /// result's, and which its end updates rather than writes.
     searches: HashMap<String, Spot>,
-    /// Every web search the process started, whose later events update its
-    /// step whenever its lines were placed.
-    started: HashSet<String>,
     /// The items of the user messages written to the process, oldest
     /// first, whose entries the CLI has not printed yet.
     given: VecDeque<usize>,
@@ -127,9 +110,7 @@ impl Mirror {
             .collect();
         self.run += 1;
         self.base = request.items.len();
-        self.written = 0;
-        self.last = None;
-        self.starting = false;
+        self.output.begin_run(&request.turn_id);
         self.thinking = None;
         self.redacted = None;
         self.text = None;
@@ -138,7 +119,7 @@ impl Mirror {
 
     /// The position of the block the latest event went to.
     pub(crate) fn last_block(&self) -> Option<usize> {
-        self.written.checked_sub(1)
+        self.output.last()
     }
 
     /// The events that keep out of the session the blocks at `blocks`,
@@ -166,71 +147,37 @@ impl Mirror {
     /// Notes an event the run yields: the block it writes, as the agent
     /// writes it.
     pub(crate) fn observe(&mut self, event: &ProviderEvent) {
+        let Some(index) = self.output.observe(event) else {
+            return;
+        };
         match event {
-            ProviderEvent::Entries { .. } => return,
-            ProviderEvent::ThinkingStart => {
-                self.starting = true;
-                return;
+            ProviderEvent::ThinkingStart | ProviderEvent::ThinkingDelta(_) => {
+                self.thinking = Some(index);
             }
-            _ => {}
-        }
-        if std::mem::take(&mut self.starting) {
-            self.thinking = Some(self.write(Last::Thinking { signed: false }));
-        }
-        // Anything but more text, or a signature, completes open text.
-        if !matches!(
-            event,
-            ProviderEvent::TextDelta(_) | ProviderEvent::ThinkingSignature(_)
-        ) && let Some(Last::Text { open }) = &mut self.last
-        {
-            *open = false;
-        }
-        match event {
-            ProviderEvent::ThinkingDelta(_)
-                if self.last != Some(Last::Thinking { signed: false }) =>
-            {
-                self.thinking = Some(self.write(Last::Thinking { signed: false }));
-            }
-            ProviderEvent::ThinkingSignature(_) => {
-                if let Some(Last::Thinking { signed }) = &mut self.last {
-                    *signed = true;
-                }
-            }
-            // An update of a step the run wrote writes no block. A step with a
-            // call id, the CLI's own web search, is its tool use's block, as a
-            // call's is, and its result's.
             ProviderEvent::Opaque(step) => match &step.call_id {
-                Some(id) if !self.started.insert(id.clone()) => {}
                 Some(id) => {
-                    let index = self.write(Last::Other);
-                    let spot = Spot::Output {
+                    self.searches.insert(
+                        id.clone(),
+                        Spot::Output {
+                            run: self.run,
+                            index,
+                        },
+                    );
+                }
+                None => self.redacted = Some(index),
+            },
+            ProviderEvent::TextDelta(_) => self.text = Some(index),
+            ProviderEvent::ToolCall(call) => {
+                self.tools.insert(
+                    call.tool_use_id.clone(),
+                    Spot::Output {
                         run: self.run,
                         index,
-                    };
-                    self.searches.insert(id.clone(), spot);
-                }
-                None => self.redacted = Some(self.write(Last::Other)),
-            },
-            ProviderEvent::TextDelta(_) if self.last != Some(Last::Text { open: true }) => {
-                self.text = Some(self.write(Last::Text { open: true }));
-            }
-            ProviderEvent::ToolCall(call) => {
-                let index = self.write(Last::Other);
-                let spot = Spot::Output {
-                    run: self.run,
-                    index,
-                };
-                self.tools.insert(call.tool_use_id.clone(), spot);
+                    },
+                );
             }
             _ => {}
         }
-    }
-
-    /// A block the run's events write: its position.
-    fn write(&mut self, last: Last) -> usize {
-        self.last = Some(last);
-        self.written += 1;
-        self.written - 1
     }
 
     /// Notes a content block the CLI printed whole, of the message `id`, after

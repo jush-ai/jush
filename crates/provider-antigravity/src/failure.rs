@@ -28,7 +28,7 @@ use jush_provider_common::{ErrorCode, ProviderFailure, read_http_failure};
 use jush_shared_types::{FailureSource, ProviderErrorDiagnostics, ProviderFailureFacts, Timestamp};
 use serde_json::Value;
 
-use crate::history::{self, Field};
+use crate::record::{self, Field};
 
 /// The status of a used-up account, and its HTTP code: the plan's quota for
 /// the model, which waiting a few seconds does not lift.
@@ -76,18 +76,18 @@ pub(crate) struct Reported {
 /// error. An error step whose fields are not where they were measured still
 /// fails the turn, by `warning` alone.
 pub(crate) fn reported(kind: u64, payload: &[u8], warning: &str) -> Option<Reported> {
-    if kind != history::ERROR {
+    if kind != record::ERROR_STEP {
         return None;
     }
     let Some(error) = bytes(payload, 24).and_then(|error| bytes(error, 3)) else {
         return Some(Reported::unread(warning));
     };
-    let code = history::fields(error, 7).into_iter().find_map(|field| match field {
+    let code = record::fields(error, 7).into_iter().find_map(|field| match field {
         Field::Varint(code) => u16::try_from(code).ok(),
         Field::Bytes(_) => None,
     });
     let text = bytes(error, 9).map(String::from_utf8_lossy).unwrap_or_default();
-    let details: Vec<Value> = history::fields(error, 10)
+    let details: Vec<Value> = record::fields(error, 10)
         .into_iter()
         .filter_map(|field| match field {
             Field::Bytes(bytes) => serde_json::from_slice(bytes).ok(),
@@ -116,7 +116,7 @@ fn words(warning: &str) -> &str {
 
 /// The first length-delimited field `number` of `message`.
 fn bytes(message: &[u8], number: u64) -> Option<&[u8]> {
-    history::fields(message, number).into_iter().find_map(|field| match field {
+    record::fields(message, number).into_iter().find_map(|field| match field {
         Field::Bytes(bytes) => Some(bytes),
         Field::Varint(_) => None,
     })

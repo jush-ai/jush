@@ -14,8 +14,9 @@
 //!   closed, gives the catalog and the plan from a new session, and the
 //!   usage from a usage read (`probe.rs`, `models.rs`, `quota.rs`).
 //! - A session's runtime keeps one process between turns (`run.rs`,
-//!   `live.rs`), which runs Jush's agent with the request's system prompt and
-//!   loads the conversation's history written into its database
+//!   `live.rs`), which runs Jush's agent with the request's system prompt,
+//!   records `agy`'s own steps on Jush's transcript blocks (`record.rs`), and
+//!   loads the conversation's history written back into a fresh database
 //!   (`history.rs`). The model's tool calls reach the agent over an MCP
 //!   channel through a companion process (`tools.rs`), and `agy`'s reported
 //!   failures are read from its text (`failure.rs`).
@@ -44,6 +45,7 @@ mod login;
 mod models;
 mod probe;
 mod quota;
+mod record;
 pub mod releases;
 mod run;
 mod start;
@@ -77,6 +79,10 @@ pub static CLI: Cli = Cli {
     name: "Antigravity",
     process_parent: "processes",
 };
+
+/// The tag on `Entry` values that hold `agy`'s own steps kept on Jush's
+/// transcript blocks (`record.rs`, `history.rs`).
+pub(crate) const RECORD_OWNER: &str = "antigravity:";
 
 /// The configuration of an `antigravity` entry's provider for one account.
 #[derive(Clone)]

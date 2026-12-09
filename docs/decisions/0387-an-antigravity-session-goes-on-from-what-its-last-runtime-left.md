@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by 0397
 ---
 
 # An Antigravity session goes on from what its last runtime left

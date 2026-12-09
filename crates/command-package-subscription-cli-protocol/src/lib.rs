@@ -4,6 +4,8 @@
 //! - `subscription-cli.ensure` installs the version of a subscription's CLI,
 //!   such as Claude Code, that a release record names.
 //! - `subscription-cli.status` lists a CLI's installations.
+//! - `subscription-cli.query-sqlite` runs a read-only SQLite query against a
+//!   file on the machine and returns its rows.
 //!
 //! A CLI is named by its name, such as `Claude Code`, which names its line in
 //! the runner's cache and the package's messages. The package knows no CLI:
@@ -32,17 +34,20 @@ pub enum Operation {
     Ensure,
     /// `subscription-cli.status`: lists the installed versions.
     Status,
+    /// `subscription-cli.query-sqlite`: runs a read-only SQLite query.
+    QuerySqlite,
 }
 
 impl Operation {
     /// Every operation, in the order the descriptor lists them.
-    pub const ALL: [Operation; 2] = [Self::Ensure, Self::Status];
+    pub const ALL: [Operation; 3] = [Self::Ensure, Self::Status, Self::QuerySqlite];
 
     /// The operation's name, such as `subscription-cli.ensure`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Ensure => "subscription-cli.ensure",
             Self::Status => "subscription-cli.status",
+            Self::QuerySqlite => "subscription-cli.query-sqlite",
         }
     }
 
@@ -169,6 +174,57 @@ pub struct Status {
     pub installed: Vec<Installed>,
 }
 
+/// What `subscription-cli.query-sqlite` reads from stdin: the SQLite database
+/// file on the machine, a single read-only query, and its positional bind
+/// parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct SqliteQueryRequest {
+    #[garde(custom(non_empty_path))]
+    pub path: PathBuf,
+    #[garde(length(min = 1))]
+    pub sql: String,
+    #[garde(skip)]
+    #[serde(default)]
+    pub params: Vec<SqliteValue>,
+}
+
+fn non_empty_path(value: &PathBuf, _: &()) -> garde::Result {
+    if value.as_os_str().is_empty() {
+        return Err(garde::Error::new("path must not be empty"));
+    }
+    Ok(())
+}
+
+impl SqliteQueryRequest {
+    /// Decodes a SQLite query request.
+    pub fn parse(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let request: Self = serde_json::from_slice(bytes)?;
+        garde::Validate::validate(&request)?;
+        Ok(request)
+    }
+}
+
+/// One SQLite value, as a parameter of [`SqliteQueryRequest`] or a cell of
+/// [`SqliteRows`]. Blobs carry standard base64 text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum SqliteValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(String),
+}
+
+/// What `subscription-cli.query-sqlite` answers: the query's rows, each as its
+/// column values in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqliteRows {
+    pub rows: Vec<Vec<SqliteValue>>,
+}
+
 /// Why an operation failed; a cancelled invocation writes no document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +233,7 @@ pub enum ErrorCode {
     InvalidRequest,
     UnsupportedPlatform,
     InstallFailed,
+    QueryFailed,
 }
 
 serde_plain::derive_display_from_serialize!(ErrorCode);

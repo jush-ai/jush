@@ -244,13 +244,16 @@ impl ResidentStreams {
                 opened.run(source, uploads, &stream),
                 pipes.stream(&output, body, &stream)
             );
+            // Read before cancelling on a pipe error below: only the backend
+            // gives the stream up, by `resident_close` or its connection.
+            let given_up = stream.is_cancelled();
             if upload.is_err() || ended.input.is_err() {
                 stream.cancel();
             }
             report_pipe(&reply, input.id, ended.input);
             report_pipe(&reply, output.id, upload);
-            if let Some(Outcome { exit_code, stderr }) = ended.done {
-                send_done(
+            match ended.done {
+                Some(Outcome { exit_code, stderr }) => send_done(
                     &reply,
                     &wire::Outbound::ResidentDone {
                         stream_id,
@@ -258,7 +261,14 @@ impl ResidentStreams {
                         stderr,
                         stdout: wire::WireBytes(Vec::new()),
                     },
-                );
+                ),
+                None if given_up => {}
+                None => send_error(
+                    &reply,
+                    stream_id,
+                    ResidentErrorCode::ResidentFailed,
+                    "the invocation ended before it completed".to_owned(),
+                ),
             }
         });
         Ok(())
