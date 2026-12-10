@@ -21,9 +21,9 @@ test('buildCodexResponsesRequestBody converts inference items, tools, thinking, 
     ]),
   )
 
+  expect(body).not.toHaveProperty('instructions')
   expect(body).toMatchObject({
     model: 'gpt-5.4',
-    instructions: 'system',
     tool_choice: 'auto',
     parallel_tool_calls: true,
     store: false,
@@ -42,6 +42,7 @@ test('buildCodexResponsesRequestBody converts inference items, tools, thinking, 
     },
   ])
   expect(body.input).toEqual([
+    { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'system' }], id: expect.stringMatching(/^msg_/) },
     { role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
     { role: 'user', content: [{ type: 'input_text', text: 'steer this turn' }] },
     reasoningItem,
@@ -72,7 +73,7 @@ test('buildCodexResponsesRequestBody skips unsigned thinking and encodes tool re
     ]),
   )
 
-  expect(body.input).toEqual([
+  expect(body.input.slice(1)).toEqual([
     {
       type: 'function_call_output',
       call_id: 'call_1',
