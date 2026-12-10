@@ -7,7 +7,6 @@ const SIGNATURE_TAG = 'codex:'
 
 export interface CodexResponsesRequestBody {
   model: string
-  instructions: string
   input: CodexResponseInputItem[]
   tools: CodexResponseTool[]
   tool_choice: 'auto'
@@ -23,6 +22,7 @@ export interface CodexResponsesRequestBody {
 }
 
 export type CodexResponseInputItem =
+  | { type: 'message'; role: 'developer'; content: Array<{ type: 'input_text'; text: string }>; id: string }
   | { type: 'message'; role: 'assistant'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; id?: string; status?: 'completed'; phase?: string }
   | { role: 'user'; content: CodexUserContent[] }
   | { type: 'reasoning'; id?: string; summary?: Array<{ type?: string; text: string }>; content?: Array<{ type?: string; text: string }>; encrypted_content?: string }
@@ -114,11 +114,17 @@ interface StreamState {
   textDeltaSeen: boolean
 }
 
+/**
+ * The system prompt travels as the first input item, a developer message with a
+ * content-derived id, as the Codex CLI sends its base instructions. The backend
+ * renders the top-level `instructions` field after the conversation for some
+ * models (gpt-6.2), so it never joins the cached prompt prefix there.
+ */
 export function buildCodexResponsesRequestBody(request: InferenceRequest): CodexResponsesRequestBody {
+  const transcript = request.items.flatMap((item, index) => inferenceItemToResponsesInput(item, index))
   const body: CodexResponsesRequestBody = {
     model: request.modelId,
-    instructions: request.systemPrompt,
-    input: request.items.flatMap((item, index) => inferenceItemToResponsesInput(item, index)),
+    input: request.systemPrompt ? [systemPromptInput(request.systemPrompt), ...transcript] : transcript,
     tools: request.tools.map(toolToResponsesTool),
     tool_choice: 'auto',
     parallel_tool_calls: true,
@@ -132,6 +138,10 @@ export function buildCodexResponsesRequestBody(request: InferenceRequest): Codex
   if (reasoning) body.reasoning = reasoning
   if (request.serviceTierId) body.service_tier = request.serviceTierId
   return body
+}
+
+function systemPromptInput(text: string): CodexResponseInputItem {
+  return { type: 'message', role: 'developer', content: [{ type: 'input_text', text }], id: `msg_${shortHash(text)}` }
 }
 
 export async function* mapCodexResponseEvents(events: AsyncIterable<CodexResponseStreamEvent>): AsyncIterable<ProviderEvent> {
