@@ -203,6 +203,7 @@ pub enum ToolMedia {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum InputItem<'a> {
+    Developer(DeveloperInput<'a>),
     User(UserInput<'a>),
     Assistant(AssistantInput<'a>),
     Reasoning(ReasoningItem),
@@ -210,6 +211,30 @@ pub enum InputItem<'a> {
     FunctionCallOutput(FunctionCallOutputInput<'a>),
     /// An item the vendor sent that Jush keeps whole, sent back as it came.
     Recorded(Recorded<'a>),
+}
+
+impl<'a> InputItem<'a> {
+    /// A developer message carrying `text` as `input_text`, with a stable id
+    /// derived from its content.
+    pub fn developer(text: &'a str) -> Self {
+        Self::Developer(DeveloperInput {
+            kind: "message",
+            role: "developer",
+            id: format!("msg_{}", short_hash(text)),
+            content: [InputPart::InputText {
+                text: Cow::Borrowed(text),
+            }],
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeveloperInput<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    id: String,
+    content: [InputPart<'a>; 1],
 }
 
 /// An item kept whole, written as its JSON text; two are one when their texts

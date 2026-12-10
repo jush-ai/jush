@@ -16,6 +16,7 @@ use http::{
     HeaderMap, HeaderValue,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
 };
+use jush_shared_types::is_blank;
 use serde::Serialize;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
@@ -46,10 +47,17 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
         tool_media: ToolMedia::Inline,
         searches: Some(searches),
     };
+    // The system prompt goes at the start of `input` as a developer message
+    // rather than in the top-level `instructions` field, matching the Codex
+    // CLI: newer models on the Codex backend render `instructions` after the
+    // conversation history, leaving it out of the cached prefix on every turn.
+    let mut input = responses_input(&request.items, &dialect);
+    if !is_blank(&request.system_prompt) {
+        input.insert(0, InputItem::developer(&request.system_prompt));
+    }
     let body = Body {
         model: &request.model_id,
-        instructions: &request.system_prompt,
-        input: responses_input(&request.items, &dialect),
+        input,
         tools: request
             .tools
             .iter()
@@ -91,8 +99,6 @@ fn websocket_message(body: &[u8]) -> Utf8Bytes {
 #[derive(Serialize)]
 struct Body<'a> {
     model: &'a str,
-    /// Sent even when empty: the backend requires the field.
-    instructions: &'a str,
     input: Vec<InputItem<'a>>,
     tools: Vec<Tool<'a>>,
     tool_choice: &'static str,
