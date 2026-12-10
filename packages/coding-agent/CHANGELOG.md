@@ -1,5 +1,14 @@
 # @demicodes/coding-agent
 
+## 0.26.2
+
+### Patch Changes
+
+- @demicodes/agent@0.26.2
+- @demicodes/core@0.26.2
+- @demicodes/shell@0.26.2
+- @demicodes/utils@0.26.2
+
 ## 0.26.1
 
 ### Patch Changes

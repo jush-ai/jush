@@ -1,5 +1,23 @@
 # @demicodes/agent-eval
 
+## 0.26.2
+
+### Patch Changes
+
+- Updated dependencies [0d59015]
+  - @demicodes/provider-codex@0.26.2
+  - @demicodes/agent@0.26.2
+  - @demicodes/coding-agent@0.26.2
+  - @demicodes/core@0.26.2
+  - @demicodes/host-local@0.26.2
+  - @demicodes/provider@0.26.2
+  - @demicodes/provider-anthropic-api@0.26.2
+  - @demicodes/provider-claude-code@0.26.2
+  - @demicodes/provider-grok-build@0.26.2
+  - @demicodes/provider-openai-api@0.26.2
+  - @demicodes/shell@0.26.2
+  - @demicodes/utils@0.26.2
+
 ## 0.26.1
 
 ### Patch Changes
