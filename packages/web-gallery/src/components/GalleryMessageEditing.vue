@@ -272,7 +272,7 @@ const commenting: ReplyCommenting = {
 
 /** The comments the pill steps through: the shown edit's, else the draft's, as the product's composer chooses. */
 const sentEdit = computed(() => messageEdit.value?.kind === 'message' && messageEdit.value.phase !== 'regenerating' ? messageEdit.value : null)
-const carried = computed(() => inReadingOrder<CommentAnchor & { id: string }>(sentEdit.value ? editComments(sentEdit.value) : waiting.value, session.blocks.map((block) => block.id)))
+const carried = computed(() => inReadingOrder<CommentAnchor & { id: string }>(sentEdit.value ? editComments(sentEdit.value) : waiting.value, session.blocks))
 
 /** Changes the shown edit's comments by `change`, as the product's composer does. */
 function changeComments(change: Parameters<typeof changeEditComments>[1]): void {

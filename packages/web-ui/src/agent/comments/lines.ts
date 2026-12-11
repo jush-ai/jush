@@ -53,7 +53,7 @@ function isBlock(element: Element): boolean {
 }
 
 /** What a line cannot be cut inside, with what scrolls or frames it. */
-const UNCUT = '.code-block, pre, .table-scroll, table, .katex-display, .math-display, .media-run'
+const UNCUT = '.code-block, pre, .table-scroll, table, .katex-display, .math-display, .media-run, .reply-block'
 
 /** What a place cannot split, though it stands in a line. */
 const UNSPLIT = '.katex, .math-inline, svg, button'
@@ -164,7 +164,12 @@ function pointUnder(root: HTMLElement, range: Range): Point | null {
     return null
   const lower = (rect: DOMRect) => rect.height > 0 && rect.top > last.top + last.height / 2
   const end = range.endContainer
-  const uncut = outermost(end, root, UNCUT)
+  // A range selecting a single block node (as for a reply block) has the block
+  // itself as its child rather than `endContainer`.
+  const selected = range.startContainer === end && range.endOffset === range.startOffset + 1
+    ? end.childNodes[range.startOffset] ?? null
+    : null
+  const uncut = outermost(selected ?? end, root, UNCUT)
   if (uncut)
     return after(uncut)
   const block = blockOf(root, end)

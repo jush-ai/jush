@@ -34,3 +34,15 @@ export function replyBlockStart(src: string, tags: readonly string[]): number | 
   }
   return undefined
 }
+
+/** Where the first line of `src` naming `(tag, id)` starts; null when none does. */
+export function replyBlockOffset(src: string, tag: string, id: string): number | null {
+  const first = AT_START.exec(src)
+  if (first && first[1] === tag && first[2] === id)
+    return 0
+  for (const found of src.matchAll(A_LATER_LINE)) {
+    if (found[1] === tag && found[2] === id)
+      return found.index + 1
+  }
+  return null
+}

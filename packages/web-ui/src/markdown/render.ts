@@ -763,7 +763,7 @@ agentMarked.use({
       return block ? { type: REPLY_BLOCK, raw: block.raw, tag: block.tag, id: block.id } : undefined
     },
     renderer(token) {
-      return `<div class="reply-block" ${REPLY_BLOCK_ATTRIBUTE}="${escapeHtml(token.tag)}" ${REPLY_BLOCK_ID_ATTRIBUTE}="${escapeHtml(token.id)}"></div>\n`
+      return `<div class="reply-block" data-no-anchor ${REPLY_BLOCK_ATTRIBUTE}="${escapeHtml(token.tag)}" ${REPLY_BLOCK_ID_ATTRIBUTE}="${escapeHtml(token.id)}"></div>\n`
     },
   }, {
     name: MEDIA,

@@ -2,6 +2,7 @@ import { inject, provide, type InjectionKey } from 'vue'
 import type { HeldTranscript } from '../../transport/protocol'
 import { z } from 'zod'
 import { messageCommentSchema, type CommentOn, type MediaSource, type MessageComment } from '@jush-ai/protocol'
+import { replyBlockOffset } from '../../markdown/reply-block'
 import { ATTACHMENT_MARK } from '../../markdown/user-markdown'
 import type { PasteHost } from '../message-input/copied-message'
 import { contentMessage, type MessageCapsule, type TransferContext } from '../message-editor/capsules'
@@ -47,11 +48,18 @@ export function onReply(blockId: string): CommentOn {
   return { kind: 'reply', blockId }
 }
 
-/** Whether `a` and `b` are the same reply's block or the same document. */
+/** A comment's place on a plugin reply block inside reply `blockId`. */
+export function onReplyBlock(blockId: string, tag: string, id: string, title: string): CommentOn {
+  return { kind: 'reply_block', blockId, tag, id, title }
+}
+
+/** Whether `a` and `b` are the same reply's block, reply block, or document. */
 export function sameOn(a: CommentOn, b: CommentOn): boolean {
   switch (a.kind) {
     case 'reply':
       return b.kind === 'reply' && a.blockId === b.blockId
+    case 'reply_block':
+      return b.kind === 'reply_block' && a.blockId === b.blockId && a.tag === b.tag && a.id === b.id && a.title === b.title
     case 'file':
       return b.kind === 'file' && a.device === b.device && a.path === b.path
     case 'attachment':
@@ -59,9 +67,12 @@ export function sameOn(a: CommentOn, b: CommentOn): boolean {
   }
 }
 
-/** The reply's block a comment stands on; null for a comment on a document. */
+/**
+ * The reply's text block a comment belongs to (directly on the reply or on a
+ * reply block inside it); null for a comment on a file or attachment.
+ */
 export function replyOf(on: CommentOn): string | null {
-  return on.kind === 'reply' ? on.blockId : null
+  return on.kind === 'reply' || on.kind === 'reply_block' ? on.blockId : null
 }
 
 /**
@@ -266,15 +277,18 @@ export function commentsMessage(comments: readonly ShownComment[]): { markdown: 
 }
 
 /**
- * The line that names the document `on` before the comments on it, the
- * page's twin of the backend's `CommentOn::heading`: a file as
- * `` `device:<id>/abs/path`: ``, a Windows path as `device:<id>/C:/Users/…`,
- * an attachment as `` `plan.md` (attachment a7): ``; null for a reply.
+ * The line that names the reply block or document `on` before the comments on
+ * it, the page's twin of the backend's `CommentOn::heading`: a reply block as
+ * `` `Weekly orders` (widget w1): ``, a file as `` `device:<id>/abs/path`: ``,
+ * a Windows path as `device:<id>/C:/Users/…`, an attachment as
+ * `` `plan.md` (attachment a7): ``; null for a reply.
  */
 export function documentHeading(on: CommentOn): string | null {
   switch (on.kind) {
     case 'reply':
       return null
+    case 'reply_block':
+      return `\`${on.title}\` (${on.tag} ${on.id}):`
     case 'file':
       return on.path.startsWith('/')
         ? `\`device:${on.device}${on.path}\`:`
@@ -294,29 +308,55 @@ function quoted(text: string): string {
   return lines.map((line) => (line === '' ? '>' : `> ${line}`)).join('\n')
 }
 
+/** A transcript block passed to `inReadingOrder`: an ID, or a block with its text for reply-block positions. */
+export type OrderedTranscriptBlock = string | { id: string; text?: string }
+
 /**
- * `comments` in the order the conversation reads: the replies' first, by the
- * place of their reply among `blockIds`, a comment whose reply the list does
- * not hold after them; then the documents', each document in the order its
- * first comment has among `comments`. On one reply or document, by where each
- * stands in its reading order, words and pictures together (`at`); a picture
- * comes before the words right after it.
+ * `comments` in the order the conversation reads: reply prose comments first,
+ * by the place of their reply among `blocks` (unloaded replies after them);
+ * then reply-block comments (such as widgets), by their reply's place and then
+ * by the block's position in that reply's text (falling back to first-comment
+ * order when the reply's text is absent); then document comments, each
+ * document in the order its first comment has among `comments`. On one reply,
+ * block, or document, by where each stands in its reading order, words and
+ * pictures together (`at`); a picture comes before the words right after it.
  */
-export function inReadingOrder<T extends CommentAnchor>(comments: readonly T[], blockIds: readonly string[]): T[] {
-  const place = new Map(blockIds.map((id, index) => [id, index]))
+export function inReadingOrder<T extends CommentAnchor>(comments: readonly T[], blocks: readonly OrderedTranscriptBlock[]): T[] {
+  const place = new Map<string, number>()
+  const textByBlock = new Map<string, string>()
+  blocks.forEach((entry, index) => {
+    const id = typeof entry === 'string' ? entry : entry.id
+    place.set(id, index)
+    if (typeof entry !== 'string' && typeof entry.text === 'string')
+      textByBlock.set(id, entry.text)
+  })
+  const replyBlocks: CommentOn[] = []
   const documents: CommentOn[] = []
-  const rank = (comment: T): number => {
-    const reply = replyOf(comment.on)
-    if (reply !== null)
-      return place.get(reply) ?? blockIds.length
+  const key = (comment: T): [number, number, number, number] => {
+    if (comment.on.kind === 'reply')
+      return [0, place.get(comment.on.blockId) ?? blocks.length, 0, 0]
+    if (comment.on.kind === 'reply_block') {
+      let seen = replyBlocks.findIndex((on) => sameOn(on, comment.on))
+      if (seen < 0)
+        seen = replyBlocks.push(comment.on) - 1
+      const text = textByBlock.get(comment.on.blockId)
+      const offset = text !== undefined ? replyBlockOffset(text, comment.on.tag, comment.on.id) : null
+      return [1, place.get(comment.on.blockId) ?? blocks.length, offset ?? Number.MAX_SAFE_INTEGER, seen]
+    }
     let at = documents.findIndex((on) => sameOn(on, comment.on))
     if (at < 0)
       at = documents.push(comment.on) - 1
-    return blockIds.length + 1 + at
+    return [2, at, 0, 0]
   }
   const words = (comment: T) => (comment.picture ? 0 : 1)
   return comments
-    .map((comment) => ({ comment, rank: rank(comment) }))
-    .sort((a, b) => a.rank - b.rank || a.comment.at - b.comment.at || words(a.comment) - words(b.comment))
+    .map((comment) => ({ comment, key: key(comment) }))
+    .sort((a, b) =>
+      a.key[0] - b.key[0]
+      || a.key[1] - b.key[1]
+      || a.key[2] - b.key[2]
+      || a.key[3] - b.key[3]
+      || a.comment.at - b.comment.at
+      || words(a.comment) - words(b.comment))
     .map(({ comment }) => comment)
 }

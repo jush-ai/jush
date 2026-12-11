@@ -3871,6 +3871,16 @@ onBeforeUnmount(() => {
           <GalleryComments seed="document-sent" />
         </div>
       </GallerySection>
+      <GallerySection title="Comments on a Widget" note="Text inside a widget takes comments as a reply does: select words inside the widget frame, write a comment in the same field and press Return. Inside the widget only the yellow highlight is painted, while the standard comment box stands directly beneath the widget card, outside its frame. A comment on the reply and one on Orders per week wait together in the composer's pill.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryComments seed="widget-waiting" />
+        </div>
+      </GallerySection>
+      <GallerySection title="Sent Comments on a Widget" note="The two comments sent with a message: the bubble shows the reply's comment first, then the widget's title with a block icon over the comments on it, clicking which scrolls back to that reply block; the model reads a line naming the widget, as `Orders per week` (widget w1):, before them. Inside the widget the highlight stays, dimmer, and the sent box stays beneath the card.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryComments seed="widget-sent" />
+        </div>
+      </GallerySection>
       <GallerySection title="Ask" note="A side question on a reply's words, live from scratch: select words of the reply, write a question in the field under them and choose Ask. The words turn purple with a purple underline, and a card opens under the line they end on, on the page's background, its border the line color: a purple question mark, the title in secondary text, Ask until the small model's title arrives, and two ghost icon buttons, ↗ Open Full Conversation and a chevron that folds it; then the question in bold and one status line while the answer is made, the step it runs, and the short answer. The conversation's own agent never learns of it. The answers are scripted.">
         <div class="h-[40rem] overflow-hidden rounded-xl border border-line">
           <GalleryAsks seed="live" />

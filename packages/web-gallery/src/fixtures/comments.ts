@@ -42,3 +42,36 @@ export const TWO_COMMENTS = [
   { quote: 'Upload in chunks of 4 MB.', text: '4 MB feels large on 2G. Can we start smaller and grow?' },
   { quote: 'the same 30-second timeout', text: 'Should uploads get their own, longer timeout?' },
 ] as const
+
+/** The reply the Widget Comments specimens comment on. */
+export const WIDGET_COMMENTED_REPLY = `Orders rose through Q3, led by returning buyers across every week of the quarter:
+
+<widget id="w1" />
+
+The weekly pace finished 44% ahead of last year in September.`
+
+/** A question and reply holding widget `w1` for the widget comment specimens. */
+export function widgetCommentedConversation(): Block[] {
+  return inRequests([
+    {
+      type: 'user', id: 'comments-widget-question', turnId: 'comments-widget-turn', createdAt: minutesAgo(14), model: demoModel,
+      content: [{ type: 'text', text: 'How did weekly orders trend in Q3 compared to last year?' }],
+      preamble: null,
+    },
+    { type: 'text', id: COMMENTED_REPLY_ID, createdAt: minutesAgo(13), endedAt: minutesAgo(13), model: demoModel, text: WIDGET_COMMENTED_REPLY },
+  ])
+}
+
+/** Seed comments for the widget specimens: one on the reply prose and one on widget `w1`. */
+export const WIDGET_SEED_COMMENTS = {
+  reply: { quote: 'returning buyers', text: 'Break out new vs. returning by month.' },
+  widget: {
+    tag: 'widget',
+    id: 'w1',
+    title: 'Orders per week',
+    start: 13,
+    end: 19,
+    quote: '12,480',
+    text: 'Is 12,480 net of refunds and cancellations?',
+  },
+} as const

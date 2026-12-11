@@ -135,7 +135,7 @@ function send(way: SendWay) {
 
 /** The comments waiting in the draft, in the order the conversation reads them, as the pill lists them. */
 const waitingComments = computed(() =>
-  inReadingOrder(props.conversation.comments, latestBlocks(props.conversation.history).map((block) => block.id)),
+  inReadingOrder(props.conversation.comments, latestBlocks(props.conversation.history)),
 )
 
 /**
@@ -149,7 +149,7 @@ const sentEdit = computed(() => {
 /** The comments the pill steps through: the shown edit's, else the draft's, in reading order. */
 const carriedComments = keptComputed(() => {
   if (sentEdit.value) {
-    return inReadingOrder(editComments(sentEdit.value), latestBlocks(props.conversation.history).map((block) => block.id))
+    return inReadingOrder(editComments(sentEdit.value), latestBlocks(props.conversation.history))
   }
   return props.conversation.messageEdit?.kind === 'saved' ? [] : waitingComments.value
 })

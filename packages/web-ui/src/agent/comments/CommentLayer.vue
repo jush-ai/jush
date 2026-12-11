@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { keptComputed } from '../../infra/keep-same'
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, effectScope, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { MessageCircleQuestionMark, MessageSquarePlus } from '@lucide/vue'
 import type { CommentOn, MediaSource } from '@jush-ai/protocol'
+import type { ReplyBlockCommenting, ReplyBlockMark } from '../../plugins/page'
+import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE } from '../../markdown/reply-block'
+import { useCopy } from '../../composables/useCopy'
 import { usePhone } from '../../ui/phone'
 import { selectedText, type ContextMenuEntry, type ResolvedSelection, type SelectionFieldActions } from '../../ui/context-menu'
-import { chooseWay, openPictureField } from './selection-field'
+import { chooseWay, openPictureField, reportBlockPress, reportBlockSelection } from './selection-field'
 import { t } from '../locales/text'
 import { reportError } from '../../infra/errors'
 import { anchorNear, anchorOf, pictureAnchor, pictureOf, pictureQuote, rangeOf, type TextAnchor } from './anchors'
 import { pictureSource, useKeepPicture } from './pictures'
-import { onReply, type CommentedText, type DraftMessage, type MarkedComment, type ReplyCommenting, type ShownComment, type WaitingComment } from './comments'
+import { onReply, onReplyBlock, type CommentedText, type DraftMessage, type MarkedComment, type ReplyCommenting, type ShownComment, type WaitingComment } from './comments'
 import { publishMarks, type MarkKind } from './highlights'
 import { aroundPlaces, clearPlaces, createPlace, placeRemarks, PLACE_ATTRIBUTE, type Remark } from './lines'
 import CommentItem from './CommentItem.vue'
@@ -19,11 +22,15 @@ import { cardContent, pageToRead, readKey, unanswered, type ReplyAsking } from '
 import { useComposerFocus } from '../composer-focus'
 
 /**
- * The comments and side questions on rendered text: a transcript's replies,
- * or a Markdown document's preview.
+ * The comments and side questions on rendered text: a transcript's replies
+ * (including plugin reply blocks such as widgets), or a Markdown document's
+ * preview.
  *
  * - A comment's words are tinted and underlined yellow, a sent one dimmer, and
  *   its box stands under the line they end on, its text always shown.
+ * - A comment on a reply block paints its yellow highlight inside the block's
+ *   frame through `blockCommenting` and stacks its standard box outside,
+ *   directly beneath the block card.
  * - A side question's words are purple, and its card stands under their line,
  *   open or folded to its header.
  * - A comment or a side question on a picture outlines the picture in its
@@ -35,7 +42,7 @@ import { useComposerFocus } from '../composer-focus'
  * draws as it scrolls, and a row it does not draw shows none.
  *
  * A phone takes no remark on a selection or a picture: it shows the ones made
- * elsewhere.
+ * elsewhere, including highlights inside reply blocks.
  */
 const props = defineProps<{
   /** The element the text stands in, which this layer covers: the list's rows, or a document's page. */
@@ -58,21 +65,51 @@ const props = defineProps<{
    * and what follows moves (`useBlockVirtualizer`).
    */
   holdForReader?: (element: Element, lineBottom: number) => void
+  /** The pending reply-block comment reveal waiting to scroll inside its block. */
+  revealedBlockComment?: { id: string; blockId: string; tag: string; replyBlockId: string; seq: number } | null
+}>()
+
+const emit = defineEmits<{
+  /** A reply block handled reveal `seq`; the host clears it so it never replays. */
+  consumeReveal: [seq: number]
 }>()
 
 const phone = usePhone()
 const composer = useComposerFocus()
 
 /** Each comment's box shows its message: a sent one's content, a waiting one's text and files. */
-const marked = keptComputed<MarkedComment[]>(() => [
-  ...props.sent.filter((comment) => props.draws(comment.on)).map((comment) => ({ ...comment, sent: true })),
-  ...props.commenting.waiting.filter((comment) => props.draws(comment.on)).map(({ content, ...comment }) => ({
-    ...comment,
-    sent: false,
-    markdown: content.text,
-    attachments: props.commenting.files.capsules(content.fileIds),
-  })),
-])
+const marked = keptComputed<MarkedComment[]>(() => {
+  const items: MarkedComment[] = [
+    ...props.sent.filter((comment) => props.draws(comment.on)).map((comment) => ({ ...comment, sent: true })),
+    ...props.commenting.waiting.filter((comment) => props.draws(comment.on)).map(({ content, ...comment }) => ({
+      ...comment,
+      sent: false,
+      markdown: content.text,
+      attachments: props.commenting.files.capsules(content.fileIds),
+    })),
+  ]
+  // Keep comments stacked under the same reply block in reading order so the
+  // boxes match the order the composer's pill steps through them.
+  const ordered: MarkedComment[] = []
+  const byBlock = new Map<string, MarkedComment[]>()
+  for (const item of items) {
+    if (item.on.kind !== 'reply_block') {
+      ordered.push(item)
+      continue
+    }
+    const key = `${item.on.blockId}:${item.on.tag}:${item.on.id}`
+    const group = byBlock.get(key)
+    if (group)
+      group.push(item)
+    else
+      byBlock.set(key, [item])
+  }
+  for (const group of byBlock.values()) {
+    group.sort((a, b) => a.at - b.at || (a.sent === b.sent ? 0 : a.sent ? -1 : 1))
+    ordered.push(...group)
+  }
+  return ordered
+})
 
 /**
  * What a comment or a side question stands on: words, or a picture by
@@ -93,6 +130,14 @@ function liveRange(item: Placed): Range | null {
   const at = props.textOf(item.on)
   if (!at)
     return null
+  if (item.on.kind === 'reply_block') {
+    const block = at.querySelector(`[${REPLY_BLOCK_ATTRIBUTE}="${CSS.escape(item.on.tag)}"][${REPLY_BLOCK_ID_ATTRIBUTE}="${CSS.escape(item.on.id)}"]`)
+    if (!block)
+      return null
+    const range = document.createRange()
+    range.selectNode(block)
+    return range
+  }
   if (!item.picture)
     return rangeOf(at, item)
   const image = pictureOf(at, item, item.quote)
@@ -105,13 +150,15 @@ function liveRange(item: Placed): Range | null {
 
 /**
  * `item`'s live range while the text still holds what it quotes: its words, read
- * as the page reads a selection's (`selectedText`), or its picture, which
- * `liveRange` checks. Words that no longer stand at their offsets, as in a
- * document changed above them, are found again where the text holds them
- * nearest (`anchorNear`).
+ * as the page reads a selection's (`selectedText`), or its picture or reply
+ * block, which `liveRange` checks. Words that no longer stand at their offsets,
+ * as in a document changed above them, are found again where the text holds
+ * them nearest (`anchorNear`).
  */
 function heldRange(item: Placed): Range | null {
   const range = liveRange(item)
+  if (item.on.kind === 'reply_block')
+    return range
   if (range && (item.picture || selectedText(range) === item.quote))
     return range
   const at = item.picture ? null : props.textOf(item.on)
@@ -264,7 +311,95 @@ function selectionField(text: CommentedText, selected: ResolvedSelection, stream
   return fieldActions(text.on, { ...anchor, at: anchor.start }, selected.text, streaming)
 }
 
-defineExpose({ selectionTools, selectionField, pictureTools })
+let quotedToCopy: string | undefined
+const { copy: copyQuoted } = useCopy(() => quotedToCopy)
+
+const blockScope = effectScope()
+const blockBridges = new Map<string, { source: symbol; commenting: ReplyBlockCommenting; streaming: () => boolean }>()
+
+/**
+ * Returns the cached commenting bridge for the `index`-th reply block
+ * `(blockId, tag, id)` in this layer, creating it once inside `blockScope` so
+ * re-renders never churn props or leak computed watchers. Always returned on a
+ * phone too so existing comments still paint their marks inside the block,
+ * while ignoring new selections there.
+ */
+function blockCommenting(
+  blockId: string,
+  tag: string,
+  id: string,
+  index: number,
+  streaming: () => boolean,
+): ReplyBlockCommenting {
+  const key = `${blockId}:${tag}:${id}:${index}`
+  const existing = blockBridges.get(key)
+  if (existing) {
+    existing.streaming = streaming
+    return existing.commenting
+  }
+  const source = Symbol(key)
+  const entry = { source, streaming, commenting: null as unknown as ReplyBlockCommenting }
+  blockScope.run(() => {
+    const marks = computed<readonly ReplyBlockMark[]>(() =>
+      marked.value
+        .filter((comment) =>
+          comment.on.kind === 'reply_block'
+          && comment.on.blockId === blockId
+          && comment.on.tag === tag
+          && comment.on.id === id)
+        .map((comment) => ({
+          id: comment.id,
+          start: comment.start,
+          end: comment.end,
+          quote: comment.quote,
+          sent: comment.sent,
+        })),
+    )
+    const revealed = computed(() => {
+      const target = props.revealedBlockComment
+      if (!target || target.blockId !== blockId || target.tag !== tag || target.replyBlockId !== id)
+        return null
+      return { id: target.id, seq: target.seq }
+    })
+    entry.commenting = {
+      marks,
+      revealed,
+      consumeReveal: (seq) => emit('consumeReveal', seq),
+      pointer: (down) => {
+        if (!phone.value)
+          reportBlockPress(source, down)
+      },
+      select: (selection) => {
+        if (!selection || phone.value) {
+          reportBlockSelection(source, null)
+          return
+        }
+        const on = onReplyBlock(blockId, tag, id, selection.title)
+        const base = fieldActions(on, { start: selection.start, end: selection.end, at: selection.start }, selection.quote, () => entry.streaming())
+        reportBlockSelection(source, {
+          source,
+          start: selection.start,
+          end: selection.end,
+          rect: selection.rect,
+          element: selection.element,
+          pressing: selection.pressing,
+          clear: selection.clear,
+          actions: {
+            ...base,
+            copy: () => {
+              quotedToCopy = selection.quote
+              void copyQuoted()
+            },
+          },
+        })
+      },
+    }
+  })
+  blockBridges.set(key, entry)
+  return entry.commenting
+}
+
+defineExpose({ selectionTools, selectionField, pictureTools, blockCommenting })
 
 /** The message of the waiting comment `id`, which its Edit opens; none for a sent one. */
 /** Whether the comment `id` is one an open edit holds and can take out. */
@@ -390,6 +525,10 @@ function measure(): void {
     nextOutlines.push({ key, kind, top: rect.top - base.top, left: rect.left - base.left, width: rect.width, height: rect.height })
   }
   for (const comment of marked.value) {
+    // Reply blocks paint their own highlights inside their frame; only their
+    // boxes stand in the host reply under the block.
+    if (comment.on.kind === 'reply_block')
+      continue
     // A block that no longer holds the text or the picture it quotes shows no
     // mark, and no box.
     const range = heldRange(comment)
@@ -490,6 +629,10 @@ watch([marked, questions], schedule)
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(frame)
+  blockScope.stop()
+  for (const entry of blockBridges.values())
+    reportBlockSelection(entry.source, null)
+  blockBridges.clear()
   publishMarks(owner, null)
   for (const place of places.values())
     place.remove()

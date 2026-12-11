@@ -19,13 +19,16 @@
  * - `picture()` asks the page for a PNG of what the frame shows now, which
  *   the page draws itself (`crates/plugin-widget/plugin/src/bootstrap.js`):
  *   the frame's parent cannot read an opaque origin.
+ * - When `comments` is passed, it forwards text selections and pointer presses
+ *   from an interacted frame to the shell and sends comment marks and reveal
+ *   requests back into the frame for inline yellow highlights.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { HTML_SANDBOX, IndeterminateSpinner, usePage } from '@jush-ai/plugin-sdk'
+import { HTML_SANDBOX, IndeterminateSpinner, usePage, type ReplyBlockCommenting } from '@jush-ai/plugin-sdk'
 import { useLook } from './look'
 import { t } from './locales/text'
 
-const props = defineProps<{ id: string, title: string }>()
+const props = defineProps<{ id: string, title: string, comments?: ReplyBlockCommenting }>()
 const emit = defineEmits<{ height: [height: number, viewport: { width: number, height: number }], unavailable: [] }>()
 const page = usePage()
 
@@ -59,15 +62,70 @@ function dropAsked(): void {
 /** Whether loading has taken long enough to show the spinner. */
 const slow = ref(false)
 let slowTimer: ReturnType<typeof setTimeout> | undefined
+/** Whether this frame currently owns an active selection reported to the shell. */
+let ownsSelection = false
+/** Whether a primary pointer press from this frame is currently down. */
+let pressingFrame = false
+
+function clearOwnedSelection(): void {
+  if (ownsSelection) {
+    ownsSelection = false
+    props.comments?.select(null)
+  }
+  if (pressingFrame) {
+    pressingFrame = false
+    props.comments?.pointer(false)
+  }
+}
+
 watch(() => [props.id, look.value] as const, () => {
-  // The page drawn again answers no picture the last one was asked for.
+  // The page drawn again answers no picture the last one was asked for, nor
+  // keeps a selection from before the reload.
   dropAsked()
+  clearOwnedSelection()
   loaded.value = false
   slow.value = false
   clearTimeout(slowTimer)
   slowTimer = setTimeout(() => { slow.value = true }, SPINNER_AFTER_MS)
 }, { immediate: true })
 
+/** Sends the widget's comment marks to the frame so it paints its highlights. */
+function postMarks(): void {
+  const target = frame.value?.contentWindow
+  if (!target || !loaded.value)
+    return
+  const marks = props.comments?.marks.value ?? []
+  target.postMessage({ widget: 'marks', marks: marks.map((mark) => ({ ...mark })) }, '*')
+}
+
+/** Sends a pending reveal to the frame once loaded, and consumes it so it never replays. */
+function flushReveal(): void {
+  const revealed = props.comments?.revealed.value
+  const target = frame.value?.contentWindow
+  if (!revealed || !target || !loaded.value)
+    return
+  target.postMessage({ widget: 'reveal', id: revealed.id }, '*')
+  props.comments?.consumeReveal(revealed.seq)
+}
+
+function onLoad(): void {
+  loaded.value = true
+  postMarks()
+  flushReveal()
+}
+
+watch(() => props.comments?.marks.value, () => postMarks(), { deep: true })
+watch([loaded, () => props.comments?.revealed.value], () => flushReveal(), { immediate: true })
+
+/**
+ * Whether the user is genuinely interacting with this frame, preventing a
+ * background or untrusted sandboxed widget from forging pointer or selection
+ * events to disrupt host selections or steal focus.
+ */
+function interacted(): boolean {
+  const iframe = frame.value
+  return !!iframe && (document.activeElement === iframe || iframe.matches(':hover'))
+}
 
 /** A PNG of what the frame shows now, as its page draws it. */
 function picture(): Promise<Blob> {
@@ -108,12 +166,72 @@ function onMessage(event: MessageEvent): void {
     && typeof event.data.viewport === 'number'
   )
     emit('height', event.data.height, { width: event.data.width, height: event.data.viewport })
+  else if (event.data?.widget === 'pointer' && typeof event.data.down === 'boolean' && props.comments) {
+    if (event.data.down) {
+      if (!interacted())
+        return
+      pressingFrame = true
+      props.comments.pointer(true)
+    } else if (pressingFrame) {
+      pressingFrame = false
+      props.comments.pointer(false)
+    }
+  } else if (event.data?.widget === 'selection' && props.comments) {
+    const sel = event.data.selection
+    if (sel === null) {
+      if (ownsSelection) {
+        ownsSelection = false
+        props.comments.select(null)
+      }
+      return
+    }
+    if (!ownsSelection && !pressingFrame && !interacted())
+      return
+    const rect = sel?.rect
+    const iframe = frame.value
+    if (
+      !iframe
+      || typeof sel?.start !== 'number'
+      || typeof sel?.end !== 'number'
+      || sel.end <= sel.start
+      || typeof sel?.quote !== 'string'
+      || sel.quote.length === 0
+      || typeof rect?.left !== 'number'
+      || typeof rect?.top !== 'number'
+      || typeof rect?.width !== 'number'
+      || typeof rect?.height !== 'number'
+    )
+      return
+    const local = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    ownsSelection = true
+    props.comments.select({
+      start: sel.start,
+      end: sel.end,
+      quote: sel.quote,
+      title: props.title,
+      element: iframe,
+      pressing: event.data.pressing === true,
+      clear: () => {
+        ownsSelection = false
+        frame.value?.contentWindow?.postMessage({ widget: 'clearSelection' }, '*')
+      },
+      rect: () => {
+        const box = iframe.getBoundingClientRect()
+        const left = box.left + Math.max(0, Math.min(box.width, local.left))
+        const right = box.left + Math.max(0, Math.min(box.width, local.left + local.width))
+        const top = box.top + Math.max(0, Math.min(box.height, local.top))
+        const bottom = box.top + Math.max(0, Math.min(box.height, local.top + local.height))
+        return new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top))
+      },
+    })
+  }
 }
 onMounted(() => addEventListener('message', onMessage))
 onBeforeUnmount(() => {
   clearTimeout(slowTimer)
   removeEventListener('message', onMessage)
   dropAsked()
+  clearOwnedSelection()
 })
 </script>
 
@@ -127,7 +245,7 @@ onBeforeUnmount(() => {
     :title="title"
     class="block size-full border-0 bg-transparent transition-opacity duration-200"
     :class="loaded ? 'opacity-100' : 'opacity-0'"
-    @load="loaded = true"
+    @load="onLoad"
   />
   <div
     class="pointer-events-none absolute inset-0 flex items-center justify-center text-fg-muted transition-opacity duration-200"

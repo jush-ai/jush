@@ -605,14 +605,69 @@ export interface PluginSettingsSection {
 }
 
 /**
+ * A comment mark a reply block paints on its own rendered text: offsets in
+ * its text, its quote for fallback re-anchoring when dynamic content moves,
+ * and whether the comment has already been sent.
+ */
+export interface ReplyBlockMark {
+  id: string
+  start: number
+  end: number
+  quote: string
+  sent: boolean
+}
+
+/**
+ * A text selection reported by a reply block (for example from a sandboxed
+ * frame whose selection the host document cannot read directly).
+ */
+export interface ReplyBlockSelection {
+  /** Character offsets in the block's rendered text (`end > start`). */
+  start: number
+  end: number
+  /** The selected text as the user reads it. */
+  quote: string
+  /** The block's title now, naming the block in the sent comment. */
+  title: string
+  /** Bounding box of the selection in host viewport coordinates. */
+  rect: () => DOMRect
+  /** Host element anchoring the floating comment field for updates. */
+  element: Element
+  /** Whether a pointer button is currently dragging the selection. */
+  pressing: boolean
+  /** Clears the selection inside the block. */
+  clear: () => void
+}
+
+/**
+ * Commenting bridge handed by the shell to a reply block's component while the
+ * transcript takes comments: the shell owns the comment field and the boxes
+ * under the block, and the block bridges only its selection and inline marks.
+ */
+export interface ReplyBlockCommenting {
+  /** Waiting and sent comments standing on this reply block, in order. */
+  readonly marks: ComputedRef<readonly ReplyBlockMark[]>
+  /** The pending comment reveal for this reply block, cleared once consumed. */
+  readonly revealed: ComputedRef<{ id: string; seq: number } | null>
+  /** Marks reveal `seq` as handled so it does not replay on later updates or reloads. */
+  consumeReveal: (seq: number) => void
+  /** Reports the block's active text selection, or null when collapsed/cleared. */
+  select: (selection: ReplyBlockSelection | null) => void
+  /** Tells the shell whether a primary pointer press inside the block is down. */
+  pointer: (down: boolean) => void
+}
+
+/**
  * A block a page draws in a reply: the reply's line `<tag id="w1" />`
  * (`markdown/reply-block.ts`) is the place of `component`, with the page's
  * context, and the props `id`, the line's id, and `facts`, what its plugin
  * answered for the block and the transcript brought with the reply, null for
  * a block the user does not have or whose facts did not come; `share`,
  * which opens the share dialog for the block alone under a title, absent
- * where the page cannot share, as on a share; and `whole`, true where the
- * block is drawn alone filling its box, as a reply block's share shows it.
+ * where the page cannot share, as on a share; `comments`, the commenting
+ * bridge while the transcript takes comments and the block is not drawn
+ * whole; and `whole`, true where the block is drawn alone filling its box,
+ * as a reply block's share shows it.
  */
 export interface ReplyBlock {
   /** A lowercase word that no HTML element and no other page's block has, such as `widget`. */

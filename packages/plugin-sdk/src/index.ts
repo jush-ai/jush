@@ -70,6 +70,9 @@ export {
   type PluginPage,
   type PluginSettingsSection,
   type PluginState,
+  type ReplyBlockCommenting,
+  type ReplyBlockMark,
+  type ReplyBlockSelection,
 } from '@jush-ai/web-ui/plugins/page'
 export type { IntentName, IntentPayloads, IntentRequest } from '@jush-ai/web-ui/plugins/intents'
 // Where a pinned tab is, as the page's address holds it.
