@@ -47,7 +47,7 @@ use async_stream::stream;
 use jush_provider_common::credentials::{AuthFailure, AuthReason};
 use jush_provider_common::{
     Ahead, CallEvent, CallOutcome, EarlyEnd, ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun,
-    ProviderRuntime, RequestLimits, MediaKinds, offers, quota::Observation,
+    ProviderRuntime, RequestLimits, MediaKinds, Searches, offers, quota::Observation,
 };
 use jush_shared_types::Model;
 use futures_util::StreamExt as _;
@@ -138,6 +138,10 @@ impl ProviderRuntime for ClaudeCodeRuntime {
 
     fn prepares_ahead(&self) -> bool {
         true
+    }
+
+    fn effective_searches(&self, request: &InferenceRequest) -> Searches {
+        self.shared.searches.with_web(request.web_search)
     }
 
     /// Prepares the process of the next request, `request` but for its input,

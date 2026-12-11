@@ -18,7 +18,7 @@ use jush_backend_database::control::ControlService;
 use jush_backend_database::usage::{ApiPrice, ObservedWindow, UsageRow, merge_windows};
 use jush_provider_common::{
     Ahead, CallEvent, CallOutcome, ErrorCode, InferenceRequest, ProviderEvent, ProviderRun,
-    PromptCache, ProviderRuntime, RequestLimits, RequestPurpose, VendorCall,
+    PromptCache, ProviderRuntime, RequestLimits, RequestPurpose, Searches, VendorCall,
 };
 use jush_shared_types::{Clock, Model, ModelCost, QuotaWindow, Timestamp, TokenUsage};
 use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId, UserId};
@@ -56,11 +56,11 @@ pub type RetireModel = Rc<dyn Fn(String, Option<String>) -> LocalBoxFuture<'stat
 
 /// The hashes of the system prompt and of the tool definitions `request`
 /// sends; none for a request outside a session (`crates/backend-database/src/usage.rs`).
-fn prompt_hashes(request: &InferenceRequest) -> (Option<String>, Option<String>) {
+fn prompt_hashes(request: &InferenceRequest, searches: Searches) -> (Option<String>, Option<String>) {
     if request.agent.is_none() {
         return (None, None);
     }
-    let (system, tools) = request.prompt_hashes();
+    let (system, tools) = request.prompt_hashes(searches);
     (Some(system), Some(tools))
 }
 
@@ -160,13 +160,18 @@ struct Calls {
 }
 
 impl Calls {
-    fn new(ledger: Rc<Ledger>, request: &InferenceRequest, span: tracing::Span) -> Self {
+    fn new(
+        ledger: Rc<Ledger>,
+        request: &InferenceRequest,
+        searches: Searches,
+        span: tracing::Span,
+    ) -> Self {
         let open = Some(ledger.clock.now());
-        let (system_hash, tools_hash) = prompt_hashes(request);
+        let (system_hash, tools_hash) = prompt_hashes(request, searches);
         Self {
             system_hash,
             tools_hash,
-            new_prompt: matches!(request.prompt_cache, PromptCache::Session { answered_items: 0 }),
+            new_prompt: matches!(request.prompt_cache, PromptCache::Session { answered_items: 0, .. }),
             agent: request.agent,
             turn: request.purpose.belongs_to_turn().then(|| request.turn_id.clone()),
             purpose: request.purpose,
@@ -401,7 +406,8 @@ impl ProviderRuntime for MeteredRuntime {
             span.record("account", account.as_str());
         }
         let cancel = request.cancel.clone();
-        let mut calls = Calls::new(self.ledger.clone(), &request, span.clone());
+        let searches = self.inner.effective_searches(&request);
+        let mut calls = Calls::new(self.ledger.clone(), &request, searches, span.clone());
         let mut events = span.in_scope(|| self.inner.run(request));
         let run = async_stream::stream! {
             while let Some(event) = events.next().await {
@@ -458,5 +464,9 @@ impl ProviderRuntime for MeteredRuntime {
 
     fn request_limits(&self, model: &Model) -> RequestLimits {
         self.inner.request_limits(model)
+    }
+
+    fn effective_searches(&self, request: &InferenceRequest) -> Searches {
+        self.inner.effective_searches(request)
     }
 }

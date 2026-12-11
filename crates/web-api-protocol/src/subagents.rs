@@ -76,6 +76,9 @@ pub struct SubagentProfile {
     pub instructions: Option<String>,
     /// Whether the profile's children may spawn children of their own.
     pub can_spawn: bool,
+    /// Whether the profile's children may use vendor-hosted web search while
+    /// their provider entry enables it.
+    pub web_search: bool,
     /// Whether agents may use the profile.
     pub enabled: bool,
 }
@@ -139,6 +142,13 @@ pub struct NewProfile {
     pub instructions: Option<String>,
     #[garde(skip)]
     pub can_spawn: bool,
+    #[serde(default = "default_true")]
+    #[garde(skip)]
+    pub web_search: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `PATCH /subagents/profiles/:id`: the fields it names change, and the
@@ -197,6 +207,14 @@ pub struct ProfilePatch {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub can_spawn: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub web_search: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

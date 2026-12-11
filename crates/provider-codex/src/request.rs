@@ -20,19 +20,74 @@ use jush_shared_types::is_blank;
 use serde::Serialize;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use crate::{SIGNATURE_TAG, auth::Credentials};
+use crate::{SIGNATURE_TAG, auth::Credentials, session::TURN_STATE_HEADER};
 
-/// A request's body, encoded once: over server-sent events as it is, and over a
-/// WebSocket as one `response.create` message with the same fields, in the same
-/// bytes.
-///
-/// So a request extends the previous one for the vendor's cache whichever way
-/// each went.
+/// One encoded `input` item, kept with its raw JSON and lightweight semantic
+/// shape so incremental WebSocket continuations can match previously sent and
+/// server-emitted items without re-parsing large user or tool-output payloads.
+#[derive(Debug, Clone)]
+pub(crate) struct EncodedItem {
+    pub(crate) raw_json: String,
+    pub(crate) semantic: SemanticItem,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SemanticItem {
+    SentOnly,
+    Reasoning {
+        id: Option<String>,
+        encrypted_content: Option<String>,
+    },
+    FunctionCall {
+        call_id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    AssistantText(String),
+    Recorded(serde_json::Value),
+}
+
+/// A request's body, encoded once: over server-sent events as it is, over a
+/// fresh WebSocket as one full `response.create` message with the same fields
+/// in the same bytes, and over a reused WebSocket as an incremental
+/// `response.create` message carrying only the suffix after
+/// `previous_response_id`.
 #[derive(Debug, Clone)]
 pub(crate) struct Encoded {
+    /// Serialized JSON object of every non-`input` field: serves as both the
+    /// exact wire prefix and the non-input equality signature for incremental
+    /// continuation checks.
+    pub(crate) meta_json: String,
+    pub(crate) items: Vec<EncodedItem>,
     pub(crate) http: Bytes,
     /// Present when the transport may use a WebSocket.
     pub(crate) websocket: Option<Utf8Bytes>,
+}
+
+impl Encoded {
+    /// Builds an incremental WebSocket `response.create` carrying
+    /// `previous_response_id` and only `self.items[from_index..]`.
+    pub(crate) fn websocket_incremental(
+        &self,
+        previous_response_id: &str,
+        from_index: usize,
+    ) -> Utf8Bytes {
+        let meta_fields = &self.meta_json[1..self.meta_json.len() - 1];
+        let prev_json = serde_json::to_string(previous_response_id)
+            .expect("a response id serializes as a JSON string");
+        let suffix = &self.items[from_index..];
+        let suffix_len: usize = suffix.iter().map(|item| item.raw_json.len() + 1).sum();
+        let mut message =
+            String::with_capacity(self.meta_json.len() + prev_json.len() + suffix_len + 64);
+        message.push_str("{\"type\":\"response.create\",");
+        message.push_str(meta_fields);
+        message.push_str(",\"previous_response_id\":");
+        message.push_str(&prev_json);
+        message.push_str(",\"input\":[");
+        append_items(&mut message, suffix);
+        message.push_str("]}");
+        Utf8Bytes::from(message)
+    }
 }
 
 /// The body of `request`, and its WebSocket message when `websocket`.
@@ -55,9 +110,9 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
     if !is_blank(&request.system_prompt) {
         input.insert(0, InputItem::developer(&request.system_prompt));
     }
-    let body = Body {
+    let items: Vec<EncodedItem> = input.into_iter().map(encode_item).collect();
+    let meta = BodyMeta {
         model: &request.model_id,
-        input,
         tools: request
             .tools
             .iter()
@@ -76,11 +131,84 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
         reasoning: responses_reasoning(request.thinking.as_ref(), SummaryOff::Auto),
         service_tier: request.service_tier_id.as_deref(),
     };
-    let http = json_body(&body);
-    let websocket = websocket.then(|| websocket_message(&http));
+    let meta_json = String::from_utf8(json_body(&meta)).expect("a JSON body is UTF-8");
+    let items_len: usize = items.iter().map(|item| item.raw_json.len() + 1).sum();
+    let mut http_text = String::with_capacity(meta_json.len() + items_len + 16);
+    http_text.push_str(&meta_json[..meta_json.len() - 1]);
+    http_text.push_str(",\"input\":[");
+    append_items(&mut http_text, &items);
+    http_text.push_str("]}");
+    let websocket = websocket.then(|| websocket_message(http_text.as_bytes()));
     Encoded {
-        http: Bytes::from(http),
+        meta_json,
+        items,
+        http: Bytes::from(http_text.into_bytes()),
         websocket,
+    }
+}
+
+fn append_items(out: &mut String, items: &[EncodedItem]) {
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&item.raw_json);
+    }
+}
+
+fn encode_item(item: InputItem<'_>) -> EncodedItem {
+    let raw_json = serde_json::to_string(&item).expect("an input item serializes to JSON");
+    let semantic = match item {
+        InputItem::Developer(_) | InputItem::User(_) | InputItem::FunctionCallOutput(_) => {
+            SemanticItem::SentOnly
+        }
+        InputItem::Reasoning(reasoning) => SemanticItem::Reasoning {
+            id: reasoning.id,
+            encrypted_content: reasoning.encrypted_content,
+        },
+        InputItem::FunctionCall(_) => parse_function_call(&raw_json),
+        InputItem::Assistant(_) => parse_assistant_text(&raw_json),
+        InputItem::Recorded(_) => serde_json::from_str(&raw_json)
+            .map(SemanticItem::Recorded)
+            .unwrap_or(SemanticItem::SentOnly),
+    };
+    EncodedItem { raw_json, semantic }
+}
+
+fn parse_function_call(raw_json: &str) -> SemanticItem {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return SemanticItem::SentOnly;
+    };
+    let (Some(call_id), Some(name), Some(arguments)) = (
+        value.get("call_id").and_then(serde_json::Value::as_str),
+        value.get("name").and_then(serde_json::Value::as_str),
+        value.get("arguments").and_then(serde_json::Value::as_str),
+    ) else {
+        return SemanticItem::SentOnly;
+    };
+    let parsed = serde_json::from_str(arguments)
+        .unwrap_or_else(|_| serde_json::Value::String(arguments.to_owned()));
+    SemanticItem::FunctionCall {
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments: parsed,
+    }
+}
+
+fn parse_assistant_text(raw_json: &str) -> SemanticItem {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return SemanticItem::SentOnly;
+    };
+    let text = value
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(|part| part.get("text"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    match text {
+        Some(text) => SemanticItem::AssistantText(text),
+        None => SemanticItem::SentOnly,
     }
 }
 
@@ -97,13 +225,12 @@ fn websocket_message(body: &[u8]) -> Utf8Bytes {
 }
 
 #[derive(Serialize)]
-struct Body<'a> {
+struct BodyMeta<'a> {
     model: &'a str,
-    input: Vec<InputItem<'a>>,
     tools: Vec<Tool<'a>>,
     tool_choice: &'static str,
     parallel_tool_calls: bool,
-    /// Stateless: every request carries its whole transcript.
+    /// Stateless: every full request carries its whole transcript.
     store: bool,
     stream: bool,
     include: &'static [&'static str],
@@ -151,16 +278,20 @@ pub(crate) fn account_headers(credentials: &Credentials, user_agent: &HeaderValu
     headers
 }
 
-/// The headers of an inference request: the account's, the Responses beta, and
-/// the session and request the backend reads the conversation from.
+/// The headers of an inference request: the account's, the Responses beta, the
+/// cache-routing session id, the node's own thread id, the request id, and the
+/// turn's sticky-routing token when captured.
 ///
-/// The backend derives the cache key from `session-id` and refuses one over 64
-/// characters, so the session id is clamped as the body's key is.
+/// The backend derives cache routing affinity from `session-id` and refuses
+/// values over 64 characters, so both `session-id` and `thread-id` are clamped
+/// as the body's cache key is.
 pub(crate) fn inference_headers(
     credentials: &Credentials,
     user_agent: &HeaderValue,
-    session_id: &str,
+    cache_session: &str,
+    thread_id: &str,
     request_id: &str,
+    turn_state: Option<&str>,
 ) -> HeaderMap {
     let mut headers = account_headers(credentials, user_agent);
     headers.insert(
@@ -171,12 +302,19 @@ pub(crate) fn inference_headers(
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     // An id that is not header text cannot name the session in a header; the
     // body's cache key still does.
-    if let Ok(session) = HeaderValue::from_str(&prompt_cache_key(session_id)) {
-        headers.insert("session-id", session.clone());
-        headers.insert("thread-id", session);
+    if let Ok(session) = HeaderValue::from_str(&prompt_cache_key(cache_session)) {
+        headers.insert("session-id", session);
+    }
+    if let Ok(thread) = HeaderValue::from_str(&prompt_cache_key(thread_id)) {
+        headers.insert("thread-id", thread);
     }
     if let Ok(request) = HeaderValue::from_str(request_id) {
         headers.insert("x-client-request-id", request);
+    }
+    if let Some(turn_state) = turn_state
+        && let Ok(value) = HeaderValue::from_str(turn_state)
+    {
+        headers.insert(TURN_STATE_HEADER, value);
     }
     headers
 }

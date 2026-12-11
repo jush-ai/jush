@@ -30,7 +30,7 @@ use std::future::Future;
 use jush_agent_tools::ContextAnswer;
 use jush_device_interface::project;
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_device_paths::DevicePaths;
+use jush_device_paths::{DevicePaths, relative_slash};
 use jush_shared_types::InstructionEntry;
 
 /// The names read in each directory, the first that is a file taken.
@@ -180,30 +180,55 @@ where
 /// The block for `personal`, `files` and the chosen `workflow`, which
 /// joins it as an element of its own after the project's files; none when
 /// there is nothing.
-pub fn render(personal: &str, files: &[ProjectFile], workflow: Option<&WorkflowText>) -> Option<ContextAnswer> {
+///
+/// Project files inside `cwd` render their XML `path` attribute relative to
+/// `cwd` with `/` separators so identical instruction files across worktrees
+/// or operating systems keep the same prompt prefix, while each
+/// [`InstructionEntry::File`] retains the full device path for UI display.
+pub fn render(
+    personal: &str,
+    files: &[ProjectFile],
+    workflow: Option<&WorkflowText>,
+    cwd: Option<&str>,
+) -> Option<ContextAnswer> {
     if personal.is_empty() && files.is_empty() && workflow.is_none() {
         return None;
     }
     let mut text = String::from(PREAMBLE);
     let mut instructions = Vec::new();
-    let personal = (!personal.is_empty()).then(|| (InstructionEntry::Personal, personal));
-    let files = files.iter().map(|file| {
-        let entry = InstructionEntry::File {
+    if !personal.is_empty() {
+        let entry = InstructionEntry::Personal;
+        text.push_str("\n\n");
+        text.push_str(&entry.section(personal));
+        instructions.push(entry);
+    }
+    for file in files {
+        let stored = InstructionEntry::File {
             path: file.path.clone(),
         };
-        (entry, file.text.as_str())
-    });
-    let workflow = workflow.map(|workflow| {
+        let rendered = InstructionEntry::File {
+            path: display_path(&file.path, cwd),
+        };
+        text.push_str("\n\n");
+        text.push_str(&rendered.section(&file.text));
+        instructions.push(stored);
+    }
+    if let Some(workflow) = workflow {
         let entry = InstructionEntry::Workflow {
             name: workflow.name.clone(),
             path: workflow.path.clone(),
         };
-        (entry, workflow.text.as_str())
-    });
-    for (entry, body) in personal.into_iter().chain(files).chain(workflow) {
         text.push_str("\n\n");
-        text.push_str(&entry.section(body));
+        text.push_str(&entry.section(&workflow.text));
         instructions.push(entry);
     }
     Some(ContextAnswer { text, instructions })
+}
+
+/// Returns `path` relative to `cwd` (with `/` separators) when `path` lies
+/// strictly inside `cwd`, or `path` unchanged otherwise.
+fn display_path(path: &str, cwd: Option<&str>) -> String {
+    cwd.and_then(|cwd| relative_slash(cwd, path))
+        .filter(|relative| relative != ".")
+        .unwrap_or_else(|| path.to_owned())
 }

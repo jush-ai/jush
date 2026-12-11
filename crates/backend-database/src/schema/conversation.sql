@@ -55,6 +55,7 @@ CREATE TABLE nodes (
   -- is a child without one, since a migration adds no table CHECK.
   -- nodes.model: model selection, as in checkpoint state format 9
   model            TEXT,
+  web_search       INTEGER NOT NULL DEFAULT 1 CHECK (web_search IN (0, 1)),
   CHECK ((closed_phase IS NULL) = (closed_at IS NULL)),
   CHECK (failure IS NULL OR closed_phase = 'error')
 ) STRICT;

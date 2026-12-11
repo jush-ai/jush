@@ -74,6 +74,7 @@ pub async fn run_small_request(
         account: None,
         purpose: request.purpose,
         agent: None,
+        web_search: false,
     };
     let mut events = runtime.run(inference);
     let mut answer = String::new();

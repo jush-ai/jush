@@ -147,6 +147,7 @@ impl Shard {
             // its runtime.
             purpose: RequestPurpose::Turn,
             agent: None,
+            web_search: false,
         };
         // The first event that is not the usage ledger's accounting decides:
         // a failure is the provider's refusal, and anything else shows that

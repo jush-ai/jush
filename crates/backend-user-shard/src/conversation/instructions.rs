@@ -138,14 +138,21 @@ impl ContextSource for Instructions {
                 }
             };
             let (files, workflow) = futures_util::join!(shard.kept_instructions(&conversation, &placement), workflow);
-            let answer = match render(&personal, &files, workflow.as_ref()) {
+            let answer = match render(
+                &personal,
+                &files,
+                workflow.as_ref(),
+                Some(placement.directory.as_str()),
+            ) {
                 Some(answer) => answer,
                 None if seen.last().is_some_and(|newest| newest.text != NONE_LEFT) => {
                     ContextAnswer::from(NONE_LEFT.to_owned())
                 }
                 None => return Ok(None),
             };
-            Ok((seen.last().map(|newest| newest.text) != Some(answer.text.as_str())).then_some(answer))
+            Ok((seen.last().map(|newest| (newest.text, newest.instructions))
+                != Some((answer.text.as_str(), answer.instructions.as_slice())))
+                .then_some(answer))
         })
     }
 }

@@ -433,7 +433,10 @@ async fn a_request_repeats_the_one_before_as_its_prefix_a_pass_restarts_it_at_it
     assert_eq!(
         [a, b, c, d].map(|request| request.prompt_cache),
         [0, a.items.len(), 0, c.items.len()]
-            .map(|answered_items| PromptCache::Session { answered_items })
+            .map(|answered_items| PromptCache::Session {
+                answered_items,
+                shared_context_items: 0,
+            })
     );
     // What a request holds comes from the history alone.
     assert_eq!(

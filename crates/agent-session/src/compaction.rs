@@ -734,12 +734,15 @@ async fn pass(
                     // (`crates/provider-registry/src/rotation.rs`).
                     core.take_account(None);
                     if let Some(text) = running_text(&running) {
-                        core.push_context(NewContext {
-                            source: EXECUTION_SOURCE.to_owned(),
-                            text,
-                            instructions: Vec::new(),
-                            cwd: None,
-                        });
+                        core.push_context(
+                            NewContext {
+                                source: EXECUTION_SOURCE.to_owned(),
+                                text,
+                                instructions: Vec::new(),
+                                cwd: None,
+                            },
+                            false,
+                        );
                     }
                     // The media before the new boundary are no longer
                     // replayed.
@@ -1076,6 +1079,10 @@ impl SessionRuntime for CopyRuntime {
     /// It serves its session's conversation.
     fn conversation(&self) -> Option<String> {
         self.session.conversation()
+    }
+
+    fn web_search(&self) -> bool {
+        self.session.web_search()
     }
 
     fn is_below(&self, node: &NodeId) -> bool {

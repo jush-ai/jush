@@ -137,6 +137,7 @@ pub fn merge(profile: SubagentProfile, patch: ProfilePatch, window: Option<u32>)
         context_limit,
         instructions: patch.instructions.unwrap_or(profile.instructions),
         can_spawn: patch.can_spawn.unwrap_or(profile.can_spawn),
+        web_search: patch.web_search.unwrap_or(profile.web_search),
         enabled: patch.enabled.unwrap_or(profile.enabled),
     }
 }

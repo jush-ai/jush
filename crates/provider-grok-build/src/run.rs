@@ -40,7 +40,7 @@ pub(crate) fn run(
         }
         let ids = RequestIds::of(&request);
         let model = request.model_id.clone();
-        let searches = shared.searches;
+        let searches = shared.searches.with_web(request.web_search);
         let body = encode_body(LABEL, move || request::encode(&request, searches));
         let body = tokio::select! {
             biased;

@@ -152,6 +152,12 @@ pub trait SessionRuntime {
         None
     }
 
+    /// Whether vendor-hosted web search is allowed for this session's requests.
+    /// True by default; a subagent profile may turn it off.
+    fn web_search(&self) -> bool {
+        true
+    }
+
     /// The node's working directory now, where its `shell` calls start.
     ///
     /// It is read as a step starts without reaching its device: the files a call
@@ -301,6 +307,9 @@ pub struct RunningWork {
 pub struct SeenContext<'a> {
     pub source: &'a str,
     pub text: &'a str,
+    /// What an instructions block's text holds, in order; empty for other
+    /// sources.
+    pub instructions: &'a [InstructionEntry],
     /// Written by the running action: since the turn started, or since it
     /// last resumed, was retried or ran again.
     pub current: bool,

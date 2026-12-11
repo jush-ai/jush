@@ -266,6 +266,7 @@ fn profile_of(profile: SubagentProfile, entries: &[ProviderEntry]) -> Profile {
         context_limit: profile.context_limit,
         instructions: profile.instructions,
         can_spawn: profile.can_spawn,
+        web_search: profile.web_search,
         enabled: profile.enabled,
     }
 }

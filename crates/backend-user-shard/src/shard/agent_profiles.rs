@@ -72,6 +72,7 @@ impl Shard {
             context_limit,
             instructions: draft.instructions,
             can_spawn: draft.can_spawn,
+            web_search: draft.web_search,
         };
         self.create_profile(profile, draft.enabled)
             .await
@@ -110,6 +111,7 @@ impl Shard {
             context_limit,
             instructions: edit.instructions,
             can_spawn: edit.can_spawn,
+            web_search: edit.web_search,
             enabled: edit.enabled,
         };
         self.patch_profile(stored.id, patch)

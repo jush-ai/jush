@@ -50,6 +50,7 @@ Fields:
     description   When an agent should use it: one line, which jush agent profiles list shows. Required.
     instructions  Added to the child's system prompt after Jush's own: what this kind of subagent is for and how it works. Optional.
     spawning      true lets its children spawn children of their own. Optional, false by default.
+    web_search    false turns vendor-hosted web search off for its children while their provider has it on. Optional, true by default.
     model         A model id of an entry jush providers show shows. Optional: without it, the child runs on its parent's model.
     provider      The provider entry that serves the model, by its name as jush providers list shows it, or its id when several share the name. Optional: without it, the first of the user's entries that offers the model serves it; needs model.
     effort        An effort the model lists, or off for no thinking. Optional, the model's first effort by default; needs model.
@@ -120,6 +121,11 @@ pub struct WorkflowProfile {
     #[serde(default)]
     #[garde(skip)]
     pub spawning: bool,
+    /// Whether its children may use vendor-hosted web search while their
+    /// provider entry enables it.
+    #[serde(default = "web_search_default")]
+    #[garde(skip)]
+    pub web_search: bool,
     /// A model id, looked for in the user's provider entries in their
     /// order; none for the parent's model.
     #[serde(default)]
@@ -192,6 +198,11 @@ pub fn parse_workflow(text: &str) -> Result<Workflow, WorkflowError> {
 
 /// A workflow offers the user's profiles unless its file says otherwise.
 fn user_profiles_default() -> bool {
+    true
+}
+
+/// A workflow profile allows vendor web search unless its file says otherwise.
+fn web_search_default() -> bool {
     true
 }
 

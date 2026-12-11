@@ -47,6 +47,7 @@ enum Command {
 /// its input.
 pub(crate) struct Prepared {
     key: ProcessKey,
+    entry_web_search: bool,
     system_prompt: String,
     items: Arc<[InferenceItem]>,
     commands: oneshot::Sender<Command>,
@@ -62,7 +63,8 @@ impl Prepared {
         request: InferenceRequest,
     ) -> Self {
         let (commands, received) = oneshot::channel();
-        let key = ProcessKey::of(&request);
+        let entry_web_search = shared.searches.web;
+        let key = ProcessKey::of(&request, entry_web_search);
         let system_prompt = request.system_prompt.clone();
         let items = request.items.clone();
         let task = tokio::task::spawn_local(wait(
@@ -73,6 +75,7 @@ impl Prepared {
         ));
         Self {
             key,
+            entry_web_search,
             system_prompt,
             items,
             commands,
@@ -98,7 +101,8 @@ impl Prepared {
     /// Whether `request` has the session, model, effort and system prompt
     /// the process was prepared with.
     fn settings_of(&self, request: &InferenceRequest) -> bool {
-        self.key == ProcessKey::of(request) && self.system_prompt == request.system_prompt
+        self.key == ProcessKey::of(request, self.entry_web_search)
+            && self.system_prompt == request.system_prompt
     }
 
     /// The process, once it is ready; none when its preparation failed or

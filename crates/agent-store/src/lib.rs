@@ -437,6 +437,9 @@ pub struct NodeRecord {
     /// When the current round started.
     pub started_at: Timestamp,
     pub can_spawn_subagents: bool,
+    /// Whether this node's requests allow vendor-hosted web search while its
+    /// provider entry enables it.
+    pub web_search: bool,
     /// How the node closed; none while it is live.
     pub closed: Option<NodeClose>,
     /// Whether the completion of the closed round reached its parent.
@@ -470,6 +473,7 @@ pub struct NodeSetup {
     pub instructions: Option<String>,
     pub context_limit: Option<u32>,
     pub can_spawn_subagents: bool,
+    pub web_search: bool,
 }
 
 /// The profile a reopen moves a node to, none for its parent's, with the
@@ -522,6 +526,7 @@ impl NodeRecord {
             instructions: self.instructions.clone(),
             context_limit: self.context_limit,
             can_spawn_subagents: self.can_spawn_subagents,
+            web_search: self.web_search,
         })
     }
 
@@ -531,6 +536,7 @@ impl NodeRecord {
         self.instructions = setup.instructions;
         self.context_limit = setup.context_limit;
         self.can_spawn_subagents = setup.can_spawn_subagents;
+        self.web_search = setup.web_search;
     }
 
     /// A child as the conversation's agents describe it
@@ -596,6 +602,7 @@ impl NodeRecord {
             round: 1,
             started_at: now,
             can_spawn_subagents: true,
+            web_search: true,
             closed: None,
             delivered: false,
             forked_from: None,

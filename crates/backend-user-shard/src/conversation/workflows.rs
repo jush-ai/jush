@@ -579,6 +579,7 @@ impl Shard {
                 description: profile.description.clone(),
                 instructions: profile.instructions.clone(),
                 can_spawn: profile.spawning,
+                web_search: profile.web_search,
                 model,
                 provider_name,
                 context_limit,

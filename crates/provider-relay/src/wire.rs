@@ -187,6 +187,12 @@ pub struct RunRequest {
     pub prompt_cache: PromptCache,
     pub purpose: RequestPurpose,
     pub agent: Option<u64>,
+    #[serde(default = "default_true")]
+    pub web_search: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl RunRequest {
@@ -216,6 +222,7 @@ impl RunRequest {
             prompt_cache: request.prompt_cache,
             purpose: request.purpose,
             agent: request.agent,
+            web_search: request.web_search,
         }
     }
 
@@ -248,6 +255,7 @@ impl RunRequest {
             account: None,
             purpose: self.purpose,
             agent: self.agent,
+            web_search: self.web_search,
         }
     }
 }

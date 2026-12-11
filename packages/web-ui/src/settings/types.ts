@@ -685,6 +685,8 @@ export interface SettingsSubagentProfile {
   instructions: string | null
   /** Whether the profile's children may spawn children of their own. */
   canSpawn: boolean
+  /** Whether the profile's children may use vendor-hosted web search while their provider enables it. */
+  webSearch: boolean
   enabled: boolean
 }
 
