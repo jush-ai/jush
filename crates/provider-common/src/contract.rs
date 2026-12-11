@@ -5,7 +5,7 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use jush_shared_types::{
-    AccountSwitchCause, AgentAccount, AuthState, B64Bytes, MODEL_MEDIA_TYPES, Model, ModelMediaKind, ModelSelection, ProviderErrorDiagnostics,
+    AccountSwitchCause, AgentAccount, AuthState, B64Bytes, MODEL_MEDIA_TYPES, Model, ModelMediaKind, ModelMediaType, ModelSelection, ProviderErrorDiagnostics,
     ProviderFailureFacts, ProviderModelList, QuotaWindow, QuotaWindowName, RuntimeState, ThinkingConfig, ThinkingForm,
     Timestamp,
     TokenUsage,
@@ -284,6 +284,17 @@ pub struct RequestLimits {
     pub tool_result_bytes: Option<usize>,
 }
 
+/// Which audio formats a wire carries when [`MediaKinds::audio`] is true.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioFormats {
+    /// Every audio type in `MODEL_MEDIA_TYPES` (MP3, WAV, OGG, FLAC, AIFF, M4A).
+    #[default]
+    All,
+    /// OpenAI Responses inline audio formats (MP3, WAV, OGG, M4A).
+    Responses,
+}
+
 /// The kinds of media a provider's wire carries in one place of a request,
 /// a message or a tool result. A provider names only what it carries, so it
 /// never drops a medium silently: a medium of a kind it does not carry
@@ -294,6 +305,9 @@ pub struct MediaKinds {
     pub video: bool,
     pub audio: bool,
     pub document: bool,
+    /// The audio format subset carried when `audio` is true.
+    #[serde(default)]
+    pub audio_formats: AudioFormats,
 }
 
 impl MediaKinds {
@@ -303,14 +317,28 @@ impl MediaKinds {
         video: false,
         audio: false,
         document: false,
+        audio_formats: AudioFormats::All,
     };
     pub const IMAGES: Self = Self {
         image: true,
         ..Self::NONE
     };
+    pub const IMAGES_AND_AUDIO: Self = Self {
+        image: true,
+        audio: true,
+        audio_formats: AudioFormats::Responses,
+        ..Self::NONE
+    };
     pub const IMAGES_AND_DOCUMENTS: Self = Self {
         image: true,
         document: true,
+        ..Self::NONE
+    };
+    pub const IMAGES_AUDIO_AND_DOCUMENTS: Self = Self {
+        image: true,
+        audio: true,
+        document: true,
+        audio_formats: AudioFormats::Responses,
         ..Self::NONE
     };
     /// Every kind.
@@ -319,6 +347,7 @@ impl MediaKinds {
         video: true,
         audio: true,
         document: true,
+        audio_formats: AudioFormats::All,
     };
 
     pub fn carries(self, kind: ModelMediaKind) -> bool {
@@ -330,12 +359,28 @@ impl MediaKinds {
         }
     }
 
+    /// Whether the wire carries `media_type` here, accounting for wire-level
+    /// audio format restrictions such as Responses rejecting FLAC and AIFF.
+    pub fn carries_media_type(self, media_type: &str) -> bool {
+        model_media_type_for(media_type).is_some_and(|entry| self.carries_entry(entry))
+    }
+
+    fn carries_entry(self, entry: &ModelMediaType) -> bool {
+        if !self.carries(entry.kind) {
+            return false;
+        }
+        match (entry.kind, self.audio_formats) {
+            (ModelMediaKind::Audio, AudioFormats::Responses) => {
+                crate::openai_request::RESPONSES_AUDIO_EXTENSIONS.contains(&entry.extension)
+            }
+            _ => true,
+        }
+    }
+
     /// Whether `model` reads `media_type` here: it accepts the type, and the
-    /// wire carries its kind.
+    /// wire carries it.
     pub fn reads(self, model: &Model, media_type: &str) -> bool {
-        model_media_type_for(media_type)
-            .is_some_and(|entry| self.carries(entry.kind))
-            && model_accepts_media_type(model, media_type)
+        self.carries_media_type(media_type) && model_accepts_media_type(model, media_type)
     }
 
     /// The media types `model` reads in a tool result, as a job carries

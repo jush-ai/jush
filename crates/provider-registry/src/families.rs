@@ -38,7 +38,7 @@ use jush_provider_common::audio::AudioMaker;
 use jush_provider_common::quota::QuotaSnapshotStore;
 use jush_provider_common::{Provider, ProviderRuntime, Secret};
 use jush_provider_subscription_cli::{Cli, Placement};
-use jush_shared_types::{AudioShape, CacheTtl, Clock, ImageShape, VideoShape, WireApi};
+use jush_shared_types::{AudioShape, CacheTtl, Clock, FileExtension, ImageShape, VideoShape, WireApi};
 use jush_web_api_protocol::providers::{CredentialKind, LoginMethod};
 use url::Url;
 
@@ -147,6 +147,13 @@ pub trait ProviderFamily: Send + Sync + 'static {
     /// one cannot; whether any other vendor's model can is unknown. None by
     /// default: some vendors leave the option out of models that can.
     fn toggle_vendors(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The audio extensions a models.dev vendor's wire accepts when a model
+    /// lists `audio` in `modalities.input`. Empty by default: every extension
+    /// in `AUDIO_FILE_EXTENSIONS` stands.
+    fn vendor_audio_extensions(&self) -> &'static [(&'static str, &'static [FileExtension])] {
         &[]
     }
 
@@ -381,9 +388,20 @@ impl FamilyRegistry {
                 .flat_map(|family| vendors(family.as_ref()).iter().map(|vendor| (*vendor).to_owned()))
                 .collect()
         };
+        let audio_extensions = self
+            .families
+            .values()
+            .flat_map(|family| {
+                family
+                    .vendor_audio_extensions()
+                    .iter()
+                    .map(|(vendor, extensions)| ((*vendor).to_owned(), *extensions))
+            })
+            .collect();
         VendorReading {
             effort_vendors: named(|family| family.effort_vendors()),
             toggle_vendors: named(|family| family.toggle_vendors()),
+            audio_extensions,
         }
     }
 }

@@ -21,6 +21,7 @@ use jush_provider_codex::{CodexConfig, CodexProvider, CodexReleases};
 use jush_provider_common::credentials::SubscriptionAccounts;
 use jush_provider_common::quota::{MemorySnapshots, QuotaSnapshotStore};
 use jush_provider_common::media::MediaVendor;
+use jush_provider_common::openai_request::RESPONSES_AUDIO_EXTENSIONS;
 use jush_provider_common::{Provider, ProviderRuntime, Searches};
 use jush_provider_bytedance::{Ark, ArkConfig, ArkProvider, Speech, SpeechConfig, SpeechProvider};
 use jush_provider_elevenlabs::{ElevenLabsConfig, ElevenLabsProvider};
@@ -31,7 +32,7 @@ use jush_provider_openai_api::{OpenAiConfig, OpenAiProvider};
 use jush_provider_relay::borrow::{Borrowed, server_name};
 use jush_provider_relay::key::ShareKey;
 use jush_backend_runners::public_url::PublicUrl;
-use jush_shared_types::{AudioShape, CacheTtl, ImageShape, VideoShape, WireApi};
+use jush_shared_types::{AudioShape, CacheTtl, FileExtension, ImageShape, VideoShape, WireApi};
 use jush_web_api_protocol::providers::{CredentialKind, LoginMethod};
 
 /// The families built into the backend, whose CLI families read their machine
@@ -261,6 +262,12 @@ impl ProviderFamily for OpenAiFamily {
     /// An OpenAI key makes speech; xAI's speech comes later.
     fn audio_shape(&self, vendor_id: Option<&str>) -> Option<AudioShape> {
         (vendor_id == Some("openai")).then_some(AudioShape::OpenaiSpeech)
+    }
+
+    /// OpenAI's Responses API accepts MP3, WAV, OGG and M4A inline, and
+    /// rejects FLAC and AIFF.
+    fn vendor_audio_extensions(&self) -> &'static [(&'static str, &'static [FileExtension])] {
+        &[("openai", &RESPONSES_AUDIO_EXTENSIONS)]
     }
 }
 

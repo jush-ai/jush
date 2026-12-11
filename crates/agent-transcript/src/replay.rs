@@ -591,7 +591,7 @@ impl<'a> RequestView<'a> {
                 r#ref, media_type, ..
             } => {
                 let refused = kind_refusal(
-                    self.messages.carries(kind),
+                    self.messages.carries_media_type(media_type),
                     model_accepts_media_type(self.model, media_type),
                 );
                 self.bytes(kind.name(), r#ref, media_type, media_type, refused)
@@ -718,7 +718,7 @@ impl<'a> RequestView<'a> {
             r#ref, media_type, ..
         } = source;
         let refused = kind_refusal(
-            self.tool_results.carries(kind),
+            self.tool_results.carries_media_type(media_type),
             model_accepts_media_type(self.model, media_type),
         );
         self.bytes(kind.name(), r#ref, media_type, media_type, refused)

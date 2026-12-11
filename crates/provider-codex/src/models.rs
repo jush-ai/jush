@@ -14,7 +14,7 @@
 use std::num::NonZeroU32;
 
 use jush_provider_common::{
-    CatalogError, refusal_words,
+    CatalogError, openai_request::RESPONSES_AUDIO_EXTENSIONS, refusal_words,
     wire::{NonEmpty, decode_untagged},
 };
 use jush_shared_types::{Clock, ProviderModel, ProviderModelList, ServiceTier};
@@ -173,10 +173,16 @@ struct CodexTier {
 impl CodexModel {
     fn into_model(self) -> ProviderModel {
         let supports_tools = self.supports_tools();
-        let images = self
-            .input_modalities
-            .as_ref()
-            .map(|modalities| modalities.iter().any(|modality| modality == "image"));
+        let accepted_extensions = self.input_modalities.as_ref().map(|modalities| {
+            let mut extensions = Vec::new();
+            if modalities.iter().any(|modality| modality == "image") {
+                extensions.extend(jush_shared_types::IMAGE_FILE_EXTENSIONS);
+            }
+            if modalities.iter().any(|modality| modality == "audio") {
+                extensions.extend(RESPONSES_AUDIO_EXTENSIONS);
+            }
+            extensions
+        });
         let efforts: Vec<String> = self
             .supported_reasoning_levels
             .into_iter()
@@ -190,15 +196,9 @@ impl CodexModel {
             context_window: self.context_window.map(NonZeroU32::get),
             output_limit: None,
             supports_tools,
-            // The backend documents no file part, so the list names the
-            // images alone (`crates/shared-types/src/model.rs`).
-            accepted_extensions: images.map(|images| {
-                if images {
-                    jush_shared_types::IMAGE_FILE_EXTENSIONS.to_vec()
-                } else {
-                    Vec::new()
-                }
-            }),
+            // The backend carries inline images and supported audio clips, and
+            // documents no PDF file part (`crates/shared-types/src/model.rs`).
+            accepted_extensions,
             supports_reasoning: Some(!efforts.is_empty()),
             supported_thinking_efforts: Some(efforts),
             // Leaving reasoning out gets Codex's default, not no reasoning.

@@ -407,7 +407,7 @@ impl ProviderRegistry {
 /// Bump when catalog parsing changes what a stored `CatalogRecord` contains
 /// (such as filtered efforts or accepted file extensions) so upgraded servers
 /// refresh persisted records instead of serving stale cached capabilities.
-const CATALOG_FORMAT_VERSION: u32 = 2;
+const CATALOG_FORMAT_VERSION: u32 = 3;
 
 /// The digest a catalog record is kept under: the SHA-256 of the RFC 8785
 /// form of the entry's family, configuration, active account and catalog
