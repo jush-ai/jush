@@ -542,13 +542,16 @@ fn group(row: &Row<'_>) -> Result<UsageGroup, StorageError> {
     })
 }
 
-/// A cache miss reads less of the cache than its agent's previous call did,
-/// by more than this share of what that call read and by at least
-/// [`MISS_TOKENS`], as Claude Code's own diagnosis of a cache break counts one.
-/// A call that only adds to the prompt reads all its previous call read and
-/// writes what it adds, so what it writes is no measure of a miss.
+/// A cache miss reads less of the cache than its agent's previous call held,
+/// by more than this share of that baseline and by at least [`MISS_TOKENS`],
+/// as Claude Code's own diagnosis of a cache break counts one.
 const MISS_SHARE: f64 = 0.05;
 const MISS_TOKENS: u64 = 2_000;
+/// Highest minimum prompt length below which a vendor declines to create a
+/// cache entry at all (for example, 4,096 tokens on large Claude models).
+/// When neither call read or wrote cache, the cold-start miss check requires
+/// at least this many tokens so sub-threshold prompts are not flagged.
+const COLD_MIN_TOKENS: u64 = 4_096;
 /// How long a vendor keeps a prompt after a write, and after a write kept
 /// for an hour.
 const KEPT_MS: i64 = 5 * 60 * 1000;
@@ -711,14 +714,25 @@ struct KeptCall {
     miss: Option<CacheMiss>,
 }
 
+/// The previous turn call's counts and state used to detect a cache miss on
+/// the call that follows it.
+struct PreviousUsage {
+    call_number: u64,
+    after_compaction: bool,
+    missed: bool,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+}
+
 /// The turn call `facts` of the conversation's agent `agent`, judged against
 /// the agent's previous call: its number, whether an answered compaction of
 /// the agent came between them and why it missed the cache.
 ///
-/// A call missed when it read less of the cache than the previous call by
-/// [`MISS_SHARE`] and [`MISS_TOKENS`], except the first call, the first after
-/// a compaction and any other that begins a new prompt, as the first after a
-/// clear does.
+/// A call missed when it read less of the cache than the previous call's
+/// cacheable baseline by [`MISS_SHARE`] and [`MISS_TOKENS`], except the first
+/// call, the first after a compaction and any other that begins a new prompt,
+/// as the first after a clear does.
 fn next_call(
     connection: &Connection,
     conversation: &str,
@@ -728,7 +742,9 @@ fn next_call(
     let agent = column_count(agent);
     let previous = connection
         .prepare_cached(
-            "SELECT rowid, call_number, model_id, system_hash, tools_hash, ended_at, cache_read_tokens FROM usage_ledger
+            "SELECT rowid, call_number, model_id, system_hash, tools_hash, ended_at,
+                    input_tokens, cache_read_tokens, cache_write_tokens, after_compaction, miss
+             FROM usage_ledger
              WHERE conversation_id = ?1 AND agent = ?2 AND call_number IS NOT NULL AND rowid < ?3
              ORDER BY rowid DESC LIMIT 1",
         )?
@@ -741,10 +757,27 @@ fn next_call(
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, bool>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })
         .optional()?;
-    let Some((rowid, number, model, system_hash, tools_hash, ended_at, read)) = previous else {
+    let Some((
+        rowid,
+        previous_number,
+        model,
+        system_hash,
+        tools_hash,
+        ended_at,
+        input,
+        read,
+        write,
+        previous_after_compaction,
+        previous_miss,
+    )) = previous
+    else {
         return Ok(KeptCall {
             number: 1,
             after_compaction: false,
@@ -758,7 +791,8 @@ fn next_call(
                  AND purpose = 'compaction' AND outcome = 'answered')",
         )?
         .query_row(params![conversation, agent, rowid, facts.before], |row| row.get(0))?;
-    let number = decode("usage_ledger", "call_number", u64::try_from(number))? + 1;
+    let previous_number = decode("usage_ledger", "call_number", u64::try_from(previous_number))?;
+    let number = previous_number + 1;
     if compacted {
         return Ok(KeptCall {
             number,
@@ -766,8 +800,16 @@ fn next_call(
             miss: None,
         });
     }
-    let read = decode("usage_ledger", "cache_read_tokens", u64::try_from(read))?;
-    let miss = if !facts.new_prompt && missed(read, facts.usage.cache_read_tokens) {
+    let previous_usage = PreviousUsage {
+        call_number: previous_number,
+        after_compaction: previous_after_compaction,
+        missed: previous_miss.is_some(),
+        input_tokens: decode("usage_ledger", "input_tokens", u64::try_from(input))?,
+        cache_read_tokens: decode("usage_ledger", "cache_read_tokens", u64::try_from(read))?,
+        cache_write_tokens: decode("usage_ledger", "cache_write_tokens", u64::try_from(write))?,
+    };
+    let (baseline, lost) = cache_loss(&previous_usage, &facts.usage);
+    let miss = if !facts.new_prompt && missed(baseline, lost) {
         let changed = |before: Option<&str>, after: Option<&str>| matches!((before, after), (Some(before), Some(after)) if before != after);
         // Whether the latest write of the call's model was kept for an hour.
         let hour_write: Option<i64> = connection
@@ -797,11 +839,55 @@ fn next_call(
     })
 }
 
-/// Whether a call that read `read` tokens from the cache missed it, when its
-/// agent's previous call read `previous`.
-fn missed(previous: u64, read: u64) -> bool {
-    let lost = previous.saturating_sub(read);
-    lost >= MISS_TOKENS && lost as f64 > previous as f64 * MISS_SHARE
+/// The cacheable baseline of `previous` and how many of those tokens `current`
+/// failed to read from the cache.
+///
+/// The baseline is chosen strictly before comparing against [`MISS_TOKENS`] so
+/// reported loss decreases monotonically as `current.cache_read_tokens` grows:
+///
+/// - When `previous` wrote explicit cache entries (`cache_write_tokens > 0`),
+///   `cache_read_tokens + cache_write_tokens` is the exact prefix it cached,
+///   catching both drops and consecutive cache misses.
+/// - Otherwise, when `previous` started cold (call 1, immediately after a
+///   compaction, or itself a miss), reached [`COLD_MIN_TOKENS`] (or already
+///   read a shared base prefix), `current` reported measured implicit-cache
+///   usage rather than an explicit write or an unmeasured fallback, `current`'s
+///   prompt did not shrink below `previous`'s (ruling out ephemeral hosted
+///   search pages), and `current.cache_read_tokens` failed to grow above
+///   `previous.cache_read_tokens`, `previous`'s whole prompt is the baseline.
+/// - In all other cases, `previous.cache_read_tokens` is the baseline.
+fn cache_loss(previous: &PreviousUsage, current: &TokenUsage) -> (u64, u64) {
+    let baseline = if previous.cache_write_tokens > 0 {
+        previous
+            .cache_read_tokens
+            .saturating_add(previous.cache_write_tokens)
+    } else {
+        let cold = previous.call_number == 1 || previous.after_compaction || previous.missed;
+        let prev_total = previous
+            .input_tokens
+            .saturating_add(previous.cache_read_tokens);
+        let cacheable = previous.cache_read_tokens > 0 || prev_total >= COLD_MIN_TOKENS;
+        let unmeasured_fallback = current.cache_read_tokens == 0
+            && current.cache_write_tokens == 0
+            && current.output_tokens == 0;
+        if cold
+            && cacheable
+            && current.cache_write_tokens == 0
+            && !unmeasured_fallback
+            && prompt_tokens(current) >= prev_total
+            && current.cache_read_tokens <= previous.cache_read_tokens
+        {
+            prev_total
+        } else {
+            previous.cache_read_tokens
+        }
+    };
+    (baseline, baseline.saturating_sub(current.cache_read_tokens))
+}
+
+/// Whether losing `lost` tokens out of `baseline` counts as a cache miss.
+fn missed(baseline: u64, lost: u64) -> bool {
+    lost >= MISS_TOKENS && lost as f64 > baseline as f64 * MISS_SHARE
 }
 
 /// The hour-long part of the latest cache write of agent `?2` of
@@ -1155,8 +1241,8 @@ struct ChartCall {
     price: Option<f64>,
     after_compaction: bool,
     miss: Option<CacheMiss>,
-    /// The tokens its agent's previous call read from the cache and it did
-    /// not; 0 for the agent's first.
+    /// The tokens its agent's previous call held in cache (or sent cold and
+    /// failed to warm) that this call did not read; 0 for the agent's first.
     lost: u64,
 }
 
@@ -1196,7 +1282,16 @@ fn agent_chart(connection: &Connection, conversation: &str, agent: u64, last: u6
     }
     calls.reverse();
     for index in 1..calls.len() {
-        calls[index].lost = calls[index - 1].usage.cache_read_tokens.saturating_sub(calls[index].usage.cache_read_tokens);
+        let previous = &calls[index - 1];
+        let previous_usage = PreviousUsage {
+            call_number: previous.number,
+            after_compaction: previous.after_compaction,
+            missed: previous.miss.is_some(),
+            input_tokens: previous.usage.input_tokens,
+            cache_read_tokens: previous.usage.cache_read_tokens,
+            cache_write_tokens: previous.usage.cache_write_tokens,
+        };
+        calls[index].lost = cache_loss(&previous_usage, &calls[index].usage).1;
     }
     if calls.first().is_some_and(|call| call.number < first) {
         calls.remove(0);
