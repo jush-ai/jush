@@ -596,6 +596,7 @@ impl<H: DeviceResolver> Tree<H> {
             round: 1,
             started_at: self.clock.now(),
             can_spawn_subagents: child.can_spawn_subagents,
+            web_search: child.web_search,
             closed: None,
             delivered: false,
             forked_from: None,

@@ -315,9 +315,9 @@ fn insert_node(transaction: &Transaction<'_>, record: &NodeRecord, initial: &Che
     let number = record.side.is_none().then_some(integer(record.number));
     transaction.execute(
         "INSERT INTO nodes (id, number, parent_id, description, profile, instructions, round, started_at,
-           can_spawn, closed_phase, closed_at, failure, delivered, state,
+           can_spawn, web_search, closed_phase, closed_at, failure, delivered, state,
            output_revision, forked_from, placement_device, placement_directory, context_limit, started_by, model)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?16, ?17, ?18, ?19, ?20)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             record.id.as_str(),
             number,
@@ -328,6 +328,7 @@ fn insert_node(transaction: &Transaction<'_>, record: &NodeRecord, initial: &Che
             integer(record.round),
             record.started_at.as_millisecond(),
             record.can_spawn_subagents,
+            record.web_search,
             phase,
             closed_at,
             failure,
@@ -1494,7 +1495,7 @@ fn node_state(
 
 /// The columns of a node's record, from [`NODES`].
 const NODE_COLUMNS: &str =
-    "id, number, parent_id, description, profile, instructions, round, started_at, can_spawn,
+    "id, number, parent_id, description, profile, instructions, round, started_at, can_spawn, web_search,
      closed_phase, closed_at, failure, delivered, forked_from, placement_device, placement_directory,
      context_limit, model, started_by, side_questions.block_id AS side_block, start_offset, end_offset, quote, picture,
      question, asked_at";
@@ -1506,13 +1507,14 @@ const NODES: &str = "nodes LEFT JOIN side_questions ON side_questions.node_id = 
 /// for the root, a side question or a node the tree does not have.
 fn write_setup(connection: &Connection, id: &NodeId, setup: &NodeSetup) -> Result<usize, rusqlite::Error> {
     connection.execute(
-        "UPDATE nodes SET instructions = ?2, context_limit = ?3, can_spawn = ?4, model = ?5
+        "UPDATE nodes SET instructions = ?2, context_limit = ?3, can_spawn = ?4, web_search = ?5, model = ?6
          WHERE id = ?1 AND parent_id IS NOT NULL AND number IS NOT NULL",
         params![
             id.as_str(),
             setup.instructions,
             setup.context_limit,
             setup.can_spawn_subagents,
+            setup.web_search,
             to_json(&setup.model),
         ],
     )
@@ -1712,6 +1714,7 @@ fn node_row(row: &Row<'_>) -> Result<NodeRecord, StorageError> {
         round: decode(TABLE, "round", u64::try_from(row.get::<_, i64>("round")?))?,
         started_at: instant(row, TABLE, "started_at")?,
         can_spawn_subagents: row.get("can_spawn")?,
+        web_search: row.get("web_search")?,
         closed,
         delivered: row.get("delivered")?,
         forked_from: row

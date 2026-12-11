@@ -3134,6 +3134,7 @@ impl SessionCore {
                 RequestPurpose::Turn
             },
             agent: self.runtime.agent(),
+            web_search: self.runtime.web_search(),
         }
     }
 
@@ -3221,7 +3222,20 @@ impl SessionCore {
             account: self.account.clone(),
             purpose: RequestPurpose::Turn,
             agent: self.runtime.agent(),
+            web_search: self.runtime.web_search(),
         }
+    }
+
+    /// The vendor-hosted searches the held runtime offers for `request`.
+    pub(super) fn effective_searches(
+        &self,
+        request: &InferenceRequest,
+    ) -> jush_provider_common::Searches {
+        self.provider
+            .held()
+            .map_or_else(jush_provider_common::Searches::default, |runtime| {
+                runtime.effective_searches(request)
+            })
     }
 
     /// Whether the runtime the next request lands on readies anything ahead.

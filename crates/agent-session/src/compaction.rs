@@ -1081,6 +1081,10 @@ impl SessionRuntime for CopyRuntime {
         self.session.conversation()
     }
 
+    fn web_search(&self) -> bool {
+        self.session.web_search()
+    }
+
     fn is_below(&self, node: &NodeId) -> bool {
         self.session.is_below(node)
     }

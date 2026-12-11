@@ -235,6 +235,12 @@ pub trait ProviderRuntime {
     /// What the vendor accepts in one request of `model`, however few tokens
     /// it holds.
     fn request_limits(&self, model: &Model) -> RequestLimits;
+
+    /// The vendor-hosted searches this runtime declares for `request` after
+    /// applying `request.web_search`. Default: none.
+    fn effective_searches(&self, _request: &InferenceRequest) -> Searches {
+        Searches::default()
+    }
 }
 
 /// What made a session's next request known but for its input
@@ -432,6 +438,11 @@ pub struct InferenceRequest {
     /// the root; none for a request that is no session's, such as a title
     /// request.
     pub agent: Option<u64>,
+    /// Whether vendor-hosted web search may be offered for this request.
+    /// Providers intersect this with their entry's Web Search setting so a
+    /// subagent profile can turn vendor web search off without changing the
+    /// entry for other agents.
+    pub web_search: bool,
 }
 
 impl InferenceRequest {
@@ -441,10 +452,11 @@ impl InferenceRequest {
         self.affinity.as_deref().unwrap_or(&self.session_id)
     }
 
-    /// The hashes of the system prompt and of the tool definitions the request
-    /// sends, each the first 16 hex digits of a SHA-256: enough to tell two
-    /// prompts apart, which the usage ledger and the log both say.
-    pub fn prompt_hashes(&self) -> (String, String) {
+    /// The hashes of the system prompt and of the tool definitions (including
+    /// any active vendor-hosted `searches`) the request sends, each the first
+    /// 16 hex digits of a SHA-256: enough to tell two prompts apart, which the
+    /// usage ledger and the log both say.
+    pub fn prompt_hashes(&self, searches: Searches) -> (String, String) {
         use sha2::{Digest, Sha256};
         let short = |text: &str| -> String {
             Sha256::digest(text.as_bytes())[..8]
@@ -452,7 +464,7 @@ impl InferenceRequest {
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         };
-        let tools: Vec<serde_json::Value> = self
+        let mut tools: Vec<serde_json::Value> = self
             .tools
             .iter()
             .map(|tool| {
@@ -463,6 +475,16 @@ impl InferenceRequest {
                 })
             })
             .collect();
+        if searches != Searches::default() {
+            tools.push(serde_json::json!({
+                "hostedSearches": {
+                    "web": searches.web,
+                    "x": searches.x,
+                    "images": searches.images,
+                    "videos": searches.videos,
+                }
+            }));
+        }
         (short(&self.system_prompt), short(&serde_json::Value::Array(tools).to_string()))
     }
 }
@@ -1057,6 +1079,18 @@ pub struct Searches {
     pub images: bool,
     /// The X search watches the videos it finds.
     pub videos: bool,
+}
+
+impl Searches {
+    /// Applies a per-request `web_search` override, turning image
+    /// understanding off as well when neither web nor X search remains on.
+    pub fn with_web(mut self, web_search: bool) -> Self {
+        self.web &= web_search;
+        if !self.web && !self.x {
+            self.images = false;
+        }
+        self
+    }
 }
 
 /// A vendor's step as a run reports it.

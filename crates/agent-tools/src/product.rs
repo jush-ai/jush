@@ -91,6 +91,9 @@ pub struct Profile {
     pub instructions: Option<String>,
     /// Whether its children may spawn children of their own.
     pub can_spawn: bool,
+    /// Whether its children may use vendor-hosted web search while their
+    /// provider entry enables it.
+    pub web_search: bool,
     /// Whether agents may use it now.
     pub enabled: bool,
 }
@@ -202,6 +205,7 @@ pub struct WorkflowChild {
     /// shared ones (`ChosenWorkflow::child_instructions`).
     pub instructions: Option<String>,
     pub can_spawn: bool,
+    pub web_search: bool,
     /// None for the parent's model; otherwise the selection its model id
     /// makes in the entry it names or the first that offers it, or what is
     /// missing or not offered, its Context included, which makes the profile
@@ -306,6 +310,7 @@ pub struct NewProfileDraft {
     pub context: Option<ContextChoice>,
     pub instructions: Option<String>,
     pub can_spawn: bool,
+    pub web_search: bool,
     pub enabled: bool,
 }
 
@@ -329,6 +334,7 @@ pub struct ProfileEdit {
     /// `Some(None)` removes the instructions.
     pub instructions: Option<Option<String>>,
     pub can_spawn: Option<bool>,
+    pub web_search: Option<bool>,
     pub enabled: Option<bool>,
 }
 

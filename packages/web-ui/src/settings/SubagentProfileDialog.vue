@@ -39,8 +39,9 @@ import type { SettingsSubagentDraft } from './types'
  * - its model, chosen with the composer's own model menu with Parent’s Model at
  *   its top,
  * - its Context, while the model is its own and offers a choice,
- * - the instructions it adds to Jush's own, and
- * - whether its children may spawn.
+ * - the instructions it adds to Jush's own,
+ * - whether its children may spawn, and
+ * - whether its children may use vendor-hosted web search.
  *
  * The host saves; a refusal shows under the fields, and the draft stays.
  */
@@ -80,6 +81,7 @@ function fields(profile: SettingsSubagentDraft) {
     contextLimit: profile.contextLimit,
     instructions: profile.instructions ?? '',
     canSpawn: profile.canSpawn,
+    webSearch: profile.webSearch,
   }
 }
 
@@ -170,6 +172,7 @@ function save(): unknown {
     contextLimit: model ? draft.value.contextLimit : null,
     instructions: draft.value.instructions.trim() === '' ? null : draft.value.instructions,
     canSpawn: draft.value.canSpawn,
+    webSearch: draft.value.webSearch,
   })
 }
 
@@ -272,6 +275,9 @@ const title = computed(() => (props.mode === 'create' ? t('profile.new') : t('pr
           </div>
           <SettingsRow :label="t('profile.mayStart')" :description="t('profile.mayStartDescription')">
             <Switch v-model="draft.canSpawn" size="sm" class="ml-1" :aria-label="t('profile.mayStart')" />
+          </SettingsRow>
+          <SettingsRow :label="t('profile.webSearch')" :description="t('profile.webSearchDescription')">
+            <Switch v-model="draft.webSearch" size="sm" class="ml-1" :aria-label="t('profile.webSearch')" />
           </SettingsRow>
         </div>
 

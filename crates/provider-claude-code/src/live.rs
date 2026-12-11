@@ -94,21 +94,23 @@ impl tokio_util::codec::Decoder for CliLines {
     }
 }
 
-/// What a process was started for: another session, model or thinking
-/// setting needs a new process, since each is fixed per process.
+/// What a process was started for: another session, model, thinking or web
+/// search setting needs a new process, since each is fixed per process.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ProcessKey {
     session_id: String,
     model_id: String,
     thinking: Option<ThinkingConfig>,
+    web_search: bool,
 }
 
 impl ProcessKey {
-    pub(crate) fn of(request: &InferenceRequest) -> Self {
+    pub(crate) fn of(request: &InferenceRequest, entry_web_search: bool) -> Self {
         Self {
             session_id: request.session_id.clone(),
             model_id: request.model_id.clone(),
             thinking: request.thinking.clone(),
+            web_search: entry_web_search && request.web_search,
         }
     }
 }
@@ -325,7 +327,7 @@ impl Written {
         let session = request.session_id.clone();
         let items = request.items.clone();
         let blocks = request.blocks.clone();
-        let searches = shared.searches;
+        let searches = shared.searches.with_web(request.web_search);
         let timestamp = shared.clock.now().to_jiff().to_string();
         let file = encode_body(FAMILY, move || {
             let blocks = match searches.web {
@@ -370,7 +372,8 @@ impl LiveCli {
             CliWork::Account { account, .. } => Some(account.clone()),
             CliWork::Login => None,
         };
-        let args = cli::args(request, &file.id.to_string(), shared.searches);
+        let searches = shared.searches.with_web(request.web_search);
+        let args = cli::args(request, &file.id.to_string(), searches);
         let entrypoint = shared.entrypoint.clone();
         let start = Arc::new(move |site: &CliSite| {
             // The spawn request, its environment and arguments, is never
@@ -424,7 +427,7 @@ impl LiveCli {
         };
         Ok(Self {
             shared: shared.clone(),
-            key: ProcessKey::of(request),
+            key: ProcessKey::of(request, shared.searches.web),
             handle: HeldProcess::of(control, exit.clone(), Some(config)),
             exit,
             lines: FramedRead::new(
@@ -515,7 +518,7 @@ impl LiveCli {
         let offers_tools = self.mcp.is_some() || request.tools.is_empty();
         running
             && offers_tools
-            && self.key == ProcessKey::of(request)
+            && self.key == ProcessKey::of(request, self.shared.searches.web)
             && !self.sent.diverged(&request.items)
     }
 

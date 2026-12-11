@@ -234,6 +234,7 @@ impl<H: DeviceResolver> Tree<H> {
                 round: 1,
                 started_at: now,
                 can_spawn_subagents: root.record().can_spawn_subagents,
+                web_search: root.record().web_search,
                 closed: None,
                 delivered: false,
                 forked_from: None,

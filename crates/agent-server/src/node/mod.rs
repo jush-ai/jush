@@ -1000,6 +1000,10 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         Some(self.root.to_string())
     }
 
+    fn web_search(&self) -> bool {
+        self.record.borrow().web_search
+    }
+
     /// The commands the node's shells run, oldest first, each with its
     /// call's title, and the node's live children in spawn order.
     fn running_work(&self) -> LocalBoxFuture<'_, RunningWork> {

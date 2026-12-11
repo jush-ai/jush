@@ -149,6 +149,7 @@ pub(crate) struct ProfileListing {
 
 /// One profile of `jush agent profiles list --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ListedProfile {
     name: String,
     /// The workflow the profile is of; null for the user's settings.
@@ -161,6 +162,9 @@ pub(crate) struct ListedProfile {
     effort: Option<String>,
     /// Whether its children run the parent's model.
     inherited: bool,
+    /// Whether its children may use vendor-hosted web search while their
+    /// provider entry enables it.
+    web_search: bool,
     description: String,
     /// The message a spawn with the profile fails with now, which says
     /// what is missing; null while it is available.
@@ -252,6 +256,7 @@ impl<H: DeviceResolver> Tree<H> {
                         instructions: workflow.child_instructions(child.instructions.as_deref()),
                         context_limit,
                         can_spawn_subagents: child.can_spawn,
+                        web_search: child.web_search,
                     },
                     limits,
                 })
@@ -363,6 +368,7 @@ impl<H: DeviceResolver> Tree<H> {
                             None | Some(Err(_)) => None,
                         },
                         inherited: child.model.is_none(),
+                        web_search: child.web_search,
                         description: child.description.clone(),
                         unavailable: match &child.model {
                             Some(Err(missing)) => {
@@ -423,6 +429,9 @@ pub(crate) struct ProfileAnswer {
     instructions: Option<String>,
     /// Whether its children may spawn children of their own.
     spawning: bool,
+    /// Whether its children may use vendor-hosted web search while their
+    /// provider entry enables it.
+    web_search: bool,
     enabled: bool,
     /// The message a spawn with it fails with now, which says what is
     /// missing; null while its model settings make a selection.
@@ -551,6 +560,7 @@ impl ProfileAnswer {
             .field("Tier", model.and_then(|model| model.tier.as_deref()))
             .field("Context (tokens)", self.context_tokens)
             .field("Spawning", self.spawning)
+            .field("Web search", self.web_search)
             .field("Enabled", self.enabled)
             .text("Instructions", self.instructions.as_deref().unwrap_or_default());
         fields.render()
@@ -580,6 +590,7 @@ fn workflow_answer(workflow: &ChosenWorkflow, child: &WorkflowChild) -> ProfileA
         context_tokens: child.context_limit,
         instructions: workflow.child_instructions(child.instructions.as_deref()),
         spawning: child.can_spawn,
+        web_search: child.web_search,
         enabled: true,
         unavailable: match &child.model {
             Some(Err(missing)) => Some(format!("profile \"{}\" is unavailable: {missing}", child.name)),
@@ -623,6 +634,7 @@ async fn answer<H: DeviceResolver>(server: &AgentServer<H>, profile: &Profile) -
             context_tokens,
             instructions: profile.instructions.clone(),
             spawning: profile.can_spawn,
+            web_search: profile.web_search,
             enabled: profile.enabled,
             unavailable: missing.map(|missing| unavailable(&profile.name, &missing)),
     }
@@ -747,6 +759,7 @@ async fn user_setup<H: DeviceResolver>(
             instructions: profile.instructions.clone(),
             context_limit,
             can_spawn_subagents: profile.can_spawn,
+            web_search: profile.web_search,
         },
         limits,
     })
@@ -765,11 +778,13 @@ fn parents_model<H: DeviceResolver>(owner: &Node<H>) -> (ModelSelection, Option<
 /// Context and own instructions, now.
 pub(super) fn inherited<H: DeviceResolver>(owner: &Node<H>) -> NodeSetup {
     let (model, context_limit) = parents_model(owner);
+    let record = owner.record();
     NodeSetup {
         model,
-        instructions: owner.record().instructions.clone(),
+        instructions: record.instructions.clone(),
         context_limit,
         can_spawn_subagents: true,
+        web_search: record.web_search,
     }
 }
 
@@ -839,6 +854,7 @@ async fn listed<H: DeviceResolver>(server: &Rc<AgentServer<H>>, profile: &Profil
         model: model.map(|model| model.model_id.clone()),
         effort: model.and_then(|model| model.thinking_effort.as_deref()).map(effort_word),
         inherited: model.is_none(),
+        web_search: profile.web_search,
         description: profile.description.clone(),
         unavailable: missing.map(|missing| unavailable(&profile.name, &missing)),
     }

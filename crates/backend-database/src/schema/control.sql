@@ -160,6 +160,7 @@ CREATE TABLE subagent_profiles (
   -- The profile's own Context in tokens, its model's full window or a
   -- limit; null for the user's limit, and always without a model.
   context_limit INTEGER CHECK (context_limit >= 1),
+  web_search   INTEGER NOT NULL DEFAULT 1 CHECK (web_search IN (0, 1)),
   UNIQUE (user_id, name)
 ) STRICT;
 

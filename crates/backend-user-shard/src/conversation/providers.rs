@@ -1225,4 +1225,11 @@ impl ProviderRuntime for ConversationRuntime {
             None => RequestLimits::default(),
         }
     }
+
+    fn effective_searches(&self, request: &InferenceRequest) -> jush_provider_common::Searches {
+        match &self.current {
+            Some(current) => current.runtime.effective_searches(request),
+            None => jush_provider_common::Searches::default(),
+        }
+    }
 }

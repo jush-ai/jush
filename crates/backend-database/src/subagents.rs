@@ -61,7 +61,7 @@ impl Default for Switches {
 }
 
 const PROFILE_COLUMNS: &str =
-    "id, name, description, model, context_limit, instructions, can_spawn, enabled";
+    "id, name, description, model, context_limit, instructions, can_spawn, web_search, enabled";
 
 /// Why a profile write was not made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -151,12 +151,13 @@ impl ControlService {
                 context_limit: profile.context_limit,
                 instructions: profile.instructions,
                 can_spawn: profile.can_spawn,
+                web_search: profile.web_search,
                 enabled,
             };
             transaction.execute(
                 "INSERT INTO subagent_profiles
-                   (id, user_id, name, description, model, context_limit, instructions, can_spawn, enabled)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                   (id, user_id, name, description, model, context_limit, instructions, can_spawn, web_search, enabled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     created.id.as_str(),
                     user.as_str(),
@@ -166,6 +167,7 @@ impl ControlService {
                     created.context_limit,
                     created.instructions,
                     created.can_spawn,
+                    created.web_search,
                     created.enabled,
                 ],
             )?;
@@ -196,7 +198,7 @@ impl ControlService {
             transaction.execute(
                 "UPDATE subagent_profiles
                  SET name = ?3, description = ?4, model = ?5, instructions = ?6, can_spawn = ?7,
-                     enabled = ?8, context_limit = ?9
+                     web_search = ?8, enabled = ?9, context_limit = ?10
                  WHERE user_id = ?1 AND id = ?2",
                 params![
                     user.as_str(),
@@ -206,6 +208,7 @@ impl ControlService {
                     changed.model.as_ref().map(to_json),
                     changed.instructions,
                     changed.can_spawn,
+                    changed.web_search,
                     changed.enabled,
                     changed.context_limit,
                 ],
@@ -307,6 +310,7 @@ fn profile_row(row: &Row<'_>) -> Result<SubagentProfile, StorageError> {
             .transpose()?,
         instructions: row.get("instructions")?,
         can_spawn: row.get("can_spawn")?,
+        web_search: row.get("web_search")?,
         enabled: row.get("enabled")?,
     })
 }

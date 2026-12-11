@@ -94,6 +94,7 @@ const NEW_PROFILE: SettingsSubagentDraft = {
   contextLimit: null,
   instructions: null,
   canSpawn: true,
+  webSearch: true,
 }
 
 function missing(profile: SettingsSubagentProfile): string | null {
@@ -107,6 +108,7 @@ function traits(profile: SettingsSubagentProfile): string[] {
     ...(profile.contextLimit === null ? [] : [t('subagents.context', { size: formatTokens(profile.contextLimit) })]),
     profile.instructions === null ? t('subagents.noInstructions') : t('subagents.ownInstructions'),
     profile.canSpawn ? t('subagents.mayStart') : t('subagents.noSpawning'),
+    ...(profile.webSearch ? [] : [t('subagents.noWebSearch')]),
   ]
 }
 
@@ -121,6 +123,7 @@ function open(profile: SettingsSubagentProfile | null): void {
           contextLimit: profile.contextLimit,
           instructions: profile.instructions,
           canSpawn: profile.canSpawn,
+          webSearch: profile.webSearch,
         }
       : { ...NEW_PROFILE },
     open: true,

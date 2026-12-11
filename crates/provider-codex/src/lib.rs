@@ -338,4 +338,8 @@ impl ProviderRuntime for CodexRuntime {
             ..RequestLimits::OPENAI
         }
     }
+
+    fn effective_searches(&self, request: &InferenceRequest) -> Searches {
+        self.shared.searches.with_web(request.web_search)
+    }
 }

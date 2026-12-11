@@ -21,6 +21,7 @@ export function demoSubagentProfiles(): SettingsSubagentProfile[] {
       contextLimit: null,
       instructions: null,
       canSpawn: true,
+      webSearch: true,
       enabled: false,
     },
     {
@@ -31,6 +32,7 @@ export function demoSubagentProfiles(): SettingsSubagentProfile[] {
       contextLimit: null,
       instructions: 'Find code and report where it is, with paths and line numbers.\nChange nothing.',
       canSpawn: false,
+      webSearch: false,
       enabled: true,
     },
     {
@@ -41,6 +43,7 @@ export function demoSubagentProfiles(): SettingsSubagentProfile[] {
       contextLimit: null,
       instructions: null,
       canSpawn: true,
+      webSearch: false,
       enabled: true,
     },
     {
@@ -51,6 +54,7 @@ export function demoSubagentProfiles(): SettingsSubagentProfile[] {
       contextLimit: 500_000,
       instructions: null,
       canSpawn: false,
+      webSearch: true,
       enabled: true,
     },
   ]

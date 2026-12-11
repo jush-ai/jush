@@ -606,7 +606,8 @@ fn log_built(s: &SessionShared, request: &InferenceRequest, view: &ModelView, wi
         if !tracing::enabled!(tracing::Level::DEBUG) {
             return;
         }
-        let (system_prompt_hash, tools_hash) = request.prompt_hashes();
+        let (system_prompt_hash, tools_hash) =
+            request.prompt_hashes(core.effective_searches(request));
         session_log!(
             core,
             debug,

@@ -152,6 +152,12 @@ pub trait SessionRuntime {
         None
     }
 
+    /// Whether vendor-hosted web search is allowed for this session's requests.
+    /// True by default; a subagent profile may turn it off.
+    fn web_search(&self) -> bool {
+        true
+    }
+
     /// The node's working directory now, where its `shell` calls start.
     ///
     /// It is read as a step starts without reaching its device: the files a call

@@ -25,7 +25,7 @@ const PROFILES_GROUP: &str = "The user's subagent profiles: list them, show one,
 
 const LIST_SUMMARY: &str = "List the profiles this conversation's agents may spawn with, as they are now: the chosen workflow's, then the user's enabled ones unless the workflow keeps them out, each with its source (the workflow's name or user), the model and effort its children run (inherited for the parent's), and when to use it. profiles show tells what an unavailable one is missing; a warning on stderr says when subagents are off. A read, not a wait.";
 
-const SHOW_SUMMARY: &str = "Show every field of one profile profiles list lists, or of one of the user's, enabled or not: name, source (the workflow's name or user), description, status, model (- for the parent's, or the model with its provider entry, effort and tier), context, spawning, enabled, and its instructions in full. A read.";
+const SHOW_SUMMARY: &str = "Show every field of one profile profiles list lists, or of one of the user's, enabled or not: name, source (the workflow's name or user), description, status, model (- for the parent's, or the model with its provider entry, effort and tier), context, spawning, web search, enabled, and its instructions in full. A read.";
 
 const CREATE_SUMMARY: &str = "Create a subagent profile, enabled unless --disabled. Without --model it inherits the parent's model. Its instructions, added to a child's system prompt, are stdin when given, else none. While this conversation runs a workflow that keeps the user's profiles out, a spawn here cannot take it, and a warning says so.";
 
@@ -68,6 +68,10 @@ struct CreateArgs {
     context: Option<ContextChoice>,
     /// Children of this profile may not spawn children of their own.
     no_spawning: Option<bool>,
+    /// Children of this profile may use vendor-hosted web search while their provider entry has it on (default).
+    web_search: Option<bool>,
+    /// Turn vendor-hosted web search off for children of this profile.
+    no_web_search: Option<bool>,
     /// Create it disabled: agents cannot use it until it is enabled.
     disabled: Option<bool>,
     instructions: Option<String>,
@@ -92,6 +96,10 @@ struct EditArgs {
     spawning: Option<bool>,
     /// Children of this profile may not spawn children of their own.
     no_spawning: Option<bool>,
+    /// Children of this profile may use vendor-hosted web search while their provider entry has it on.
+    web_search: Option<bool>,
+    /// Turn vendor-hosted web search off for children of this profile.
+    no_web_search: Option<bool>,
     /// Agents may use the profile.
     enabled: Option<bool>,
     /// Agents may not use the profile until it is enabled again.
@@ -206,6 +214,10 @@ async fn create<H: DeviceResolver>(
         None | Some(PARENT) => None,
         Some(_) => Some(choice),
     };
+    let web_search = match pair(args.web_search, args.no_web_search, "--web-search", "--no-web-search") {
+        Ok(value) => value.unwrap_or(true),
+        Err(reason) => return refuse(&reason),
+    };
     let draft = NewProfileDraft {
         name: args.name,
         description: args.description,
@@ -213,6 +225,7 @@ async fn create<H: DeviceResolver>(
         context: args.context,
         instructions: given(args.instructions),
         can_spawn: args.no_spawning != Some(true),
+        web_search,
         enabled: args.disabled != Some(true),
     };
     let created = match call.tree.create_profile(draft).await {
@@ -259,6 +272,10 @@ async fn edit<H: DeviceResolver>(call: Invoked<H, EditArgs>, port: RpcPort) -> R
             given(args.instructions).map(Some)
         },
         can_spawn: match pair(args.spawning, args.no_spawning, "--spawning", "--no-spawning") {
+            Ok(value) => value,
+            Err(reason) => return refuse(&reason),
+        },
+        web_search: match pair(args.web_search, args.no_web_search, "--web-search", "--no-web-search") {
             Ok(value) => value,
             Err(reason) => return refuse(&reason),
         },
