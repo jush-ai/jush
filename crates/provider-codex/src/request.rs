@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use jush_provider_common::{
-    InferenceRequest, Searches, json_body,
+    InferenceRequest, RequestPurpose, Searches, json_body,
     openai_request::{
         AssistantReplay, InputItem, Reasoning, ReasoningReplay, ResponsesDialect, ResponsesTool,
         SummaryOff, ToolMedia, prompt_cache_key, responses_input, responses_reasoning,
@@ -16,11 +16,33 @@ use http::{
     HeaderMap, HeaderValue,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
 };
-use jush_shared_types::is_blank;
+use jush_shared_types::{ThinkingConfig, is_blank};
 use serde::Serialize;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 use crate::{SIGNATURE_TAG, auth::Credentials, session::TURN_STATE_HEADER};
+
+/// The catalog effort name for persistent reasoning, and the wire value the
+/// Codex Responses endpoint expects to lift the per-turn effort cap.
+const PERSISTENT_EFFORT: &str = "persistent";
+const PERSISTENT_WIRE_EFFORT: &str = "disabled";
+
+/// Legacy Codex CLI alias dropped from the catalog. Pre-upgrade conversations
+/// or restored subagents that still hold `"ultra"` resolve to `"xhigh"` on the
+/// wire, matching Codex CLI's own fallback, instead of failing with HTTP 400.
+const LEGACY_ULTRA_EFFORT: &str = "ultra";
+const LEGACY_ULTRA_WIRE_EFFORT: &str = "xhigh";
+
+/// Developer guidance added when persistent reasoning is selected. Kept
+/// concise and free of timestamps so the prefix stays cacheable, and free of
+/// Codex-CLI-only tools that Jush does not expose.
+const PERSISTENT_MODE_INSTRUCTIONS: &str = "<persistent_mode>\n\
+Persistent mode is active for this session. Work thoroughly end-to-end: treat a \
+first passing result as a starting point, check for weaknesses or gaps within \
+the user's scope, and verify your work before ending the turn. Do not stop at \
+partial progress or diminishing returns; stay within the user's authorization \
+and do not invent unrelated work.\n\
+</persistent_mode>";
 
 /// One encoded `input` item, kept with its raw JSON and lightweight semantic
 /// shape so incremental WebSocket continuations can match previously sent and
@@ -106,9 +128,17 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
     // rather than in the top-level `instructions` field, matching the Codex
     // CLI: newer models on the Codex backend render `instructions` after the
     // conversation history, leaving it out of the cached prefix on every turn.
+    let resolved = resolve_reasoning(request.thinking.as_ref());
     let mut input = responses_input(&request.items, &dialect);
+    let mut prefix = Vec::with_capacity(2);
     if !is_blank(&request.system_prompt) {
-        input.insert(0, InputItem::developer(&request.system_prompt));
+        prefix.push(InputItem::developer(&request.system_prompt));
+    }
+    if let Some(instructions) = persistent_instructions_for(resolved.persistent, request.purpose) {
+        prefix.push(InputItem::developer(instructions));
+    }
+    if !prefix.is_empty() {
+        input.splice(0..0, prefix);
     }
     let items: Vec<EncodedItem> = input.into_iter().map(encode_item).collect();
     let meta = BodyMeta {
@@ -128,7 +158,7 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
         include: if searches.web { &INCLUDE_SEARCH } else { &INCLUDE },
         prompt_cache_key: prompt_cache_key(request.cache_session()),
         text: Text { verbosity: "low" },
-        reasoning: responses_reasoning(request.thinking.as_ref(), SummaryOff::Auto),
+        reasoning: resolved.wire,
         service_tier: request.service_tier_id.as_deref(),
     };
     let meta_json = String::from_utf8(json_body(&meta)).expect("a JSON body is UTF-8");
@@ -210,6 +240,46 @@ fn parse_assistant_text(raw_json: &str) -> SemanticItem {
         Some(text) => SemanticItem::AssistantText(text),
         None => SemanticItem::SentOnly,
     }
+}
+
+struct ResolvedReasoning<'a> {
+    wire: Option<Reasoning<'a>>,
+    persistent: bool,
+}
+
+fn resolve_reasoning(thinking: Option<&ThinkingConfig>) -> ResolvedReasoning<'_> {
+    let Some(mut reasoning) = responses_reasoning(thinking, SummaryOff::Auto) else {
+        return ResolvedReasoning {
+            wire: None,
+            persistent: false,
+        };
+    };
+    let persistent = reasoning.effort == PERSISTENT_EFFORT;
+    if persistent {
+        reasoning.effort = PERSISTENT_WIRE_EFFORT;
+    } else if reasoning.effort == LEGACY_ULTRA_EFFORT {
+        reasoning.effort = LEGACY_ULTRA_WIRE_EFFORT;
+    }
+    ResolvedReasoning {
+        wire: Some(reasoning),
+        persistent,
+    }
+}
+
+/// Keep the persistent developer message on both turns and compaction so
+/// compaction repeats the session's cached prefix, while leaving one-shot
+/// utility calls (titles, suggested replies) without it.
+fn persistent_instructions_for(persistent: bool, purpose: RequestPurpose) -> Option<&'static str> {
+    (persistent && matches!(purpose, RequestPurpose::Turn | RequestPurpose::Compaction))
+        .then_some(PERSISTENT_MODE_INSTRUCTIONS)
+}
+
+/// The persistent-mode developer instructions prepended to `request`, if any.
+/// Shared with `CodexRuntime::prompt_prefix_addition` so prompt hashing and
+/// encoding stay in lockstep.
+pub(crate) fn persistent_mode_instructions(request: &InferenceRequest) -> Option<&'static str> {
+    let resolved = resolve_reasoning(request.thinking.as_ref());
+    persistent_instructions_for(resolved.persistent, request.purpose)
 }
 
 /// The body as the WebSocket's `response.create` message: the type, then

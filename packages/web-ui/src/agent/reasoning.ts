@@ -1,5 +1,5 @@
 import type { Component } from 'vue'
-import { Battery, BatteryCharging, BatteryFull, BatteryLow, BatteryMedium, Gauge } from '@lucide/vue'
+import { Battery, BatteryCharging, BatteryFull, BatteryLow, BatteryMedium, Gauge, Infinity as InfinityIcon } from '@lucide/vue'
 import { upperFirst } from '@jush-ai/utils'
 import { find, t } from './locales/text'
 import type { ModelInfo } from '../transport/protocol'
@@ -22,6 +22,7 @@ const EFFORT_ICONS: Record<string, Component> = {
   high: BatteryFull,
   xhigh: BatteryCharging,
   max: BatteryCharging,
+  persistent: InfinityIcon,
 }
 
 export interface ReasoningState {

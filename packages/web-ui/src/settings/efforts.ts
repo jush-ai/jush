@@ -12,8 +12,12 @@ export function effortLabel(effort: string): string {
       return t('efforts.medium')
     case 'high':
       return t('efforts.high')
+    case 'xhigh':
+      return t('efforts.xhigh')
     case 'max':
       return t('efforts.max')
+    case 'persistent':
+      return t('efforts.persistent')
     default:
       return upperFirst(effort)
   }

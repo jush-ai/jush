@@ -241,6 +241,14 @@ pub trait ProviderRuntime {
     fn effective_searches(&self, _request: &InferenceRequest) -> Searches {
         Searches::default()
     }
+
+    /// Extra developer or system instructions this runtime prepends to
+    /// `request` beyond `request.system_prompt`. Providers that inject
+    /// mode-specific developer prefixes override this so prompt hashing and
+    /// cache-miss diagnosis classify toggles as system-prompt changes.
+    fn prompt_prefix_addition(&self, _request: &InferenceRequest) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What made a session's next request known but for its input
@@ -452,17 +460,33 @@ impl InferenceRequest {
         self.affinity.as_deref().unwrap_or(&self.session_id)
     }
 
-    /// The hashes of the system prompt and of the tool definitions (including
-    /// any active vendor-hosted `searches`) the request sends, each the first
-    /// 16 hex digits of a SHA-256: enough to tell two prompts apart, which the
-    /// usage ledger and the log both say.
-    pub fn prompt_hashes(&self, searches: Searches) -> (String, String) {
+    /// The hashes of the system prompt (including any provider-injected
+    /// `prefix_addition`) and of the tool definitions (including any active
+    /// vendor-hosted `searches`) the request sends, each the first 16 hex
+    /// digits of a SHA-256: enough to tell two prompts apart, which the usage
+    /// ledger and the log both say.
+    pub fn prompt_hashes(
+        &self,
+        searches: Searches,
+        prefix_addition: Option<&str>,
+    ) -> (String, String) {
         use sha2::{Digest, Sha256};
-        let short = |text: &str| -> String {
-            Sha256::digest(text.as_bytes())[..8]
+        let short_digest = |digest: [u8; 32]| -> String {
+            digest[..8]
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
+        };
+        let short = |text: &str| -> String { short_digest(Sha256::digest(text.as_bytes()).into()) };
+        let system = match prefix_addition {
+            Some(addition) => {
+                let mut hasher = Sha256::new();
+                hasher.update(self.system_prompt.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(addition.as_bytes());
+                short_digest(hasher.finalize().into())
+            }
+            None => short(&self.system_prompt),
         };
         let mut tools: Vec<serde_json::Value> = self
             .tools
@@ -485,7 +509,7 @@ impl InferenceRequest {
                 }
             }));
         }
-        (short(&self.system_prompt), short(&serde_json::Value::Array(tools).to_string()))
+        (system, short(&serde_json::Value::Array(tools).to_string()))
     }
 }
 

@@ -342,4 +342,8 @@ impl ProviderRuntime for CodexRuntime {
     fn effective_searches(&self, request: &InferenceRequest) -> Searches {
         self.shared.searches.with_web(request.web_search)
     }
+
+    fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
+        request::persistent_mode_instructions(request)
+    }
 }

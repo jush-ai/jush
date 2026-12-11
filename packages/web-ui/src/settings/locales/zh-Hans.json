@@ -1118,7 +1118,9 @@
     "low": "低",
     "medium": "中",
     "high": "高",
-    "max": "最大"
+    "xhigh": "极高",
+    "max": "最大",
+    "persistent": "持久"
   },
   "login": {
     "title": "登录 {vendor}",

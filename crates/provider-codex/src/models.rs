@@ -27,6 +27,11 @@ use crate::{Shared, request::account_headers};
 /// Codex offers its Fast mode as the `priority` service tier.
 const FAST_TIER: &str = "priority";
 
+/// A Codex-CLI-only UI alias for its own multi-agent delegation; the Codex
+/// backend refuses `"ultra"` on the wire, and Jush owns subagent spawning
+/// separately from reasoning effort.
+const CLI_ONLY_EFFORT: &str = "ultra";
+
 /// A fresh read of the account's model list. A request refused with HTTP 401
 /// refreshes the token that was refused, once, and reads again.
 pub(crate) async fn list(shared: &Shared) -> Result<ProviderModelList, CatalogError> {
@@ -176,6 +181,7 @@ impl CodexModel {
             .supported_reasoning_levels
             .into_iter()
             .map(|level| level.effort.0)
+            .filter(|effort| effort != CLI_ONLY_EFFORT)
             .collect();
         ProviderModel {
             id: self.slug.0,

@@ -41,7 +41,7 @@ impl CodexReleases {
             url,
             accept: "application/json",
             // The Codex CLI release built into the provider.
-            built_in: "0.162.1",
+            built_in: "0.177.1",
             version: latest,
         };
         Self(KeptRelease::new(source, http, clock))

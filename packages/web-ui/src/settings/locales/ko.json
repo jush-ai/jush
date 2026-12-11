@@ -1118,7 +1118,9 @@
     "low": "낮음",
     "medium": "중간",
     "high": "높음",
-    "max": "최대"
+    "xhigh": "매우 높음",
+    "max": "최대",
+    "persistent": "지속"
   },
   "login": {
     "title": "{vendor}에 로그인",

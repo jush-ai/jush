@@ -1118,7 +1118,9 @@
     "low": "Bajo",
     "medium": "Medio",
     "high": "Alto",
-    "max": "Máximo"
+    "xhigh": "Muy alto",
+    "max": "Máximo",
+    "persistent": "Persistente"
   },
   "login": {
     "title": "Iniciar sesión en {vendor}",

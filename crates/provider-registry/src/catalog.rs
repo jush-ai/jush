@@ -404,10 +404,15 @@ impl ProviderRegistry {
     }
 }
 
+/// Bump when catalog parsing changes what a stored `CatalogRecord` contains
+/// (such as filtered efforts or accepted file extensions) so upgraded servers
+/// refresh persisted records instead of serving stale cached capabilities.
+const CATALOG_FORMAT_VERSION: u32 = 2;
+
 /// The digest a catalog record is kept under: the SHA-256 of the RFC 8785
-/// form of the entry's family, configuration and active account, so a
-/// changed entry starts from an empty cache
-/// (`crates/backend-database/src/columns.rs`).
+/// form of the entry's family, configuration, active account and catalog
+/// format version, so a changed entry or catalog rule starts from an empty
+/// cache (`crates/backend-database/src/columns.rs`).
 pub fn catalog_key(entry: &ProviderEntry) -> String {
     let config = match &entry.credential {
         EntryCredential::ApiKey(config) => serde_json::to_value(config),
@@ -419,6 +424,7 @@ pub fn catalog_key(entry: &ProviderEntry) -> String {
         "family": entry.family,
         "config": config,
         "account": entry.active().map(|account| account.as_str()),
+        "format": CATALOG_FORMAT_VERSION,
     });
     let canonical =
         serde_json_canonicalizer::to_string(&identity).expect("a JSON value has a canonical form");

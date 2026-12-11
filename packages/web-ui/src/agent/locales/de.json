@@ -370,7 +370,8 @@
       "medium": "Mittel",
       "high": "Hoch",
       "xhigh": "Sehr hoch",
-      "max": "Maximal"
+      "max": "Maximal",
+      "persistent": "Dauerhaft"
     },
     "loading": "Modelle werden geladen …",
     "unavailable": "Dieses Modell ist nicht verfügbar. Wähle zum Senden ein anderes."

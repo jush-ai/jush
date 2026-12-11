@@ -769,7 +769,7 @@ export function mockProviders(): MockProvider[] {
               '.webp',
               '.pdf'
             ],
-            efforts: ['low', 'medium', 'high']
+            efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']
           }
         ),
       ],
