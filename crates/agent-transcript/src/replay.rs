@@ -6,8 +6,9 @@
 //! text that says why.
 //!
 //! Replay reads only what the blocks hold for the model and which media the
-//! request's model accepts, never an ID or a time, and a block keeps its place,
-//! so the same history gives the same items for the same model in any session.
+//! request's model accepts, never an ID or a time, and once the first answer
+//! begins every block keeps its place, so the same history gives the same
+//! items for the same model in any session.
 //!
 //! Each request's items therefore begin with the previous request's. This is
 //! how a session keeps its vendor's prompt cache:
@@ -30,7 +31,7 @@ use jush_provider_common::{
 use jush_shared_types::{
     comments_content, sent_whole,
     AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
-    DocumentSource,
+    DocumentSource, EXECUTION_SOURCE, INSTRUCTIONS_SOURCE,
     PermissionOutcome,
     FileExtension, MediaSource, Model, ModelMediaKind, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
     ToolCallBlock, ToolResultContentBlock, UserContentBlock, WakeupPlacement,
@@ -171,6 +172,9 @@ pub struct Replay {
     /// How many leading items the latest answered request carried: those of
     /// the blocks before its answer.
     pub answered: usize,
+    /// How many leading items belong to workspace-shared static context
+    /// emitted ahead of the opening user message; `0` when none.
+    pub shared_context: usize,
 }
 
 /// A block a request carries.
@@ -182,16 +186,100 @@ pub struct ReplayedBlock {
     pub kept_past_summary: bool,
 }
 
+/// The block indices in `start..blocks.len()` in wire replay order, together
+/// with the last leading node-independent context block (`instructions`,
+/// `execution`) placed before the opening user message (if any).
+///
+/// Only context blocks marked `before_opening` when the opening turn first
+/// collected context move ahead of the opening `Block::User`, preserving their
+/// relative order. Existing transcripts without `before_opening`, and context
+/// blocks added on retries or later turns, remain in storage order so signed
+/// reasoning, recorded provider entries, and first-request prefixes are never
+/// invalidated.
+fn replay_order(blocks: &[Block], start: usize) -> (Vec<usize>, Option<usize>) {
+    let mut order: Vec<usize> = Vec::with_capacity(blocks.len().saturating_sub(start));
+    let mut cursor = start;
+    let window_prefix_shared = match blocks.get(start) {
+        Some(Block::CompactionBoundary(_)) => {
+            order.push(start);
+            cursor = start + 1;
+            false
+        }
+        Some(Block::Clear(_)) => {
+            order.push(start);
+            cursor = start + 1;
+            true
+        }
+        _ => true,
+    };
+    let mut shared_marker_block = None;
+    if matches!(blocks.get(cursor), Some(Block::User(_))) {
+        let run_start = cursor + 1;
+        let mut run_end = run_start;
+        while matches!(blocks.get(run_end), Some(Block::Context(_))) {
+            run_end += 1;
+        }
+        if run_end > run_start {
+            let mut leading = Vec::new();
+            let mut trailing = Vec::new();
+            for index in run_start..run_end {
+                let Block::Context(context) = &blocks[index] else {
+                    unreachable!("loop bounds check Block::Context");
+                };
+                if context.before_opening {
+                    leading.push(index);
+                } else {
+                    trailing.push(index);
+                }
+            }
+            if !leading.is_empty() {
+                if window_prefix_shared {
+                    shared_marker_block = leading_shared_breakpoint(blocks, &leading);
+                }
+                order.extend(leading);
+                order.push(cursor);
+                order.extend(trailing);
+                cursor = run_end;
+            }
+        }
+    }
+    order.extend(cursor..blocks.len());
+    (order, shared_marker_block)
+}
+
+/// The last block of the leading contiguous prefix whose sources are shared
+/// across nodes (`instructions`, `execution`). Root-only sources
+/// (`pinned_documents`), `side_questions`, plugins, and per-directory
+/// `working_directory` follow it so explicit cache breakpoints align between
+/// root, subagents, and worktrees.
+fn leading_shared_breakpoint(blocks: &[Block], leading: &[usize]) -> Option<usize> {
+    let mut last = None;
+    for &index in leading {
+        let Block::Context(context) = &blocks[index] else {
+            break;
+        };
+        if context.source == INSTRUCTIONS_SOURCE || context.source == EXECUTION_SOURCE {
+            last = Some(index);
+        } else {
+            break;
+        }
+    }
+    last
+}
+
 /// What `request` carries of its model's view.
 pub fn replay(request: &RequestView) -> Replay {
     let blocks = request.blocks();
     let start = replay_start(blocks);
     let answer = latest_answer(blocks);
     let kept = kept_past_summary(blocks, start);
+    let (order, shared_marker_block) = replay_order(blocks, start);
     let mut items = Vec::new();
     let mut replayed = Vec::new();
     let mut answered = 0;
-    for (index, block) in blocks.iter().enumerate().skip(start) {
+    let mut shared_context = 0;
+    for index in order {
+        let block = &blocks[index];
         if Some(index) == answer {
             answered = items.len();
         }
@@ -312,11 +400,15 @@ pub fn replay(request: &RequestView) -> Replay {
                 kept_past_summary,
             });
         }
+        if Some(index) == shared_marker_block {
+            shared_context = items.len();
+        }
     }
     Replay {
         items,
         blocks: replayed,
         answered,
+        shared_context,
     }
 }
 

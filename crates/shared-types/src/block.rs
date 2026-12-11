@@ -325,12 +325,16 @@ pub mod client_block {
 
     /// `block` as a client receives it.
     pub(super) fn sent(block: &Block) -> Cow<'_, Block> {
-        if block.entries().is_empty() {
+        let stripped_context = matches!(block, Block::Context(context) if context.before_opening);
+        if block.entries().is_empty() && !stripped_context {
             return Cow::Borrowed(block);
         }
         let mut sent = block.clone();
         if let Some(entries) = sent.entries_mut() {
             entries.clear();
+        }
+        if let Block::Context(context) = &mut sent {
+            context.before_opening = false;
         }
         Cow::Owned(sent)
     }
@@ -519,6 +523,14 @@ pub struct ContextBlock {
     #[schemars(skip)]
     #[garde(skip)]
     pub entries: Vec<Entry>,
+    /// Whether replay emits this block ahead of the window's opening `user`
+    /// block so stable context forms a shared prompt-cache prefix. Set only
+    /// when the opening turn first collects its context; false for earlier
+    /// transcripts and later blocks. Never sent to clients ([`client_block`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(skip)]
+    #[garde(skip)]
+    pub before_opening: bool,
 }
 
 /// The context source of the user's personal instructions and the

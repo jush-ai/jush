@@ -268,6 +268,7 @@ impl TranscriptLog {
         text: String,
         instructions: Vec<InstructionEntry>,
         cwd: Option<String>,
+        before_opening: bool,
     ) -> BlockId {
         let (id, created_at) = self.stamp();
         self.append(Block::Context(ContextBlock {
@@ -281,6 +282,7 @@ impl TranscriptLog {
             instructions,
             cwd,
             entries: Vec::new(),
+            before_opening,
         }));
         id
     }

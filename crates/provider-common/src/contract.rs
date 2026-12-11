@@ -533,8 +533,14 @@ pub enum PromptCache {
     /// A request of a session, a summary request included. Its first
     /// `answered_items` items are what the session's latest answered request
     /// carried; none when no request was answered since the last compaction
-    /// or clear.
-    Session { answered_items: usize },
+    /// or clear. Its first `shared_context_items` items are leading static
+    /// context blocks placed ahead of the opening user message so sibling
+    /// sessions can share a prefix cache breakpoint before diverging.
+    Session {
+        answered_items: usize,
+        #[serde(default)]
+        shared_context_items: usize,
+    },
 }
 
 impl InferenceRequest {

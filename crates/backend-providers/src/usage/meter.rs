@@ -166,7 +166,7 @@ impl Calls {
         Self {
             system_hash,
             tools_hash,
-            new_prompt: matches!(request.prompt_cache, PromptCache::Session { answered_items: 0 }),
+            new_prompt: matches!(request.prompt_cache, PromptCache::Session { answered_items: 0, .. }),
             agent: request.agent,
             turn: request.purpose.belongs_to_turn().then(|| request.turn_id.clone()),
             purpose: request.purpose,

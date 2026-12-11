@@ -59,7 +59,10 @@ use jush_agent_transcript::{
 use jush_provider_common::{
     ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun,
 };
-use jush_shared_types::{Block, BlockId, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView, ToolView};
+use jush_shared_types::{
+    Block, BlockId, InstructionEntry, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView,
+    ToolView, USER_TIME_SOURCE,
+};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -392,7 +395,8 @@ async fn stream(
         let model = s.read(|core| core.model.clone());
         let window = cancel.guard(compaction::window_in_use(s, &model)).await?;
         s.update(|core| core.count_request());
-        let request = request(s, cancel, window).await?;
+        let first_attempt = attempt == 1 && refusal_passes == 0;
+        let request = request(s, cancel, window, first_attempt).await?;
         let request_id = request.request_id.clone();
         let start = s.read(|core| core.transcript.len());
         let mut runtime = s
@@ -530,19 +534,21 @@ async fn request(
     s: &SessionShared,
     cancel: &TurnCancel,
     window: Option<u64>,
+    first_attempt: bool,
 ) -> Result<InferenceRequest, TurnError> {
     // Only the context the model receives counts as seen: a block before
     // the last compaction boundary or clear is gone, so its source tells
     // the model again.
     // A block is current when the running action wrote it.
     let (seen, turn) = s.read(|core| {
-        let seen: Vec<(String, String, bool)> = core
+        let seen: Vec<(String, String, Vec<InstructionEntry>, bool)> = core
             .replayed()
             .iter()
             .filter_map(|block| match block {
                 Block::Context(context) => Some((
                     context.source.clone(),
                     context.text.clone(),
+                    context.instructions.clone(),
                     core.action_wrote(&context.id),
                 )),
                 _ => None,
@@ -552,13 +558,24 @@ async fn request(
     });
     let seen: Vec<SeenContext<'_>> = seen
         .iter()
-        .map(|(source, text, current)| SeenContext { source, text, current: *current })
+        .map(|(source, text, instructions, current)| SeenContext {
+            source,
+            text,
+            instructions,
+            current: *current,
+        })
         .collect();
     let news = cancel.guard(s.runtime.context(&seen, &turn)).await?;
     if !news.is_empty() {
         s.update(|core| {
+            let opening = first_attempt
+                && matches!(
+                    core.replayed(),
+                    [Block::User(_)] | [Block::Clear(_), Block::User(_)]
+                );
             for news in news {
-                core.push_context(news);
+                let before_opening = opening && news.source != USER_TIME_SOURCE;
+                core.push_context(news, before_opening);
             }
         });
         persist::flush(s).await?;

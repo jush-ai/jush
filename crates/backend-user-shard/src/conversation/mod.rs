@@ -228,10 +228,10 @@ pub(crate) fn conversation_parts(
     ConversationParts { agent, titles, suggested_replies }
 }
 
-/// The context sources a node asks before each provider request, in order:
-/// the user's time, the product's execution context, the instructions, the
-/// side questions, the pinned documents, then each plugin that is one, in
-/// registration order.
+/// The context sources a node asks before each provider request, ordered from
+/// most stable to most volatile so shared prefixes stay cacheable:
+/// instructions, execution context, pinned documents, side questions, plugins
+/// in registration order, and the user's time last.
 fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn ContextSource>]> {
     let execution = Rc::new(ExecutionContext {
         shard: shard.clone(),
@@ -250,5 +250,9 @@ fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn Conte
                 plugin,
             }) as Rc<dyn ContextSource>
         });
-    [time, execution, instructions, side_questions, pinned].into_iter().chain(plugins).collect()
+    [instructions, execution, pinned, side_questions]
+        .into_iter()
+        .chain(plugins)
+        .chain(std::iter::once(time))
+        .collect()
 }

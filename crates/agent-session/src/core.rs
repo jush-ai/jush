@@ -2572,7 +2572,7 @@ impl SessionCore {
         self.commit();
     }
 
-    pub(super) fn push_context(&mut self, news: crate::runtime::NewContext) {
+    pub(super) fn push_context(&mut self, news: crate::runtime::NewContext, before_opening: bool) {
         let turn = self.turn();
         let id = self.transcript.push_context(
             turn,
@@ -2581,6 +2581,7 @@ impl SessionCore {
             news.text,
             news.instructions,
             news.cwd,
+            before_opening,
         );
         if let Activity::Running(run) = &mut self.activity {
             run.contexts.push(id);
@@ -3122,6 +3123,7 @@ impl SessionCore {
             service_tier_id: self.model.service_tier_id.clone(),
             prompt_cache: PromptCache::Session {
                 answered_items: replayed.answered,
+                shared_context_items: replayed.shared_context,
             },
             cancel,
             account: self.account.clone(),
@@ -3213,6 +3215,7 @@ impl SessionCore {
             service_tier_id: model.service_tier_id.clone(),
             prompt_cache: PromptCache::Session {
                 answered_items: replayed.answered,
+                shared_context_items: replayed.shared_context,
             },
             cancel: CancellationToken::new(),
             account: self.account.clone(),

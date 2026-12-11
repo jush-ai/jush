@@ -231,22 +231,27 @@ fn body<'a>(request: &'a InferenceRequest, form: ThinkingForm, ttl: Option<&'a s
     // more than that (ten parallel tool calls with their results), and one mark
     // at the end would miss the previous request's entry.
     //
-    // So a session's request carries up to three marks:
+    // So a session's request carries up to four marks (Anthropic's limit):
     //
-    // - the shared prefix;
+    // - the system/tools prefix;
+    // - the leading shared context prefix (instructions, execution);
     // - the last block the session's latest answered request carried;
     // - the request's last block.
     //
     // They are the block form, not the top-level automatic one, which
     // compatible endpoints do not all accept.
     let messages = match request.prompt_cache {
-        PromptCache::Off => messages(&request.items, 0).0,
-        PromptCache::Session { answered_items } => {
-            let (mut messages, answered_end) = messages(&request.items, answered_items);
+        PromptCache::Off => messages(&request.items, 0, 0).0,
+        PromptCache::Session {
+            answered_items,
+            shared_context_items,
+        } => {
+            let (mut messages, shared_end, answered_end) =
+                messages(&request.items, shared_context_items, answered_items);
             let mark = cache_mark(ttl);
             mark_shared_prefix(&mut system, &mut tools, mark);
             let request_end = last_position(&messages);
-            for position in [answered_end, request_end].into_iter().flatten() {
+            for position in [shared_end, answered_end, request_end].into_iter().flatten() {
                 mark_at(&mut messages, position, mark);
             }
             messages
@@ -355,20 +360,29 @@ fn thinking(
 /// The transcript as messages: consecutive items of one role share a message.
 ///
 /// So a turn's text, thinking and tool uses form one assistant message, and the
-/// tool results that answer them one user message. Also the position of the
-/// last block of the first `answered` items, none while they have no block.
-fn messages(items: &[InferenceItem], answered: usize) -> (Vec<Message<'_>>, Option<Position>) {
+/// tool results that answer them one user message. Also the positions of the
+/// last blocks of the first `shared` items and the first `answered` items,
+/// none while either has no block.
+fn messages(
+    items: &[InferenceItem],
+    shared: usize,
+    answered: usize,
+) -> (Vec<Message<'_>>, Option<Position>, Option<Position>) {
     let mut messages: Vec<Message<'_>> = Vec::new();
+    let mut shared_end = None;
     let mut answered_end = None;
     for (count, item) in (1..).zip(items) {
         if let Some((role, content)) = item_content(item) {
             append(&mut messages, role, content);
         }
+        if count == shared {
+            shared_end = last_position(&messages);
+        }
         if count == answered {
             answered_end = last_position(&messages);
         }
     }
-    (messages, answered_end)
+    (messages, shared_end, answered_end)
 }
 
 /// What one item adds to the messages: its role and blocks, or nothing for

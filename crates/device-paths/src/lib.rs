@@ -225,13 +225,85 @@ impl DevicePaths {
 }
 
 /// `path` relative to `directory` when it is inside it, `.` for
-/// `directory` itself; none when it is outside. Each path is read in the
-/// form its text has, a Windows one by its drive or share.
+/// `directory` itself; none when it is outside. Both paths are read in the
+/// form `directory` has: a Windows one by its drive or share (comparing
+/// components without case and accepting both `/` and `\`), and a Posix one
+/// comparing components exactly with `\` as a literal character.
 pub fn relative_to(directory: &str, path: &str) -> Option<String> {
-    let path = typed_path::Utf8TypedPath::derive(path).normalize();
-    let directory = typed_path::Utf8TypedPath::derive(directory).normalize();
-    let relative = path.strip_prefix(&directory).ok()?.to_string();
-    Some(if relative.is_empty() { ".".to_owned() } else { relative })
+    relative_parts(directory, path).map(|(windows, parts)| {
+        if parts.is_empty() {
+            ".".to_owned()
+        } else if windows {
+            parts.join("\\")
+        } else {
+            parts.join("/")
+        }
+    })
+}
+
+/// Like [`relative_to`], but joins Windows relative components with `/` so
+/// identical in-tree paths across operating systems share the same spelling,
+/// while preserving literal `\` characters inside Posix component names.
+pub fn relative_slash(directory: &str, path: &str) -> Option<String> {
+    relative_parts(directory, path).map(|(_, parts)| {
+        if parts.is_empty() {
+            ".".to_owned()
+        } else {
+            parts.join("/")
+        }
+    })
+}
+
+/// Relative components of `path` under `directory`, together with whether
+/// `directory` is a Windows path.
+fn relative_parts(directory: &str, path: &str) -> Option<(bool, Vec<String>)> {
+    use typed_path::{
+        Utf8Component, Utf8TypedPath, Utf8UnixComponent, Utf8UnixPath, Utf8WindowsComponent,
+        Utf8WindowsPath,
+    };
+    if directory.is_empty() {
+        return None;
+    }
+    match Utf8TypedPath::derive(directory) {
+        Utf8TypedPath::Unix(directory) => {
+            let directory = directory.normalize();
+            let path = Utf8UnixPath::new(path).normalize();
+            let relative = path.strip_prefix(&directory).ok()?;
+            let mut parts = Vec::new();
+            for part in relative.components() {
+                let Utf8UnixComponent::Normal(name) = part else {
+                    return None;
+                };
+                parts.push(name.to_owned());
+            }
+            Some((false, parts))
+        }
+        Utf8TypedPath::Windows(directory) => {
+            let directory = directory.normalize();
+            let path = Utf8WindowsPath::new(path).normalize();
+            let dir_parts: Vec<String> = directory
+                .components()
+                .map(|part| part.as_str().replace('/', "\\").to_lowercase())
+                .collect();
+            let path_parts: Vec<_> = path.components().collect();
+            if path_parts.len() < dir_parts.len() {
+                return None;
+            }
+            for (dir_part, path_part) in dir_parts.iter().zip(&path_parts) {
+                if path_part.as_str().replace('/', "\\").to_lowercase() != *dir_part {
+                    return None;
+                }
+            }
+            let mut parts = Vec::new();
+            for part in &path_parts[dir_parts.len()..] {
+                let Utf8WindowsComponent::Normal(name) = part else {
+                    return None;
+                };
+                parts.push((*name).to_owned());
+            }
+            Some((true, parts))
+        }
+    }
 }
 
 /// Whether `path` is `directory` or inside it, judged by their parts after `.`

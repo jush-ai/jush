@@ -76,7 +76,7 @@ use jush_provider_common::{ProviderRuntime, RequestLimits, ToolDefinition};
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{
     Clock, CommandEnd, CommandId, CommandReport, ModelSelection, ReportEvent, NodeId, QueuedMessage, TurnId,
-    WORKING_DIRECTORY_SOURCE,
+    USER_TIME_SOURCE, WORKING_DIRECTORY_SOURCE,
 };
 use futures_util::{FutureExt, future::LocalBoxFuture};
 
@@ -904,7 +904,11 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 let own: Vec<SeenBlock<'_>> = seen
                     .iter()
                     .filter(|seen| seen.source == name)
-                    .map(|seen| SeenBlock { text: seen.text, current: seen.current })
+                    .map(|seen| SeenBlock {
+                        text: seen.text,
+                        instructions: seen.instructions,
+                        current: seen.current,
+                    })
                     .collect();
                 (name, source.context(node, turn, &own).await)
             });
@@ -929,7 +933,17 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                     ),
                 }
             }
-            news.extend(working_directory(placement.map(|placement| placement.directory), device.as_deref(), seen));
+            if let Some(cwd) = working_directory(
+                placement.map(|placement| placement.directory),
+                device.as_deref(),
+                seen,
+            ) {
+                if let Some(position) = news.iter().position(|item| item.source == USER_TIME_SOURCE) {
+                    news.insert(position, cwd);
+                } else {
+                    news.push(cwd);
+                }
+            }
             news
         })
     }
@@ -960,10 +974,25 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         tracing::info_span!(parent: None, "node", conversation = %self.root, node = %self.node)
     }
 
-    /// A side question's requests name the root's session to their
-    /// provider, so they read the conversation's prompt cache.
+    /// Cache routing affinity for the node's requests:
+    ///
+    /// - root: none (uses its own conversation ID);
+    /// - side question or inherit-profile subagent: the root conversation ID;
+    /// - named-profile subagent: scoped to `(root, profile)` so sibling
+    ///   subagents with identical profile instructions share their Call-1
+    ///   prefix cache while distinct profiles spread across shards.
     fn affinity(&self) -> Option<String> {
-        self.record.borrow().side.is_some().then(|| self.root.to_string())
+        let record = self.record.borrow();
+        if record.side.is_some() {
+            return Some(self.root.to_string());
+        }
+        if self.node == self.root {
+            return None;
+        }
+        match record.profile.as_deref() {
+            Some(profile) => Some(format!("{}:profile:{profile}", self.root)),
+            None => Some(self.root.to_string()),
+        }
     }
 
     /// A tree's root is named by its conversation's ID.

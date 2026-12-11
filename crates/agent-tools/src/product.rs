@@ -556,6 +556,9 @@ impl From<String> for ContextAnswer {
 #[derive(Debug, Clone, Copy)]
 pub struct SeenBlock<'a> {
     pub text: &'a str,
+    /// What an instructions block's text holds, in order; empty for other
+    /// sources.
+    pub instructions: &'a [InstructionEntry],
     /// Written by the node's running action: since its turn started, or
     /// since the turn last resumed, was retried or ran again.
     pub current: bool,
