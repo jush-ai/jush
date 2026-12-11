@@ -21,6 +21,7 @@ mod quota;
 mod releases;
 mod request;
 mod run;
+mod session;
 mod transport;
 
 use std::{
@@ -291,29 +292,40 @@ impl Provider for CodexProvider {
         Ok(Box::new(CodexRuntime {
             shared: self.shared.clone(),
             http: env.http,
+            session: session::Session::default(),
         }))
     }
 }
 
-/// A session's runtime: it holds nothing between runs.
+/// A session's runtime: keeps the turn's sticky-routing token, a kept
+/// WebSocket connection and the continuation baseline of its last response.
 struct CodexRuntime {
     shared: Arc<Shared>,
     http: jush_provider_common::ProviderHttp,
+    session: session::Session,
 }
 
 impl ProviderRuntime for CodexRuntime {
     fn run(&mut self, request: InferenceRequest) -> ProviderRun<'_> {
-        run::run(self.shared.clone(), self.http.clone(), request).boxed_local()
+        run::run(
+            self.shared.clone(),
+            self.http.clone(),
+            self.session.clone(),
+            request,
+        )
+        .boxed_local()
     }
 
     fn fresh(&self) -> Box<dyn ProviderRuntime> {
         Box::new(CodexRuntime {
             shared: self.shared.clone(),
             http: self.http.clone(),
+            session: session::Session::default(),
         })
     }
 
     fn close(&mut self) -> LocalBoxFuture<'_, ()> {
+        self.session.close();
         Box::pin(async {})
     }
 

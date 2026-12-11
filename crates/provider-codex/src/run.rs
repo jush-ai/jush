@@ -22,15 +22,17 @@ use crate::{
     CodexConfig, LABEL, SIGNATURE_TAG, Shared, TransportMode,
     failure::{read_codex_failure, with_usage_limit},
     request,
-    transport::{self, OpenError, Refusal},
+    session::Session,
+    transport::{self, OpenError, Refusal, SocketScope},
 };
 
 /// A run of `request`. It checks its token before each step and races every
 /// wait on the vendor against it; a cancelled run ends without a further
-/// event, and dropping the stream drops the connection.
+/// event, and dropping an incomplete stream closes its connection.
 pub(crate) fn run(
     shared: Arc<Shared>,
     http: jush_provider_common::ProviderHttp,
+    state: Session,
     request: InferenceRequest,
 ) -> impl Stream<Item = ProviderEvent> {
     async_stream::stream! {
@@ -38,7 +40,9 @@ pub(crate) fn run(
         if cancel.is_cancelled() {
             return;
         }
-        let session_id = request.cache_session().to_owned();
+        state.begin_turn(&request.turn_id);
+        let cache_session = request.cache_session().to_owned();
+        let thread_id = request.session_id.clone();
         let request_id = request.request_id.clone();
         let model = request.model_id.clone();
         let websocket = shared.transport != TransportMode::Sse;
@@ -74,12 +78,26 @@ pub(crate) fn run(
                     return;
                 }
             };
-            let headers = request::inference_headers(&credentials, &shared.user_agent, &session_id, &request_id);
+            state.ensure_account(credentials.account_id.as_str());
+            let turn_state = state.turn_state();
+            let headers = request::inference_headers(
+                &credentials,
+                &shared.user_agent,
+                &cache_session,
+                &thread_id,
+                &request_id,
+                turn_state.as_deref(),
+            );
+            let scope = SocketScope {
+                account_id: credentials.account_id.as_str(),
+                cache_session: &cache_session,
+                thread_id: &thread_id,
+            };
             let mut observed = Vec::new();
             let opened = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                opened = transport::open(&shared, &http, &headers, &body, &cancel, &mut observed) => opened,
+                opened = transport::open(&shared, &http, &state, scope, &headers, &body, &cancel, &mut observed) => opened,
             };
             if !observed.is_empty() {
                 yield ProviderEvent::Call(CallEvent::Observed(observed));
@@ -89,6 +107,7 @@ pub(crate) fn run(
                 // The refused attempt is a call of its own, and the next one
                 // starts.
                 Err(OpenError::Refused(refusal)) if refusal.status == StatusCode::UNAUTHORIZED && refused_token.is_none() => {
+                    state.drop_websocket("auth_expired");
                     refused_token = Some(credentials.access_token);
                     yield VendorCall::refused(Some(ErrorCode::AuthExpired));
                     yield ProviderEvent::Call(CallEvent::Started);
