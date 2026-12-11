@@ -101,6 +101,7 @@ const menu: ContextMenuDeclaration = {
 <template>
   <div ref="root" v-context-menu="menu" :data-reply-text="blockId" class="px-[var(--agent-pad-x,2rem)] py-1.5">
     <StreamedMarkdown
+      :block-id="blockId"
       :content="content"
       :streaming="isStreaming"
       :arrivals="arrivals()"

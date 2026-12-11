@@ -60,6 +60,8 @@ const props = defineProps<{
   held?: boolean
   /** The field stands for the page's selection, which the keys the page answers act on while it holds no words; not for a picture. */
   pageKeys?: boolean
+  /** Copies the selection when the browser's host selection does not hold it (as for a widget frame). */
+  copy?: () => void
 }>()
 
 const message = defineModel<DraftMessage>({ default: () => ({ text: '', fileIds: [] }) })
@@ -188,6 +190,12 @@ function onKeydown(event: KeyboardEvent): void {
       event.preventDefault()
       event.stopPropagation()
       document.execCommand('copy')
+    } else if (props.copy) {
+      event.preventDefault()
+      event.stopPropagation()
+      props.copy()
+      framed.value?.focusFrame()
+      field.value?.takeFocus()
     }
     return
   }

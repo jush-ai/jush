@@ -1,7 +1,7 @@
 //! A comment on rendered text: what the user selected in a text block of the
-//! agent's reply, or in a Markdown document's preview, and what they wrote
-//! about it, waiting in the conversation's draft and then sent with a
-//! message.
+//! agent's reply, in a reply block such as a widget, or in a Markdown
+//! document's preview, and what they wrote about it, waiting in the
+//! conversation's draft and then sent with a message.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,18 @@ pub enum CommentOn {
     Reply {
         #[garde(skip)]
         block_id: BlockId,
+    },
+    /// A plugin's reply block inside a reply, such as a widget
+    /// (`<widget id="w1" />`), named by its reply block, tag, ID and title.
+    ReplyBlock {
+        #[garde(skip)]
+        block_id: BlockId,
+        #[garde(length(min = 1, max = 64))]
+        tag: String,
+        #[garde(length(min = 1, max = 64))]
+        id: String,
+        #[garde(length(min = 1))]
+        title: String,
     },
     /// A file of a device, by its absolute path, as Files or another
     /// device's tab previews it.
@@ -214,17 +226,19 @@ pub fn comments_content(comments: &[MessageComment]) -> Vec<UserContentBlock> {
 }
 
 impl CommentOn {
-    /// The line that names a document before the comments on it, as the model
-    /// reads it: a file as a link to a device's file names it,
-    /// `` `device:<id>/abs/path`: ``, its device named even when it is the
-    /// conversation's, which a move changes and a transcript does not record,
-    /// and a Windows path after a slash with forward slashes, as a `file:`
-    /// URL writes it: `device:<id>/C:/Users/alex/plan.md`; an attachment by
-    /// its name and number, `` `plan.md` (attachment a7): ``. None for a reply,
-    /// which the model wrote and knows.
+    /// The line that names a reply block or document before the comments on it,
+    /// as the model reads it: a reply block by its title, tag and ID,
+    /// `` `Weekly orders` (widget w1): ``; a file as a link to a device's file
+    /// names it, `` `device:<id>/abs/path`: ``, its device named even when it
+    /// is the conversation's, which a move changes and a transcript does not
+    /// record, and a Windows path after a slash with forward slashes, as a
+    /// `file:` URL writes it: `device:<id>/C:/Users/alex/plan.md`; an
+    /// attachment by its name and number, `` `plan.md` (attachment a7): ``.
+    /// None for a reply, which the model wrote and knows.
     pub fn heading(&self) -> Option<String> {
         match self {
             Self::Reply { .. } => None,
+            Self::ReplyBlock { tag, id, title, .. } => Some(format!("`{title}` ({tag} {id}):")),
             Self::File { device, path } => {
                 if path.starts_with('/') {
                     Some(format!("`device:{device}{path}`:"))

@@ -57,12 +57,18 @@ const following = new Set<string>()
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Check, Images, Share } from '@lucide/vue'
-import { IconButton, useCopy, usePage, windowHeight } from '@jush-ai/plugin-sdk'
+import { IconButton, useCopy, usePage, windowHeight, type ReplyBlockCommenting } from '@jush-ai/plugin-sdk'
 import { widgetFactsSchema, type FrameSize, type WidgetFacts } from './generated/plugin'
 import { t } from './locales/text'
 import WidgetFrame from './WidgetFrame.vue'
 
-const props = defineProps<{ id: string, facts: unknown, share?: (title: string) => void, whole?: boolean }>()
+const props = defineProps<{
+  id: string
+  facts: unknown
+  share?: (title: string) => void
+  comments?: ReplyBlockCommenting
+  whole?: boolean
+}>()
 const page = usePage()
 
 /** The frame's height while a page that declares no size has not reported its own. */
@@ -244,6 +250,7 @@ function shareWidget(): void {
           :id="id"
           ref="frame"
           :title="title"
+          :comments="whole ? undefined : comments"
           @height="onHeight"
           @unavailable="unavailable = true"
         />

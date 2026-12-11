@@ -4,7 +4,7 @@ import type { ShownError } from '../infra/errors'
 import { pageLog } from '../infra/log'
 import { viewReady } from '../infra/view-timing'
 import type { ProviderFailureFacts } from '@jush-ai/protocol'
-import { computed, nextTick, onBeforeUnmount, onScopeDispose, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useDebounceFn, useElementSize, useResizeObserver } from '@vueuse/core'
 import type { QueuedMessage, SessionPhase } from '@jush-ai/protocol'
 import { useBlockVirtualizer, type PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
@@ -243,12 +243,19 @@ function replyText(on: CommentOn): HTMLElement | null {
   const reply = replyOf(on)
   return reply === null ? null : rowsRoot.value?.querySelector<HTMLElement>(`[data-reply-text="${CSS.escape(reply)}"] .markdown-body`) ?? null
 }
-const onReplies = (on: CommentOn): boolean => on.kind === 'reply'
+const onReplies = (on: CommentOn): boolean => on.kind === 'reply' || on.kind === 'reply_block'
+let blockRevealSeq = 0
+const revealedBlockComment = shallowRef<{ id: string; blockId: string; tag: string; replyBlockId: string; seq: number } | null>(null)
+function consumeBlockReveal(seq: number): void {
+  if (revealedBlockComment.value?.seq === seq)
+    revealedBlockComment.value = null
+}
 // A reply's selection offers Comment while the list takes comments.
 provideReplySelectionTools({
   selection: (reply, selected, streaming) => comments.value?.selectionTools(reply, selected, streaming) ?? [],
   field: (reply, selected, streaming) => comments.value?.selectionField(reply, selected, streaming) ?? null,
   picture: (reply, image, streaming) => comments.value?.pictureTools(reply, image, streaming) ?? [],
+  block: (blockId, tag, id, index, streaming) => comments.value?.blockCommenting(blockId, tag, id, index, streaming) ?? null,
 })
 
 /**
@@ -510,10 +517,11 @@ function revealAndMark(id: string): boolean {
   return true
 }
 
-/** A comment on the reply's text block `blockId`, which the pill shows. */
+/** A comment on the reply's text block `blockId`, or on a reply block inside it, which the pill or bubble shows. */
 interface ReplyComment {
   id: string
   blockId: string
+  block?: { tag: string; id: string }
 }
 
 /**
@@ -525,8 +533,10 @@ let awaitedComment: ReplyComment | null = null
 /**
  * Brings the comment's box into view and marks it: the list places the box,
  * which may stand far down its reply's row, as it places an open run's step.
- * Returns false when the list does not hold the block, which the host reads
- * in.
+ * For a comment on a reply block, also asks the block to scroll its highlight
+ * into view, and falls back to the block itself when the list draws no
+ * comment layer (as in an archived conversation). Returns false when the list
+ * does not hold the block, which the host reads in.
  */
 function revealComment(comment: ReplyComment): boolean {
   const scroller = scrollContainer.value
@@ -536,11 +546,17 @@ function revealComment(comment: ReplyComment): boolean {
     return false
   }
   awaitedComment = null
-  const box = `[data-comment-id="${CSS.escape(comment.id)}"]`
-  reveal(target.row, props.bottomOffset, box)
+  const selector = props.commenting
+    ? `[data-comment-id="${CSS.escape(comment.id)}"]`
+    : comment.block
+      ? `[data-reply-block="${CSS.escape(comment.block.tag)}"][data-reply-block-id="${CSS.escape(comment.block.id)}"]`
+      : `[data-comment-id="${CSS.escape(comment.id)}"]`
+  reveal(target.row, props.bottomOffset, selector)
   revealing?.abort()
   revealing = new AbortController()
-  highlightFound(scroller, `[data-block-id="${CSS.escape(target.row)}"] ${box}`, revealing.signal, { scroll: false })
+  highlightFound(scroller, `[data-block-id="${CSS.escape(target.row)}"] ${selector}`, revealing.signal, { scroll: false })
+  if (comment.block)
+    revealedBlockComment.value = { id: comment.id, blockId: comment.blockId, tag: comment.block.tag, replyBlockId: comment.block.id, seq: ++blockRevealSeq }
   return true
 }
 watch(
@@ -843,6 +859,8 @@ defineExpose({
             :sent="sentComments ?? []"
             :asking="asking"
             :hold-for-reader="holdForReader"
+            :revealed-block-comment="revealedBlockComment"
+            @consume-reveal="consumeBlockReveal"
           />
           <!--
             The rows slide to their places (`moveRows`): the clip keeps a sliding

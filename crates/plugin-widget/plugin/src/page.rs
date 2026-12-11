@@ -12,14 +12,16 @@
 //!   theme (`packages/web-ui/src/styles/base.css`), so `bg-surface` is the
 //!   product's surface, and the same names as the root's properties, which a
 //!   script reads before Tailwind's build has generated its own;
-//! - the product's theme values, its stylesheet's light and dark blocks, and
-//!   its appearance stylesheet, which follow the root's `data-theme`,
-//!   `data-tone` and `data-accent`, as the product's own pages do;
+//! - the product's theme values, its stylesheet's light and dark blocks, its
+//!   comment highlight rules, and its appearance stylesheet, which follow the
+//!   root's `data-theme`, `data-tone` and `data-accent`, as the product's own
+//!   pages do;
 //! - the base sheet;
 //! - the script that sets the root's appearance from the frame's name, or
 //!   the default look in a page named nothing, reports the page's height,
-//!   and draws a picture of the page with html-to-image, which it loads from
-//!   the plugin's files at the first ask.
+//!   bridges text selection and comment highlights with its parent frame, and
+//!   draws a picture of the page with html-to-image, which it loads from the
+//!   plugin's files at the first ask.
 //!
 //! A frame whose appearance changes draws its page again under its new name:
 //! a chart a script drew holds the colors it read.
@@ -152,21 +154,30 @@ pub(crate) fn bootstrapped(page: &str, prelude: &str, tailwind: Tailwind) -> Str
     format!("<head>{bootstrap}</head>{page}")
 }
 
-/// The product's light and dark theme blocks, `[data-theme="..."] { ... }`.
+/// The product's light and dark theme blocks and its comment highlight rules
+/// (`::highlight(comment)` and `::highlight(comment-sent)`), read from the
+/// product's stylesheet so widget marks share one source of truth.
 fn theme_values() -> String {
-    ["[data-theme=\"dark\"] {", "[data-theme=\"light\"] {"]
-        .iter()
-        .map(|open| {
-            let start = PRODUCT_THEME
-                .find(&format!("\n{open}"))
-                .expect("the product's stylesheet has its light and dark themes")
-                + 1;
-            let end = PRODUCT_THEME[start..]
-                .find("\n}")
-                .map_or(PRODUCT_THEME.len(), |at| start + at + 2);
-            format!("{}\n", &PRODUCT_THEME[start..end])
-        })
-        .collect()
+    [
+        "[data-theme=\"dark\"] {",
+        "[data-theme=\"light\"] {",
+        "::highlight(comment) {",
+        "::highlight(comment-sent) {",
+        "[data-theme=\"light\"] ::highlight(comment) {",
+        "[data-theme=\"light\"] ::highlight(comment-sent) {",
+    ]
+    .iter()
+    .map(|open| {
+        let start = PRODUCT_THEME
+            .find(&format!("\n{open}"))
+            .expect("the product's stylesheet has its theme and comment highlight blocks")
+            + 1;
+        let end = PRODUCT_THEME[start..]
+            .find("\n}")
+            .map_or(PRODUCT_THEME.len(), |at| start + at + 2);
+        format!("{}\n", &PRODUCT_THEME[start..end])
+    })
+    .collect()
 }
 
 /// The color and font declarations of the product's `@theme`.

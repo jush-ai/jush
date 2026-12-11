@@ -3395,7 +3395,7 @@ export const useConversations = defineStore('conversations', () => {
       return
     }
     // In the order the conversation reads them, as the pill lists them.
-    const comments = inReadingOrder(conversation.comments, latestBlocks(conversation.history).map((block) => block.id))
+    const comments = inReadingOrder(conversation.comments, latestBlocks(conversation.history))
     // The waiting comments go with the message, whether it steers or queues.
     const fileIds = messageFiles(conversation).map((file) => file.id)
     // The message leaves the composer as it becomes one on its way, in one

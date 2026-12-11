@@ -14,7 +14,15 @@ import {
 import { heldSelection } from '../../ui/drawn-selection'
 import SelectionField from './SelectionField.vue'
 import type { DraftMessage } from './comments'
-import { chosenWay, closePictureField, pictureField, type FieldWay } from './selection-field'
+import {
+  blockPress,
+  blockSelection,
+  chosenWay,
+  closePictureField,
+  pictureField,
+  reportBlockSelection,
+  type FieldWay,
+} from './selection-field'
 
 /**
  * The page's one comment field, which the app mounts once at its root. It
@@ -22,6 +30,8 @@ import { chosenWay, closePictureField, pictureField, type FieldWay } from './sel
  *
  * - the page's selection, while it holds one object's own text and the object
  *   offers a field for it (`selectionField`)
+ * - a plugin reply block's selection reported from a sandboxed frame
+ *   (`blockSelection`)
  * - a picture a menu's Comment or Ask opened it on (`pictureField`)
  *
  * It is centered under the selected lines, or the picture, once the mouse that
@@ -71,16 +81,37 @@ const busy = ref(false)
 const focusWanted = ref(false)
 /** The range the user closed the field on, which does not open it again until the next press. */
 let dismissed: Range | null = null
+/** The reply-block selection the user closed the field on, which does not reopen until a new selection or press. */
+const dismissedBlock = shallowRef<{ source: symbol; start: number; end: number } | null>(null)
 
 const floating = ref<HTMLElement>()
 const box = ref<InstanceType<typeof SelectionField>>()
 const message = ref<DraftMessage>({ text: '', fileIds: [] })
 
-/** What the field stands by: a picture a menu chose, or else the selection. */
+function sameBlockEnd(
+  a: { source: symbol; start: number; end: number },
+  b: { source: symbol; start: number; end: number },
+): boolean {
+  return a.source === b.source && (a.start === b.start || a.end === b.end)
+}
+
+/** The active reply-block selection when not dismissed by Escape or hidden on a phone. */
+const shownBlock = computed(() => {
+  const now = blockSelection.value
+  if (!now || phone.value)
+    return null
+  const closed = dismissedBlock.value
+  return closed && sameBlockEnd(closed, now) ? null : now
+})
+
+/** What the field stands by: a picture a menu chose, a reply-block selection, or the page's selection. */
 const current = computed<{ actions: SelectionFieldActions; element: Element; rect: () => DOMRect } | null>(() => {
   const picture = pictureField.value
   if (picture)
     return { actions: picture.actions, element: picture.image, rect: () => picture.image.getBoundingClientRect() }
+  const block = shownBlock.value
+  if (block)
+    return { actions: block.actions, element: block.element, rect: block.rect }
   const now = selection.value
   if (now)
     return { actions: now.actions, element: now.object, rect: () => selectedLinesBounds(now.range) ?? now.range.getBoundingClientRect() }
@@ -90,6 +121,17 @@ const current = computed<{ actions: SelectionFieldActions; element: Element; rec
 function sameEnd(a: Range, b: Range): boolean {
   return (a.startContainer === b.startContainer && a.startOffset === b.startOffset) ||
     (a.endContainer === b.endContainer && a.endOffset === b.endOffset)
+}
+
+/** Clears any reply-block selection owned by another instance (or all when `exceptSource` is omitted). */
+function clearBlockSelection(exceptSource?: symbol): void {
+  const held = blockSelection.value
+  if (held && held.source !== exceptSource) {
+    held.clear()
+    reportBlockSelection(held.source, null)
+  }
+  if (!exceptSource || dismissedBlock.value?.source !== exceptSource)
+    dismissedBlock.value = null
 }
 
 function open(): void {
@@ -124,13 +166,62 @@ function read(): void {
     return
   dismissed = null
   closePictureField()
+  clearBlockSelection()
   selection.value = now
   open()
 }
 
+watch(blockPress, (press) => {
+  if (!press || phone.value)
+    return
+  if (!press.down) {
+    if (!pressedAt) {
+      pressing.value = false
+      waiting.value = false
+    }
+    return
+  }
+  dismissed = null
+  dismissedBlock.value = null
+  closePictureField()
+  if (!window.getSelection()?.isCollapsed)
+    window.getSelection()?.removeAllRanges()
+  selection.value = null
+  clearBlockSelection(press.source)
+  pressing.value = true
+})
+
+watch(blockSelection, (now, before) => {
+  if (!now || phone.value) {
+    dismissedBlock.value = null
+    if (before) {
+      focused.value = false
+      busy.value = false
+    }
+    if (!pressedAt) {
+      pressing.value = false
+      waiting.value = false
+    }
+    return
+  }
+  if (!window.getSelection()?.isCollapsed)
+    window.getSelection()?.removeAllRanges()
+  selection.value = null
+  closePictureField()
+  pressing.value = now.pressing
+  waiting.value = now.pressing
+  if (dismissedBlock.value && sameBlockEnd(dismissedBlock.value, now))
+    return
+  if (before && sameBlockEnd(before, now))
+    return
+  dismissedBlock.value = null
+  open()
+})
+
 watch(pictureField, (now) => {
   if (now) {
     selection.value = null
+    clearBlockSelection()
     open()
   }
 })
@@ -138,6 +229,8 @@ watch(pictureField, (now) => {
 function closeAll(): void {
   if (selection.value)
     dismissed = selection.value.range.cloneRange()
+  if (shownBlock.value)
+    dismissedBlock.value = { source: shownBlock.value.source, start: shownBlock.value.start, end: shownBlock.value.end }
   selection.value = null
   closePictureField()
   focused.value = false
@@ -167,6 +260,7 @@ async function done(action: 'comment' | 'ask' | 'send', written: DraftMessage): 
   window.getSelection()?.removeAllRanges()
   dismissed = null
   selection.value = null
+  clearBlockSelection()
   closePictureField()
   focused.value = false
   if (action === 'comment')
@@ -194,9 +288,21 @@ onMounted(() => {
     pressing.value = true
     pressedAt = { x: event.clientX, y: event.clientY }
     // A picture's field stands by no selection, which the press would end.
-    if (!selection.value)
+    if (!selection.value && !shownBlock.value)
       closeAll()
   }, { capture: true, signal })
+  // Only a non-prevented host mousedown clears a reply-block selection, so
+  // controls that keep selections alive with `@mousedown.prevent` (such as the
+  // composer's comments pill) keep a widget's selection and field just as they
+  // keep a reply's.
+  document.addEventListener('mousedown', (event) => {
+    if (event.defaultPrevented || event.button !== 0 || shownContextMenu.value !== null)
+      return
+    if (floating.value?.contains(event.target as Node))
+      return
+    if (blockSelection.value)
+      clearBlockSelection()
+  }, { signal })
   document.addEventListener('pointermove', (event) => {
     // The pointer moved this far, which the system takes for a drag: the field stands aside until it ends.
     if (!pressedAt || waiting.value || event.buttons === 0 || Math.hypot(event.clientX - pressedAt.x, event.clientY - pressedAt.y) < 4)
@@ -313,6 +419,7 @@ const fieldBindings = computed(() => ({
   'onAsk': (written: DraftMessage) => done('ask', written),
   'onSend': (written: DraftMessage) => done('send', written),
   'pageKeys': !pictureField.value && selection.value !== null,
+  'copy': current.value?.actions.copy,
   'onClose': closeAll,
 }))
 

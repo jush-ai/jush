@@ -1,5 +1,6 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { ContextMenuEntry, ResolvedSelection, SelectionFieldActions } from '../ui/context-menu'
+import type { ReplyBlockCommenting } from '../plugins/page'
 import type { CommentedText } from './comments/comments'
 
 /**
@@ -23,6 +24,8 @@ export interface ReplySelectionTools {
   selection: (reply: CommentedText, selected: ResolvedSelection, streaming: () => boolean) => readonly ContextMenuEntry[]
   field: (reply: CommentedText, selected: ResolvedSelection, streaming: () => boolean) => SelectionFieldActions | null
   picture: (reply: CommentedText, image: HTMLImageElement, streaming: () => boolean) => readonly ContextMenuEntry[]
+  /** Commenting bridge for the `index`-th plugin reply block (`<tag id="…" />`) inside reply `blockId`. */
+  block?: (blockId: string, tag: string, id: string, index: number, streaming: () => boolean) => ReplyBlockCommenting | null
 }
 
 const replySelectionKey: InjectionKey<ReplySelectionTools> = Symbol('replySelectionTools')

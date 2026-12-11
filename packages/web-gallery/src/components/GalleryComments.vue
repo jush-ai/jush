@@ -9,7 +9,15 @@ import { anchorOfText, pictureAnchor, picturesOf } from '@jush-ai/web-ui/agent/c
 import { inReadingOrder, sentComments as commentsOf, type EditedComments, type ReplyCommenting, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
 import { useMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
 import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
-import { COMMENTED_REPLY_ID, REPLY_PICTURE, REPLY_PICTURE_SOURCE, TWO_COMMENTS, commentedConversation } from '../fixtures/comments'
+import {
+  COMMENTED_REPLY_ID,
+  REPLY_PICTURE,
+  REPLY_PICTURE_SOURCE,
+  TWO_COMMENTS,
+  WIDGET_SEED_COMMENTS,
+  commentedConversation,
+  widgetCommentedConversation,
+} from '../fixtures/comments'
 import { GALLERY_DEVICE } from '../fixtures/devices'
 import { galleryConversationFiles } from '../fixtures/message-files'
 import { PROJECT_ROOT, createGalleryProject } from '../fixtures/project'
@@ -39,17 +47,29 @@ import GalleryComposer from './GalleryComposer.vue'
  *   document, the pill opens the document to show it, and the bubble names
  *   the document over its run of comments.
  *
+ * - A widget in a reply takes comments as the reply does, in the same draft
+ *   and pill: only the yellow highlight is painted inside the widget frame,
+ *   the standard box stands beneath the widget card, and the bubble names
+ *   the widget over its run of comments.
+ *
  * `seed` pins a state: two waiting comments, two sent with a message, the
  * two sent while an edit of their message is open, a comment on the
- * picture, waiting or sent, or a comment on the reply and one on a document
- * open in Files, waiting or sent. Comments stay in the specimen, where the
- * product keeps them in the conversation's draft.
+ * picture, waiting or sent, a comment on the reply and one on a document
+ * open in Files, waiting or sent, or a comment on the reply and one on a
+ * widget in the reply, waiting or sent. Comments stay in the specimen, where
+ * the product keeps them in the conversation's draft.
  */
 const props = defineProps<{
-  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent'
+  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent' | 'widget-waiting' | 'widget-sent'
 }>()
 
-const flow = useTurnFlow({ id: `comments-${props.seed}`, title: 'Slow uploads', cwd: PROJECT_ROOT, blocks: commentedConversation() })
+const onWidget = props.seed === 'widget-waiting' || props.seed === 'widget-sent'
+const flow = useTurnFlow({
+  id: `comments-${props.seed}`,
+  title: onWidget ? 'Q3 weekly orders' : 'Slow uploads',
+  cwd: PROJECT_ROOT,
+  blocks: onWidget ? widgetCommentedConversation() : commentedConversation(),
+})
 const session = flow.state
 const messageFiles = useMessageFiles()
 
@@ -118,7 +138,7 @@ const commenting: ReplyCommenting = {
   },
 }
 
-const ordered = computed(() => inReadingOrder(waiting.value, session.blocks.map((block) => block.id)))
+const ordered = computed(() => inReadingOrder(waiting.value, session.blocks))
 
 /**
  * Send, Steer and Queue each carry the waiting comments, which leave the
@@ -201,6 +221,38 @@ onMounted(async () => {
     return
   if (onDocument) {
     await documentSeed(root)
+    return
+  }
+  if (onWidget) {
+    const onReply = anchorOfText(root, WIDGET_SEED_COMMENTS.reply.quote)
+    if (!onReply)
+      return
+    const w = WIDGET_SEED_COMMENTS.widget
+    const anchors = [
+      {
+        id: `${props.seed}-reply`,
+        on: { kind: 'reply' as const, blockId: COMMENTED_REPLY_ID },
+        ...onReply,
+        at: onReply.start,
+        quote: WIDGET_SEED_COMMENTS.reply.quote,
+        text: WIDGET_SEED_COMMENTS.reply.text,
+      },
+      {
+        id: `${props.seed}-widget`,
+        on: { kind: 'reply_block' as const, blockId: COMMENTED_REPLY_ID, tag: w.tag, id: w.id, title: w.title },
+        start: w.start,
+        end: w.end,
+        at: w.start,
+        quote: w.quote,
+        text: w.text,
+      },
+    ]
+    if (props.seed === 'widget-waiting') {
+      waiting.value = anchors.map(({ text, ...anchor }) => ({ ...anchor, content: { text, fileIds: [] } }))
+      return
+    }
+    const comments = anchors.map(({ text, ...anchor }): MessageComment => ({ ...anchor, content: [{ type: 'text', text }] }))
+    flow.turn([{ type: 'text', text: 'Check both numbers.' }], { text: 'Check both numbers.', attachments: [] }, comments)
     return
   }
   if (props.seed === 'picture-waiting' || props.seed === 'picture-sent') {

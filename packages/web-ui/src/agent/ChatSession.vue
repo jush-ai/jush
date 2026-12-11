@@ -734,7 +734,7 @@ provideEditLastMessage(() => {
 const list = ref<{
   isAtBottom: boolean
   scrollToBottom: () => void
-  revealComment: (comment: { id: string; blockId: string }) => boolean
+  revealComment: (comment: { id: string; blockId: string; block?: { tag: string; id: string } }) => boolean
   waiting: readonly WaitingSend[]
 }>()
 // Return in an empty composer sends the next waiting message, as its Send does.
@@ -777,7 +777,7 @@ let revealingDocument: AbortController | null = null
 async function revealOnDocument(comment: CommentPlace): Promise<void> {
   const { on } = comment
   const files = props.files
-  if (on.kind === 'reply' || !files)
+  if (on.kind === 'reply' || on.kind === 'reply_block' || !files)
     return
   if (on.kind === 'file') {
     files.open?.({ path: on.path, line: null, ...(on.device === files.device ? {} : { device: on.device }) })
@@ -802,12 +802,13 @@ onBeforeUnmount(() => revealingDocument?.abort())
 // a document opens it.
 provideCommentRevealer((comment) => {
   const { on } = comment
-  if (on.kind !== 'reply') {
-    void revealOnDocument(comment)
+  if (on.kind === 'reply' || on.kind === 'reply_block') {
+    const block = on.kind === 'reply_block' ? { tag: on.tag, id: on.id } : undefined
+    if (!list.value?.revealComment({ id: comment.id, blockId: on.blockId, block }))
+      emit('reveal', { node: null, blockId: on.blockId })
     return
   }
-  if (!list.value?.revealComment({ id: comment.id, blockId: on.blockId }))
-    emit('reveal', { node: null, blockId: on.blockId })
+  void revealOnDocument(comment)
 })
 /**
  * The button's way to the end: to the latest window when another is shown, then

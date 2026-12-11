@@ -23,7 +23,8 @@ import CredentialCard from '@jush-ai/web-ui/markdown/CredentialCard.vue'
 import { ATTACHMENT_AUDIO_ATTRIBUTE, ATTACHMENT_CARD_ATTRIBUTE, CREDENTIAL_CARD_ATTRIBUTE, CREDENTIAL_FIELD_ATTRIBUTE, messageAttachment } from '@jush-ai/web-ui/markdown/render'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE } from '@jush-ai/web-ui/markdown/reply-block'
-import { PageScope, useReplyBlocks } from '@jush-ai/web-ui/plugins/page'
+import { PageScope, useReplyBlocks, type ReplyBlockCommenting } from '@jush-ai/web-ui/plugins/page'
+import { useReplySelectionTools } from '@jush-ai/web-ui/agent/reply-selection'
 import { useMediaViewer } from '@jush-ai/web-ui/files/media-viewer'
 import { useFailedMedia } from '@jush-ai/web-ui/files/media-reload'
 import { useContentScrollers } from '@jush-ai/web-ui/composables/useContentScrollers'
@@ -36,6 +37,8 @@ import { holdIncompleteMarkdown } from '@jush-ai/web-ui/ui/stream-reveal'
 defineOptions({ inheritAttrs: false })
 
 const props = withDefaults(defineProps<{
+  /** The reply's text block ID, passed on to reply blocks that take comments. */
+  blockId?: string
   content: string
   streaming?: boolean
   /** When each piece of `content` reached the page, so a view that mounts mid-stream fades each from then. */
@@ -93,6 +96,7 @@ const transcript = useTranscript()
 const renderFiles = useRenderedFiles(files)
 /** The plugins' reply blocks, which a line of their tag places. */
 const replyBlocks = useReplyBlocks()
+const replyTools = useReplySelectionTools()
 const blockTags = computed(() => [...replyBlocks.value.keys()])
 /** A link to a file, a commit or an agent has that object's menu, as the conversation has it when the menu opens. */
 const linkMenus: LinkMenus = (link) => messageLinkMenu(link, files(), agents())
@@ -267,18 +271,28 @@ function placeBlock(place: HTMLElement) {
 
 /**
  * The props of a reply block's component: its line's id, its facts, null when
- * it has none, and how it is shared alone, where the page can share.
+ * it has none, how it is shared alone where the page can share, and its
+ * commenting bridge where the transcript takes comments.
  */
-function blockProps(place: HTMLElement): { id: string, facts: unknown, share?: (title: string) => void } {
+function blockProps(place: HTMLElement, index: number): {
+  id: string
+  facts: unknown
+  share?: (title: string) => void
+  comments?: ReplyBlockCommenting
+} {
   const tag = place.getAttribute(REPLY_BLOCK_ATTRIBUTE) ?? ''
   const id = place.getAttribute(REPLY_BLOCK_ID_ATTRIBUTE) ?? ''
   const shown = files()
   const found = shown?.replyBlock?.(tag, id)
   const shareBlock = shown?.shareReplyBlock
+  const blockComments = props.blockId && replyTools?.block
+    ? replyTools.block(props.blockId, tag, id, index, () => props.streaming)
+    : null
   return {
     id,
     facts: found?.state === 'found' ? found.facts : null,
     ...(shareBlock ? { share: (title: string) => shareBlock(tag, id, title) } : {}),
+    ...(blockComments ? { comments: blockComments } : {}),
   }
 }
 
@@ -332,7 +346,7 @@ function onMediumLoad(event: Event): void {
   />
   <template v-for="(place, index) in blocks" :key="`${place.getAttribute(REPLY_BLOCK_ATTRIBUTE)}:${place.getAttribute(REPLY_BLOCK_ID_ATTRIBUTE)}:${index}`">
     <Teleport v-if="placeBlock(place)" :to="place">
-      <PageScope :page="placeBlock(place)!.page" :component="placeBlock(place)!.block.component" :props="blockProps(place)" />
+      <PageScope :page="placeBlock(place)!.page" :component="placeBlock(place)!.block.component" :props="blockProps(place, index)" />
     </Teleport>
   </template>
   <Teleport v-for="(place, index) in audios" :key="index" :to="place">

@@ -890,6 +890,11 @@ export interface SelectionFieldActions {
   /** Sends the quote and the message to the main agent now. */
   send?: (message: DraftMessage) => void | Promise<void>
   /**
+   * Copies the selection when the browser's host selection does not hold it
+   * (for example a selection inside an opaque-origin widget frame).
+   */
+  copy?: () => void
+  /**
    * Why the field cannot act now, such as a reply still being written; read where
    * the field is drawn, so it turns able as the reason goes under a selection that
    * stays.
