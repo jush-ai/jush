@@ -782,7 +782,7 @@ impl LiveCli {
         };
         self.shared
             .quota
-            .observe(Observation::CliLine(&value), self.call_requested_at);
+            .observe(Observation::Event(&value), self.call_requested_at);
         match Tagged::<Line>::deserialize(value) {
             Ok(Tagged(line)) => Read::Line(text, line),
             Err(error) => Read::Broken(undecodable(&error, text)),

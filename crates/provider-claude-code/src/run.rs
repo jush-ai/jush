@@ -50,7 +50,6 @@ use jush_provider_common::{
     ProviderRuntime, RequestLimits, MediaKinds, Searches, offers, quota::Observation,
 };
 use jush_shared_types::Model;
-use futures_util::StreamExt as _;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{self, Stream};
 
@@ -92,9 +91,10 @@ impl ProviderRuntime for ClaudeCodeRuntime {
         let span = timing::run_span(&self.shared.id, &request.session_id, &request.request_id, &request.turn_id);
         let timing = RunTiming::new(span.clone());
         let outcome = timing.outcome();
+        let shared = self.shared.clone();
         let run = run(self, request, timing);
         let mut run = Box::pin(run);
-        stream::poll_fn(move |context| {
+        shared.quota.follow(stream::poll_fn(move |context| {
             let _entered = span.enter();
             let polled = run.as_mut().poll_next(context);
             // The run ends at its response, its failure, or a batch of tool
@@ -112,8 +112,7 @@ impl ProviderRuntime for ClaudeCodeRuntime {
                 _ => {}
             }
             polled
-        })
-        .boxed_local()
+        }))
     }
 
     fn fresh(&self) -> Box<dyn ProviderRuntime> {
@@ -391,7 +390,7 @@ fn run(
                     Some(Line::RateLimit(_)) => {
                         let windows = serde_json::from_str(&text)
                             .ok()
-                            .and_then(|value| runtime.shared.quota.windows(Observation::CliLine(&value)))
+                            .and_then(|value| runtime.shared.quota.windows(Observation::Event(&value)))
                             .filter(|windows| !windows.is_empty());
                         if let Some(windows) = windows {
                             yield ProviderEvent::Call(CallEvent::Observed(windows));

@@ -4,7 +4,8 @@
 //!
 //! - A free probe of the account's usage status, which the Codex CLI reads for
 //!   its own status and which answers while the limit is reached.
-//! - The `x-codex-*` headers on every response of the service.
+//! - The `x-codex-*` headers and `codex.rate_limits` events. A reused
+//!   WebSocket has no new handshake headers.
 
 use std::sync::Arc;
 
@@ -111,12 +112,13 @@ impl QuotaSource for CodexQuota {
     }
 
     fn observe(&self, observation: Observation<'_>) -> Option<ObservedWindows> {
-        let Observation::Response { headers, .. } = observation else {
-            return None;
-        };
         let mut report = ObservedWindows::default();
         for kind in WINDOWS {
-            match header_window(headers, kind) {
+            let window = match observation {
+                Observation::Response { headers, .. } => header_window(headers, kind),
+                Observation::Event(event) => event_window(event, kind),
+            };
+            match window {
                 None => {}
                 Some(Reported::Window(window)) => report.windows.push(window),
                 Some(Reported::Absent) => report.absent.push(kind.id().into()),
@@ -184,6 +186,23 @@ fn usage_windows(rate_limit: Option<RateLimit>) -> ObservedWindows {
         }
     }
     report
+}
+
+/// Only the default pool corresponds to the account windows in `/wham/usage`.
+/// A missing window in an event says nothing about the previous reading.
+fn event_window(event: &serde_json::Value, kind: Kind) -> Option<Reported> {
+    let name = event.get("metered_limit_name").filter(|name| !name.is_null())
+        .or_else(|| event.get("limit_name").filter(|name| !name.is_null()));
+    if let Some(name) = name && !name.as_str()?.trim().eq_ignore_ascii_case("codex") {
+        return None;
+    }
+    let window = event.get("rate_limits")?.get(kind.id())?;
+    Some(Reported::Window(window_of(
+        kind,
+        clamp_used_percent(window.get("used_percent")?.as_f64()?),
+        window.get("window_minutes").and_then(serde_json::Value::as_f64),
+        window.get("reset_at").and_then(serde_json::Value::as_f64).and_then(unix_seconds),
+    )))
 }
 
 /// What the `x-codex-<kind>-*` headers say about a window.

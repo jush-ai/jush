@@ -8,6 +8,10 @@
 //! told when it changes: when a snapshot is written, when an account is marked
 //! used up and when the mark ends.
 //!
+//! After a request, a missing or partial report leaves one background read
+//! pending per account. New uses advance the time it must cover without
+//! pushing the read further away. No session or page has to stay open.
+//!
 //! A window's reset makes its snapshot old, and nothing else may read the
 //! account again: nobody uses an idle one. So each account has a timer for
 //! the earliest reset that would change what it shows, and 30 seconds after
@@ -29,7 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use jush_provider_common::quota::{ProbeGate, QuotaSnapshotStore};
-use jush_shared_types::{Clock, QuotaSnapshot, SnapshotSource, Timestamp};
+use jush_shared_types::{Clock, QuotaKind, QuotaSnapshot, QuotaWindow, SnapshotSource, Timestamp};
+use futures_util::FutureExt as _;
 use jush_web_api_protocol::ids::{CredentialId, ProviderId};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -44,15 +49,31 @@ type Account = (ProviderId, CredentialId);
 /// by then, as CodexBar waits too.
 const READ_AFTER_RESET: Duration = Duration::from_secs(30);
 
-/// What reading an account again at a reset came to.
-pub(crate) enum ResetRead {
+/// What a background usage read came to.
+pub(crate) enum BackgroundRead {
     /// The probe wrote the account's new snapshot.
     Read,
     Failed,
-    /// The account's probes wait until then: the reset is read for then.
+    /// No read took place. The pending work remains until then.
     Waits(Timestamp),
     /// The account was removed or signed out: it is not read again.
     Gone,
+}
+
+/// A rate in a chat response says nothing about a credit balance, and a
+/// usage probe cannot update an image window.
+fn covers(snapshot: Option<&QuotaSnapshot>, reported: impl Fn(&QuotaWindow) -> bool) -> bool {
+    let mut windows = snapshot.into_iter().flat_map(|snapshot| &snapshot.windows)
+        .filter(|window| !window.on_images() && matches!(window.kind, QuotaKind::Limit | QuotaKind::Credits))
+        .peekable();
+    windows.peek().is_some() && windows.all(|window| window.used_percent.is_some() && reported(window))
+}
+
+#[derive(Default)]
+struct AccountProbes {
+    gate: Arc<ProbeGate>,
+    /// The latest request the account's one background task must cover.
+    pending: Option<Timestamp>,
 }
 
 /// The resets of `snapshot` that change what it shows: of windows with some
@@ -104,7 +125,7 @@ pub struct AccountQuotas {
     resets: Mutex<HashMap<Account, ResetWatch>>,
     /// Each account's probe gate, which every provider of the account built
     /// in this process shares; forgotten as the process stops.
-    gates: Mutex<HashMap<Account, Arc<ProbeGate>>>,
+    probes: Mutex<HashMap<Account, AccountProbes>>,
     /// The number of the next timer for a reset.
     timers: AtomicU64,
     /// The registry, which builds the account a timer probes; set once as
@@ -124,7 +145,7 @@ impl AccountQuotas {
             clock,
             awaited: Mutex::default(),
             resets: Mutex::default(),
-            gates: Mutex::default(),
+            probes: Mutex::default(),
             timers: AtomicU64::new(0),
             registry: OnceLock::new(),
             stop: CancellationToken::new(),
@@ -254,19 +275,14 @@ impl AccountQuotas {
             Some(watch) => watch.read = Some(now),
             None => return,
         }
-        let registry = self.registry.get().and_then(Weak::upgrade);
-        let outcome = match registry {
-            Some(registry) => registry.probe_account(&account.0, &account.1).await,
-            None => ResetRead::Failed,
-        };
-        match outcome {
-            ResetRead::Read => {}
-            ResetRead::Gone => {
+        match self.probe(&account).await {
+            BackgroundRead::Read => {}
+            BackgroundRead::Gone => {
                 self.resets().remove(&account);
             }
             // The reset stays unread, and is read for as the wait ends: a
             // probe that waits read nothing.
-            ResetRead::Waits(until) => {
+            BackgroundRead::Waits(until) => {
                 let mut resets = self.resets();
                 let Some(watch) = resets.get_mut(&account) else {
                     return;
@@ -274,7 +290,7 @@ impl AccountQuotas {
                 watch.read = read;
                 self.arm(watch, &account, due, until.as_millisecond());
             }
-            ResetRead::Failed => {
+            BackgroundRead::Failed => {
                 self.store.entry_changed(account.0.clone()).await;
                 let left = self.lock().get(&account).cloned().flatten();
                 if let Some(snapshot) = left {
@@ -335,14 +351,44 @@ impl AccountQuotas {
         &self.edge
     }
 
-    /// The probe gate of `account`, made at its first probe.
-    fn gate(&self, account: &Account) -> Arc<ProbeGate> {
-        self.gates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(account.clone())
-            .or_default()
-            .clone()
+    fn probes(&self) -> std::sync::MutexGuard<'_, HashMap<Account, AccountProbes>> {
+        self.probes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn probe(&self, account: &Account) -> BackgroundRead {
+        let Some(registry) = self.registry.get().and_then(Weak::upgrade) else {
+            return BackgroundRead::Failed;
+        };
+        // A panicking provider must not strand the account's pending read.
+        std::panic::AssertUnwindSafe(registry.probe_account(&account.0, &account.1))
+            .catch_unwind().await.unwrap_or(BackgroundRead::Failed)
+    }
+
+    /// The gate also identifies the task: forgetting an account discards
+    /// its gate and any outstanding work, even if it is added again.
+    async fn catch_up(&self, account: Account, gate: Arc<ProbeGate>, mut ended: Timestamp) {
+        loop {
+            let snapshot = self.lock().get(&account).cloned().flatten();
+            let covered = covers(snapshot.as_deref(), |window| window.requested_at.is_some_and(|at| at >= ended));
+            let done = covered || gate.attempted_since(ended).await || match self.probe(&account).await {
+                BackgroundRead::Waits(until) => {
+                    let wait = until.to_jiff().duration_since(self.clock.now().to_jiff());
+                    tokio::time::sleep(Duration::try_from(wait).unwrap_or_default()).await;
+                    false
+                }
+                BackgroundRead::Read | BackgroundRead::Failed | BackgroundRead::Gone => true,
+            };
+            let mut probes = self.probes();
+            let Some(state) = probes.get_mut(&account).filter(|state| Arc::ptr_eq(&state.gate, &gate)) else {
+                return;
+            };
+            let Some(latest) = state.pending else { return };
+            if done && latest == ended {
+                state.pending = None;
+                return;
+            }
+            ended = latest;
+        }
     }
 
     /// Forgets a removed account's snapshot and probes, and ends its timer.
@@ -350,7 +396,7 @@ impl AccountQuotas {
         let account = (provider.clone(), account.clone());
         self.lock().remove(&account);
         self.resets().remove(&account);
-        self.gates.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
+        self.probes().remove(&account);
     }
 
     /// Forgets the snapshots and probes of a deleted entry's accounts, and
@@ -358,10 +404,7 @@ impl AccountQuotas {
     pub fn forget_entry(&self, provider: &ProviderId) {
         self.lock().retain(|(held, _), _| held != provider);
         self.resets().retain(|(held, _), _| held != provider);
-        self.gates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(held, _), _| held != provider);
+        self.probes().retain(|(held, _), _| held != provider);
     }
 
     /// Ends the timers and waits for the record writes still running.
@@ -458,7 +501,32 @@ impl QuotaSnapshotStore for AccountQuota {
         snapshot
     }
 
+    fn after_use(&self, reported: &[String]) {
+        if covers(self.latest().as_deref(), |window| reported.contains(&window.id)) {
+            return;
+        }
+        let ended = self.quotas.clock.now();
+        let gate = {
+            let mut probes = self.quotas.probes();
+            let state = probes.entry(self.account.clone()).or_default();
+            if let Some(pending) = &mut state.pending {
+                *pending = (*pending).max(ended);
+                return;
+            }
+            state.pending = Some(ended);
+            state.gate.clone()
+        };
+        let quotas = self.quotas.clone();
+        let account = self.account.clone();
+        self.quotas.writes.spawn_on(async move {
+            tokio::select! {
+                () = quotas.stop.cancelled() => {}
+                () = quotas.catch_up(account, gate, ended) => {}
+            }
+        }, &self.quotas.edge);
+    }
+
     fn gate(&self) -> Arc<ProbeGate> {
-        self.quotas.gate(&self.account)
+        self.quotas.probes().entry(self.account.clone()).or_default().gate.clone()
     }
 }

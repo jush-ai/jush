@@ -168,7 +168,7 @@ impl QuotaSource for ClaudeQuota {
 
     /// The windows a `rate_limit_event` line of the CLI's output reports.
     fn observe(&self, observation: Observation<'_>) -> Option<ObservedWindows> {
-        let Observation::CliLine(line) = observation else {
+        let Observation::Event(line) = observation else {
             return None;
         };
         if line.get("type")?.as_str()? != "rate_limit_event" {

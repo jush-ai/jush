@@ -44,10 +44,7 @@ use jush_shared_types::{
     AuthState, Clock, Model, ProviderErrorDiagnostics, ProviderFailureFacts, ProviderModelList,
     RuntimeState, Timestamp,
 };
-use futures_util::{
-    StreamExt,
-    future::{BoxFuture, LocalBoxFuture},
-};
+use futures_util::future::{BoxFuture, LocalBoxFuture};
 use reqwest::Url;
 
 use crate::{auth::GrokAuth, login::GrokKit, quota::GrokQuota};
@@ -234,7 +231,7 @@ struct GrokRuntime {
 
 impl ProviderRuntime for GrokRuntime {
     fn run(&mut self, request: InferenceRequest) -> ProviderRun<'_> {
-        run::run(self.shared.clone(), self.http.clone(), request).boxed_local()
+        self.shared.quota.follow(run::run(self.shared.clone(), self.http.clone(), request))
     }
 
     fn fresh(&self) -> Box<dyn ProviderRuntime> {

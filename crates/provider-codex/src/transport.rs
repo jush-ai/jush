@@ -15,10 +15,10 @@
 //! Every answer of the service, a refusal included, is shown to the account's
 //! quota, and the windows it reported are kept for the call's usage ledger row.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc, time::Duration};
 
 use jush_provider_common::{
-    ProviderFailure,
+    CallEvent, ProviderEvent, ProviderFailure,
     quota::Observation,
     wire::{
         WireError, decode_tagged, decode_untagged,
@@ -56,6 +56,31 @@ use crate::{
 /// the response ends or the token fires.
 pub(crate) type Events = LocalBoxStream<'static, Result<Received, ProviderFailure>>;
 
+/// Quota reports belong to one attempt, not to the kept socket. They update
+/// the account even before the first output, but must not count as that
+/// output: a dead socket can still reconnect after a quota event.
+pub(crate) struct Reports {
+    shared: Arc<Shared>,
+    windows: RefCell<Vec<QuotaWindow>>,
+}
+
+impl Reports {
+    pub(crate) fn new(shared: Arc<Shared>) -> Rc<Self> {
+        Rc::new(Self { shared, windows: RefCell::default() })
+    }
+
+    fn observe(&self, observation: Observation<'_>, started: Timestamp) {
+        if let Some(windows) = self.shared.quota.observe(observation, started) {
+            self.windows.borrow_mut().extend(windows);
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<ProviderEvent> {
+        let windows = self.windows.take();
+        (!windows.is_empty()).then_some(ProviderEvent::Call(CallEvent::Observed(windows)))
+    }
+}
+
 /// Why a request did not open.
 pub(crate) enum OpenError {
     /// The service answered with a failure status.
@@ -91,38 +116,37 @@ pub(crate) struct SocketScope<'a> {
 ///
 /// An entry that connects through a device sends server-sent events alone,
 /// whatever its transport: the WebSocket would leave from the backend.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open(
-    shared: &Shared,
     http: &jush_provider_common::ProviderHttp,
     session: &Session,
     scope: SocketScope<'_>,
     headers: &HeaderMap,
     body: &Encoded,
     cancel: &CancellationToken,
-    observed: &mut Vec<QuotaWindow>,
+    observed: &Rc<Reports>,
 ) -> Result<Events, OpenError> {
+    let shared = &observed.shared;
     if http.goes_through_device() {
         session.drop_websocket("device_sse");
-        return sse(shared, http, session, headers, body, cancel, observed).await;
+        return sse(http, session, headers, body, cancel, observed).await;
     }
     match shared.transport {
         TransportMode::Sse => {
             session.drop_websocket("sse_mode");
-            sse(shared, http, session, headers, body, cancel, observed).await
+            sse(http, session, headers, body, cancel, observed).await
         }
         TransportMode::WebSocket => {
             open_websocket_strict(
-                open_websocket(shared, session, scope, headers, body, cancel, observed, false).await,
+                open_websocket(session, scope, headers, body, cancel, observed, false).await,
             )
             .await
         }
         TransportMode::Auto => {
             if websocket_unreachable(shared) {
                 session.drop_websocket("websocket_unreachable");
-                return sse(shared, http, session, headers, body, cancel, observed).await;
+                return sse(http, session, headers, body, cancel, observed).await;
             }
-            match open_websocket(shared, session, scope, headers, body, cancel, observed, true).await
+            match open_websocket(session, scope, headers, body, cancel, observed, true).await
             {
                 Ok(Some(events)) => return Ok(events),
                 Ok(None) => {}
@@ -145,7 +169,7 @@ pub(crate) async fn open(
                 return Ok(futures_util::stream::empty().boxed_local());
             }
             let headers = with_latest_turn_state(headers, session);
-            sse(shared, http, session, &headers, body, cancel, observed).await
+            sse(http, session, &headers, body, cancel, observed).await
         }
     }
 }
@@ -156,15 +180,13 @@ pub(crate) async fn open(
 ///
 /// Returns `Ok(None)` only when `allow_sse_fallback` is true and a fresh
 /// WebSocket failed or closed before its first event.
-#[allow(clippy::too_many_arguments)]
 async fn open_websocket(
-    shared: &Shared,
     session: &Session,
     scope: SocketScope<'_>,
     headers: &HeaderMap,
     body: &Encoded,
     cancel: &CancellationToken,
-    observed: &mut Vec<QuotaWindow>,
+    observed: &Rc<Reports>,
     allow_sse_fallback: bool,
 ) -> Result<Option<Events>, OpenError> {
     if let Some(reused) = session.take_reusable_websocket(
@@ -176,7 +198,7 @@ async fn open_websocket(
         let mut events = stream_on_socket(
             reused.handle,
             reused.message,
-            shared.stream_idle_timeout,
+            observed.clone(),
             cancel.clone(),
             session.clone(),
             body.clone(),
@@ -211,16 +233,7 @@ async fn open_websocket(
     }
 
     let headers = with_latest_turn_state(headers, session);
-    let mut events = open_fresh_websocket(
-        shared,
-        session,
-        scope,
-        &headers,
-        body,
-        cancel,
-        observed,
-    )
-    .await?;
+    let mut events = open_fresh_websocket(session, scope, &headers, body, cancel, observed).await?;
 
     if !allow_sse_fallback {
         return Ok(Some(events));
@@ -342,14 +355,14 @@ fn unreachable_until(shared: &Shared) -> std::sync::MutexGuard<'_, Option<Timest
 
 /// The request over server-sent events, with a header timeout.
 async fn sse(
-    shared: &Shared,
     http: &jush_provider_common::ProviderHttp,
     session: &Session,
     headers: &HeaderMap,
     body: &Encoded,
     cancel: &CancellationToken,
-    observed: &mut Vec<QuotaWindow>,
+    observed: &Reports,
 ) -> Result<Events, OpenError> {
+    let shared = &observed.shared;
     let requested_at = shared.clock.now();
     let send = http
         .post(shared.responses_url.clone())
@@ -367,11 +380,11 @@ async fn sse(
         Ok(Err(error)) => return Err(OpenError::Failed(ProviderFailure::transport(LABEL, error))),
         Ok(Ok(response)) => response,
     };
-    observed.extend(shared.quota.observe(Observation::Response {
+    observed.observe(Observation::Response {
         status: response.status(),
         headers: response.headers(),
         metered: Metered::Account,
-    }, requested_at).into_iter().flatten());
+    }, requested_at);
     if !response.status().is_success() {
         let status = response.status();
         let headers = response.headers().clone();
@@ -391,14 +404,14 @@ async fn sse(
 /// Opens a new WebSocket connection, spawns its keepalive pump, stores it on
 /// `session`, and sends the full `response.create` message.
 async fn open_fresh_websocket(
-    shared: &Shared,
     session: &Session,
     scope: SocketScope<'_>,
     headers: &HeaderMap,
     body: &Encoded,
     cancel: &CancellationToken,
-    observed: &mut Vec<QuotaWindow>,
+    observed: &Rc<Reports>,
 ) -> Result<Events, OpenError> {
+    let shared = &observed.shared;
     let Some(message) = body.websocket.clone() else {
         // The body is encoded with its WebSocket message whenever the
         // transport may use one.
@@ -434,11 +447,11 @@ async fn open_fresh_websocket(
             return Err(OpenError::Failed(ProviderFailure::no_answer(message)));
         }
         Ok(Err(tungstenite::Error::Http(response))) => {
-            observed.extend(shared.quota.observe(Observation::Response {
+            observed.observe(Observation::Response {
                 status: response.status(),
                 headers: response.headers(),
                 metered: Metered::Account,
-            }, requested_at).into_iter().flatten());
+            }, requested_at);
             let (parts, body) = (*response).into_parts();
             let body = String::from_utf8_lossy(body.as_deref().unwrap_or_default()).into_owned();
             let refusal = Refusal {
@@ -455,11 +468,11 @@ async fn open_fresh_websocket(
         }
         Ok(Ok(connected)) => connected,
     };
-    observed.extend(shared.quota.observe(Observation::Response {
+    observed.observe(Observation::Response {
         status: response.status(),
         headers: response.headers(),
         metered: Metered::Account,
-    }, requested_at).into_iter().flatten());
+    }, requested_at);
     session.capture_turn_state_headers(response.headers());
     let handle = spawn_pump(socket);
     session.store_websocket(
@@ -471,7 +484,7 @@ async fn open_fresh_websocket(
     Ok(stream_on_socket(
         handle,
         message,
-        shared.stream_idle_timeout,
+        observed.clone(),
         cancel.clone(),
         session.clone(),
         body.clone(),
@@ -635,7 +648,7 @@ impl Drop for StreamGuard {
 fn stream_on_socket(
     handle: WsHandle,
     message: Utf8Bytes,
-    idle: Option<Duration>,
+    observed: Rc<Reports>,
     cancel: CancellationToken,
     session: Session,
     encoded: Encoded,
@@ -647,6 +660,8 @@ fn stream_on_socket(
             completed: false,
             close_reason: "aborted",
         };
+        let idle = observed.shared.stream_idle_timeout;
+        let started = observed.shared.clock.now();
         let Some(mut rx) = handle.send(message) else {
             guard.close_reason = "closed";
             yield Err(ProviderFailure::no_answer("Codex WebSocket closed before send"));
@@ -698,7 +713,7 @@ fn stream_on_socket(
                 }
                 Recv::Text(text) => text,
             };
-            match decode_message(&text, &session) {
+            match decode_message(&text, &session, &observed, started) {
                 Ok(None) => {}
                 Ok(Some(received)) => {
                     match &received.event {
@@ -847,7 +862,7 @@ fn capture_metadata_turn_state(
 /// Decodes one message: captures `x-codex-turn-state` from top-level or
 /// nested `event` metadata frames and returns `None` for any event type Jush
 /// does not map.
-fn decode_message(text: &str, session: &Session) -> Result<Option<Received>, WireError> {
+fn decode_message(text: &str, session: &Session, observed: &Reports, started: Timestamp) -> Result<Option<Received>, WireError> {
     let envelope: Envelope = decode_untagged(text)?;
     let (meta_kind, meta_headers) = match (&envelope.kind, &envelope.event) {
         (Some(kind), _) => (Some(kind.as_str()), envelope.headers.as_ref()),
@@ -857,6 +872,14 @@ fn decode_message(text: &str, session: &Session) -> Result<Option<Received>, Wir
         ),
         (None, None) => (None, None),
     };
+    if meta_kind == Some("codex.rate_limits") {
+        let event = match envelope.event {
+            Some(event) => serde_json::Value::Object(event),
+            None => decode_untagged(text)?,
+        };
+        observed.observe(Observation::Event(&event), started);
+        return Ok(None);
+    }
     if matches!(
         meta_kind,
         Some("codex.response.metadata" | "response.metadata")
