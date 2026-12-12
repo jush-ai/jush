@@ -170,7 +170,7 @@ impl<'a> ResponsesTool<'a> {
 }
 
 /// How a vendor's Responses endpoint wants a transcript replayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct ResponsesDialect<'a> {
     /// The prefix the provider puts on the reasoning items it receives,
     /// which names its vendor; a thinking block signed by another vendor is
@@ -183,6 +183,9 @@ pub struct ResponsesDialect<'a> {
     /// sends back: a vendor may refuse a search's record without its tool.
     /// None for a provider that declares none and sends back every record.
     pub searches: Option<Searches>,
+    /// When `Some`, maps each in-band `InferenceItem::ReasoningUpdate` catalog
+    /// effort onto a Responses `configuration_update` wire effort.
+    pub reasoning_updates: Option<fn(&str) -> &str>,
 }
 
 /// How a replayed assistant message is written.
@@ -222,6 +225,7 @@ pub enum ToolMedia {
 #[serde(untagged)]
 pub enum InputItem<'a> {
     Developer(DeveloperInput<'a>),
+    ConfigurationUpdate(ConfigurationUpdateInput<'a>),
     User(UserInput<'a>),
     Assistant(AssistantInput<'a>),
     Reasoning(ReasoningItem),
@@ -233,12 +237,25 @@ pub enum InputItem<'a> {
 
 impl<'a> InputItem<'a> {
     /// A developer message carrying `text` as `input_text`, with a stable id
-    /// derived from its content.
+    /// derived from its content (used for the leading system prompt).
     pub fn developer(text: &'a str) -> Self {
         Self::Developer(DeveloperInput {
             kind: "message",
             role: "developer",
-            id: format!("msg_{}", short_hash(text)),
+            id: Some(format!("msg_{}", short_hash(text))),
+            content: [InputPart::InputText {
+                text: Cow::Borrowed(text),
+            }],
+        })
+    }
+
+    /// A mid-transcript developer message carrying `text` as `input_text`,
+    /// without an id so repeated retirement or renewal notices never collide.
+    pub fn developer_context(text: &'a str) -> Self {
+        Self::Developer(DeveloperInput {
+            kind: "message",
+            role: "developer",
+            id: None,
             content: [InputPart::InputText {
                 text: Cow::Borrowed(text),
             }],
@@ -251,8 +268,21 @@ pub struct DeveloperInput<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     role: &'static str,
-    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     content: [InputPart<'a>; 1],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConfigurationUpdateInput<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    reasoning: ConfigurationReasoning<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct ConfigurationReasoning<'a> {
+    effort: &'a str,
 }
 
 /// An item kept whole, written as its JSON text; two are one when their texts
@@ -353,6 +383,19 @@ pub fn responses_input<'a>(
                     role: "user",
                     content: responses_user_parts(content),
                 }));
+            }
+            InferenceItem::DeveloperContext { text } => {
+                input.push(InputItem::developer_context(text));
+            }
+            InferenceItem::ReasoningUpdate { effort } => {
+                if let Some(map_effort) = dialect.reasoning_updates {
+                    input.push(InputItem::ConfigurationUpdate(ConfigurationUpdateInput {
+                        kind: "configuration_update",
+                        reasoning: ConfigurationReasoning {
+                            effort: map_effort(effort),
+                        },
+                    }));
+                }
             }
             InferenceItem::AssistantText { model_id, text } => {
                 let (id, status) = match dialect.assistant {
@@ -704,6 +747,13 @@ pub fn chat_messages<'a>(
                     content: chat_user_content(content),
                 });
             }
+            InferenceItem::DeveloperContext { text } => {
+                turn.flush(&mut messages, interleaved_thinking);
+                messages.push(ChatMessage::User {
+                    content: ChatContent::Text(text.clone()),
+                });
+            }
+            InferenceItem::ReasoningUpdate { .. } => {}
             InferenceItem::AssistantText { text, .. } => {
                 turn.open().content.push_str(text);
             }

@@ -161,6 +161,8 @@ impl GrokModel {
             // The Responses API reads neither.
             thinking_form: Default::default(),
             interleaved_thinking: false,
+            reasoning_effort_updates: false,
+            persistent_budget_seconds: None,
         })
     }
 }

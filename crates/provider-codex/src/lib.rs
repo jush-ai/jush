@@ -25,6 +25,7 @@ mod session;
 mod transport;
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -37,8 +38,8 @@ use jush_provider_common::{
     quota::{ProviderQuota, QuotaSnapshotStore},
 };
 use jush_shared_types::{
-    AuthState, Clock, Model, ProviderErrorDiagnostics, ProviderFailureFacts, ProviderModelList,
-    RuntimeState, Timestamp,
+    AuthState, Clock, Model, ModelWire, ProviderErrorDiagnostics, ProviderFailureFacts,
+    ProviderModelList, RuntimeState, Timestamp,
 };
 use futures_util::{
     StreamExt,
@@ -147,6 +148,8 @@ struct Shared {
     auth: Arc<CodexAuth>,
     quota: ProviderQuota,
     accounts: Accounts<CodexKit>,
+    /// Wire facts learned from the latest `/models` listing, keyed by slug.
+    model_wires: Mutex<HashMap<String, jush_shared_types::ModelWire>>,
     /// The client of the provider's own requests: catalogs, probes,
     /// refreshes outside a run and logins.
     http: jush_provider_common::ProviderHttp,
@@ -208,6 +211,7 @@ impl CodexProvider {
                 auth,
                 quota: ProviderQuota::new(Box::new(source), snapshots, clock.clone()),
                 accounts: Accounts::new(pool, kit, clock.clone()),
+                model_wires: Mutex::new(HashMap::new()),
                 http,
                 clock,
             }),
@@ -344,7 +348,12 @@ impl ProviderRuntime for CodexRuntime {
         self.shared.searches.with_web(request.web_search)
     }
 
-    fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
-        request::persistent_mode_instructions(request)
+    fn model_wire(&self, model_id: &str) -> Option<ModelWire> {
+        self.shared
+            .model_wires
+            .lock()
+            .expect("model wires lock")
+            .get(model_id)
+            .copied()
     }
 }

@@ -66,6 +66,7 @@ pub async fn run_small_request(
         blocks: Arc::from([]),
         tools: Arc::from([]),
         thinking: selection.thinking.clone(),
+        baseline_thinking: None,
         service_tier_id: selection.service_tier_id.clone(),
         // A small request is no session's: nothing extends it.
         prompt_cache: PromptCache::Off,

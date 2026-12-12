@@ -114,6 +114,8 @@ impl ConfiguredModel {
         ModelWire {
             thinking_form: self.thinking_form,
             interleaved_thinking: self.interleaved_thinking,
+            reasoning_effort_updates: false,
+            persistent_budget_seconds: None,
         }
     }
 }

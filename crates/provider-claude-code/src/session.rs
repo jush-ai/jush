@@ -395,7 +395,9 @@ fn block_entries(
         let covered = covered(item, users_before, own);
         if matches!(
             item,
-            InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. }
+            InferenceItem::UserMessage { .. }
+                | InferenceItem::UserSteer { .. }
+                | InferenceItem::DeveloperContext { .. }
         ) {
             users_before += 1;
         }
@@ -423,13 +425,16 @@ fn block_entries(
 fn extend_recorded(entries: &mut [Value], items: &[InferenceItem]) {
     let messages = items.iter().filter_map(|item| match item {
         InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
-            Some(content)
+            Some(std::borrow::Cow::Borrowed(content.as_slice()))
         }
+        InferenceItem::DeveloperContext { text } => Some(std::borrow::Cow::Owned(vec![
+            UserPart::Text(text.clone()),
+        ])),
         _ => None,
     });
     let recorded = entries.iter_mut().filter(|entry| is_user_message(entry));
     for (entry, content) in recorded.zip(messages) {
-        let message = serde_json::to_value(Message::user(content)).expect("a message serializes");
+        let message = serde_json::to_value(Message::user(&content)).expect("a message serializes");
         let Value::Array(blocks) = &message["content"] else {
             continue;
         };
@@ -502,9 +507,12 @@ fn covered<'a>(
     mut entries: impl Iterator<Item = &'a Value>,
 ) -> bool {
     match item {
-        InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. } => {
+        InferenceItem::UserMessage { .. }
+        | InferenceItem::UserSteer { .. }
+        | InferenceItem::DeveloperContext { .. } => {
             entries.filter(|entry| is_user_message(entry)).count() > users_before
         }
+        InferenceItem::ReasoningUpdate { .. } => true,
         InferenceItem::AssistantText { .. } => {
             entries.any(|entry| assistant_kind(entry) == Some("text"))
         }
@@ -569,6 +577,15 @@ fn written_as(item: &InferenceItem, written: &[Value], pending: &[Value]) -> Opt
             entry["queueSkipSlashCommands"] = Value::Bool(true);
             Some(entry)
         }
+        InferenceItem::DeveloperContext { text } => {
+            let content = [UserPart::Text(text.clone())];
+            let message = serde_json::to_value(Message::user(&content))
+                .expect("a message serializes");
+            let mut entry = user(message);
+            entry["queueSkipAttachments"] = Value::Bool(true);
+            entry["queueSkipSlashCommands"] = Value::Bool(true);
+            Some(entry)
+        }
         InferenceItem::AssistantText { model_id, text } if !text.is_empty() => Some(assistant(
             model_id,
             json!({ "type": "text", "text": text }),
@@ -610,7 +627,8 @@ fn written_as(item: &InferenceItem, written: &[Value], pending: &[Value]) -> Opt
         }
         InferenceItem::AssistantText { .. }
         | InferenceItem::AssistantThinking { .. }
-        | InferenceItem::Opaque { .. } => None,
+        | InferenceItem::Opaque { .. }
+        | InferenceItem::ReasoningUpdate { .. } => None,
     }
 }
 

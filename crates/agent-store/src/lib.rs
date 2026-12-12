@@ -877,6 +877,7 @@ impl Kind {
                 block,
                 Block::User(_)
                     | Block::Context(_)
+                    | Block::ReasoningUpdate(_)
                     | Block::Wakeup(_)
                     | Block::Steer(_)
                     | Block::AgentMessage(_)

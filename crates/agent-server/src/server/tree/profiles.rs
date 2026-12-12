@@ -770,7 +770,11 @@ async fn user_setup<H: DeviceResolver>(
 /// selection its next request lands with.
 fn parents_model<H: DeviceResolver>(owner: &Node<H>) -> (ModelSelection, Option<u32>) {
     let record = owner.record();
-    let model = record.model.clone().unwrap_or_else(|| owner.session().latest_model());
+    let model = record
+        .model
+        .clone()
+        .unwrap_or_else(|| owner.session().latest_model())
+        .without_persistent();
     (model, record.context_limit)
 }
 

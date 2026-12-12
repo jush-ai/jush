@@ -30,6 +30,7 @@ pub(crate) fn encode(request: &InferenceRequest, searches: Searches) -> Vec<u8> 
         reasoning: ReasoningReplay::Replayable,
         tool_media: ToolMedia::Inline,
         searches: Some(searches),
+        reasoning_updates: None,
     };
     let hosted = HostedTool::of(searches);
     let has_tools = !request.tools.is_empty() || !hosted.is_empty();

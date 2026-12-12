@@ -156,6 +156,7 @@ impl SessionRuntime for TestRuntime {
         &'a self,
         seen: &'a [SeenContext<'a>],
         _turn: &'a TurnId,
+        _meta: jush_agent_session::ContextMeta<'a>,
     ) -> LocalBoxFuture<'a, Vec<NewContext>> {
         self.seen.borrow_mut().push(
             seen.iter()
@@ -605,6 +606,8 @@ fn item_kinds(items: &[InferenceItem]) -> Vec<&'static str> {
         .map(|item| match item {
             InferenceItem::UserMessage { .. } => "user_message",
             InferenceItem::UserSteer { .. } => "user_steer",
+            InferenceItem::DeveloperContext { .. } => "developer_context",
+            InferenceItem::ReasoningUpdate { .. } => "reasoning_update",
             InferenceItem::AssistantText { .. } => "assistant_text",
             InferenceItem::AssistantThinking { .. } => "assistant_thinking",
             InferenceItem::Opaque { .. } => "opaque",

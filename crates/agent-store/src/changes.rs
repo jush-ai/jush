@@ -100,6 +100,7 @@ fn place(block: &Block, sender_below: bool) -> Place {
         Block::Response(_)
         | Block::Resume(_)
         | Block::Context(_)
+        | Block::ReasoningUpdate(_)
         | Block::CompactionBoundary(_) => Place::Passes,
         // A Stop is continued before any step after it is stored, so the
         // run a later step joins never changes.

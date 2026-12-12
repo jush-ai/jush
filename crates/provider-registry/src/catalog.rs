@@ -76,6 +76,8 @@ pub fn configured_model(model: &ConfiguredModel) -> ProviderModel {
         cost: None,
         thinking_form: model.thinking_form,
         interleaved_thinking: model.interleaved_thinking,
+        reasoning_effort_updates: false,
+        persistent_budget_seconds: None,
     }
 }
 
@@ -235,19 +237,36 @@ impl ProviderRegistry {
         provider: &Result<Arc<dyn Provider>, RegistryError>,
         selection: ModelSelection,
     ) -> Result<ModelSelection, NotConfigured> {
+        self.current_selection_with_wire(entry, provider, selection)
+            .await
+            .map(|(selection, _)| selection)
+    }
+
+    /// As [`Self::current_selection`], together with the catalog model's
+    /// [`ModelWire`] facts (or defaults when the catalog does not list the
+    /// model).
+    pub async fn current_selection_with_wire(
+        &self,
+        entry: &ProviderEntry,
+        provider: &Result<Arc<dyn Provider>, RegistryError>,
+        selection: ModelSelection,
+    ) -> Result<(ModelSelection, ModelWire), NotConfigured> {
         let catalog = self.read_entry_catalog(entry, provider, Reading::Known).await;
         if let Some(listed) = catalog.models.iter().find(|listed| listed.id == selection.model.id) {
-            return Ok(listed.selection(
-                entry.id.as_str(),
-                selection.thinking,
-                selection.service_tier_id,
+            return Ok((
+                listed.selection(
+                    entry.id.as_str(),
+                    selection.thinking,
+                    selection.service_tier_id,
+                ),
+                listed.wire(),
             ));
         }
         match &entry.credential {
             EntryCredential::ApiKey(config) if config.models.is_some() => {
                 Err(NotConfigured(selection.model.id))
             }
-            _ => Ok(selection),
+            _ => Ok((selection, ModelWire::default())),
         }
     }
 
@@ -407,7 +426,7 @@ impl ProviderRegistry {
 /// Bump when catalog parsing changes what a stored `CatalogRecord` contains
 /// (such as filtered efforts or accepted file extensions) so upgraded servers
 /// refresh persisted records instead of serving stale cached capabilities.
-const CATALOG_FORMAT_VERSION: u32 = 3;
+const CATALOG_FORMAT_VERSION: u32 = 4;
 
 /// The digest a catalog record is kept under: the SHA-256 of the RFC 8785
 /// form of the entry's family, configuration, active account and catalog

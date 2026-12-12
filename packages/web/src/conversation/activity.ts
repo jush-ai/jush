@@ -27,7 +27,7 @@ export function updateLiveStatus(conversation: Conversation): void {
   // A compaction's divider, and the context after it, end no turn: the status
   // stays the turn's before it, as the backend's does.
   const last = latestBlocks(conversation.history)
-    .findLast((block) => !isCompactionDivider(block) && block.type !== 'context')
+    .findLast((block) => !isCompactionDivider(block) && block.type !== 'context' && block.type !== 'reasoning_update')
   conversation.status =
     conversation.lastError || last?.type === 'error'
       ? 'error'

@@ -14,14 +14,19 @@ use std::rc::Weak;
 use futures_util::future::LocalBoxFuture;
 use jiff::tz::TimeZone;
 use jush_agent_tools::{ContextAnswer, ContextSource, NodeContext, SeenBlock};
-use jush_shared_types::{Timestamp, TurnId, USER_TIME_SOURCE};
+use jush_shared_types::{PERSISTENT_EFFORT, Timestamp, TurnId, USER_TIME_SOURCE};
 
 use crate::schedules::plan;
 use crate::shard::Shard;
 
+/// Interval between periodic time reminders during a long-running persistent
+/// turn, keeping the model aware of elapsed time against its deadline without
+/// adding a block on every tool call.
+const PERSISTENT_REFRESH_SECS: i64 = 10 * 60;
+
 /// The `user_time` context source: a block when the node's turn has none
 /// since it started or last resumed, so a compaction that drops it brings
-/// it again.
+/// it again, and every ten minutes during an active persistent turn.
 pub(crate) struct UserTime {
     pub(crate) shard: Weak<Shard>,
 }
@@ -33,24 +38,31 @@ impl ContextSource for UserTime {
 
     fn context<'a>(
         &'a self,
-        _: NodeContext<'a>,
+        node: NodeContext<'a>,
         _: &'a TurnId,
         seen: &'a [SeenBlock<'a>],
     ) -> LocalBoxFuture<'a, Result<Option<ContextAnswer>, String>> {
         Box::pin(async move {
-            if seen.iter().any(|block| block.current) {
-                return Ok(None);
-            }
             let Some(shard) = self.shard.upgrade() else {
                 return Ok(None);
             };
+            let now = shard.services().clock.now();
+            if let Some(latest) = seen.iter().rev().find(|block| block.current) {
+                let persistent = node.thinking_effort == Some(PERSISTENT_EFFORT);
+                let elapsed = now
+                    .to_jiff()
+                    .duration_since(latest.created_at.to_jiff())
+                    .as_secs();
+                if !persistent || elapsed < PERSISTENT_REFRESH_SECS {
+                    return Ok(None);
+                }
+            }
             let preferences = shard
                 .services()
                 .control
                 .preferences(shard.user().clone())
                 .await
                 .map_err(|error| format!("the user's time zone cannot be read: {error}"))?;
-            let now = shard.services().clock.now();
             let zone = preferences.locale.map(|locale| locale.time_zone);
             Ok(Some(ContextAnswer::from(user_time(now, zone.as_deref()))))
         })

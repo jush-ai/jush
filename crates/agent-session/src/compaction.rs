@@ -1063,6 +1063,7 @@ impl SessionRuntime for CopyRuntime {
         &'a self,
         _seen: &'a [SeenContext<'a>],
         _turn: &'a TurnId,
+        _meta: crate::runtime::ContextMeta<'a>,
     ) -> LocalBoxFuture<'a, Vec<NewContext>> {
         Box::pin(async { Vec::new() })
     }

@@ -293,6 +293,7 @@ pub(super) fn turn_of(block: &Block) -> Option<&str> {
     match block {
         Block::User(block) => Some(block.turn_id.as_str()),
         Block::Context(block) => Some(block.turn_id.as_str()),
+        Block::ReasoningUpdate(block) => Some(block.turn_id.as_str()),
         Block::Wakeup(block) => Some(block.turn_id.as_str()),
         Block::Steer(block) => Some(block.turn_id.as_str()),
         Block::AgentMessage(block) => Some(block.turn_id.as_str()),

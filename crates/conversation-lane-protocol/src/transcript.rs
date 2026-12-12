@@ -248,6 +248,7 @@ fn light_block(block: &Block) -> Block {
         | Block::Response(_)
         | Block::Error(_)
         | Block::AccountSwitch(_)
+        | Block::ReasoningUpdate(_)
         | Block::CompactionMarker(_)
         | Block::Clear(_) => {}
     }

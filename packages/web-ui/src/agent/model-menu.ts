@@ -28,11 +28,12 @@ export interface ModelMenuRows {
   fast: { tier: ModelServiceTier; on: boolean } | null
   /**
    * Reasoning, for a model that lists efforts: Off when it can turn thinking
-   * off, then each effort.
+   * off, each fixed effort, and Persistent below a divider when offered and
+   * permitted.
    */
   reasoning: {
     value: string
-    options: { label: TitleText; effort: string; icon: Component; selected: boolean }[]
+    options: { label: TitleText; effort: string; icon: Component; divided?: boolean; selected: boolean }[]
   } | null
   /**
    * Context, for a model whose window offers limits: the full window, then each
@@ -81,6 +82,7 @@ export function modelMenuRows(
   models: Record<string, ModelInfo[]>,
   settings: ModelSettings | null | undefined,
   standIn: boolean,
+  options?: { withoutPersistent?: boolean },
 ): ModelMenuRows {
   const standInChosen = standIn && !settings
   const selected = standInChosen
@@ -90,7 +92,7 @@ export function modelMenuRows(
   const effort = settings?.thinkingEffort ?? null
 
   const tier = fastServiceTier(model)
-  const reasoning = buildReasoningState(model)
+  const reasoning = buildReasoningState(model, { withoutPersistent: options?.withoutPersistent })
   const reasoningIndex = reasoning ? reasoningOptionIndex(reasoning, effort) : -1
   const limit = model?.contextLimit ?? null
   const contextOptions = model ? contextLimitOptions(model, limit) : []

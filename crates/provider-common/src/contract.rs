@@ -5,7 +5,7 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use jush_shared_types::{
-    AccountSwitchCause, AgentAccount, AuthState, B64Bytes, MODEL_MEDIA_TYPES, Model, ModelMediaKind, ModelMediaType, ModelSelection, ProviderErrorDiagnostics,
+    AccountSwitchCause, AgentAccount, AuthState, B64Bytes, MODEL_MEDIA_TYPES, Model, ModelMediaKind, ModelMediaType, ModelSelection, ModelWire, ProviderErrorDiagnostics,
     ProviderFailureFacts, ProviderModelList, QuotaWindow, QuotaWindowName, RuntimeState, ThinkingConfig, ThinkingForm,
     Timestamp,
     TokenUsage,
@@ -242,11 +242,11 @@ pub trait ProviderRuntime {
         Searches::default()
     }
 
-    /// Extra developer or system instructions this runtime prepends to
-    /// `request` beyond `request.system_prompt`. Providers that inject
-    /// mode-specific developer prefixes override this so prompt hashing and
-    /// cache-miss diagnosis classify toggles as system-prompt changes.
-    fn prompt_prefix_addition(&self, _request: &InferenceRequest) -> Option<&'static str> {
+    /// Wire-protocol facts the provider's live catalog advertises for
+    /// `model_id` (such as `configuration_update` effort switching and the
+    /// persistent turn budget), or `None` when the provider has no live entry
+    /// for `model_id`.
+    fn model_wire(&self, _model_id: &str) -> Option<ModelWire> {
         None
     }
 }
@@ -473,6 +473,10 @@ pub struct InferenceRequest {
     pub blocks: Arc<[RequestBlock]>,
     pub tools: Arc<[ToolDefinition]>,
     pub thinking: Option<ThinkingConfig>,
+    /// The pinned window-baseline thinking setting for providers that switch
+    /// effort mid-window via in-band `ReasoningUpdate` items; when `None`,
+    /// `thinking` is used as the request's top-level setting.
+    pub baseline_thinking: Option<ThinkingConfig>,
     pub service_tier_id: Option<String>,
     /// How the request extends the session's earlier requests, for a vendor
     /// that caches only where a request marks it.
@@ -510,29 +514,16 @@ impl InferenceRequest {
     /// vendor-hosted `searches`) the request sends, each the first 16 hex
     /// digits of a SHA-256: enough to tell two prompts apart, which the usage
     /// ledger and the log both say.
-    pub fn prompt_hashes(
-        &self,
-        searches: Searches,
-        prefix_addition: Option<&str>,
-    ) -> (String, String) {
+    pub fn prompt_hashes(&self, searches: Searches) -> (String, String) {
         use sha2::{Digest, Sha256};
-        let short_digest = |digest: [u8; 32]| -> String {
+        let short = |text: &str| -> String {
+            let digest = Sha256::digest(text.as_bytes());
             digest[..8]
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         };
-        let short = |text: &str| -> String { short_digest(Sha256::digest(text.as_bytes()).into()) };
-        let system = match prefix_addition {
-            Some(addition) => {
-                let mut hasher = Sha256::new();
-                hasher.update(self.system_prompt.as_bytes());
-                hasher.update(b"\0");
-                hasher.update(addition.as_bytes());
-                short_digest(hasher.finalize().into())
-            }
-            None => short(&self.system_prompt),
-        };
+        let system = short(&self.system_prompt);
         let mut tools: Vec<serde_json::Value> = self
             .tools
             .iter()
@@ -670,6 +661,19 @@ pub enum InferenceItem {
     /// A steer or an agent message that joined the running turn.
     UserSteer {
         content: Vec<UserPart>,
+    },
+    /// Harness-authored developer instructions appended mid-transcript (such
+    /// as persistent-mode guidance and turn deadlines). Responses providers
+    /// encode this with `role: "developer"`; providers without mid-transcript
+    /// developer messages send it as user text.
+    DeveloperContext {
+        text: String,
+    },
+    /// An in-band reasoning-effort transition recorded mid-window so models
+    /// that support `configuration_update` keep their top-level baseline
+    /// pinned. Providers that do not support in-band updates ignore it.
+    ReasoningUpdate {
+        effort: String,
     },
     AssistantText {
         model_id: String,

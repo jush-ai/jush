@@ -11,7 +11,7 @@ use jush_conversation_lane_protocol::{TranscriptPatch, Version, Versions};
 use jush_provider_common::{AccountSwitch, OpaqueStep, ToolCall};
 use jush_shared_types::{ScheduleMark, CodeFile, MessageComment, PictureCopy, ReplyPicture, 
     AbortBlock, AccountSwitchBlock, AgentMessage, AgentMessageBlock, Block, BlockId, ClearBlock, Clock, CompactionBoundaryBlock,
-    CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, InstructionEntry, KeptMessage, ModelSelection, ProviderErrorDiagnostics,
+    CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, InstructionEntry, KeptMessage, ModelSelection, ProviderErrorDiagnostics, ReasoningUpdateBlock,
     OpaqueBlock, OpaqueStatus, ResponseBlock, ResumeBlock, SteerBlock, TextBlock, ThinkingBlock,
     Timestamp, TokenUsage, ToolCallBlock, ToolCallStatus, ToolResultContentBlock, ToolView, TurnId,
     UserBlock, UserContentBlock, WakeupBlock, WakeupPlacement, CommandReport,
@@ -881,6 +881,24 @@ impl TranscriptLog {
             window: switch.window,
             resets_at: switch.resets_at,
         }));
+    }
+
+    /// Records an in-band reasoning-effort transition at the tail of the
+    /// transcript so replay keeps the window's baseline effort pinned.
+    pub fn push_reasoning_update(
+        &mut self,
+        turn_id: TurnId,
+        model: &ModelSelection,
+    ) -> BlockId {
+        let (id, created_at) = self.stamp();
+        self.append(Block::ReasoningUpdate(ReasoningUpdateBlock {
+            id: id.clone(),
+            turn_id,
+            created_at,
+            request: None,
+            model: model.clone(),
+        }));
+        id
     }
 
     /// Ends a request with the usage its provider reported, at the times

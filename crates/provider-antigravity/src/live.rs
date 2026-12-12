@@ -441,7 +441,9 @@ impl Live {
         };
         // What `agy` wrote of the history it loaded is not the run's.
         live.transcript.offset = live.transcript_size().await.unwrap_or(0);
-        live.sent = user_messages(&request.items[..input]).cloned().collect();
+        live.sent = user_messages(&request.items[..input])
+            .map(|content| content.into_owned())
+            .collect();
         // The prompt waits for `agy` to have Jush's tools, which it asks for
         // once the session is made: a turn takes the tools it has as it starts.
         let exited = tokio::select! {
@@ -476,9 +478,13 @@ impl Live {
     /// result of the call it holds, with any user messages after it in the
     /// call's turn, or new user messages after its turn's end.
     pub(crate) fn serves(&self, request: &InferenceRequest) -> Result<(), &'static str> {
-        let messages: Vec<&Vec<UserPart>> = user_messages(&request.items).collect();
+        let messages: Vec<std::borrow::Cow<'_, [UserPart]>> =
+            user_messages(&request.items).collect();
         let continues = messages.len() >= self.sent.len()
-            && messages.iter().zip(&self.sent).all(|(message, sent)| *message == sent);
+            && messages
+                .iter()
+                .zip(&self.sent)
+                .all(|(message, sent)| message.as_ref() == sent.as_slice());
         let gains = match &self.held_call {
             Some(call) => result_of(&request.items, &call.tool_use_id).is_some(),
             None => {
@@ -595,7 +601,7 @@ impl Live {
         let mut messages = Vec::new();
         for (index, content) in indexed_user_messages(&request.items).skip(self.sent.len()) {
             indices.push(index);
-            messages.push(content.clone());
+            messages.push(content.into_owned());
         }
         let blocks = messages.iter().flat_map(|content| prompt_blocks(content)).collect();
         (indices, messages, blocks)
@@ -1252,7 +1258,14 @@ fn session_id(answered: &Value) -> Result<String, ProviderFailure> {
 fn input_start(items: &[InferenceItem]) -> Option<usize> {
     let start = items
         .iter()
-        .rposition(|item| !matches!(item, InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. }))
+        .rposition(|item| {
+            !matches!(
+                item,
+                InferenceItem::UserMessage { .. }
+                    | InferenceItem::UserSteer { .. }
+                    | InferenceItem::DeveloperContext { .. }
+            )
+        })
         .map_or(0, |last| last + 1);
     (start < items.len()).then_some(start)
 }
@@ -1265,18 +1278,25 @@ fn no_input() -> ProviderFailure {
     )
 }
 
-/// The user messages and steers of `items` with their item indices, in order.
-fn indexed_user_messages(items: &[InferenceItem]) -> impl Iterator<Item = (usize, &Vec<UserPart>)> {
+/// The user messages, steers, and developer context of `items` with their item
+/// indices, in order.
+fn indexed_user_messages(
+    items: &[InferenceItem],
+) -> impl Iterator<Item = (usize, std::borrow::Cow<'_, [UserPart]>)> {
     items.iter().enumerate().filter_map(|(index, item)| match item {
         InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
-            Some((index, content))
+            Some((index, std::borrow::Cow::Borrowed(content.as_slice())))
         }
+        InferenceItem::DeveloperContext { text } => Some((
+            index,
+            std::borrow::Cow::Owned(vec![UserPart::Text(text.clone())]),
+        )),
         _ => None,
     })
 }
 
-/// The user messages and steers of `items`, in order.
-fn user_messages(items: &[InferenceItem]) -> impl Iterator<Item = &Vec<UserPart>> {
+/// The user messages, steers, and developer context of `items`, in order.
+fn user_messages(items: &[InferenceItem]) -> impl Iterator<Item = std::borrow::Cow<'_, [UserPart]>> {
     indexed_user_messages(items).map(|(_, content)| content)
 }
 

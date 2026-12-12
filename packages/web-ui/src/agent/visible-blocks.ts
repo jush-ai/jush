@@ -29,6 +29,7 @@ export function getVisibleBlocks(blocks: readonly Block[]): Block[] {
     if (
       block.type === 'response'
       || block.type === 'context'
+      || block.type === 'reasoning_update'
       || block.type === 'resume'
       || (block.type === 'abort' && block.isResumed)
     ) {

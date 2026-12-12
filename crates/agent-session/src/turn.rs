@@ -61,7 +61,7 @@ use jush_provider_common::{
 };
 use jush_shared_types::{
     Block, BlockId, InstructionEntry, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView,
-    ToolView, USER_TIME_SOURCE,
+    PERSISTENT_MODE_SOURCE, ToolView, USER_TIME_SOURCE,
 };
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -540,32 +540,54 @@ async fn request(
     // the last compaction boundary or clear is gone, so its source tells
     // the model again.
     // A block is current when the running action wrote it.
-    let (seen, turn) = s.read(|core| {
-        let seen: Vec<(String, String, Vec<InstructionEntry>, bool)> = core
-            .replayed()
-            .iter()
-            .filter_map(|block| match block {
-                Block::Context(context) => Some((
-                    context.source.clone(),
-                    context.text.clone(),
-                    context.instructions.clone(),
-                    core.action_wrote(&context.id),
-                )),
-                _ => None,
-            })
-            .collect();
-        (seen, core.turn())
+    // Sample the model's wire capabilities once for this request so recording
+    // `reasoning_update` and pinning `baseline_thinking` never disagree across
+    // a concurrent catalog refresh.
+    let (wire, updated_reasoning) = s.update(|core| {
+        let wire = core.model_wire(&core.model.model.id);
+        let updated = core.record_reasoning_update_if_changed(wire.reasoning_effort_updates);
+        (wire, updated)
+    });
+    if updated_reasoning {
+        persist::flush(s).await?;
+        cancel.check()?;
+    }
+    let (seen, turn, thinking_effort, turn_started_at) = s.update(|core| {
+        let seen: Vec<(String, String, Vec<InstructionEntry>, bool, jush_shared_types::Timestamp)> =
+            core.replayed()
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Context(context) => Some((
+                        context.source.clone(),
+                        context.text.clone(),
+                        context.instructions.clone(),
+                        core.action_wrote(&context.id),
+                        context.created_at,
+                    )),
+                    _ => None,
+                })
+                .collect();
+        let turn = core.turn();
+        let effort = core.model.thinking_effort().map(str::to_owned);
+        let started_at = core.turn_started_at();
+        (seen, turn, effort, started_at)
     });
     let seen: Vec<SeenContext<'_>> = seen
         .iter()
-        .map(|(source, text, instructions, current)| SeenContext {
+        .map(|(source, text, instructions, current, created_at)| SeenContext {
             source,
             text,
             instructions,
             current: *current,
+            created_at: *created_at,
         })
         .collect();
-    let news = cancel.guard(s.runtime.context(&seen, &turn)).await?;
+    let meta = crate::runtime::ContextMeta {
+        thinking_effort: thinking_effort.as_deref(),
+        persistent_budget_seconds: wire.persistent_budget_seconds,
+        turn_started_at,
+    };
+    let news = cancel.guard(s.runtime.context(&seen, &turn, meta)).await?;
     if !news.is_empty() {
         s.update(|core| {
             let opening = first_attempt
@@ -574,7 +596,9 @@ async fn request(
                     [Block::User(_)] | [Block::Clear(_), Block::User(_)]
                 );
             for news in news {
-                let before_opening = opening && news.source != USER_TIME_SOURCE;
+                let before_opening = opening
+                    && news.source != USER_TIME_SOURCE
+                    && news.source != PERSISTENT_MODE_SOURCE;
                 core.push_context(news, before_opening);
             }
         });
@@ -590,6 +614,7 @@ async fn request(
             &view,
             system_prompt,
             request_id,
+            wire.reasoning_effort_updates,
             cancel.child_token(),
         )
     });
@@ -608,7 +633,6 @@ fn log_built(s: &SessionShared, request: &InferenceRequest, view: &ModelView, wi
         }
         let (system_prompt_hash, tools_hash) = request.prompt_hashes(
             core.effective_searches(request),
-            core.prompt_prefix_addition(request),
         );
         session_log!(
             core,

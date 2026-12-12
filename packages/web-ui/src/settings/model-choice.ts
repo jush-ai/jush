@@ -1,5 +1,5 @@
 import { isFastMode } from '../agent/fast-mode'
-import { offersEffort, type ModelSettings } from '../agent/model-selection'
+import { nonPersistentEffort, offersEffort, PERSISTENT_EFFORT, type ModelSettings } from '../agent/model-selection'
 import { buildReasoningState, reasoningOptionLabel } from '../agent/reasoning'
 import type { ModelInfo, ProviderInfo } from '../transport/protocol'
 import { profileModelLabel } from './subagent-profiles'
@@ -28,7 +28,10 @@ export function modelChoiceLabel(
   catalogModels: Record<string, ModelInfo[]>,
 ): ModelChoiceLabel {
   const listed = (catalogModels[settings.providerId] ?? []).find((model) => model.id === settings.modelId)
-  const effort = settings.thinkingEffort
+  const rawEffort = settings.thinkingEffort
+  const effort = rawEffort === PERSISTENT_EFFORT && listed
+    ? nonPersistentEffort(listed)
+    : rawEffort
   const reasoning = buildReasoningState(listed)
   return {
     name: profileModelLabel(settings, providers, catalogModels),

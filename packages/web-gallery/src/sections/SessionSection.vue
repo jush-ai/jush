@@ -1324,6 +1324,18 @@ const fastSettings = ref<ModelSettings>({
   thinkingEffort: 'medium',
   serviceTierId: 'priority',
 })
+const persistentSettings = ref<ModelSettings>({
+  providerId: 'openai',
+  modelId: 'gpt-6-astra',
+  thinkingEffort: 'persistent',
+  serviceTierId: null,
+})
+const persistentMenuSettings = ref<ModelSettings>({
+  providerId: 'openai',
+  modelId: 'gpt-6-astra',
+  thinkingEffort: 'persistent',
+  serviceTierId: null,
+})
 
 function changeSelector(change: ModelSettingsChange): void {
   selectorSettings.value = applyModelChange(selectorSettings.value, change)
@@ -1331,6 +1343,14 @@ function changeSelector(change: ModelSettingsChange): void {
 
 function changeFast(change: ModelSettingsChange): void {
   fastSettings.value = applyModelChange(fastSettings.value, change)
+}
+
+function changePersistent(change: ModelSettingsChange): void {
+  persistentSettings.value = applyModelChange(persistentSettings.value, change)
+}
+
+function changePersistentMenu(change: ModelSettingsChange): void {
+  persistentMenuSettings.value = applyModelChange(persistentMenuSettings.value, change)
 }
 const pastedSnippet = `2026-09-12T10:41:02Z INFO  auth  session cookie renamed sid -> session
 2026-09-12T10:41:02Z WARN  auth  legacy cookie still read by login test
@@ -2321,7 +2341,7 @@ onBeforeUnmount(() => {
 
       <GallerySection
         title="ModelSelector"
-        note="The model dropdown aligns to the trigger’s right edge, extending to the left. A new conversation inherits the saved model, reasoning and Fast Mode; the product adapter persists this preference to the backend. A model of 500K or more offers a Context row: the limit is the user’s for that model in every conversation, so the context specimens share one store, and the usage indicator counts against the limit."
+        note="The model dropdown aligns to the trigger’s right edge, extending to the left. A new conversation inherits the saved model, reasoning and Fast Mode; the product adapter persists this preference to the backend. When a model offers Persistent reasoning, it sits at the bottom of the Reasoning submenu below a divider with an infinity icon on root conversations, and is omitted on subagent profiles and the small model. A model of 500K or more offers a Context row: the limit is the user’s for that model in every conversation, so the context specimens share one store, and the usage indicator counts against the limit."
       >
         <div class="specimen-stack">
           <GallerySpecimen variant="new conversation · saved choice">
@@ -2345,6 +2365,15 @@ onBeforeUnmount(() => {
               @context-limit="setGalleryContextLimit"
             />
           </GallerySpecimen>
+          <GallerySpecimen variant="persistent">
+            <ModelSelector
+              :providers="demoProviders"
+              :models="composerModels"
+              :settings="persistentSettings"
+              @change="changePersistent"
+              @context-limit="setGalleryContextLimit"
+            />
+          </GallerySpecimen>
           <GalleryOverlayWell size="wide">
             <GallerySpecimen variant="menu">
               <ModelMenu
@@ -2352,6 +2381,17 @@ onBeforeUnmount(() => {
                 :models="composerModels"
                 :settings="selectorSettings"
                 @change="changeSelector"
+                @context-limit="setGalleryContextLimit"
+              />
+            </GallerySpecimen>
+          </GalleryOverlayWell>
+          <GalleryOverlayWell size="wide">
+            <GallerySpecimen variant="menu · persistent mode">
+              <ModelMenu
+                :providers="demoProviders"
+                :models="composerModels"
+                :settings="persistentMenuSettings"
+                @change="changePersistentMenu"
                 @context-limit="setGalleryContextLimit"
               />
             </GallerySpecimen>

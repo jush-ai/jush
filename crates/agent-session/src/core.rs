@@ -19,11 +19,11 @@ use jush_agent_store::{
     CheckpointState, CheckpointUpdate, CommandWatch, EditReceipt, PendingAgentInput, Watch,
     media::{self, HeldMedia, ModelView},
 };
-use jush_agent_transcript::{RequestTimes, 
-    DirtyRows, INTERRUPTED_CODE, INTERRUPTED_TURN_MESSAGE, IdSource, RequestView, TextBudget,
-    TranscriptLog, kept, labelled_output,
+use jush_agent_transcript::{
+    DirtyRows, INTERRUPTED_CODE, INTERRUPTED_TURN_MESSAGE, IdSource, RequestTimes, RequestView,
+    TextBudget, TranscriptLog,
     estimate::{OutputEstimate, anchor_tokens, blocks_tokens, context_anchor},
-    replay,
+    kept, labelled_output, reasoning_window, replay, turn_of,
 };
 use jush_conversation_lane_protocol::{AbortTarget, RequestOutput, TurnSpeed};
 use jush_provider_common::{
@@ -313,6 +313,9 @@ pub(super) struct ActionRun {
     start: Option<StartedAction>,
     /// When the action started, for its end's line.
     began: Timestamp,
+    /// When the active turn originally began, latched before mid-turn
+    /// compaction drops earlier blocks and carried across manual resume.
+    turn_started_at: Option<Timestamp>,
     /// The context blocks the action wrote, which its context sources see as
     /// current.
     contexts: Vec<BlockId>,
@@ -1166,6 +1169,7 @@ impl SessionCore {
             giving_back: false,
             send_now: None,
             began: self.clock.now(),
+            turn_started_at: None,
             contexts: Vec::new(),
             queued_ms,
             stop_at: None,
@@ -1439,6 +1443,15 @@ impl SessionCore {
     pub(super) fn take_over_turn(&mut self, turn: TurnId) {
         if let Activity::Running(run) = &mut self.activity {
             run.turn = turn;
+            run.turn_started_at = None;
+        }
+    }
+
+    /// Preserves the interrupted turn's original start timestamp on the
+    /// running resume action so resuming never silently resets its deadline.
+    pub(super) fn latch_turn_started_at(&mut self, at: Timestamp) {
+        if let Activity::Running(run) = &mut self.activity {
+            run.turn_started_at.get_or_insert(at);
         }
     }
 
@@ -1718,7 +1731,10 @@ impl SessionCore {
         let Block::User(user) = &blocks[at] else {
             return false;
         };
-        user.schedule.is_none() && blocks[at + 1..].iter().all(|block| matches!(block, Block::Context(_)))
+        user.schedule.is_none()
+            && blocks[at + 1..]
+                .iter()
+                .all(|block| matches!(block, Block::Context(_) | Block::ReasoningUpdate(_)))
     }
 
     /// Gives the stopped turn's message back: it was never written, or it
@@ -2589,6 +2605,57 @@ impl SessionCore {
         self.commit();
     }
 
+    /// Records a `reasoning_update` block when `reasoning_updates` is enabled
+    /// for this request and the active model's catalog effort changed since the
+    /// current window's baseline or latest update. Returns true when a block
+    /// was appended.
+    pub(super) fn record_reasoning_update_if_changed(&mut self, reasoning_updates: bool) -> bool {
+        if !reasoning_updates {
+            return false;
+        }
+        let Some(desired) = self.model.thinking_effort() else {
+            return false;
+        };
+        let window = reasoning_window(
+            self.transcript.blocks(),
+            &self.model.provider_id,
+            &self.model.model.id,
+        );
+        if window.baseline_index.is_none() || window.tail_effort.as_deref() == Some(desired) {
+            return false;
+        }
+        let turn = self.turn();
+        self.transcript.push_reasoning_update(turn, &self.model);
+        self.commit();
+        true
+    }
+
+    /// When the active turn began, latched on the running action so mid-turn
+    /// compaction (which releases pre-boundary blocks from memory) and manual
+    /// resumes keep the original start timestamp.
+    pub(super) fn turn_started_at(&mut self) -> Timestamp {
+        if let Activity::Running(run) = &self.activity
+            && let Some(at) = run.turn_started_at
+        {
+            return at;
+        }
+        let turn = self.turn();
+        let at = self
+            .transcript
+            .blocks()
+            .iter()
+            .find(|block| turn_of(block) == Some(&turn))
+            .map(Block::created_at)
+            .unwrap_or_else(|| match &self.activity {
+                Activity::Running(run) => run.began,
+                _ => self.clock.now(),
+            });
+        if let Activity::Running(run) = &mut self.activity {
+            run.turn_started_at = Some(at);
+        }
+        at
+    }
+
     /// Appends a `resume` block: the turn continues after a cut.
     pub(super) fn push_resume(&mut self, reason: Option<String>) {
         let turn = self.turn();
@@ -3084,9 +3151,27 @@ impl SessionCore {
         view: &ModelView,
         system_prompt: String,
         request_id: String,
+        reasoning_updates: bool,
         cancel: CancellationToken,
     ) -> InferenceRequest {
-        let mut replayed = replay(&self.request_view(view));
+        let (request_view, baseline_thinking) = if reasoning_updates {
+            let window = reasoning_window(
+                self.transcript.blocks(),
+                &self.model.provider_id,
+                &self.model.model.id,
+            );
+            match window.baseline_index {
+                Some(index) => (
+                    self.request_view(view)
+                        .with_reasoning_updates(index, &self.model.provider_id),
+                    window.baseline_thinking,
+                ),
+                None => (self.request_view(view), None),
+            }
+        } else {
+            (self.request_view(view), None)
+        };
+        let mut replayed = replay(&request_view);
         // A session copy's instruction joins the input that ends its history.
         if self.one_request {
             super::compaction::join_instruction(&mut replayed);
@@ -3120,6 +3205,7 @@ impl SessionCore {
             blocks: blocks.into(),
             tools: self.tools.clone(),
             thinking: self.model.thinking.clone(),
+            baseline_thinking,
             service_tier_id: self.model.service_tier_id.clone(),
             prompt_cache: PromptCache::Session {
                 answered_items: replayed.answered,
@@ -3213,6 +3299,7 @@ impl SessionCore {
             blocks: blocks.into(),
             tools: self.tools.clone(),
             thinking: model.thinking.clone(),
+            baseline_thinking: None,
             service_tier_id: model.service_tier_id.clone(),
             prompt_cache: PromptCache::Session {
                 answered_items: replayed.answered,
@@ -3238,11 +3325,12 @@ impl SessionCore {
             })
     }
 
-    /// Extra developer or system instructions the held runtime prepends to `request`.
-    pub(super) fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
+    /// Wire-protocol facts the held runtime advertises for `model_id`.
+    pub(super) fn model_wire(&self, model_id: &str) -> jush_shared_types::ModelWire {
         self.provider
             .held()
-            .and_then(|runtime| runtime.prompt_prefix_addition(request))
+            .and_then(|runtime| runtime.model_wire(model_id))
+            .unwrap_or_default()
     }
 
     /// Whether the runtime the next request lands on readies anything ahead.

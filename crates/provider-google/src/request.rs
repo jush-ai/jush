@@ -233,6 +233,16 @@ fn contents(items: &[InferenceItem]) -> Vec<Content<'_>> {
                 pending_signature = None;
                 (Role::User, user_parts(content))
             }
+            InferenceItem::DeveloperContext { text } => {
+                pending_signature = None;
+                (
+                    Role::User,
+                    vec![Part::Text {
+                        text: Cow::Borrowed(text),
+                    }],
+                )
+            }
+            InferenceItem::ReasoningUpdate { .. } => continue,
             InferenceItem::AssistantText { text, .. } => {
                 pending_signature = None;
                 (

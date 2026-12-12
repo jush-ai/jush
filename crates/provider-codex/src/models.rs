@@ -88,7 +88,13 @@ pub(crate) async fn list(shared: &Shared) -> Result<ProviderModelList, CatalogEr
             ))
         })?;
         ended("read", Some(status.as_u16()));
-        return catalog(&text, &*shared.clock);
+        let list = catalog(&text, &*shared.clock)?;
+        let mut wires = shared.model_wires.lock().expect("model wires lock");
+        wires.clear();
+        for model in &list.models {
+            wires.insert(model.id.clone(), model.wire());
+        }
+        return Ok(list);
     }
 }
 
@@ -147,6 +153,22 @@ struct CodexModel {
     apply_patch_tool_type: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     web_search_tool_type: Option<Option<String>>,
+    #[serde(default)]
+    supports_reasoning_effort_updates: bool,
+    #[serde(default)]
+    model_messages: Option<CodexModelMessages>,
+}
+
+#[derive(Deserialize)]
+struct CodexModelMessages {
+    #[serde(default)]
+    persistent_turn_budget: Option<PersistentTurnBudget>,
+}
+
+#[derive(Deserialize)]
+struct PersistentTurnBudget {
+    #[serde(default)]
+    budget_seconds: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -221,6 +243,12 @@ impl CodexModel {
             // The backend's own protocol reads neither.
             thinking_form: Default::default(),
             interleaved_thinking: false,
+            reasoning_effort_updates: self.supports_reasoning_effort_updates,
+            persistent_budget_seconds: self
+                .model_messages
+                .and_then(|messages| messages.persistent_turn_budget)
+                .and_then(|budget| budget.budget_seconds)
+                .map(NonZeroU32::get),
         }
     }
 

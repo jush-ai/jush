@@ -178,6 +178,8 @@ fn catalog_model(offered: Offered, listing: ModelsDevMatch, levels: &[&str]) -> 
         // Only an API's request reads either.
         thinking_form: ThinkingForm::default(),
         interleaved_thinking: false,
+        reasoning_effort_updates: false,
+        persistent_budget_seconds: None,
         context_window,
         ..listing.model
     }

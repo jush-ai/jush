@@ -259,7 +259,7 @@ fn block_estimate(block: &Block, request: &RequestView) -> (String, u64) {
         Block::Error(error) => error.message.clone(),
         Block::Abort(_) => "aborted".to_owned(),
         // The model receives nothing of it.
-        Block::AccountSwitch(_) => String::new(),
+        Block::AccountSwitch(_) | Block::ReasoningUpdate(_) => String::new(),
         // The note, the messages it kept and the summary, as the model
         // reads them.
         Block::CompactionBoundary(boundary) => std::iter::once(COMPACTION_NOTE.to_owned())

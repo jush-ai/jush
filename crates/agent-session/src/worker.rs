@@ -6,7 +6,7 @@
 
 use std::rc::{Rc, Weak};
 
-use jush_agent_transcript::{opens_input_turn, resume_point, resume_point_within, rewind, unwind};
+use jush_agent_transcript::{opens_input_turn, resume_point, resume_point_within, rewind, turn_of, unwind};
 use jush_provider_common::{Ahead, ErrorCode};
 use jush_shared_types::{Block, TurnId};
 use tokio::sync::Notify;
@@ -334,7 +334,7 @@ async fn resume(
     cancel: &TurnCancel,
     mut reason: Option<String>,
 ) -> Result<(), TurnError> {
-    let point = {
+    let (point, resumed_turn_started_at) = {
         let _turn = s.persist_gate.acquire().await;
         // The scan may pass the whole window, as one that holds a
         // compaction and leftovers: it goes on before it.
@@ -350,18 +350,28 @@ async fn resume(
         };
         // The unwind comes before a pending switch lands: a switch that
         // compacts would move the cut.
-        let (kept, filtered) = s.read(|core| {
+        let (kept, filtered, started_at) = s.read(|core| {
             let blocks = core.transcript.blocks();
             let filtered = blocks[point.cut..].iter().any(|block| {
                 matches!(block, Block::Error(error) if error.code.as_deref() == Some(ErrorCode::Filtered.as_str()))
             });
-            (unwind(blocks, point.cut), filtered)
+            let started_at = blocks[..point.cut]
+                .iter()
+                .rev()
+                .find_map(turn_of)
+                .and_then(|resumed_turn| {
+                    blocks
+                        .iter()
+                        .find(|block| turn_of(block) == Some(resumed_turn))
+                        .map(Block::created_at)
+                });
+            (unwind(blocks, point.cut), filtered, started_at)
         });
         persist::commit_rewrite_held(s, kept).await?;
         if filtered {
             reason.get_or_insert_with(|| turn::FILTERED_REASON.to_owned());
         }
-        point
+        (point, started_at)
     };
     if let Some(turn) = point.rerun {
         return rerun(s, cancel, turn).await;
@@ -369,7 +379,12 @@ async fn resume(
     // A stop that came during the save is recorded after the published
     // rewrite, and no `resume` block without a turn is left.
     cancel.check()?;
-    s.update(|core| core.mark_abort_resumed());
+    s.update(|core| {
+        if let Some(at) = resumed_turn_started_at {
+            core.latch_turn_started_at(at);
+        }
+        core.mark_abort_resumed();
+    });
     turn::apply_switch(s, cancel).await?;
     s.update(|core| core.push_resume(reason));
     compaction::preflight(s, cancel).await?;

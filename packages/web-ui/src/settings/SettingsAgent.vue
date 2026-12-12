@@ -182,6 +182,7 @@ const sendOptions = computed<readonly SegmentedOption<SendWhileRunning>[]>(() =>
               :stand-in="automaticChoice"
               without-context
               without-fast
+              without-persistent
               @stand-in="chooseAutomatic"
               @change="change"
             />

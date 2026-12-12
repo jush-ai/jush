@@ -125,7 +125,11 @@ impl<'a> Offered<'a> {
             .find(|entry| entry.provider_id == chosen.provider_id)?;
         let model = self.models(entry).find(|model| model.id == chosen.model_id)?;
         let thinking = model.thinking_for(chosen.thinking_effort.as_deref()).ok()?;
-        Some(model.selection(entry.provider_id.as_str(), thinking, None))
+        Some(
+            model
+                .selection(entry.provider_id.as_str(), thinking, None)
+                .without_persistent(),
+        )
     }
 
     /// The first tier's best model, looked for in the entry `own` first,

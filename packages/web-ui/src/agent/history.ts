@@ -26,7 +26,7 @@ export function latestBlocks(history: HeldTranscript): HeldBlock[] {
  * upkeep, a compaction or a resume, the user's own clear, and what no row
  * shows.
  */
-const NOT_NEWS = new Set(['compaction_boundary', 'compaction_marker', 'clear', 'resume', 'context', 'response'])
+const NOT_NEWS = new Set(['compaction_boundary', 'compaction_marker', 'clear', 'resume', 'context', 'reasoning_update', 'response'])
 
 /**
  * Where the transcript ends for a reader: its last block that is news, by

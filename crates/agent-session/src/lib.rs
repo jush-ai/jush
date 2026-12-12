@@ -127,7 +127,7 @@ pub use editing::{
 pub use retry::RetryPolicy;
 pub use window::{LatestPage, latest_page};
 pub use runtime::{
-    Arrival, Arrived, CallCommand, CommandLook, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt,
+    Arrival, Arrived, CallCommand, CommandLook, ContextMeta, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt,
     StepOutcomes, ToolEffect, ToolFailure, ToolInvocation, ToolOutcome,
 };
 
