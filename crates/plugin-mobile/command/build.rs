@@ -65,9 +65,9 @@ const IDB_SOURCE: Pinned = Pinned {
 const IDB_DIRECTORY: &str = "idb-1.7.6";
 /// XcodeGen, which writes the bridge's Xcode project from its project.yml.
 const XCODEGEN: Pinned = Pinned {
-    url: "https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip",
-    file: "xcodegen-2.46.0.zip",
-    sha256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806",
+    url: "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip",
+    file: "xcodegen-2.49.1.zip",
+    sha256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b",
 };
 /// The guest bridge, in the archive's `Resources/`, where idb looks for it
 /// beside the helper.
@@ -195,10 +195,23 @@ fn build(package: &Path, cache: &Path) -> Result<Vec<u8>, Failure> {
         fs::rename(unpacking.join(IDB_DIRECTORY), &source)?;
         fs::remove_dir_all(&unpacking)?;
     }
-    let xcodegen = cache.join("xcodegen/bin/xcodegen");
+    // XcodeGen unpacks into a directory named for its archive, and so for its
+    // version: a cache that holds another version's gets this one. It unpacks
+    // beside it first, so an unpacking that stops halfway, which would leave
+    // the program without its setting presets, is never used.
+    let name = XCODEGEN.file.trim_end_matches(".zip");
+    let unpacked = cache.join(name);
+    let xcodegen = unpacked.join("xcodegen/bin/xcodegen");
     if !xcodegen.exists() {
         let archive = fetch(cache, &XCODEGEN)?;
-        run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&archive).arg(cache))?;
+        let unpacking = cache.join(format!("{name}.unpacking"));
+        for directory in [&unpacking, &unpacked] {
+            if directory.exists() {
+                fs::remove_dir_all(directory)?;
+            }
+        }
+        run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&archive).arg(&unpacking))?;
+        fs::rename(&unpacking, &unpacked)?;
     }
     // The bridge: its project from project.yml, then Xcode's build of it.
     let bridge_source = source.join("SimulatorFrameworkBridge");
