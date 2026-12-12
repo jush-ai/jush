@@ -7,8 +7,8 @@
 //! - refreshes the account's tokens by the one protocol of
 //!   `crates/provider-codex/src/auth.rs`;
 //! - reads its failure records' usage-limit resets;
-//! - keeps the account's quota from the `x-codex-*` headers and a free usage
-//!   probe;
+//! - keeps the account's quota from response headers, WebSocket events and
+//!   a free usage probe;
 //! - reads the account's model catalog;
 //! - makes images through the backend's image endpoints.
 
@@ -41,10 +41,7 @@ use jush_shared_types::{
     AuthState, Clock, Model, ModelWire, ProviderErrorDiagnostics, ProviderFailureFacts,
     ProviderModelList, RuntimeState, Timestamp,
 };
-use futures_util::{
-    StreamExt,
-    future::{BoxFuture, LocalBoxFuture},
-};
+use futures_util::future::{BoxFuture, LocalBoxFuture};
 use http::HeaderValue;
 use reqwest::Url;
 
@@ -311,13 +308,12 @@ struct CodexRuntime {
 
 impl ProviderRuntime for CodexRuntime {
     fn run(&mut self, request: InferenceRequest) -> ProviderRun<'_> {
-        run::run(
+        self.shared.quota.follow(run::run(
             self.shared.clone(),
             self.http.clone(),
             self.session.clone(),
             request,
-        )
-        .boxed_local()
+        ))
     }
 
     fn fresh(&self) -> Box<dyn ProviderRuntime> {

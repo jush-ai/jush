@@ -33,7 +33,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use async_stream::stream;
-use futures_util::StreamExt as _;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::Stream;
 use jush_provider_common::{
@@ -66,7 +65,8 @@ impl AgyRuntime {
 
 impl ProviderRuntime for AgyRuntime {
     fn run(&mut self, request: InferenceRequest) -> ProviderRun<'_> {
-        run(self, request).boxed_local()
+        let shared = self.shared.clone();
+        shared.quota.follow(run(self, request))
     }
 
     fn fresh(&self) -> Box<dyn ProviderRuntime> {

@@ -65,7 +65,7 @@ pub(crate) fn run(
         // The access token of a request refused with HTTP 401, which is sent
         // again once with refreshed credentials.
         let mut refused_token = None;
-        let events = loop {
+        let (events, reports) = loop {
             let credentials = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -93,17 +93,17 @@ pub(crate) fn run(
                 cache_session: &cache_session,
                 thread_id: &thread_id,
             };
-            let mut observed = Vec::new();
+            let reports = transport::Reports::new(shared.clone());
             let opened = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                opened = transport::open(&shared, &http, &state, scope, &headers, &body, &cancel, &mut observed) => opened,
+                opened = transport::open(&http, &state, scope, &headers, &body, &cancel, &reports) => opened,
             };
-            if !observed.is_empty() {
-                yield ProviderEvent::Call(CallEvent::Observed(observed));
+            if let Some(event) = reports.take() {
+                yield event;
             }
             match opened {
-                Ok(events) => break events,
+                Ok(events) => break (events, reports),
                 // The refused attempt is a call of its own, and the next one
                 // starts.
                 Err(OpenError::Refused(refusal)) if refusal.status == StatusCode::UNAUTHORIZED && refused_token.is_none() => {
@@ -140,6 +140,9 @@ pub(crate) fn run(
         // is Codex's reading, which the call's outcome then says too.
         let mut ended = None;
         while let Some(event) = events.next().await {
+            if let Some(report) = reports.take() {
+                yield report;
+            }
             match event {
                 ProviderEvent::Call(CallEvent::Ended(call)) => ended = Some(call),
                 ProviderEvent::Error(failure) => {

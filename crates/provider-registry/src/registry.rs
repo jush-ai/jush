@@ -46,7 +46,7 @@ use crate::vendors::{VendorCatalog, sort_by_name};
 /// The family of the vendors that make media and no text (`crates/backend/src/families.rs`).
 pub const MEDIA_FAMILY: &str = "media";
 use crate::entry::{EntryCredential, ProviderEntry};
-use crate::quotas::{AccountQuotas, ResetRead};
+use crate::quotas::{AccountQuotas, BackgroundRead};
 use crate::store::{RegistryStore, StoreError};
 
 /// Why an entry's provider could not be built.
@@ -148,37 +148,36 @@ impl ProviderRegistry {
         })
     }
 
-    /// Reads `account`'s usage from its vendor again as a window of it
-    /// resets (`crate::quotas`); a read that fails is logged. A signed-out
-    /// account, or one removed meanwhile, is not read.
-    pub(crate) async fn probe_account(&self, entry: &ProviderId, account: &CredentialId) -> ResetRead {
-        let provider = match self.reset_provider(entry, account).await {
+    /// A background read after use or a reset. An account removed or signed
+    /// out during the wait is not read.
+    pub(crate) async fn probe_account(&self, entry: &ProviderId, account: &CredentialId) -> BackgroundRead {
+        let provider = match self.probe_provider(entry, account).await {
             Ok(Some(provider)) => provider,
-            Ok(None) => return ResetRead::Gone,
+            Ok(None) => return BackgroundRead::Gone,
             Err(error) => {
-                tracing::warn!(event = "account_usage.reset_read_failed", provider = %entry, account = %account, %error, "an account's usage was not read again after a reset: its provider was not built");
-                return ResetRead::Failed;
+                tracing::warn!(event = "account_usage.background_read_failed", provider = %entry, account = %account, %error, "the provider for a background usage read was not built");
+                return BackgroundRead::Failed;
             }
         };
         let Some(quota) = provider.quota() else {
-            return ResetRead::Gone;
+            return BackgroundRead::Gone;
         };
         match quota.probe(ProbeAsk::Routine).await {
-            Ok(_) => ResetRead::Read,
+            Ok(_) => BackgroundRead::Read,
             Err(QuotaError::Waiting { until }) => {
-                tracing::debug!(event = "account_usage.reset_read_waits", provider = %entry, account = %account, %until, "an account's usage is read again after a reset once its probes' wait after their last attempt ends");
-                ResetRead::Waits(until)
+                tracing::debug!(event = "account_usage.background_read_waits", provider = %entry, account = %account, %until, "a background usage read waits after an earlier attempt");
+                BackgroundRead::Waits(until)
             }
             Err(error) => {
-                tracing::warn!(event = "account_usage.reset_read_failed", provider = %entry, account = %account, %error, "an account's usage was not read again after a reset; its snapshot stays");
-                ResetRead::Failed
+                tracing::warn!(event = "account_usage.background_read_failed", provider = %entry, account = %account, %error, "a background usage read failed; the snapshot stays");
+                BackgroundRead::Failed
             }
         }
     }
 
     /// The provider of `entry`'s account `account`; none when either is gone
     /// or the vendor signed the account out.
-    async fn reset_provider(
+    async fn probe_provider(
         &self,
         entry: &ProviderId,
         account: &CredentialId,

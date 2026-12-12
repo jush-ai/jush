@@ -34,7 +34,7 @@ use jush_shared_types::{
     Clock, Metered, QuotaPlan, QuotaSeverity, QuotaSnapshot, QuotaWindow, SnapshotSource, Timestamp,
     images_window_id,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{Stream, StreamExt, future::BoxFuture};
 use http::{HeaderMap, StatusCode};
 
 /// The quota of the one account a provider stands for.
@@ -65,6 +65,49 @@ impl ProviderQuota {
     /// The account's kept snapshot. Reading it never probes.
     pub fn latest(&self) -> Option<Arc<QuotaSnapshot>> {
         self.store.latest()
+    }
+
+    /// Follows a subscription run before the ledger takes its reports. Only
+    /// this call's own windows count: a concurrent probe can finish before
+    /// the vendor charges for this answer.
+    pub fn follow<'a>(&self, events: impl Stream<Item = crate::ProviderEvent> + 'a) -> crate::ProviderRun<'a> {
+        use crate::{CallEvent, ErrorCode, ProviderEvent};
+
+        if self.probe_cost() != Some(ProbeCost::Free) {
+            return events.boxed_local();
+        }
+        let store = self.store.clone();
+        async_stream::stream! {
+            let mut events = std::pin::pin!(events);
+            let mut reported = Vec::new();
+            let mut tools = false;
+            while let Some(event) = events.next().await {
+                match &event {
+                    ProviderEvent::Call(CallEvent::Started) => reported.clear(),
+                    ProviderEvent::Call(CallEvent::Observed(windows)) => {
+                        reported.extend(windows.iter().filter(|w| w.used_percent.is_some()).map(|w| w.id.clone()));
+                    }
+                    ProviderEvent::ToolCall(_) => tools = true,
+                    ProviderEvent::Response(_) => {
+                        tools = false;
+                        store.after_use(&reported);
+                    }
+                    ProviderEvent::Error(failure) => {
+                        tools = false;
+                        if failure.code == Some(ErrorCode::UsageLimit) {
+                            store.after_use(&reported);
+                        }
+                    }
+                    _ => {}
+                }
+                yield event;
+            }
+            // A CLI can end at a batch of tools without a Response. Other
+            // transports can report limits after the last tool in the batch.
+            if tools {
+                store.after_use(&reported);
+            }
+        }.boxed_local()
     }
 
     /// When the account can be used again for what `metered` says after a
@@ -268,8 +311,8 @@ pub enum Observation<'a> {
         headers: &'a HeaderMap,
         metered: Metered,
     },
-    /// A line of a CLI's output.
-    CliLine(&'a serde_json::Value),
+    /// A JSON event from a response stream or a CLI's output.
+    Event(&'a serde_json::Value),
 }
 
 /// What a probe read about the account.
@@ -295,8 +338,8 @@ pub enum ProbeAsk {
     /// The user's Refresh usage, which never waits for the account's wait:
     /// it reads, or answers what a probe in progress as it was asked read.
     User,
-    /// The backend's own, such as Smart's choice or the read after a reset,
-    /// which runs only once the account's wait has passed.
+    /// The backend's own, for Smart's choice or after use or a reset. It
+    /// runs only once the account's wait has passed.
     Routine,
 }
 
@@ -322,6 +365,14 @@ pub struct ProbeGate {
     ended: AtomicU64,
     /// Held for the length of a probe.
     last: tokio::sync::Mutex<Option<Attempt>>,
+}
+
+impl ProbeGate {
+    /// Includes a probe in progress, once it finishes. Its failure counts
+    /// too: a new use, not the same one, can trigger another attempt.
+    pub async fn attempted_since(&self, since: Timestamp) -> bool {
+        self.last.lock().await.as_ref().is_some_and(|last| last.started >= since)
+    }
 }
 
 /// An account's last probe that read its vendor.
@@ -375,6 +426,10 @@ pub trait QuotaSnapshotStore: Send + Sync {
         &self,
         next: &mut dyn FnMut(Option<&QuotaSnapshot>) -> QuotaSnapshot,
     ) -> Arc<QuotaSnapshot>;
+
+    /// Schedules a read for missing plan windows after inference. A login
+    /// has no registered account to read again.
+    fn after_use(&self, _reported: &[String]) {}
 
     /// The account's probe gate, the same for every provider of the account.
     fn gate(&self) -> Arc<ProbeGate>;
