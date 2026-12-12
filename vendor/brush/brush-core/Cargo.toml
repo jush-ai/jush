@@ -324,6 +324,7 @@ priority = -1
 maintainer = "jush-runner"
 patches = [
     "fancy-regex 0.19, the version the runner links, in place of 0.20",
+    "Shell::trace_command suspends tracing while expanding PS4, as bash does, so a command in the trace prefix does not trace itself recursively",
     "Embedding hooks (src/execution_host.rs, added): opening files, creating pipes and temporary files, starting external commands and forwarding their redirected output go through the runner's job, which records edits, waits out a lack of open files and stops the work when the job is cancelled",
     "Descriptors, pipes and blocking reads and writes go through the job's file control, and every execution step checks the job's cancellation first",
     "Every descriptor the shell makes (a pipe, a here-document's temporary file, a background list's null device, which no longer falls back to the job's input) belongs to the job's file control from the start (OpenFile::Controlled, which its copies share as a File's do), so each descriptor the system needs of its own, for a program's standard streams, its other descriptors or OpenFile::into_file, is made by the control (FileControl::duplicate) and waits out a lack of open files",

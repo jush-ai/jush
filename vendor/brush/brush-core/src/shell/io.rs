@@ -37,7 +37,7 @@ impl<SE: extensions::ShellExtensions> crate::Shell<SE> {
         // Expand the PS4 prompt variable to get our prefix; any error it reports goes to the
         // command's stderr, as in bash.
         let mut prefix = self
-            .as_mut()
+            .suspend_tracing()
             .expand_prompt_var("PS4", "", params)
             .await
             .unwrap_or_default();
