@@ -330,16 +330,21 @@ impl ProviderRuntime for CodexRuntime {
     }
 
     fn request_limits(&self, _model: &Model) -> RequestLimits {
-        // Images in a message and inside `function_call_output.output`; the
-        // backend documents no file part (`crates/provider-common/src/contract.rs`).
+        // Images and supported audio clips in a message and inline inside
+        // `function_call_output.output`; the backend documents no file part
+        // (`crates/provider-common/src/contract.rs`).
         RequestLimits {
-            messages: MediaKinds::IMAGES,
-            tool_results: MediaKinds::IMAGES,
+            messages: MediaKinds::IMAGES_AND_AUDIO,
+            tool_results: MediaKinds::IMAGES_AND_AUDIO,
             ..RequestLimits::OPENAI
         }
     }
 
     fn effective_searches(&self, request: &InferenceRequest) -> Searches {
         self.shared.searches.with_web(request.web_search)
+    }
+
+    fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
+        request::persistent_mode_instructions(request)
     }
 }

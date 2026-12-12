@@ -3238,6 +3238,13 @@ impl SessionCore {
             })
     }
 
+    /// Extra developer or system instructions the held runtime prepends to `request`.
+    pub(super) fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
+        self.provider
+            .held()
+            .and_then(|runtime| runtime.prompt_prefix_addition(request))
+    }
+
     /// Whether the runtime the next request lands on readies anything ahead.
     pub(super) fn landing_prepares_ahead(&self) -> bool {
         self.switch

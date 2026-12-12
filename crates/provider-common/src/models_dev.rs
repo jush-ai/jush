@@ -6,12 +6,13 @@
 //! knows nothing of vendors: its readers pick what they need, such as one
 //! vendor's model list.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use jush_shared_types::{
-    Clock, ModelCost, ModelWire, ProviderModel, ProviderModelList, ThinkingForm, Timestamp, modality_extensions,
+    AUDIO_FILE_EXTENSIONS, Clock, FileExtension, ModelCost, ModelWire, ProviderModel,
+    ProviderModelList, ThinkingForm, Timestamp, modality_extensions,
 };
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared, WeakShared};
@@ -93,6 +94,11 @@ pub struct VendorReading {
     /// model that can turn its thinking off
     /// (`ProviderFamily::toggle_vendors`).
     pub toggle_vendors: Vec<String>,
+    /// The audio extensions a vendor's wire actually accepts when models.dev
+    /// lists `audio` in `modalities.input`
+    /// (`ProviderFamily::vendor_audio_extensions`). Vendors absent here take
+    /// all of [`AUDIO_FILE_EXTENSIONS`].
+    pub audio_extensions: BTreeMap<String, &'static [FileExtension]>,
 }
 
 impl VendorReading {
@@ -102,6 +108,7 @@ impl VendorReading {
         VendorFacts {
             takes_effort: named(&self.effort_vendors),
             states_toggle: named(&self.toggle_vendors),
+            audio_extensions: self.audio_extensions.get(vendor_id).copied(),
         }
     }
 }
@@ -111,6 +118,7 @@ impl VendorReading {
 struct VendorFacts {
     takes_effort: bool,
     states_toggle: bool,
+    audio_extensions: Option<&'static [FileExtension]>,
 }
 
 impl ModelsDevClient {
@@ -645,7 +653,16 @@ impl ModelsDevModel {
                 .modalities
                 .as_ref()
                 .and_then(|modalities| modalities.input.as_ref())
-                .map(|input| modality_extensions(input.iter().map(String::as_str))),
+                .map(|input| {
+                    let mut extensions = modality_extensions(input.iter().map(String::as_str));
+                    if let Some(allowed) = facts.audio_extensions {
+                        extensions.retain(|extension| {
+                            !AUDIO_FILE_EXTENSIONS.contains(extension)
+                                || allowed.contains(extension)
+                        });
+                    }
+                    extensions
+                }),
             supports_reasoning: self.reasoning,
             supported_thinking_efforts: self.efforts(),
             can_disable_thinking: facts.states_toggle.then(|| {

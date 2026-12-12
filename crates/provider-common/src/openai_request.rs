@@ -14,13 +14,31 @@
 use std::borrow::Cow;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use jush_shared_types::{ModelMediaKind, ThinkingConfig, ThinkingSummary};
+use jush_shared_types::{
+    FileExtension, ModelMediaKind, ThinkingConfig, ThinkingSummary, model_media_type_for,
+};
 use serde::Serialize;
 
 use crate::{
     InferenceItem, InferenceRequest, MediaBytes, Medium, ResultPart, Searches, ToolDefinition, UserPart,
     wire::responses::{ReasoningItem, split_tool_use_id},
 };
+
+/// The audio extensions accepted inline by OpenAI's Responses API and the
+/// Codex backend (`input_audio` data URLs); FLAC and AIFF are rejected with
+/// HTTP 400.
+pub const RESPONSES_AUDIO_EXTENSIONS: [FileExtension; 4] = [
+    FileExtension::Mp3,
+    FileExtension::Wav,
+    FileExtension::Ogg,
+    FileExtension::M4a,
+];
+
+/// Whether `media_type` is accepted inline by Responses `input_audio`.
+pub fn supports_responses_audio(media_type: &str) -> bool {
+    model_media_type_for(media_type)
+        .is_some_and(|entry| RESPONSES_AUDIO_EXTENSIONS.contains(&entry.extension))
+}
 
 /// The effort a Chat Completions request asks for as `reasoning_effort`.
 /// These endpoints level thinking by effort only, so a token budget or
@@ -313,6 +331,9 @@ pub enum InputPart<'a> {
         image_url: Cow<'a, str>,
         detail: &'static str,
     },
+    InputAudio {
+        audio_url: String,
+    },
     InputFile {
         filename: &'a str,
         file_data: String,
@@ -444,11 +465,10 @@ fn push_tool_result<'a>(
                         image_url: Cow::Owned(data_url(bytes)),
                         detail: "auto",
                     }),
-                    ResultPart::Video(bytes) | ResultPart::Audio(bytes) => {
-                        Some(InputPart::InputText {
-                            text: Cow::Owned(bytes.unsent_text()),
-                        })
-                    }
+                    ResultPart::Audio(bytes) => Some(responses_audio_part(bytes)),
+                    ResultPart::Video(bytes) => Some(InputPart::InputText {
+                        text: Cow::Owned(bytes.unsent_text()),
+                    }),
                     ResultPart::Document { bytes, file_name } => Some(InputPart::InputFile {
                         filename: file_name,
                         file_data: data_url(bytes),
@@ -471,40 +491,38 @@ fn push_tool_result<'a>(
             }
         }
         ToolMedia::Inline => {
-            let text = output
-                .iter()
-                .filter_map(|part| match part {
-                    ResultPart::Text(text) => Some(text.as_str()),
-                    ResultPart::Image(_)
-                    | ResultPart::Video(_)
-                    | ResultPart::Audio(_)
-                    | ResultPart::Document { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let images: Vec<InputPart<'_>> = output
-                .iter()
-                .filter_map(|part| match part {
-                    ResultPart::Image(bytes) => Some(InputPart::InputImage {
+            let mut text_parts: Vec<Cow<'_, str>> = Vec::new();
+            let mut media: Vec<InputPart<'_>> = Vec::new();
+            for part in output {
+                match part {
+                    ResultPart::Text(text) => text_parts.push(Cow::Borrowed(text.as_str())),
+                    ResultPart::Image(bytes) => media.push(InputPart::InputImage {
                         image_url: Cow::Owned(data_url(bytes)),
                         detail: "auto",
                     }),
-                    ResultPart::Text(_)
-                    | ResultPart::Video(_)
-                    | ResultPart::Audio(_)
-                    | ResultPart::Document { .. } => None,
-                })
-                .collect();
-            let output = if images.is_empty() {
+                    ResultPart::Audio(bytes) if supports_responses_audio(&bytes.media_type) => {
+                        media.push(InputPart::InputAudio {
+                            audio_url: data_url(bytes),
+                        });
+                    }
+                    ResultPart::Audio(bytes)
+                    | ResultPart::Video(bytes)
+                    | ResultPart::Document { bytes, .. } => {
+                        text_parts.push(Cow::Owned(bytes.unsent_text()));
+                    }
+                }
+            }
+            let text = text_parts.join("\n");
+            let output = if media.is_empty() {
                 ToolOutput::Text(text)
             } else {
-                let mut parts = Vec::with_capacity(images.len() + 1);
+                let mut parts = Vec::with_capacity(media.len() + 1);
                 if !text.is_empty() {
                     parts.push(InputPart::InputText {
                         text: Cow::Owned(text),
                     });
                 }
-                parts.extend(images);
+                parts.extend(media);
                 ToolOutput::Parts(parts)
             };
             input.push(InputItem::FunctionCallOutput(FunctionCallOutputInput {
@@ -524,8 +542,20 @@ fn own_reasoning(signature: &str, tag: &str) -> Option<ReasoningItem> {
     serde_json::from_str(json).ok()
 }
 
+fn responses_audio_part(bytes: &MediaBytes) -> InputPart<'static> {
+    if supports_responses_audio(&bytes.media_type) {
+        InputPart::InputAudio {
+            audio_url: data_url(bytes),
+        }
+    } else {
+        InputPart::InputText {
+            text: Cow::Owned(bytes.unsent_text()),
+        }
+    }
+}
+
 /// A user message's content as Responses parts: text as text, PDFs as
-/// files, images as images.
+/// files, images as images, and supported recordings as audio.
 fn responses_user_parts(content: &[UserPart]) -> Vec<InputPart<'_>> {
     content
         .iter()
@@ -544,9 +574,7 @@ fn responses_user_parts(content: &[UserPart]) -> Vec<InputPart<'_>> {
             UserPart::Video(medium) => InputPart::InputText {
                 text: Cow::Owned(medium.unsent_text(ModelMediaKind::Video)),
             },
-            UserPart::Audio(bytes) => InputPart::InputText {
-                text: Cow::Owned(bytes.unsent_text()),
-            },
+            UserPart::Audio(bytes) => responses_audio_part(bytes),
         })
         .collect()
 }

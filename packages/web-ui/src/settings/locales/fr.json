@@ -1118,7 +1118,9 @@
     "low": "Faible",
     "medium": "Moyen",
     "high": "Élevé",
-    "max": "Maximal"
+    "xhigh": "Très élevé",
+    "max": "Maximal",
+    "persistent": "Persistant"
   },
   "login": {
     "title": "Se connecter à {vendor}",

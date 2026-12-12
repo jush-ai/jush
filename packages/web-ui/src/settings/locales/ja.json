@@ -1118,7 +1118,9 @@
     "low": "低",
     "medium": "中",
     "high": "高",
-    "max": "最大"
+    "xhigh": "極高",
+    "max": "最大",
+    "persistent": "持続"
   },
   "login": {
     "title": "{vendor} にサインイン",

@@ -56,11 +56,15 @@ pub type RetireModel = Rc<dyn Fn(String, Option<String>) -> LocalBoxFuture<'stat
 
 /// The hashes of the system prompt and of the tool definitions `request`
 /// sends; none for a request outside a session (`crates/backend-database/src/usage.rs`).
-fn prompt_hashes(request: &InferenceRequest, searches: Searches) -> (Option<String>, Option<String>) {
+fn prompt_hashes(
+    request: &InferenceRequest,
+    searches: Searches,
+    prefix_addition: Option<&str>,
+) -> (Option<String>, Option<String>) {
     if request.agent.is_none() {
         return (None, None);
     }
-    let (system, tools) = request.prompt_hashes(searches);
+    let (system, tools) = request.prompt_hashes(searches, prefix_addition);
     (Some(system), Some(tools))
 }
 
@@ -164,10 +168,11 @@ impl Calls {
         ledger: Rc<Ledger>,
         request: &InferenceRequest,
         searches: Searches,
+        prefix_addition: Option<&str>,
         span: tracing::Span,
     ) -> Self {
         let open = Some(ledger.clock.now());
-        let (system_hash, tools_hash) = prompt_hashes(request, searches);
+        let (system_hash, tools_hash) = prompt_hashes(request, searches, prefix_addition);
         Self {
             system_hash,
             tools_hash,
@@ -407,7 +412,14 @@ impl ProviderRuntime for MeteredRuntime {
         }
         let cancel = request.cancel.clone();
         let searches = self.inner.effective_searches(&request);
-        let mut calls = Calls::new(self.ledger.clone(), &request, searches, span.clone());
+        let prefix_addition = self.inner.prompt_prefix_addition(&request);
+        let mut calls = Calls::new(
+            self.ledger.clone(),
+            &request,
+            searches,
+            prefix_addition,
+            span.clone(),
+        );
         let mut events = span.in_scope(|| self.inner.run(request));
         let run = async_stream::stream! {
             while let Some(event) = events.next().await {
@@ -468,5 +480,9 @@ impl ProviderRuntime for MeteredRuntime {
 
     fn effective_searches(&self, request: &InferenceRequest) -> Searches {
         self.inner.effective_searches(request)
+    }
+
+    fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
+        self.inner.prompt_prefix_addition(request)
     }
 }

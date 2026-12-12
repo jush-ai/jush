@@ -54,6 +54,16 @@ export const demoModels: Record<string, ModelInfo[]> = {
   ],
   openai: [
     model({ id: 'gpt-5', name: 'GPT-5', serviceTiers: fastTier }),
+    model({
+      id: 'gpt-6-astra',
+      name: 'GPT-6 Astra',
+      acceptedExtensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'mp3', 'wav', 'ogg', 'm4a'],
+      reasoning: {
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'],
+        canDisable: false,
+      },
+      serviceTiers: fastTier,
+    }),
   ],
 }
 

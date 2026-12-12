@@ -767,9 +767,12 @@ export function mockProviders(): MockProvider[] {
               '.jpeg',
               '.gif',
               '.webp',
-              '.pdf'
+              '.mp3',
+              '.wav',
+              '.ogg',
+              '.m4a'
             ],
-            efforts: ['low', 'medium', 'high']
+            efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']
           }
         ),
       ],

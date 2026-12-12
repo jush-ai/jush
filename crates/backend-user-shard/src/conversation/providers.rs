@@ -1232,4 +1232,11 @@ impl ProviderRuntime for ConversationRuntime {
             None => jush_provider_common::Searches::default(),
         }
     }
+
+    fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
+        match &self.current {
+            Some(current) => current.runtime.prompt_prefix_addition(request),
+            None => None,
+        }
+    }
 }

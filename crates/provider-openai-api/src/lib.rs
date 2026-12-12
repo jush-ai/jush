@@ -261,10 +261,16 @@ impl ProviderRuntime for OpenAiRuntime {
     /// The OpenAI API's, on either wire; a compatible vendor that takes less
     /// refuses a request as too large, which compaction answers.
     fn request_limits(&self, _model: &Model) -> RequestLimits {
-        // Images and documents in a user message right after the call's
-        // output, in both APIs (`crates/provider-common/src/contract.rs`).
+        // Responses carries inline audio beside images and PDFs, and delivers
+        // tool-result media in a follow-up user message; Chat Completions
+        // carries images and PDFs only (`crates/provider-common/src/contract.rs`).
+        let kinds = match self.shared.wire {
+            WireApi::Responses => MediaKinds::IMAGES_AUDIO_AND_DOCUMENTS,
+            WireApi::ChatCompletions => MediaKinds::IMAGES_AND_DOCUMENTS,
+        };
         RequestLimits {
-            tool_results: MediaKinds::IMAGES_AND_DOCUMENTS,
+            messages: kinds,
+            tool_results: kinds,
             ..RequestLimits::OPENAI
         }
     }

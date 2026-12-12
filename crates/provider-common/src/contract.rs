@@ -5,7 +5,7 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use jush_shared_types::{
-    AccountSwitchCause, AgentAccount, AuthState, B64Bytes, MODEL_MEDIA_TYPES, Model, ModelMediaKind, ModelSelection, ProviderErrorDiagnostics,
+    AccountSwitchCause, AgentAccount, AuthState, B64Bytes, MODEL_MEDIA_TYPES, Model, ModelMediaKind, ModelMediaType, ModelSelection, ProviderErrorDiagnostics,
     ProviderFailureFacts, ProviderModelList, QuotaWindow, QuotaWindowName, RuntimeState, ThinkingConfig, ThinkingForm,
     Timestamp,
     TokenUsage,
@@ -241,6 +241,14 @@ pub trait ProviderRuntime {
     fn effective_searches(&self, _request: &InferenceRequest) -> Searches {
         Searches::default()
     }
+
+    /// Extra developer or system instructions this runtime prepends to
+    /// `request` beyond `request.system_prompt`. Providers that inject
+    /// mode-specific developer prefixes override this so prompt hashing and
+    /// cache-miss diagnosis classify toggles as system-prompt changes.
+    fn prompt_prefix_addition(&self, _request: &InferenceRequest) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What made a session's next request known but for its input
@@ -276,6 +284,17 @@ pub struct RequestLimits {
     pub tool_result_bytes: Option<usize>,
 }
 
+/// Which audio formats a wire carries when [`MediaKinds::audio`] is true.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioFormats {
+    /// Every audio type in `MODEL_MEDIA_TYPES` (MP3, WAV, OGG, FLAC, AIFF, M4A).
+    #[default]
+    All,
+    /// OpenAI Responses inline audio formats (MP3, WAV, OGG, M4A).
+    Responses,
+}
+
 /// The kinds of media a provider's wire carries in one place of a request,
 /// a message or a tool result. A provider names only what it carries, so it
 /// never drops a medium silently: a medium of a kind it does not carry
@@ -286,6 +305,9 @@ pub struct MediaKinds {
     pub video: bool,
     pub audio: bool,
     pub document: bool,
+    /// The audio format subset carried when `audio` is true.
+    #[serde(default)]
+    pub audio_formats: AudioFormats,
 }
 
 impl MediaKinds {
@@ -295,14 +317,28 @@ impl MediaKinds {
         video: false,
         audio: false,
         document: false,
+        audio_formats: AudioFormats::All,
     };
     pub const IMAGES: Self = Self {
         image: true,
         ..Self::NONE
     };
+    pub const IMAGES_AND_AUDIO: Self = Self {
+        image: true,
+        audio: true,
+        audio_formats: AudioFormats::Responses,
+        ..Self::NONE
+    };
     pub const IMAGES_AND_DOCUMENTS: Self = Self {
         image: true,
         document: true,
+        ..Self::NONE
+    };
+    pub const IMAGES_AUDIO_AND_DOCUMENTS: Self = Self {
+        image: true,
+        audio: true,
+        document: true,
+        audio_formats: AudioFormats::Responses,
         ..Self::NONE
     };
     /// Every kind.
@@ -311,6 +347,7 @@ impl MediaKinds {
         video: true,
         audio: true,
         document: true,
+        audio_formats: AudioFormats::All,
     };
 
     pub fn carries(self, kind: ModelMediaKind) -> bool {
@@ -322,12 +359,28 @@ impl MediaKinds {
         }
     }
 
+    /// Whether the wire carries `media_type` here, accounting for wire-level
+    /// audio format restrictions such as Responses rejecting FLAC and AIFF.
+    pub fn carries_media_type(self, media_type: &str) -> bool {
+        model_media_type_for(media_type).is_some_and(|entry| self.carries_entry(entry))
+    }
+
+    fn carries_entry(self, entry: &ModelMediaType) -> bool {
+        if !self.carries(entry.kind) {
+            return false;
+        }
+        match (entry.kind, self.audio_formats) {
+            (ModelMediaKind::Audio, AudioFormats::Responses) => {
+                crate::openai_request::RESPONSES_AUDIO_EXTENSIONS.contains(&entry.extension)
+            }
+            _ => true,
+        }
+    }
+
     /// Whether `model` reads `media_type` here: it accepts the type, and the
-    /// wire carries its kind.
+    /// wire carries it.
     pub fn reads(self, model: &Model, media_type: &str) -> bool {
-        model_media_type_for(media_type)
-            .is_some_and(|entry| self.carries(entry.kind))
-            && model_accepts_media_type(model, media_type)
+        self.carries_media_type(media_type) && model_accepts_media_type(model, media_type)
     }
 
     /// The media types `model` reads in a tool result, as a job carries
@@ -452,17 +505,33 @@ impl InferenceRequest {
         self.affinity.as_deref().unwrap_or(&self.session_id)
     }
 
-    /// The hashes of the system prompt and of the tool definitions (including
-    /// any active vendor-hosted `searches`) the request sends, each the first
-    /// 16 hex digits of a SHA-256: enough to tell two prompts apart, which the
-    /// usage ledger and the log both say.
-    pub fn prompt_hashes(&self, searches: Searches) -> (String, String) {
+    /// The hashes of the system prompt (including any provider-injected
+    /// `prefix_addition`) and of the tool definitions (including any active
+    /// vendor-hosted `searches`) the request sends, each the first 16 hex
+    /// digits of a SHA-256: enough to tell two prompts apart, which the usage
+    /// ledger and the log both say.
+    pub fn prompt_hashes(
+        &self,
+        searches: Searches,
+        prefix_addition: Option<&str>,
+    ) -> (String, String) {
         use sha2::{Digest, Sha256};
-        let short = |text: &str| -> String {
-            Sha256::digest(text.as_bytes())[..8]
+        let short_digest = |digest: [u8; 32]| -> String {
+            digest[..8]
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
+        };
+        let short = |text: &str| -> String { short_digest(Sha256::digest(text.as_bytes()).into()) };
+        let system = match prefix_addition {
+            Some(addition) => {
+                let mut hasher = Sha256::new();
+                hasher.update(self.system_prompt.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(addition.as_bytes());
+                short_digest(hasher.finalize().into())
+            }
+            None => short(&self.system_prompt),
         };
         let mut tools: Vec<serde_json::Value> = self
             .tools
@@ -485,7 +554,7 @@ impl InferenceRequest {
                 }
             }));
         }
-        (short(&self.system_prompt), short(&serde_json::Value::Array(tools).to_string()))
+        (system, short(&serde_json::Value::Array(tools).to_string()))
     }
 }
 
