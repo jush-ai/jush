@@ -1026,11 +1026,21 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
         .spawn_blocking(run_substitution_command(subshell, params, s))
         .await;
 
-    let output_str = async_reader.read_text().await?;
-
-    // Now observe the command's completion.
-    let run_result = cmd_join_handle.await?;
-    let cmd_result = run_result?;
+    // The writer can be queued behind the very threads waiting for its output.
+    // On a hard stop, release those threads. The host still tracks the writer.
+    let collect = async {
+        let output = async_reader.read_text().await?;
+        let result = cmd_join_handle.await??;
+        Ok::<_, error::Error>((output, result))
+    };
+    let (output_str, cmd_result) = match shell.execution_host() {
+        Some(host) => tokio::select! {
+            biased;
+            result = collect => result?,
+            error = host.killed() => return Err(error.into()),
+        },
+        None => collect.await?,
+    };
 
     // Store the status.
     shell.set_last_exit_status(cmd_result.exit_code.into());

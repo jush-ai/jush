@@ -324,8 +324,10 @@ priority = -1
 maintainer = "jush-runner"
 patches = [
     "fancy-regex 0.19, the version the runner links, in place of 0.20",
+    "Shell::trace_command suspends tracing while expanding PS4, as bash does, so a command in the trace prefix does not trace itself recursively",
     "Embedding hooks (src/execution_host.rs, added): opening files, creating pipes and temporary files, starting external commands and forwarding their redirected output go through the runner's job, which records edits, waits out a lack of open files and stops the work when the job is cancelled",
     "Descriptors, pipes and blocking reads and writes go through the job's file control, and every execution step checks the job's cancellation first",
+    "A hard stop interrupts a command substitution's wait for output and completion, so a queued writer can run even when all threads are waiting for it",
     "Every descriptor the shell makes (a pipe, a here-document's temporary file, a background list's null device, which no longer falls back to the job's input) belongs to the job's file control from the start (OpenFile::Controlled, which its copies share as a File's do), so each descriptor the system needs of its own, for a program's standard streams, its other descriptors or OpenFile::into_file, is made by the control (FileControl::duplicate) and waits out a lack of open files",
     "Subshells, command substitutions, background lists, coprocesses, process substitutions, shell functions and compound pipeline stages start under an execution host on a thread of their own that holds the host's execution guard until they return (Shell::task_starter, TaskStarter), so they run beside their consumers and the job waits for them; the shell's task spawner starts them otherwise; a compound pipeline stage opens its redirections in its own task",
     "Builtins use uucore::context for their files, streams and environment",

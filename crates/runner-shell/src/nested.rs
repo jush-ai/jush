@@ -563,8 +563,12 @@ fn shell(
         // starts itself would overflow the runner's stack and end the runner,
         // where it ends at the system's limit on threads.
         let runtime = tokio::runtime::Handle::current();
-        let status = tokio::task::spawn_blocking(move || runtime.block_on(run(invocation, options)))
+        // A shell may be queued behind its callers. On KILL they must give
+        // up their threads, but the job still tracks the shell until it ends.
+        let child = scope.tasks.spawn_blocking(move || runtime.block_on(run(invocation, options)));
+        let status = scope.stop.kill.run_until_cancelled(child)
             .await
+            .ok_or_else(|| io::Error::other(crate::scope::Cancelled))?
             .map_err(io::Error::other)??;
         Ok(ExecutionExitCode::from(status).into())
     })

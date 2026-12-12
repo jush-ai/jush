@@ -147,6 +147,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         ShellGuard::new(self, Leave::Scope { scopes, scope })
     }
 
+    /// Suspends command tracing until the guard drops. Otherwise a command
+    /// substitution in PS4 would trace itself before it could run.
+    pub(super) fn suspend_tracing(&mut self) -> ShellGuard<'_, SE> {
+        let tracing = std::mem::take(&mut self.options.print_commands_and_arguments);
+        ShellGuard::new(self, Leave::Tracing(tracing))
+    }
+
     /// Blocks the delivery of traps until the returned guard is dropped. Blocks nest: traps
     /// are delivered again only once every block is dropped.
     pub(crate) const fn block_trap_delivery(&mut self) -> ShellGuard<'_, SE> {
@@ -199,19 +206,14 @@ fn repeated_char_str(c: char, count: usize) -> String {
     (0..count).map(|_| c).collect()
 }
 
-/// Guards something entered on a shell -- a function call, a script, a trap handler, a
-/// variable scope, or a block on trap delivery -- and leaves it when dropped: when
-/// whatever runs in it returns, fails, or is cancelled (its future dropped, as when the
-/// user hits Ctrl-C during completion).
-///
-/// It dereferences to the shell, for running whatever's entered.
+/// Restores temporary shell state on return, error, or cancellation, even when
+/// the caller drops the future. Dereferences to the shell while active.
 pub(crate) struct ShellGuard<'a, SE: crate::extensions::ShellExtensions> {
     shell: &'a mut crate::Shell<SE>,
     leave: Leave,
 }
 
-/// What a [`ShellGuard`] leaves when it's dropped, with how deep the call stack (`frames`)
-/// and variable scopes (`scopes`) were once it was entered.
+/// What a [`ShellGuard`] restores, including the previous stack and scope depths.
 #[derive(Clone, Copy, Debug)]
 enum Leave {
     Function {
@@ -229,6 +231,7 @@ enum Leave {
         scopes: usize,
         scope: env::EnvironmentScope,
     },
+    Tracing(bool),
     TrapBlock,
 }
 
@@ -319,6 +322,10 @@ impl<SE: crate::extensions::ShellExtensions> Drop for ShellGuard<'_, SE> {
                 self.pop_frame(frames, callstack::FrameType::is_trap_handler)
             }
             Leave::Scope { scopes, scope } => self.pop_scope(scopes, scope),
+            Leave::Tracing(tracing) => {
+                self.shell.options.print_commands_and_arguments = tracing;
+                true
+            }
             Leave::TrapBlock => {
                 let blocked = self.shell.call_stack.is_trap_delivery_suppressed();
                 self.shell.call_stack.release_trap_delivery_block();

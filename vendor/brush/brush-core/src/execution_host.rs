@@ -194,6 +194,10 @@ pub trait ExecutionHost: Any + Send + Sync {
     }
     /// Reject further execution after cancellation.
     fn check(&self) -> io::Result<()>;
+    /// Resolves with the cancellation error when the host forcibly stops this shell.
+    fn killed(&self) -> futures::future::BoxFuture<'_, io::Error> {
+        Box::pin(std::future::pending())
+    }
     /// Track work until its guard is dropped, including detached interpreter tasks.
     fn task_guard(&self) -> Box<dyn Send + Sync>;
     /// Scope a shell descriptor's reads and writes.
