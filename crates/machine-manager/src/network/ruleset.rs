@@ -124,6 +124,125 @@ const DENIED: [(Ipv4Addr, u32); 13] = [
     (Ipv4Addr::new(240, 0, 0, 0), 4),
 ];
 
+/// The table of a proxied machine's egress namespace (`super::egress`),
+/// alone in that namespace:
+///
+/// ```text
+/// table inet jush_egress {
+///   chain forward { filter hook forward 0; policy drop;
+///                   meta nfproto != ipv4 drop;
+///                   iifname TUN oifname VETH ct state established,related accept;
+///                   iifname != VETH drop; oifname != TUN drop; ip saddr != MACHINE drop;
+///                   ip daddr EGRESS_DNS meta l4proto {tcp, udp} th dport 53 accept;
+///                   ip daddr {denied, pool} reject;
+///                   meta l4proto {tcp, udp} accept;
+///                   reject }
+///   chain input   { filter hook input 0; iifname VETH reject }
+/// }
+/// ```
+pub const EGRESS_TABLE: &str = "jush_egress";
+
+/// The address of the TUN device in each egress namespace, on a /30 of its
+/// own, whose far end answers DNS.
+pub const EGRESS_TUN: Ipv4Addr = Ipv4Addr::new(172, 18, 0, 1);
+pub const EGRESS_TUN_PREFIX: u8 = 30;
+
+/// Where a proxied machine's `/etc/resolv.conf` points: the TUN device's far
+/// end, where sing-box answers.
+pub const EGRESS_DNS: Ipv4Addr = Ipv4Addr::new(172, 18, 0, 2);
+
+/// `slot`'s egress table: it forwards only TCP and UDP from the machine's
+/// veth to the TUN device, and the replies back, rejects the private ranges
+/// the host's table rejects for a Cloud and the pool but sing-box's DNS, and
+/// rejects what the machine sends to the namespace itself. sing-box can send
+/// an ICMP echo only from the host's own address, so none reaches it.
+pub fn egress(slot: &Slot, pool: Ipv4Net) -> Nftables<'static> {
+    let (veth, tun) = (slot.host_interface(), slot.tun_interface());
+    let mut batch = Batch::new();
+    let table = Table {
+        family: NfFamily::INet,
+        name: EGRESS_TABLE.into(),
+        handle: None,
+    };
+    batch.add(NfListObject::Table(table.clone()));
+    batch.delete(NfListObject::Table(table.clone()));
+    batch.add(NfListObject::Table(table));
+    let chain = |name: &'static str, hook: NfHook, policy: NfChainPolicy| Chain {
+        family: NfFamily::INet,
+        table: EGRESS_TABLE.into(),
+        name: name.into(),
+        _type: Some(NfChainType::Filter),
+        hook: Some(hook),
+        prio: Some(0),
+        policy: Some(policy),
+        ..Chain::default()
+    };
+    batch.add(NfListObject::Chain(chain("forward", NfHook::Forward, NfChainPolicy::Drop)));
+    batch.add(NfListObject::Chain(chain("input", NfHook::Input, NfChainPolicy::Accept)));
+    let rejected = set_of(
+        DENIED
+            .iter()
+            .map(|(address, length)| prefix(*address, *length))
+            .chain([prefix(pool.network(), u32::from(pool.prefix_len()))])
+            .collect(),
+    );
+    let rules = [
+        ("forward", vec![differs(meta(MetaKey::Nfproto), text("ipv4")), Statement::Drop(None)]),
+        (
+            "forward",
+            vec![
+                matches(meta(MetaKey::Iifname), text(&tun)),
+                matches(meta(MetaKey::Oifname), text(&veth)),
+                Statement::Match(Match {
+                    left: Expression::Named(NamedExpression::CT(CT {
+                        key: "state".into(),
+                        family: None,
+                        dir: None,
+                    })),
+                    right: Expression::List(vec![text("established"), text("related")]),
+                    op: Operator::IN,
+                }),
+                Statement::Accept(None),
+            ],
+        ),
+        ("forward", vec![differs(meta(MetaKey::Iifname), text(&veth)), Statement::Drop(None)]),
+        ("forward", vec![differs(meta(MetaKey::Oifname), text(&tun)), Statement::Drop(None)]),
+        (
+            "forward",
+            vec![differs(payload("ip", "saddr"), text(&slot.address.to_string())), Statement::Drop(None)],
+        ),
+        (
+            "forward",
+            vec![
+                matches(payload("ip", "daddr"), text(&EGRESS_DNS.to_string())),
+                matches(meta(MetaKey::L4proto), set_of(vec![text("tcp"), text("udp")])),
+                matches(payload("th", "dport"), Expression::Number(53)),
+                Statement::Accept(None),
+            ],
+        ),
+        ("forward", vec![matches(payload("ip", "daddr"), rejected), reject()]),
+        (
+            "forward",
+            vec![
+                matches(meta(MetaKey::L4proto), set_of(vec![text("tcp"), text("udp")])),
+                Statement::Accept(None),
+            ],
+        ),
+        ("forward", vec![reject()]),
+        ("input", vec![matches(meta(MetaKey::Iifname), text(&veth)), reject()]),
+    ];
+    for (chain, statements) in rules {
+        batch.add(NfListObject::Rule(Rule {
+            family: NfFamily::INet,
+            table: EGRESS_TABLE.into(),
+            chain: chain.into(),
+            expr: statements.into(),
+            ..Rule::default()
+        }));
+    }
+    batch.to_nftables()
+}
+
 /// What sandboxes reach: the Subscriptions machine the resolvers and public
 /// destinations, a Cloud its gateway's resolver and what the rules and the
 /// names' addresses allow. The backend is none of them: a Cloud reaches it
@@ -502,7 +621,7 @@ fn named_set(name: &'static str, kind: SetTypeValue<'static>) -> NfListObject<'s
 fn sets_of(machine: SandboxMachine) -> &'static [&'static str] {
     match machine {
         SandboxMachine::Cloud => &[SLOTS, CLOUDS],
-        SandboxMachine::Subscriptions => &[SLOTS],
+        SandboxMachine::Subscriptions | SandboxMachine::Account => &[SLOTS],
     }
 }
 

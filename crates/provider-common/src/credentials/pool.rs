@@ -2,6 +2,9 @@
 //! account's secret document with its version. A provider crate never knows
 //! where the pool keeps them.
 
+use std::any::Any;
+use std::sync::Arc;
+
 use jush_shared_types::{AccountInfo, Timestamp};
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
@@ -28,7 +31,43 @@ pub struct AccountMeta {
     /// The vendor refused the account's sign-in; a login of the account
     /// clears it (`crates/provider-claude-code/src/account.rs`).
     pub signed_out: bool,
+    /// The machine of its own the account's sign-in is on; none on the
+    /// Subscriptions machine, and for an account whose secret the pool
+    /// keeps.
+    pub machine: Option<AccountMachineRef>,
 }
+
+/// The machine of its own a subscription account's sign-in is on, by its
+/// device id, and while the sign-in that made it is not yet stored, what
+/// keeps the machine from being removed as one no account names.
+#[derive(Clone)]
+pub struct AccountMachineRef {
+    pub id: String,
+    /// Dropping its last copy lets the machine go unless an account names it.
+    pub hold: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl AccountMachineRef {
+    /// The machine `id`, which an account's record names.
+    pub fn named(id: String) -> Self {
+        Self { id, hold: None }
+    }
+}
+
+impl std::fmt::Debug for AccountMachineRef {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("AccountMachineRef").field(&self.id).finish()
+    }
+}
+
+/// Two references are the same machine's; a hold is not a part of it.
+impl PartialEq for AccountMachineRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for AccountMachineRef {}
 
 impl AccountMeta {
     /// The account as the web app sees it.

@@ -9,6 +9,7 @@ use jush_backend_database::StorageError;
 use jush_backend_database::devices::{DeviceRecord, ManagedMachine};
 use jush_backend_page_sync::Part;
 use jush_runner_client::RemoteDevice;
+use jush_web_api_protocol::ids::DeviceId;
 
 use crate::CloudShard;
 use crate::machine::{CloudAdmission, CloudError};
@@ -55,6 +56,36 @@ impl dyn CloudShard {
             .managed_machine_or_create(self.user().clone(), ManagedMachine::Subscriptions)
             .await?;
         self.access(device).await
+    }
+
+    /// The machine of one of the user's subscription accounts, woken when it
+    /// is stopped. One that is no longer the user's, as after its removal,
+    /// is refused.
+    pub async fn account_access(&self, device: &DeviceId) -> Result<MachineAccess, CloudError> {
+        let device = self
+            .control()
+            .device(device.clone())
+            .await?
+            .filter(|record| record.user == *self.user() && record.machine == Some(ManagedMachine::Account))
+            .ok_or_else(|| CloudError::Failed("The account's machine was removed".into()))?;
+        self.access(device).await
+    }
+
+    /// The machine of one of the user's subscription accounts if it runs now,
+    /// for routine work, which starts no machine; none when it doesn't run.
+    pub fn running_account_access(&self, device: &DeviceId) -> Option<MachineAccess> {
+        let machine = self.cloud().account(device)?;
+        let admission = self.admit_running(&machine)?;
+        let home = self.devices().home(device)?;
+        let remote = self
+            .devices()
+            .machine_device(device, home.clone(), admission.per_operation.clone());
+        Some(MachineAccess {
+            device: machine.device.clone(),
+            remote,
+            home,
+            _admission: admission,
+        })
     }
 
     /// The managed machine `device`, woken when it is stopped.

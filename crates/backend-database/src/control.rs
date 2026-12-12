@@ -12,7 +12,7 @@ use jush_shared_types::{Clock, Timestamp};
 use jush_web_api_protocol::auth::{Role, UserDto};
 use jush_web_api_protocol::ids::UserId;
 use jush_web_api_protocol::server_upgrade::UpgradeChannel;
-use jush_web_api_protocol::settings::{CustomNetworkPolicy, InstanceMode, Isolation, NetworkPolicy, Preferences};
+use jush_web_api_protocol::settings::{CustomNetworkPolicy, InstanceMode, Isolation, NetworkPolicy, Preferences, SubscriptionMachines};
 use jush_web_api_protocol::storage::LogRetention;
 use jush_web_api_protocol::text::EmailAddress;
 use jush_web_api_protocol::users::{CloudStorage, ListedUser};
@@ -535,6 +535,36 @@ impl ControlService {
         .await
     }
 
+    /// Where a new sign-in of a subscription account that connects from the
+    /// server runs: on the Subscriptions machine until the master chooses.
+    pub async fn subscription_machines(&self) -> Result<SubscriptionMachines, StorageError> {
+        self.call(|connection, _| {
+            let stored: Option<String> = connection
+                .query_row("SELECT subscription_machines FROM server_settings WHERE id = 1", [], |row| row.get(0))
+                .optional()?;
+            let Some(stored) = stored else {
+                return Ok(SubscriptionMachines::Shared);
+            };
+            stored.parse().map_err(|_| StorageError::Corrupt {
+                table: "server_settings",
+                column: "subscription_machines",
+                reason: format!("{stored} is no choice of machines"),
+            })
+        })
+        .await
+    }
+
+    pub async fn set_subscription_machines(&self, machines: SubscriptionMachines) -> Result<(), StorageError> {
+        self.call(move |connection, _| {
+            connection.execute(
+                "INSERT INTO server_settings (id, subscription_machines) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET subscription_machines = excluded.subscription_machines",
+                [machines.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
     /// Whether a check that finds a newer release gets it ready at once: not
     /// until an administrator turns it on.
     pub async fn prepare_ahead(&self) -> Result<bool, StorageError> {

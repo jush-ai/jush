@@ -496,6 +496,9 @@
     },
     "updates": {
       "keywords": "update,upgrade,version,release,canary,beta"
+    },
+    "proxies": {
+      "keywords": "proxy,socks,socks5,sing-box,vless,vmess,trojan,shadowsocks,hysteria,vpn,ip,address,region,outbound"
     }
   },
   "andMore": "{names}, and {count} more",
@@ -699,7 +702,21 @@
     "pending": "Saved. Clouds get the change once the machine manager is available again.",
     "failed": "Couldn’t change the network policy",
     "loadFailed": "Couldn’t load Cloud settings",
-    "loading": "Loading Cloud settings…"
+    "loading": "Loading Cloud settings…",
+    "machines": "Subscription Machines",
+    "machinesChoices": {
+      "shared": "Shared",
+      "per_account": "One per Account"
+    },
+    "machinesDescriptions": {
+      "shared": "Accounts without a proxy run on one machine.",
+      "per_account": "Each account signs in on a machine of its own."
+    },
+    "machinesMoving": {
+      "shared": "New sign-ins without a proxy share the Subscriptions machine. Accounts already signed in stay where they are until they sign in again.",
+      "per_account": "New sign-ins get a machine of their own. Accounts already signed in stay where they are until they sign in again."
+    },
+    "machinesFailed": "Couldn’t change subscription machines"
   },
   "addUser": {
     "title": "Add User",
@@ -947,7 +964,8 @@
       "throughDeviceSubscription": "Requests go out from {device}.",
       "throughOffline": "{device} is offline: requests fail until it connects.",
       "throughRemoved": "Removed Device",
-      "throughRemovedDescription": "The device was removed: requests fail until you choose another."
+      "throughRemovedDescription": "The device was removed: requests fail until you choose another.",
+      "throughProxyIncomplete": "Incomplete Proxy"
     },
     "vendorHeaders": {
       "anthropic-workspace-id": {
@@ -1055,6 +1073,18 @@
       "revokeBody": "That server can no longer use {name}. Its conversations need a new key to use it again.",
       "makeFailed": "Couldn’t make a share key",
       "revokeFailed": "Couldn’t revoke the key"
+    },
+    "place": {
+      "server": {
+        "title": "Connect from the server?",
+        "action": "Connect from Server",
+        "body": "{account} will no longer go through {proxy}, and the vendor will see the server’s address.",
+        "bodyUnnamed": "{account} will no longer go through its proxy, and the vendor will see the server’s address."
+      },
+      "signIn": {
+        "title": "Sign in again to connect through {proxy}?",
+        "body": "{account} is on the shared Subscriptions machine. To connect through {proxy}, it signs in again on a machine of its own."
+      }
     }
   },
   "addProvider": {
@@ -1150,7 +1180,9 @@
     "pasteToken": "Paste the refresh token",
     "token": "Refresh token",
     "waitingToken": "Waiting for the refresh token",
-    "waitingTokenExpires": "Waiting for the refresh token · expires in {left}"
+    "waitingTokenExpires": "Waiting for the refresh token · expires in {left}",
+    "choose": "Choose…",
+    "throughHint": "The account signs in and works through it."
   },
   "provider": {
     "endpointInvalid": "Enter an http or https address."
@@ -1159,5 +1191,44 @@
     "title": "Developer",
     "showUnexpectedErrors": "Show unexpected errors",
     "showUnexpectedErrorsDescription": "Shows a notice with an ID you can copy when this page fails."
+  },
+  "proxies": {
+    "title": "Proxies",
+    "description": "Subscription accounts on machines of their own can connect through a proxy, so their vendor sees the proxy’s address instead of the server’s.",
+    "unavailable": "This server can’t connect through proxies: {reason}",
+    "count": "1 Proxy | {count} Proxies",
+    "add": "Add Proxy",
+    "none": "No proxies",
+    "listDetail": "{kind} | {kind} · 1 account | {kind} · {count} accounts",
+    "incomplete": "Incomplete",
+    "incompleteHint": "Accounts can choose it once its settings are complete.",
+    "name": "Name",
+    "nameMissing": "Enter a name.",
+    "type": "Type",
+    "kinds": {
+      "socks5": "SOCKS5",
+      "sing_box": "sing-box"
+    },
+    "server": "Server",
+    "port": "Port",
+    "portProblem": "Enter a port from 1 to 65535.",
+    "user": "User",
+    "userDescription": "Optional. For a proxy that asks for a user name and password.",
+    "password": "Password",
+    "outbound": "Outbound",
+    "outboundDescription": "One sing-box outbound, as a JSON object.",
+    "outboundStored": "Uses {summary}. Paste another outbound to replace it.",
+    "usedBy": "Used by no accounts | Used by 1 account | Used by {count} accounts",
+    "test": "Test",
+    "testIncomplete": "Complete the proxy’s settings to test it",
+    "remove": "Remove…",
+    "works": "{name} works",
+    "address": "Its address is {address}.",
+    "testFailed": "Could Not Test the Proxy",
+    "saveFailed": "Could Not Save the Proxy",
+    "addFailed": "Could Not Add a Proxy",
+    "removeFailed": "Could Not Remove the Proxy",
+    "removeTitle": "Remove “{name}”?",
+    "removeBody": "Accounts can no longer choose it, and its settings are deleted."
   }
 }

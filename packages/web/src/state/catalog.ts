@@ -244,6 +244,7 @@ export function providerView(
           ]
         }) ?? [],
         quotaAt: account.quota ? ownWindowsReadAt(account.quota) : null,
+        place: account.place,
       })) ?? [],
     rotation: entry.kind === 'subscription' ? entry.rotation : undefined,
     // A vendor's media models are the catalog's; a compatible API's are its list's, above.

@@ -25,11 +25,13 @@ import {
   COMMON_NETWORK_POLICIES,
   ISOLATIONS,
   NETWORK_GROUPS,
+  SUBSCRIPTION_MACHINES,
   type CloudIsolationSetting,
   type CloudNetworkSetting,
   type Isolation,
   type NetworkGroup,
   type NetworkPolicy,
+  type SubscriptionMachines,
 } from './cloud'
 import SettingsGroup from './SettingsGroup.vue'
 import SettingsPage from './SettingsPage.vue'
@@ -60,10 +62,16 @@ import { t } from './locales/text'
  *
  * One change is saved at a time: each sends the whole list, so a second sent
  * before the first's answer would put back what the first removed.
+ *
+ * Subscription Machines, beside Isolation, says where subscription accounts
+ * without a proxy sign in: together on the Subscriptions machine, or each on
+ * a machine of its own.
  */
 const props = defineProps<{
   /** The isolation, null until it is read. */
   isolation: CloudIsolationSetting | null
+  /** Where subscription accounts without a proxy sign in, null until it is read. */
+  machines: SubscriptionMachines | null
   /** The network policy, null until it is read. */
   network: CloudNetworkSetting | null
   load: 'loading' | 'ready' | 'failed'
@@ -72,6 +80,7 @@ const props = defineProps<{
   overlayStore: OverlayStore
   onRetry?: () => unknown
   onSetIsolation?: Action<[Isolation]>
+  onSetMachines?: Action<[SubscriptionMachines]>
   onSetPolicy?: Action<[NetworkPolicy]>
   onSetGroup?: Action<[NetworkGroup, boolean]>
   /** Saves Custom's whole list, answering why the server refused it, or null once saved. */
@@ -184,12 +193,12 @@ async function remove(index: number): Promise<void> {
   <SettingsPage :title="t('cloud.title')" :description="t('cloud.description')">
     <SettingsGroup>
       <AsyncRegion
-        :state="network && isolation ? 'ready' : load"
+        :state="network && isolation && machines ? 'ready' : load"
         :label="t('cloud.loading')"
         :detail="loadDetail"
         :on-retry="onRetry"
       >
-        <template v-if="network && isolation">
+        <template v-if="network && isolation && machines">
           <SettingsRow
             :label="t('cloud.isolation')"
             :description="downloadStatus ? undefined : t(`cloud.isolationDescriptions.${isolation.isolation}`)"
@@ -228,6 +237,28 @@ async function remove(index: number): Promise<void> {
                     :disabled-reason="t('cloud.unavailable', { reason: unavailable(choice) ?? '' })"
                     :hint="downloads(choice) ? t('cloud.download.hint') : undefined"
                     @select="close(); choice === isolation.isolation || onSetIsolation?.(choice)"
+                  />
+                </Menu>
+              </template>
+            </Dropdown>
+          </SettingsRow>
+          <SettingsRow :label="t('cloud.machines')" :description="t(`cloud.machinesDescriptions.${machines}`)">
+            <Dropdown
+              size="sm"
+              :overlay-store="overlayStore"
+              variant="default"
+              :trigger-label="t('cloud.machines')"
+            >
+              <template #trigger>{{ t(`cloud.machinesChoices.${machines}`) }}</template>
+              <template #content="{ close }">
+                <Menu>
+                  <MenuItem
+                    v-for="choice in SUBSCRIPTION_MACHINES"
+                    :key="choice"
+                    :label="t(`cloud.machinesChoices.${choice}`)"
+                    choice
+                    :is-selected="machines === choice"
+                    @select="close(); choice === machines || onSetMachines?.(choice)"
                   />
                 </Menu>
               </template>

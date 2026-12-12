@@ -378,6 +378,74 @@ export interface SettingsProviderAccount {
   quota: SettingsQuotaWindow[]
   /** When the vendor reported them, as an ISO 8601 timestamp; null before it did. */
   quotaAt?: string | null
+  /**
+   * Where an account of a family whose CLI runs on the server's machines signs
+   * in and works; absent or null for one whose requests are the server's own.
+   */
+  place?: SettingsAccountPlace | null
+}
+
+/** How an account reaches the network: from the server, or through one of the server's proxies. */
+export type SettingsThrough = { kind: 'server' } | { kind: 'proxy'; id: string }
+
+/** Where a subscription account signs in and works (`crates/web-api-protocol/src/proxies.rs`). */
+export interface SettingsAccountPlace {
+  through: SettingsThrough
+  /**
+   * Whether it has a machine of its own, whose proxy changes at once; one on
+   * the Subscriptions machine signs in again to connect through a proxy.
+   */
+  ownMachine: boolean
+}
+
+/** A proxy any user may choose for an account: a complete one. */
+export interface SettingsProxyChoice {
+  id: string
+  name: string
+}
+
+/** How a proxy is reached: a SOCKS5 server, or one outbound of a sing-box configuration. */
+export type SettingsProxyKind = 'socks5' | 'sing_box'
+
+/** The kinds in the order Type offers them. */
+export const PROXY_KINDS: readonly SettingsProxyKind[] = ['socks5', 'sing_box']
+
+/**
+ * A proxy as Settings › Proxies lists and edits it. Its password and its
+ * outbound never reach the page: only whether a password is stored, and what
+ * the outbound connects to.
+ */
+export interface SettingsProxy {
+  id: string
+  name: string
+  kind: SettingsProxyKind
+  server: string | null
+  port: number | null
+  user: string | null
+  hasPassword: boolean
+  /** What the stored outbound connects to, such as `vless example.com:443`; null without one. */
+  outbound: string | null
+  /** Whether it has every setting its kind needs, which accounts may then choose it. */
+  complete: boolean
+  /** How many accounts connect through it. */
+  accounts: number
+}
+
+/** A change of a proxy: each field given is set, and null clears it. */
+export interface SettingsProxyPatch {
+  name?: string
+  kind?: SettingsProxyKind
+  server?: string | null
+  port?: number | null
+  user?: string | null
+  password?: string | null
+  outbound?: string | null
+}
+
+/** What a proxy's test found: the address the internet saw, and how long it took. */
+export interface SettingsProxyTested {
+  address: string
+  ms: number
 }
 
 /** The CLI a process provider starts, which Jush installs and updates on the Subscriptions machine. */
@@ -616,6 +684,12 @@ export type ProviderLoginStage = 'preparing' | 'waiting_for_machine' | 'installi
 export type ProviderLoginMethod = 'browser' | 'refreshToken'
 
 export type ProviderLoginPhase =
+  /**
+   * Before it starts, for a family whose CLI runs on the server's machines on a
+   * server with a complete proxy: what the account connects through, the
+   * server or one of `proxies`.
+   */
+  | { kind: 'through'; proxies: readonly SettingsProxyChoice[] }
   /** `download` says how far the command-line tool's download came while it is `installing`. */
   | { kind: 'starting'; stage: ProviderLoginStage; download?: DownloadProgress | null }
   | {
@@ -661,7 +735,7 @@ export type ProviderLoginPhase =
 
 export type SettingsProviderOperation =
   | { kind: 'saving' | 'testing' | 'refreshing' | 'removing' | 'cli' }
-  | { kind: 'account'; accountId: string; action: 'remove' | 'test' }
+  | { kind: 'account'; accountId: string; action: 'remove' | 'test' | 'through' }
 
 /**
  * A subagent profile as the Subagent section lists and edits it

@@ -27,6 +27,8 @@ pub fn stored(row: CredentialRow) -> StoredAccount {
         quota: row.quota,
         updated_at: row.updated_at,
         signed_out: row.signed_out,
+        machine: row.machine.map(|machine| machine.into_string()),
+        proxy: row.proxy,
     }
 }
 

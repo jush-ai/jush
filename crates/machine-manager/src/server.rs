@@ -70,6 +70,10 @@ pub trait MachineService {
 
     /// What the manager can do with each isolation, which its hello names.
     fn runtimes(&self) -> Vec<RuntimeOffer>;
+
+    /// Why the manager can't run a machine behind a proxy, which its hello
+    /// names; none when it can.
+    fn proxies_unavailable(&self) -> Option<String>;
 }
 
 /// The bound socket; [`serve`] removes its file when it stops.
@@ -164,6 +168,7 @@ pub async fn serve<S: MachineService + 'static>(
                     let hello = encode_line(&MachineResponse::Hello {
                         version: WIRE_VERSION,
                         runtimes: service.runtimes(),
+                        proxies_unavailable: service.proxies_unavailable(),
                     });
                     outbox.try_send(hello).expect("a new connection's queue has room");
                     // Its first statuses follow the hello from a task of their

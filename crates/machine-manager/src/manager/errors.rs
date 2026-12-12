@@ -4,11 +4,11 @@
 
 use std::{fmt, io};
 
-use jush_machine_manager_protocol::{BaseVersion, IdError};
+use jush_machine_manager_protocol::{BaseVersion, IdError, ProxyError};
 
 use super::admission::Closed;
 use crate::{
-    network::{NetworkError, slots::Exhausted},
+    network::{NetworkError, egress::EgressError, slots::Exhausted},
     recovery::RecoveryError,
     sandbox::SandboxError,
     storage::{base::BaseError, ext4::Ext4Error, store::StoreError, working::SaveError},
@@ -31,6 +31,14 @@ pub enum OpError {
     MissingBase(BaseVersion),
     #[error("This Cloud runs on gVisor, which this server can't run: {0}")]
     GvisorUnavailable(String),
+    #[error("Only an account's machine reaches the network through a proxy")]
+    ProxyNotAccount,
+    #[error(transparent)]
+    Proxy(#[from] ProxyError),
+    #[error("The machine runs with another network than this wake names; it starts with that one once it stops")]
+    NetworkChanged,
+    #[error(transparent)]
+    Egress(#[from] EgressError),
     #[error(transparent)]
     Simple(#[from] crate::runtime::simple::SimpleError),
     #[error("Cloud start and cleanup failed; working storage retained")]

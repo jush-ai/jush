@@ -19,6 +19,7 @@ test = false
 [dependencies]
 jush-shared-artifacts = { path = "../shared-artifacts" }
 jush-shared-cli = { path = "../shared-cli" }
+jush-shared-gates = { path = "../shared-gates" }
 jush-shared-types = { path = "../shared-types", features = ["tracing"] }
 jush-machine-manager-protocol = { path = "../machine-manager-protocol" }
 jush-runner-protocol = { path = "../runner-protocol" }
@@ -44,6 +45,7 @@ zstd = { version = "0.13", default-features = false }
 jush-shared-processes = { path = "../shared-processes" }
 jush-supervisor-protocol = { path = "../supervisor-protocol" }
 bzip2 = "0.6"
+flate2 = "1"
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
 libc = "0.2"
 linux-raw-sys = { version = "0.12", default-features = false, features = ["ioctl", "loop_device", "std"] }

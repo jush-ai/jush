@@ -3,11 +3,15 @@ import { t as uiText } from '../locales/text'
 import { t } from './locales/text'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { timeLeft } from '@jush-ai/utils'
-import { Check, ExternalLink } from '@lucide/vue'
+import { Check, ExternalLink, Network, Server } from '@lucide/vue'
 import type { OverlayStore } from '../overlay/overlayStore'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
 import Dialog from '@jush-ai/web-ui/ui/Dialog.vue'
 import CopyButton from '@jush-ai/web-ui/ui/CopyButton.vue'
+import Dropdown from '@jush-ai/web-ui/ui/Dropdown.vue'
+import Menu from '@jush-ai/web-ui/ui/Menu.vue'
+import MenuDivider from '@jush-ai/web-ui/ui/MenuDivider.vue'
+import MenuItem from '@jush-ai/web-ui/ui/MenuItem.vue'
 import IndeterminateSpinner from '@jush-ai/web-ui/ui/IndeterminateSpinner.vue'
 import ProgressBar from '@jush-ai/web-ui/ui/ProgressBar.vue'
 import { formatByteRatio } from '@jush-ai/web-ui/files/format'
@@ -26,8 +30,12 @@ import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
  * current one chosen, in every phase but the last; choosing another ends this
  * sign-in and starts one that way. The panel hangs from the top, so the choice
  * stays under the pointer while the phases below it change the height.
+ *
+ * A family whose CLI runs on the server's machines, on a server with a
+ * complete proxy, first asks what the account connects through: Continue
+ * waits for the server or a proxy to be chosen, and the sign-in starts with it.
  */
-import type { ProviderLoginMethod, ProviderLoginPhase } from './types'
+import type { ProviderLoginMethod, ProviderLoginPhase, SettingsThrough } from './types'
 export type { ProviderLoginMethod, ProviderLoginPhase } from './types'
 
 const props = defineProps<{
@@ -51,7 +59,32 @@ const emit = defineEmits<{
   open: [url: string]
   retry: []
   switchMethod: [method: ProviderLoginMethod]
+  /** Start the sign-in, which connects through `through`. */
+  connectThrough: [through: SettingsThrough]
 }>()
+
+/** What the account is to connect through, while the dialog asks; nothing until the user chooses. */
+const through = ref<SettingsThrough | null>(null)
+watch([() => props.isOpen, () => props.phase.kind], () => {
+  through.value = null
+})
+/** What Connect Through's trigger shows: Choose…, Server or the proxy's name. */
+const throughLabel = computed(() => {
+  const chosen = through.value
+  if (!chosen) {
+    return t('login.choose')
+  }
+  if (chosen.kind === 'server') {
+    return t('providers.connection.throughServer')
+  }
+  return props.phase.kind === 'through' ? props.phase.proxies.find((proxy) => proxy.id === chosen.id)?.name ?? '' : ''
+})
+
+function connectThrough(): void {
+  if (through.value) {
+    emit('connectThrough', through.value)
+  }
+}
 
 /**
  * The code this page has typed and not yet had taken: it empties when the
@@ -143,7 +176,7 @@ function submitCode(): void {
           {{ t('login.title', { vendor: vendorName }) }}
         </h3>
         <Segmented
-          v-if="methodOptions.length > 1 && phase.kind !== 'done'"
+          v-if="methodOptions.length > 1 && phase.kind !== 'done' && phase.kind !== 'through'"
           v-model="chosenMethod"
           size="sm"
           exact
@@ -151,9 +184,9 @@ function submitCode(): void {
           :disabled="methodLocked"
           class="mb-1.5 mt-3"
         />
-        <!-- While it starts, the body alone says so. -->
+        <!-- While it starts, or asks what it connects through, the body alone says so. -->
         <p
-          v-if="phase.kind !== 'starting'"
+          v-if="phase.kind !== 'starting' && phase.kind !== 'through'"
           class="mt-0.5 text-explanation leading-5 text-fg-muted"
         >
           <template v-if="phase.kind === 'device'">{{ t('login.deviceHint') }}</template>
@@ -165,8 +198,45 @@ function submitCode(): void {
         </p>
       </header>
 
+      <div v-if="phase.kind === 'through'" class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2">
+        <div class="min-w-0 select-none">
+          <div class="text-setting text-fg">{{ t('providers.connection.through') }}</div>
+          <div class="mt-0.5 text-setting-small text-fg-subtle">{{ t('login.throughHint') }}</div>
+        </div>
+        <Dropdown
+          size="sm"
+          :overlay-store="overlayStore"
+          variant="default"
+          :trigger-label="t('providers.connection.through')"
+          :icon="through?.kind === 'proxy' ? Network : through ? Server : undefined"
+        >
+          <template #trigger>{{ throughLabel }}</template>
+          <template #content="{ close }">
+            <Menu>
+              <MenuItem
+                :icon="Server"
+                :label="t('providers.connection.throughServer')"
+                choice
+                :is-selected="through?.kind === 'server'"
+                @select="close(); through = { kind: 'server' }"
+              />
+              <MenuDivider />
+              <MenuItem
+                v-for="proxy in phase.proxies"
+                :key="proxy.id"
+                :icon="Network"
+                :label="proxy.name"
+                choice
+                :is-selected="through?.kind === 'proxy' && through.id === proxy.id"
+                @select="close(); through = { kind: 'proxy', id: proxy.id }"
+              />
+            </Menu>
+          </template>
+        </Dropdown>
+      </div>
+
       <!-- The download's bar and sizes keep their room through every stage, so the text never moves. -->
-      <div v-if="phase.kind === 'starting'" class="flex flex-col gap-2 py-4">
+      <div v-else-if="phase.kind === 'starting'" class="flex flex-col gap-2 py-4">
         <div class="flex items-center gap-2 text-chrome text-fg-muted">
           <IndeterminateSpinner :size="ICON_PX.in24" />
           <template v-if="phase.stage === 'waiting_for_machine'">{{ t('login.waitingMachine') }}</template>
@@ -302,6 +372,9 @@ function submitCode(): void {
         }}</Button>
         <Button v-if="phase.kind === 'failed'" @click="emit('retry')"
           >{{ uiText('common.retry') }}</Button
+        >
+        <Button v-if="phase.kind === 'through'" variant="primary" :disabled="!through" @click="connectThrough"
+          >{{ uiText('common.continue') }}</Button
         >
       </template>
     </template>

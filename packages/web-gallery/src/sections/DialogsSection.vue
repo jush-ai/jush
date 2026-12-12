@@ -214,6 +214,10 @@ const passwordPhases: { variant: string; phase: ChangePasswordPhase }[] = [
 ]
 const claudeLink = 'https://claude.com/cai/oauth/authorize?code=true'
 const claudePhases: { variant: string; phase: ProviderLoginPhase }[] = [
+  {
+    variant: 'Claude Code · Connect Through · while the server has proxies',
+    phase: { kind: 'through', proxies: [{ id: 'tokyo', name: 'Tokyo' }, { id: 'frankfurt', name: 'Frankfurt' }] },
+  },
   { variant: 'Claude Code · contacting', phase: { kind: 'starting', stage: 'preparing' } },
   { variant: 'Claude Code · waiting for its machine', phase: { kind: 'starting', stage: 'waiting_for_machine' } },
   { variant: 'Claude Code · installing', phase: { kind: 'starting', stage: 'installing' } },
@@ -683,7 +687,7 @@ const resetPhases: {
           </GallerySpecimen>
         </div>
       </GallerySection>
-      <GallerySection title="Sign In" note="Each subscription signs in the way its vendor does: a token from a CLI, or a device code confirmed in the browser. The code and the link copy separately, each with its own tick, so the link can go to a browser on another machine. Antigravity also signs in with a refresh token another app holds: its two ways stand under the title, the one in use chosen, until the account is added; choosing the other ends the sign-in and starts one that way, and a click on the chosen one does nothing. While a sign-in is starting its way is kept. The panel hangs from the top, so the choice stays put as the phases below it change.">
+      <GallerySection title="Sign In" note="Each subscription signs in the way its vendor does: a token from a CLI, or a device code confirmed in the browser. The code and the link copy separately, each with its own tick, so the link can go to a browser on another machine. Antigravity also signs in with a refresh token another app holds: its two ways stand under the title, the one in use chosen, until the account is added; choosing the other ends the sign-in and starts one that way, and a click on the chosen one does nothing. While a sign-in is starting its way is kept. Claude Code and Antigravity, whose CLIs run on the server’s machines, first ask what the account connects through while the server has a complete proxy: Server or a proxy, with Continue waiting for the choice; a server without proxies, and a sign-in again to an account, which keeps what it had, skip the question. The panel hangs from the top, so the choice stays put as the phases below it change.">
         <div class="grid items-start gap-6 lg:grid-cols-2">
           <GallerySpecimen v-for="item in loginPhases" :key="item.variant" wide :variant="item.variant">
             <GalleryDialogFrame v-slot="{ open, close }">
@@ -700,6 +704,7 @@ const resetPhases: {
                 @submit-code="productWould(item.phase.kind === 'token' ? `Give the Refresh Token to the ${item.vendor} Sign-In` : `Give the Code to the ${item.vendor} Sign-In`)"
                 @open="(url) => productWould(`Open ${url} in a New Browser Tab`)"
                 @retry="productWould(`Start the ${item.vendor} Sign-In Again`)"
+                @connect-through="(through) => productWould(through.kind === 'proxy' ? `Start the ${item.vendor} Sign-In Through the Proxy` : `Start the ${item.vendor} Sign-In from the Server`)"
               />
             </GalleryDialogFrame>
           </GallerySpecimen>

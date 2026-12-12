@@ -481,6 +481,8 @@ impl From<LoginRefusal> for ApiError {
                 ErrorCode::UnknownProviderType,
                 message,
             ),
+            LoginRefusal::ChooseThrough => Self::new(StatusCode::BAD_REQUEST, ErrorCode::ChooseThrough, message),
+            LoginRefusal::NoProxy => Self::invalid_body(message),
             LoginRefusal::Registry(_) => Self::internal(&refusal),
         }
     }

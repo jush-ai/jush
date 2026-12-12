@@ -14,8 +14,8 @@ use jush_backend_page_sync::Part;
 use jush_web_api_protocol::auth::Role;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::settings::{
-    CloudIsolation, CloudNetwork, PreferencesPatch, SetCloudIsolation, SetCloudNetwork, SetInstanceMode, Settings,
-    UserPreferences,
+    CloudIsolation, CloudNetwork, PreferencesPatch, SetCloudIsolation, SetCloudNetwork, SetInstanceMode,
+    SetSubscriptionMachines, Settings, SubscriptionMachinesSetting, UserPreferences,
 };
 
 use super::body::JsonBody;
@@ -90,6 +90,34 @@ pub(super) async fn set_cloud_isolation(
         }
     }
     Ok(Json(isolation::setting(&services.control, &services.cloud).await?))
+}
+
+/// Settings › Cloud's Subscription Machines, which only the master reads.
+pub(super) async fn subscription_machines(
+    State(services): State<Arc<Services>>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<SubscriptionMachinesSetting>, ApiError> {
+    if user.role != Role::Master {
+        return Err(ApiError::forbidden("Only the master sees where subscription accounts sign in"));
+    }
+    let machines = services.control.subscription_machines().await?;
+    Ok(Json(SubscriptionMachinesSetting { machines }))
+}
+
+/// Changes where new sign-ins of subscription accounts run, which only the
+/// master does; accounts signed in already stay where they are.
+pub(super) async fn set_subscription_machines(
+    State(services): State<Arc<Services>>,
+    AuthUser(user): AuthUser,
+    JsonBody(request): JsonBody<SetSubscriptionMachines>,
+) -> Result<Json<SubscriptionMachinesSetting>, ApiError> {
+    if user.role != Role::Master {
+        return Err(ApiError::forbidden("Only the master changes where subscription accounts sign in"));
+    }
+    services.control.set_subscription_machines(request.machines).await?;
+    Ok(Json(SubscriptionMachinesSetting {
+        machines: request.machines,
+    }))
 }
 
 /// Settings › Cloud's network policy, which only the master reads.

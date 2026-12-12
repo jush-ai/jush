@@ -3,8 +3,8 @@
 //! A running Cloud has two:
 //!
 //! - Its idle watch stops it once no conversation using it has been active for
-//!   the idle window. For the Subscriptions machine, it stops it once no work has
-//!   held it.
+//!   the idle window. For a machine that runs subscription accounts' CLIs, it
+//!   stops it once no work has held it.
 //! - Its maintenance loop saves it every checkpoint interval and stops it at
 //!   its lifetime cap.
 //!
@@ -41,7 +41,10 @@ impl dyn CloudShard {
     /// Starts the idle watch and the maintenance loop of a machine that just
     /// started running.
     pub(crate) fn cloud_schedules(&self, machine: &Rc<Machine>) -> Vec<AbortOnDropHandle<()>> {
-        let window = self.idle_window();
+        let window = match machine.kind() {
+            ManagedMachine::Account => crate::machine::ACCOUNT_IDLE,
+            ManagedMachine::Cloud | ManagedMachine::Subscriptions => self.idle_window(),
+        };
         let sweep = self.cloud_services().tuning.sweep;
         let idle = CloudIdle {
             shard: Rc::downgrade(&self.this()),
@@ -57,11 +60,12 @@ impl dyn CloudShard {
     }
 
     /// The conversations using the machine, with their roles: none for the
-    /// Subscriptions machine, whose work holds its gate instead.
+    /// machines that run subscription accounts' CLIs, whose work holds their
+    /// gates instead.
     async fn uses_of(&self, machine: &Machine) -> Result<Vec<(ConversationId, Role)>, String> {
         match machine.kind() {
             ManagedMachine::Cloud => self.cloud_uses().await.map_err(|error| error.to_string()),
-            ManagedMachine::Subscriptions => Ok(Vec::new()),
+            ManagedMachine::Subscriptions | ManagedMachine::Account => Ok(Vec::new()),
         }
     }
 
@@ -178,8 +182,8 @@ impl dyn CloudShard {
                 return;
             }
         };
-        // Work in flight on the Subscriptions machine holds its gate.
-        let working = machine.kind() == ManagedMachine::Subscriptions && machine.gate.state().demand > 0;
+        // Work in flight on a machine of subscription accounts holds its gate.
+        let working = machine.kind().runs_accounts() && machine.gate.state().demand > 0;
         if working || uses.iter().any(|(id, _)| self.attended(id)) {
             return;
         }

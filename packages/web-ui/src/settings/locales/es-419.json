@@ -496,6 +496,9 @@
     },
     "updates": {
       "keywords": "actualización,actualizar,versión,lanzamiento,canary,beta"
+    },
+    "proxies": {
+      "keywords": "proxy,socks,socks5,sing-box,vless,vmess,trojan,shadowsocks,hysteria,vpn,ip,dirección,región,outbound"
     }
   },
   "andMore": "{names} y {count} más",
@@ -699,7 +702,21 @@
     "pending": "Guardado. Las nubes recibirán el cambio cuando el administrador de máquinas vuelva a estar disponible.",
     "failed": "No se pudo cambiar la política de red",
     "loadFailed": "No se pudo cargar la configuración de la nube",
-    "loading": "Cargando la configuración de la nube…"
+    "loading": "Cargando la configuración de la nube…",
+    "machines": "Máquinas de suscripciones",
+    "machinesChoices": {
+      "shared": "Compartida",
+      "per_account": "Una por cuenta"
+    },
+    "machinesDescriptions": {
+      "shared": "Las cuentas sin proxy se ejecutan en una sola máquina.",
+      "per_account": "Cada cuenta inicia sesión en una máquina propia."
+    },
+    "machinesMoving": {
+      "shared": "Los nuevos inicios de sesión sin proxy comparten la máquina de suscripciones. Las cuentas que ya iniciaron sesión se quedan donde están hasta que vuelvan a iniciar sesión.",
+      "per_account": "Los nuevos inicios de sesión obtienen una máquina propia. Las cuentas que ya iniciaron sesión se quedan donde están hasta que vuelvan a iniciar sesión."
+    },
+    "machinesFailed": "No se pudieron cambiar las máquinas de suscripciones"
   },
   "addUser": {
     "title": "Agregar usuario",
@@ -947,7 +964,8 @@
       "throughDeviceSubscription": "Las solicitudes salen de {device}.",
       "throughOffline": "{device} está sin conexión: las solicitudes fallan hasta que se conecte.",
       "throughRemoved": "Dispositivo eliminado",
-      "throughRemovedDescription": "Se eliminó el dispositivo: las solicitudes fallan hasta que elijas otro."
+      "throughRemovedDescription": "Se eliminó el dispositivo: las solicitudes fallan hasta que elijas otro.",
+      "throughProxyIncomplete": "Proxy incompleto"
     },
     "vendorHeaders": {
       "anthropic-workspace-id": {
@@ -1055,6 +1073,18 @@
       "revokeBody": "Ese servidor ya no podrá usar {name}. Sus chats necesitan una clave nueva para volver a usarlo.",
       "makeFailed": "No se pudo crear la clave para compartir",
       "revokeFailed": "No se pudo revocar la clave"
+    },
+    "place": {
+      "server": {
+        "title": "¿Conectarse desde el servidor?",
+        "action": "Conectarse desde el servidor",
+        "body": "{account} ya no pasará por {proxy}, y el proveedor verá la dirección del servidor.",
+        "bodyUnnamed": "{account} ya no pasará por su proxy, y el proveedor verá la dirección del servidor."
+      },
+      "signIn": {
+        "title": "¿Volver a iniciar sesión para conectarse mediante {proxy}?",
+        "body": "{account} está en la máquina de suscripciones compartida. Para conectarse mediante {proxy}, vuelve a iniciar sesión en una máquina propia."
+      }
     }
   },
   "addProvider": {
@@ -1150,7 +1180,9 @@
     "pasteToken": "Pega el token de actualización",
     "token": "Token de actualización",
     "waitingToken": "Esperando el token de actualización",
-    "waitingTokenExpires": "Esperando el token de actualización · vence en {left}"
+    "waitingTokenExpires": "Esperando el token de actualización · vence en {left}",
+    "choose": "Elegir…",
+    "throughHint": "La cuenta inicia sesión y trabaja a través de él."
   },
   "provider": {
     "endpointInvalid": "Escribe una dirección http o https."
@@ -1159,5 +1191,44 @@
     "title": "Desarrollador",
     "showUnexpectedErrors": "Mostrar errores inesperados",
     "showUnexpectedErrorsDescription": "Muestra un aviso con un ID que puedes copiar cuando esta página falla."
+  },
+  "proxies": {
+    "title": "Proxies",
+    "description": "Las cuentas de suscripción con máquina propia pueden conectarse mediante un proxy, así el proveedor ve la dirección del proxy en lugar de la del servidor.",
+    "unavailable": "Este servidor no puede conectarse mediante proxies: {reason}",
+    "count": "1 proxy | {count} proxies",
+    "add": "Agregar proxy",
+    "none": "No hay proxies",
+    "listDetail": "{kind} | {kind} · 1 cuenta | {kind} · {count} cuentas",
+    "incomplete": "Incompleto",
+    "incompleteHint": "Las cuentas pueden elegirlo cuando su configuración esté completa.",
+    "name": "Nombre",
+    "nameMissing": "Ingresa un nombre.",
+    "type": "Tipo",
+    "kinds": {
+      "socks5": "SOCKS5",
+      "sing_box": "sing-box"
+    },
+    "server": "Servidor",
+    "port": "Puerto",
+    "portProblem": "Ingresa un puerto del 1 al 65535.",
+    "user": "Usuario",
+    "userDescription": "Opcional. Para un proxy que pide nombre de usuario y contraseña.",
+    "password": "Contraseña",
+    "outbound": "Outbound",
+    "outboundDescription": "Un outbound de sing-box, como objeto JSON.",
+    "outboundStored": "Usa {summary}. Pega otro outbound para reemplazarlo.",
+    "usedBy": "No lo usa ninguna cuenta | Lo usa 1 cuenta | Lo usan {count} cuentas",
+    "test": "Probar",
+    "testIncomplete": "Completa la configuración del proxy para probarlo",
+    "remove": "Eliminar…",
+    "works": "{name} funciona",
+    "address": "Su dirección es {address}.",
+    "testFailed": "No se pudo probar el proxy",
+    "saveFailed": "No se pudo guardar el proxy",
+    "addFailed": "No se pudo agregar un proxy",
+    "removeFailed": "No se pudo eliminar el proxy",
+    "removeTitle": "¿Eliminar “{name}”?",
+    "removeBody": "Las cuentas ya no podrán elegirlo, y su configuración se eliminará."
   }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use jush_provider_common::refusal_words;
 use jush_provider_common::quota::{
-    Observation, ObservedWindows, ProbeCost, ProbeReading, QuotaError, QuotaSource,
+    Observation, ObservedWindows, ProbeAsk, ProbeCost, ProbeReading, QuotaError, QuotaSource,
     clamp_used_percent, header_number, plan_label, severity, unix_seconds,
 };
 use jush_shared_types::{QuotaKind, QuotaPlan, QuotaUnit, QuotaWindow};
@@ -53,7 +53,7 @@ impl QuotaSource for CodexQuota {
         Some(ProbeCost::Free)
     }
 
-    fn probe(&self) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
+    fn probe(&self, _: ProbeAsk) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
         Box::pin(async move {
             let credentials = self
                 .auth

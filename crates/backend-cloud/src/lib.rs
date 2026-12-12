@@ -62,10 +62,11 @@
 //!
 //! # The Subscriptions machine
 //!
-//! Besides each user's Cloud the manager keeps one more machine, where every
-//! process of a subscription's CLI, such as Claude Code's, runs, for every
-//! user. It holds each account's sign-in in a directory of its own, so the
-//! one copy of a sign-in lives where no user has a shell.
+//! Besides each user's Cloud the manager keeps one more machine, where the
+//! processes of a subscription's CLI, such as Claude Code's, run for every
+//! user, unless the account has a machine of its own. It holds each account's
+//! sign-in in a directory of its own, so the one copy of a sign-in lives where
+//! no user has a shell.
 //!
 //! It is a Cloud in every mechanism here: the same image, a sandbox with its
 //! runner, a home kept across stop and wake, the idle rule, checkpoints, the
@@ -98,6 +99,18 @@
 //! closes the process there, SIGTERM first.
 //!
 //! Its memory limit is its own setting, since every user's processes share it.
+//!
+//! # Accounts' own machines
+//!
+//! An account may instead run on a machine of its own, a third kind of
+//! managed machine, whose record is the entry owner's and whose shard holds
+//! it. It differs from the Subscriptions machine in three ways:
+//!
+//! - It may reach the network only through a proxy, which its wake names.
+//! - Its capacity is its own, so accounts never keep a Cloud from starting,
+//!   and its idle window is shorter.
+//! - One that runs as it may no longer, such as after its proxy changed, takes
+//!   no work and stops before its next boot (`machine.rs`, `stop_first`).
 
 pub mod access;
 pub mod capacity;
@@ -136,6 +149,9 @@ use self::tuning::CloudTuning;
 pub struct CloudServices {
     pub machines: MachinesClient,
     pub capacity: CloudCapacity,
+    /// The capacity of the subscription accounts' own machines, apart from
+    /// the Clouds'.
+    pub account_capacity: CloudCapacity,
     pub tuning: CloudTuning,
 }
 
@@ -143,6 +159,7 @@ impl CloudServices {
     pub fn new(machines: MachinesClient, tuning: CloudTuning) -> Self {
         Self {
             capacity: CloudCapacity::new(tuning.capacity),
+            account_capacity: CloudCapacity::new(tuning.account_capacity),
             machines,
             tuning,
         }

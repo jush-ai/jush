@@ -302,7 +302,14 @@
     "auth_unsupported": "Le fournisseur n’accepte pas ce type d’identifiant.",
     "auth_refresh_failed": "La connexion au fournisseur n’a pas pu être renouvelée.",
     "interrupted": "Le tour a été interrompu avant la fin.",
-    "edit_media_not_stored": "Un fichier de ce message n’est pas conservé avec la conversation, une modification ne peut donc pas le garder."
+    "edit_media_not_stored": "Un fichier de ce message n’est pas conservé avec la conversation, une modification ne peut donc pas le garder.",
+    "proxy_name_taken": "Un autre proxy porte déjà ce nom.",
+    "proxy_not_found": "Le proxy est introuvable.",
+    "proxy_in_use": "Ce proxy est utilisé. Choisissez d’abord un autre proxy pour les comptes qui l’utilisent, ou attendez la fin d’une connexion qui passe par lui.",
+    "account_on_shared_machine": "Ce compte est sur la machine partagée des abonnements. Reconnectez-vous à ce compte pour passer par un proxy.",
+    "machine_not_stopped": "La modification est enregistrée, mais la machine d’un compte ne s’est pas arrêtée. Elle n’accepte plus de nouvelles requêtes et s’arrêtera avant la prochaine.",
+    "proxies_unavailable": "Ce serveur ne peut pas passer par des proxys pour le moment. Un administrateur peut en voir la raison dans Paramètres › Proxys.",
+    "choose_through": "Choisissez si le compte se connecte par le serveur ou par un proxy."
   },
   "common": {
     "ok": "OK",

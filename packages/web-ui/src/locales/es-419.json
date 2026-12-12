@@ -302,7 +302,14 @@
     "auth_unsupported": "El proveedor no acepta este tipo de credencial.",
     "auth_refresh_failed": "No se pudo renovar el inicio de sesión del proveedor.",
     "interrupted": "El turno se interrumpió antes de terminar.",
-    "edit_media_not_stored": "Un archivo de este mensaje no está guardado con el chat, así que una edición no puede conservarlo."
+    "edit_media_not_stored": "Un archivo de este mensaje no está guardado con el chat, así que una edición no puede conservarlo.",
+    "proxy_name_taken": "Otro proxy ya tiene este nombre.",
+    "proxy_not_found": "No se encontró el proxy.",
+    "proxy_in_use": "Este proxy está en uso. Elige otro proxy para las cuentas que lo usan o espera a que termine un inicio de sesión a través de él.",
+    "account_on_shared_machine": "Esta cuenta está en la máquina de suscripciones compartida. Vuelve a iniciar sesión en ella para conectarte mediante un proxy.",
+    "machine_not_stopped": "El cambio se guardó, pero la máquina de una cuenta no se detuvo. No acepta solicitudes nuevas y se detendrá antes de la siguiente.",
+    "proxies_unavailable": "Este servidor no puede conectarse mediante proxies en este momento. Un administrador puede ver el motivo en Configuración › Proxies.",
+    "choose_through": "Elige si la cuenta se conecta mediante el servidor o un proxy."
   },
   "common": {
     "ok": "Aceptar",

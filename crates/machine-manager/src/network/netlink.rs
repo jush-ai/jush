@@ -9,8 +9,8 @@ use ipnet::Ipv4Net;
 use rtnetlink::{
     Handle, LinkUnspec, LinkVeth, RouteMessageBuilder,
     packet_route::{
-        link::LinkAttribute,
-        route::{RouteAddress, RouteAttribute, RouteHeader},
+        link::{LinkAttribute, LinkFlags},
+        route::{RouteAddress, RouteAttribute, RouteHeader, RouteScope},
     },
 };
 
@@ -128,6 +128,30 @@ pub async fn index(handle: &Handle, name: &str) -> Result<Option<u32>, NetlinkEr
     }
 }
 
+/// The index of the interface `name` once it is up; `None` while there is
+/// none or it is down.
+pub async fn up_index(handle: &Handle, name: &str) -> Result<Option<u32>, NetlinkError> {
+    let found = handle
+        .link()
+        .get()
+        .match_name(name.to_owned())
+        .execute()
+        .try_next()
+        .await;
+    match found {
+        Ok(link) => Ok(link
+            .filter(|link| link.header.flags.contains(LinkFlags::Up))
+            .map(|link| link.header.index)),
+        Err(error) => {
+            let error = NetlinkError::from(error);
+            if error.is_no_device() {
+                return Ok(None);
+            }
+            Err(error)
+        }
+    }
+}
+
 async fn existing(handle: &Handle, name: &str) -> Result<u32, NetlinkError> {
     index(handle, name).await?.ok_or_else(|| {
         NetlinkError::Io(io::Error::new(
@@ -192,6 +216,17 @@ pub async fn up(handle: &Handle, name: &str) -> Result<(), NetlinkError> {
 pub async fn default_route(handle: &Handle, gateway: Ipv4Addr) -> Result<(), NetlinkError> {
     let route = RouteMessageBuilder::<Ipv4Addr>::new()
         .gateway(gateway)
+        .build();
+    handle.route().add(route).execute().await?;
+    Ok(())
+}
+
+/// Routes everything out of the interface at `index`, which has no gateway
+/// behind it, such as a TUN device.
+pub async fn default_route_through(handle: &Handle, index: u32) -> Result<(), NetlinkError> {
+    let route = RouteMessageBuilder::<Ipv4Addr>::new()
+        .output_interface(index)
+        .scope(RouteScope::Link)
         .build();
     handle.route().add(route).execute().await?;
     Ok(())

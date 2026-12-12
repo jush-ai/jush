@@ -69,6 +69,7 @@ mod plugins;
 mod port_forwards;
 mod provider_cli;
 mod providers;
+mod proxies;
 mod query;
 mod request_id;
 mod revalidate;
@@ -463,6 +464,17 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             "/settings/cloud-isolation",
             get(settings::cloud_isolation).put(settings::set_cloud_isolation),
         )
+        .route(
+            "/settings/subscription-machines",
+            get(settings::subscription_machines).put(settings::set_subscription_machines),
+        )
+        .route("/proxies", get(proxies::list).post(proxies::create))
+        .route("/proxies/choices", get(proxies::choices))
+        .route(
+            "/proxies/{id}",
+            patch(proxies::update).delete(proxies::delete),
+        )
+        .route("/proxies/{id}/test", post(proxies::test))
         .route("/settings/instructions", get(instructions::read))
         .route("/settings/subagents", get(subagents::read))
         .route(
@@ -509,6 +521,10 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route(
             "/providers/{id}/accounts/{credential}",
             delete(accounts::remove),
+        )
+        .route(
+            "/providers/{id}/accounts/{credential}/through",
+            put(proxies::set_through),
         )
         .route("/storage", get(storage::read))
         .route("/storage/rules", put(storage::set_rules))

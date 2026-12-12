@@ -125,6 +125,7 @@ pub struct MachinesClient {
     commands: mpsc::Sender<Command>,
     statuses: Arc<Mutex<HashMap<DeviceId, ImageStatus>>>,
     runtimes: Arc<Mutex<Option<Vec<RuntimeOffer>>>>,
+    proxies: Arc<Mutex<Option<Option<String>>>>,
     /// Ends the supervisor with the client.
     _supervisor: AbortOnDropHandle<()>,
 }
@@ -152,6 +153,7 @@ impl MachinesClient {
         let (offered, offers) = mpsc::channel(1);
         let kept = Arc::new(Mutex::new(HashMap::new()));
         let runtimes = Arc::new(Mutex::new(None));
+        let proxies = Arc::new(Mutex::new(None));
         let supervisor = Supervisor {
             socket,
             connection: None,
@@ -163,6 +165,7 @@ impl MachinesClient {
             offered,
             statuses: kept.clone(),
             runtimes: runtimes.clone(),
+            proxies: proxies.clone(),
             log,
         };
         let task = tokio::spawn(supervisor.run(received));
@@ -171,6 +174,7 @@ impl MachinesClient {
                 commands,
                 statuses: kept,
                 runtimes,
+                proxies,
                 _supervisor: AbortOnDropHandle::new(task),
             },
             Notices {
@@ -196,6 +200,13 @@ impl MachinesClient {
     /// before the client first connected. It calls no one.
     pub fn runtimes(&self) -> Option<Vec<RuntimeOffer>> {
         self.runtimes.lock().expect("the runtimes are never held across a panic").clone()
+    }
+
+    /// Why the manager can't run a machine behind a proxy, as its last hello
+    /// said: none when it can, and none before the client first connected,
+    /// which [`Self::runtimes`] tells apart. It calls no one.
+    pub fn proxies_unavailable(&self) -> Option<String> {
+        self.proxies.lock().expect("the proxies are never held across a panic").clone().flatten()
     }
 
     /// What `isolation` enforces; none when the manager doesn't run it now
@@ -257,6 +268,7 @@ struct Supervisor {
     offered: mpsc::Sender<()>,
     statuses: Arc<Mutex<HashMap<DeviceId, ImageStatus>>>,
     runtimes: Arc<Mutex<Option<Vec<RuntimeOffer>>>>,
+    proxies: Arc<Mutex<Option<Option<String>>>>,
     log: ServerLog,
 }
 
@@ -327,8 +339,9 @@ impl Supervisor {
 
     /// Keeps `connection` and what its manager offers, and says the client
     /// connected.
-    fn connected(&mut self, (connection, runtimes): (Connection, Vec<RuntimeOffer>)) {
+    fn connected(&mut self, (connection, runtimes, proxies): (Connection, Vec<RuntimeOffer>, Option<String>)) {
         self.connection = Some(connection);
+        *self.proxies.lock().expect("the proxies are never held across a panic") = Some(proxies);
         self.offered(runtimes);
         // A notice already waiting covers this one.
         let _ = self.connected.try_send(());
@@ -499,8 +512,8 @@ async fn next_incoming(connection: &mut Option<Connection>) -> Incoming {
 }
 
 /// Opens the socket and starts reading its lines; answers what its manager
-/// offers too.
-async fn connect(socket: &Path) -> Result<(Connection, Vec<RuntimeOffer>), String> {
+/// offers too, and why it can't run proxies.
+async fn connect(socket: &Path) -> Result<(Connection, Vec<RuntimeOffer>, Option<String>), String> {
     let stream = UnixStream::connect(socket)
         .await
         .map_err(|error| format!("{}: {error}", socket.display()))?;
@@ -509,8 +522,10 @@ async fn connect(socket: &Path) -> Result<(Connection, Vec<RuntimeOffer>), Strin
     let hello = tokio::time::timeout(HELLO_WAIT, framed.next())
         .await
         .map_err(|_| "the machine manager sent no hello".to_owned())?;
-    let (version, runtimes) = match hello.map(|line| line.map(|line| decode_response(&line))) {
-        Some(Ok(Ok(MachineResponse::Hello { version, runtimes }))) => (version, runtimes),
+    let (version, runtimes, proxies) = match hello.map(|line| line.map(|line| decode_response(&line))) {
+        Some(Ok(Ok(MachineResponse::Hello { version, runtimes, proxies_unavailable }))) => {
+            (version, runtimes, proxies_unavailable)
+        }
         Some(Ok(Ok(_))) => return Err("the machine manager's first message was no hello".into()),
         Some(Ok(Err(error))) => return Err(format!("the machine manager's hello did not read: {error}")),
         Some(Err(error)) => return Err(error.to_string()),
@@ -545,5 +560,6 @@ async fn connect(socket: &Path) -> Result<(Connection, Vec<RuntimeOffer>), Strin
             _reader: AbortOnDropHandle::new(reader),
         },
         runtimes,
+        proxies,
     ))
 }

@@ -30,7 +30,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use jush_device_interface::{Process, ProcessControl, ProcessEnd, ProcessOutput};
 use jush_provider_common::Secret;
 use jush_provider_common::credentials::{
-    AccountKit, AccountLabel, AccountsCapability, AccountsError, CredentialPool, LoginError,
+    AccountKit, AccountLabel, AccountMachineRef, AccountsCapability, AccountsError, CredentialPool, LoginError,
     LoginIo, LoginKind, NewAccount, credential_id_for, find_by_identity,
 };
 use jush_shared_types::{DownloadProgress, LoginPending, LoginStage, RefusedCode, StreamKind};
@@ -39,8 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::process::{HeldProcess, Tail, exit_message};
 use crate::{
-    AccountMachine, AccountWork, Cli, CliSite, CliStart, CliStarter, CliWork, ConfigDir, Placed,
-    Placement, StartStage,
+    AccountMachine, AccountWork, Cli, CliSite, CliStart, CliStarter, CliWork, ConfigDir, MachineTarget,
+    Placed, Placement, StartStage,
 };
 
 /// What one CLI's login differs in.
@@ -145,7 +145,7 @@ impl AccountKit for CliKit {
                 AccountsError::Unavailable("The Subscriptions machine is not available".into())
             })?;
             machine
-                .remove_account(id.to_owned())
+                .remove_account(self.entry.clone(), id.to_owned())
                 .await
                 .map_err(|error| AccountsError::Unavailable(error.0))
         })
@@ -188,6 +188,7 @@ async fn sign_in(
         download,
         codes,
         stop,
+        place,
     } = io;
     let cli = login.cli();
     let (shown_to, mut link) = mpsc::unbounded_channel();
@@ -213,7 +214,7 @@ async fn sign_in(
             })
         })
     };
-    let ran = machine.run(cli, entry, work);
+    let ran = machine.run(cli, entry, MachineTarget::SignIn(place), work);
     tokio::pin!(ran);
     let mut link_url = None;
     let mut show = |next: Shown| match next {
@@ -355,7 +356,7 @@ async fn sign_in_at(
     // The adoption waits for the account's processes, and stops with the
     // login all the same; one given up removes the sign-in's directory.
     tokio::select! {
-        adopted = adopt(config, &*login, pool) => adopted,
+        adopted = adopt(config, &*login, pool, placement.sign_in_machine()) => adopted,
         () = stopped() => Err(LoginError::Stopped),
     }
 }
@@ -499,6 +500,7 @@ async fn adopt(
     config: Box<dyn ConfigDir>,
     login: &dyn CliLogin,
     pool: &dyn CredentialPool,
+    machine: Option<AccountMachineRef>,
 ) -> Result<(String, NewAccount), LoginError> {
     let label = match login.account(&*config).await {
         Ok(label) => label,
@@ -530,6 +532,7 @@ async fn adopt(
         NewAccount {
             label,
             secret: None,
+            machine,
         },
     ))
 }

@@ -430,6 +430,25 @@ pub enum ErrorCode {
     IdTaken,
     /// The caller has no schedule of that id.
     ScheduleNotFound,
+    /// The server has no proxy of that id.
+    ProxyNotFound,
+    /// Another proxy has the name.
+    ProxyNameTaken,
+    /// Accounts still connect through the proxy, which stays.
+    ProxyInUse,
+    /// The account signs in on the Subscriptions machine, which connects as
+    /// the server; it signs in again to connect through a proxy.
+    AccountOnSharedMachine,
+    /// A change of how accounts connect was saved, but a machine that
+    /// connects as before didn't stop: it takes no new work, and stops before
+    /// its next.
+    MachineNotStopped,
+    /// The machine manager can't run machines behind a proxy, which a new
+    /// use of one needs.
+    ProxiesUnavailable,
+    /// The server has proxies, and a sign-in names neither the server nor
+    /// one of them.
+    ChooseThrough,
 }
 
 serde_plain::derive_display_from_serialize!(ErrorCode);

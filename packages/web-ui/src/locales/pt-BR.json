@@ -302,7 +302,14 @@
     "auth_unsupported": "O provedor não aceita este tipo de credencial.",
     "auth_refresh_failed": "Não foi possível renovar o login do provedor.",
     "interrupted": "O turno foi interrompido antes de terminar.",
-    "edit_media_not_stored": "Um arquivo desta mensagem não está armazenado com a conversa, então uma edição não pode mantê-lo."
+    "edit_media_not_stored": "Um arquivo desta mensagem não está armazenado com a conversa, então uma edição não pode mantê-lo.",
+    "proxy_name_taken": "Outro proxy já tem este nome.",
+    "proxy_not_found": "O proxy não foi encontrado.",
+    "proxy_in_use": "Este proxy está em uso. Escolha outro proxy para as contas que o usam ou aguarde o fim de uma entrada feita por meio dele.",
+    "account_on_shared_machine": "Esta conta está na máquina de assinaturas compartilhada. Entre nela novamente para se conectar por meio de um proxy.",
+    "machine_not_stopped": "A alteração foi salva, mas a máquina de uma conta não parou. Ela não aceita novas solicitações e vai parar antes da próxima.",
+    "proxies_unavailable": "Este servidor não consegue se conectar por meio de proxies agora. Um administrador pode ver o motivo em Configurações › Proxies.",
+    "choose_through": "Escolha se a conta se conecta pelo servidor ou por um proxy."
   },
   "common": {
     "ok": "OK",

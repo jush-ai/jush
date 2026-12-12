@@ -25,16 +25,28 @@
 //! - Installing leaves nothing in the transcript. A failure is that request's
 //!   error, or the result of the account action that asked.
 //!
-//! # The master's shard
+//! # The shard that holds the machine
 //!
-//! The machine's record is the master's, so the master's shard holds it. Another
-//! user's work crosses there once per process start: the master's shard starts
-//! the process, and a task there relays its standard streams and its end as
-//! `Send` pipe ends. The task closes the process, SIGTERM first, once the user's
-//! side lets go.
+//! An account's processes run on the Subscriptions machine, whose record is the
+//! master's, or on a machine of the account's own, whose record is the entry
+//! owner's; the shard of the record's user holds the machine. Another user's
+//! work crosses there once per process start: that shard starts the process,
+//! and a task there relays its standard streams and its end as `Send` pipe
+//! ends. The task closes the process, SIGTERM first, once the user's side lets
+//! go. Each start reads where the account runs, so no process of an account
+//! starts on a machine it moved from.
 //!
-//! Each run, sign-in and probe holds a lease of the machine for its whole life,
+//! Each run, sign-in and probe holds a lease of its machine for its whole life,
 //! which keeps it awake and wakes it.
+//!
+//! # Machines of accounts' own
+//!
+//! A sign-in runs on a new machine of the account's own, unless the server
+//! shares the Subscriptions machine and the sign-in names no proxy. The sign-in
+//! holds the machine until the account it made names it. The owner's shard
+//! removes a machine that no account names and no sign-in holds, with its
+//! storage: when a hold ends, after a sign-in, after an account or an entry
+//! goes, and as the backend starts.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -45,7 +57,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use jush_backend_cloud::access::MachineAccess;
+use jush_backend_cloud::machine::CloudError;
 use jush_backend_database::control::ControlService;
+use jush_backend_database::devices::ManagedMachine;
 use jush_backend_page_sync::Part;
 use jush_plugin_host::Lost;
 use jush_provider_common::ProviderRuntime;
@@ -64,12 +78,14 @@ use jush_device_interface::{
     ProcessEnd, ProcessOutput, RmOptions, Signal, SpawnEnv, SpawnError, SpawnErrorKind,
     SpawnRequest, WhenExists, WriteOptions,
 };
+use jush_provider_common::credentials::{AccountMachineRef, LoginPlace};
 use jush_provider_subscription_cli::{
     AccountMachine, AccountWork, Cli, CliReleases, CliSite, CliStart, CliStarter, CliSystem, CliWork,
-    ConfigDir, IdleProcesses, Placed, Placement, ReleaseError, StartError, StartStage, StartSteps,
-    Tail, WorkLease, close_process,
+    ConfigDir, IdleProcesses, MachineTarget, Placed, Placement, ReleaseError, StartError, StartStage,
+    StartSteps, Tail, WorkLease, close_process,
 };
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, ProxyId, UserId};
+use jush_web_api_protocol::settings::SubscriptionMachines;
 use jush_runner_protocol::wire::DeviceDownload;
 use jush_shared_types::{DownloadProgress, StreamKind};
 use jush_web_api_protocol::providers::CliInstall;
@@ -176,18 +192,37 @@ impl CliTarget {
     }
 }
 
-/// The Subscriptions machine as every shard reaches it: through the shard of
-/// the instance's master, which holds it
-/// (`crates/backend-cloud/src/lib.rs`). It serves a sign-in and a usage
-/// probe from any thread.
+/// The machine an account's processes run on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MachineOf {
+    /// The Subscriptions machine, which the master's shard holds.
+    Shared,
+    /// A machine of the account's own, which its owner's shard holds.
+    Own { owner: UserId, device: DeviceId },
+}
+
+/// The machines subscription accounts run on, as every shard reaches them:
+/// the Subscriptions machine through the master's shard, and a machine of an
+/// account's own through its owner's (`crates/backend-cloud/src/lib.rs`). It
+/// serves a sign-in and a usage probe from any thread.
 #[derive(Clone)]
 pub struct SubscriptionsMachine {
     shards: Shards,
     control: ControlService,
     /// The master, read once: an instance's master never changes.
     master: Arc<tokio::sync::OnceCell<UserId>>,
-    /// The machine's idle processes, of every user's runtimes.
+    /// The Subscriptions machine's idle processes, of every user's runtimes.
     idle: Arc<IdleProcesses>,
+    /// The idle processes of each machine of an account's own, by its device.
+    own_idle: Arc<Mutex<HashMap<DeviceId, Arc<IdleProcesses>>>>,
+    /// The machines sign-ins made, each held until an account names it.
+    signing_in: Arc<Mutex<HashSet<DeviceId>>>,
+}
+
+/// Locks state the machines share across threads; a section only reads or
+/// replaces entries.
+fn locked<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl SubscriptionsMachine {
@@ -197,12 +232,139 @@ impl SubscriptionsMachine {
             control,
             master: Arc::default(),
             idle: Arc::default(),
+            own_idle: Arc::default(),
+            signing_in: Arc::default(),
         }
     }
 
-    /// The machine's idle processes, of every user's runtimes.
-    pub(crate) fn idle(&self) -> &Arc<IdleProcesses> {
-        &self.idle
+    /// The idle processes of `machine`, of every runtime whose processes
+    /// start there.
+    fn idle_of(&self, machine: &MachineOf) -> Arc<IdleProcesses> {
+        match machine {
+            MachineOf::Shared => self.idle.clone(),
+            MachineOf::Own { device, .. } => locked(&self.own_idle)
+                .entry(device.clone())
+                .or_default()
+                .clone(),
+        }
+    }
+
+    /// The idle processes of every machine.
+    fn every_idle(&self) -> Vec<Arc<IdleProcesses>> {
+        let own = locked(&self.own_idle);
+        std::iter::once(self.idle.clone())
+            .chain(own.values().cloned())
+            .collect()
+    }
+
+    /// Where the account `account` of `entry` runs its processes; none for
+    /// an account that no longer exists.
+    async fn place(&self, entry: &ProviderId, account: &str) -> Result<Option<MachineOf>, StartError> {
+        let id = CredentialId::try_from(account.to_owned()).map_err(|error| StartError(error.to_string()))?;
+        let place = self
+            .control
+            .account_place(entry.clone(), id)
+            .await
+            .map_err(|error| StartError(format!("The account's machine could not be read: {error}")))?;
+        Ok(place.map(|(owner, device)| match device {
+            Some(device) => MachineOf::Own { owner, device },
+            None => MachineOf::Shared,
+        }))
+    }
+
+    /// Where the account `account` of `entry` runs its processes; an
+    /// account that no longer exists runs none.
+    async fn place_of(&self, entry: &ProviderId, account: &str) -> Result<MachineOf, StartError> {
+        self.place(entry, account)
+            .await?
+            .ok_or_else(|| StartError("The account was removed".into()))
+    }
+
+    /// The machine a sign-in at `place` runs on: the Subscriptions machine
+    /// when the server shares it and the sign-in names no proxy, else a new
+    /// machine of the account's own, with the hold that keeps it until the
+    /// account names it.
+    async fn sign_in_machine(
+        &self,
+        place: LoginPlace,
+    ) -> Result<(MachineOf, Option<AccountMachineRef>), StartError> {
+        let machines = self
+            .control
+            .subscription_machines()
+            .await
+            .map_err(|error| StartError(format!("The server's settings could not be read: {error}")))?;
+        if machines == SubscriptionMachines::Shared && place.proxy.is_none() {
+            return Ok((MachineOf::Shared, None));
+        }
+        let invalid = |error: String| StartError(error);
+        let owner = UserId::try_from(place.owner).map_err(|error| invalid(error.to_string()))?;
+        let proxy = place
+            .proxy
+            .map(ProxyId::try_from)
+            .transpose()
+            .map_err(|error| invalid(error.to_string()))?;
+        let device = DeviceId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
+        // The machine is held before its record exists, so no removal of
+        // the machines nobody names takes it meanwhile.
+        locked(&self.signing_in).insert(device.clone());
+        let hold = Arc::new(SignInHold {
+            machines: self.clone(),
+            owner: owner.clone(),
+            device: device.clone(),
+        });
+        self.control
+            .create_account_machine(device.clone(), owner.clone(), proxy)
+            .await
+            .map_err(|error| StartError(format!("The account's machine could not be made: {error}")))?;
+        tracing::info!(event = "account_machine.created", device_id = %device, user = %owner, "a sign-in made a machine of the account's own");
+        let machine = AccountMachineRef {
+            id: device.as_str().to_owned(),
+            hold: Some(hold),
+        };
+        Ok((MachineOf::Own { owner, device }, Some(machine)))
+    }
+
+    /// Whether a sign-in holds the machine `device`.
+    fn signing_in(&self, device: &DeviceId) -> bool {
+        locked(&self.signing_in).contains(device)
+    }
+
+    /// Forgets what is kept of the removed machine `device`.
+    fn forget_machine(&self, device: &DeviceId) {
+        locked(&self.own_idle).remove(device);
+    }
+
+    /// Removes `owner`'s machines of accounts' own that no account names and
+    /// no sign-in holds, as a task of the owner's shard; nobody waits for it.
+    pub fn sweep(&self, owner: UserId) {
+        // Outside a runtime, as when the backend's last task ended, nothing
+        // is removed; the next start removes it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let shards = self.shards.clone();
+        runtime.spawn(async move {
+            // A shard that is closing removes nothing; the next start does.
+            let _ = shards
+                .of(&owner)
+                .call(|shard, _| async move { shard.sweep_account_machines().await })
+                .await;
+        });
+    }
+
+    /// Sweeps the machines of every user who has one that no account names,
+    /// as the backend starts.
+    pub async fn sweep_every_owner(&self) {
+        match self.control.owners_of_unnamed_account_machines().await {
+            Ok(owners) => {
+                for owner in owners {
+                    self.sweep(owner);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(event = "account_machine.sweep_failed", %error, "the account machines nobody names could not be read");
+            }
+        }
     }
 
     async fn master(&self) -> Result<UserId, StartError> {
@@ -218,21 +380,39 @@ impl SubscriptionsMachine {
             .cloned()
     }
 
-    /// Runs `work` on the master's shard, which holds the machine, and
-    /// answers its result. Dropping the answer cancels the token `work`
-    /// receives.
-    async fn on_machine<F, Fut, T>(&self, work: F) -> Result<T, StartError>
+    /// Runs `work` on the shard that holds `machine`, and answers its result.
+    /// Dropping the answer cancels the token `work` receives.
+    async fn on_machine<F, Fut, T>(&self, machine: &MachineOf, work: F) -> Result<T, StartError>
     where
         F: FnOnce(Rc<Shard>, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = T> + 'static,
         T: Send + 'static,
     {
-        let master = self.master().await?;
+        let holder = match machine {
+            MachineOf::Shared => self.master().await?,
+            MachineOf::Own { owner, .. } => owner.clone(),
+        };
         self.shards
-            .of(&master)
+            .of(&holder)
             .call(work)
             .await
             .map_err(|error| StartError(error.to_string()))
+    }
+}
+
+/// A sign-in's hold of the machine it made, which keeps the machine from
+/// being removed as one no account names. Dropping its last copy lets the
+/// machine go unless an account names it by then.
+struct SignInHold {
+    machines: SubscriptionsMachine,
+    owner: UserId,
+    device: DeviceId,
+}
+
+impl Drop for SignInHold {
+    fn drop(&mut self) {
+        locked(&self.machines.signing_in).remove(&self.device);
+        self.machines.sweep(self.owner.clone());
     }
 }
 
@@ -266,13 +446,23 @@ impl AccountMachine for SubscriptionsMachine {
         &self,
         cli: &'static Cli,
         entry: String,
+        target: MachineTarget,
         work: AccountWork,
     ) -> BoxFuture<'static, Result<(), StartError>> {
-        let machine = self.clone();
+        let machines = self.clone();
         Box::pin(async move {
             let entry = ProviderId::try_from(entry).map_err(|error| StartError(error.to_string()))?;
-            machine
-                .on_machine(move |shard, abandoned| async move {
+            let (machine, sign_in, routine) = match target {
+                MachineTarget::Account(account) => (machines.place_of(&entry, &account).await?, None, false),
+                MachineTarget::Routine(account) => (machines.place_of(&entry, &account).await?, None, true),
+                MachineTarget::SignIn(place) => {
+                    let (machine, sign_in) = machines.sign_in_machine(place).await?;
+                    (machine, sign_in, false)
+                }
+            };
+            let on = machine.clone();
+            machines
+                .on_machine(&machine, move |shard, abandoned| async move {
                     let control = &shard.services().control;
                     let context = match provider_context(control, shard.user(), &entry).await {
                         Ok(context) => context,
@@ -281,57 +471,96 @@ impl AccountMachine for SubscriptionsMachine {
                             return;
                         }
                     };
-                    let placement = MachinePlacement::placement(Rc::downgrade(&shard), context, cli);
+                    let placement =
+                        MachinePlacement::placement(Rc::downgrade(&shard), context, cli, entry, on, sign_in, routine);
                     work(placement, abandoned).await;
                 })
                 .await
         })
     }
 
-    fn remove_account(&self, account: String) -> BoxFuture<'static, Result<(), StartError>> {
-        let machine = self.clone();
+    fn remove_account(&self, entry: String, account: String) -> BoxFuture<'static, Result<(), StartError>> {
+        let machines = self.clone();
         Box::pin(async move {
-            machine
-                .on_machine(move |shard, _| async move {
+            let entry = ProviderId::try_from(entry).map_err(|error| StartError(error.to_string()))?;
+            // An account on a machine of its own stops its processes now, and
+            // its machine goes with its storage once no account names it.
+            if let Some(MachineOf::Own { owner, device }) = machines.place(&entry, &account).await? {
+                let machine = MachineOf::Own { owner, device: device.clone() };
+                return machines
+                    .on_machine(&machine, move |shard, _| async move {
+                        let gates = shard.subscription_cli().gates.clone();
+                        gates.retire(&device, &account).await;
+                    })
+                    .await;
+            }
+            let account = CredentialId::try_from(account).map_err(|error| StartError(error.to_string()))?;
+            let control = machines.control.clone();
+            let named_elsewhere = |control: ControlService, account: CredentialId, entry: ProviderId| async move {
+                control
+                    .credential_named_elsewhere(account, entry)
+                    .await
+                    .map_err(|error| StartError(format!("The account's records could not be read: {error}")))
+            };
+            // A directory another entry's account still names stays, and so
+            // do that account's processes: no machine is woken and no gate
+            // taken for it.
+            if named_elsewhere(control.clone(), account.clone(), entry.clone()).await? {
+                tracing::info!(event = "subscription_cli_account.directory_kept", account = %account, reason = "named_elsewhere", "a removed account's directory stays for another entry's account of the same id");
+                return Ok(());
+            }
+            machines
+                .on_machine(&MachineOf::Shared, move |shard, _| async move {
                     let access = shard
                         .cloud_shard()
                         .subscriptions_access()
                         .await
                         .map_err(|error| StartError(error.to_string()))?;
                     let gates = shard.subscription_cli().gates.clone();
-                    gates.remove(&access, &account).await
+                    // Read again under the account's gate, so that no other
+                    // entry's sign-in of the same account adopts the
+                    // directory between the reading and the deletion.
+                    let again = named_elsewhere(control, account.clone(), entry);
+                    gates.remove(&access, account.as_str(), again).await
                 })
                 .await?
+        })
+    }
+
+    fn takes_routine_work(&self, entry: String, account: String) -> BoxFuture<'static, Result<bool, StartError>> {
+        let machines = self.clone();
+        Box::pin(async move {
+            let entry = ProviderId::try_from(entry).map_err(|error| StartError(error.to_string()))?;
+            let machine = machines.place_of(&entry, &account).await?;
+            let MachineOf::Own { device, .. } = &machine else {
+                return Ok(true);
+            };
+            let device = device.clone();
+            machines
+                .on_machine(&machine, move |shard, _| async move {
+                    shard.cloud_shard().account_machine_runs(&device)
+                })
+                .await
         })
     }
 }
 
 /// The placement of a provider's process for a user's conversation or
-/// entry: every start crosses once to the master's shard, which starts the
-/// process on the Subscriptions machine and relays it back as `Send` pipe
-/// ends.
+/// entry: every start reads where its account runs and crosses once to the
+/// shard that holds that machine, which starts the process there and relays
+/// it back as `Send` pipe ends.
 pub(crate) struct CrossPlacement {
     shard: Weak<Shard>,
     work: ProcessWork,
     cli: &'static Cli,
-    machine: SubscriptionsMachine,
+    machines: SubscriptionsMachine,
+    entry: ProviderId,
+    /// The machine of the account the last start was for, which the work's
+    /// lease and the idle processes are of.
+    machine: RefCell<MachineOf>,
 }
 
 impl CrossPlacement {
-    /// The placement a process of `cli` for `work` starts with.
-    fn placement(shard: Weak<Shard>, work: ProcessWork, cli: &'static Cli) -> Rc<dyn Placement> {
-        // A shard that is gone starts nothing.
-        match shard.upgrade().and_then(|shard| shard.subscriptions_machine()) {
-            Some(machine) => Rc::new(Self {
-                shard,
-                work,
-                cli,
-                machine,
-            }),
-            None => Rc::new(Unplaced),
-        }
-    }
-
     /// A session's runtime of `entry`'s provider for `account`, whose CLI
     /// processes of `work` start through the placement: a provider of its own,
     /// which its family builds the runtime of
@@ -346,8 +575,32 @@ impl CrossPlacement {
         let cli = registry
             .cli(entry)
             .ok_or_else(|| format!("The provider family {} runs no process Jush places", entry.family))?;
+        // A shard that is gone starts nothing.
+        let machines = shard.upgrade().and_then(|shard| shard.subscriptions_machine());
+        let placement: Rc<dyn Placement> = match machines {
+            Some(machines) => {
+                // A provider built without an account starts its processes
+                // on the Subscriptions machine.
+                let machine = match account {
+                    Some(account) => machines
+                        .place_of(&entry.id, account.as_str())
+                        .await
+                        .map_err(|error| error.0)?,
+                    None => MachineOf::Shared,
+                };
+                Rc::new(Self {
+                    shard,
+                    work,
+                    cli,
+                    machines,
+                    entry: entry.id.clone(),
+                    machine: RefCell::new(machine),
+                })
+            }
+            None => Rc::new(Unplaced),
+        };
         registry
-            .process_runtime(entry, account, Self::placement(shard, work, cli))
+            .process_runtime(entry, account, placement)
             .await
             .map_err(|error| error.to_string())
     }
@@ -379,10 +632,22 @@ impl Placement for CrossPlacement {
                 .ok_or_else(|| StartError("The backend is shutting down".into()))?;
             let context = self.context(&shard).await?;
             drop(shard);
+            // Where the account runs is read at every start, so a process
+            // never starts on a machine the account moved from.
+            let machine = match &work {
+                CliWork::Account { account, .. } => {
+                    let machine = self.machines.place_of(&self.entry, account).await?;
+                    self.machine.replace(machine.clone());
+                    machine
+                }
+                CliWork::Login => self.machine.borrow().clone(),
+            };
             let (staged, mut reached) = mpsc::unbounded_channel();
             let cli = self.cli;
-            let started = self.machine.on_machine(move |shard, abandoned| async move {
-                let placement = MachinePlacement::new(Rc::downgrade(&shard), context, cli);
+            let entry = self.entry.clone();
+            let on = machine.clone();
+            let started = self.machines.on_machine(&machine, move |shard, abandoned| async move {
+                let placement = MachinePlacement::new(Rc::downgrade(&shard), context, cli, entry, on, None);
                 let stages = move |stage| {
                     // A start nobody waits for reports to nobody.
                     let _ = staged.send(stage);
@@ -409,12 +674,14 @@ impl Placement for CrossPlacement {
 
     fn work(&self) -> WorkLease {
         let (held, released) = oneshot::channel::<()>();
-        let machine = self.machine.clone();
+        let machines = self.machines.clone();
+        let machine = self.machine.borrow().clone();
         if let Some(shard) = self.shard.upgrade() {
             shard.tasks().spawn_local(async move {
-                let held = machine
-                    .on_machine(move |shard, _| async move {
-                        let lease = MachinePlacement::lease(&shard);
+                let on = machine.clone();
+                let held = machines
+                    .on_machine(&machine, move |shard, _| async move {
+                        let lease = MachinePlacement::lease(&shard, &on, false);
                         // The lease is held until the user's side lets go.
                         shard.tasks().spawn_local(async move {
                             let _lease = lease;
@@ -423,7 +690,7 @@ impl Placement for CrossPlacement {
                     })
                     .await;
                 if let Err(error) = held {
-                    tracing::warn!(event = "subscriptions_machine.hold_failed", step = "work", %error, "the Subscriptions machine was not held for work");
+                    tracing::warn!(event = "subscriptions_machine.hold_failed", step = "work", %error, "an account's machine was not held for work");
                 }
             });
         }
@@ -431,7 +698,7 @@ impl Placement for CrossPlacement {
     }
 
     fn idle(&self) -> Arc<IdleProcesses> {
-        self.machine.idle.clone()
+        self.machines.idle_of(&self.machine.borrow())
     }
 }
 
@@ -808,8 +1075,10 @@ impl RelayEnds {
 /// 1. The change stops new starts of the account, which wait.
 /// 2. It closes every process holding the gate and waits for them.
 /// 3. Only then does it change the account's directory.
+///
+/// An account's gate is of the machine its directory is on.
 #[derive(Default)]
-pub(crate) struct AccountGates(RefCell<HashMap<String, Rc<AccountGate>>>);
+pub(crate) struct AccountGates(RefCell<HashMap<(DeviceId, String), Rc<AccountGate>>>);
 
 /// One account's gate.
 #[derive(Default)]
@@ -835,18 +1104,40 @@ struct AccountHold {
 }
 
 impl AccountGates {
-    fn gate(&self, account: &str) -> Rc<AccountGate> {
+    fn gate(&self, machine: &DeviceId, account: &str) -> Rc<AccountGate> {
         self.0
             .borrow_mut()
-            .entry(account.to_owned())
+            .entry((machine.clone(), account.to_owned()))
             .or_default()
             .clone()
     }
 
-    /// Holds `account`'s gate for a process, once no change of it is under
-    /// way or waiting; a start that waited for the account's removal fails.
-    async fn hold(&self, account: &str) -> Result<AccountHold, StartError> {
-        let gate = self.gate(account);
+    /// Whether `account` on `machine` has a gate: the shard started a
+    /// process of it or changed it since the backend started.
+    fn has(&self, machine: &DeviceId, account: &str) -> bool {
+        self.0.borrow().contains_key(&(machine.clone(), account.to_owned()))
+    }
+
+    /// A gate made only for cleanup must let the next connection retry a
+    /// failed deletion. A start or adoption waiting for it holds a copy.
+    fn forget_cleanup_gate(&self, machine: &DeviceId, account: &str) {
+        let key = (machine.clone(), account.to_owned());
+        let mut gates = self.0.borrow_mut();
+        if gates.get(&key).is_some_and(|gate| Rc::strong_count(gate) == 1) {
+            gates.remove(&key);
+        }
+    }
+
+    /// Drops the gates of the removed machine `machine`.
+    fn forget_machine(&self, machine: &DeviceId) {
+        self.0.borrow_mut().retain(|(of, _), _| of != machine);
+    }
+
+    /// Holds `account`'s gate on `machine` for a process, once no change of
+    /// it is under way or waiting; a start that waited for the account's
+    /// removal fails.
+    async fn hold(&self, machine: &DeviceId, account: &str) -> Result<AccountHold, StartError> {
+        let gate = self.gate(machine, account);
         let shared = match gate.lock.clone().try_read_owned() {
             Ok(shared) => shared,
             Err(_) => {
@@ -877,8 +1168,12 @@ impl AccountGates {
     /// moment this is called, the account's processes are closed, SIGTERM
     /// first, and the gate is held once every one ended and its directory
     /// went. Dropping the future before that gives the change up.
-    async fn whole(&self, account: &str) -> (Rc<AccountGate>, tokio::sync::OwnedRwLockWriteGuard<()>) {
-        let gate = self.gate(account);
+    async fn whole(
+        &self,
+        machine: &DeviceId,
+        account: &str,
+    ) -> (Rc<AccountGate>, tokio::sync::OwnedRwLockWriteGuard<()>) {
+        let gate = self.gate(machine, account);
         let whole = gate.lock.clone().write_owned();
         tokio::pin!(whole);
         // The first poll queues the change, and a later one finds it
@@ -895,9 +1190,18 @@ impl AccountGates {
     /// machine `access` reaches, once no process of it runs or starts;
     /// the starts that waited then fail. A deletion that fails leaves the
     /// account as it was.
-    async fn remove(&self, access: &MachineAccess, account: &str) -> Result<(), StartError> {
+    async fn remove(
+        &self,
+        access: &MachineAccess,
+        account: &str,
+        named_elsewhere: impl Future<Output = Result<bool, StartError>>,
+    ) -> Result<(), StartError> {
         let directory = account_dir(&format!("{}/accounts", access.home), account)?;
-        let (gate, _whole) = self.whole(account).await;
+        let (gate, _whole) = self.whole(&access.device.id, account).await;
+        if named_elsewhere.await? {
+            tracing::info!(event = "subscription_cli_account.directory_kept", account, reason = "named_elsewhere", "a removed account's directory stays for another entry's account of the same id");
+            return Ok(());
+        }
         let options = RmOptions {
             recursive: true,
             force: true,
@@ -908,11 +1212,19 @@ impl AccountGates {
         gate.removed.set(true);
         Ok(())
     }
+
+    /// Stops the processes of the removed account `account` on its own
+    /// machine `machine`, which goes whole once no account names it; the
+    /// starts that waited then fail.
+    async fn retire(&self, machine: &DeviceId, account: &str) {
+        let (gate, _whole) = self.whole(machine, account).await;
+        gate.removed.set(true);
+    }
 }
 
-/// The Subscriptions machine as the master's shard starts a process on it, for a
-/// user's start that crossed there or for a sign-in or a usage probe that runs
-/// there.
+/// An account's machine as the shard that holds it starts a process on it, for
+/// a user's start that crossed there or for a sign-in or a usage probe that
+/// runs there.
 ///
 /// Each start:
 ///
@@ -931,25 +1243,85 @@ pub(crate) struct MachinePlacement {
     context: CommandContext,
     /// The CLI whose processes it starts.
     cli: &'static Cli,
+    /// The entry whose accounts' processes it starts.
+    entry: ProviderId,
+    /// The machine it starts them on, which the shard holds.
+    machine: MachineOf,
+    /// The machine of the account's own a sign-in made, with its hold.
+    sign_in: Option<AccountMachineRef>,
+    /// Routine work, which a machine of the account's own takes only while
+    /// it runs.
+    routine: bool,
 }
 
 impl MachinePlacement {
-    pub(crate) fn new(shard: Weak<Shard>, context: CommandContext, cli: &'static Cli) -> Self {
-        Self { shard, context, cli }
+    pub(crate) fn new(
+        shard: Weak<Shard>,
+        context: CommandContext,
+        cli: &'static Cli,
+        entry: ProviderId,
+        machine: MachineOf,
+        sign_in: Option<AccountMachineRef>,
+    ) -> Self {
+        Self {
+            shard,
+            context,
+            cli,
+            entry,
+            machine,
+            sign_in,
+            routine: false,
+        }
     }
 
-    pub(crate) fn placement(shard: Weak<Shard>, context: CommandContext, cli: &'static Cli) -> Rc<dyn Placement> {
-        Rc::new(Self::new(shard, context, cli))
+    pub(crate) fn placement(
+        shard: Weak<Shard>,
+        context: CommandContext,
+        cli: &'static Cli,
+        entry: ProviderId,
+        machine: MachineOf,
+        sign_in: Option<AccountMachineRef>,
+        routine: bool,
+    ) -> Rc<dyn Placement> {
+        Rc::new(Self {
+            routine,
+            ..Self::new(shard, context, cli, entry, machine, sign_in)
+        })
     }
 
-    /// A hold of the machine for work starting now, which wakes it when it
-    /// is stopped, taken on the master's shard.
-    fn lease(shard: &Rc<Shard>) -> WorkLease {
+    /// `machine`, admitted by the shard that holds it and woken when it is
+    /// stopped; for `routine` work, a machine of the account's own only while
+    /// it runs, checked and held in one step, so that no stop between them
+    /// lets the work start it again.
+    async fn access(shard: &Shard, machine: &MachineOf, routine: bool) -> Result<MachineAccess, StartError> {
+        let admitted = match machine {
+            MachineOf::Shared => shard.cloud_shard().subscriptions_access().await,
+            MachineOf::Own { device, .. } if routine => {
+                return shard
+                    .cloud_shard()
+                    .running_account_access(device)
+                    .ok_or_else(|| StartError("The account's machine is stopped".into()));
+            }
+            MachineOf::Own { device, .. } => shard.cloud_shard().account_access(device).await,
+        };
+        admitted.map_err(|error| match (machine, error) {
+            // A full capacity stops no other account's machine.
+            (MachineOf::Own { .. }, CloudError::Capacity) => StartError(
+                "The server runs as many account machines as it may at once. Try again when one stops.".into(),
+            ),
+            (_, error) => StartError(error.to_string()),
+        })
+    }
+
+    /// A hold of `machine` for work starting now, which wakes it when it is
+    /// stopped unless the work is `routine`, taken on the shard that holds it.
+    fn lease(shard: &Rc<Shard>, machine: &MachineOf, routine: bool) -> WorkLease {
         let (held, mut released) = oneshot::channel::<()>();
         let holder = shard.clone();
+        let machine = machine.clone();
         shard.tasks().spawn_local(async move {
             let admitted = tokio::select! {
-                admitted = holder.cloud_shard().subscriptions_access() => admitted,
+                admitted = Self::access(&holder, &machine, routine) => admitted,
                 _ = &mut released => return,
             };
             match admitted {
@@ -959,7 +1331,7 @@ impl MachinePlacement {
                     let _ = released.await;
                 }
                 Err(error) => {
-                    tracing::warn!(event = "subscriptions_machine.hold_failed", step = "access", %error, "the Subscriptions machine could not be held for work")
+                    tracing::warn!(event = "subscriptions_machine.hold_failed", step = "access", %error, "an account's machine could not be held for work")
                 }
             }
         });
@@ -993,11 +1365,7 @@ impl MachinePlacement {
                 *into = now - step;
                 step = now;
             };
-            let access = shard
-                .cloud_shard()
-                .subscriptions_access()
-                .await
-                .map_err(|error| StartError(error.to_string()))?;
+            let access = Self::access(&shard, &self.machine, self.routine).await?;
             lap(&mut steps.admit);
             let executable = shard
                 .cli_executable_at(&access, &self.context, self.cli, stages)
@@ -1026,7 +1394,16 @@ impl MachinePlacement {
                     // first; this start then finds its directory as the
                     // change left it.
                     let gates = shard.subscription_cli().gates.clone();
-                    let hold = gates.hold(&account).await?;
+                    let hold = gates.hold(&access.device.id, &account).await?;
+                    // A sign-in may have moved the account to another machine
+                    // while this start waited: it fails rather than run the
+                    // account where it no longer is.
+                    let machines = shard
+                        .subscriptions_machine()
+                        .ok_or_else(|| StartError("The backend is shutting down".into()))?;
+                    if machines.place(&self.entry, &account).await? != Some(self.machine.clone()) {
+                        return Err(StartError("The account moved to another machine. Try again.".into()));
+                    }
                     fs.mkdir(&account_dir, MkdirOptions { recursive: true })
                         .await
                         .map_err(|error| made("account's directory", error))?;
@@ -1046,6 +1423,7 @@ impl MachinePlacement {
                     let dir = MachineDir::new(
                         &self.shard,
                         &access.remote,
+                        &access.device.id,
                         self.context.clone(),
                         path,
                         None,
@@ -1063,6 +1441,7 @@ impl MachinePlacement {
                     let dir = MachineDir::new(
                         &self.shard,
                         &access.remote,
+                        &access.device.id,
                         self.context.clone(),
                         path.clone(),
                         Some(accounts),
@@ -1073,13 +1452,13 @@ impl MachinePlacement {
             lap(&mut steps.directories);
             let system = shard.cli_system(&access, &run_dir).await.map_err(|error| {
                 StartError(format!(
-                    "The Subscriptions machine could not be asked what it tells {cli} of itself: {error}"
+                    "{cli}'s machine could not be asked what it tells {cli} of itself: {error}"
                 ))
             })?;
             lap(&mut steps.system);
             // The machine keeps as many idle processes as its memory holds.
-            if let (Some(machine), Some(link)) = (shard.subscriptions_machine(), shard.devices().link(&access.device.id)) {
-                machine.idle().hold_memory(link.memory());
+            if let (Some(machines), Some(link)) = (shard.subscriptions_machine(), shard.devices().link(&access.device.id)) {
+                machines.idle_of(&self.machine).hold_memory(link.memory());
             }
             let site = CliSite {
                 executable,
@@ -1198,7 +1577,7 @@ impl Placement for MachinePlacement {
 
     fn work(&self) -> WorkLease {
         match self.shard.upgrade() {
-            Some(shard) => Self::lease(&shard),
+            Some(shard) => Self::lease(&shard, &self.machine, self.routine),
             None => WorkLease::new(()),
         }
     }
@@ -1206,6 +1585,10 @@ impl Placement for MachinePlacement {
     fn idle(&self) -> Arc<IdleProcesses> {
         // A sign-in or a probe is never kept, nor prepared ahead.
         Arc::default()
+    }
+
+    fn sign_in_machine(&self) -> Option<AccountMachineRef> {
+        self.sign_in.clone()
     }
 }
 
@@ -1282,13 +1665,15 @@ async fn hand_over(
     written
 }
 
-/// What a process made of its own on the Subscriptions machine: an account's
+/// What a process made of its own on an account's machine: an account's
 /// process, its directory under the account's, removed once the process
 /// ended; a sign-in, its new directory, removed the same way unless it
 /// becomes an account's.
 struct MachineDir {
     shard: Weak<Shard>,
     device: RemoteDevice,
+    /// The machine's device, whose account gates a sign-in's adoption takes.
+    machine: DeviceId,
     context: CommandContext,
     path: String,
     /// For a sign-in, the directory of accounts its directory joins when
@@ -1303,6 +1688,7 @@ impl MachineDir {
     fn new(
         shard: &Weak<Shard>,
         device: &RemoteDevice,
+        machine: &DeviceId,
         context: CommandContext,
         path: String,
         accounts: Option<String>,
@@ -1310,6 +1696,7 @@ impl MachineDir {
         Self {
             shard: shard.clone(),
             device: device.clone(),
+            machine: machine.clone(),
             context,
             path,
             accounts,
@@ -1493,7 +1880,7 @@ impl ConfigDir for MachineDir {
             };
             // Waiting here for the account's processes gives up with the
             // adoption, and the sign-in's directory then goes.
-            let (gate, whole) = gates.whole(account).await;
+            let (gate, whole) = gates.whole(&self.machine, account).await;
             let Some(shard) = self.shard.upgrade() else {
                 return Err(shutting_down());
             };
@@ -1552,20 +1939,21 @@ impl Drop for MachineDir {
 /// It keeps:
 ///
 /// - the versions of each CLI each machine has;
-/// - the versions being installed beside the one in use, of each CLI;
-/// - on the master's shard, what it keeps of the Subscriptions machine: the run
-///   directory's real path there and the gates of the accounts whose processes
-///   it starts.
+/// - the versions being installed beside the one in use, of each CLI on each
+///   machine;
+/// - what it keeps of the accounts' machines it holds: each run directory's
+///   real path there and the gates of the accounts whose processes it starts.
 #[derive(Default)]
 pub(crate) struct SubscriptionCli {
     versions: RefCell<HashMap<VersionsKey, KeptVersions>>,
-    upgrading: RefCell<HashSet<(&'static str, String)>>,
-    /// The accounts whose processes the master's shard starts, each with
-    /// its gate.
+    upgrading: RefCell<HashSet<(DeviceId, &'static str, String)>>,
+    /// The accounts whose processes the shard starts, each with its gate.
     gates: Rc<AccountGates>,
-    /// The run directory with its links resolved, and the runner
+    /// Each machine's run directory with its links resolved, and the runner
     /// connection it was resolved over: a new connection resolves it again.
-    run_dir: RefCell<Option<(WeakLink, String)>>,
+    run_dir: RefCell<HashMap<DeviceId, (WeakLink, String)>>,
+    /// One removal of the machines nobody names at a time.
+    sweeping: jush_shared_gates::SerialGate,
 }
 
 /// The versions a machine has of a CLI, newest install first, as one answer
@@ -1645,6 +2033,13 @@ impl SubscriptionCli {
     fn forget_versions(&self, device: &DeviceId) {
         self.versions.borrow_mut().retain(|(kept, _), _| kept != device);
     }
+
+    /// Forgets what is kept of the removed machine `device`.
+    fn forget_machine(&self, device: &DeviceId) {
+        self.forget_versions(device);
+        self.run_dir.borrow_mut().remove(device);
+        self.gates.forget_machine(device);
+    }
 }
 
 impl Shard {
@@ -1667,7 +2062,7 @@ impl Shard {
             .subscription_cli()
             .run_dir
             .borrow()
-            .as_ref()
+            .get(&access.device.id)
             .filter(|(over, _)| over.is(&link))
             .map(|(_, path)| path.clone());
         let working_directory = match kept {
@@ -1679,7 +2074,17 @@ impl Shard {
                     .realpath(run_dir)
                     .await
                     .map_err(|error| error.to_string())?;
-                *self.subscription_cli().run_dir.borrow_mut() = Some((link.downgrade(), path.clone()));
+                self.subscription_cli()
+                    .run_dir
+                    .borrow_mut()
+                    .insert(access.device.id.clone(), (link.downgrade(), path.clone()));
+                // A machine that connected anew is cleaned of what earlier
+                // runs of the backend left.
+                if access.device.machine == Some(ManagedMachine::Subscriptions) {
+                    let accounts = format!("{}/accounts", access.home);
+                    let cleaning = self.this().clean_shared_accounts(access.device.id.clone(), access.remote.clone(), accounts);
+                    self.tasks().spawn_local(cleaning);
+                }
                 path
             }
         };
@@ -1871,7 +2276,7 @@ impl Shard {
     /// next start notices the newer one again. Its device admits each operation
     /// without waking the machine, and shutdown cancels it.
     fn upgrade_cli(&self, target: CliTarget, release: Release) {
-        let upgrade = (target.cli.name, release.version.clone());
+        let upgrade = (target.device.clone(), target.cli.name, release.version.clone());
         if !self.subscription_cli().upgrading.borrow_mut().insert(upgrade.clone()) {
             return;
         }
@@ -1882,7 +2287,7 @@ impl Shard {
                 () = shard.closed() => None,
             };
             if let Some(Err(error)) = upgraded {
-                tracing::warn!(event = "subscription_cli.update_failed", user = %shard.user(), cli = target.cli.name, %error, "a CLI on the Subscriptions machine was not updated");
+                tracing::warn!(event = "subscription_cli.update_failed", user = %shard.user(), device_id = %target.device, cli = target.cli.name, %error, "a CLI on an account's machine was not updated");
             }
             shard.subscription_cli().upgrading.borrow_mut().remove(&upgrade);
         });
@@ -1913,8 +2318,10 @@ impl Shard {
                         Ok(Some(stored)) => stored.active().map(|account| account.as_str().to_owned()),
                         Ok(None) | Err(_) => None,
                     };
-                    if let Some(machine) = self.subscriptions_machine() {
-                        machine.idle().close_prepared_of(entry.as_str(), active.as_deref());
+                    if let Some(machines) = self.subscriptions_machine() {
+                        for idle in machines.every_idle() {
+                            idle.close_prepared_of(entry.as_str(), active.as_deref());
+                        }
                     }
                     self.agent().prepare_open(Some(entry.as_str()));
                 }
@@ -1926,8 +2333,10 @@ impl Shard {
                         outcome = "prepared_processes_closed",
                         "account changes were missed"
                     );
-                    if let Some(machine) = self.subscriptions_machine() {
-                        machine.idle().close_prepared();
+                    if let Some(machines) = self.subscriptions_machine() {
+                        for idle in machines.every_idle() {
+                            idle.close_prepared();
+                        }
                     }
                     self.agent().prepare_open(None);
                 }
@@ -1959,24 +2368,34 @@ impl Shard {
         });
     }
 
-    /// Installs `cli` on the Subscriptions machine, on the master's shard,
-    /// which holds it.
+    /// Installs `cli` where the entry's active account runs, the Subscriptions
+    /// machine for an entry with none, on the shard that holds the machine.
     async fn install_cli_now(&self, entry: &ProviderId, cli: &'static Cli) -> Result<String, String> {
-        let machine = self
+        let machines = self
             .subscriptions_machine()
             .ok_or("The Subscriptions machine is not available")?;
         let context = provider_context(&self.services().control, self.user(), entry)
             .await
             .map_err(|error| format!("The command context could not be read: {error}"))?;
+        let active = self
+            .services()
+            .vault
+            .entry(entry.clone())
+            .await
+            .map_err(|error| format!("The provider could not be read: {error}"))?
+            .and_then(|stored| stored.active().map(|account| account.as_str().to_owned()));
+        let machine = match active {
+            Some(account) => machines.place_of(entry, &account).await.map_err(|error| error.0)?,
+            None => MachineOf::Shared,
+        };
         let user = self.user().clone();
         let entry = entry.clone();
-        machine
-            .on_machine(move |shard, _| async move {
-                let access = shard
-                    .cloud_shard()
-                    .subscriptions_access()
+        let on = machine.clone();
+        machines
+            .on_machine(&machine, move |shard, _| async move {
+                let access = MachinePlacement::access(&shard, &on, false)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.0)?;
                 let services = shard.services();
                 let download = |stage| {
                     if let StartStage::Download(progress) = stage
@@ -1989,6 +2408,97 @@ impl Shard {
             })
             .await
             .map_err(|error| error.0)?
+    }
+
+    /// Deletes the directories in `accounts` on the Subscriptions machine
+    /// `machine` of accounts that no longer run there: a removal that raced
+    /// another entry's, or an account a sign-in moved to a machine of its
+    /// own. An account the shard started or changed since the backend started
+    /// keeps its directory, since one adopted a moment ago may not be recorded
+    /// yet; the next start of the backend cleans it.
+    async fn clean_shared_accounts(self: Rc<Self>, machine: DeviceId, remote: RemoteDevice, accounts: String) {
+        let fs = remote.fs();
+        let listed = match fs.read_dir(&accounts).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %machine, %error, "the Subscriptions machine's account directories could not be listed");
+                return;
+            }
+        };
+        let recorded = match self.services().control.shared_account_ids().await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %machine, %error, "the accounts on the Subscriptions machine could not be read");
+                return;
+            }
+        };
+        let gates = self.subscription_cli().gates.clone();
+        let options = RmOptions {
+            recursive: true,
+            force: true,
+        };
+        for listed in listed {
+            let account = listed.name;
+            if recorded.contains(&account) || gates.has(&machine, &account) {
+                continue;
+            }
+            // A sign-in's directory, or a name no account has, is not an
+            // account's.
+            let Ok(directory) = account_dir(&accounts, &account) else {
+                continue;
+            };
+            // Take the gate in the same step that found none. A sign-in
+            // adopting this id must wait until the runner finishes deleting
+            // the old directory before it puts the new one in its place.
+            let (_, _whole) = gates.whole(&machine, &account).await;
+            match fs.rm(&directory, options).await {
+                Ok(()) => tracing::info!(event = "subscription_cli_account.directory_cleaned", device_id = %machine, account, "an account directory no account names was deleted from the Subscriptions machine"),
+                Err(error) => tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %machine, account, %error, "an account directory no account names was not deleted"),
+            }
+            gates.forget_cleanup_gate(&machine, &account);
+        }
+    }
+
+    /// Removes the user's machines of accounts' own that no account names and
+    /// no sign-in holds, with their storage; one removal at a time.
+    pub(crate) async fn sweep_account_machines(&self) {
+        let Some(machines) = self.subscriptions_machine() else {
+            return;
+        };
+        let sweeping = self.subscription_cli().sweeping.clone();
+        let _one = sweeping.acquire().await;
+        let control = &self.services().control;
+        let unnamed = match control.unnamed_account_machines(self.user().clone()).await {
+            Ok(unnamed) => unnamed,
+            Err(error) => {
+                tracing::warn!(event = "account_machine.sweep_failed", user = %self.user(), %error, "the account machines nobody names could not be read");
+                return;
+            }
+        };
+        for device in unnamed {
+            if machines.signing_in(&device) {
+                continue;
+            }
+            // A sign-in lets its machine go only once its account is
+            // recorded, so one that ended since the list was read shows here.
+            match control.machine_named(device.clone()).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => {
+                    tracing::warn!(event = "account_machine.sweep_failed", device_id = %device, %error, "whether an account names the machine could not be read");
+                    continue;
+                }
+            }
+            match self.cloud_shard().remove_account_machine(&device).await {
+                Ok(()) => {
+                    machines.forget_machine(&device);
+                    self.subscription_cli().forget_machine(&device);
+                }
+                Err(error) => {
+                    tracing::warn!(event = "account_machine.remove_failed", device_id = %device, %error, "a machine no account names was not removed; the next sweep tries again");
+                }
+            }
+        }
     }
 }
 

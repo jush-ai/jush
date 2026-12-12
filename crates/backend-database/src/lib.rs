@@ -131,6 +131,7 @@ mod plugin_store;
 pub mod plugin_values;
 pub mod port_forwards;
 pub mod providers;
+pub mod proxies;
 pub mod push;
 mod records;
 pub mod references;

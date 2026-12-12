@@ -4,7 +4,8 @@ import { defineStore } from 'pinia'
 import { useSession } from '../auth/session'
 import { fileExtensionSchema } from '@jush-ai/protocol'
 import { SerialQueue, isAbortError } from '@jush-ai/utils'
-import { errorMessage, reportError, shownError, type ShownError } from '@jush-ai/web-ui/infra/errors'
+import { errorCode, errorMessage, reportError, shownError, type ShownError } from '@jush-ai/web-ui/infra/errors'
+import { showToast } from '@jush-ai/web-ui/infra/toast'
 import type { ProviderLoginPhase } from '@jush-ai/web-ui/settings/types'
 import type { HeadlineText } from '@jush-ai/web-ui/ui/ui-text'
 import { providerLogo } from '@jush-ai/web-ui/settings/vendor-logos'
@@ -31,6 +32,7 @@ import {
   modelSearchResultsSchema,
   newShareKeySchema,
   providerAnswerSchema,
+  proxyChoicesSchema,
   shareKeysSchema,
   providerCliSchema,
   testResultSchema,
@@ -47,9 +49,12 @@ import {
   type LoginMethod,
   type LoginState,
   type LoginCode,
+  type ProxyChoice,
   type QuotaRequest,
+  type SetAccountThrough,
   type SubscriptionLogin,
   type TestRequest,
+  type Through,
 } from '../api/generated/web-api'
 import { useResources } from '../state/resources'
 import { usePreferences } from '../state/preferences'
@@ -163,6 +168,8 @@ export const useProviderSettings = defineStore('provider-settings', () => {
             return { site: 'providers.removeAccountFailed', title: t('providers.removeAccountFailed') }
           case 'test':
             return { site: 'providers.testAccountFailed', title: t('providers.testAccountFailed') }
+          case 'through':
+            return { site: 'providers.throughFailed', title: t('providers.throughFailed') }
         }
     }
   }
@@ -831,6 +838,69 @@ export const useProviderSettings = defineStore('provider-settings', () => {
   }
 
   /**
+   * The server's complete proxies, which an account on the server's machines
+   * may connect through, as last read; undefined before. Nothing announces a
+   * change of them, so the page reads them when it opens and as a sign-in
+   * asks.
+   */
+  const proxyChoices = ref<ProxyChoice[] | undefined>(undefined)
+
+  async function readProxyChoices(): Promise<ProxyChoice[]> {
+    const read = await readResponse(await apiRequest('/proxies/choices'), proxyChoicesSchema)
+    proxyChoices.value = read.proxies
+    return read.proxies
+  }
+
+  function loadProxyChoices(): void {
+    readProxyChoices().catch((error: unknown) => report('providers.proxyChoicesFailed', t('providers.proxyChoicesFailed'), error))
+  }
+
+  /**
+   * Changes what an account on a machine of its own connects through, after
+   * the provider's earlier writes: the account shows it as it is sent, and a
+   * refusal puts it back with a toast. Its machine stops, and starts with the
+   * choice at its next request.
+   */
+  function setAccountThrough(provider: SettingsProviderEntry, accountId: string, through: Through): Promise<void> {
+    return perform(provider.id, { kind: 'account', accountId, action: 'through' }, async (signal) => {
+      const shown = product.change('providers', (state) => ({
+        ...state,
+        providers: known(state.providers, 'providers').map((entry) =>
+          entry.id === provider.id && entry.details.type === 'read'
+            ? {
+                ...entry,
+                details: {
+                  ...entry.details,
+                  accounts: entry.details.accounts.map((account) =>
+                    account.id === accountId && account.place ? { ...account, place: { ...account.place, through } } : account,
+                  ),
+                },
+              }
+            : entry,
+        ),
+      }))
+      try {
+        shown.send()
+        await apiRequest(
+          `/providers/${encodeURIComponent(provider.id)}/accounts/${encodeURIComponent(accountId)}/through`,
+          { method: 'PUT', signal, ...jsonBody({ through } satisfies SetAccountThrough) },
+        )
+        shown.land()
+      } catch (error) {
+        // A choice saved while the machine didn't stop is saved, and a toast
+        // says what didn't stop.
+        if (errorCode(error) === 'machine_not_stopped') {
+          shown.land()
+          showToast({ title: t('providers.throughSaved'), message: () => errorMessage(error), tone: 'neutral' })
+          return
+        }
+        shown.drop()
+        throw error
+      }
+    })
+  }
+
+  /**
    * The sign-in the dialog shows
    * (`crates/backend-providers/src/vault/logins.rs`): one this page started,
    * whose `id` is null until the start answers, the one a busy start named, or a
@@ -845,8 +915,12 @@ export const useProviderSettings = defineStore('provider-settings', () => {
    * - `seen` is whether the channel has listed it.
    * - `done` is the account it added, as listed when the page learned it
    *   completed.
+   * - `through` is what the account connects through, as the user chose it
+   *   or the account had it; null when nothing was chosen.
+   * - `choosing` is the proxies the dialog offers while it asks what the
+   *   account connects through, before the sign-in starts.
    */
-  const opened = ref<{
+  type Opened = {
     provider: ProductProvider
     id: string | null
     method: LoginMethod
@@ -854,7 +928,15 @@ export const useProviderSettings = defineStore('provider-settings', () => {
     pasted: 'sending' | number | null
     seen: boolean
     done: { account: string; active: boolean } | null
-  } | null>(null)
+    through: Through | null
+    choosing: ProxyChoice[] | null
+  }
+  const opened = ref<Opened | null>(null)
+
+  /** A sign-in into `provider` the way `method` says, through `through`, not started yet. */
+  function unstarted(provider: ProductProvider, method: LoginMethod, through: Through | null): Opened {
+    return { provider, id: null, method, failure: null, pasted: null, seen: false, done: null, through, choosing: null }
+  }
   /** The sign-ins this page closed, which it never opens again on its own. */
   const dismissed = ref<string[]>([])
   /** The starts on their way: the sign-in one makes is this page's, and not opened as another's. */
@@ -886,7 +968,7 @@ export const useProviderSettings = defineStore('provider-settings', () => {
   })
   watch([running, () => opened.value === null, starts], () => {
     if (opened.value === null && starts.value === 0 && running.value) {
-      opened.value = { ...running.value, failure: null, pasted: null, seen: true, done: null }
+      opened.value = { ...running.value, failure: null, pasted: null, seen: true, done: null, through: null, choosing: null }
     }
   }, { immediate: true })
   /**
@@ -924,6 +1006,9 @@ export const useProviderSettings = defineStore('provider-settings', () => {
   function phaseOf(shown: NonNullable<typeof opened.value>): ProviderLoginPhase {
     if (shown.failure) {
       return { kind: 'failed', ...shown.failure }
+    }
+    if (shown.choosing) {
+      return { kind: 'through', proxies: shown.choosing }
     }
     const listed = followed.value
     if (!listed) {
@@ -1026,44 +1111,82 @@ export const useProviderSettings = defineStore('provider-settings', () => {
   }
 
   /**
-   * Starts a sign-in into `entry` the way `method` says, after the one the
-   * dialog showed is cancelled and has ended. A start the entry's running
-   * sign-in holds opens that one instead.
+   * Starts a sign-in into `entry`, after the one the dialog showed is
+   * cancelled and has ended. `through` is what the account connects through,
+   * as a sign-in to an account that has its place keeps it. A start the
+   * entry's running sign-in holds opens that one instead.
    */
-  async function beginLogin(entry: SettingsProviderEntry): Promise<void> {
+  async function beginLogin(entry: SettingsProviderEntry, through?: Through): Promise<void> {
     await closeLogin()
     const provider = providers.value.find(
       (provider) => provider.id === entry.id,
     )!
-    await startLogin(provider, 'browser')
+    opened.value = unstarted(provider, 'browser', through ?? null)
+    await prepareLogin(opened.value)
   }
 
   /**
    * Starts the dialog's sign-in again the way `method` says, as Retry or a
    * choice of another way does: the dialog stays open on the new one while
-   * the one it showed is cancelled. A sign-in this page has started and not
-   * yet learnt the id of keeps its way (`methodLocked`).
+   * the one it showed is cancelled, through what that one connected through.
+   * A sign-in this page has started and not yet learnt the id of keeps its
+   * way (`methodLocked`).
    */
   async function restartLogin(method: LoginMethod): Promise<void> {
     const shown = opened.value
     if (!shown || (shown.id === null && !shown.failure)) {
       return
     }
-    const provider = shown.provider
-    opened.value = { provider, id: null, method, failure: null, pasted: null, seen: false, done: null }
+    opened.value = unstarted(shown.provider, method, shown.through)
     const next = opened.value
     await endLogin(shown)
     if (opened.value === next) {
-      await startLogin(provider, method, next)
+      await prepareLogin(next)
     }
   }
 
-  /** Starts a sign-in into `provider` the way `method` says, which the dialog shows as `shown`, a new one without it. */
-  async function startLogin(provider: ProductProvider, method: LoginMethod, shown?: NonNullable<typeof opened.value>): Promise<void> {
-    if (!shown) {
-      opened.value = { provider, id: null, method, failure: null, pasted: null, seen: false, done: null }
-      shown = opened.value
+  /** Whether the CLI of `provider`'s family runs on the server's machines, whose accounts connect through the server or a proxy. */
+  function runsOnMachine(provider: ProductProvider): boolean {
+    return provider.kind === 'subscription'
+      && product.vendors?.subscriptions.some((family) => family.providerType === provider.providerType && family.runsOnMachine) === true
+  }
+
+  /**
+   * Starts the sign-in `shown` stands for. A family whose CLI runs on the
+   * server's machines, on a server with a complete proxy, first asks what
+   * the account connects through, unless `shown` says it already.
+   */
+  async function prepareLogin(shown: Opened): Promise<void> {
+    if (shown.through === null && runsOnMachine(shown.provider)) {
+      // Choices that can't be read start the sign-in as an older page does,
+      // which a server with proxies refuses with its reason.
+      const choices = await readProxyChoices().catch((): ProxyChoice[] => [])
+      if (opened.value !== shown) {
+        return
+      }
+      if (choices.length) {
+        shown.choosing = choices
+        return
+      }
     }
+    await startLogin(shown)
+  }
+
+  /** Starts the sign-in the dialog asked about, through what the user chose. */
+  async function connectThrough(through: Through): Promise<void> {
+    const shown = opened.value
+    if (!shown?.choosing) {
+      return
+    }
+    shown.choosing = null
+    shown.through = through
+    await startLogin(shown)
+  }
+
+  /** Starts the sign-in the dialog shows as `shown`. */
+  async function startLogin(shown: Opened): Promise<void> {
+    const { provider, method } = shown
+    const through = shown.through ? { through: shown.through } : {}
     starts.value++
     try {
       const response = await apiRequest(
@@ -1073,8 +1196,8 @@ export const useProviderSettings = defineStore('provider-settings', () => {
         {
           method: 'POST',
           ...(provider.configured
-            ? jsonBody({ method } satisfies AccountLogin)
-            : jsonBody({ providerType: provider.providerType, label: provider.name, method } satisfies SubscriptionLogin)),
+            ? jsonBody({ method, ...through } satisfies AccountLogin)
+            : jsonBody({ providerType: provider.providerType, label: provider.name, method, ...through } satisfies SubscriptionLogin)),
         },
       )
       const result = await readResponse(response, loginStartedSchema)
@@ -1138,6 +1261,7 @@ export const useProviderSettings = defineStore('provider-settings', () => {
       testResults.value = {}
       refreshingUsage.value = {}
       usageFailures.value = {}
+      proxyChoices.value = undefined
     },
   )
 
@@ -1160,11 +1284,15 @@ export const useProviderSettings = defineStore('provider-settings', () => {
     removeProvider,
     beginLogin,
     restartLogin,
+    connectThrough,
     closeLogin,
     test,
     refresh,
     removeAccount,
     activateAccount,
+    proxyChoices,
+    loadProxyChoices,
+    setAccountThrough,
     reorderAccounts,
     reorderProviders,
     saveModel,

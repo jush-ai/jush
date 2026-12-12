@@ -12,7 +12,7 @@
 //! sealed bytes.
 
 use jush_shared_types::{CacheTtl, CatalogRecord, QuotaSnapshot, Timestamp};
-use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId, UserId};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId, ProxyId, UserId};
 use jush_web_api_protocol::providers::{CredentialKind, Rotation};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -169,6 +169,12 @@ pub struct CredentialRow {
     pub updated_at: Timestamp,
     /// The vendor refused the account's sign-in.
     pub signed_out: bool,
+    /// The machine of its own its sign-in is on; none on the Subscriptions
+    /// machine, and for an account whose secret the server keeps.
+    pub machine: Option<DeviceId>,
+    /// The proxy that machine connects through; none for one that connects
+    /// as the server.
+    pub proxy: Option<ProxyId>,
 }
 
 /// An account as a write stores it; the record's time is the write's.
@@ -180,14 +186,16 @@ pub struct CredentialWrite {
     pub detail: Option<String>,
     pub source: String,
     pub secret: Option<Vec<u8>>,
+    /// The machine of its own the sign-in it stores is on.
+    pub machine: Option<DeviceId>,
 }
 
 const PROVIDER_COLUMNS: &str = "id, owner_user_id, provider_type, credential_kind, label, config, active_credential_id, created_at, rotation, image_generation, video_generation, audio_generation, cache_ttl, web_search, x_search, search_images, search_videos, through_device_id";
 /// The columns a new entry stores; its rotation is the default, manual, its
 /// Image Generation is on, and it joins the end of its owner's list.
 const NEW_PROVIDER_COLUMNS: &str = "id, owner_user_id, provider_type, credential_kind, label, config, active_credential_id, created_at, cache_ttl, through_device_id, position";
-const CREDENTIAL_COLUMNS: &str =
-    "id, identity_key, label, detail, source, secret, version, quota, updated_at, signed_out";
+const CREDENTIAL_COLUMNS: &str = "id, identity_key, label, detail, source, secret, version, quota, updated_at, signed_out, machine_id,
+     (SELECT proxy_id FROM devices WHERE devices.id = provider_credentials.machine_id) AS machine_proxy_id";
 const SHARE_KEY_COLUMNS: &str = "id, provider_id, created_by, created_at, used_by, used_at";
 
 /// A share key of an entry, without its hash.
@@ -455,6 +463,68 @@ impl ControlService {
             ))?;
             let mut rows = statement.query(params![provider.as_str(), id.as_str()])?;
             rows.next()?.map(credential_row).transpose()
+        })
+        .await
+    }
+
+    /// Whether an account of another entry than `provider` has the id `id`,
+    /// as the same vendor account in two users' entries has: on the
+    /// Subscriptions machine both are one directory.
+    pub async fn credential_named_elsewhere(
+        &self,
+        id: CredentialId,
+        provider: ProviderId,
+    ) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            Ok(connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM provider_credentials WHERE id = ?1 AND provider_id <> ?2 AND machine_id IS NULL)",
+                params![id.as_str(), provider.as_str()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Where the account `id` of the entry `provider` runs: the entry's
+    /// owner, and the machine of its own its sign-in is on, none on the
+    /// Subscriptions machine; none for an account that no longer exists.
+    pub async fn account_place(
+        &self,
+        provider: ProviderId,
+        id: CredentialId,
+    ) -> Result<Option<(UserId, Option<DeviceId>)>, StorageError> {
+        self.call(move |connection, _| {
+            let place = connection
+                .query_row(
+                    "SELECT p.owner_user_id, c.machine_id FROM provider_credentials c
+                       JOIN providers p ON p.id = c.provider_id
+                     WHERE c.provider_id = ?1 AND c.id = ?2",
+                    params![provider.as_str(), id.as_str()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            let Some((owner, machine)) = place else {
+                return Ok(None);
+            };
+            let owner = decode("providers", "owner_user_id", UserId::try_from(owner))?;
+            let machine = match machine {
+                Some(id) => Some(decode("provider_credentials", "machine_id", DeviceId::try_from(id))?),
+                None => None,
+            };
+            Ok(Some((owner, machine)))
+        })
+        .await
+    }
+
+    /// The ids of the accounts on the Subscriptions machine, each once, whose
+    /// directories there are theirs; every other account directory there is
+    /// left over.
+    pub async fn shared_account_ids(&self) -> Result<std::collections::HashSet<String>, StorageError> {
+        self.call(move |connection, _| {
+            Ok(connection
+                .prepare_cached("SELECT DISTINCT id FROM provider_credentials WHERE machine_id IS NULL")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
@@ -833,13 +903,13 @@ fn write_credential(
 ) -> Result<CredentialWritten, StorageError> {
     connection.execute(
         "INSERT INTO provider_credentials
-           (provider_id, id, identity_key, label, detail, source, secret, version, updated_at, position)
+           (provider_id, id, identity_key, label, detail, source, secret, version, updated_at, position, machine_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8,
-           (SELECT coalesce(max(position) + 1, 0) FROM provider_credentials WHERE provider_id = ?1))
+           (SELECT coalesce(max(position) + 1, 0) FROM provider_credentials WHERE provider_id = ?1), ?9)
          ON CONFLICT (provider_id, id) DO UPDATE SET
            identity_key = excluded.identity_key, label = excluded.label, detail = excluded.detail,
            source = excluded.source, secret = excluded.secret, version = version + 1,
-           updated_at = excluded.updated_at, signed_out = 0",
+           updated_at = excluded.updated_at, signed_out = 0, machine_id = excluded.machine_id",
         params![
             provider.as_str(),
             account.id.as_str(),
@@ -848,7 +918,8 @@ fn write_credential(
             account.detail,
             account.source,
             account.secret,
-            now.as_millisecond()
+            now.as_millisecond(),
+            account.machine.as_ref().map(DeviceId::as_str)
         ],
     )?;
     let selected = connection.execute(
@@ -974,5 +1045,13 @@ fn credential_row(row: &Row<'_>) -> Result<CredentialRow, StorageError> {
             .transpose()?,
         updated_at: instant(row, "provider_credentials", "updated_at")?,
         signed_out: row.get("signed_out")?,
+        machine: match row.get::<_, Option<String>>("machine_id")? {
+            Some(id) => Some(decode("provider_credentials", "machine_id", DeviceId::try_from(id))?),
+            None => None,
+        },
+        proxy: match row.get::<_, Option<String>>("machine_proxy_id")? {
+            Some(id) => Some(decode("devices", "proxy_id", ProxyId::try_from(id))?),
+            None => None,
+        },
     })
 }

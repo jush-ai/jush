@@ -17,6 +17,7 @@ jush-agent-store = { path = "../agent-store" }
 jush-shared-artifacts = { path = "../shared-artifacts" }
 jush-backend-accounts = { path = "../backend-accounts" }
 jush-backend-cloud = { path = "../backend-cloud" }
+jush-machine-manager-protocol = { path = "../machine-manager-protocol" }
 jush-backend-device-access = { path = "../backend-device-access" }
 jush-backend-blobs = { path = "../backend-blobs" }
 jush-backend-providers = { path = "../backend-providers" }

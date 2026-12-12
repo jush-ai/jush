@@ -14,11 +14,19 @@
 //! move. A move that fails leaves the device where it was, and its wake goes
 //! on there; the next wake tries again. A move ends early when the manager
 //! stops, and the next manager makes it.
+//!
+//! A worker whose device is removed retires: it leaves the manager's workers
+//! and ends, so the workers of removed devices don't pile up. It retires only
+//! when no request waits in its queue or holds room there. It takes its queue
+//! off the list and drops it without awaiting between, so `super::Manager`
+//! can retry a send to that queue. Every other exit leaves the queue listed.
+//! A request queued behind the removal keeps the worker, which serves it as
+//! a device without storage.
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use jush_machine_manager_protocol::{BaseVersion, DeviceId, Download, Isolation, MoveStatus, Offer, RuntimeOffer};
@@ -186,24 +194,52 @@ pub enum DeviceCommand {
     /// The manager leaves its sandboxes to the next one
     /// (`crates/machine-manager/src/handover.rs`): the worker hands over
     /// what the next manager takes over of its running runtime, releases
-    /// nothing of it, and serves no more.
+    /// nothing of it, and serves no more. A machine behind a proxy is
+    /// stopped and saved instead: its sing-box ends with this manager, and
+    /// the machine never runs without it.
     Leave {
         reply: oneshot::Sender<Option<Left>>,
+    },
+    /// Ends the device's runtime if it runs and deletes its storage on
+    /// either runtime; the worker then retires, or serves a device without
+    /// storage while requests are queued behind the removal.
+    Remove {
+        reply: oneshot::Sender<Result<(), OpError>>,
     },
     /// Moves the device to the chosen isolation if it is stopped and its
     /// storage is on the other.
     Settle { reply: oneshot::Sender<()> },
 }
 
+/// The manager's device workers, by device: the queue each listens on.
+pub type Workers = RefCell<HashMap<DeviceId, mpsc::Sender<DeviceCommand>>>;
+
 pub struct DeviceWorker {
     runtime: DeviceRuntime,
     reports: Reports,
     mover: Mover,
+    /// The list it leaves when it retires.
+    workers: Weak<Workers>,
+    /// Its own queue, which tells its entry in the list from a newer
+    /// worker's.
+    queue: mpsc::WeakSender<DeviceCommand>,
 }
 
 impl DeviceWorker {
-    pub fn new(runtime: DeviceRuntime, reports: Reports, mover: Mover) -> Self {
-        Self { runtime, reports, mover }
+    pub fn new(
+        runtime: DeviceRuntime,
+        reports: Reports,
+        mover: Mover,
+        workers: Weak<Workers>,
+        queue: mpsc::WeakSender<DeviceCommand>,
+    ) -> Self {
+        Self {
+            runtime,
+            reports,
+            mover,
+            workers,
+            queue,
+        }
     }
 
     /// Moves the stopped device to the chosen isolation, when its storage is
@@ -264,7 +300,8 @@ impl DeviceWorker {
         }
     }
 
-    /// Serves the device until its manager drops the queue, or leaves it.
+    /// Serves the device until its manager drops the queue, leaves it, or
+    /// it retires after its device's removal.
     pub async fn run(mut self, mut inbox: mpsc::Receiver<DeviceCommand>) {
         loop {
             // The runtime's exit is not queued behind requests: stopping a
@@ -309,11 +346,65 @@ impl DeviceWorker {
                     let _ = reply.send(self.runtime.running());
                 }
                 DeviceCommand::Leave { reply } => {
+                    if self.runtime.proxied() {
+                        // The manager's own save names no machine and
+                        // removes no fallback. One that fails leaves the
+                        // machine to the next manager's recovery, as after a
+                        // crash: the record doesn't name it.
+                        let op = DeviceOp::Hibernate {
+                            retention: crate::storage::store::Retention::Previous,
+                        };
+                        if let Err(error) = self.runtime.operate(op).await {
+                            tracing::error!(event = "cloud_leave.save_failed", device_id = %self.mover.device, error = %crate::server::chain(&error), "a machine behind a proxy could not be saved as the manager left");
+                        }
+                    }
                     // As above: no one may be waiting any more.
                     let _ = reply.send(self.runtime.leave());
                     break;
                 }
+                DeviceCommand::Remove { reply } => {
+                    let outcome = self.remove().await;
+                    let removed = outcome.is_ok();
+                    // As above: no one may be waiting any more.
+                    let _ = reply.send(outcome);
+                    // Nothing awaits from here until the queue drops.
+                    if removed && self.retire(&inbox) {
+                        break;
+                    }
+                }
             }
         }
+    }
+
+    /// Leaves the manager's workers, unless a request waits in `inbox` or
+    /// holds room there. Says whether it left.
+    fn retire(&self, inbox: &mpsc::Receiver<DeviceCommand>) -> bool {
+        if inbox.capacity() != inbox.max_capacity() {
+            return false;
+        }
+        let device = &self.mover.device;
+        if let (Some(workers), Some(queue)) = (self.workers.upgrade(), self.queue.upgrade()) {
+            let mut workers = workers.borrow_mut();
+            if workers.get(device).is_some_and(|listed| listed.same_channel(&queue)) {
+                workers.remove(device);
+            }
+        }
+        tracing::debug!(event = "cloud.worker_retired", device_id = %device, "a removed machine's worker ended");
+        true
+    }
+
+    /// Ends the runtime and deletes the device's storage on both runtimes,
+    /// then serves it as a device without storage, on the isolation a new
+    /// one starts on.
+    async fn remove(&mut self) -> Result<(), OpError> {
+        let (core, device) = (self.mover.core.clone(), self.mover.device.clone());
+        self.runtime.stop().await?;
+        moves::remove_gvisor(&core, &device).await?;
+        core.simple.remove(&device).await?;
+        let placement = self.mover.placement.clone();
+        placement.set(&device, None);
+        self.runtime = DeviceRuntime::on(placement.for_new(), device.clone(), core, self.mover.base.clone(), self.reports.clone());
+        tracing::info!(event = "cloud.removed", device_id = %device, "a machine and its storage were removed");
+        Ok(())
     }
 }

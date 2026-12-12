@@ -165,7 +165,12 @@ impl ProviderQuota {
                 return Err(QuotaError::Waiting { until });
             }
         }
-        let outcome = self.read(requested_at).await;
+        let outcome = self.read(requested_at, ask).await;
+        // A stopped machine read nothing, and leaves the account's wait as
+        // it was.
+        if matches!(outcome, Err(QuotaError::Stopped)) {
+            return outcome;
+        }
         let failures = match (&outcome, last.as_ref()) {
             (Ok(_), _) => 0,
             (Err(_), previous) => previous.map_or(0, |attempt| attempt.failures) + 1,
@@ -181,8 +186,8 @@ impl ProviderQuota {
 
     /// One read of the vendor's usage endpoint, started at `requested_at`,
     /// merged into the account's snapshot, within `PROBE_LIMIT`.
-    async fn read(&self, requested_at: Timestamp) -> Result<Arc<QuotaSnapshot>, QuotaError> {
-        let reading = tokio::time::timeout(PROBE_LIMIT, self.source.probe())
+    async fn read(&self, requested_at: Timestamp, ask: ProbeAsk) -> Result<Arc<QuotaSnapshot>, QuotaError> {
+        let reading = tokio::time::timeout(PROBE_LIMIT, self.source.probe(ask))
             .await
             .map_err(|_| {
                 QuotaError::Unavailable(format!(
@@ -266,8 +271,8 @@ pub trait QuotaSource: Send + Sync {
     /// What a probe costs; `None` when the family cannot probe.
     fn probe_cost(&self) -> Option<ProbeCost>;
 
-    /// Asks the vendor's usage endpoint about the account.
-    fn probe(&self) -> BoxFuture<'_, Result<ProbeReading, QuotaError>>;
+    /// Asks the vendor's usage endpoint about the account, for `ask`.
+    fn probe(&self, ask: ProbeAsk) -> BoxFuture<'_, Result<ProbeReading, QuotaError>>;
 
     /// The windows a live response reports. It is pure and never fails a
     /// run: a response it cannot read gives `None`.
@@ -413,6 +418,10 @@ pub enum QuotaError {
     /// The usage endpoint answered with a payload that cannot be read.
     #[error("{0}")]
     Invalid(String),
+    /// A routine probe found the account's machine stopped, which only a
+    /// request or the user's own reading starts: it read nothing.
+    #[error("the account's machine is stopped")]
+    Stopped,
 }
 
 /// Where an account's snapshot is kept.

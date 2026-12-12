@@ -20,12 +20,12 @@ mod refresh;
 
 pub use accounts::{
     AccountKit, AccountLabel, Accounts, AccountsCapability, AccountsError, LoginError, LoginIo,
-    LoginKind, NewAccount, SubscriptionAccounts,
+    LoginKind, LoginPlace, NewAccount, SubscriptionAccounts,
 };
 pub use failure::{AuthFailure, AuthReason};
 pub use memory::MemoryCredentialPool;
 pub use pool::{
-    AccountDocument, AccountMeta, CredentialPool, PoolError, Revision, credential_id_for,
+    AccountDocument, AccountMachineRef, AccountMeta, CredentialPool, PoolError, Revision, credential_id_for,
     find_by_identity, sign_out_account,
 };
 pub use refresh::{

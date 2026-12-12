@@ -10,6 +10,7 @@ import GallerySection from '../components/GallerySection.vue'
 import GalleryAbout from '../components/GalleryAbout.vue'
 import GalleryUpdates, { type UpdatesMoment } from '../components/GalleryUpdates.vue'
 import GalleryCloud, { type CloudMoment } from '../components/GalleryCloud.vue'
+import GalleryProxies, { type ProxiesMoment } from '../components/GalleryProxies.vue'
 import type { NoticesAnswer } from '../fixtures/acknowledgements'
 import GallerySettingsFull from '../components/GallerySettingsFull.vue'
 import GallerySettingsRows from '../components/GallerySettingsRows.vue'
@@ -21,6 +22,7 @@ import GallerySpecimen from '../components/GallerySpecimen.vue'
 import {
   settingsSections as productSections,
   withCloudSection,
+  withProxiesSection,
   withUpdatesSection,
   withUsersSection,
 } from '@jush-ai/web-ui/settings/sections'
@@ -144,6 +146,10 @@ const anatomy: [string, string][] = [
     'Under Devices & Data, only for the master and admins. One row per account: nickname with You on the user’s own, Disabled on a disabled one and Hasn’t Chosen a Password on one still to choose its own (a new account, or one an administrator reset), then email, role and when it was last active. A row’s ··· menu has only what the user may do to that account: an admin has Reset Password…, Cloud Storage…, Sign-In Code…, Sign Out Everywhere… and Disable Account… on users and nothing on a peer or the master; the master also has Change Role…. On their own row an administrator has Cloud Storage… alone, since the disks are the server’s. Cloud Storage… sets System and Home in whole GB from 1 to 1024 and says the sizes apply the next time the Cloud starts, a larger disk keeping its size; Save waits for a change, and a size out of range turns its field red and says the range. A disabled account has Enable Account, which asks nothing, in place of the last three. Sign-In Code… shows the Hand Off to Another Device dialog’s QR code and Copy Link for the account, after the administrator’s own confirmation. Add User… asks the email and the role; the server makes the first password, which the last step shows with Copy and New Password beside the sign-in code. Reset Password… asks first and ends on the same last step. Add User…, Reset Password… and Sign-In Code… ask the administrator’s own confirmation when the session was not verified in the last five minutes.'
   ],
   [
+    'Proxies',
+    'After Cloud for the master and after Users for an admin. The proxies subscription accounts on machines of their own connect through, SOCKS5 or a sing-box outbound, in a rail beside the one selected. + adds one at once, incomplete, which accounts are offered once it is complete. Each field saves as it is left; a password or an outbound is never shown again, only that it is stored. Test says the address the internet saw. Remove asks first, and the server refuses a proxy accounts still connect through.'
+  ],
+  [
     'Data',
     'The rail entry is disabled with an In development tooltip because every control on the page is deferred. The Data & Privacy specimen below shows its page.'
   ],
@@ -170,6 +176,10 @@ const sharedKeys = createSettingsState()
 sharedKeys.providers = mockProviders().filter((entry) => entry.kind === 'subscription')
 sharedKeys.selectedProviderId = 'claude-code'
 sharedKeys.providerDetailOpen = true
+/** Claude Code's accounts, each connecting through a proxy or from the server. */
+const connecting = createSettingsState()
+connecting.selectedProviderId = 'claude-code'
+connecting.providerDetailOpen = true
 const incomplete = createSettingsState()
 incomplete.providers = incompleteProviders()
 incomplete.selectedProviderId = 'google'
@@ -222,10 +232,18 @@ const cloudMoments = [
   { value: 'downloading', label: 'Downloading gVisor' },
   { value: 'downloadFailed', label: 'Download Failed' },
   { value: 'managerAway', label: 'Manager Away' },
+  { value: 'perAccount', label: 'One per Account' },
   { value: 'loading', label: 'Loading' },
   { value: 'loadFailed', label: 'Load Failed' },
 ] as const
 const cloudMoment = ref<CloudMoment>('custom')
+/** Where the Proxies specimen's stand-in server starts. */
+const proxiesMoments = [
+  { value: 'proxies', label: 'Proxies' },
+  { value: 'unavailable', label: 'Can’t Connect' },
+  { value: 'none', label: 'None Yet' },
+] as const
+const proxiesMoment = ref<ProxiesMoment>('proxies')
 /** The account specimen on a server without mail. */
 const noMail = ref({ name: 'Alex' })
 /** The specimen's signed-in browsers: Sign Out drops one, as the product's list would. */
@@ -245,13 +263,16 @@ providePageHost(
   ),
 )
 // The full mock's user is the master of a server that offers updates, whose
-// rail lists Users, Cloud and Updates.
+// rail lists Users, Cloud, Proxies and Updates.
 const sections = computed(() =>
   withUpdatesSection(
-    withCloudSection(
-      withUsersSection(
-        withPluginSections(productSections(), PLUGIN_PAGES, (plugin) =>
-          full.plugins.some((entry) => entry.id === plugin && entry.enabled),
+    withProxiesSection(
+      withCloudSection(
+        withUsersSection(
+          withPluginSections(productSections(), PLUGIN_PAGES, (plugin) =>
+            full.plugins.some((entry) => entry.id === plugin && entry.enabled),
+          ),
+          'master',
         ),
         'master',
       ),
@@ -417,6 +438,15 @@ const noCredentials = createCredentialState([])
       </GallerySection>
 
       <GallerySection
+        title="Providers · Connect Through"
+        note="Claude Code’s and Antigravity’s CLIs run on the server’s machines, so each of their accounts says what it connects through once the server has a complete proxy (Settings › Proxies): Server, or a proxy by name. alex@example.com goes through Tokyo, alex@family.example from the server on a machine of its own, and alex@work.example from the server on the shared Subscriptions machine. A proxy chosen for an account on a machine of its own applies at once, as does another proxy for one already on a proxy; Server asks first, naming the proxy the account leaves and saying the vendor will see the server’s address. A proxy chosen for an account on the shared machine asks to sign in again, and the sign-in runs through it. Add Account asks first what the new account connects through; Sign In Again keeps what the account had (sam@example.com, from the server)."
+      >
+        <div class="h-[640px] w-full max-w-4xl @container rounded-xl border border-line bg-surface-dialog p-6">
+          <GallerySettingsProviders :state="connecting" />
+        </div>
+      </GallerySection>
+
+      <GallerySection
         title="Providers · Incomplete"
         note="An entry that cannot run yet wears the yellow dot and nothing red, since nothing has failed: a compatible API with no model says No models yet in plain text, with Add Model and no refresh, and a subscription nobody signed in to says so. Google, a vendor, has its vendor’s endpoint and lacks its key; Lab Server lacks its first model, Compatible API, just added, its endpoint and a model, with its key optional, Codex its sign-in. The dot goes the moment the last part is saved."
       >
@@ -476,7 +506,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Cloud"
-        note="Only for the master, after Users. Isolation: Simple Isolation gives each Cloud its own system and files and needs no root, gVisor a sandbox that also stops a program that tries to break out; one the server can't run stays in the menu, disabled, with the server's reason as its tooltip (No gVisor). A choice moves stopped Clouds now and running ones once they stop, which a toast says. gVisor the server has not downloaded says in its tooltip that choosing it downloads it, about 160 MB (gVisor To Download); choosing it puts the download in place of Isolation's description, on one line so the row keeps its height, with a bar beside the menu: the bytes received, then Starting gVisor… while the server restarts to run it, and Clouds stay on Simple Isolation until then (Downloading gVisor). Choosing Simple Isolation meanwhile cancels the download, with no toast, since no Cloud moves. A download that fails says why, cut to the line with the whole in its tooltip, and offers Try Again (Download Failed). Network Policy decides what the server's Clouds reach, and applies to gVisor only: on Simple Isolation it stays visible, disabled, and says why in place of its description, Custom's switches and list kept (Simple Isolation). The menu offers four common policies, No Network, Developer Services (the services builds download from), Internet Only, the default, and Internet and Private Network, whose description says a page the Cloud’s browser opens can reach internal services too; then, apart, Custom (Internet Only, Custom). Custom shows what it allows under the menu: three switches, Internet, Private Network with its four ranges, and Developer Services with the count of its domains, then Domains and Addresses, the entries the master adds, each a domain, git.example.com or *.example.com for the names under it, or an IPv4 address or network, either with an optional port, and says that while the internet is off only a listed name resolves; the entries are plain rows under one bare field, as a provider's models are under their filter: Enter in the field adds what it holds, and each row's button removes it. An entry is changed by removing it and adding it again. Choosing Custom from a common policy sets the switches to what that policy allows; another choice keeps Custom's switches and list for when it is chosen again. The stand-in server refuses what the real one does, and the field keeps what was typed with why under it: try 10.20.0.0/33, 10.20.0.7:70000, git.example.com:0, 127.0.0.1 or 169.254.169.254. With the machine manager away a change is stored and a toast says Clouds get it once the manager is back. The server itself, cloud metadata services and other people’s Clouds are never reachable."
+        note="Only for the master, after Users. Subscription Machines, under Isolation, decides where an account without a proxy signs in: Shared puts them all on the Subscriptions machine, One per Account gives each one a machine of its own; an account that connects through a proxy always has its own. A choice changes only new sign-ins, which a toast says (One per Account starts there). Isolation:Simple Isolation gives each Cloud its own system and files and needs no root, gVisor a sandbox that also stops a program that tries to break out; one the server can't run stays in the menu, disabled, with the server's reason as its tooltip (No gVisor). A choice moves stopped Clouds now and running ones once they stop, which a toast says. gVisor the server has not downloaded says in its tooltip that choosing it downloads it, about 160 MB (gVisor To Download); choosing it puts the download in place of Isolation's description, on one line so the row keeps its height, with a bar beside the menu: the bytes received, then Starting gVisor… while the server restarts to run it, and Clouds stay on Simple Isolation until then (Downloading gVisor). Choosing Simple Isolation meanwhile cancels the download, with no toast, since no Cloud moves. A download that fails says why, cut to the line with the whole in its tooltip, and offers Try Again (Download Failed). Network Policy decides what the server's Clouds reach, and applies to gVisor only: on Simple Isolation it stays visible, disabled, and says why in place of its description, Custom's switches and list kept (Simple Isolation). The menu offers four common policies, No Network, Developer Services (the services builds download from), Internet Only, the default, and Internet and Private Network, whose description says a page the Cloud’s browser opens can reach internal services too; then, apart, Custom (Internet Only, Custom). Custom shows what it allows under the menu: three switches, Internet, Private Network with its four ranges, and Developer Services with the count of its domains, then Domains and Addresses, the entries the master adds, each a domain, git.example.com or *.example.com for the names under it, or an IPv4 address or network, either with an optional port, and says that while the internet is off only a listed name resolves; the entries are plain rows under one bare field, as a provider's models are under their filter: Enter in the field adds what it holds, and each row's button removes it. An entry is changed by removing it and adding it again. Choosing Custom from a common policy sets the switches to what that policy allows; another choice keeps Custom's switches and list for when it is chosen again. The stand-in server refuses what the real one does, and the field keeps what was typed with why under it: try 10.20.0.0/33, 10.20.0.7:70000, git.example.com:0, 127.0.0.1 or 169.254.169.254. With the machine manager away a change is stored and a toast says Clouds get it once the manager is back. The server itself, cloud metadata services and other people’s Clouds are never reachable."
       >
         <div class="flex w-full max-w-2xl flex-col gap-4">
           <Segmented
@@ -486,6 +516,22 @@ const noCredentials = createCredentialState([])
           />
           <div class="@container rounded-xl border border-line bg-surface-dialog p-6">
             <GalleryCloud :key="cloudMoment" :moment="cloudMoment" />
+          </div>
+        </div>
+      </GallerySection>
+
+      <GallerySection
+        title="Proxies"
+        note="For the master and admins, after Cloud (after Users for an admin). The proxies that subscription accounts can connect through: a rail of them beside the one selected, each named with its type and how many accounts use it. The rail’s + adds one at once, named Proxy, selected, and incomplete: the yellow dot and Incomplete stay until it has what it needs, a server and a port for SOCKS5, an outbound for sing-box, and no account is offered it until then. Each field saves as it is left. Secrets never come back: a stored password shows as dots and a stored outbound by what it connects to, vless example.com:443, and either is replaced by typing another. The stand-in server refuses what the real one does, and the field keeps what was typed with the server’s words under it: name one Tokyo, give one the server proxy example.com, or paste an outbound that isn’t JSON. Test asks the server to connect through the proxy and says the address the internet saw. Remove asks first, and the server refuses a proxy that accounts connect through and says how many (Tokyo, Frankfurt). Can’t Connect is a server whose machine manager has no sing-box: the page says why under its title, and Test says so too."
+      >
+        <div class="flex w-full max-w-3xl flex-col gap-4">
+          <Segmented
+            v-model="proxiesMoment"
+            :options="proxiesMoments"
+            size="sm"
+          />
+          <div class="@container h-[560px] rounded-xl border border-line bg-surface-dialog p-6">
+            <GalleryProxies :key="proxiesMoment" :moment="proxiesMoment" />
           </div>
         </div>
       </GallerySection>

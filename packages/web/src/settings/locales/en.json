@@ -46,7 +46,10 @@
     "switchFailed": "Could Not Switch Accounts",
     "cancelLoginFailed": "Could Not Cancel the Sign-In",
     "loginStopped": "This sign-in is no longer running.",
-    "removeModelFailed": "Could Not Remove the Model"
+    "removeModelFailed": "Could Not Remove the Model",
+    "throughFailed": "Could Not Change the Connection",
+    "throughSaved": "Connection Saved",
+    "proxyChoicesFailed": "Could Not Load the Proxies"
   },
   "subagents": {
     "turnOnFailed": "Could Not Turn Subagents On",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "Could Not Read the Credential"
+  },
+  "proxies": {
+    "loading": "Loading proxies…",
+    "loadFailed": "Couldn’t load the proxies.",
+    "saved": "Proxy Saved"
   }
 }

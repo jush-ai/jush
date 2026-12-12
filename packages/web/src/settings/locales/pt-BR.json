@@ -46,7 +46,10 @@
     "switchFailed": "Não foi possível trocar de conta",
     "cancelLoginFailed": "Não foi possível cancelar o login",
     "loginStopped": "Este login não está mais em andamento.",
-    "removeModelFailed": "Não foi possível remover o modelo"
+    "removeModelFailed": "Não foi possível remover o modelo",
+    "throughFailed": "Não foi possível alterar a conexão",
+    "throughSaved": "Conexão salva",
+    "proxyChoicesFailed": "Não foi possível carregar os proxies"
   },
   "subagents": {
     "turnOnFailed": "Não foi possível ativar os subagentes",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "Não foi possível ler a credencial"
+  },
+  "proxies": {
+    "loading": "Carregando proxies…",
+    "loadFailed": "Não foi possível carregar os proxies.",
+    "saved": "Proxy salvo"
   }
 }

@@ -143,6 +143,11 @@ struct Cli {
     /// (`crates/backend-cloud/src/lib.rs`).
     #[arg(long, env = "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB", value_name = "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB", default_value = "4096", value_parser = decimal::<NonZeroU32>)]
     subscriptions_mem_mib: NonZeroU32,
+    /// The memory limit of an account machine's sandbox, in MiB, with the
+    /// limits on: an idle Claude Code process takes about 100 MB, so the
+    /// default holds the runner and several of them.
+    #[arg(long, env = "JUSH_MANAGED_ACCOUNT_MEM_MIB", value_name = "JUSH_MANAGED_ACCOUNT_MEM_MIB", default_value = "1024", value_parser = decimal::<NonZeroU32>)]
+    account_mem_mib: NonZeroU32,
     /// The IPv4 pool the sandboxes' networks come from.
     #[arg(long, env = "JUSH_MANAGED_SUBNET", value_name = "JUSH_MANAGED_SUBNET", default_value = "172.30.0.0/16", value_parser = subnet)]
     subnet: Ipv4Net,
@@ -262,16 +267,22 @@ pub struct Limits {
     pub memory_mib: NonZeroU32,
     /// The Subscriptions machine's memory limit.
     pub subscriptions_memory_mib: NonZeroU32,
+    /// An account machine's memory limit.
+    pub account_memory_mib: NonZeroU32,
 }
 
 impl Limits {
     /// The limits of a sandbox of `machine`: the Subscriptions machine's
-    /// memory is its own setting.
+    /// and an account machine's memory are settings of their own.
     pub fn of(self, machine: SandboxMachine) -> Self {
         match machine {
             SandboxMachine::Cloud => self,
             SandboxMachine::Subscriptions => Self {
                 memory_mib: self.subscriptions_memory_mib,
+                ..self
+            },
+            SandboxMachine::Account => Self {
+                memory_mib: self.account_memory_mib,
                 ..self
             },
         }
@@ -352,6 +363,7 @@ impl Invocation {
                 cpus: cli.cpus,
                 memory_mib: cli.mem_mib,
                 subscriptions_memory_mib: cli.subscriptions_mem_mib,
+                account_memory_mib: cli.account_mem_mib,
             }),
             Switch::Off => {
                 // A budget nothing would apply is refused, not ignored.
@@ -359,6 +371,7 @@ impl Invocation {
                     ("cpus", "JUSH_MANAGED_CPUS"),
                     ("mem_mib", "JUSH_MANAGED_MEM_MIB"),
                     ("subscriptions_mem_mib", "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB"),
+                    ("account_mem_mib", "JUSH_MANAGED_ACCOUNT_MEM_MIB"),
                 ] {
                     if matches.value_source(id) != Some(ValueSource::DefaultValue) {
                         return Err(ConfigError::LimitsOff(variable));

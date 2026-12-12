@@ -17,6 +17,7 @@ import type { ChangePasswordPhase } from '@jush-ai/web-ui/settings/ChangePasswor
 import {
   settingsSections,
   withCloudSection,
+  withProxiesSection,
   withUpdatesSection,
   withUsersSection,
 } from '@jush-ai/web-ui/settings/sections'
@@ -61,6 +62,7 @@ import SubagentsPanel from './SubagentsPanel.vue'
 import CredentialsPanel from './CredentialsPanel.vue'
 import UsersPanel from './UsersPanel.vue'
 import CloudPanel from './CloudPanel.vue'
+import ProxiesPanel from './ProxiesPanel.vue'
 import AboutPanel from './AboutPanel.vue'
 import UpdatesPanel from './UpdatesPanel.vue'
 import type { Action } from '@jush-ai/web-ui/ui/operations'
@@ -83,14 +85,14 @@ const pluginSettings = usePluginSettings()
 const router = useRouter()
 const lifetime = new AbortController()
 /**
- * The rail lists Users for the master and admins only, Cloud for the
- * master only, and Updates for the master and admins on a server that offers
- * updates, whose state then carries it.
+ * The rail lists Users and Proxies for the master and admins only, Cloud
+ * for the master only, and Updates for the master and admins on a server
+ * that offers updates, whose state then carries it.
  */
 const withUsers = computed(() => {
   const role = product.snapshot?.user?.role ?? 'user'
   return withUpdatesSection(
-    withCloudSection(withUsersSection(settingsSections(), role), role),
+    withProxiesSection(withCloudSection(withUsersSection(settingsSections(), role), role), role),
     !!product.snapshot?.serverUpgrade,
   )
 })
@@ -489,6 +491,7 @@ function resetShortcuts(): void {
     <PortForwardsPanel v-else-if="section === 'portForwards'" />
     <UsersPanel v-else-if="section === 'users' && product.snapshot?.user?.role !== 'user'" />
     <CloudPanel v-else-if="section === 'cloud' && product.snapshot?.user?.role === 'master'" />
+    <ProxiesPanel v-else-if="section === 'proxies' && product.snapshot?.user?.role !== 'user'" />
     <CredentialsPanel v-else-if="section === 'credentials'" />
     <InstructionsPanel v-else-if="section === 'instructions'" />
     <SubagentsPanel v-else-if="section === 'subagents'" />

@@ -217,6 +217,7 @@ pub fn development_account(text: &str, now: Timestamp) -> Result<NewAccount, Sec
     Ok(NewAccount {
         label: secret.label(),
         secret: Some(secret.encode()),
+        machine: None,
     })
 }
 

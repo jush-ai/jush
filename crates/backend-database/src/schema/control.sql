@@ -164,8 +164,21 @@ CREATE TABLE subagent_profiles (
   UNIQUE (user_id, name)
 ) STRICT;
 
+-- A way out to the internet that a subscription account's machine reaches
+-- the network through alone, which the master and administrators add in
+-- Settings › Proxies. Its configuration is sealed: how to reach the proxy,
+-- with its password or the sing-box outbound, of which a part may be
+-- missing until it is complete. Only a complete one is offered to accounts.
+CREATE TABLE proxies (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  config     BLOB NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
 -- Devices and projects. The token hash is absent until the backend issues
--- a token; one managed device per user.
+-- a token; one managed device per user of each machine but an account's.
 CREATE TABLE devices (
   id           TEXT PRIMARY KEY,
   user_id      TEXT NOT NULL REFERENCES users (id),
@@ -198,10 +211,12 @@ CREATE TABLE devices (
   -- reports its system and again when its logo changes; none before, and
   -- for a Cloud.
   mark_number INTEGER CHECK (mark_number > 0),
-  -- Which managed machine a managed device is: the user's Cloud, or the
+  -- Which managed machine a managed device is: the user's Cloud, the
   -- Subscriptions machine, which only the instance's master holds
-  -- (managed-hosts.md § The Subscriptions machine); none for a paired device.
-  machine      TEXT CHECK (machine IN ('cloud', 'subscriptions')),
+  -- (managed-hosts.md § The Subscriptions machine), or the machine of one
+  -- subscription account of the user's, which its account names; none for a
+  -- paired device.
+  machine      TEXT CHECK (machine IN ('cloud', 'subscriptions', 'account')),
   -- The home its runner last reported (sessions-and-targets.md § Resolve a
   -- target); none before its runner first reported one since the release
   -- that began keeping it.
@@ -221,9 +236,14 @@ CREATE TABLE devices (
   storage TEXT,
   -- Whether its Windows runner runs elevated, as it last reported; none on
   -- another system, or before its runner first said.
-  elevation TEXT CHECK (elevation IN ('elevated', 'elevatable', 'unavailable'))
+  elevation TEXT CHECK (elevation IN ('elevated', 'elevatable', 'unavailable')),
+  -- The proxy an account's machine reaches the network through alone, from
+  -- its next start; none for one that connects from the server, and for
+  -- every other machine. A proxy a machine names can't be removed.
+  proxy_id TEXT REFERENCES proxies (id) CHECK (proxy_id IS NULL OR machine IS 'account')
 ) STRICT;
-CREATE UNIQUE INDEX devices_one_machine ON devices (user_id, machine) WHERE kind = 'managed';
+CREATE UNIQUE INDEX devices_one_machine ON devices (user_id, machine)
+  WHERE kind = 'managed' AND machine IS NOT 'account';
 
 -- A workspace: a part of the user's account with conversations and
 -- projects of its own, which the sidebar shows one at a time. Its name is
@@ -899,10 +919,17 @@ CREATE TABLE provider_credentials (
   position     INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
   -- The vendor refused the account's sign-in; a login of it clears this.
   signed_out   INTEGER NOT NULL DEFAULT 0 CHECK (signed_out IN (0, 1)),
+  -- The machine of the account's own its sign-in is on, which a sign-in
+  -- sets as it stores the account; none for an account on the Subscriptions
+  -- machine, and for one whose secret the server keeps. A machine no
+  -- account names and no sign-in holds is removed.
+  machine_id   TEXT REFERENCES devices (id),
   PRIMARY KEY (provider_id, id)
 ) STRICT;
 CREATE UNIQUE INDEX provider_credentials_identity ON provider_credentials (provider_id, identity_key)
   WHERE identity_key IS NOT NULL;
+CREATE UNIQUE INDEX provider_credentials_machine ON provider_credentials (machine_id)
+  WHERE machine_id IS NOT NULL;
 
 -- The keys another server borrows an entry with: each one's SHA-256, and
 -- once it was used, the server that used it last, by the host it gave, and
@@ -1100,5 +1127,11 @@ CREATE TABLE server_settings (
   -- How long the server keeps its log and how much of it at most, which an
   -- administrator sets in Settings › Storage.
   log_keep_days   INTEGER NOT NULL DEFAULT 14 CHECK (log_keep_days BETWEEN 1 AND 365),
-  log_max_bytes   INTEGER NOT NULL DEFAULT 2147483648 CHECK (log_max_bytes > 0)
+  log_max_bytes   INTEGER NOT NULL DEFAULT 2147483648 CHECK (log_max_bytes > 0),
+  -- Where a new sign-in of a subscription account runs that connects from
+  -- the server, which the master chooses in Settings › Cloud: on the one
+  -- Subscriptions machine, or on a machine of the account's own. A sign-in
+  -- through a proxy always gets one of its own.
+  subscription_machines TEXT NOT NULL DEFAULT 'shared'
+    CHECK (subscription_machines IN ('shared', 'per_account'))
 ) STRICT;

@@ -9,9 +9,10 @@
 use jush_backend_database::StorageError;
 use jush_backend_database::providers::{CredentialRow, CredentialWrite};
 use jush_provider_common::credentials::{
+    AccountMachineRef,
     AccountDocument, AccountMeta, CredentialPool, PoolError, RefreshPermit, Revision,
 };
-use jush_web_api_protocol::ids::{CredentialId, ProviderId};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId};
 use futures_util::future::BoxFuture;
 
 use super::entries::Vault;
@@ -39,6 +40,7 @@ pub fn meta(row: &CredentialRow) -> AccountMeta {
         source: row.source.clone(),
         identity_key: row.identity_key.clone(),
         signed_out: row.signed_out,
+        machine: row.machine.clone().map(|machine| AccountMachineRef::named(machine.into_string())),
     }
 }
 
@@ -115,7 +117,16 @@ impl CredentialPool for VaultCredentialPool {
         Box::pin(async move {
             let id = CredentialId::try_from(meta.id)
                 .map_err(|error| PoolError::Store(error.to_string()))?;
+            // A sign-in's hold of its machine lasts until the account names
+            // the machine, at the end of this write.
+            let held = meta.machine;
+            let machine = held
+                .as_ref()
+                .map(|machine| DeviceId::try_from(machine.id.clone()))
+                .transpose()
+                .map_err(|error| PoolError::Store(error.to_string()))?;
             let account = CredentialWrite {
+                machine,
                 secret: secret.map(|secret| self.vault.seal_secret(&self.provider, &id, &secret)),
                 id,
                 identity_key: meta.identity_key,
@@ -128,6 +139,7 @@ impl CredentialPool for VaultCredentialPool {
                 .write_account(&self.provider, account)
                 .await
                 .map_err(store)?;
+            drop(held);
             if !stored {
                 return Err(PoolError::Store(
                     "the provider entry no longer exists".into(),

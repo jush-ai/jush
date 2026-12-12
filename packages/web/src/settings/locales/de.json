@@ -46,7 +46,10 @@
     "switchFailed": "Konto konnte nicht gewechselt werden",
     "cancelLoginFailed": "Anmeldung konnte nicht abgebrochen werden",
     "loginStopped": "Diese Anmeldung läuft nicht mehr.",
-    "removeModelFailed": "Modell konnte nicht entfernt werden"
+    "removeModelFailed": "Modell konnte nicht entfernt werden",
+    "throughFailed": "Verbindung konnte nicht geändert werden",
+    "throughSaved": "Verbindung gespeichert",
+    "proxyChoicesFailed": "Proxys konnten nicht geladen werden"
   },
   "subagents": {
     "turnOnFailed": "Subagenten konnten nicht aktiviert werden",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "Zugangsdaten konnten nicht gelesen werden"
+  },
+  "proxies": {
+    "loading": "Proxys werden geladen …",
+    "loadFailed": "Die Proxys konnten nicht geladen werden.",
+    "saved": "Proxy gespeichert"
   }
 }

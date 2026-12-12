@@ -38,6 +38,12 @@ jush_shared_types::id!(
     LoginId
 );
 
+jush_shared_types::id!(
+    /// A proxy subscription accounts' machines may connect through, which the
+    /// backend assigns and its name can change under.
+    ProxyId
+);
+
 /// A device's id, declared where the socket's frames can name it too.
 pub use jush_shared_types::DeviceId;
 

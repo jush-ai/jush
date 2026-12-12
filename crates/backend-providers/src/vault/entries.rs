@@ -474,7 +474,17 @@ impl Vault {
                     column: "id",
                     reason: format!("a login staged an account whose id is invalid: {error}"),
                 })?;
+            let machine = meta
+                .machine
+                .map(|machine| DeviceId::try_from(machine.id))
+                .transpose()
+                .map_err(|error| StorageError::Corrupt {
+                    table: "provider_credentials",
+                    column: "machine_id",
+                    reason: format!("a login staged an account whose machine is invalid: {error}"),
+                })?;
             accounts.push(CredentialWrite {
+                machine,
                 secret: secret.map(|secret| self.seal_secret(&id, &account, &secret)),
                 id: account,
                 identity_key: meta.identity_key,
@@ -526,7 +536,7 @@ impl Vault {
         seeded: &SeededAccount,
         now: Timestamp,
     ) -> Result<(), StorageError> {
-        let NewAccount { secret, label } = seeded.account.clone();
+        let NewAccount { secret, label, .. } = seeded.account.clone();
         let id = credential_id_for(label.identity_key.as_deref(), &label.label);
         let meta = AccountMeta {
             id: id.clone(),
@@ -536,6 +546,7 @@ impl Vault {
             source: seeded.source.clone(),
             identity_key: label.identity_key,
             signed_out: false,
+            machine: None,
         };
         let staged = MemoryCredentialPool::new();
         // A pool held in memory never fails to answer.
@@ -568,6 +579,7 @@ impl Vault {
             }
         }
         let account = CredentialWrite {
+            machine: None,
             secret: secret.map(|secret| self.seal_secret(&entry.id, &id, &secret)),
             id: id.clone(),
             identity_key: meta.identity_key,

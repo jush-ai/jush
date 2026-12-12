@@ -46,7 +46,10 @@
     "switchFailed": "无法切换账户",
     "cancelLoginFailed": "无法取消登录",
     "loginStopped": "此登录已不再运行。",
-    "removeModelFailed": "无法移除模型"
+    "removeModelFailed": "无法移除模型",
+    "throughFailed": "无法更改连接",
+    "throughSaved": "连接方式已保存",
+    "proxyChoicesFailed": "无法加载代理"
   },
   "subagents": {
     "turnOnFailed": "无法开启子智能体",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "无法读取凭据"
+  },
+  "proxies": {
+    "loading": "正在加载代理…",
+    "loadFailed": "无法加载代理。",
+    "saved": "代理已保存"
   }
 }

@@ -46,7 +46,10 @@
     "switchFailed": "Impossible de changer de compte",
     "cancelLoginFailed": "Impossible d’annuler la connexion",
     "loginStopped": "Cette connexion n’est plus en cours.",
-    "removeModelFailed": "Impossible de supprimer le modèle"
+    "removeModelFailed": "Impossible de supprimer le modèle",
+    "throughFailed": "Impossible de modifier la connexion",
+    "throughSaved": "Connexion enregistrée",
+    "proxyChoicesFailed": "Impossible de charger les proxys"
   },
   "subagents": {
     "turnOnFailed": "Impossible d’activer les sous-agents",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "Impossible de lire l’identifiant"
+  },
+  "proxies": {
+    "loading": "Chargement des proxys…",
+    "loadFailed": "Impossible de charger les proxys.",
+    "saved": "Proxy enregistré"
   }
 }

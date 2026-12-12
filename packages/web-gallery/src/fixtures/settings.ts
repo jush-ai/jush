@@ -12,6 +12,7 @@ import type {
   SettingsProviderEntry,
   SettingsModelMatch,
   SettingsProviderModel,
+  SettingsProxyChoice,
   SettingsVendor
 } from '@jush-ai/web-ui/settings/types'
 import type { SkillsState, SourceState } from '@jush-ai/plugin-skills'
@@ -573,6 +574,8 @@ export function mockProviders(): MockProvider[] {
           label: 'alex@example.com',
           plan: 'Max 5×',
           active: true,
+          // It signs in and works through the Tokyo proxy, on a machine of its own.
+          place: { through: { kind: 'proxy', id: 'tokyo' }, ownMachine: true },
           quotaAt: ago(4 * MINUTE),
           // As the usage probe names them: by period and scope, a limit on one model too. The
           // accounts' resets show every wording a reset takes, as the clock counts them down:
@@ -588,6 +591,8 @@ export function mockProviders(): MockProvider[] {
           label: 'alex@work.example',
           plan: 'Pro',
           active: false,
+          // On the Subscriptions machine, shared: a proxy chosen asks to sign in again.
+          place: { through: { kind: 'server' }, ownMachine: false },
           quotaAt: ago(5 * HOUR),
           // The full window resets half a minute after the page opens: from then it reads
           // 0% used, with no reset, and the account loses Limit reached, as rotation counts
@@ -606,6 +611,8 @@ export function mockProviders(): MockProvider[] {
           plan: 'Pro',
           active: false,
           signedOut: true,
+          // Sign In Again keeps it on the server, without asking.
+          place: { through: { kind: 'server' }, ownMachine: true },
           quota: [],
         },
         // The vendor names no plan, so the row shows none.
@@ -614,6 +621,8 @@ export function mockProviders(): MockProvider[] {
           label: 'alex@family.example',
           plan: '',
           active: false,
+          // From the server, on a machine of its own: a proxy chosen applies at once.
+          place: { through: { kind: 'server' }, ownMachine: true },
           quotaAt: ago(2 * DAY),
           // Every kind of window a vendor reports, each named by its kind and period; the name
           // column fits the longest. Its
@@ -638,6 +647,7 @@ export function mockProviders(): MockProvider[] {
           label: 'release-automation@platform-infrastructure.example.com',
           plan: 'Max 20×',
           active: false,
+          place: { through: { kind: 'proxy', id: 'frankfurt' }, ownMachine: true },
           quota: [
             {
               id: 'week-all',
@@ -822,6 +832,7 @@ export function mockProviders(): MockProvider[] {
           label: 'alex@example.com',
           plan: 'Google AI Pro',
           active: true,
+          place: { through: { kind: 'server' }, ownMachine: false },
           quotaAt: ago(3 * MINUTE),
           quota: [
             { id: 'gemini-weekly', name: windowNamed('limit', WEEK_SECONDS, 'Gemini'), used: 9, max: 100, resetsAt: ahead(4 * DAY) },
@@ -1281,6 +1292,11 @@ export function createSettingsState() {
     providers: mockProviders(),
     selectedProviderId: null as string | null,
     providerDetailOpen: false,
+    /** The complete proxies an account may connect through (Settings › Proxies). */
+    proxyChoices: [
+      { id: 'tokyo', name: 'Tokyo' },
+      { id: 'frankfurt', name: 'Frankfurt' },
+    ] as SettingsProxyChoice[],
     plugins: [
       { id: 'file', name: 'Jush File Commands', description: 'Reads, writes, edits and searches the conversation’s files with jush file.', enabled: false },
       {

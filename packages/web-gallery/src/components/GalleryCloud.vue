@@ -15,6 +15,7 @@ import {
   type IsolationRuntime,
   type NetworkGroup,
   type NetworkPolicy,
+  type SubscriptionMachines,
 } from '@jush-ai/web-ui/settings/cloud'
 import { t } from '@jush-ai/web-ui/settings/locales/text'
 import type { SentenceText } from '@jush-ai/web-ui/ui/ui-text'
@@ -32,6 +33,7 @@ export type CloudMoment =
   | 'loading'
   | 'loadFailed'
   | 'managerAway'
+  | 'perAccount'
 
 /**
  * Settings › Cloud with a stand-in server. It reads each entry the way the
@@ -43,7 +45,8 @@ export type CloudMoment =
  * that has never run gVisor downloads it when gVisor is chosen: the stand-in
  * receives its 160 MB in a few seconds, starts it, and runs it; choosing
  * Simple Isolation meanwhile cancels the download, and one that failed is
- * tried again by Try Again.
+ * tried again by Try Again. Subscription Machines starts Shared, One per
+ * Account at its own moment, and a choice says what new sign-ins do.
  */
 const props = withDefaults(defineProps<{ moment?: CloudMoment }>(), { moment: 'custom' })
 
@@ -98,6 +101,7 @@ const RELEASE_BYTES = 160_000_000
 const FAILURE = 'https://storage.example.com/gvisor/release/gvisor.tar.bz2: the connection was reset'
 
 const isolation = ref<CloudIsolationSetting | null>(null)
+const machines = ref<SubscriptionMachines | null>(null)
 const network = ref<CloudNetworkSetting | null>(null)
 const load = ref<'loading' | 'ready' | 'failed'>('ready')
 
@@ -143,6 +147,9 @@ function download(): void {
 
 function start(): void {
   stopDownload()
+  machines.value = props.moment === 'loading' || props.moment === 'loadFailed'
+    ? null
+    : props.moment === 'perAccount' ? 'per_account' : 'shared'
   switch (props.moment) {
     case 'needsDownload':
       isolation.value = { isolation: 'simple', runtimes: beforeGvisor({ state: 'waiting' }) }
@@ -185,6 +192,11 @@ function start(): void {
       network.value = setting('internetOnly', [])
       load.value = 'ready'
       return
+    case 'perAccount':
+      isolation.value = { isolation: 'gvisor', runtimes: BOTH }
+      network.value = setting('internetOnly', [])
+      load.value = 'ready'
+      return
     default:
       isolation.value = { isolation: 'gvisor', runtimes: BOTH }
       network.value = setting(props.moment, props.moment === 'custom' ? [...LISTED] : [])
@@ -198,8 +210,16 @@ async function retry(): Promise<void> {
   load.value = 'loading'
   await slow()
   isolation.value = { isolation: 'gvisor', runtimes: BOTH }
+  machines.value = 'shared'
   network.value = setting('internetOnly', [])
   load.value = 'ready'
+}
+
+/** Chooses where new sign-ins without a proxy run, as the server would, and says that only new sign-ins follow. */
+async function setMachines(next: SubscriptionMachines): Promise<void> {
+  await slow(300)
+  machines.value = next
+  showToast({ title: t('cloud.title'), message: t(`cloud.machinesMoving.${next}`), tone: 'neutral' })
 }
 
 /**
@@ -315,12 +335,14 @@ function saveAllowed(allowed: string[]): Promise<SentenceText | null> {
 <template>
   <SettingsCloud
     :isolation="isolation"
+    :machines="machines"
     :network="network"
     :load="load"
     :load-detail="load === 'failed' ? 'The stand-in server did not answer.' : null"
     :overlay-store="appOverlayStore"
     :on-retry="retry"
     :on-set-isolation="setIsolation"
+    :on-set-machines="setMachines"
     :on-set-policy="setPolicy"
     :on-set-group="setGroup"
     :save-allowed="saveAllowed"

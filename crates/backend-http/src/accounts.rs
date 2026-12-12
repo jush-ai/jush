@@ -27,6 +27,8 @@ use super::error::ApiError;
 use super::gate::AuthUser;
 use super::request_id;
 use super::providers::{managed, reserve, scoped};
+use super::proxies::proxies_available;
+use jush_web_api_protocol::proxies::Through;
 use jush_backend_providers::vault::entries::Vault;
 use jush_backend_user_shard::services::Services;
 
@@ -77,10 +79,20 @@ pub(super) async fn remove(
     Path((id, account)): Path<(String, String)>,
 ) -> Result<Json<RemovedAccount>, ApiError> {
     let entry = managed(&services, &user, &id).await?;
-    let _held = reserve(&services, &entry)?;
+    let held = reserve(&services, &entry)?;
     let account = CredentialId::try_from(account).map_err(|_| ApiError::account_not_found())?;
-    let active = accounts::remove(&services.vault, &services.provider_registry, &entry, account).await?;
-    Ok(Json(RemovedAccount { active }))
+    // A task of its own, so that a request given up while the account's
+    // processes close still removes its record.
+    let removing = tokio::spawn(async move {
+        let _held = held;
+        let active = accounts::remove(&services.vault, &services.provider_registry, &entry, account).await?;
+        // The account's machine of its own goes once no account names it.
+        if let Some(machines) = services.subscriptions_machine.get() {
+            machines.sweep(entry.owner.clone());
+        }
+        Ok(Json(RemovedAccount { active }))
+    });
+    removing.await.map_err(|error| ApiError::internal(&error))?
 }
 
 fn started(id: LoginId) -> (StatusCode, Json<LoginStarted>) {
@@ -103,10 +115,13 @@ pub(super) async fn start_login(
         Some(label) => label.into_string(),
         None => family_name(&family).to_owned(),
     };
+    if matches!(login.through, Some(Through::Proxy { .. })) {
+        proxies_available(&services)?;
+    }
     let request = request_id::current_or_new();
     let id = services
         .logins
-        .start(user.id, family, label, None, login.method, request)
+        .start(user.id, family, label, None, login.method, login.through, request)
         .await?;
     Ok(started(id))
 }
@@ -120,6 +135,7 @@ pub(super) async fn login_into(
     OptionalJsonBody(login): OptionalJsonBody<AccountLogin>,
 ) -> Result<(StatusCode, Json<LoginStarted>), ApiError> {
     let method = login.method;
+    let through = login.through;
     let entry = managed(&services, &user, &id).await?;
     if entry.kind() != CredentialKind::Subscription {
         return Err(ApiError::new(
@@ -128,12 +144,15 @@ pub(super) async fn login_into(
             "This provider does not use subscription accounts",
         ));
     }
+    if matches!(through, Some(Through::Proxy { .. })) {
+        proxies_available(&services)?;
+    }
     let family = entry.family.clone();
     let label = entry.label.clone();
     let request = request_id::current_or_new();
     let id = services
         .logins
-        .start(user.id, family, label, Some(entry), method, request)
+        .start(user.id, family, label, Some(entry), method, through, request)
         .await?;
     Ok(started(id))
 }

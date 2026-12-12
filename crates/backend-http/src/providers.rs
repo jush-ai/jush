@@ -108,6 +108,7 @@ pub(super) fn refused(refusal: ProviderRefusal) -> ApiError {
         ProviderRefusal::CatalogUnavailable(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::CatalogUnavailable)
         }
+        ProviderRefusal::Forget(_) => return ApiError::internal_message(message),
     };
     ApiError::new(status, code, message)
 }
@@ -152,6 +153,9 @@ pub(super) async fn catalog(
             connects_through: provider_registry.families().connects_through(family),
             forbids_third_party: provider_registry.families().forbids_third_party(family),
             login_methods: provider_registry.families().login_methods(family).to_vec(),
+            runs_on_machine: provider_registry
+                .family(family)
+                .is_ok_and(|registered| registered.cli().is_some()),
         })
         .collect();
     let vendors = provider_registry
@@ -216,10 +220,10 @@ pub(super) async fn delete(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    services
-        .delete_provider(&user, &id)
-        .await
-        .map_err(refused)?;
+    // A task of its own, so that a request given up once the records went
+    // still cleans up what their accounts kept.
+    let deleting = tokio::spawn(async move { services.delete_provider(&user, &id).await.map_err(refused) });
+    deleting.await.map_err(|error| ApiError::internal(&error))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
