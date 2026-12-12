@@ -249,10 +249,15 @@ impl Job {
             if !matches!(outcome, Ok(Ok(_))) && scope.stop.signal().is_none() {
                 scope.stop.abort();
             }
-            runtime.block_on(scope.finish());
             outcome
         });
         let owner = tokio::spawn(async move {
+            // Waiting for tracked tasks must not take a thread they may need.
+            let finished = async {
+                let outcome = worker.await;
+                owner_scope.finish().await;
+                outcome
+            };
             // Work in the shell's process cannot be killed: a thread can sit
             // in a system call no cancellation reaches, such as an `open()`
             // the kernel holds while macOS asks the user for access. Once
@@ -263,7 +268,7 @@ impl Job {
                 tokio::time::sleep(KILLED_WORK).await;
             };
             let outcome = tokio::select! {
-                outcome = worker => Some(outcome),
+                outcome = finished => Some(outcome),
                 () = killed => None,
             };
             let left = outcome.is_none().then(|| {

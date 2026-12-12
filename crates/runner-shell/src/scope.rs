@@ -740,6 +740,13 @@ impl ExecutionHost for Scope {
         self.check()
     }
 
+    fn killed(&self) -> futures_util::future::BoxFuture<'_, io::Error> {
+        Box::pin(async {
+            self.stop.kill.cancelled().await;
+            io::Error::other(Cancelled)
+        })
+    }
+
     fn task_guard(&self) -> Box<dyn Send + Sync> {
         Box::new(self.tasks.token())
     }
