@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! process-wrap = { version = "11.0.0", features = ["std"] }
+//! process-wrap = { version = "11.1.0", features = ["std"] }
 //! ```
 //!
 #![cfg_attr(not(feature = "std"), doc = "```ignore")]
@@ -564,6 +564,13 @@ mod linux;
 	any(feature = "std", feature = "tokio1")
 ))]
 mod windows;
+
+#[cfg(all(
+	windows,
+	any(feature = "job-object", feature = "creation-flags"),
+	any(feature = "std", feature = "tokio1")
+))]
+mod windows_resume;
 
 /// Internal memoization of the exit status of a child process.
 #[allow(dead_code)] // easier than listing exactly which featuresets use it
