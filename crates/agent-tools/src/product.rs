@@ -460,6 +460,14 @@ pub struct NodeContext<'a> {
     /// caller read; none for where the conversation works now, as for the
     /// root.
     pub placement: Option<&'a Placement>,
+    /// The active request's thinking effort, when known (set during context
+    /// collection, `None` for tool calls).
+    pub thinking_effort: Option<&'a str>,
+    /// Persistent-mode turn budget advertised by the active model's catalog,
+    /// in seconds (`None` outside context collection or when not advertised).
+    pub persistent_budget_seconds: Option<u32>,
+    /// When the active turn began (`None` outside context collection).
+    pub turn_started_at: Option<jush_shared_types::Timestamp>,
 }
 
 /// Where a conversation's nodes run. Its futures run on the user's shard, so
@@ -568,6 +576,8 @@ pub struct SeenBlock<'a> {
     /// Written by the node's running action: since its turn started, or
     /// since the turn last resumed, was retried or ran again.
     pub current: bool,
+    /// When the block was written.
+    pub created_at: jush_shared_types::Timestamp,
 }
 
 /// One source of what the model must learn before a request, such as the

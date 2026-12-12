@@ -126,6 +126,17 @@ pub struct ProviderModel {
     #[serde(default)]
     #[garde(skip)]
     pub interleaved_thinking: bool,
+    /// On Responses, whether the model accepts in-band `configuration_update`
+    /// items to switch reasoning effort without invalidating prompt caches
+    /// ([`ModelWire`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[garde(skip)]
+    pub reasoning_effort_updates: bool,
+    /// Persistent mode turn time budget advertised by the catalog, in seconds
+    /// ([`ModelWire`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub persistent_budget_seconds: Option<u32>,
 }
 
 impl ProviderModel {
@@ -134,6 +145,8 @@ impl ProviderModel {
         ModelWire {
             thinking_form: self.thinking_form,
             interleaved_thinking: self.interleaved_thinking,
+            reasoning_effort_updates: self.reasoning_effort_updates,
+            persistent_budget_seconds: self.persistent_budget_seconds,
         }
     }
 

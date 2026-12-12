@@ -138,6 +138,7 @@ impl Shard {
             blocks: Arc::new([]),
             tools: Arc::new([]),
             thinking: None,
+            baseline_thinking: None,
             service_tier_id: None,
             // A connection test is no session's: nothing extends it.
             prompt_cache: PromptCache::Off,

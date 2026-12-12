@@ -192,6 +192,15 @@ pub struct ModelSelection {
 /// off (`crates/shared-types/src/catalog.rs`).
 pub const THINKING_OFF: &str = "disabled";
 
+/// The catalog effort name for persistent reasoning, which is root-only and
+/// never inherited or configured on subagents or small models.
+pub const PERSISTENT_EFFORT: &str = "persistent";
+
+/// Preferred fixed effort when clamping a persistent selection for a subagent
+/// or small model; falls back to the last non-persistent effort in the model's
+/// capabilities when not offered.
+const NON_PERSISTENT_FALLBACK: &str = "xhigh";
+
 impl ModelSelection {
     /// The thinking effort the selection's thinking setting names, as a
     /// conversation's model settings show it: its effort, [`THINKING_OFF`]
@@ -205,6 +214,42 @@ impl ModelSelection {
             ThinkingConfig::Disabled {} => Some(THINKING_OFF),
             ThinkingConfig::Budget { .. } => None,
         }
+    }
+
+    /// Returns this selection unchanged unless it selects [`PERSISTENT_EFFORT`],
+    /// in which case it clamps to `"xhigh"` when offered, else the last
+    /// non-persistent effort the model lists, else no thinking setting.
+    pub fn without_persistent(mut self) -> Self {
+        if self.thinking_effort() != Some(PERSISTENT_EFFORT) {
+            return self;
+        }
+        let replacement = self.model.thinking.iter().find_map(|capability| {
+            let efforts = match capability {
+                ThinkingCapability::Adaptive { efforts }
+                | ThinkingCapability::Effort { efforts, .. } => efforts,
+                ThinkingCapability::Budget { .. } | ThinkingCapability::Disabled {} => return None,
+            };
+            let chosen = efforts
+                .iter()
+                .find(|effort| effort.as_str() == NON_PERSISTENT_FALLBACK)
+                .or_else(|| {
+                    efforts
+                        .iter()
+                        .rev()
+                        .find(|effort| effort.as_str() != PERSISTENT_EFFORT)
+                })?;
+            Some(chosen.clone())
+        });
+        self.thinking = match (self.thinking, replacement) {
+            (Some(ThinkingConfig::Adaptive { .. }), Some(effort)) => {
+                Some(ThinkingConfig::Adaptive { effort })
+            }
+            (Some(ThinkingConfig::Effort { summary, .. }), Some(effort)) => {
+                Some(ThinkingConfig::Effort { effort, summary })
+            }
+            _ => None,
+        };
+        self
     }
 }
 
@@ -249,6 +294,12 @@ pub struct ModelWire {
     /// thinking, as DeepSeek's thinking mode requires. A model that does not
     /// know the field may refuse it.
     pub interleaved_thinking: bool,
+    /// Responses: whether the model accepts in-band `configuration_update`
+    /// items to switch reasoning effort mid-window without invalidating the
+    /// cached prefix.
+    pub reasoning_effort_updates: bool,
+    /// Persistent mode: turn time budget advertised by the catalog, in seconds.
+    pub persistent_budget_seconds: Option<u32>,
 }
 
 /// One way a model can think, as its catalog offers it. Effort levels are the

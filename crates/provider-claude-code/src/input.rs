@@ -175,7 +175,7 @@ pub(crate) fn new_user_messages(items: &[InferenceItem], sent: usize) -> (Vec<u8
     let mut messages = user_messages(items).skip(sent).peekable();
     while let Some(content) = messages.next() {
         let uuid = uuid::Uuid::new_v4().to_string();
-        let message = Message::user(content);
+        let message = Message::user(&content);
         let should_query = messages.peek().is_some().then_some(false);
         lines.extend(line(&Input::User {
             message,
@@ -188,18 +188,24 @@ pub(crate) fn new_user_messages(items: &[InferenceItem], sent: usize) -> (Vec<u8
     (lines, last)
 }
 
-/// The content of every user message and steer of `items`, in order.
-pub(crate) fn user_messages(items: &[InferenceItem]) -> impl Iterator<Item = &Vec<UserPart>> {
+/// The content of every user message, steer, and developer context of `items`,
+/// in order.
+pub(crate) fn user_messages(
+    items: &[InferenceItem],
+) -> impl Iterator<Item = Cow<'_, [UserPart]>> {
     user_message_items(items).map(|(_, content)| content)
 }
 
 /// The same, each with its index in `items`.
 pub(crate) fn user_message_items(
     items: &[InferenceItem],
-) -> impl Iterator<Item = (usize, &Vec<UserPart>)> {
+) -> impl Iterator<Item = (usize, Cow<'_, [UserPart]>)> {
     items.iter().enumerate().filter_map(|(index, item)| match item {
         InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
-            Some((index, content))
+            Some((index, Cow::Borrowed(content.as_slice())))
+        }
+        InferenceItem::DeveloperContext { text } => {
+            Some((index, Cow::Owned(vec![UserPart::Text(text.clone())])))
         }
         _ => None,
     })

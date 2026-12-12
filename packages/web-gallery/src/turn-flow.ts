@@ -1186,7 +1186,7 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
     const at = state.blocks.findLastIndex((block) => block.type === 'user')
     const message = state.blocks[at]
     if (stopped === 'running' && state.pendingSteers.length === 0 && message?.type === 'user' &&
-      state.blocks.slice(at + 1).every((block) => block.type === 'context')) {
+      state.blocks.slice(at + 1).every((block) => block.type === 'context' || block.type === 'reasoning_update')) {
       state.blocks = state.blocks.slice(0, at)
       giveBack(message.content, 'queue')
       return

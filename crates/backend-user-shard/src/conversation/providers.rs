@@ -29,9 +29,8 @@ use jush_provider_common::{
 };
 use jush_provider_registry::rotation::{Candidate, Choice, Running, USED_UP_FOR_MS, window_used_up};
 use jush_shared_types::{
-    AccountSwitchCause, AgentAccount, Metered, Model, ModelSelection, NodeId, QuotaWindowName, Rotation, Timestamp,
-    UnavailableSetting,
-    session_context_window,
+    AccountSwitchCause, AgentAccount, Metered, Model, ModelSelection, ModelWire, NodeId,
+    QuotaWindowName, Rotation, Timestamp, UnavailableSetting, session_context_window,
 };
 use jush_web_api_protocol::conversations::ModelSettings;
 use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId, UserId};
@@ -149,6 +148,7 @@ impl ProviderResolver for ConversationProviders {
             let mut runtime = ConversationRuntime {
                 scope,
                 selection: model.clone(),
+                wire: ModelWire::default(),
                 current: None,
                 prepares_ahead: false,
                 account: None,
@@ -156,11 +156,11 @@ impl ProviderResolver for ConversationProviders {
             };
             // The active account's runtime until the session's first
             // request names or takes its own.
-            let selection = current_selection(&self.services, &entry, model.clone())
+            let (selection, wire) = current_selection_with_wire(&self.services, &entry, model.clone())
                 .await
                 .map_err(|error| ResolveError::Failed(error.to_string()))?;
             runtime
-                .serve(&entry, selection, None)
+                .serve(&entry, selection, wire, None)
                 .await
                 .map_err(|failure| ResolveError::Failed(failure.message))?;
             Ok(Box::new(runtime) as Box<dyn ProviderRuntime>)
@@ -263,6 +263,7 @@ impl ProviderResolver for ConversationProviders {
             shard
                 .chosen_selection(&chosen)
                 .await
+                .map(ModelSelection::without_persistent)
                 .map_err(|refusal| missing(&model.model_id, refusal))
         })
     }
@@ -295,9 +296,21 @@ async fn current_selection(
     entry: &ProviderEntry,
     selection: ModelSelection,
 ) -> Result<ModelSelection, jush_provider_registry::catalog::NotConfigured> {
+    current_selection_with_wire(services, entry, selection)
+        .await
+        .map(|(selection, _)| selection)
+}
+
+async fn current_selection_with_wire(
+    services: &Services,
+    entry: &ProviderEntry,
+    selection: ModelSelection,
+) -> Result<(ModelSelection, ModelWire), jush_provider_registry::catalog::NotConfigured> {
     let registry = &services.provider_registry;
     let provider = registry.provider_for(entry).await;
-    registry.current_selection(entry, &provider, selection).await
+    registry
+        .current_selection_with_wire(entry, &provider, selection)
+        .await
 }
 
 /// Whose requests a session's runtime makes, and what it builds its
@@ -370,6 +383,7 @@ pub(crate) fn lent_runtime(
             thinking: None,
             service_tier_id: None,
         },
+        wire: ModelWire::default(),
         current: None,
         prepares_ahead: false,
         account: None,
@@ -401,13 +415,14 @@ pub(crate) async fn lent_limits(
     let mut runtime = ConversationRuntime {
         scope,
         selection: first.clone(),
+        wire: ModelWire::default(),
         current: None,
         prepares_ahead: false,
         account: None,
         running: None,
     };
     runtime
-        .serve(entry, first.clone(), entry.active())
+        .serve(entry, first.clone(), ModelWire::default(), entry.active())
         .await
         .map_err(|failure| failure.message)?;
     let limits = models
@@ -424,6 +439,9 @@ struct ConversationRuntime {
     /// The selection of the latest request, with the facts of the entry's
     /// catalog applied.
     selection: ModelSelection,
+    /// Wire facts for `selection.model.id` from the entry's catalog (cached or
+    /// live), available immediately after restart.
+    wire: ModelWire,
     current: Option<Current>,
     /// Whether the entry's provider runs a process it prepares ahead; its
     /// family, and so this, never changes.
@@ -507,7 +525,7 @@ impl ConversationRuntime {
             thinking: request.thinking.clone(),
             service_tier_id: request.service_tier_id.clone(),
         };
-        let selection = current_selection(&self.scope.services, &entry, requested)
+        let (selection, wire) = current_selection_with_wire(&self.scope.services, &entry, requested)
             .await
             .map_err(|error| refused(error.to_string(), None))?;
         let rotation = entry.rotation();
@@ -525,7 +543,7 @@ impl ConversationRuntime {
                 (Some(account), announce)
             }
         };
-        self.serve(&entry, selection, account.as_ref()).await?;
+        self.serve(&entry, selection, wire, account.as_ref()).await?;
         Ok(Admitted {
             output_limit: self.selection.model.output_limit.and_then(NonZeroU32::new),
             rotates: rotation != Rotation::Manual,
@@ -778,7 +796,8 @@ impl ConversationRuntime {
         self.account = Some(next.clone());
         self.running = Some(running);
         let selection = self.selection.clone();
-        self.serve(&entry, selection, Some(&next)).await.map_err(drop)?;
+        let wire = self.wire;
+        self.serve(&entry, selection, wire, Some(&next)).await.map_err(drop)?;
         // The other agents on an account signed out take another ahead.
         if cause == AccountSwitchCause::SignedOut {
             provider_registry.rotation().changed(&entry.id);
@@ -823,6 +842,7 @@ impl ConversationRuntime {
         &mut self,
         entry: &ProviderEntry,
         selection: ModelSelection,
+        wire: ModelWire,
         account: Option<&CredentialId>,
     ) -> Result<(), ProviderFailure> {
         if let EntryCredential::Subscription { active: None, .. } = &entry.credential {
@@ -884,6 +904,7 @@ impl ConversationRuntime {
             });
         }
         self.selection = selection;
+        self.wire = wire;
         Ok(())
     }
 
@@ -1123,6 +1144,7 @@ impl ProviderRuntime for ConversationRuntime {
         Box::new(Self {
             scope: self.scope.clone(),
             selection: self.selection.clone(),
+            wire: self.wire,
             current: self.current.as_ref().map(|current| Current {
                 provider: current.provider.clone(),
                 model: current.model.clone(),
@@ -1233,10 +1255,17 @@ impl ProviderRuntime for ConversationRuntime {
         }
     }
 
-    fn prompt_prefix_addition(&self, request: &InferenceRequest) -> Option<&'static str> {
-        match &self.current {
-            Some(current) => current.runtime.prompt_prefix_addition(request),
-            None => None,
+    fn model_wire(&self, model_id: &str) -> Option<ModelWire> {
+        // Live catalog facts take precedence over the cached selection wire so
+        // capability removals take effect immediately, while `self.wire` covers
+        // restarts before the live catalog has been fetched.
+        if let Some(wire) = self
+            .current
+            .as_ref()
+            .and_then(|current| current.runtime.model_wire(model_id))
+        {
+            return Some(wire);
         }
+        (model_id == self.selection.model.id).then_some(self.wire)
     }
 }

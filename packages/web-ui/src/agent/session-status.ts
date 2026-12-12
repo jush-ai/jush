@@ -235,7 +235,7 @@ export function turnRecovery(
  * the backend refuses a `clear` frame.
  */
 export function nothingToClear(blocks: readonly { type: string }[]): boolean {
-  const last = blocks.findLast((block) => block.type !== 'context')
+  const last = blocks.findLast((block) => block.type !== 'context' && block.type !== 'reasoning_update')
   return last === undefined || last.type === 'clear'
 }
 

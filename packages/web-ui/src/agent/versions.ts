@@ -52,7 +52,7 @@ export function versionPlaces(
       }
       continue
     }
-    if (block.type !== 'context' && block.type !== 'steer') {
+    if (block.type !== 'context' && block.type !== 'reasoning_update' && block.type !== 'steer') {
       answered = true
     }
     if (versions && !answer) {

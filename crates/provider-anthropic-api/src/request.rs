@@ -392,6 +392,13 @@ fn item_content(item: &InferenceItem) -> Option<(Role, Vec<Content<'_>>)> {
         InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
             (Role::User, user_content(content))
         }
+        InferenceItem::DeveloperContext { text } => (
+            Role::User,
+            vec![Block::Text {
+                text: Cow::Borrowed(text),
+            }],
+        ),
+        InferenceItem::ReasoningUpdate { .. } => return None,
         InferenceItem::AssistantText { text, .. } => (
             Role::Assistant,
             vec![Block::Text {

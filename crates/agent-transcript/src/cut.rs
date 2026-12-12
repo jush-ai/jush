@@ -3,7 +3,8 @@
 //! blocks; the window compaction summarizes is [`crate::compaction`]'s.
 
 use jush_shared_types::{
-    AgentMessageBlock, Block, BlockId, ErrorBlock, OpaqueView, TextBlock, ToolCallStatus, TurnId, is_blank,
+    AgentMessageBlock, Block, BlockId, ErrorBlock, OpaqueView, TextBlock, ToolCallStatus, TurnId,
+    WakeupPlacement, is_blank,
 };
 
 use jush_agent_store::Kind;
@@ -118,7 +119,13 @@ pub fn rewind(blocks: &[Block]) -> Option<Rewind> {
             continue;
         };
         let first_of_turn = !seen.contains(&turn);
-        if opens_input_turn(block) || (matches!(block, Block::AgentMessage(_)) && first_of_turn) {
+        let opens_turn = matches!(block, Block::User(_))
+            || matches!(
+                block,
+                Block::Wakeup(wakeup) if wakeup.placement == WakeupPlacement::NewTurn
+            )
+            || (matches!(block, Block::AgentMessage(_)) && first_of_turn);
+        if opens_turn {
             start = Some(index);
         }
         if first_of_turn {
@@ -147,6 +154,7 @@ pub fn turn_of(block: &Block) -> Option<&TurnId> {
     match block {
         Block::User(block) => Some(&block.turn_id),
         Block::Context(block) => Some(&block.turn_id),
+        Block::ReasoningUpdate(block) => Some(&block.turn_id),
         Block::Wakeup(block) => Some(&block.turn_id),
         Block::Steer(block) => Some(&block.turn_id),
         Block::AgentMessage(block) => Some(&block.turn_id),

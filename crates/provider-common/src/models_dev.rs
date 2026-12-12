@@ -681,6 +681,8 @@ impl ModelsDevModel {
             }),
             thinking_form: wire.thinking_form,
             interleaved_thinking: wire.interleaved_thinking,
+            reasoning_effort_updates: wire.reasoning_effort_updates,
+            persistent_budget_seconds: wire.persistent_budget_seconds,
         }
     }
 
@@ -707,6 +709,8 @@ impl ModelsDevModel {
                 }
                 _ => false,
             },
+            reasoning_effort_updates: false,
+            persistent_budget_seconds: None,
         }
     }
 

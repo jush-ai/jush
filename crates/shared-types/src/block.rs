@@ -43,6 +43,10 @@ pub enum Block {
     /// The agent's account reached its limit and the agent went on with
     /// another (`crates/provider-registry/src/rotation.rs`); the model never sees it.
     AccountSwitch(AccountSwitchBlock),
+    /// An in-band reasoning-effort change recorded mid-window so models that
+    /// support `configuration_update` keep their pinned baseline and cached
+    /// prefix across switches; hidden from the user.
+    ReasoningUpdate(ReasoningUpdateBlock),
     /// Compaction's summary, where the kept history begins.
     CompactionBoundary(CompactionBoundaryBlock),
     /// Compaction's estimate of what it summarized, at the end.
@@ -70,6 +74,7 @@ macro_rules! on_block {
             Block::Response($inner) => $body,
             Block::Error($inner) => $body,
             Block::AccountSwitch($inner) => $body,
+            Block::ReasoningUpdate($inner) => $body,
             Block::CompactionBoundary($inner) => $body,
             Block::CompactionMarker($inner) => $body,
             Block::Clear($inner) => $body,
@@ -106,6 +111,7 @@ impl Block {
             | Block::Response(_)
             | Block::Error(_)
             | Block::AccountSwitch(_)
+            | Block::ReasoningUpdate(_)
             | Block::CompactionMarker(_)
             | Block::Clear(_) => {
                 &[]
@@ -131,6 +137,7 @@ impl Block {
             | Block::Response(_)
             | Block::Error(_)
             | Block::AccountSwitch(_)
+            | Block::ReasoningUpdate(_)
             | Block::CompactionMarker(_)
             | Block::Clear(_) => {
                 None
@@ -538,11 +545,17 @@ pub struct ContextBlock {
 pub const INSTRUCTIONS_SOURCE: &str = "instructions";
 
 /// Whether replay sends a context block of `source` whole: the instructions,
-/// and the pinned documents, which a limit of their own bounds. Replay keeps
-/// only the start and the end of any other long text.
+/// pinned documents, and persistent-mode guidance, each bounded by its owner.
+/// Replay keeps only the start and the end of any other long text.
 pub fn sent_whole(source: &str) -> bool {
-    source == INSTRUCTIONS_SOURCE || source == PINNED_DOCUMENTS_SOURCE
+    source == INSTRUCTIONS_SOURCE
+        || source == PINNED_DOCUMENTS_SOURCE
+        || source == PERSISTENT_MODE_SOURCE
 }
+
+/// The context source of persistent-mode instructions and turn time budgets
+/// (`crates/backend-user-shard/src/conversation/persistent_mode.rs`).
+pub const PERSISTENT_MODE_SOURCE: &str = "persistent_mode";
 
 /// The context source of what the user asked aside, in side questions.
 pub const SIDE_QUESTIONS_SOURCE: &str = "side_questions";
@@ -1008,6 +1021,35 @@ pub struct AccountSwitchBlock {
     #[schemars(with = "Nullable<Timestamp>")]
     #[garde(skip)]
     pub resets_at: Option<Timestamp>,
+}
+
+/// An in-band reasoning-effort change recorded mid-window when a model accepts
+/// `configuration_update` items; hidden from the user and replayed in place so
+/// the request's top-level reasoning baseline stays pinned and prompt caches
+/// survive effort and Persistent toggles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReasoningUpdateBlock {
+    #[garde(skip)]
+    pub id: BlockId,
+    #[garde(skip)]
+    pub turn_id: TurnId,
+    #[garde(skip)]
+    pub created_at: Timestamp,
+    /// The request the block belongs to: the id of the `user` block that
+    /// starts it, the block's own for a `user` block, which the backend sets
+    /// as it stores the block and never changes; absent for a block before
+    /// the transcript's first `user` block (`crates/agent-store/src/changes.rs`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "BlockId")]
+    #[garde(skip)]
+    pub request: Option<BlockId>,
+    #[garde(dive)]
+    pub model: ModelSelection,
 }
 
 /// The stopped marker. The user sees it until the turn is continued.

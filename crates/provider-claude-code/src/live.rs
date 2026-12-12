@@ -204,7 +204,9 @@ struct Sent {
 impl Sent {
     fn of(items: &[InferenceItem]) -> Self {
         Self {
-            messages: input::user_messages(items).cloned().collect(),
+            messages: input::user_messages(items)
+                .map(|content| content.into_owned())
+                .collect(),
         }
     }
 
@@ -217,7 +219,7 @@ impl Sent {
         let mut given = input::user_messages(items);
         self.messages
             .iter()
-            .any(|sent| given.next() != Some(sent))
+            .any(|sent| given.next().as_deref() != Some(sent.as_slice()))
     }
 }
 
@@ -960,9 +962,11 @@ impl LiveCli {
             .map(|(index, _)| index);
         self.mirror.gave(given);
         self.unanswered = last;
-        self.sent
-            .messages
-            .extend(input::user_messages(&request.items).skip(sent).cloned());
+        self.sent.messages.extend(
+            input::user_messages(&request.items)
+                .skip(sent)
+                .map(|content| content.into_owned()),
+        );
         Ok(())
     }
 

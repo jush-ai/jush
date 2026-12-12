@@ -107,6 +107,7 @@ pub trait SessionRuntime {
         &'a self,
         seen: &'a [SeenContext<'a>],
         turn: &'a TurnId,
+        meta: ContextMeta<'a>,
     ) -> LocalBoxFuture<'a, Vec<NewContext>>;
 
     /// The tools the model may call.
@@ -302,6 +303,17 @@ pub struct RunningWork {
     pub subagents: Vec<(u64, String)>,
 }
 
+/// Turn-level facts passed to context sources before each request.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextMeta<'a> {
+    /// Active thinking effort for the request about to be sent.
+    pub thinking_effort: Option<&'a str>,
+    /// Persistent-mode turn time budget advertised by the catalog, in seconds.
+    pub persistent_budget_seconds: Option<u32>,
+    /// When the active turn started (preserved across mid-turn compaction).
+    pub turn_started_at: jush_shared_types::Timestamp,
+}
+
 /// A context block the model receives, as its source sees it.
 #[derive(Debug, Clone, Copy)]
 pub struct SeenContext<'a> {
@@ -313,6 +325,8 @@ pub struct SeenContext<'a> {
     /// Written by the running action: since the turn started, or since it
     /// last resumed, was retried or ran again.
     pub current: bool,
+    /// When the block was written.
+    pub created_at: jush_shared_types::Timestamp,
 }
 
 /// What one context source answered: a new block's source and text, for

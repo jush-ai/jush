@@ -32,6 +32,7 @@ mod live_reads;
 pub(crate) mod notifications;
 pub(crate) mod project_files;
 pub(crate) mod organize;
+mod persistent_mode;
 pub(crate) mod pins;
 pub(crate) mod product;
 mod providers;
@@ -239,6 +240,7 @@ fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn Conte
     let instructions = Rc::new(Instructions::new(shard.clone())) as Rc<dyn ContextSource>;
     let side_questions = Rc::new(side_questions::Told::new(shard.clone())) as Rc<dyn ContextSource>;
     let pinned = Rc::new(pins::Pins { shard: shard.clone() }) as Rc<dyn ContextSource>;
+    let persistent = Rc::new(persistent_mode::PersistentMode) as Rc<dyn ContextSource>;
     let time = Rc::new(user_time::UserTime { shard: shard.clone() }) as Rc<dyn ContextSource>;
     let plugins = services
         .plugins
@@ -253,6 +255,6 @@ fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn Conte
     [instructions, execution, pinned, side_questions]
         .into_iter()
         .chain(plugins)
-        .chain(std::iter::once(time))
+        .chain([persistent, time])
         .collect()
 }

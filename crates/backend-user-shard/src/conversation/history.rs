@@ -1073,6 +1073,7 @@ fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
         | Block::Thinking(_)
         | Block::Opaque(_)
         | Block::Context(_)
+        | Block::ReasoningUpdate(_)
         | Block::Wakeup(_)
         | Block::Response(_)
         | Block::CompactionMarker(_) => None,

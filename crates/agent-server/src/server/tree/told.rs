@@ -165,6 +165,11 @@ pub(super) fn follows_input(blocks: &[Block]) -> bool {
     blocks
         .iter()
         .rev()
-        .find(|block| !matches!(block, Block::Context(_) | Block::AccountSwitch(_)))
+        .find(|block| {
+            !matches!(
+                block,
+                Block::Context(_) | Block::AccountSwitch(_) | Block::ReasoningUpdate(_)
+            )
+        })
         .is_some_and(|block| matches!(block, Block::User(_) | Block::Steer(_)))
 }

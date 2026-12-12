@@ -702,6 +702,9 @@ impl<H: DeviceResolver> NodeRuntime<H> {
             node: &self.node,
             root: &self.root,
             placement,
+            thinking_effort: None,
+            persistent_budget_seconds: None,
+            turn_started_at: None,
         }
     }
 
@@ -894,11 +897,17 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         &'a self,
         seen: &'a [SeenContext<'a>],
         turn: &'a TurnId,
+        meta: jush_agent_session::ContextMeta<'a>,
     ) -> LocalBoxFuture<'a, Vec<NewContext>> {
         Box::pin(async move {
             let placement = self.record.borrow().placement.clone();
             let device = self.device_elsewhere().await;
-            let node = self.context_in(placement.as_ref());
+            let node = NodeContext {
+                thinking_effort: meta.thinking_effort,
+                persistent_budget_seconds: meta.persistent_budget_seconds,
+                turn_started_at: Some(meta.turn_started_at),
+                ..self.context_in(placement.as_ref())
+            };
             let asked = self.context.iter().map(|source| async move {
                 let name = source.name();
                 let own: Vec<SeenBlock<'_>> = seen
@@ -908,6 +917,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                         text: seen.text,
                         instructions: seen.instructions,
                         current: seen.current,
+                        created_at: seen.created_at,
                     })
                     .collect();
                 (name, source.context(node, turn, &own).await)

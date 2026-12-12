@@ -31,9 +31,9 @@ use jush_provider_common::{
 use jush_shared_types::{
     comments_content, sent_whole,
     AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
-    DocumentSource, EXECUTION_SOURCE, INSTRUCTIONS_SOURCE,
+    DocumentSource, EXECUTION_SOURCE, INSTRUCTIONS_SOURCE, PERSISTENT_MODE_SOURCE,
     PermissionOutcome,
-    FileExtension, MediaSource, Model, ModelMediaKind, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
+    FileExtension, MediaSource, Model, ModelMediaKind, ThinkingConfig, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
     ToolCallBlock, ToolResultContentBlock, UserContentBlock, WakeupPlacement,
     attachment_tag, char_offset,
     file_extension_support, model_accepts_media_type,
@@ -267,6 +267,79 @@ fn leading_shared_breakpoint(blocks: &[Block], leading: &[usize]) -> Option<usiz
     last
 }
 
+/// The pinned reasoning-effort baseline and latest effective effort for one
+/// `(provider_id, model_id)` in the current compaction window (after any model
+/// switch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningWindow {
+    /// Index in `blocks` of the first answered `Block::Response` for this
+    /// `(provider_id, model_id)` after the latest model switch in the window.
+    pub baseline_index: Option<usize>,
+    /// The pinned `ThinkingConfig` of that baseline response.
+    pub baseline_thinking: Option<ThinkingConfig>,
+    /// Effective catalog effort at the tail of `blocks`: the latest
+    /// `Block::ReasoningUpdate` after `baseline_index` for this model, or the
+    /// baseline response's effort.
+    pub tail_effort: Option<String>,
+}
+
+/// Computes the reasoning-effort window for `(provider_id, model_id)` from the
+/// last compaction boundary or clear on, resetting whenever another model
+/// answered more recently.
+pub fn reasoning_window(blocks: &[Block], provider_id: &str, model_id: &str) -> ReasoningWindow {
+    let start = replay_start(blocks);
+    let matches_model = |model: &jush_shared_types::ModelSelection| {
+        model.provider_id == provider_id && model.model.id == model_id
+    };
+    let span_start = blocks[start..]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(offset, block)| match block {
+            Block::Response(response) if !matches_model(&response.model) => {
+                Some(start + offset + 1)
+            }
+            _ => None,
+        })
+        .unwrap_or(start);
+    let Some((baseline_index, baseline_response)) = blocks[span_start..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, block)| match block {
+            Block::Response(response) if matches_model(&response.model) => {
+                Some((span_start + offset, response))
+            }
+            _ => None,
+        })
+    else {
+        return ReasoningWindow {
+            baseline_index: None,
+            baseline_thinking: None,
+            tail_effort: None,
+        };
+    };
+    let tail_effort = blocks[baseline_index + 1..]
+        .iter()
+        .rev()
+        .find_map(|block| match block {
+            Block::ReasoningUpdate(update) if matches_model(&update.model) => {
+                update.model.thinking_effort().map(str::to_owned)
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            baseline_response
+                .model
+                .thinking_effort()
+                .map(str::to_owned)
+        });
+    ReasoningWindow {
+        baseline_index: Some(baseline_index),
+        baseline_thinking: baseline_response.model.thinking.clone(),
+        tail_effort,
+    }
+}
+
 /// What `request` carries of its model's view.
 pub fn replay(request: &RequestView) -> Replay {
     let blocks = request.blocks();
@@ -290,6 +363,11 @@ pub fn replay(request: &RequestView) -> Replay {
                 let content = user.lead_content().iter().chain(&user.content).map(|part| request.user_part(part)).collect();
                 items.push(InferenceItem::UserMessage { content });
             }
+            Block::Context(context) if context.source == PERSISTENT_MODE_SOURCE => {
+                items.push(InferenceItem::DeveloperContext {
+                    text: context.text.clone(),
+                });
+            }
             Block::Context(context) => items.push(InferenceItem::UserMessage {
                 content: vec![if sent_whole(&context.source) {
                     UserPart::Text(context.text.clone())
@@ -297,6 +375,18 @@ pub fn replay(request: &RequestView) -> Replay {
                     bounded(&context.text)
                 }],
             }),
+            Block::ReasoningUpdate(update) => {
+                if let Some((baseline_index, provider_id)) = request.reasoning_updates_from
+                    && index > baseline_index
+                    && update.model.provider_id == provider_id
+                    && update.model.model.id == request.model.id
+                    && let Some(effort) = update.model.thinking_effort()
+                {
+                    items.push(InferenceItem::ReasoningUpdate {
+                        effort: effort.to_owned(),
+                    });
+                }
+            }
             Block::Wakeup(wakeup) => {
                 let content = request.reports(&wakeup.reports);
                 items.push(match wakeup.placement {
@@ -451,6 +541,10 @@ pub struct RequestView<'a> {
     messages: MediaKinds,
     /// The kinds of media the vendor's wire carries in a tool result.
     tool_results: MediaKinds,
+    /// When set, replays `Block::ReasoningUpdate` blocks after the given
+    /// baseline index for the same `(provider_id, model.id)` as
+    /// `InferenceItem::ReasoningUpdate`.
+    reasoning_updates_from: Option<(usize, &'a str)>,
 }
 
 impl<'a> RequestView<'a> {
@@ -469,7 +563,15 @@ impl<'a> RequestView<'a> {
             half_body: limits.body_bytes.map(|bytes| bytes / 2),
             messages: limits.messages,
             tool_results: limits.tool_results,
+            reasoning_updates_from: None,
         }
+    }
+
+    /// Replays in-band `Block::ReasoningUpdate` transitions recorded after
+    /// `baseline_index` for `provider_id` and this request's model.
+    pub fn with_reasoning_updates(mut self, baseline_index: usize, provider_id: &'a str) -> Self {
+        self.reasoning_updates_from = Some((baseline_index, provider_id));
+        self
     }
 
     /// Whether the request declares the tool `name`.

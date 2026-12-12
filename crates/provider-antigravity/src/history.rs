@@ -117,6 +117,8 @@ pub(crate) fn tokens(items: &[InferenceItem]) -> u64 {
             InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
                 text_tokens(&user_text(content))
             }
+            InferenceItem::DeveloperContext { text } => text_tokens(text),
+            InferenceItem::ReasoningUpdate { .. } => 0,
             InferenceItem::AssistantText { text, .. } => text_tokens(text),
             InferenceItem::ToolUse { tool_name, input, .. } => {
                 text_tokens(tool_name) + text_tokens(&input.to_string())
@@ -183,7 +185,9 @@ fn build_steps(
             && slice.iter().all(|item| {
                 matches!(
                     item,
-                    InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. }
+                    InferenceItem::UserMessage { .. }
+                        | InferenceItem::UserSteer { .. }
+                        | InferenceItem::DeveloperContext { .. }
                 )
             });
         let has_tool = slice.iter().any(|item| {
@@ -471,7 +475,31 @@ fn build_steps(
                     out.push(synthesize_generic(call, call_input, &result_text(output), *is_error));
                     synthesized_count += 1;
                 }
-                InferenceItem::AssistantThinking { .. } | InferenceItem::Opaque { .. } => {}
+                InferenceItem::DeveloperContext { text } => {
+                    end_response(&mut synth_response, &mut out, &mut synthesized_count);
+                    flush_unanswered_recorded_calls(
+                        &mut pending_recorded_calls,
+                        &recorded_calls,
+                        &[],
+                        &resolved[pos + 1..],
+                        items,
+                        &mut out,
+                        &mut synthesized_count,
+                    );
+                    let input_msg = Message::default()
+                        .text(2, text)
+                        .message(3, Message::default().text(1, text));
+                    out.push(BuiltStep {
+                        kind: USER_INPUT,
+                        status: DONE,
+                        payload: step(USER_INPUT, DONE).message(19, input_msg).0,
+                        from_record: false,
+                    });
+                    synthesized_count += 1;
+                }
+                InferenceItem::AssistantThinking { .. }
+                | InferenceItem::Opaque { .. }
+                | InferenceItem::ReasoningUpdate { .. } => {}
             }
         }
     }

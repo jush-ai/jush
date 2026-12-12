@@ -144,6 +144,15 @@ impl Shard {
         &self,
         model: &ModelSettings,
     ) -> Result<(ModelSettings, u32), ProfileRefusal> {
+        if model.thinking_effort.as_deref() == Some(jush_shared_types::PERSISTENT_EFFORT) {
+            return Err(ProfileRefusal::Model(
+                jush_backend_device_access::transition::ChangeRefusal::SettingUnavailable(
+                    jush_shared_types::UnavailableSetting::Effort(
+                        jush_shared_types::PERSISTENT_EFFORT.to_owned(),
+                    ),
+                ),
+            ));
+        }
         let selection = self
             .chosen_selection(model)
             .await

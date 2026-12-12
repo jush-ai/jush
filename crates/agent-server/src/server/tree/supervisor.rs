@@ -628,7 +628,8 @@ impl<H: DeviceResolver> Tree<H> {
         from: &ModelSelection,
         to: &ModelSelection,
     ) -> Result<(Box<dyn ProviderRuntime>, Option<ModelSwitch>), RuntimeError> {
-        if to == from {
+        let to = to.clone().without_persistent();
+        if &to == from {
             return Ok((self.child_runtime(server, owner, from).await?, None));
         }
         let landing = |runtime| ModelSwitch {
@@ -640,7 +641,7 @@ impl<H: DeviceResolver> Tree<H> {
             return Ok((runtime, Some(landing(None))));
         }
         match self.child_runtime(server, owner, from).await {
-            Ok(mut old) => match self.child_runtime(server, owner, to).await {
+            Ok(mut old) => match self.child_runtime(server, owner, &to).await {
                 Ok(new) => Ok((old, Some(landing(Some(new))))),
                 Err(error) => {
                     old.close().await;

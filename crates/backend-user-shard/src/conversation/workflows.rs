@@ -627,6 +627,11 @@ impl Shard {
             }),
             service_tier_id: profile.tier.clone(),
         };
+        if chosen.thinking_effort.as_deref() == Some(jush_shared_types::PERSISTENT_EFFORT) {
+            return Err(format!(
+                "persistent mode is available only on root conversations; change the profile's effort in {path}"
+            ));
+        }
         self.chosen_selection(&chosen).await.map_err(|refusal| match refusal {
             ChangeRefusal::SettingUnavailable(UnavailableSetting::Effort(effort)) => format!(
                 "model \"{model}\" does not offer the effort \"{effort}\"; change the profile's effort in {path}"
