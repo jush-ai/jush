@@ -69,8 +69,9 @@ const props = withDefaults(defineProps<{
   /**
    * The line the file was opened at, 1-based, which the view scrolls to and marks
    * for a moment as a search result is, in the file's text. Markdown, SVG and
-   * HTML stay in the view chosen, Preview unless Source is: the line shows once
-   * Source is chosen.
+   * HTML stay in the view chosen, Preview unless Source is: a Markdown
+   * document's Preview shows the block the line is in, while SVG and HTML,
+   * whose renderings keep no lines, show it once Source is chosen.
    */
   line?: number | null
   /** The width at the end that a tree shown over the file covers: the bar's controls and the centred states stay beside it. */
@@ -232,6 +233,7 @@ const startNote = computed(() => start.value?.phase === 'ready'
 const preview = ref<InstanceType<typeof FilePreview> | null>(null)
 // The editor loads apart, so its type is what it exposes.
 const editor = ref<{ reveal(line: number): void } | null>(null)
+const markdownDocument = ref<{ revealLine(line: number): void } | null>(null)
 
 /** Retry under a broken link's sentence: its folder, which said so, and the file, as the view reads it. */
 async function retryLink(): Promise<void> {
@@ -414,9 +416,10 @@ function download(): void {
     downloadUrl(props.source.contents.url(props.path, { download: true }), baseName(props.path))
 }
 
-/** Shows the line the file was opened at again, where the file shows its text. */
+/** Shows the line the file was opened at again, in its text or in its document. */
 function revealLine(line: number): void {
   editor.value?.reveal(line)
+  markdownDocument.value?.revealLine(line)
 }
 
 defineExpose({ readOpenedLink, revealLine })
@@ -471,10 +474,12 @@ defineExpose({ readOpenedLink, revealLine })
     />
     <MarkdownDocument
       v-else-if="editorReady && markdown && state.phase === 'ready' && place"
+      ref="markdownDocument"
       :text="state.text"
       :place="place"
       :contents="source.contents"
       :reloads="reloads"
+      :line="line"
       @open="emit('open', $event)"
     />
     <!-- One editor per file: a new text of it replaces the old in place. -->

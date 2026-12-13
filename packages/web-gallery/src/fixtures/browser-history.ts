@@ -12,15 +12,21 @@ interface Shown {
  * one shown, unless it says the same, `replace` takes the shown one's place,
  * and Back and Forward `restore` the step they reach, available while it
  * shows the view open. A step restored and then said again is no new step,
- * as the product's address does not change when it already says the same.
+ * as the product's address does not change when it already says the same;
+ * `same` says when two steps' addresses do, all they hold by default.
  */
-export function galleryHistory<T extends Shown>(current: () => T, restore: (step: T) => void) {
+export function galleryHistory<T extends Shown>(
+  current: () => T,
+  restore: (step: T) => void,
+  same: (a: T, b: T) => boolean = (a, b) => JSON.stringify(a) === JSON.stringify(b),
+) {
   const steps = shallowRef<T[]>([current()])
   const at = ref(0)
   return {
     step(): void {
       const now = current()
-      if (JSON.stringify(now) === JSON.stringify(steps.value[at.value])) {
+      const shown = steps.value[at.value]
+      if (shown && same(now, shown)) {
         return
       }
       steps.value = [...steps.value.slice(0, at.value + 1), now]

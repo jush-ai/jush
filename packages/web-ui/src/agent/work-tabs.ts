@@ -62,6 +62,8 @@ export interface IntentOutcome {
   selection: string
   pinned: PinnedTabs
   created: WorkTab | null
+  /** A tab the strip holds that takes new data, as its kind shows the request. */
+  updated: { id: string, data: unknown } | null
 }
 
 /**
@@ -75,7 +77,9 @@ export interface IntentOutcome {
  *   a link leaves the work showing it.
  * - A kind that keys its tabs selects the tab whose data has the request's key,
  *   where the strip holds one, as a second click on an attachment's card shows
- *   its tab again.
+ *   its tab again, and gives it the data the kind shows for the request from
+ *   the tab's, as a link to another line of a device's file shown moves its
+ *   tab to that line.
  *
  * Null when no kind opens the intent.
  */
@@ -95,24 +99,27 @@ export function openIntent(
     const tab = shown.tabsState.tabs.find((candidate) => candidate.id === inFront && candidate.kind === kind.kind)
     const parsed = tab ? kind.schema.safeParse(tab.data) : null
     if (tab && parsed?.success && sameData(parsed.data, opened(kind, request, parsed.data))) {
-      return { selection: tab.id, pinned, created: null }
+      return { selection: tab.id, pinned, created: null, updated: null }
     }
     const data = opened(kind, request, null)
     const same = keyedTab(kind, shown.tabsState.tabs, data)
     if (same) {
-      return { selection: same.id, pinned, created: null }
+      const held = kind.schema.safeParse(same.data)
+      const next = held.success ? opened(kind, request, held.data) : data
+      const updated = held.success && sameData(held.data, next) ? null : { id: same.id, data: next }
+      return { selection: same.id, pinned, created: null, updated }
     }
     const device = kind.deviceOf?.(data)
     const created = { id: crypto.randomUUID(), kind: kind.kind, ...(device === undefined ? {} : { device }), data }
-    return { selection: created.id, pinned, created }
+    return { selection: created.id, pinned, created, updated: null }
   }
   const stored = Object.hasOwn(pinned, kind.kind) ? kind.schema.safeParse(pinned[kind.kind]) : null
   const current = stored?.success ? stored.data : null
   const data = opened(kind, request, current)
   if (inFront === kind.kind && current !== null && sameData(current, data)) {
-    return { selection: inFront, pinned, created: null }
+    return { selection: inFront, pinned, created: null, updated: null }
   }
-  return { selection: kind.kind, pinned: { ...pinned, [kind.kind]: data }, created: null }
+  return { selection: kind.kind, pinned: { ...pinned, [kind.kind]: data }, created: null, updated: null }
 }
 
 /**

@@ -44,6 +44,12 @@ export const fileDataSchema = z.object({
    * once, and drops it, keeping the file it shows.
    */
   search: z.literal(true).optional(),
+  /**
+   * A link to the line shown asked for it again: the view brings the line
+   * into view and marks it, once, and drops it, as a browser scrolls again
+   * to the fragment of a link to the page it shows.
+   */
+  reveal: z.literal(true).optional(),
 })
 export type FileData = z.infer<typeof fileDataSchema>
 
@@ -103,12 +109,24 @@ export function showMode(data: FileData, mode: 'preview' | 'source'): FileData {
   return data.view === mode ? data : { ...data, view: mode }
 }
 
-/** The view showing `path` as the `file` intent asks: in the tree too when `tree`, as Show in Files asks. */
+/**
+ * The view showing `path` as the `file` intent asks: in the tree too when
+ * `tree`, as Show in Files asks, and at its line again when it shows that
+ * line already, whichever directory its tree shows.
+ */
 export function openFile(data: FileData, payload: IntentPayloads['file']): FileData {
   if (payload.search)
     return { ...data, search: true }
-  const shown = showFile(data, payload.path, payload.line, payload.root)
+  const opened = showFile(data, payload.path, payload.line, payload.root)
+  const again = payload.line !== undefined && data.path === payload.path && data.line === payload.line
+  const shown = again ? { ...opened, reveal: true as const } : opened
   return payload.tree ? { ...shown, tree: true } : shown
+}
+
+/** The view as it is once it showed its line again. */
+export function lineRevealed(data: FileData): FileData {
+  const { reveal: _shown, ...rest } = data
+  return rest
 }
 
 /** The view as it is once its tree showed the file Show in Files asked for. */
@@ -153,8 +171,9 @@ export const filePlace = definePlace({
       // An older page wrote Preview too.
       ...(place.view === 'source' ? { view: place.view } : {}),
       ...(place.folder === undefined ? {} : { folder: place.folder }),
-      // Show in Files is asked of the file it was asked for.
+      // Show in Files is asked of the file it was asked for, and its line again of that line.
       ...(current.tree && current.path === path ? { tree: true as const } : {}),
+      ...(current.reveal && current.path === path && current.line === place.line ? { reveal: true as const } : {}),
       // Search in Files is asked of the view whatever file it shows.
       ...(current.search ? { search: true as const } : {}),
     }

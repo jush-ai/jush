@@ -28,6 +28,23 @@ function scroller(element: HTMLElement): HTMLElement | null {
   return null
 }
 
+/**
+ * How much smaller than its layout `element` is drawn: below 1 while a window
+ * that holds it grows into place, whose rectangles are drawn scaled while its
+ * scroll is not.
+ */
+export function drawnScale(element: HTMLElement): number {
+  // The layout's own height, unrounded: `offsetHeight` rounds it to a whole
+  // pixel, which would read as a scale and move a long reveal.
+  const style = getComputedStyle(element)
+  const edges = style.boxSizing === 'border-box'
+    ? 0
+    : [style.paddingTop, style.paddingBottom, style.borderTopWidth, style.borderBottomWidth]
+        .reduce((sum, width) => sum + Number.parseFloat(width), 0)
+  const height = Number.parseFloat(style.height) + edges
+  return height > 0 ? element.getBoundingClientRect().height / height : 1
+}
+
 /** Scrolls the element's scroller so the element stands where `revealOffset` places it. */
 export function revealElement(element: HTMLElement): void {
   const parent = scroller(element)
@@ -35,5 +52,6 @@ export function revealElement(element: HTMLElement): void {
     return
   const view = parent.getBoundingClientRect()
   const box = element.getBoundingClientRect()
-  parent.scrollTop += box.top - view.top - revealOffset(box.height, parent.clientHeight)
+  const scale = drawnScale(parent)
+  parent.scrollTop += (box.top - view.top) / scale - revealOffset(box.height / scale, parent.clientHeight)
 }

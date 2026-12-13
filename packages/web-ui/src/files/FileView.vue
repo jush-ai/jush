@@ -135,7 +135,12 @@ function openFound(path: string, line: number | null): void {
   emit('open', path, line ?? undefined)
 }
 
-defineExpose({ showInTree, showSearch })
+/** The line the file was opened at, shown and marked again, as a second link to it asks. */
+function revealLine(line: number): void {
+  content.value?.revealLine(line)
+}
+
+defineExpose({ showInTree, showSearch, revealLine })
 
 // A file the tree opened, whose link the tree has just read again.
 let openedFromTree: string | null = null

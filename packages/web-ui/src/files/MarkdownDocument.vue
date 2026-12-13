@@ -11,6 +11,10 @@ import {
   type SourceBlock,
 } from '../markdown/document'
 import { followMathWait } from '../markdown/math'
+import { SOURCE_LINE_ATTRIBUTE, sourceLineAt } from '../markdown/source-lines'
+import { markFound } from '../ui/found-highlight'
+import { drawnScale, revealElement } from '../ui/reveal'
+import { rangeOf } from '../agent/comments/anchors'
 import { useDocumentImages } from './document-images'
 import type { FileContents } from './types'
 import { useMarkdownRenderVersion } from '../markdown/render-version'
@@ -35,6 +39,11 @@ import { t } from './locales/text'
  * it, a `#` link scrolls the document to its heading or anchor, and a web link
  * opens in a new tab of the web browser.
  *
+ * Opened at a line, it brings what shows the line into view and marks it for
+ * a moment, as a code view marks its line: the block that starts on or before
+ * it, and a code block's line itself (`source-lines.ts`). It does so when it
+ * first shows the file and for each new line, not for a new text of the file.
+ *
  * Its words take comments as a reply's do, where the conversation's page and
  * the document's host take them (`document-comments.ts`): a selection offers
  * Comment, and each comment's mark and box stand on the words it quotes until
@@ -57,6 +66,8 @@ const props = defineProps<{
   contents?: FileContents
   /** Counts the times the document was read again; each time, the images that did not load try again. */
   reloads?: number
+  /** The line of the source the document was opened at, from 1. */
+  line?: number | null
 }>()
 const emit = defineEmits<{ open: [path: string] }>()
 
@@ -315,12 +326,30 @@ function show(at: HTMLElement, html: string): void {
   let next = at.firstChild
   for (const node of fresh) {
     const place = kept.get(node)
-    if (place)
+    if (place) {
+      // The place keeps its page, and takes the line the new text puts it on.
+      const line = (node as Element).getAttribute(SOURCE_LINE_ATTRIBUTE)
+      if (line === null)
+        place.removeAttribute(SOURCE_LINE_ATTRIBUTE)
+      else
+        place.setAttribute(SOURCE_LINE_ATTRIBUTE, line)
       next = place.nextSibling
-    else
+    } else {
       at.insertBefore(node, next)
+    }
   }
 }
+
+/**
+ * The line the document shows, from when it is asked for until the reader
+ * moves the document or the file's text changes. Images, drawn blocks and
+ * formulas that take their room above it, a render that draws its nodes
+ * anew, and a window put away and shown again leave it where it was
+ * brought, as a browser keeps a page's fragment in view while the page
+ * loads. `marked` says whether its mark has played, and `mark` is what
+ * the mark plays on while it does.
+ */
+let held: { line: number, marked: boolean, mark: HTMLElement | null } | null = null
 
 // The render in the article, each code block's Copy, as a message's has, in
 // the frame the renderer gives it, and each drawn block's place.
@@ -330,10 +359,109 @@ watch([shownHtml, article], ([html, at]) => {
   if (at) {
     show(at, html)
     followMathWait(at)
+    settle()
   }
   codeBlocks.value = [...at?.querySelectorAll<HTMLElement>('.code-block') ?? []]
   blockPlaces.value = [...at?.querySelectorAll<HTMLElement>(`[${SOURCE_BLOCK_ATTRIBUTE}]`) ?? []]
 }, { immediate: true, flush: 'post' })
+
+// --- The line the document was opened at.
+
+// Each file, and each new line of it, is shown at its line.
+watch([() => props.place.path, () => props.line], ([, line]) => {
+  held = line ? { line, marked: false, mark: null } : null
+  settle()
+}, { immediate: true, flush: 'post' })
+// A new text of the file leaves the reader where they are.
+watch([() => props.text, () => props.place.path], (_now, [, path]) => {
+  if (path === props.place.path)
+    held = null
+})
+// The document's size changes as it settles, and as its window shows again.
+const settling = new ResizeObserver(() => settle())
+watch(article, (at, before) => {
+  if (before)
+    settling.unobserve(before)
+  if (at)
+    settling.observe(at)
+})
+onBeforeUnmount(() => settling.disconnect())
+
+/** Shows line `line` again and marks it, as a second link to it asks. */
+function revealLine(line: number): void {
+  held = { line, marked: false, mark: null }
+  settle()
+}
+
+/** The reader moves the document: the line it shows is theirs to leave. */
+function letGo(): void {
+  held = null
+}
+
+/**
+ * Brings the held line into view, once the document is drawn: the block that
+ * starts on or before it, or the document's start when none does, a closed
+ * `<details>` around it opened, as a browser's find opens one. It is marked
+ * the first time, and again when a render drew anew what its mark played on.
+ */
+function settle(): void {
+  const at = article.value
+  const scroller = root.value
+  if (!held || !at || !scroller || shown.value === null || at.getClientRects().length === 0)
+    return
+  const found = sourceLineAt(at, held.line)
+  if (!found) {
+    scroller.scrollTop = 0
+    held.marked = true
+    return
+  }
+  for (let details = found.element.closest('details'); details; details = details.parentElement?.closest('details') ?? null)
+    details.open = true
+  const target = found.codeLine === null ? found.element : codeLineBox(found.element, found.codeLine)
+  const line = target === found.element ? null : target
+  if (held.marked && (held.mark === null || held.mark.isConnected)) {
+    revealElement(target)
+    line?.remove()
+    return
+  }
+  const shownLine = held
+  shownLine.marked = true
+  shownLine.mark = target
+  markFound(target)
+  target.addEventListener('animationend', (event) => {
+    if (event.animationName !== 'found-highlight')
+      return
+    line?.remove()
+    if (shownLine.mark === target)
+      shownLine.mark = null
+  })
+}
+
+/**
+ * A box over line `index` of a code block's code, from 0, across the block,
+ * as tall as a line of the code, which brings that line into view and takes
+ * its mark.
+ */
+function codeLineBox(code: HTMLElement, index: number): HTMLElement {
+  const block = code.closest<HTMLElement>('.code-block') ?? code
+  const text = code.textContent ?? ''
+  let start = 0
+  for (let skipped = 0; skipped < index; skipped++)
+    start = text.indexOf('\n', start) + 1
+  // The line's first character, or its line break when it is empty.
+  const glyph = rangeOf(code, { start, end: start + 1 })?.getBoundingClientRect()
+  const height = Number.parseFloat(getComputedStyle(code).lineHeight)
+  const scale = drawnScale(block)
+  const below = glyph
+    ? (glyph.top + glyph.height / 2 - block.getBoundingClientRect().top) / scale
+    : (code.getBoundingClientRect().top - block.getBoundingClientRect().top) / scale + height * (index + 0.5)
+  const box = document.createElement('div')
+  box.style.cssText = `position: absolute; inset-inline: 0; top: ${below - height / 2}px; height: ${height}px; pointer-events: none`
+  block.append(box)
+  return box
+}
+
+defineExpose({ revealLine })
 
 /**
  * Each drawn block in its place: its page's component, with the ID and the
@@ -402,7 +530,15 @@ function onDocumentImageError(event: Event): void {
 
 <template>
   <!-- The page a reply reads on: the transcript's surface, so a document and a reply look alike. -->
-  <ScrollArea ref="scrollArea" class="h-full bg-surface" @click="follow">
+  <ScrollArea
+    ref="scrollArea"
+    class="h-full bg-surface"
+    @click="follow"
+    @wheel.passive="letGo"
+    @touchmove.passive="letGo"
+    @keydown="letGo"
+    @pointerdown="letGo"
+  >
     <!-- Until the document's blocks have answered: nothing for a moment, then a spinner. -->
     <RegionStatus v-if="shown === null" class="h-full" :class="{ invisible: !slow }" status="loading" :label="t('reading')" />
     <div v-else ref="page" class="relative">

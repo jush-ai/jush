@@ -747,6 +747,9 @@ export const useWork = defineStore('work', () => {
     if (created) {
       tabsOf(conversationId).change({ type: 'create', tab: created })
     }
+    if (opened.updated) {
+      updateWorkTab(tabsOf(conversationId), opened.updated.id, opened.updated.data)
+    }
     if (opened.pinned !== state.pinned) {
       keptPinned.set(conversationId, opened.pinned)
       if (front === opened.selection) {
