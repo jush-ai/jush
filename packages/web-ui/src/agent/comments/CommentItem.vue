@@ -20,7 +20,10 @@ import type { DraftMessage, MessageFiles } from './comments'
  *
  * It stands in the reply, under the line of its words: a box with a thin
  * border, as a side question's card, led by the comment's yellow mark; a sent
- * one is dimmer.
+ * one is dimmer. A document's comment that the document can no longer
+ * place, its words or the text around them changed, stands at the
+ * document's start, and says so over its message, with the words it
+ * quotes, which no mark shows.
  */
 const props = defineProps<{
   /** Its message's Markdown, an attachment mark where each capsule stands. */
@@ -32,6 +35,8 @@ const props = defineProps<{
   /** The files its editor takes, as the composer takes them. */
   files?: MessageFiles
   sent: boolean
+  /** The words it quotes, where the document can no longer place them. */
+  lostQuote?: string
   /** A sent comment an open edit of its message holds: Delete takes it out of the edit. */
   deletable?: boolean
 }>()
@@ -69,6 +74,9 @@ function save(message: DraftMessage): void {
         class="min-w-0 flex-1 py-1 leading-5"
         :class="sent ? 'text-fg-muted' : 'text-fg-body'"
       >
+        <div v-if="lostQuote !== undefined" data-comment-lost class="mb-1 line-clamp-2 text-detail text-fg-subtle">
+          {{ t('comments.lost', { quote: lostQuote }) }}
+        </div>
         <SentMessage :markdown="markdown" :attachments="attachments" />
       </div>
       <!-- Sent and Delete share one place, which is as wide as the wider, so

@@ -12,7 +12,8 @@
     "sent": "已发送",
     "writeFirst": "请先输入评论。",
     "next": "下一条评论",
-    "pictureFailed": "无法评论图片"
+    "pictureFailed": "无法评论图片",
+    "lost": "原文已改动：“{quote}”"
   },
   "ask": {
     "ask": "提问",

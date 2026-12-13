@@ -12,7 +12,8 @@
     "sent": "Sent",
     "writeFirst": "Write a comment first.",
     "next": "Next Comment",
-    "pictureFailed": "Could Not Comment on the Picture"
+    "pictureFailed": "Could Not Comment on the Picture",
+    "lost": "Quoted text changed: “{quote}”"
   },
   "ask": {
     "ask": "Ask",

@@ -662,6 +662,8 @@ fn comment_on(reply: &str, id: &str, text: &str) -> jush_shared_types::MessageCo
         end: 8,
         at: 0,
         quote: "The test".to_owned(),
+        prefix: String::new(),
+        suffix: " checks the request.".to_owned(),
         picture: None,
         content: vec![jush_shared_types::UserContentBlock::Text { text: text.to_owned() }],
     }

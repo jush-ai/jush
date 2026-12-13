@@ -1,3 +1,5 @@
+import { quoteContext } from './match-quote'
+
 /**
  * Where a comment stands in a reply's text block: character offsets into the
  * block's rendered text, so a mark survives the reply being drawn again, as a
@@ -93,30 +95,23 @@ export function rangeOf(root: HTMLElement, anchor: TextAnchor): Range | null {
   return null
 }
 
+/** `root`'s own text, whose characters the anchors count. */
+export function ownTextOf(root: HTMLElement): string {
+  return textNodes(root).map((node) => node.data).join('')
+}
+
 /**
  * The anchor of the first place `text` stands in `root`'s own text, as a
  * gallery specimen names what it marks.
  */
 export function anchorOfText(root: HTMLElement, text: string): TextAnchor | null {
-  const start = textNodes(root).map((node) => node.data).join('').indexOf(text)
+  const start = ownTextOf(root).indexOf(text)
   return start < 0 ? null : { start, end: start + text.length }
 }
 
-/**
- * The anchor of the place `text` stands in `root`'s own text nearest to
- * `near`, its offset there before the text changed; null when the text no
- * longer holds it. A comment's words found so after the text above them
- * changed, as a document the agent edited, keep their mark, as Hypothesis
- * finds a note's quote again in a page that changed.
- */
-export function anchorNear(root: HTMLElement, text: string, near: number): TextAnchor | null {
-  const whole = textNodes(root).map((node) => node.data).join('')
-  let best: number | null = null
-  for (let at = whole.indexOf(text); at >= 0; at = whole.indexOf(text, at + 1)) {
-    if (best === null || Math.abs(at - near) < Math.abs(best - near))
-      best = at
-  }
-  return best === null ? null : { start: best, end: best + text.length }
+/** The text just before and just after `anchor` in `root`'s own text, which a comment keeps. */
+export function contextOf(root: HTMLElement, anchor: TextAnchor): { prefix: string, suffix: string } {
+  return quoteContext(ownTextOf(root), anchor.start, anchor.end)
 }
 
 /**

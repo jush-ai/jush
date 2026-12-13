@@ -87,7 +87,10 @@ const rendered = computed(() => {
   // The theme also picks the images made for it.
   return renderMarkdownDocument(props.text, props.place, theme.value, {
     tags: sourceTags.value,
-    drawn: (tag, source) => answered.get(sourceKey({ tag, source }))?.id ?? null,
+    drawn: (tag, source) => {
+      const drawn = answered.get(sourceKey({ tag, source }))
+      return drawn ? { id: drawn.id, title: sources.blocks.value.get(tag)?.block.title?.(drawn.facts) ?? null } : null
+    },
   })
 })
 

@@ -149,6 +149,12 @@ export interface ReplyCommenting {
   sendNow?: (comment: WaitingComment) => void
   /** Changes the message of the waiting comment `id`. */
   edit: (id: string, content: DraftMessage) => void
+  /**
+   * Changes what the waiting comment `id` stands on to `on`: the number of
+   * the block of a document it stands in, which the agent's edit above it
+   * changed, so the model reads where the block stands when it is sent.
+   */
+  move: (id: string, on: CommentOn) => void
   /** Removes the waiting comment `id`. */
   remove: (id: string) => void
   /**
@@ -272,9 +278,10 @@ export function shownComment({ content, ...comment }: MessageComment): ShownComm
 
 /**
  * `comments` as one message before a message's own, as the model reads them:
- * each quoted text as a `>` quote, or each quoted picture as its capsule,
- * then the comment's message, a blank line between each, and a line that
- * names the document before a run of comments on one (`documentHeading`).
+ * each quoted text as a `>` quote, in bold among the text around it
+ * (`inContext`), or each quoted picture as its capsule, then the comment's
+ * message, a blank line between each, and a line that names the document
+ * before a run of comments on one (`documentHeading`).
  * The page's twin of the backend's `comments_content`, by which Copy Message
  * and Send to Conversation take a message's comments, their files as files.
  */
@@ -292,7 +299,7 @@ export function commentsMessage(comments: readonly ShownComment[]): { markdown: 
       parts.push(picture.markdown)
       capsules.push(...picture.capsules)
     } else {
-      parts.push(quoted(comment.quote))
+      parts.push(markdownQuote(inContext(comment)))
     }
     parts.push(comment.markdown)
     capsules.push(...comment.attachments)
@@ -329,8 +336,21 @@ export function documentHeading(on: CommentOn): string | null {
   return block ? `The \`jush-${block.tag}\` block ${block.number}, \`${block.title}\`, of ${document}:` : `${document}:`
 }
 
-/** `text` as a Markdown quote, each line after `> `, an empty one as `>`. */
-function quoted(text: string): string {
+/**
+ * The words a comment quotes in bold among the text around them, as
+ * `fix it, then **start at 1% of users** again.`; the quote alone for a
+ * comment that kept no text around it. The page's twin of the backend's
+ * `in_context`, which trims the whitespace Rust's `char::is_whitespace`
+ * names, the Unicode `White_Space` property.
+ */
+function inContext({ quote, prefix = '', suffix = '' }: Pick<MessageComment, 'quote' | 'prefix' | 'suffix'>): string {
+  const before = prefix.replace(/^\p{White_Space}+/u, '')
+  const after = suffix.replace(/\p{White_Space}+$/u, '')
+  return before === '' && after === '' ? quote : `${before}**${quote}**${after}`
+}
+
+/** `text` as a Markdown quote, each line after `> `, an empty one as `>`: the page's twin of the backend's `markdown_quote`. */
+function markdownQuote(text: string): string {
   const lines = text.split('\n').map((line) => line.replace(/\r$/, ''))
   // As Rust's `str::lines`: a final line break ends the last line and starts
   // none.

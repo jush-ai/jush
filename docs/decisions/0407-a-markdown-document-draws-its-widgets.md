@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted, superseded in part by 0409
 ---
 
 # A Markdown document draws its widgets

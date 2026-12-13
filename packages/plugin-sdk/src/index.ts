@@ -228,6 +228,8 @@ export { formatByteRatio, formatBytes } from '@jush-ai/web-ui/files/format'
 export { treeLayout } from '@jush-ai/web-ui/files/tree-layout'
 // A tab says what the document it previews is, whose words then take comments.
 export { provideCommentedDocument, type CommentedDocument } from '@jush-ai/web-ui/agent/comments/document-comments'
+// A block whose text changed finds a comment's words again as the page does.
+export { QUOTE_CONTEXT, matchQuote, type QuoteContext, type QuoteMatch } from '@jush-ai/web-ui/agent/comments/match-quote'
 // A window's view says whether it has read what it first needs, and its empty area waits for it.
 export { usePaneReady, usePaneWaiting } from '@jush-ai/web-ui/agent/pane-ready'
 export { default as PaneReading } from '@jush-ai/web-ui/ui/PaneReading.vue'

@@ -12,7 +12,8 @@
     "sent": "Envoyé",
     "writeFirst": "Écrivez d’abord un commentaire.",
     "next": "Commentaire suivant",
-    "pictureFailed": "Impossible de commenter l’image"
+    "pictureFailed": "Impossible de commenter l’image",
+    "lost": "Texte cité modifié : « {quote} »"
   },
   "ask": {
     "ask": "Demander",

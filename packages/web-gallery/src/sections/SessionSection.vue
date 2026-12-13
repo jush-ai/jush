@@ -3921,6 +3921,11 @@ onBeforeUnmount(() => {
           <GalleryComments seed="document-widget" />
         </div>
       </GallerySection>
+      <GallerySection title="Comments on a Document That Changed" note="Two comments waiting on docs/rollout.md, which the agent changed after they were made. Each keeps the text just before and after its words, and the document finds the words again by them, not by where they stood: the first was made on the last “path” of the plan, and though its old place now holds the plan's first “path”, its mark and box stand on the last, which the text around it names; words edited slightly are found too. The second quotes a sentence the agent took out: rather than mark other words, as it would where the same words stand elsewhere, its box stands at the start of the document and says the quoted text changed, with Edit and Delete, and the pill still steps to it. The model reads each quote in bold among the text around it, so it knows which of two passages alike is meant.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryComments seed="document-changed" />
+        </div>
+      </GallerySection>
       <GallerySection title="Comments on a Widget" note="Text inside a widget takes comments as a reply does: select words inside the widget frame, write a comment in the same field and press Return. Inside the widget only the yellow highlight is painted, while the standard comment box stands directly beneath the widget card, outside its frame. A comment on the reply and one on Orders per week wait together in the composer's pill.">
         <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
           <GalleryComments seed="widget-waiting" />

@@ -72,13 +72,15 @@ export interface RenderedDocument {
 /**
  * The attributes of the place of a block the document draws from a fenced
  * block `jush-<tag>`, which the page's component fills (`MarkdownDocument`):
- * its tag, its place among the document's blocks of that tag, and the ID its
- * source answered. Only the renderer writes them: the document's own are
- * dropped, so no element it writes takes a block's component.
+ * its tag, its place among the document's blocks of that tag, the ID its
+ * source answered, and the title it has, where it has one. Only the renderer
+ * writes them: the document's own are dropped, so no element it writes takes
+ * a block's component or a block's comments.
  */
 export const SOURCE_BLOCK_ATTRIBUTE = 'data-source-block'
 export const SOURCE_BLOCK_NUMBER_ATTRIBUTE = 'data-source-block-number'
 export const SOURCE_BLOCK_ID_ATTRIBUTE = 'data-source-block-id'
+export const SOURCE_BLOCK_TITLE_ATTRIBUTE = 'data-source-block-title'
 
 /**
  * A fenced block `jush-<tag>` of a tag a page draws: its place among the
@@ -92,11 +94,12 @@ export interface SourceBlock {
 
 /**
  * Which fenced blocks `jush-<tag>` draw: those of the tags pages draw, whose
- * source `drawn` answers the ID of; the others show as their code.
+ * source `drawn` answers the ID and the title of; the others show as their
+ * code.
  */
 export interface SourceBlocks {
   tags: ReadonlySet<string>
-  drawn(tag: string, source: string): string | null
+  drawn(tag: string, source: string): { id: string, title: string | null } | null
 }
 
 /**
@@ -321,6 +324,7 @@ function documentPurifier(): Purifier {
       case SOURCE_BLOCK_ATTRIBUTE:
       case SOURCE_BLOCK_NUMBER_ATTRIBUTE:
       case SOURCE_BLOCK_ID_ATTRIBUTE:
+      case SOURCE_BLOCK_TITLE_ATTRIBUTE:
         data.keepAttr = false
         break
     }
@@ -452,14 +456,16 @@ function renderAfterSanitizing(fragment: DocumentFragment, blocks: SourceBlocks 
     if (tag !== null && blocks?.tags.has(tag)) {
       const number = sourceBlocks.filter((block) => block.tag === tag).length + 1
       sourceBlocks.push({ tag, number, source: text })
-      const id = blocks.drawn(tag, text)
-      if (id !== null) {
+      const drawn = blocks.drawn(tag, text)
+      if (drawn !== null) {
         const block = document.createElement('div')
         block.className = 'reply-block'
         block.setAttribute('data-no-anchor', '')
         block.setAttribute(SOURCE_BLOCK_ATTRIBUTE, tag)
         block.setAttribute(SOURCE_BLOCK_NUMBER_ATTRIBUTE, String(number))
-        block.setAttribute(SOURCE_BLOCK_ID_ATTRIBUTE, id)
+        block.setAttribute(SOURCE_BLOCK_ID_ATTRIBUTE, drawn.id)
+        if (drawn.title !== null)
+          block.setAttribute(SOURCE_BLOCK_TITLE_ATTRIBUTE, drawn.title)
         pre.replaceWith(block)
         continue
       }
