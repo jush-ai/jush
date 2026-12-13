@@ -3,7 +3,7 @@
 use jush_command_package_browser_protocol::browser::DrawResult;
 use jush_command_protocol::{MAX_MEDIUM_BYTES, MediumFacts};
 use jush_device_interface::{DeviceFile, DeviceRead, RpcInvocation, RpcPort};
-use jush_plugin_interface::{CallKind, PluginError, PluginPort, Scope};
+use jush_plugin_interface::{CallKind, PluginError, PluginPort, Scope, SourceBlock};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -200,13 +200,33 @@ pub(crate) async fn document(id: &str, port: &PluginPort) -> Result<Option<Strin
     Ok(store::read(port, id).await?.map(|(_, page)| page::bootstrapped(&page, "", Tailwind::Served)))
 }
 
+/// The widget a Markdown document's `jush-widget` block holds, `page`, the
+/// page `jush widget create` takes: its facts and its document, as a kept
+/// widget's would be; none for a page `create` would refuse, which the
+/// document shows as its code.
+pub(crate) fn source_block(page: &str) -> Result<Option<SourceBlock>, PluginError> {
+    if !page.trim_start().starts_with('<') {
+        return Ok(None);
+    }
+    let Ok(frame) = frame::declared(page) else {
+        return Ok(None);
+    };
+    let facts = WidgetFacts { frame, title: page::title(page) };
+    Ok(Some(SourceBlock {
+        facts: serde_json::to_value(facts).map_err(PluginError::failed)?,
+        document: page::bootstrapped(page, "", Tailwind::Served),
+    }))
+}
+
 fn decode<T: serde::de::DeserializeOwned>(invocation: &RpcInvocation) -> Result<T, PluginError> {
     serde_json::from_value(Value::Object(invocation.args.clone()))
         .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
 }
 
-/// The guide's pages the gallery's replies show, as the reply draws them, by
-/// the IDs the gallery gives them (`packages/web-gallery/src/fixtures/widgets.ts`).
+/// The guide's pages the gallery's replies and documents show, as the reply
+/// draws them, and each page as a document's `jush-widget` block holds it,
+/// by the IDs the gallery gives them
+/// (`packages/web-gallery/src/fixtures/widgets.ts`).
 pub fn specimens() -> Vec<(String, Value)> {
     [
         include_str!("../guide/kinds/line.html"),
@@ -221,6 +241,7 @@ pub fn specimens() -> Vec<(String, Value)> {
             "frame": frame::declared(kind).expect("a guide's page declares a frame that reads"),
             "title": page::title(kind),
             "document": page::bootstrapped(kind, "", Tailwind::Served),
+            "page": kind,
         });
         (format!("w{number}"), specimen)
     })

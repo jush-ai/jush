@@ -75,7 +75,7 @@ impl Plugin for Instance {
                 }
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
-                Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } => {
+                Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } | Request::SourceBlock { .. } => {
                     Err(PluginError::undeclared("reply blocks"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),

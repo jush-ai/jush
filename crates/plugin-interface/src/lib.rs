@@ -73,7 +73,7 @@ pub use providers::{
     MadeVideo, MediaListing, MediaModel, MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PriceRate, Unable,
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };
-pub use request::{PluginError, Reply, Request};
+pub use request::{PluginError, Reply, Request, SourceBlock};
 /// What a project search names to watch (`Reply::Project`).
 pub use jush_web_api_protocol::files::SubscriptionKind;
 pub use jush_web_api_protocol::workflows::WatchSubject;

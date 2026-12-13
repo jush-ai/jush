@@ -167,6 +167,15 @@ pub enum Request {
         tag: String,
         id: String,
     },
+    /// The block a Markdown document's fenced block `jush-<tag>` draws as,
+    /// from `source`, what the fence holds, for a tag its manifest says takes
+    /// one; the plugin answers [`Reply::SourceBlock`]. The plugin keeps
+    /// nothing of it: the backend holds the document while the page shows it.
+    SourceBlock {
+        user: UserId,
+        tag: String,
+        source: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,6 +213,21 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         document: Option<String>,
     },
+    /// The block a source draws as; none for a source the plugin cannot
+    /// draw, which the document shows as its code.
+    SourceBlock {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<SourceBlock>,
+    },
+}
+
+/// A block drawn from a source: its facts, as a reply block's would be, and
+/// its HTML document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceBlock {
+    pub facts: Value,
+    pub document: String,
 }
 
 /// Why a plugin gave up on a request.

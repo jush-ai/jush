@@ -15,6 +15,7 @@ import {
   type PageHost,
   type StateFeed,
   type PageDevice,
+  type DrawnSourceBlock,
 } from '@jush-ai/web-ui/plugins/page'
 import { navigateTabSchema, openTabSchema, stopTabSchema, tabHistorySchema } from '@jush-ai/plugin-browser'
 import {
@@ -66,6 +67,13 @@ export interface GalleryPlugin {
   downloading?(): readonly DeviceDownload[]
   /** Where its reply block `tag` of `id` loads, as the backend's route would serve it. */
   blockDocument?(tag: string, id: string): string
+  /**
+   * What a document's fenced block of its `tag` holding `source` draws as, as
+   * the backend would answer it; a plugin without one draws none.
+   */
+  sourceBlock?(tag: string, source: string): DrawnSourceBlock | null
+  /** Where the block `sourceBlock` answered `id` for loads, as the backend's route would serve it. */
+  sourceDocument?(tag: string, id: string): string
 }
 
 /**
@@ -121,6 +129,9 @@ export function galleryPageHost(plugins: Record<string, GalleryPlugin>, shell: G
   return {
     pages: () => shell.pages ?? [],
     blockDocument: (plugin, tag, id) => plugins[plugin]?.blockDocument?.(tag, id) ?? 'about:blank',
+    // As the backend answers: a plugin that is off draws no block, and the document shows its code.
+    sourceBlock: async (plugin, tag, source) => (enabled(plugin) ? plugins[plugin]?.sourceBlock?.(tag, source) ?? null : null),
+    sourceDocument: (plugin, tag, id) => plugins[plugin]?.sourceDocument?.(tag, id) ?? 'about:blank',
     userState: (plugin) => (enabled(plugin) ? plugins[plugin]?.state?.() : undefined),
     enabled,
     features: (plugin) => plugins[plugin]?.features ?? {},

@@ -9,7 +9,8 @@ import { BLOCK_PAGES } from '../plugins/generated/blocks'
  * documents its routes serve for the blocks its text names
  * (`crates/backend-http/src/shares.rs`). A shared page has no account, Device,
  * work or plugin calls, so whatever else a page asks of it is refused or
- * empty; its plugins are on, as their blocks' facts came.
+ * empty, and a document's fenced blocks show as their code; its plugins are
+ * on, as their blocks' facts came.
  */
 export function sharePageHost(token: string): PageHost {
   const none = (what: string): never => {
@@ -19,6 +20,8 @@ export function sharePageHost(token: string): PageHost {
     pages: () => BLOCK_PAGES,
     blockDocument: (plugin, tag, id) =>
       `/api/shares/${encodeURIComponent(token)}/plugins/${encodeURIComponent(plugin)}/blocks/${encodeURIComponent(tag)}/${encodeURIComponent(id)}`,
+    sourceBlock: async () => null,
+    sourceDocument: () => 'about:blank',
     userState: () => undefined,
     enabled: () => true,
     features: () => ({}),

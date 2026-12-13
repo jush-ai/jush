@@ -3911,6 +3911,11 @@ onBeforeUnmount(() => {
           <GalleryComments seed="document-sent" />
         </div>
       </GallerySection>
+      <GallerySection title="Comments on a Document's Widget" note="A Markdown file that holds a widget's page in a jush-widget block: its Preview draws the widget in its place, in the same card as in a reply, sized by the page's jush-frame, and shows the document once the widget's frame is known. Words inside the widget take comments as a reply's widget does: the highlight is painted inside the frame and the box stands beneath the card, in the document. A comment on the report's words and one on Orders per week wait together, and the pill steps through the report's first. Sent, the model reads a line naming the block before its comments, as The `jush-widget` block 1, `Orders per week`, of device:&lt;id&gt;/path:. A block whose page is not HTML, or whose frame does not read, shows as its code, and so does every jush-widget block while the plugin is off.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryComments seed="document-widget" />
+        </div>
+      </GallerySection>
       <GallerySection title="Comments on a Widget" note="Text inside a widget takes comments as a reply does: select words inside the widget frame, write a comment in the same field and press Return. Inside the widget only the yellow highlight is painted, while the standard comment box stands directly beneath the widget card, outside its frame. A comment on the reply and one on Orders per week wait together in the composer's pill.">
         <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
           <GalleryComments seed="widget-waiting" />

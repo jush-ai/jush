@@ -36,6 +36,30 @@ export const galleryWidgets: GalleryPlugin = {
   // the document loads the plugin's files from the same root as it would.
   blockDocument: (tag, id) =>
     GALLERY_WIDGETS[id] ? `/api/plugins/widget/blocks/${tag}/${id}` : 'about:blank',
+  // A document's `jush-widget` block that holds a guide's page draws as that
+  // page's widget, by the gallery's ID for it; any other page shows as its code.
+  sourceBlock: (tag, source) => {
+    const found = tag === 'widget'
+      ? Object.entries(GALLERY_WIDGETS).find(([, widget]) => widget.page.trim() === source.trim())
+      : undefined
+    return found ? { id: found[0], facts: { frame: found[1].frame, title: found[1].title } } : null
+  },
+  sourceDocument: (tag, id) =>
+    GALLERY_WIDGETS[id] ? `/api/plugins/widget/sources/${tag}/${id}` : 'about:blank',
+}
+
+/** A Markdown file that holds a guide's page in a `jush-widget` block, which its preview draws as the widget. */
+export function widgetDocument(): string {
+  return `# Weekly orders
+
+Orders rose in each week of the quarter, and the gap to last year widened from September.
+
+\`\`\`jush-widget
+${GALLERY_WIDGETS['w1']?.page.trim() ?? ''}
+\`\`\`
+
+The jump in September follows the new checkout, which folds address and payment into one step.
+`
 }
 
 /** The pages whose blocks the gallery's replies draw. */

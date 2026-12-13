@@ -36,21 +36,44 @@ pub enum CommentOn {
         title: String,
     },
     /// A file of a device, by its absolute path, as Files or another
-    /// device's tab previews it.
+    /// device's tab previews it; `block` for a block its preview draws.
     File {
         #[garde(skip)]
         device: DeviceId,
         #[garde(length(min = 1))]
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(dive)]
+        block: Option<DocumentBlock>,
     },
     /// An attachment of the conversation, by its number such as `a7`, and
-    /// its file's name, previewed from its stored copy.
+    /// its file's name, previewed from its stored copy; `block` for a block
+    /// its preview draws.
     Attachment {
         #[garde(length(min = 1, max = 64))]
         id: String,
         #[garde(length(min = 1))]
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(dive)]
+        block: Option<DocumentBlock>,
     },
+}
+
+/// A block a Markdown document's preview draws from a fenced block
+/// `jush-<tag>`, such as a widget: its tag, its place among the document's
+/// blocks of that tag, from 1, and its title. A comment on it counts its
+/// offsets in the block's own text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(context(()))]
+pub struct DocumentBlock {
+    #[garde(length(min = 1, max = 64))]
+    pub tag: String,
+    #[garde(range(min = 1))]
+    pub number: u32,
+    #[garde(length(min = 1))]
+    pub title: String,
 }
 
 /// One comment, whose content is a message's, as each stage of a message
@@ -234,20 +257,29 @@ impl CommentOn {
     /// record, and a Windows path after a slash with forward slashes, as a
     /// `file:` URL writes it: `device:<id>/C:/Users/alex/plan.md`; an
     /// attachment by its name and number, `` `plan.md` (attachment a7): ``.
-    /// None for a reply, which the model wrote and knows.
+    /// A block of a document's preview goes before the document by its
+    /// fence, place and title: ``The `jush-widget` block 2, `Weekly orders`,
+    /// of `plan.md` (attachment a7):``. None for a reply, which the model
+    /// wrote and knows.
     pub fn heading(&self) -> Option<String> {
-        match self {
-            Self::Reply { .. } => None,
-            Self::ReplyBlock { tag, id, title, .. } => Some(format!("`{title}` ({tag} {id}):")),
-            Self::File { device, path } => {
+        let (document, block) = match self {
+            Self::Reply { .. } => return None,
+            Self::ReplyBlock { tag, id, title, .. } => return Some(format!("`{title}` ({tag} {id}):")),
+            Self::File { device, path, block } => {
                 if path.starts_with('/') {
-                    Some(format!("`device:{device}{path}`:"))
+                    (format!("`device:{device}{path}`"), block)
                 } else {
-                    Some(format!("`device:{device}/{}`:", path.replace('\\', "/")))
+                    (format!("`device:{device}/{}`", path.replace('\\', "/")), block)
                 }
             }
-            Self::Attachment { id, name } => Some(format!("`{name}` (attachment {id}):")),
-        }
+            Self::Attachment { id, name, block } => (format!("`{name}` (attachment {id})"), block),
+        };
+        Some(match block {
+            None => format!("{document}:"),
+            Some(DocumentBlock { tag, number, title }) => {
+                format!("The `jush-{tag}` block {number}, `{title}`, of {document}:")
+            }
+        })
     }
 }
 

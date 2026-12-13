@@ -182,7 +182,8 @@ impl Plugin for CommandPlugin {
                 | Request::PageCall { .. }
                 | Request::TabClosed { .. }
                 | Request::ReplyBlocks { .. }
-                | Request::ReplyBlockDocument { .. } => Err(PluginError::undeclared("page")),
+                | Request::ReplyBlockDocument { .. }
+                | Request::SourceBlock { .. } => Err(PluginError::undeclared("page")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => {
@@ -214,7 +215,8 @@ impl Plugin for NoRequests {
             | Request::PageCall { .. }
             | Request::TabClosed { .. }
             | Request::ReplyBlocks { .. }
-            | Request::ReplyBlockDocument { .. } => "page",
+            | Request::ReplyBlockDocument { .. }
+            | Request::SourceBlock { .. } => "page",
             Request::Context { .. } => "context source",
             Request::ProjectSearch { .. } => "project search",
             Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => "conversations",

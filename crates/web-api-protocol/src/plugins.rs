@@ -80,6 +80,39 @@ pub struct ReplyBlocksAnswer {
     pub reply_blocks: Vec<jush_conversation_lane_protocol::ReplyBlockFacts>,
 }
 
+/// `POST /source-blocks { plugin, tag, source }`: the block a Markdown
+/// document's fenced block `jush-<tag>` draws as, from `source`, what the
+/// fence holds, as `plugin`'s page draws `tag`. The body's limit bounds the
+/// source.
+#[derive(Debug, Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct SourceBlockRead {
+    #[garde(length(min = 1, max = 64))]
+    pub plugin: String,
+    #[garde(length(min = 1, max = 64))]
+    pub tag: String,
+    #[garde(skip)]
+    pub source: String,
+}
+
+/// What `POST /source-blocks` answers: the block's facts and the ID its
+/// document is served by, null for a source its plugin does not draw.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceBlockAnswer {
+    pub source_block: Option<SourceBlockFacts>,
+}
+
+/// A block drawn from a source: its ID, the SHA-256 of the source in
+/// hexadecimal, by which `GET /plugins/:plugin/sources/:tag/:id` serves its
+/// document, and its facts, as a reply block's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceBlockFacts {
+    pub id: String,
+    pub facts: serde_json::Value,
+}
+
 /// `?device=` of a conversation's plugin call: the device of the conversation
 /// it is about, such as the one whose browser window called it; its primary
 /// device when omitted. Queries are the backend's alone and are not emitted.

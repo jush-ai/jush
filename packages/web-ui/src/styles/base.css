@@ -2530,7 +2530,8 @@ html[data-theme="light"] .file-pill {
 
 /* A plugin's reply block, such as a widget, stands on a line of its own, 12px
    from the text above and below, as an attachment block does
-   (`markdown/reply-block.ts`). */
+   (`markdown/reply-block.ts`), and so does one a Markdown document draws from
+   its fenced block (`markdown/document.ts`). */
 .markdown-body .reply-block {
   margin-block: 12px;
 }
