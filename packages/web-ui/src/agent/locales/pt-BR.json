@@ -12,7 +12,8 @@
     "sent": "Enviado",
     "writeFirst": "Escreva um comentário primeiro.",
     "next": "Próximo comentário",
-    "pictureFailed": "Não foi possível comentar a imagem"
+    "pictureFailed": "Não foi possível comentar a imagem",
+    "lost": "Texto citado alterado: “{quote}”"
   },
   "ask": {
     "ask": "Perguntar",

@@ -12,7 +12,8 @@
     "sent": "보냄",
     "writeFirst": "먼저 댓글을 입력하세요.",
     "next": "다음 댓글",
-    "pictureFailed": "이미지에 댓글을 달 수 없음"
+    "pictureFailed": "이미지에 댓글을 달 수 없음",
+    "lost": "인용한 텍스트가 변경됨: ‘{quote}’"
   },
   "ask": {
     "ask": "질문",

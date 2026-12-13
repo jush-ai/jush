@@ -19,12 +19,17 @@
  * - `picture()` asks the page for a PNG of what the frame shows now, which
  *   the page draws itself (`crates/plugin-widget/plugin/src/bootstrap.js`):
  *   the frame's parent cannot read an opaque origin.
- * - When `comments` is passed, it forwards text selections and pointer presses
- *   from an interacted frame to the shell and sends comment marks and reveal
- *   requests back into the frame for inline yellow highlights.
+ * - When `comments` is passed, it forwards text selections, with the text
+ *   around them, and pointer presses from an interacted frame to the shell
+ *   and sends comment marks and reveal requests back into the frame for
+ *   inline yellow highlights. The frame asks it where the marks' words
+ *   stand in each text it shows (`find`), and it finds them as the shell
+ *   finds its own text's (`matchQuote`), by the quote and context it holds
+ *   itself: the frame's page runs the widget's own scripts, which may say
+ *   anything.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { HTML_SANDBOX, IndeterminateSpinner, usePage, type ReplyBlockCommenting } from '@jush-ai/plugin-sdk'
+import { HTML_SANDBOX, IndeterminateSpinner, QUOTE_CONTEXT, matchQuote, usePage, type ReplyBlockCommenting } from '@jush-ai/plugin-sdk'
 import { useLook } from './look'
 import { t } from './locales/text'
 
@@ -40,6 +45,11 @@ const SPINNER_AFTER_MS = 300
 
 const source = computed(() => page.plugin.blockDocument('widget', props.id))
 const look = useLook()
+/**
+ * The frame's name, which its bootstrap reads before the page loads: the
+ * appearance, and how many characters around a selection a comment keeps.
+ */
+const name = computed(() => JSON.stringify({ ...JSON.parse(look.value), context: QUOTE_CONTEXT }))
 const frame = ref<HTMLIFrameElement>()
 /** Whether the frame's page has loaded, for the page the frame shows now. */
 const loaded = ref(false)
@@ -96,6 +106,26 @@ function postMarks(): void {
     return
   const marks = props.comments?.marks.value ?? []
   target.postMessage({ widget: 'marks', marks: marks.map((mark) => ({ ...mark })) }, '*')
+}
+
+/**
+ * Finds in `text`, the frame's text as it shows now, the words of each of
+ * the marks `asked` names, with where each stood (`hint`), and answers
+ * where each stands, or null, as the frame's text holds it.
+ */
+function find(text: string, asked: unknown[]): void {
+  const marks = new Map((props.comments?.marks.value ?? []).map((mark) => [mark.id, mark]))
+  const hints = new Map<string, number>()
+  for (const each of asked) {
+    const { id, hint } = (typeof each === 'object' && each !== null ? each : {}) as Record<string, unknown>
+    if (typeof id === 'string' && marks.has(id) && typeof hint === 'number')
+      hints.set(id, hint)
+  }
+  const found = [...hints].map(([id, hint]) => {
+    const { quote, prefix, suffix } = marks.get(id)!
+    return { id, at: matchQuote(text, quote, { prefix, suffix, hint }) }
+  })
+  frame.value?.contentWindow?.postMessage({ widget: 'found', text, found }, '*')
 }
 
 /** Sends a pending reveal to the frame once loaded, and consumes it so it never replays. */
@@ -166,6 +196,8 @@ function onMessage(event: MessageEvent): void {
     && typeof event.data.viewport === 'number'
   )
     emit('height', event.data.height, { width: event.data.width, height: event.data.viewport })
+  else if (event.data?.widget === 'find' && typeof event.data.text === 'string' && Array.isArray(event.data.marks) && props.comments)
+    find(event.data.text, event.data.marks)
   else if (event.data?.widget === 'pointer' && typeof event.data.down === 'boolean' && props.comments) {
     if (event.data.down) {
       if (!interacted())
@@ -196,6 +228,8 @@ function onMessage(event: MessageEvent): void {
       || sel.end <= sel.start
       || typeof sel?.quote !== 'string'
       || sel.quote.length === 0
+      || typeof sel?.prefix !== 'string'
+      || typeof sel?.suffix !== 'string'
       || typeof rect?.left !== 'number'
       || typeof rect?.top !== 'number'
       || typeof rect?.width !== 'number'
@@ -208,6 +242,9 @@ function onMessage(event: MessageEvent): void {
       start: sel.start,
       end: sel.end,
       quote: sel.quote,
+      // As much as a comment keeps, whatever the frame's page sent.
+      prefix: sel.prefix.slice(-QUOTE_CONTEXT),
+      suffix: sel.suffix.slice(0, QUOTE_CONTEXT),
       title: props.title,
       element: iframe,
       pressing: event.data.pressing === true,
@@ -239,7 +276,7 @@ onBeforeUnmount(() => {
   <iframe
     ref="frame"
     :key="look"
-    :name="look"
+    :name="name"
     :src="source"
     :sandbox="HTML_SANDBOX"
     :title="title"

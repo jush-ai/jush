@@ -68,6 +68,7 @@ const commenting: ReplyCommenting = {
   files: page.files,
   add: (comment) => (comments.value = [...comments.value, comment]),
   edit: (id, content) => (comments.value = comments.value.map((each) => (each.id === id ? { ...each, content } : each))),
+  move: (id, on) => (comments.value = comments.value.map((each) => (each.id === id ? { ...each, on } : each))),
   remove: (id) => (comments.value = comments.value.filter((each) => each.id !== id)),
   // A message holding this comment alone, as the product's composer would send it.
   sendNow: async ({ content, ...comment }) => {

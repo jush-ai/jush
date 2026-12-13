@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { keptComputed } from '../infra/keep-same'
 import {
   renderMarkdownDocument,
   SOURCE_BLOCK_ATTRIBUTE,
@@ -20,7 +21,7 @@ import RegionStatus from '../ui/RegionStatus.vue'
 import CodeBlockCopy from '../markdown/CodeBlockCopy.vue'
 import { vContextMenu, type ContextMenuDeclaration } from '../ui/context-menu'
 import CommentLayer from '../agent/comments/CommentLayer.vue'
-import { sameDocument, type CommentedText } from '../agent/comments/comments'
+import { sameDocument, shownComment, type CommentedText, type ShownComment } from '../agent/comments/comments'
 import { PLACE_ATTRIBUTE } from '../agent/comments/lines'
 import { useConversationComments, useDocumentOn } from '../agent/comments/document-comments'
 import { SourceBlockScope, useSourceBlocks, type DrawnSourceBlock } from '../plugins/page'
@@ -36,7 +37,10 @@ import { t } from './locales/text'
  *
  * Its words take comments as a reply's do, where the conversation's page and
  * the document's host take them (`document-comments.ts`): a selection offers
- * Comment, and each comment's mark and box stand on the words it quotes.
+ * Comment, and each comment's mark and box stand on the words it quotes until
+ * a message takes it, which its bubble then keeps: a document the agent goes
+ * on changing carries only what is still to be sent. A sent comment shows
+ * again only while an open edit of its message can take it out, with Delete.
  *
  * A fenced block `jush-<tag>` of a tag a plugin's page draws, such as a
  * widget's page in `jush-widget`, is drawn in its place as the reply block
@@ -83,7 +87,10 @@ const rendered = computed(() => {
   // The theme also picks the images made for it.
   return renderMarkdownDocument(props.text, props.place, theme.value, {
     tags: sourceTags.value,
-    drawn: (tag, source) => answered.get(sourceKey({ tag, source }))?.id ?? null,
+    drawn: (tag, source) => {
+      const drawn = answered.get(sourceKey({ tag, source }))
+      return drawn ? { id: drawn.id, title: sources.blocks.value.get(tag)?.block.title?.(drawn.facts) ?? null } : null
+    },
   })
 })
 
@@ -189,6 +196,11 @@ const article = ref<HTMLElement | null>(null)
 /** What the document's comments stand on; null where it takes none. */
 const on = computed(() => documentOn(props.place.path))
 const comments = computed(() => (on.value ? conversationComments() : null))
+/** The sent comments the document draws: those an open edit holds while it can take them out. */
+const editable = keptComputed<ShownComment[]>(() => {
+  const edited = comments.value?.commenting.edited
+  return edited?.remove ? edited.comments.map(shownComment) : []
+})
 const layer = ref<InstanceType<typeof CommentLayer>>()
 
 /** The article as the text comments stand on; none while it takes none. */
@@ -408,7 +420,7 @@ function onDocumentImageError(event: Event): void {
         :draws="(each) => !!on && sameDocument(each, on)"
         :text-of="(each) => (on && sameDocument(each, on) ? article : null)"
         :commenting="comments.commenting"
-        :sent="comments.sent"
+        :sent="editable"
       />
     </div>
   </ScrollArea>

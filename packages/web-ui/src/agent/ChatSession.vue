@@ -748,8 +748,8 @@ provideSendNextWaiting(() => {
     : () => emit('sendQueued', next.id)
 })
 /**
- * The comments the conversation's messages sent, which the replies and the
- * documents mark dimmer; none while the page takes no comments.
+ * The comments the conversation's messages sent, which the replies mark
+ * dimmer; none while the page takes no comments.
  */
 const sentComments = keptComputed<ShownComment[]>(() => props.commenting
   ? sentByMessages({
@@ -763,7 +763,7 @@ const sentComments = keptComputed<ShownComment[]>(() => props.commenting
 const revealingComment = shallowRef<{ comment: CommentPlace } | null>(null)
 // The documents the windows preview take comments as the replies do.
 provideConversationComments(() => props.commenting
-  ? { commenting: props.commenting, sent: sentComments.value, device: props.files?.device ?? null, revealing: revealingComment.value }
+  ? { commenting: props.commenting, device: props.files?.device ?? null, revealing: revealingComment.value }
   : null)
 
 const session = ref<HTMLElement | null>(null)

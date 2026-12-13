@@ -255,6 +255,7 @@ const commenting: ReplyCommenting = {
   files: page.files,
   add: (comment) => (waiting.value = [...waiting.value, comment]),
   edit: (id, content) => (waiting.value = waiting.value.map((each) => (each.id === id ? { ...each, content } : each))),
+  move: (id, on) => (waiting.value = waiting.value.map((each) => (each.id === id ? { ...each, on } : each))),
   remove: (id) => (waiting.value = waiting.value.filter((each) => each.id !== id)),
   // The open edit's comments stand in the reply in place of those the message
   // sent, and Delete takes one out of the edit, as the product's do.

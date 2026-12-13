@@ -615,14 +615,17 @@ export interface PluginSettingsSection {
 
 /**
  * A comment mark a reply block paints on its own rendered text: offsets in
- * its text, its quote for fallback re-anchoring when dynamic content moves,
- * and whether the comment has already been sent.
+ * its text, its quote and the text around it, by which the block finds the
+ * words again once its text changed (`matchQuote`), and whether the comment
+ * has already been sent.
  */
 export interface ReplyBlockMark {
   id: string
   start: number
   end: number
   quote: string
+  prefix: string
+  suffix: string
   sent: boolean
 }
 
@@ -636,6 +639,12 @@ export interface ReplyBlockSelection {
   end: number
   /** The selected text as the user reads it. */
   quote: string
+  /**
+   * The block's text just before and just after the selection, which the
+   * comment keeps (`QUOTE_CONTEXT` characters each at most).
+   */
+  prefix: string
+  suffix: string
   /** The block's title now, naming the block in the sent comment. */
   title: string
   /** Bounding box of the selection in host viewport coordinates. */
@@ -688,6 +697,12 @@ export interface ReplyBlock {
   /** A lowercase word that no HTML element and no other page's block has, such as `widget`. */
   tag: string
   component: Component
+  /**
+   * The title `facts` give the block, null for a block without one: a
+   * comment on a block a document draws finds its block again by it, after
+   * blocks were added or taken out before it.
+   */
+  title?: (facts: unknown) => string | null
 }
 
 /** What a page contributes to the shell. */

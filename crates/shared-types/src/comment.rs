@@ -85,6 +85,13 @@ pub struct DocumentBlock {
 /// page renders it. `quote` is the text it quotes, which the model reads and
 /// the message's bubble shows whatever became of the text.
 ///
+/// `prefix` and `suffix` are the text just before and just after the quote
+/// as the page rendered it, a few words each, empty where nothing stood
+/// there. The page finds the quote again by them once the text changes, as
+/// a document the agent edits does, and the model reads them around the
+/// quote, so it can tell apart two places that hold the same words. A
+/// comment on a picture has none.
+///
 /// A comment on a picture has `picture`, the picture it quotes: `start` is the
 /// picture's place among the block's pictures as the page renders them, from 0,
 /// `end` the next place, and `quote` the picture's alt text or name, which a
@@ -119,6 +126,12 @@ pub struct Comment<Stage: CommentStage> {
     pub at: u64,
     #[garde(length(min = 1))]
     pub quote: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[garde(skip)]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[garde(skip)]
+    pub suffix: String,
     /// The picture a comment on a picture quotes: the blob of the user's the
     /// reply holds it as, or the URL its Markdown drew it from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +152,8 @@ impl<Stage: CommentStage> Comment<Stage> {
             end: self.end,
             at: self.at,
             quote: self.quote,
+            prefix: self.prefix,
+            suffix: self.suffix,
             picture: self.picture,
             content,
         }
@@ -219,11 +234,11 @@ fn says_something<Stage: CommentStage>(content: &Stage::Content, _: &()) -> gard
 }
 
 /// The comments as the model reads them, before the message's own content:
-/// each quoted text as a Markdown quote, or each quoted picture as an image
-/// the message carries, with the comment's content after it, its text joined
-/// to the text around it by a blank line; none for a message without
-/// comments. A run of comments on one document follows a line that names it
-/// ([`CommentOn::heading`]); a comment on a reply names nothing.
+/// each quoted text as a Markdown quote ([`quoted`]), or each quoted picture
+/// as an image the message carries, with the comment's content after it,
+/// its text joined to the text around it by a blank line; none for a message
+/// without comments. A run of comments on one document follows a line that
+/// names it ([`CommentOn::heading`]); a comment on a reply names nothing.
 pub fn comments_content(comments: &[MessageComment]) -> Vec<UserContentBlock> {
     let mut content = Vec::new();
     let mut previous: Option<&CommentOn> = None;
@@ -235,7 +250,7 @@ pub fn comments_content(comments: &[MessageComment]) -> Vec<UserContentBlock> {
         }
         previous = Some(&comment.on);
         match &comment.picture {
-            None => push_text(&mut content, &markdown_quote(&comment.quote)),
+            None => push_text(&mut content, &markdown_quote(&in_context(comment))),
             Some(source) => content.push(UserContentBlock::Image { source: source.clone() }),
         }
         for part in &comment.content {
@@ -281,6 +296,18 @@ impl CommentOn {
             }
         })
     }
+}
+
+/// The words a comment quotes as the model reads them: in bold, among the
+/// text around them, as `fix it, then **start at 1% of users** again.`; the
+/// quote alone for a comment that kept no text around it.
+fn in_context(comment: &MessageComment) -> String {
+    let before = comment.prefix.trim_start();
+    let after = comment.suffix.trim_end();
+    if before.is_empty() && after.is_empty() {
+        return comment.quote.clone();
+    }
+    format!("{before}**{}**{after}", comment.quote)
 }
 
 /// Puts `text` after the content's last text, a blank line between them, or

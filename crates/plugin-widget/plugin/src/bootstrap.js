@@ -10,8 +10,13 @@
     for (const [name, value] of Object.entries(look.attributes ?? {})) root.setAttribute(name, value)
     for (const [name, value] of Object.entries(look.properties ?? {})) root.style.setProperty(name, value)
   }
+  // How many characters of the text around a selection its comment keeps,
+  // which the frame's name gives with the appearance, before the page loads.
+  let contextLength = 0
   try {
-    apply(JSON.parse(window.name))
+    const named = JSON.parse(window.name)
+    apply(named)
+    if (Number.isInteger(named.context)) contextLength = named.context
   } catch {
     // A page named nothing, as its screenshots' page, draws in the
     // default look and the system's light or dark, on the surface a reply
@@ -97,7 +102,6 @@
   const SKIP = 'script, style, noscript, template, defs, title, desc, input, textarea, select, option, [hidden], [data-no-anchor]'
   const EDITABLE = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'
   const SVG_NS = 'http://www.w3.org/2000/svg'
-  const foldQuote = (text) => text.replace(/\s+/g, ' ').trim().toLowerCase()
 
   /**
    * Walks rendered text nodes once, rejecting hidden subtrees in O(1) and
@@ -151,19 +155,19 @@
   }
 
   /**
-   * Builds a case-folded, whitespace-collapsed string over `nodes` with
-   * synthetic spaces at block/`<br>` boundaries, plus the raw character index
-   * in `nodes` for each character of `norm`.
+   * Builds the whitespace-collapsed text over `nodes`, `shown`, with
+   * synthetic spaces at block/`<br>` boundaries, and the raw character index
+   * in `nodes` for each of its characters.
    */
   const buildTextIndex = (nodes, breaks) => {
-    let norm = ''
+    let shown = ''
     const map = []
     let inSpace = true
     let raw = 0
     for (let n = 0; n < nodes.length; n++) {
       const data = nodes[n].data
       if (breaks[n] && !inSpace) {
-        norm += ' '
+        shown += ' '
         map.push(raw)
         inSpace = true
       }
@@ -171,43 +175,53 @@
         const ch = data[i]
         if (/\s/.test(ch)) {
           if (!inSpace) {
-            norm += ' '
+            shown += ' '
             map.push(raw)
             inSpace = true
           }
         } else {
-          norm += ch.toLowerCase()
+          shown += ch
           map.push(raw)
           inSpace = false
         }
       }
     }
-    if (norm.endsWith(' ')) {
-      norm = norm.slice(0, -1)
+    if (shown.endsWith(' ')) {
+      shown = shown.slice(0, -1)
       map.pop()
     }
-    return { norm, map }
+    return { shown, map }
   }
 
-  /** Case-folded, boundary-aware text of raw offset span `[start, end)` in `nodes`. */
-  const foldedSlice = (nodes, breaks, start, end) => {
-    let out = ''
-    let raw = 0
-    let started = false
-    for (let n = 0; n < nodes.length; n++) {
-      const data = nodes[n].data
-      const next = raw + data.length
-      if (next > start && raw < end) {
-        if (started && breaks[n]) out += ' '
-        const from = Math.max(0, start - raw)
-        const to = Math.min(data.length, end - raw)
-        out += data.slice(from, to)
-        started = true
-      }
-      raw = next
-      if (raw >= end) break
+  /** The index in `index.shown` of the first character at or after the raw offset `raw`. */
+  const shownAt = (index, raw) => {
+    let low = 0
+    let high = index.map.length
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if (index.map[middle] < raw) low = middle + 1
+      else high = middle
     }
-    return foldQuote(out)
+    return low
+  }
+
+  /**
+   * The text before and after the raw offsets `start` to `end`, as a comment
+   * keeps it: `contextLength` characters each of `index.shown` at most,
+   * never half of a character a surrogate pair writes.
+   */
+  const contextAround = (index, start, end) => {
+    const isLow = (at) => {
+      const code = index.shown.charCodeAt(at)
+      return code >= 0xdc00 && code <= 0xdfff
+    }
+    const from = shownAt(index, start)
+    const to = shownAt(index, end)
+    let before = Math.max(0, from - contextLength)
+    if (before > 0 && isLow(before)) before += 1
+    let after = Math.min(index.shown.length, to + contextLength)
+    if (after < index.shown.length && isLow(after)) after -= 1
+    return { prefix: index.shown.slice(before, from), suffix: index.shown.slice(to, after) }
   }
 
   const offsetOf = (nodes, container, offset) => {
@@ -240,18 +254,6 @@
       count = next
     }
     return null
-  }
-
-  const anchorNear = (index, quote, near) => {
-    const target = foldQuote(quote)
-    if (!target) return null
-    let bestNorm = null
-    for (let at = index.norm.indexOf(target); at >= 0; at = index.norm.indexOf(target, at + 1)) {
-      const raw = index.map[at]
-      if (bestNorm === null || Math.abs(raw - near) < Math.abs(index.map[bestNorm] - near)) bestNorm = at
-    }
-    if (bestNorm === null) return null
-    return { start: index.map[bestNorm], end: index.map[bestNorm + target.length - 1] + 1 }
   }
 
   const selectionBounds = (nodes, range) => {
@@ -319,7 +321,7 @@
       }
       return
     }
-    const { nodes } = collectText()
+    const { nodes, breaks } = collectText()
     const start = offsetOf(nodes, range.startContainer, range.startOffset)
     const end = offsetOf(nodes, range.endContainer, range.endOffset)
     const rect = end > start ? selectionBounds(nodes, range) : null
@@ -331,7 +333,8 @@
       return
     }
     hasSelection = true
-    parent.postMessage({ widget: 'selection', pressing, selection: { start, end, quote, rect } }, '*')
+    const { prefix, suffix } = contextAround(buildTextIndex(nodes, breaks), start, end)
+    parent.postMessage({ widget: 'selection', pressing, selection: { start, end, quote, prefix, suffix, rect } }, '*')
   }
 
   const scheduleSelection = () => {
@@ -368,6 +371,15 @@
 
   let currentMarks = []
   const markRanges = new Map()
+  // Where the page found each mark's words in the frame's text, by the
+  // mark's id, with the text it searched (`shown`); the text it was last
+  // asked about, so the page searches a text once; and whether its answer
+  // is still to come.
+  let found = { text: null, at: new Map() }
+  let asked = null
+  let answering = false
+  // The mark the page asked to show, until its words are found.
+  let revealing = null
   let marksObserver = null
   let marksFrame = 0
 
@@ -392,29 +404,38 @@
       return
     }
     const { nodes, breaks } = collectText()
-    let index = null
-    const waiting = []
-    const sent = []
-    for (const mark of currentMarks) {
-      const target = foldQuote(mark.quote)
-      let range = target && foldedSlice(nodes, breaks, mark.start, mark.end) === target
-        ? rangeOf(nodes, mark.start, mark.end)
-        : null
-      if (!range) {
-        index ??= buildTextIndex(nodes, breaks)
-        const found = anchorNear(index, mark.quote, mark.start)
-        range = found ? rangeOf(nodes, found.start, found.end) : null
+    const index = buildTextIndex(nodes, breaks)
+    // The page finds each mark's words in the text as it shows now, by their
+    // quote and the text around them, as it finds its own text's, and
+    // answers `found`; until it does, the marks stay as they were painted.
+    if (found.text !== index.shown || currentMarks.some((mark) => !found.at.has(mark.id))) {
+      if (asked !== index.shown) {
+        asked = index.shown
+        answering = true
+        const marks = currentMarks.map((mark) => ({ id: mark.id, hint: shownAt(index, mark.start) }))
+        parent.postMessage({ widget: 'find', text: index.shown, marks }, '*')
       }
-      if (!range) continue
-      markRanges.set(mark.id, range)
-      ;(mark.sent ? sent : waiting).push(new StaticRange(range))
+    } else {
+      const waiting = []
+      const sent = []
+      for (const mark of currentMarks) {
+        const at = found.at.get(mark.id)
+        const range = at ? rangeOf(nodes, index.map[at.start], index.map[at.end - 1] + 1) : null
+        if (!range) continue
+        markRanges.set(mark.id, range)
+        ;(mark.sent ? sent : waiting).push(new StaticRange(range))
+      }
+      const sentHighlight = new Highlight(...sent)
+      sentHighlight.priority = 0
+      const waitingHighlight = new Highlight(...waiting)
+      waitingHighlight.priority = 1
+      CSS.highlights.set('comment-sent', sentHighlight)
+      CSS.highlights.set('comment', waitingHighlight)
+      // A mark whose words the text no longer holds has nothing to show.
+      const id = revealing
+      revealing = null
+      if (id) revealMark(id)
     }
-    const sentHighlight = new Highlight(...sent)
-    sentHighlight.priority = 0
-    const waitingHighlight = new Highlight(...waiting)
-    waitingHighlight.priority = 1
-    CSS.highlights.set('comment-sent', sentHighlight)
-    CSS.highlights.set('comment', waitingHighlight)
     if (!marksObserver) {
       marksObserver = new MutationObserver(scheduleMarks)
       marksObserver.observe(document.body, {
@@ -427,9 +448,11 @@
   }
 
   const revealMark = (id) => {
-    if (!markRanges.has(id)) paintMarks()
     const range = markRanges.get(id)
-    if (!range) return
+    if (!range) {
+      if (answering) revealing = id
+      return
+    }
     // Scroll only inside the widget's own scrollers so the outer transcript's
     // reveal scroll is never disturbed.
     let node = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement
@@ -487,6 +510,15 @@
       return
     if (event.data.widget === 'marks' && Array.isArray(event.data.marks)) {
       currentMarks = event.data.marks
+      asked = null
+      paintMarks()
+      return
+    }
+    if (event.data.widget === 'found' && typeof event.data.text === 'string' && Array.isArray(event.data.found)) {
+      found = { text: event.data.text, at: new Map(event.data.found.map((each) => [each.id, each.at ?? null])) }
+      answering = event.data.text !== asked
+      // Painted at once: a text that changes each frame, as a clock's,
+      // would otherwise have changed again by the next one.
       paintMarks()
       return
     }

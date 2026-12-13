@@ -1348,6 +1348,7 @@ export const useConversations = defineStore('conversations', () => {
       add: (comment) => setComments(conversation, [...conversation.comments, comment]),
       sendNow: (comment) => void sendComment(conversation, comment),
       edit: (id, content) => setComments(conversation, conversation.comments.map((each) => (each.id === id ? { ...each, content } : each))),
+      move: (id, on) => setComments(conversation, conversation.comments.map((each) => (each.id === id ? { ...each, on } : each))),
       remove: (id) => setComments(conversation, conversation.comments.filter((each) => each.id !== id)),
     }
   }

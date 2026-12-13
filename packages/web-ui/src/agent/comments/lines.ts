@@ -25,6 +25,8 @@
  * - What cannot be cut, a code block, a table, a display formula or a row of
  *   pictures, takes it after the whole of it, outside its scroller.
  * - Places at one point stand in the order of the remarks given.
+ * - A remark whose words are gone, as a document's comment whose words the
+ *   agent rewrote, stands at the start of its text, when its owner says so.
  *
  * A place stays while its point is where it would be put. When the reply's
  * width changes, the lines wrap again: every place is taken out, the text and
@@ -297,19 +299,32 @@ export interface Remark {
    * joins the text, which moves a live range read before.
    */
   range: () => Range | null
+  /** Whether its words are gone and it stands at the start of its text. */
+  lost?: boolean
+}
+
+/** Where `remark`'s place goes now: under its words' line, or at its text's start for a lost one. */
+function pointOf({ root, range, lost }: Remark): Point | null {
+  if (!root)
+    return null
+  if (lost)
+    return { parent: root, before: root.firstChild }
+  const words = range()
+  return words ? pointUnder(root, words) : null
 }
 
 /**
- * Puts each place under the line of its range's end. Places at one point stand
- * in the order of `remarks`. A place without a range, as one whose words the
- * reply no longer holds, is taken out. A place already where it would be put
- * is left as it is, so a placing that finds them placed changes nothing.
+ * Puts each place under the line of its range's end, or a lost one's at the
+ * start of its text. Places at one point stand in the order of `remarks`. A
+ * place without a range, as one whose words the reply no longer holds, is
+ * taken out. A place already where it would be put is left as it is, so a
+ * placing that finds them placed changes nothing.
  */
 export function placeRemarks(remarks: readonly Remark[]): void {
   const rank = new Map(remarks.map(({ place }, index) => [place, index]))
-  for (const { place, root, range } of remarks) {
-    const words = root ? range() : null
-    const point = words ? pointUnder(root!, words) : null
+  for (const remark of remarks) {
+    const { place } = remark
+    const point = pointOf(remark)
     if (!point) {
       takeOut(place)
       continue
@@ -318,8 +333,7 @@ export function placeRemarks(remarks: readonly Remark[]): void {
       continue
     takeOut(place)
     // Taking it out may have joined what the point stands in: find it again.
-    const again = range()
-    const target = again ? pointUnder(root!, again) : null
+    const target = pointOf(remark)
     if (target) {
       const at = slotFor(place, pastPlaces(target), rank)
       at.parent.insertBefore(place, at.before)

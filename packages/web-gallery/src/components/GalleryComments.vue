@@ -5,7 +5,8 @@ import { showToast } from '@jush-ai/web-ui/infra/toast'
 import { galleryMessageFiles } from '../fixtures/written-files'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import WaitingComments from '@jush-ai/web-ui/agent/comments/WaitingComments.vue'
-import { anchorOfText, pictureAnchor, picturesOf } from '@jush-ai/web-ui/agent/comments/anchors'
+import { anchorOfText, ownTextOf, pictureAnchor, picturesOf } from '@jush-ai/web-ui/agent/comments/anchors'
+import { quoteContext } from '@jush-ai/web-ui/agent/comments/match-quote'
 import { inReadingOrder, sentComments as commentsOf, type EditedComments, type ReplyCommenting, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
 import { useMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
 import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
@@ -45,7 +46,8 @@ import GalleryComposer from './GalleryComposer.vue'
  * - A Markdown document the windows preview takes comments as the reply does,
  *   in the same draft and pill: its box stands under its line in the
  *   document, the pill opens the document to show it, and the bubble names
- *   the document over its run of comments.
+ *   the document over its run of comments. Sent, a comment leaves the
+ *   document; an edit of its message shows it there again, with Delete.
  *
  * - A widget in a reply takes comments as the reply does, in the same draft
  *   and pill: only the yellow highlight is painted inside the widget frame,
@@ -57,16 +59,22 @@ import GalleryComposer from './GalleryComposer.vue'
  *   document, and the pill steps through the document's words and then the
  *   widget's.
  *
+ * - A document that changed after its comments were made: a comment whose
+ *   offsets now hold the same word elsewhere stands on its own words, which
+ *   the text around them names, and one whose words the document no longer
+ *   holds stands at the document's start, saying so.
+ *
  * `seed` pins a state: two waiting comments, two sent with a message, the
  * two sent while an edit of their message is open, a comment on the
  * picture, waiting or sent, a comment on the reply and one on a document
- * open in Files, waiting or sent, a comment on the reply and one on a
- * widget in the reply, waiting or sent, or a comment on a document's words
- * and one on the widget it draws, waiting. Comments stay in the specimen,
- * where the product keeps them in the conversation's draft.
+ * open in Files, waiting, sent, or sent while an edit of their message is
+ * open, a comment on the reply and one on a widget in the reply, waiting or
+ * sent, a comment on a document's words and one on the widget it draws,
+ * waiting, or two waiting on a document that changed since. Comments stay in
+ * the specimen, where the product keeps them in the conversation's draft.
  */
 const props = defineProps<{
-  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent' | 'document-widget' | 'widget-waiting' | 'widget-sent'
+  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent' | 'document-sent-editing' | 'document-widget' | 'document-changed' | 'widget-waiting' | 'widget-sent'
 }>()
 
 const onWidget = props.seed === 'widget-waiting' || props.seed === 'widget-sent'
@@ -81,12 +89,26 @@ const messageFiles = useMessageFiles()
 
 // --- A document's comments: the plan opens in Files, in the conversation's windows.
 
-const onDocument = props.seed === 'document-waiting' || props.seed === 'document-sent' || props.seed === 'document-widget'
+const onDocument = props.seed === 'document-waiting' || props.seed === 'document-sent' || props.seed === 'document-sent-editing' || props.seed === 'document-widget' || props.seed === 'document-changed'
 /** The plan the agent wrote, which the document seeds comment on. */
 const ROLLOUT = `${PROJECT_ROOT}/docs/rollout.md`
 const DOCUMENT_COMMENT = {
   quote: 'then 10% of users in week two',
   text: '10% is too much at once: start at 1%.',
+}
+/**
+ * The comments of the plan that changed since they were made: one on the
+ * last `path` of the plan, and one on a sentence the plan no longer holds.
+ */
+const MOVED_COMMENT = {
+  quote: 'path',
+  text: 'Even after the flag has been off for an hour?',
+}
+const LOST_COMMENT = {
+  quote: 'pause the rollout over weekends',
+  prefix: 'The flag stays on, but we ',
+  suffix: ' so that nobody is paged.',
+  text: 'Say who turns it back on on Monday.',
 }
 /** The report whose `jush-widget` block draws the weekly orders, which the widget seed comments on. */
 const WEEKLY_ORDERS = `${PROJECT_ROOT}/docs/weekly-orders.md`
@@ -108,14 +130,33 @@ const waiting = ref<WaitingComment[]>([])
  * composer opens with its Edit: each box takes Delete where Sent stood, and
  * Delete takes its comment out of the edit, and its box goes.
  */
-const editing = ref<Pick<EditedComments, 'comments' | 'remove'> | null>(null)
+const editing = ref<(Pick<EditedComments, 'comments' | 'remove'> & { sentWith: string }) | null>(null)
 const edited = computed<EditedComments | null>(() => {
   const open = editing.value
+  if (!open)
+    return null
   // The message's block once the transcript holds it, as the product's edit
-  // names the message it opened.
-  const message = open && session.blocks.findLast((block) => commentsOf(block).length > 0)
-  return open && message ? { blockId: message.id, ...open } : null
+  // names the message it opened: the one that sent its first comment, whatever
+  // the reader sends after it.
+  const message = session.blocks.find((block) => commentsOf(block).some((comment) => comment.id === open.sentWith))
+  return message ? { blockId: message.id, comments: open.comments, remove: open.remove } : null
 })
+
+/** Opens an edit of the message that sent `comments`, as the product's Edit would. */
+function openEdit(comments: readonly MessageComment[]): void {
+  const first = comments[0]
+  if (!first)
+    return
+  editing.value = {
+    sentWith: first.id,
+    comments,
+    remove: (id) => {
+      if (editing.value)
+        editing.value = { ...editing.value, comments: editing.value.comments.filter((comment) => comment.id !== id) }
+    },
+  }
+}
+
 /** The comments' files, as the conversation's are in the product. */
 const page = galleryMessageFiles()
 
@@ -139,6 +180,7 @@ const commenting: ReplyCommenting = {
   files: page.files,
   add: (comment) => (waiting.value = [...waiting.value, comment]),
   edit: (id, content) => (waiting.value = waiting.value.map((each) => (each.id === id ? { ...each, content } : each))),
+  move: (id, on) => (waiting.value = waiting.value.map((each) => (each.id === id ? { ...each, on } : each))),
   remove: (id) => (waiting.value = waiting.value.filter((each) => each.id !== id)),
   // A message holding this comment alone, which steers a running turn, as the product's composer would send it.
   sendNow: async (comment) => {
@@ -209,6 +251,10 @@ async function documentSeed(reply: HTMLElement): Promise<void> {
     await widgetDocumentSeed()
     return
   }
+  if (props.seed === 'document-changed') {
+    await changedDocumentSeed()
+    return
+  }
   work?.openIn({ intent: 'file', payload: { path: ROLLOUT } })
   const plan = await renderedPlan(DOCUMENT_COMMENT.quote)
   const first = TWO_COMMENTS[0]
@@ -226,6 +272,50 @@ async function documentSeed(reply: HTMLElement): Promise<void> {
   }
   const comments = anchors.map(({ text, ...anchor }): MessageComment => ({ ...anchor, content: [{ type: 'text', text }] }))
   flow.turn([{ type: 'text', text: 'Update the plan with these.' }], { text: 'Update the plan with these.', attachments: [] }, comments)
+  if (props.seed === 'document-sent-editing')
+    openEdit(comments)
+}
+
+/**
+ * Two comments waiting on the plan that changed after they were made. The
+ * first was made on the plan's last `path` before the agent wrote the
+ * sentences before it: its offsets now hold the plan's first `path`, and the
+ * text it kept around its words names the last. The second quotes a
+ * sentence the agent has since taken out.
+ */
+async function changedDocumentSeed(): Promise<void> {
+  work?.openIn({ intent: 'file', payload: { path: ROLLOUT } })
+  const plan = await renderedPlan(MOVED_COMMENT.quote)
+  const text = ownTextOf(plan)
+  const { quote } = MOVED_COMMENT
+  const first = text.indexOf(quote)
+  const last = text.lastIndexOf(quote)
+  if (first < 0)
+    return
+  const on = { kind: 'file' as const, device: GALLERY_DEVICE, path: ROLLOUT }
+  waiting.value = [
+    {
+      id: `${props.seed}-moved`,
+      on,
+      start: first,
+      end: first + quote.length,
+      at: first,
+      quote,
+      ...quoteContext(text, last, last + quote.length),
+      content: { text: MOVED_COMMENT.text, fileIds: [] },
+    },
+    {
+      id: `${props.seed}-lost`,
+      on,
+      start: 0,
+      end: LOST_COMMENT.quote.length,
+      at: 0,
+      quote: LOST_COMMENT.quote,
+      prefix: LOST_COMMENT.prefix,
+      suffix: LOST_COMMENT.suffix,
+      content: { text: LOST_COMMENT.text, fileIds: [] },
+    },
+  ]
 }
 
 /**
@@ -327,15 +417,8 @@ onMounted(async () => {
   }
   const comments = anchors.map(({ text, ...anchor }): MessageComment => ({ ...anchor, content: [{ type: 'text', text }] }))
   flow.turn([{ type: 'text', text: 'Otherwise go ahead.' }], { text: 'Otherwise go ahead.', attachments: [] }, inReadingOrder(comments, [COMMENTED_REPLY_ID]))
-  if (props.seed === 'sent-editing') {
-    editing.value = {
-      comments,
-      remove: (id) => {
-        if (editing.value)
-          editing.value = { ...editing.value, comments: editing.value.comments.filter((comment) => comment.id !== id) }
-      },
-    }
-  }
+  if (props.seed === 'sent-editing')
+    openEdit(comments)
 })
 </script>
 

@@ -1,6 +1,6 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { CommentOn } from '@jush-ai/protocol'
-import type { CommentPlace, ReplyCommenting, ShownComment } from './comments'
+import type { CommentPlace, ReplyCommenting } from './comments'
 
 /**
  * Comments on the Markdown documents a conversation's windows preview, which
@@ -23,8 +23,6 @@ import type { CommentPlace, ReplyCommenting, ShownComment } from './comments'
 /** The comments of the conversation a page shows, as its documents take them. */
 export interface ConversationComments {
   commenting: ReplyCommenting
-  /** The comments the conversation's messages sent, which show dimmer and take no edit. */
-  sent: readonly ShownComment[]
   /** The device the conversation runs on, whose files Files shows; null while it is not known. */
   device: string | null
   /**
