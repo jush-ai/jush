@@ -3906,12 +3906,17 @@ onBeforeUnmount(() => {
           <GalleryComments seed="document-waiting" />
         </div>
       </GallerySection>
-      <GallerySection title="Sent Comments on a Document" note="The two comments sent with a message: the bubble shows the reply's comment as before, then the document's name as a file link over the comments on it, once for a run of them, which opens the document; the model reads a line naming the file, as device:&lt;id&gt;/path, before them. The document keeps its comment's mark and box, dimmer, while it still holds the words they quote.">
+      <GallerySection title="Sent Comments on a Document" note="The two comments sent with a message: the bubble shows the reply's comment as before, then the document's name as a file link over the comments on it, once for a run of them, which opens the document; the model reads a line naming the file, as device:&lt;id&gt;/path, before them. The reply keeps its comment's mark and box, dimmer; the document shows neither once the message takes its comment, so a document the agent goes on changing carries only the comments still waiting.">
         <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
           <GalleryComments seed="document-sent" />
         </div>
       </GallerySection>
-      <GallerySection title="Comments on a Document's Widget" note="A Markdown file that holds a widget's page in a jush-widget block: its Preview draws the widget in its place, in the same card as in a reply, sized by the page's jush-frame, and shows the document once the widget's frame is known. Words inside the widget take comments as a reply's widget does: the highlight is painted inside the frame and the box stands beneath the card, in the document. A comment on the report's words and one on Orders per week wait together, and the pill steps through the report's first. Sent, the model reads a line naming the block before its comments, as The `jush-widget` block 1, `Orders per week`, of device:&lt;id&gt;/path:. A block whose page is not HTML, or whose frame does not read, shows as its code, and so does every jush-widget block while the plugin is off.">
+      <GallerySection title="Sent Comments on a Document in an Edit" note="The same message while an edit of it is open in the composer, as the product's Edit opens it: its comment shows on the document again, its mark and box dimmer, with Delete where Sent stood, as the reply's does, and Delete takes the comment out of the edit and its box away. In the product the comment leaves the document again as soon as the edit can no longer take it out: once the edit is on its way, and once it is canceled.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryComments seed="document-sent-editing" />
+        </div>
+      </GallerySection>
+      <GallerySection title="Comments on a Document's Widget" note="A Markdown file that holds a widget's page in a jush-widget block: its Preview draws the widget in its place, in the same card as in a reply, sized by the page's jush-frame, and shows the document once the widget's frame is known. Words inside the widget take comments as a reply's widget does: the highlight is painted inside the frame and the box stands beneath the card, in the document. A comment on the report's words and one on Orders per week wait together, and the pill steps through the report's first. Sent, both leave the document, the widget's frame and the place under its card alike, and the model reads a line naming the block before its comments, as The `jush-widget` block 1, `Orders per week`, of device:&lt;id&gt;/path:. A block whose page is not HTML, or whose frame does not read, shows as its code, and so does every jush-widget block while the plugin is off.">
         <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
           <GalleryComments seed="document-widget" />
         </div>

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted, superseded in part by 0408
 ---
 
 # A previewed document takes comments as a reply does

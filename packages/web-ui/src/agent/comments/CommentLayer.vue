@@ -55,8 +55,9 @@ const props = defineProps<{
   textOf: (on: CommentOn) => HTMLElement | null
   commenting: ReplyCommenting
   /**
-   * The comments the conversation's messages sent, which show dimmer and take
-   * no edit.
+   * The sent comments the host draws, which show dimmer and take no edit:
+   * the list's every one, a document's only those an open edit of their
+   * message can take out.
    */
   sent: readonly ShownComment[]
   /** The transcript's side questions; absent where the text takes none. */

@@ -45,7 +45,8 @@ import GalleryComposer from './GalleryComposer.vue'
  * - A Markdown document the windows preview takes comments as the reply does,
  *   in the same draft and pill: its box stands under its line in the
  *   document, the pill opens the document to show it, and the bubble names
- *   the document over its run of comments.
+ *   the document over its run of comments. Sent, a comment leaves the
+ *   document; an edit of its message shows it there again, with Delete.
  *
  * - A widget in a reply takes comments as the reply does, in the same draft
  *   and pill: only the yellow highlight is painted inside the widget frame,
@@ -60,13 +61,14 @@ import GalleryComposer from './GalleryComposer.vue'
  * `seed` pins a state: two waiting comments, two sent with a message, the
  * two sent while an edit of their message is open, a comment on the
  * picture, waiting or sent, a comment on the reply and one on a document
- * open in Files, waiting or sent, a comment on the reply and one on a
- * widget in the reply, waiting or sent, or a comment on a document's words
- * and one on the widget it draws, waiting. Comments stay in the specimen,
- * where the product keeps them in the conversation's draft.
+ * open in Files, waiting, sent, or sent while an edit of their message is
+ * open, a comment on the reply and one on a widget in the reply, waiting or
+ * sent, or a comment on a document's words and one on the widget it draws,
+ * waiting. Comments stay in the specimen, where the product keeps them in the
+ * conversation's draft.
  */
 const props = defineProps<{
-  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent' | 'document-widget' | 'widget-waiting' | 'widget-sent'
+  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent' | 'document-sent-editing' | 'document-widget' | 'widget-waiting' | 'widget-sent'
 }>()
 
 const onWidget = props.seed === 'widget-waiting' || props.seed === 'widget-sent'
@@ -81,7 +83,7 @@ const messageFiles = useMessageFiles()
 
 // --- A document's comments: the plan opens in Files, in the conversation's windows.
 
-const onDocument = props.seed === 'document-waiting' || props.seed === 'document-sent' || props.seed === 'document-widget'
+const onDocument = props.seed === 'document-waiting' || props.seed === 'document-sent' || props.seed === 'document-sent-editing' || props.seed === 'document-widget'
 /** The plan the agent wrote, which the document seeds comment on. */
 const ROLLOUT = `${PROJECT_ROOT}/docs/rollout.md`
 const DOCUMENT_COMMENT = {
@@ -108,14 +110,33 @@ const waiting = ref<WaitingComment[]>([])
  * composer opens with its Edit: each box takes Delete where Sent stood, and
  * Delete takes its comment out of the edit, and its box goes.
  */
-const editing = ref<Pick<EditedComments, 'comments' | 'remove'> | null>(null)
+const editing = ref<(Pick<EditedComments, 'comments' | 'remove'> & { sentWith: string }) | null>(null)
 const edited = computed<EditedComments | null>(() => {
   const open = editing.value
+  if (!open)
+    return null
   // The message's block once the transcript holds it, as the product's edit
-  // names the message it opened.
-  const message = open && session.blocks.findLast((block) => commentsOf(block).length > 0)
-  return open && message ? { blockId: message.id, ...open } : null
+  // names the message it opened: the one that sent its first comment, whatever
+  // the reader sends after it.
+  const message = session.blocks.find((block) => commentsOf(block).some((comment) => comment.id === open.sentWith))
+  return message ? { blockId: message.id, comments: open.comments, remove: open.remove } : null
 })
+
+/** Opens an edit of the message that sent `comments`, as the product's Edit would. */
+function openEdit(comments: readonly MessageComment[]): void {
+  const first = comments[0]
+  if (!first)
+    return
+  editing.value = {
+    sentWith: first.id,
+    comments,
+    remove: (id) => {
+      if (editing.value)
+        editing.value = { ...editing.value, comments: editing.value.comments.filter((comment) => comment.id !== id) }
+    },
+  }
+}
+
 /** The comments' files, as the conversation's are in the product. */
 const page = galleryMessageFiles()
 
@@ -226,6 +247,8 @@ async function documentSeed(reply: HTMLElement): Promise<void> {
   }
   const comments = anchors.map(({ text, ...anchor }): MessageComment => ({ ...anchor, content: [{ type: 'text', text }] }))
   flow.turn([{ type: 'text', text: 'Update the plan with these.' }], { text: 'Update the plan with these.', attachments: [] }, comments)
+  if (props.seed === 'document-sent-editing')
+    openEdit(comments)
 }
 
 /**
@@ -327,15 +350,8 @@ onMounted(async () => {
   }
   const comments = anchors.map(({ text, ...anchor }): MessageComment => ({ ...anchor, content: [{ type: 'text', text }] }))
   flow.turn([{ type: 'text', text: 'Otherwise go ahead.' }], { text: 'Otherwise go ahead.', attachments: [] }, inReadingOrder(comments, [COMMENTED_REPLY_ID]))
-  if (props.seed === 'sent-editing') {
-    editing.value = {
-      comments,
-      remove: (id) => {
-        if (editing.value)
-          editing.value = { ...editing.value, comments: editing.value.comments.filter((comment) => comment.id !== id) }
-      },
-    }
-  }
+  if (props.seed === 'sent-editing')
+    openEdit(comments)
 })
 </script>
 

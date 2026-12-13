@@ -13,8 +13,9 @@ import { contentMessage, type MessageCapsule, type TransferContext } from '../me
  * composer's, with the place it stands on (`CommentOn`): the composer's draft
  * holds its own message and the comments waiting with it, each written the
  * same way, its files uploaded the same way, and Send sends them together as
- * one message, the comments before the text. The reply or the document shows
- * the marks of the waiting and the sent ones, a sent one dimmer.
+ * one message, the comments before the text. The reply shows the marks of the
+ * waiting and the sent ones, a sent one dimmer; a document shows the waiting
+ * ones, and the sent ones only while an open edit can take them out.
  */
 
 /**
@@ -228,10 +229,10 @@ export function sentComments(block: { type: string; comments?: readonly MessageC
 
 /**
  * The comments the conversation's messages sent, those still on their way or
- * waiting for the agent included, which mark what they stand on dimmer: each
- * once, as a message the session took is also the page's until the
- * transcript holds it. An open edit of a sent message shows the comments it
- * holds in place of those the message sent.
+ * waiting for the agent included, which mark the replies they stand on
+ * dimmer: each once, as a message the session took is also the page's until
+ * the transcript holds it. An open edit of a sent message shows the comments
+ * it holds in place of those the message sent.
  */
 export function sentByMessages(messages: {
   /** The transcript's blocks the page holds. */
