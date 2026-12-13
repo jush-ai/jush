@@ -78,6 +78,7 @@ mod runner_socket;
 pub use blocks::BlockLinks;
 pub use debug::DebugLinks;
 pub use html_view::HtmlGrants;
+pub use sources::SourceDocuments;
 pub use manage::manage_socket;
 mod pipe_connection;
 mod runners;
@@ -88,6 +89,7 @@ mod settings;
 mod shares;
 mod side_questions;
 mod sidebar;
+mod sources;
 mod state;
 mod storage;
 mod streams;
@@ -383,6 +385,9 @@ pub struct AppState {
     pub html: Arc<HtmlGrants>,
     /// The links of the reply blocks shared pages frame.
     pub blocks: Arc<BlockLinks>,
+    /// The documents of the blocks Markdown documents' previews draw from
+    /// their sources.
+    pub sources: Arc<SourceDocuments>,
     /// The links of the pages the user chose to debug.
     pub debug: Arc<DebugLinks>,
     /// The update before this start, which `GET /api/update` says is over.
@@ -615,6 +620,8 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/plugins/{plugin}/calls/{method}", post(plugins::user_call))
         .route("/plugins/{plugin}/blocks/{tag}/{id}", get(blocks::document))
         .route("/reply-blocks", post(blocks::facts))
+        .route("/plugins/{plugin}/sources/{tag}/{id}", get(sources::document))
+        .route("/source-blocks", post(sources::read))
         .route("/plugins/{plugin}/oauth/callback", get(oauth::callback))
         .route("/plugins/{plugin}", put(plugins::switch))
         .route("/plugins/{plugin}/features/{feature}", put(plugins::switch_feature))

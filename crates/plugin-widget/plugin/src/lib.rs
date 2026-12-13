@@ -15,6 +15,10 @@
 //!   reply "<widget id="w1" />" ── its facts, frame and title, with the reply
 //!                             └── page ── frames the widget's document
 //! ```
+//!
+//! A Markdown document holds the same page in a fenced block `jush-widget`,
+//! which its preview draws as the same block: the plugin reads the frame and
+//! the title from the page it is sent and keeps nothing of it.
 
 mod commands;
 mod frame;
@@ -50,7 +54,7 @@ impl Widgets {
         );
         manifest.commands = commands::manifest_commands(&commands::commands());
         manifest.conversations = true;
-        manifest.page = Some(Page::new("@jush-ai/plugin-widget").block::<widget::WidgetFacts>("widget", true));
+        manifest.page = Some(Page::new("@jush-ai/plugin-widget").source_block::<widget::WidgetFacts>("widget"));
         Self { manifest }
     }
 }
@@ -108,6 +112,9 @@ impl Plugin for Instance {
                 }),
                 Request::ReplyBlockDocument { id, .. } => Ok(Reply::ReplyBlockDocument {
                     document: widget::document(&id, &port).await?,
+                }),
+                Request::SourceBlock { source, .. } => Ok(Reply::SourceBlock {
+                    block: widget::source_block(&source)?,
                 }),
                 Request::PageCall { .. } => Err(PluginError::undeclared("method")),
                 Request::PageState { .. } => Err(PluginError::undeclared("page state")),

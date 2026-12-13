@@ -186,7 +186,7 @@ impl Plugin for Instance {
                     self.work.lost(&port).await?;
                     Ok(Reply::Done)
                 }
-                Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } => {
+                Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } | Request::SourceBlock { .. } => {
                     Err(PluginError::undeclared("reply blocks"))
                 }
                 Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => {

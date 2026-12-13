@@ -11,6 +11,9 @@ code or a fix stay text.
 2. Put `<widget id="w1" />` on a line of its own in the reply, where the
    widget belongs among its sentences, and do not describe what it shows.
 
+In a Markdown file, put the same page in a fenced code block whose language
+is `jush-widget`; the file's preview draws it in its place.
+
 `jush widget guide <kind>` prints a page to copy for each kind: `line`,
 `bar`, `scatter` (Chart.js), `heatmap`, `share`, `table` and `flow` (Tailwind
 and SVG). Copy the nearest and change its data and words; keep how it draws.

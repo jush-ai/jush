@@ -65,6 +65,38 @@ export interface RenderedDocument {
    * included, each once.
    */
   deviceFiles: string[]
+  /** The fenced blocks `jush-<tag>` of the tags a page draws, in the document's order. */
+  sourceBlocks: SourceBlock[]
+}
+
+/**
+ * The attributes of the place of a block the document draws from a fenced
+ * block `jush-<tag>`, which the page's component fills (`MarkdownDocument`):
+ * its tag, its place among the document's blocks of that tag, and the ID its
+ * source answered. Only the renderer writes them: the document's own are
+ * dropped, so no element it writes takes a block's component.
+ */
+export const SOURCE_BLOCK_ATTRIBUTE = 'data-source-block'
+export const SOURCE_BLOCK_NUMBER_ATTRIBUTE = 'data-source-block-number'
+export const SOURCE_BLOCK_ID_ATTRIBUTE = 'data-source-block-id'
+
+/**
+ * A fenced block `jush-<tag>` of a tag a page draws: its place among the
+ * document's blocks of that tag, from 1, and what it holds.
+ */
+export interface SourceBlock {
+  tag: string
+  number: number
+  source: string
+}
+
+/**
+ * Which fenced blocks `jush-<tag>` draw: those of the tags pages draw, whose
+ * source `drawn` answers the ID of; the others show as their code.
+ */
+export interface SourceBlocks {
+  tags: ReadonlySet<string>
+  drawn(tag: string, source: string): string | null
 }
 
 /**
@@ -197,12 +229,13 @@ const deviceSrcsets = new WeakMap<Node, SrcsetCandidate[]>()
 const otherTheme = new WeakSet<Node>()
 
 /**
- * The document as HTML the page can show as it is, and the device files its
- * images name. `theme` is the theme the page shows, which picks a `<picture>`'s
- * source for a color scheme and GitHub's mode-only images, so a new theme is a
- * new render. /
+ * The document as HTML the page can show as it is, the device files its
+ * images name, and the blocks pages draw from its fences. `theme` is the
+ * theme the page shows, which picks a `<picture>`'s source for a color scheme
+ * and GitHub's mode-only images, so a new theme is a new render. A block
+ * `blocks` draws is an empty place, which its component fills.
  */
-export function renderMarkdownDocument(text: string, place: DocumentPlace, theme: ThemeMode): RenderedDocument {
+export function renderMarkdownDocument(text: string, place: DocumentPlace, theme: ThemeMode, blocks?: SourceBlocks): RenderedDocument {
   const html = documentMarked.parse(frontMatterAsCode(text), { async: false })
   active = { place, theme }
   let fragment: DocumentFragment
@@ -217,7 +250,7 @@ export function renderMarkdownDocument(text: string, place: DocumentPlace, theme
     active = null
   }
   sourcesForTheme(fragment, theme)
-  renderAfterSanitizing(fragment)
+  const sourceBlocks = renderAfterSanitizing(fragment, blocks)
   const paths = [
     ...[...fragment.querySelectorAll(`[${DEVICE_FILE_ATTRIBUTE}]`)].map((image) => image.getAttribute(DEVICE_FILE_ATTRIBUTE)!),
     ...[...fragment.querySelectorAll(`[${DEVICE_SRCSET_ATTRIBUTE}]`)].flatMap((element) =>
@@ -225,7 +258,7 @@ export function renderMarkdownDocument(text: string, place: DocumentPlace, theme
   ]
   const container = document.createElement('div')
   container.append(fragment)
-  return { html: container.innerHTML, deviceFiles: [...new Set(paths)] }
+  return { html: container.innerHTML, deviceFiles: [...new Set(paths)], sourceBlocks }
 }
 
 function documentPurifier(): Purifier {
@@ -285,6 +318,11 @@ function documentPurifier(): Purifier {
           data.attrValue = kept.join(' ')
         break
       }
+      case SOURCE_BLOCK_ATTRIBUTE:
+      case SOURCE_BLOCK_NUMBER_ATTRIBUTE:
+      case SOURCE_BLOCK_ID_ATTRIBUTE:
+        data.keepAttr = false
+        break
     }
   })
   instance.addHook('afterSanitizeAttributes', (node) => {
@@ -379,11 +417,12 @@ export function mediaForTheme(media: string, theme: ThemeMode): string | null {
 }
 
 /**
- * Math and code, rendered from their text: nothing a document wrote reaches
- * their output. Until KaTeX and its fonts are there, math stays as its source,
- * hidden for the first 300 ms.
+ * Math, code and the blocks pages draw from fences, rendered from their text:
+ * nothing a document wrote reaches their output. Until KaTeX and its fonts
+ * are there, math stays as its source, hidden for the first 300 ms. Answers
+ * the fences of the tags `blocks` names.
  */
-function renderAfterSanitizing(fragment: DocumentFragment): void {
+function renderAfterSanitizing(fragment: DocumentFragment, blocks: SourceBlocks | undefined): SourceBlock[] {
   const katex = loadedKatex()
   /** KaTeX when math draws as the equation, which is when its region is final. */
   const drawing = katex && mathForm() === 'final' ? katex : null
@@ -404,10 +443,27 @@ function renderAfterSanitizing(fragment: DocumentFragment): void {
         element.classList.add('math-waiting')
     }
   }
+  const sourceBlocks: SourceBlock[] = []
   for (const code of fragment.querySelectorAll<HTMLElement>('pre > code')) {
     const language = [...code.classList].find((name) => name.startsWith('language-'))?.slice('language-'.length) ?? ''
     const pre = code.parentElement!
     const text = code.textContent ?? ''
+    const tag = language.startsWith('jush-') ? language.slice('jush-'.length) : null
+    if (tag !== null && blocks?.tags.has(tag)) {
+      const number = sourceBlocks.filter((block) => block.tag === tag).length + 1
+      sourceBlocks.push({ tag, number, source: text })
+      const id = blocks.drawn(tag, text)
+      if (id !== null) {
+        const block = document.createElement('div')
+        block.className = 'reply-block'
+        block.setAttribute('data-no-anchor', '')
+        block.setAttribute(SOURCE_BLOCK_ATTRIBUTE, tag)
+        block.setAttribute(SOURCE_BLOCK_NUMBER_ATTRIBUTE, String(number))
+        block.setAttribute(SOURCE_BLOCK_ID_ATTRIBUTE, id)
+        pre.replaceWith(block)
+        continue
+      }
+    }
     if (language === 'math') {
       // A `math` block is display math, as on GitHub.
       const block = document.createElement('div')
@@ -422,6 +478,7 @@ function renderAfterSanitizing(fragment: DocumentFragment): void {
     highlighted.innerHTML = codeBlockHtml(text, language)
     pre.replaceWith(highlighted.content)
   }
+  return sourceBlocks
 }
 
 function isExternal(target: string): boolean {

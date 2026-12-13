@@ -319,6 +319,8 @@ export function useGalleryWork(
   const host = galleryPageHost({ browser: browserPlugin(browser, others), mobile: mobile.plugin, widget: galleryWidgets }, {
     files,
     enabled,
+    // A Markdown document the windows preview draws the blocks of these pages.
+    pages: shown,
     deviceStarting: () => browser.deviceStarting.value,
     intents: {
       open: (_conversation, request) => openIn(request),

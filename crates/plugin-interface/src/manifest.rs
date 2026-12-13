@@ -284,6 +284,10 @@ pub struct ReplyBlock {
     pub facts: Schema,
     #[serde(default)]
     pub document: bool,
+    /// Whether a Markdown document's fenced block `jush-<tag>` draws as the
+    /// block too, from the source it holds ([`crate::Request::SourceBlock`]).
+    #[serde(default)]
+    pub source: bool,
 }
 
 impl Page {
@@ -307,6 +311,20 @@ impl Page {
             tag: tag.into(),
             facts: schema_of::<F>(Direction::Serializes),
             document,
+            source: false,
+        });
+        self
+    }
+
+    /// Its page draws reply blocks of `tag`, whose facts are `F`, with an
+    /// HTML document, and draws a Markdown document's fenced block
+    /// `jush-<tag>` as one too, from its source.
+    pub fn source_block<F: JsonSchema>(mut self, tag: impl Into<String>) -> Self {
+        self.blocks.push(ReplyBlock {
+            tag: tag.into(),
+            facts: schema_of::<F>(Direction::Serializes),
+            document: true,
+            source: true,
         });
         self
     }

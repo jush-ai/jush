@@ -14,6 +14,7 @@ import {
 } from '@jush-ai/web-ui/files/memory-source'
 import { FileBrowserError } from '@jush-ai/web-ui/files/types'
 import { WatchChannel } from '@jush-ai/web-ui/files/watch-channel'
+import { widgetDocument } from './widgets'
 
 /**
  * The demo project behind the conversation's windows: the project the login-test
@@ -419,6 +420,7 @@ function tree(): MemoryDirectory {
       ])),
       guides: dir(files('docs/guides', ['getting-started.md', 'deploying.md'])),
       'rollout.md': textFile(rolloutPlan, at),
+      'weekly-orders.md': textFile(widgetDocument(), at),
       'guide.pdf': assetFile('/fixtures/preview/guide.pdf', 734, at),
     }),
     packages: dir({

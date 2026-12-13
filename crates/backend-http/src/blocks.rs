@@ -127,7 +127,7 @@ pub(super) async fn linked_document(State(state): State<AppState>, Path(link): P
 
 /// `document` as a sandboxed page; a block the user does not have, or one
 /// with no document, is not found.
-async fn served(document: Option<String>) -> Response {
+pub(super) async fn served(document: Option<String>) -> Response {
     let Some(document) = document else {
         return unavailable(StatusCode::NOT_FOUND).await;
     };
@@ -160,7 +160,7 @@ pub(super) async fn facts(
 /// refusal's status: a page that tells the frame's parent so
 /// (`{ replyBlock: "unavailable" }`), whose component says it in its own
 /// words, in place of an error's JSON drawn as the block.
-async fn unavailable(status: StatusCode) -> Response {
+pub(super) async fn unavailable(status: StatusCode) -> Response {
     const PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><script>parent.postMessage({ replyBlock: 'unavailable' }, '*')</script>";
     let mut response = (status, PAGE).into_response();
     let headers = response.headers_mut();

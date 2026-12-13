@@ -9,10 +9,11 @@ const WIDGET_FILES = resolve(import.meta.dirname, '../../crates/plugin-widget/pl
 
 /**
  * The backend's widget routes a gallery widget's frame reaches, answered as
- * the backend answers them: a widget's document, from the generated
- * specimens, and the plugin's files its document loads by a root-relative
- * address, which a blob URL's document could not resolve. Only the
- * development server answers them: the gallery is never built to be served.
+ * the backend answers them: a widget's document, a reply's or one a
+ * document's block holds, from the generated specimens, and the plugin's
+ * files its document loads by a root-relative address, which a blob URL's
+ * document could not resolve. Only the development server answers them: the
+ * gallery is never built to be served.
  */
 function widgetRoutes(): Plugin {
   return {
@@ -21,7 +22,7 @@ function widgetRoutes(): Plugin {
       server.middlewares.use(async (request, response, next) => {
         const path = request.url?.split('?')[0] ?? ''
         const file = /^\/api\/plugins\/widget\/files\/([\w-]+(?:\.[\w-]+)*\.js)$/.exec(path)
-        const block = /^\/api\/plugins\/widget\/blocks\/widget\/(\w+)$/.exec(path)
+        const block = /^\/api\/plugins\/widget\/(?:blocks|sources)\/widget\/(\w+)$/.exec(path)
         if (!file && !block)
           return next()
         const answer = file

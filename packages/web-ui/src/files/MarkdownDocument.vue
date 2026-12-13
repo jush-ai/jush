@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { renderMarkdownDocument, type DocumentPlace } from '../markdown/document'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import {
+  renderMarkdownDocument,
+  SOURCE_BLOCK_ATTRIBUTE,
+  SOURCE_BLOCK_ID_ATTRIBUTE,
+  SOURCE_BLOCK_NUMBER_ATTRIBUTE,
+  type DocumentPlace,
+  type RenderedDocument,
+  type SourceBlock,
+} from '../markdown/document'
 import { followMathWait } from '../markdown/math'
 import { useDocumentImages } from './document-images'
 import type { FileContents } from './types'
@@ -8,12 +16,18 @@ import { useMarkdownRenderVersion } from '../markdown/render-version'
 import { useTheme } from '../theme/appTheme'
 import { useContentScrollers } from '../composables/useContentScrollers'
 import ScrollArea from '../ui/ScrollArea.vue'
+import RegionStatus from '../ui/RegionStatus.vue'
 import CodeBlockCopy from '../markdown/CodeBlockCopy.vue'
 import { vContextMenu, type ContextMenuDeclaration } from '../ui/context-menu'
 import CommentLayer from '../agent/comments/CommentLayer.vue'
-import { sameOn, type CommentedText } from '../agent/comments/comments'
+import { sameDocument, type CommentedText } from '../agent/comments/comments'
 import { PLACE_ATTRIBUTE } from '../agent/comments/lines'
 import { useConversationComments, useDocumentOn } from '../agent/comments/document-comments'
+import { SourceBlockScope, useSourceBlocks, type DrawnSourceBlock } from '../plugins/page'
+import { REGION_WAIT_MS } from '../infra/region-wait'
+import { pageLog } from '../infra/log'
+import { errorFields } from '../infra/errors'
+import { t } from './locales/text'
 
 /**
  * A Markdown file rendered as a document. A link to a file asks the host to open
@@ -23,6 +37,14 @@ import { useConversationComments, useDocumentOn } from '../agent/comments/docume
  * Its words take comments as a reply's do, where the conversation's page and
  * the document's host take them (`document-comments.ts`): a selection offers
  * Comment, and each comment's mark and box stand on the words it quotes.
+ *
+ * A fenced block `jush-<tag>` of a tag a plugin's page draws, such as a
+ * widget's page in `jush-widget`, is drawn in its place as the reply block
+ * would be, from what the block holds; one its plugin does not draw shows as
+ * its code. A document with such blocks shows once each is answered, with a
+ * spinner after a moment, so nothing in it moves as they arrive; a new text of
+ * it keeps each block it still has as it is, its page loaded. A block's words
+ * take comments as a reply block's do, its box under the block.
  */
 const props = defineProps<{
   text: string
@@ -36,13 +58,123 @@ const emit = defineEmits<{ open: [path: string] }>()
 
 const renderVersion = useMarkdownRenderVersion()
 const { theme } = useTheme()
+
+// --- The blocks pages draw from the document's fenced blocks.
+
+const sources = useSourceBlocks()
+const sourceTags = computed(() => new Set(sources.blocks.value.keys()))
+/**
+ * What each fenced block of a tag a page draws answered, by its tag and
+ * source: the block it draws as, or null for one that shows as its code, as
+ * one whose read failed does until the document's text changes. Only the
+ * blocks of the renders the preview shows or would show are kept.
+ */
+const answers = shallowRef<ReadonlyMap<string, DrawnSourceBlock | null>>(new Map())
+/** The blocks asked for that have not answered yet. */
+const asking = new Set<string>()
+/** The text of the document each block's read failed in. */
+const failedIn = new Map<string, string>()
+const sourceKey = (block: { tag: string, source: string }) => `${block.tag}\n${block.source}`
+
 const rendered = computed(() => {
   // The highlighter or KaTeX arriving, or the theme changing, renders the code and math anew.
   void renderVersion.value
+  const answered = answers.value
   // The theme also picks the images made for it.
-  return renderMarkdownDocument(props.text, props.place, theme.value)
+  return renderMarkdownDocument(props.text, props.place, theme.value, {
+    tags: sourceTags.value,
+    drawn: (tag, source) => answered.get(sourceKey({ tag, source }))?.id ?? null,
+  })
 })
-const html = computed(() => rendered.value.html)
+
+/** The block `block`'s source draws as; null for one its plugin does not draw, or whose read in `text` failed. */
+async function readSource(block: SourceBlock, text: string): Promise<DrawnSourceBlock | null> {
+  const page = sources.blocks.value.get(block.tag)?.page
+  if (!page)
+    return null
+  try {
+    return await sources.read(page.plugin, block.tag, block.source)
+  } catch (error) {
+    pageLog.warn('source_block.read_failed', { tag: block.tag, ...errorFields(error) })
+    failedIn.set(sourceKey(block), text)
+    return null
+  }
+}
+
+/**
+ * Asks for `blocks` together and keeps what they answer, letting go of the
+ * answers of blocks no render the preview shows or would show has.
+ */
+async function ask(blocks: readonly SourceBlock[]): Promise<void> {
+  const text = props.text
+  for (const block of blocks) {
+    asking.add(sourceKey(block))
+    failedIn.delete(sourceKey(block))
+  }
+  const read = await Promise.all(blocks.map(async (block) => [sourceKey(block), await readSource(block, text)] as const))
+  for (const [key] of read)
+    asking.delete(key)
+  const held = new Set([...rendered.value.sourceBlocks, ...shown.value?.sourceBlocks ?? []].map(sourceKey))
+  answers.value = new Map([...answers.value, ...read].filter(([key]) => held.has(key)))
+  for (const key of [...failedIn.keys(), ...generations.value.keys()]) {
+    if (!held.has(key)) {
+      failedIn.delete(key)
+      forget(key)
+    }
+  }
+}
+
+// The blocks a render finds that have no answer are asked for together, and
+// the document shows them once all have answered; one whose read failed is
+// asked again once the document's text changes.
+watch(() => rendered.value.sourceBlocks, (found) => {
+  const fresh = new Map<string, SourceBlock>()
+  for (const block of found) {
+    const key = sourceKey(block)
+    const failed = failedIn.get(key)
+    if (!asking.has(key) && (!answers.value.has(key) || (failed !== undefined && failed !== props.text)))
+      fresh.set(key, block)
+  }
+  if (fresh.size > 0)
+    void ask([...fresh.values()])
+}, { immediate: true })
+
+/** Whether a block the latest render found waits for its answer. */
+const waiting = computed(() => rendered.value.sourceBlocks.some((block) => !answers.value.has(sourceKey(block))))
+
+/**
+ * How many times each block, by its source, was asked for again after its
+ * frame found its document gone, as when the backend started again: its
+ * component is mounted anew each time, and its frame loads the document the
+ * backend holds again.
+ */
+const generations = shallowRef<ReadonlyMap<string, number>>(new Map())
+function forget(key: string): void {
+  if (generations.value.has(key))
+    generations.value = new Map([...generations.value].filter(([each]) => each !== key))
+}
+/**
+ * The blocks asked for again since the document's text changed: each once,
+ * so a document the backend cannot serve shows its block as unavailable
+ * rather than asking without end.
+ */
+const askedAgain = new Set<string>()
+watch(() => props.text, () => askedAgain.clear())
+/** A drawn block's frame telling the page its document could not be served (`blocks.rs`). */
+function onFrameMessage(event: MessageEvent): void {
+  if (event.data?.replyBlock !== 'unavailable')
+    return
+  const block = drawnBlocks.value.find((each) => [...each.place.querySelectorAll('iframe')].some((frame) => frame.contentWindow === event.source))
+  if (!block || askedAgain.has(block.source))
+    return
+  askedAgain.add(block.source)
+  void ask([block.found]).then(() => {
+    generations.value = new Map([...generations.value, [block.source, (generations.value.get(block.source) ?? 0) + 1]])
+  })
+}
+window.addEventListener('message', onFrameMessage)
+onBeforeUnmount(() => window.removeEventListener('message', onFrameMessage))
+
 const scrollArea = ref<InstanceType<typeof ScrollArea>>()
 const root = computed(() => scrollArea.value?.el)
 useContentScrollers(root)
@@ -92,12 +224,32 @@ onBeforeUnmount(() => {
   document.removeEventListener('focusin', readSoon)
   document.removeEventListener('focusout', readSoon)
 })
-/** The rendered text the article shows: the latest, unless the reader is writing on it. */
-const shownHtml = ref(html.value)
-watch([html, writing], ([latest, held]) => {
-  if (!held)
-    shownHtml.value = latest
+/**
+ * The render the article shows, of the file it is of: the latest, unless the
+ * reader is writing on it or its blocks wait for their answers.
+ */
+const lastShown = shallowRef<{ path: string, render: RenderedDocument } | null>(
+  waiting.value ? null : { path: props.place.path, render: rendered.value },
+)
+watch([rendered, writing, waiting], ([latest, held, blocked]) => {
+  if (!held && !blocked)
+    lastShown.value = { path: props.place.path, render: latest }
 })
+/** The render the article shows; none before the file's first is ready, another file's never. */
+const shown = computed(() => (lastShown.value?.path === props.place.path ? lastShown.value.render : null))
+const shownHtml = computed(() => shown.value?.html ?? '')
+
+/** Whether the first render has waited for its blocks longer than a moment, when a spinner shows in its place. */
+const slow = ref(false)
+watch(() => shown.value === null, (none, _before, onCleanup) => {
+  slow.value = false
+  if (!none)
+    return
+  const timer = setTimeout(() => {
+    slow.value = true
+  }, REGION_WAIT_MS)
+  onCleanup(() => clearTimeout(timer))
+}, { immediate: true })
 
 /** Comment on the words selected; nothing more while the document takes no comments. */
 const menu: ContextMenuDeclaration = {
@@ -113,15 +265,89 @@ const menu: ContextMenuDeclaration = {
   },
 }
 
-// Each code block's Copy, as a message's has, in the frame the renderer gives it.
+/** A drawn block's place as its render made it: its tag, its number and its source's ID. */
+const placeKey = (place: Element) => [SOURCE_BLOCK_ATTRIBUTE, SOURCE_BLOCK_NUMBER_ATTRIBUTE, SOURCE_BLOCK_ID_ATTRIBUTE]
+  .map((name) => place.getAttribute(name)).join(':')
+
+/**
+ * Shows `html` in `at` in place of what it shows: every node of it new, but
+ * each drawn block's place that the new render has too, which stays where it
+ * stands with its component's page, since a frame moved or put back in the
+ * document loads its page again. A block nested in a list or a quote is drawn
+ * anew.
+ */
+function show(at: HTMLElement, html: string): void {
+  const template = document.createElement('template')
+  template.innerHTML = html
+  const fresh = [...template.content.childNodes]
+  const old = new Map<string, { place: Element, index: number }>()
+  ;[...at.children].forEach((place, index) => {
+    if (place.hasAttribute(SOURCE_BLOCK_ATTRIBUTE))
+      old.set(placeKey(place), { place, index })
+  })
+  // The places kept, in the order they stand, so none moves.
+  const kept = new Map<Node, Element>()
+  let after = -1
+  for (const node of fresh) {
+    const was = node instanceof Element && node.hasAttribute(SOURCE_BLOCK_ATTRIBUTE) ? old.get(placeKey(node)) : undefined
+    if (was && was.index > after) {
+      kept.set(node, was.place)
+      after = was.index
+    }
+  }
+  const staying = new Set<Node>(kept.values())
+  for (const node of [...at.childNodes]) {
+    if (!staying.has(node))
+      node.remove()
+  }
+  let next = at.firstChild
+  for (const node of fresh) {
+    const place = kept.get(node)
+    if (place)
+      next = place.nextSibling
+    else
+      at.insertBefore(node, next)
+  }
+}
+
+// The render in the article, each code block's Copy, as a message's has, in
+// the frame the renderer gives it, and each drawn block's place.
 const codeBlocks = shallowRef<HTMLElement[]>([])
-watch(shownHtml, async () => {
-  await nextTick()
-  const body = root.value?.querySelector('.markdown-body')
-  if (body)
-    followMathWait(body)
-  codeBlocks.value = [...root.value?.querySelectorAll<HTMLElement>('.code-block') ?? []]
+const blockPlaces = shallowRef<HTMLElement[]>([])
+watch([shownHtml, article], ([html, at]) => {
+  if (at) {
+    show(at, html)
+    followMathWait(at)
+  }
+  codeBlocks.value = [...at?.querySelectorAll<HTMLElement>('.code-block') ?? []]
+  blockPlaces.value = [...at?.querySelectorAll<HTMLElement>(`[${SOURCE_BLOCK_ATTRIBUTE}]`) ?? []]
 }, { immediate: true, flush: 'post' })
+
+/**
+ * Each drawn block in its place: its page's component, with the ID and the
+ * facts its source answered, its place among the document's blocks of its
+ * tag, and its commenting bridge where the document takes comments.
+ */
+const drawnBlocks = computed(() => blockPlaces.value.flatMap((place) => {
+  const tag = place.getAttribute(SOURCE_BLOCK_ATTRIBUTE) ?? ''
+  const number = Number(place.getAttribute(SOURCE_BLOCK_NUMBER_ATTRIBUTE))
+  const found = shown.value?.sourceBlocks.find((block) => block.tag === tag && block.number === number)
+  const source = found ? sourceKey(found) : ''
+  const drawn = answers.value.get(source)
+  const pageBlock = sources.blocks.value.get(tag)
+  if (!found || !drawn || !pageBlock)
+    return []
+  const commented = on.value && layer.value ? layer.value.documentBlockCommenting(on.value, tag, number) : null
+  return [{
+    key: `${placeKey(place)}:${generations.value.get(source) ?? 0}`,
+    place,
+    found,
+    source,
+    page: pageBlock.page,
+    component: pageBlock.block.component,
+    props: { id: drawn.id, facts: drawn.facts, number, ...(commented ? { comments: commented } : {}) },
+  }]
+}))
 
 function follow(event: MouseEvent): void {
   const link = event.target instanceof Element ? event.target.closest('a') : null
@@ -165,21 +391,22 @@ function onDocumentImageError(event: Event): void {
 <template>
   <!-- The page a reply reads on: the transcript's surface, so a document and a reply look alike. -->
   <ScrollArea ref="scrollArea" class="h-full bg-surface" @click="follow">
-    <div ref="page" class="relative">
-      <!-- eslint-disable-next-line vue/no-v-html -- sanitized by the document renderer -->
+    <!-- Until the document's blocks have answered: nothing for a moment, then a spinner. -->
+    <RegionStatus v-if="shown === null" class="h-full" :class="{ invisible: !slow }" status="loading" :label="t('reading')" />
+    <div v-else ref="page" class="relative">
+      <!-- The render, sanitized by the document renderer, is put in by `show`. -->
       <article
         ref="article"
         v-context-menu="menu"
         class="markdown-body markdown-document select-text px-8 py-6 text-conversation text-fg-body"
         @error.capture="onDocumentImageError"
-        v-html="shownHtml"
       />
       <CommentLayer
         v-if="on && comments"
         ref="layer"
         :root="page"
-        :draws="(each) => !!on && sameOn(each, on)"
-        :text-of="(each) => (on && sameOn(each, on) ? article : null)"
+        :draws="(each) => !!on && sameDocument(each, on)"
+        :text-of="(each) => (on && sameDocument(each, on) ? article : null)"
         :commenting="comments.commenting"
         :sent="comments.sent"
       />
@@ -187,5 +414,8 @@ function onDocumentImageError(event: Event): void {
   </ScrollArea>
   <Teleport v-for="(block, index) in codeBlocks" :key="index" :to="block">
     <CodeBlockCopy :block="block" />
+  </Teleport>
+  <Teleport v-for="block in drawnBlocks" :key="block.key" :to="block.place">
+    <SourceBlockScope :page="block.page" :component="block.component" :props="block.props" />
   </Teleport>
 </template>

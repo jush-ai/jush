@@ -52,15 +52,21 @@ import GalleryComposer from './GalleryComposer.vue'
  *   the standard box stands beneath the widget card, and the bubble names
  *   the widget over its run of comments.
  *
+ * - A widget a Markdown document draws from its `jush-widget` block takes
+ *   comments as a reply's widget does, its box beneath the widget card in the
+ *   document, and the pill steps through the document's words and then the
+ *   widget's.
+ *
  * `seed` pins a state: two waiting comments, two sent with a message, the
  * two sent while an edit of their message is open, a comment on the
  * picture, waiting or sent, a comment on the reply and one on a document
- * open in Files, waiting or sent, or a comment on the reply and one on a
- * widget in the reply, waiting or sent. Comments stay in the specimen, where
- * the product keeps them in the conversation's draft.
+ * open in Files, waiting or sent, a comment on the reply and one on a
+ * widget in the reply, waiting or sent, or a comment on a document's words
+ * and one on the widget it draws, waiting. Comments stay in the specimen,
+ * where the product keeps them in the conversation's draft.
  */
 const props = defineProps<{
-  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent' | 'widget-waiting' | 'widget-sent'
+  seed: 'waiting' | 'sent' | 'sent-editing' | 'picture-waiting' | 'picture-sent' | 'document-waiting' | 'document-sent' | 'document-widget' | 'widget-waiting' | 'widget-sent'
 }>()
 
 const onWidget = props.seed === 'widget-waiting' || props.seed === 'widget-sent'
@@ -75,12 +81,18 @@ const messageFiles = useMessageFiles()
 
 // --- A document's comments: the plan opens in Files, in the conversation's windows.
 
-const onDocument = props.seed === 'document-waiting' || props.seed === 'document-sent'
+const onDocument = props.seed === 'document-waiting' || props.seed === 'document-sent' || props.seed === 'document-widget'
 /** The plan the agent wrote, which the document seeds comment on. */
 const ROLLOUT = `${PROJECT_ROOT}/docs/rollout.md`
 const DOCUMENT_COMMENT = {
   quote: 'then 10% of users in week two',
   text: '10% is too much at once: start at 1%.',
+}
+/** The report whose `jush-widget` block draws the weekly orders, which the widget seed comments on. */
+const WEEKLY_ORDERS = `${PROJECT_ROOT}/docs/weekly-orders.md`
+const REPORT_COMMENT = {
+  quote: 'the gap to last year widened',
+  text: 'Say by how much.',
 }
 const project = onDocument ? createGalleryProject() : null
 const work = project ? useGalleryWork(null, { files: galleryFiles(project) }) : null
@@ -193,6 +205,10 @@ function renderedPlan(quote: string): Promise<HTMLElement> {
  * conversation reads them: the reply's first.
  */
 async function documentSeed(reply: HTMLElement): Promise<void> {
+  if (props.seed === 'document-widget') {
+    await widgetDocumentSeed()
+    return
+  }
   work?.openIn({ intent: 'file', payload: { path: ROLLOUT } })
   const plan = await renderedPlan(DOCUMENT_COMMENT.quote)
   const first = TWO_COMMENTS[0]
@@ -210,6 +226,32 @@ async function documentSeed(reply: HTMLElement): Promise<void> {
   }
   const comments = anchors.map(({ text, ...anchor }): MessageComment => ({ ...anchor, content: [{ type: 'text', text }] }))
   flow.turn([{ type: 'text', text: 'Update the plan with these.' }], { text: 'Update the plan with these.', attachments: [] }, comments)
+}
+
+/**
+ * A comment on the report's words and one on the words of the widget it
+ * draws, waiting, as the conversation reads them: the report's own first.
+ */
+async function widgetDocumentSeed(): Promise<void> {
+  work?.openIn({ intent: 'file', payload: { path: WEEKLY_ORDERS } })
+  const report = await renderedPlan(REPORT_COMMENT.quote)
+  const onReport = anchorOfText(report, REPORT_COMMENT.quote)
+  if (!onReport)
+    return
+  const widget = WIDGET_SEED_COMMENTS.widget
+  const on = { kind: 'file' as const, device: GALLERY_DEVICE, path: WEEKLY_ORDERS }
+  waiting.value = [
+    { id: `${props.seed}-report`, on, ...onReport, at: onReport.start, quote: REPORT_COMMENT.quote, content: { text: REPORT_COMMENT.text, fileIds: [] } },
+    {
+      id: `${props.seed}-widget`,
+      on: { ...on, block: { tag: widget.tag, number: 1, title: widget.title } },
+      start: widget.start,
+      end: widget.end,
+      at: widget.start,
+      quote: widget.quote,
+      content: { text: widget.text, fileIds: [] },
+    },
+  ]
 }
 
 // The seed's comments are found by the words they quote once the reply has rendered.

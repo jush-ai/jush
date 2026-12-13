@@ -119,13 +119,14 @@ fn binding(plugin: &str) -> String {
     name
 }
 
-/// The gallery's widgets: the guide's pages as a reply draws them, by the IDs
-/// its replies name them by (`jush_plugin_widget::specimens`).
+/// The gallery's widgets: the guide's pages as a reply draws them, and as a
+/// document's block holds them, by the IDs its replies name them by
+/// (`jush_plugin_widget::specimens`).
 fn widgets(header: &str) -> String {
     let mut module = String::from(header);
     module.push_str("import type { FrameSize } from \"@jush-ai/plugin-widget/generated/plugin\"\n\n");
-    module.push_str("/** The guide's pages as a reply draws them, by the IDs the gallery's replies name them by. */\n");
-    module.push_str("export const GALLERY_WIDGETS: Record<string, { frame: FrameSize; title: string | null; document: string }> = {\n");
+    module.push_str("/** The guide's pages as a reply draws them, and as a document's block holds them (`page`), by the IDs the gallery's replies name them by. */\n");
+    module.push_str("export const GALLERY_WIDGETS: Record<string, { frame: FrameSize; title: string | null; document: string; page: string }> = {\n");
     for (id, widget) in jush_plugin_widget::specimens() {
         let _ = writeln!(module, "  {id}: {widget},");
     }

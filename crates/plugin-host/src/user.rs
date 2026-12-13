@@ -35,8 +35,8 @@ use jush_device_interface::{CommandSet, GroupBuilder, JobCaller, PortError, RpcP
 use jush_plugin_interface::{
     AskedVideo, AudioAsk, AudioVoices, Feature, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
-    PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, Request, Scope, DeviceReport, StoredReport,
-    StoredValue, Workspaces, DeviceName, GitTree,
+    PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
+    StoredReport, StoredValue, Workspaces, DeviceName, GitTree, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, Timestamp, TurnId};
@@ -1398,10 +1398,10 @@ impl UserPlugins {
         id: String,
         cancel: CancellationToken,
     ) -> Result<Option<String>, PageCallError> {
-        let Some((index, true)) = self.reply_block(tag) else {
+        let Some((index, block)) = self.reply_block(tag) else {
             return Ok(None);
         };
-        if self.0.plugin_id(index) != plugin {
+        if !block.document || self.0.plugin_id(index) != plugin {
             return Ok(None);
         }
         let enabled = self.enabled().await.map_err(PluginError::failed)?;
@@ -1415,12 +1415,53 @@ impl UserPlugins {
         }
     }
 
+    /// The block of `plugin`'s `tag` that a Markdown document's fenced block
+    /// `jush-<tag>` holding `source` draws as (`Request::SourceBlock`); none
+    /// for a tag whose block takes no source, a plugin that is off, or a
+    /// source the plugin cannot draw: the document shows its code.
+    pub async fn source_block(
+        &self,
+        plugin: &str,
+        tag: &str,
+        source: String,
+        cancel: CancellationToken,
+    ) -> Result<Option<SourceBlock>, PageCallError> {
+        let Some(index) = self.source_plugin(plugin, tag).await? else {
+            return Ok(None);
+        };
+        let request = Request::SourceBlock { user: self.0.user.clone(), tag: tag.to_owned(), source };
+        match self.0.request(index, request, None, None, cancel).await? {
+            Reply::SourceBlock { block } => Ok(block),
+            reply => Err(PluginError::failed(format!("the plugin answered a source's block with {reply:?}")).into()),
+        }
+    }
+
+    /// Whether `plugin` draws the blocks of `tag` from their sources now:
+    /// whether a document's block it drew before still draws, its document
+    /// served, rather than showing its code.
+    pub async fn draws_source_blocks(&self, plugin: &str, tag: &str) -> Result<bool, PageCallError> {
+        Ok(self.source_plugin(plugin, tag).await?.is_some())
+    }
+
+    /// `plugin`'s index while it draws the blocks of `tag` from their sources:
+    /// its block of `tag` takes a source, and the user has it on.
+    async fn source_plugin(&self, plugin: &str, tag: &str) -> Result<Option<usize>, PageCallError> {
+        let Some((index, block)) = self.reply_block(tag) else {
+            return Ok(None);
+        };
+        if !block.source || self.0.plugin_id(index) != plugin {
+            return Ok(None);
+        }
+        let enabled = self.enabled().await.map_err(PluginError::failed)?;
+        Ok(enabled[index].then_some(index))
+    }
+
     /// The plugin whose page draws reply blocks of `tag`, by its index, and
-    /// whether they have a document.
-    fn reply_block(&self, tag: &str) -> Option<(usize, bool)> {
+    /// the block as its manifest declares it.
+    fn reply_block(&self, tag: &str) -> Option<(usize, &ReplyBlock)> {
         self.0.registry.plugins.iter().enumerate().find_map(|(index, registered)| {
             let block = registered.page.as_ref()?.blocks.iter().find(|block| block.tag == tag)?;
-            Some((index, block.document))
+            Some((index, block))
         })
     }
 

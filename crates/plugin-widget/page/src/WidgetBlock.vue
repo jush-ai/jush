@@ -65,6 +65,8 @@ import WidgetFrame from './WidgetFrame.vue'
 const props = defineProps<{
   id: string
   facts: unknown
+  /** Its place among a Markdown document's widgets, where the document draws it from its source. */
+  number?: number
   share?: (title: string) => void
   comments?: ReplyBlockCommenting
   whole?: boolean
@@ -81,10 +83,11 @@ const widget = computed<WidgetFacts | null>(() => {
 })
 
 /**
- * The widget's title: its page's, else the widget by its number, as an
- * untitled document is named by the app that shows it.
+ * The widget's title: its page's, else the widget by its number, a reply's
+ * by its ID's and a document's by its place among the document's widgets, as
+ * an untitled document is named by the app that shows it.
  */
-const title = computed(() => widget.value?.title ?? t('block.untitled', { number: props.id.replace(/^w/, '') }))
+const title = computed(() => widget.value?.title ?? t('block.untitled', { number: props.number ?? props.id.replace(/^w/, '') }))
 
 /** Whether the frame's document could not be served. */
 const unavailable = ref(false)
@@ -197,7 +200,7 @@ const frameStyle = computed<Record<string, string>>(() => {
 const note = computed(() => {
   switch (state.value) {
     case 'off': return t('block.off')
-    case 'missing': return t('block.missing', { id: props.id })
+    case 'missing': return t('block.missing', { id: props.number ?? props.id })
     default: return null
   }
 })

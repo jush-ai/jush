@@ -236,6 +236,15 @@ export interface PageHost {
    * document in a sandboxed frame (`crates/backend-http/src/blocks.rs`).
    */
   blockDocument(plugin: string, tag: string, id: string): string
+  /**
+   * The block `plugin`'s page draws for a Markdown document's fenced block
+   * `jush-<tag>` holding `source` (`crates/backend-http/src/sources.rs`);
+   * null for a source the plugin does not draw, which the document shows as
+   * its code.
+   */
+  sourceBlock(plugin: string, tag: string, source: string): Promise<DrawnSourceBlock | null>
+  /** Where the block `sourceBlock` answered `id` for loads as a page of its own, as `blockDocument` says of a reply block. */
+  sourceDocument(plugin: string, tag: string, id: string): string
   /** The plugin's user state as the product state holds it, read reactively; undefined while there is none. */
   userState(plugin: string): unknown
   /** Whether the user has `plugin` on, read reactively. */
@@ -668,6 +677,12 @@ export interface ReplyBlockCommenting {
  * bridge while the transcript takes comments and the block is not drawn
  * whole; and `whole`, true where the block is drawn alone filling its box,
  * as a reply block's share shows it.
+ *
+ * A Markdown document's fenced block `jush-<tag>` is the place of the same
+ * component, for a tag whose plugin draws one from its source
+ * (`SourceBlockScope`): `id` is the ID its source answered, `number` its
+ * place among the document's blocks of its tag, from 1, which names it where
+ * it has no title of its own, and it has no `share`.
  */
 export interface ReplyBlock {
   /** A lowercase word that no HTML element and no other page's block has, such as `widget`. */
@@ -713,11 +728,42 @@ export function useReplyBlocks(): ComputedRef<ReadonlyMap<string, PageBlock>> {
   return computed(() => new Map((host?.pages() ?? []).flatMap((page) => (page.blocks ?? []).map((block) => [block.tag, { page, block }] as const))))
 }
 
+/** What a source a Markdown document's block holds draws as: the ID its document loads by, and its facts, as a reply block's. */
+export interface DrawnSourceBlock {
+  id: string
+  facts: unknown
+}
+
+/**
+ * The reply blocks of the pages of the plugins the user has on, by their
+ * tags, and what a Markdown document's fenced block `jush-<tag>` of one draws
+ * as (`PageHost.sourceBlock`); none where no page host is. A document shows
+ * the fences of a plugin that is off as their code, and draws them once it is
+ * on again.
+ */
+export function useSourceBlocks(): {
+  blocks: ComputedRef<ReadonlyMap<string, PageBlock>>
+  read(plugin: string, tag: string, source: string): Promise<DrawnSourceBlock | null>
+} {
+  const host = inject(PAGE_HOST, null)
+  const replyBlocks = useReplyBlocks()
+  return {
+    blocks: computed(() => new Map([...replyBlocks.value].filter(([, block]) => host?.enabled(block.page.plugin)))),
+    read: (plugin, tag, source) => host?.sourceBlock(plugin, tag, source) ?? Promise.resolve(null),
+  }
+}
+
 /** Any page, as the registry lists them. */
 export type AnyPluginPage = PluginPage
 
 const PAGE_HOST: InjectionKey<PageHost> = Symbol('page-device')
 const PAGE_CONTEXT: InjectionKey<PageContext> = Symbol('page-context')
+/**
+ * Whether the blocks below are those a Markdown document draws from their
+ * sources (`SourceBlockScope`), whose documents load from where the backend
+ * holds a source's, not from a reply block's.
+ */
+const FROM_SOURCES: InjectionKey<boolean> = Symbol('from-sources')
 
 /** Gives the components below the host every page's context is made over. */
 export function providePageHost(host: PageHost): void {
@@ -896,8 +942,12 @@ function deviceNumber(host: PageHost): number {
   return number
 }
 
-/** The context of `page` over `host`: its own plugin, and the work tabs of its own kinds. */
-export function pageContext(host: PageHost, page: AnyPluginPage): PageContext {
+/**
+ * The context of `page` over `host`: its own plugin, and the work tabs of its
+ * own kinds. Its blocks' documents load as a reply's do, or, `fromSources`,
+ * as the blocks a Markdown document draws from their sources do.
+ */
+export function pageContext(host: PageHost, page: AnyPluginPage, fromSources = false): PageContext {
   const own = (kind: string) => {
     if (!(page.kinds ?? []).some((candidate) => candidate.kind === kind)) {
       throw new Error(`the page of ${page.plugin} has no kind ${kind}`)
@@ -947,7 +997,8 @@ export function pageContext(host: PageHost, page: AnyPluginPage): PageContext {
       call: (method, params, result, options) =>
         validatedCall(host, page.plugin, method, params, result, null, options),
       conversation: (id, device = null) => conversationPlugin(host, page.plugin, { conversation: id, device }),
-      blockDocument: (tag, id) => host.blockDocument(page.plugin, tag, id),
+      blockDocument: (tag, id) =>
+        fromSources ? host.sourceDocument(page.plugin, tag, id) : host.blockDocument(page.plugin, tag, id),
     },
     intents: host.intents,
     work: {
@@ -984,7 +1035,7 @@ const PageScopeBody = defineComponent({
     props: { type: Object as PropType<Record<string, unknown>>, default: () => ({}) },
   },
   setup(props) {
-    providePage(pageContext(usePageHost(), props.page))
+    providePage(pageContext(usePageHost(), props.page, inject(FROM_SOURCES, false)))
     return () => h(props.component, props.props)
   },
 })
@@ -1002,6 +1053,23 @@ export const PageScope = defineComponent({
   },
   setup(props) {
     return () => h(PageScopeBody, { key: props.page.plugin, ...props })
+  },
+})
+
+/**
+ * Shows `component` of a page as a block a Markdown document draws from its
+ * source, as `PageScope` shows it: its document loads from where the backend
+ * holds a source's (`PageHost.sourceDocument`), not from a reply block's.
+ */
+export const SourceBlockScope = defineComponent({
+  props: {
+    page: { type: Object as PropType<AnyPluginPage>, required: true },
+    component: { type: [Object, Function] as PropType<Component>, required: true },
+    props: { type: Object as PropType<Record<string, unknown>>, default: () => ({}) },
+  },
+  setup(props) {
+    provide(FROM_SOURCES, true)
+    return () => h(PageScope, props)
   },
 })
 

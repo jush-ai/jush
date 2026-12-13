@@ -5,6 +5,7 @@ import { MessageCircleQuestionMark, MessageSquarePlus } from '@lucide/vue'
 import type { CommentOn, MediaSource } from '@jush-ai/protocol'
 import type { ReplyBlockCommenting, ReplyBlockMark } from '../../plugins/page'
 import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE } from '../../markdown/reply-block'
+import { SOURCE_BLOCK_ATTRIBUTE, SOURCE_BLOCK_NUMBER_ATTRIBUTE } from '../../markdown/document'
 import { useCopy } from '../../composables/useCopy'
 import { usePhone } from '../../ui/phone'
 import { selectedText, type ContextMenuEntry, type ResolvedSelection, type SelectionFieldActions } from '../../ui/context-menu'
@@ -13,7 +14,7 @@ import { t } from '../locales/text'
 import { reportError } from '../../infra/errors'
 import { anchorNear, anchorOf, pictureAnchor, pictureOf, pictureQuote, rangeOf, type TextAnchor } from './anchors'
 import { pictureSource, useKeepPicture } from './pictures'
-import { onReply, onReplyBlock, type CommentedText, type DraftMessage, type MarkedComment, type ReplyCommenting, type ShownComment, type WaitingComment } from './comments'
+import { documentBlockOf, onDocumentBlock, onReply, onReplyBlock, sameDocument, type CommentedText, type DraftMessage, type MarkedComment, type ReplyCommenting, type ShownComment, type WaitingComment } from './comments'
 import { publishMarks, type MarkKind } from './highlights'
 import { aroundPlaces, clearPlaces, createPlace, placeRemarks, PLACE_ATTRIBUTE, type Remark } from './lines'
 import CommentItem from './CommentItem.vue'
@@ -28,9 +29,10 @@ import { useComposerFocus } from '../composer-focus'
  *
  * - A comment's words are tinted and underlined yellow, a sent one dimmer, and
  *   its box stands under the line they end on, its text always shown.
- * - A comment on a reply block paints its yellow highlight inside the block's
- *   frame through `blockCommenting` and stacks its standard box outside,
- *   directly beneath the block card.
+ * - A comment on a reply block, or on a block a document draws from its
+ *   source, paints its yellow highlight inside the block's frame through
+ *   `blockCommenting` or `documentBlockCommenting` and stacks its standard
+ *   box outside, directly beneath the block card.
  * - A side question's words are purple, and its card stands under their line,
  *   open or folded to its header.
  * - A comment or a side question on a picture outlines the picture in its
@@ -88,16 +90,16 @@ const marked = keptComputed<MarkedComment[]>(() => {
       attachments: props.commenting.files.capsules(content.fileIds),
     })),
   ]
-  // Keep comments stacked under the same reply block in reading order so the
+  // Keep comments stacked under the same block in reading order so the
   // boxes match the order the composer's pill steps through them.
   const ordered: MarkedComment[] = []
   const byBlock = new Map<string, MarkedComment[]>()
   for (const item of items) {
-    if (item.on.kind !== 'reply_block') {
+    const key = blockKey(item.on)
+    if (key === null) {
       ordered.push(item)
       continue
     }
-    const key = `${item.on.blockId}:${item.on.tag}:${item.on.id}`
     const group = byBlock.get(key)
     if (group)
       group.push(item)
@@ -123,6 +125,26 @@ function questionPlaced(question: ReplyAsking['questions'][number]): Placed {
 }
 
 /**
+ * The block a comment on `on` stands in, which paints its marks in its own
+ * frame: a reply block, or a block a document draws from its source, by a
+ * key of its own; null for a comment on the text's words or pictures.
+ */
+function blockKey(on: CommentOn): string | null {
+  if (on.kind === 'reply_block')
+    return `reply:${on.blockId}:${on.tag}:${on.id}`
+  const block = documentBlockOf(on)
+  return block ? `document:${block.tag}:${block.number}` : null
+}
+
+/** The place, in the text `on` names, of the block a comment on `on` stands in; null for one on the text itself. */
+function blockSelector(on: CommentOn): string | null {
+  if (on.kind === 'reply_block')
+    return `[${REPLY_BLOCK_ATTRIBUTE}="${CSS.escape(on.tag)}"][${REPLY_BLOCK_ID_ATTRIBUTE}="${CSS.escape(on.id)}"]`
+  const block = documentBlockOf(on)
+  return block ? `[${SOURCE_BLOCK_ATTRIBUTE}="${CSS.escape(block.tag)}"][${SOURCE_BLOCK_NUMBER_ATTRIBUTE}="${block.number}"]` : null
+}
+
+/**
  * The live range of `item` as its text renders now: its words, or the picture
  * it names, whole.
  */
@@ -130,8 +152,9 @@ function liveRange(item: Placed): Range | null {
   const at = props.textOf(item.on)
   if (!at)
     return null
-  if (item.on.kind === 'reply_block') {
-    const block = at.querySelector(`[${REPLY_BLOCK_ATTRIBUTE}="${CSS.escape(item.on.tag)}"][${REPLY_BLOCK_ID_ATTRIBUTE}="${CSS.escape(item.on.id)}"]`)
+  const selector = blockSelector(item.on)
+  if (selector) {
+    const block = at.querySelector(selector)
     if (!block)
       return null
     const range = document.createRange()
@@ -150,14 +173,14 @@ function liveRange(item: Placed): Range | null {
 
 /**
  * `item`'s live range while the text still holds what it quotes: its words, read
- * as the page reads a selection's (`selectedText`), or its picture or reply
- * block, which `liveRange` checks. Words that no longer stand at their offsets,
+ * as the page reads a selection's (`selectedText`), or its picture or block,
+ * which `liveRange` checks. Words that no longer stand at their offsets,
  * as in a document changed above them, are found again where the text holds
  * them nearest (`anchorNear`).
  */
 function heldRange(item: Placed): Range | null {
   const range = liveRange(item)
-  if (item.on.kind === 'reply_block')
+  if (blockKey(item.on) !== null)
     return range
   if (range && (item.picture || selectedText(range) === item.quote))
     return range
@@ -319,10 +342,7 @@ const blockBridges = new Map<string, { source: symbol; commenting: ReplyBlockCom
 
 /**
  * Returns the cached commenting bridge for the `index`-th reply block
- * `(blockId, tag, id)` in this layer, creating it once inside `blockScope` so
- * re-renders never churn props or leak computed watchers. Always returned on a
- * phone too so existing comments still paint their marks inside the block,
- * while ignoring new selections there.
+ * `(blockId, tag, id)` in this layer (`bridge`).
  */
 function blockCommenting(
   blockId: string,
@@ -331,7 +351,49 @@ function blockCommenting(
   index: number,
   streaming: () => boolean,
 ): ReplyBlockCommenting {
-  const key = `${blockId}:${tag}:${id}:${index}`
+  return bridge(`reply:${blockId}:${tag}:${id}:${index}`, {
+    stands: (on) => on.kind === 'reply_block' && on.blockId === blockId && on.tag === tag && on.id === id,
+    on: (title) => onReplyBlock(blockId, tag, id, title),
+    revealed: () => {
+      const target = props.revealedBlockComment
+      if (!target || target.blockId !== blockId || target.tag !== tag || target.replyBlockId !== id)
+        return null
+      return { id: target.id, seq: target.seq }
+    },
+  }, streaming)
+}
+
+/**
+ * Returns the cached commenting bridge for the block a document draws from
+ * its source, the `number`-th of `tag` in the document `on` names
+ * (`bridge`). The pill shows its comments' boxes under the block, with no
+ * reveal inside its frame.
+ */
+function documentBlockCommenting(on: CommentOn, tag: string, number: number): ReplyBlockCommenting {
+  return bridge(`document:${JSON.stringify(on)}:${tag}:${number}`, {
+    stands: (each) => sameDocument(each, on) && documentBlockOf(each)?.tag === tag && documentBlockOf(each)?.number === number,
+    on: (title) => onDocumentBlock(on, { tag, number, title }),
+    revealed: () => null,
+  }, () => false)
+}
+
+/**
+ * The commenting bridge `key` names for a block in this layer: the marks of
+ * the comments that `stands` says stand in it, and a selection in it, which
+ * comments on `on` of the block's title. It is made once inside `blockScope`
+ * so re-renders never churn props or leak computed watchers. Always returned
+ * on a phone too so existing comments still paint their marks inside the
+ * block, while ignoring new selections there.
+ */
+function bridge(
+  key: string,
+  block: {
+    stands: (on: CommentOn) => boolean
+    on: (title: string) => CommentOn
+    revealed: () => { id: string; seq: number } | null
+  },
+  streaming: () => boolean,
+): ReplyBlockCommenting {
   const existing = blockBridges.get(key)
   if (existing) {
     existing.streaming = streaming
@@ -342,11 +404,7 @@ function blockCommenting(
   blockScope.run(() => {
     const marks = computed<readonly ReplyBlockMark[]>(() =>
       marked.value
-        .filter((comment) =>
-          comment.on.kind === 'reply_block'
-          && comment.on.blockId === blockId
-          && comment.on.tag === tag
-          && comment.on.id === id)
+        .filter((comment) => block.stands(comment.on))
         .map((comment) => ({
           id: comment.id,
           start: comment.start,
@@ -355,12 +413,7 @@ function blockCommenting(
           sent: comment.sent,
         })),
     )
-    const revealed = computed(() => {
-      const target = props.revealedBlockComment
-      if (!target || target.blockId !== blockId || target.tag !== tag || target.replyBlockId !== id)
-        return null
-      return { id: target.id, seq: target.seq }
-    })
+    const revealed = computed(block.revealed)
     entry.commenting = {
       marks,
       revealed,
@@ -374,7 +427,7 @@ function blockCommenting(
           reportBlockSelection(source, null)
           return
         }
-        const on = onReplyBlock(blockId, tag, id, selection.title)
+        const on = block.on(selection.title)
         const base = fieldActions(on, { start: selection.start, end: selection.end, at: selection.start }, selection.quote, () => entry.streaming())
         reportBlockSelection(source, {
           source,
@@ -399,7 +452,7 @@ function blockCommenting(
   return entry.commenting
 }
 
-defineExpose({ selectionTools, selectionField, pictureTools, blockCommenting })
+defineExpose({ selectionTools, selectionField, pictureTools, blockCommenting, documentBlockCommenting })
 
 /** The message of the waiting comment `id`, which its Edit opens; none for a sent one. */
 /** Whether the comment `id` is one an open edit holds and can take out. */
@@ -525,9 +578,9 @@ function measure(): void {
     nextOutlines.push({ key, kind, top: rect.top - base.top, left: rect.left - base.left, width: rect.width, height: rect.height })
   }
   for (const comment of marked.value) {
-    // Reply blocks paint their own highlights inside their frame; only their
-    // boxes stand in the host reply under the block.
-    if (comment.on.kind === 'reply_block')
+    // Blocks paint their own highlights inside their frame; only their boxes
+    // stand in the text under the block.
+    if (blockKey(comment.on) !== null)
       continue
     // A block that no longer holds the text or the picture it quotes shows no
     // mark, and no box.

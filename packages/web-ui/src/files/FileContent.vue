@@ -26,7 +26,7 @@ import { hasAnswered } from './file-cache'
 import { useShowing } from './showing'
 import { useTextStart } from './text-start'
 import type { FileBrowserSource } from './types'
-import { sameOn } from '../agent/comments/comments'
+import { sameDocument } from '../agent/comments/comments'
 import { useConversationComments, useDocumentOn } from '../agent/comments/document-comments'
 
 /**
@@ -117,7 +117,7 @@ const conversationComments = useConversationComments()
 const documentOn = useDocumentOn()
 watch(() => conversationComments()?.revealing, (revealing) => {
   const on = revealing && props.path !== null ? documentOn(props.path) : null
-  if (revealing && on && sameOn(on, revealing.comment.on) && mode.value === 'source')
+  if (revealing && on && sameDocument(on, revealing.comment.on) && mode.value === 'source')
     mode.value = 'preview'
 }, { immediate: true })
 

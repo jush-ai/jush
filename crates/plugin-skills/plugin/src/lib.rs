@@ -379,7 +379,7 @@ impl Plugin for Instance {
                     Ok(Reply::Exit { code })
                 }
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),
-                Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } => {
+                Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } | Request::SourceBlock { .. } => {
                     Err(PluginError::undeclared("reply blocks"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),

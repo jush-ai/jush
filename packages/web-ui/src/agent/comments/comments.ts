@@ -1,7 +1,7 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { HeldTranscript } from '../../transport/protocol'
 import { z } from 'zod'
-import { messageCommentSchema, type CommentOn, type MediaSource, type MessageComment } from '@jush-ai/protocol'
+import { messageCommentSchema, type CommentOn, type DocumentBlock, type MediaSource, type MessageComment } from '@jush-ai/protocol'
 import { replyBlockOffset } from '../../markdown/reply-block'
 import { ATTACHMENT_MARK } from '../../markdown/user-markdown'
 import type { PasteHost } from '../message-input/copied-message'
@@ -53,13 +53,36 @@ export function onReplyBlock(blockId: string, tag: string, id: string, title: st
   return { kind: 'reply_block', blockId, tag, id, title }
 }
 
-/** Whether `a` and `b` are the same reply's block, reply block, or document. */
+/** A comment's place on the block `block` that the document `on` names draws from its source. */
+export function onDocumentBlock(on: CommentOn, block: DocumentBlock): CommentOn {
+  return on.kind === 'file' || on.kind === 'attachment' ? { ...on, block } : on
+}
+
+/** The block a document draws that a comment on `on` stands in; null for one on the document's own text or a reply. */
+export function documentBlockOf(on: CommentOn): DocumentBlock | null {
+  return on.kind === 'file' || on.kind === 'attachment' ? on.block ?? null : null
+}
+
+/** Whether `a` and `b` are the same reply's block, reply block, or document, or the same block of a document. */
 export function sameOn(a: CommentOn, b: CommentOn): boolean {
+  if (a.kind === 'reply_block')
+    return b.kind === 'reply_block' && a.blockId === b.blockId && a.tag === b.tag && a.id === b.id && a.title === b.title
+  if (!sameDocument(a, b))
+    return false
+  const block = documentBlockOf(a)
+  const other = documentBlockOf(b)
+  return block === null || other === null
+    ? block === other
+    : block.tag === other.tag && block.number === other.number && block.title === other.title
+}
+
+/** Whether `a` and `b` stand on the same reply's text block, or in the same document, its blocks' text included. */
+export function sameDocument(a: CommentOn, b: CommentOn): boolean {
   switch (a.kind) {
     case 'reply':
       return b.kind === 'reply' && a.blockId === b.blockId
     case 'reply_block':
-      return b.kind === 'reply_block' && a.blockId === b.blockId && a.tag === b.tag && a.id === b.id && a.title === b.title
+      return sameOn(a, b)
     case 'file':
       return b.kind === 'file' && a.device === b.device && a.path === b.path
     case 'attachment':
@@ -281,21 +304,28 @@ export function commentsMessage(comments: readonly ShownComment[]): { markdown: 
  * it, the page's twin of the backend's `CommentOn::heading`: a reply block as
  * `` `Weekly orders` (widget w1): ``, a file as `` `device:<id>/abs/path`: ``,
  * a Windows path as `device:<id>/C:/Users/…`, an attachment as
- * `` `plan.md` (attachment a7): ``; null for a reply.
+ * `` `plan.md` (attachment a7): ``, a document's block before its document
+ * as ``The `jush-widget` block 2, `Weekly orders`, of `plan.md` (attachment a7):``;
+ * null for a reply.
  */
 export function documentHeading(on: CommentOn): string | null {
+  let document: string
   switch (on.kind) {
     case 'reply':
       return null
     case 'reply_block':
       return `\`${on.title}\` (${on.tag} ${on.id}):`
     case 'file':
-      return on.path.startsWith('/')
-        ? `\`device:${on.device}${on.path}\`:`
-        : `\`device:${on.device}/${on.path.replaceAll('\\', '/')}\`:`
+      document = on.path.startsWith('/')
+        ? `\`device:${on.device}${on.path}\``
+        : `\`device:${on.device}/${on.path.replaceAll('\\', '/')}\``
+      break
     case 'attachment':
-      return `\`${on.name}\` (attachment ${on.id}):`
+      document = `\`${on.name}\` (attachment ${on.id})`
+      break
   }
+  const block = on.block
+  return block ? `The \`jush-${block.tag}\` block ${block.number}, \`${block.title}\`, of ${document}:` : `${document}:`
 }
 
 /** `text` as a Markdown quote, each line after `> `, an empty one as `>`. */
@@ -317,9 +347,11 @@ export type OrderedTranscriptBlock = string | { id: string; text?: string }
  * then reply-block comments (such as widgets), by their reply's place and then
  * by the block's position in that reply's text (falling back to first-comment
  * order when the reply's text is absent); then document comments, each
- * document in the order its first comment has among `comments`. On one reply,
- * block, or document, by where each stands in its reading order, words and
- * pictures together (`at`); a picture comes before the words right after it.
+ * document in the order its first comment has among `comments`, its own
+ * text's first and then its blocks', those of a tag together, by their place
+ * among that tag's blocks. On one reply, block, or document, by where each
+ * stands in its reading order, words and pictures together (`at`); a picture
+ * comes before the words right after it.
  */
 export function inReadingOrder<T extends CommentAnchor>(comments: readonly T[], blocks: readonly OrderedTranscriptBlock[]): T[] {
   const place = new Map<string, number>()
@@ -332,6 +364,8 @@ export function inReadingOrder<T extends CommentAnchor>(comments: readonly T[], 
   })
   const replyBlocks: CommentOn[] = []
   const documents: CommentOn[] = []
+  /** The tags of the documents' blocks, in the order of their first comments. */
+  const blockTags: string[] = []
   const key = (comment: T): [number, number, number, number] => {
     if (comment.on.kind === 'reply')
       return [0, place.get(comment.on.blockId) ?? blocks.length, 0, 0]
@@ -343,10 +377,14 @@ export function inReadingOrder<T extends CommentAnchor>(comments: readonly T[], 
       const offset = text !== undefined ? replyBlockOffset(text, comment.on.tag, comment.on.id) : null
       return [1, place.get(comment.on.blockId) ?? blocks.length, offset ?? Number.MAX_SAFE_INTEGER, seen]
     }
-    let at = documents.findIndex((on) => sameOn(on, comment.on))
+    let at = documents.findIndex((on) => sameDocument(on, comment.on))
     if (at < 0)
       at = documents.push(comment.on) - 1
-    return [2, at, 0, 0]
+    const block = documentBlockOf(comment.on)
+    let tag = block ? blockTags.indexOf(block.tag) : -1
+    if (block && tag < 0)
+      tag = blockTags.push(block.tag) - 1
+    return [2, at, tag, block?.number ?? 0]
   }
   const words = (comment: T) => (comment.picture ? 0 : 1)
   return comments
