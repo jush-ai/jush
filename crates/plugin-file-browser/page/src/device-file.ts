@@ -13,12 +13,25 @@ export const deviceFileDataSchema = z.object({
   device: z.string(),
   path: z.string(),
   line: z.number().int().positive().optional(),
+  /**
+   * A link to the line shown asked for it again: the view brings the line
+   * into view and marks it, once, and drops it, as the File view does.
+   */
+  reveal: z.literal(true).optional(),
 })
 export type DeviceFileData = z.infer<typeof deviceFileDataSchema>
 
-/** The tab's data for the `deviceFile` intent. */
-export function openDeviceFile(payload: IntentPayloads['deviceFile']): DeviceFileData {
-  return { device: payload.device, path: payload.path, ...(payload.line === undefined ? {} : { line: payload.line }) }
+/** The tab's data for the `deviceFile` intent, from the data of the tab that shows the file, where one does. */
+export function openDeviceFile(payload: IntentPayloads['deviceFile'], current: DeviceFileData | null): DeviceFileData {
+  const data = { device: payload.device, path: payload.path, ...(payload.line === undefined ? {} : { line: payload.line }) }
+  const again = payload.line !== undefined && current?.device === payload.device && current.path === payload.path && current.line === payload.line
+  return again ? { ...data, reveal: true } : data
+}
+
+/** The tab's data once its view showed its line again. */
+export function deviceLineRevealed(data: DeviceFileData): DeviceFileData {
+  const { reveal: _shown, ...rest } = data
+  return rest
 }
 
 /** The file's own icon. */
@@ -30,7 +43,8 @@ const DeviceFileMark = defineComponent({
 /**
  * The `device-file` kind: each file of another device gets a tab of its own,
  * named by the file and tagged with its device, as a browser opens a
- * document in a tab; a second link to it selects its tab again.
+ * document in a tab; a second link to it selects its tab again, at the line
+ * the link names.
  */
 export const deviceFileKind: TabKind<DeviceFileData> = {
   kind: 'device-file',
@@ -42,6 +56,6 @@ export const deviceFileKind: TabKind<DeviceFileData> = {
   mark: DeviceFileMark,
   content: DeviceFileTab,
   intents: {
-    deviceFile: (payload) => openDeviceFile(payload),
+    deviceFile: (payload, current) => openDeviceFile(payload, current ?? null),
   },
 }

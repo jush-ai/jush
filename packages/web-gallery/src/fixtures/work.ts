@@ -10,6 +10,7 @@ import {
   type PinnedTabs,
 } from '@jush-ai/web-ui/agent/work-tabs'
 import { selectTab } from '@jush-ai/web-ui/agent/tab-close'
+import { sameAddress, workAddress } from '@jush-ai/web-ui/agent/work-address'
 import type { RequestEditSelection } from '@jush-ai/web-ui/files/request-changes'
 import type { IntentRequest } from '@jush-ai/web-ui/plugins/intents'
 import type { FrontCause, WorkRequest } from '@jush-ai/web-ui/windows/session-work'
@@ -187,6 +188,10 @@ export function useGalleryWork(
     }
     pinned.value = step.pinned
     ask(step.front, true)
+  }, (a, b) => {
+    // What a pinned tab's data holds beside its place, such as a line asked for again, makes no step.
+    const pageKinds = shown.filter((page) => enabled(page.plugin)).flatMap((page) => page.kinds ?? [])
+    return a.open === b.open && sameAddress(workAddress(a.front, a.pinned, pageKinds), workAddress(b.front, b.pinned, pageKinds))
   })
   /** The windows' next word starts the history over, as a specimen's Reset does. */
   let restarting = false
@@ -295,6 +300,9 @@ export function useGalleryWork(
     const opened = openIntent({ tabsState: tabsState.value, pinned: pinned.value }, shown, enabled, intent, front.value)
     if (!opened) {
       return
+    }
+    if (opened.updated) {
+      update(opened.updated.id, opened.updated.data)
     }
     if (opened.pinned !== pinned.value) {
       pinned.value = opened.pinned

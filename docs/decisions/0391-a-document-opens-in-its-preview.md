@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted, superseded in part by 0410
 ---
 
 # A document opens in its preview

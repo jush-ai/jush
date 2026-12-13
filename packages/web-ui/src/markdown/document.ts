@@ -15,6 +15,7 @@ import { codeBlockHtml } from './highlight'
 import { escapeHtml } from './html'
 import { loadedKatex, mathExtensions, mathForm, mathSourceHtml } from './math'
 import { markdownReader } from './reader'
+import { SOURCE_LINE_ATTRIBUTE, keptSourceLine, sourceLines } from './source-lines'
 import { scrollingTable } from './table'
 
 /** Where a document sits, against which the device paths it names resolve. */
@@ -203,7 +204,7 @@ const mathPlaceholders: MarkedExtension = {
   })),
 }
 
-const documentMarked = markdownReader({ breaks: false }, gfmHeadingId(), mathPlaceholders, scrollingTable, githubAlerts)
+const documentMarked = markdownReader({ breaks: false }, gfmHeadingId(), mathPlaceholders, scrollingTable, githubAlerts, sourceLines)
 
 /**
  * What a render in progress reads: where the document sits, and the theme the
@@ -327,6 +328,14 @@ function documentPurifier(): Purifier {
       case SOURCE_BLOCK_TITLE_ATTRIBUTE:
         data.keepAttr = false
         break
+      case SOURCE_LINE_ATTRIBUTE: {
+        const line = keptSourceLine(data.attrValue)
+        if (line === null)
+          data.keepAttr = false
+        else
+          data.attrValue = line
+        break
+      }
     }
   })
   instance.addHook('afterSanitizeAttributes', (node) => {
@@ -437,6 +446,7 @@ function renderAfterSanitizing(fragment: DocumentFragment, blocks: SourceBlocks 
         displayMode: element.classList.contains('math-display'),
         throwOnError: false,
       })
+      keepLine(element, rendered.content.firstElementChild)
       element.replaceWith(rendered.content)
     }
   } else {
@@ -459,6 +469,7 @@ function renderAfterSanitizing(fragment: DocumentFragment, blocks: SourceBlocks 
       const drawn = blocks.drawn(tag, text)
       if (drawn !== null) {
         const block = document.createElement('div')
+        keepLine(pre, block)
         block.className = 'reply-block'
         block.setAttribute('data-no-anchor', '')
         block.setAttribute(SOURCE_BLOCK_ATTRIBUTE, tag)
@@ -473,6 +484,7 @@ function renderAfterSanitizing(fragment: DocumentFragment, blocks: SourceBlocks 
     if (language === 'math') {
       // A `math` block is display math, as on GitHub.
       const block = document.createElement('div')
+      keepLine(pre, block)
       if (drawing)
         drawing.render(text, block, { displayMode: true, throwOnError: false })
       else
@@ -482,9 +494,18 @@ function renderAfterSanitizing(fragment: DocumentFragment, blocks: SourceBlocks 
     }
     const highlighted = document.createElement('template')
     highlighted.innerHTML = codeBlockHtml(text, language)
+    keepLine(pre, highlighted.content.firstElementChild)
+    keepLine(code, highlighted.content.querySelector('code'))
     pre.replaceWith(highlighted.content)
   }
   return sourceBlocks
+}
+
+/** The source line of an element the render replaces, on the element that takes its place. */
+function keepLine(from: Element, to: Element | null): void {
+  const line = from.getAttribute(SOURCE_LINE_ATTRIBUTE)
+  if (line !== null)
+    to?.setAttribute(SOURCE_LINE_ATTRIBUTE, line)
 }
 
 function isExternal(target: string): boolean {

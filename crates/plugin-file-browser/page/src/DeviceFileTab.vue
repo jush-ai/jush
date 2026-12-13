@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { FileView, parentPath, provideCommentedDocument, treeLayout, usePage, type TabUpdate } from '@jush-ai/plugin-sdk'
-import type { DeviceFileData } from './device-file'
+import { deviceLineRevealed, type DeviceFileData } from './device-file'
 
 /**
  * A file of another device the conversation reaches, beside that device's
@@ -24,10 +24,24 @@ provideCommentedDocument(() => ({ kind: 'file', device: props.data.device }))
 function open(path: string, line?: number): void {
   emit('update', { device: props.data.device, path, ...(line === undefined ? {} : { line }) })
 }
+
+const view = ref<InstanceType<typeof FileView> | null>(null)
+// A second link to the line shown: once the view is there, it shows the line again.
+watch([() => props.data.reveal, view], ([reveal, shown]) => {
+  const line = props.data.line
+  if (!reveal || !shown) {
+    return
+  }
+  emit('update', deviceLineRevealed(props.data), { replace: true })
+  if (line !== undefined) {
+    shown.revealLine(line)
+  }
+}, { immediate: true, flush: 'post' })
 </script>
 
 <template>
   <FileView
+    ref="view"
     v-model:tree="treeLayout.open.value"
     v-model:tree-width="treeLayout.width.value"
     :source="source"

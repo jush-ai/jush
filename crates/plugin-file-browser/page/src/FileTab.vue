@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { FileView, PaneReading, provideCommentedDocument, treeLayout, usePage, usePaneReady, type TabUpdate } from '@jush-ai/plugin-sdk'
-import { locateFolder, searchShown, shownPath, showDirectory, showFile, showMode, treeShown, type FileData } from './data'
+import { lineRevealed, locateFolder, searchShown, shownPath, showDirectory, showFile, showMode, treeShown, type FileData } from './data'
 
 /**
  * The File view of one conversation: one file of its device beside the device's
@@ -68,6 +68,17 @@ watch([() => props.data.search, view], ([search, shown]) => {
   }
   emit('update', searchShown(props.data), { replace: true })
   shown.showSearch()
+}, { immediate: true, flush: 'post' })
+// A second link to the line shown: once the view is there, it shows the line again.
+watch([() => props.data.reveal, view], ([reveal, shown]) => {
+  const line = props.data.line
+  if (!reveal || !shown) {
+    return
+  }
+  emit('update', lineRevealed(props.data), { replace: true })
+  if (line !== undefined) {
+    shown.revealLine(line)
+  }
 }, { immediate: true, flush: 'post' })
 </script>
 

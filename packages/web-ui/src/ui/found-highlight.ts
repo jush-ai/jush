@@ -3,7 +3,11 @@ import { revealElement } from './reveal'
 /** How long the element a find opened may take to appear, such as on a page that loads its list first. */
 const APPEAR_TIMEOUT_MS = 3000
 
-function flash(element: HTMLElement, scroll: boolean): void {
+/**
+ * Scrolls `element` into view, as every reveal places a block (`reveal.ts`),
+ * unless `scroll` is false, and marks it for a moment.
+ */
+export function markFound(element: HTMLElement, scroll = true): void {
   if (scroll)
     revealElement(element)
   // A class set again restarts nothing: take it off first, so a second find flashes again.
@@ -39,14 +43,14 @@ export function highlightFound(
 ): void {
   const found = root.querySelector<HTMLElement>(selector)
   if (found) {
-    flash(found, scroll)
+    markFound(found, scroll)
     return
   }
   const observer = new MutationObserver(() => {
     const appeared = root.querySelector<HTMLElement>(selector)
     if (appeared) {
       stop()
-      flash(appeared, scroll)
+      markFound(appeared, scroll)
     }
   })
   const timer = setTimeout(stop, APPEAR_TIMEOUT_MS)
