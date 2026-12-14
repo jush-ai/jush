@@ -95,9 +95,12 @@ const LINE_BYTES: usize = 8 * 1024;
 const TEST_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Where a test connects through the proxy: a page that answers in plain
-/// HTTP with the address it saw, on an address no lookup is needed for.
+/// HTTP with the address it saw, on an address no lookup is needed for. It
+/// names `cloudflare.com`, whose trace page answers there; under its own
+/// name, `1.1.1.1` redirects plain HTTP to HTTPS.
 const TEST_ADDRESS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
-const TEST_REQUEST: &[u8] = b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nUser-Agent: jush\r\nConnection: close\r\n\r\n";
+const TEST_REQUEST: &[u8] =
+    b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare.com\r\nUser-Agent: jush\r\nConnection: close\r\n\r\n";
 
 /// The trace page is under a kilobyte; an answer larger than this is no
 /// trace page.
