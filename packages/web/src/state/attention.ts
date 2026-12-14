@@ -1,5 +1,5 @@
 import { ref, type Ref } from 'vue'
-import { SCREEN_EDGE_PX } from '@jush-ai/web-ui/ui/phone'
+import { fingerDragHolding } from '@jush-ai/web-ui/ui/finger-drag'
 import { FRAME_INPUT, USER_ACTION_EVENTS } from '@jush-ai/web-ui/ui/user-input'
 
 /**
@@ -17,9 +17,10 @@ import { FRAME_INPUT, USER_ACTION_EVENTS } from '@jush-ai/web-ui/ui/user-input'
  * A conversation the sidebar's unread entry shows is glanced at: the page is
  * not attended as it shows, and while it glances only an action in the
  * conversation attends it (`inConversation`), which ends the glance; an
- * action in the sidebar, a menu or a dialog over the page, or the
- * conversation's header bar does not, so the entry's next click leaves the
- * glanced one unread. Opening a conversation any other way ends the glance
+ * action in the sidebar, a menu or a dialog over the page, the
+ * conversation's header bar, or a swipe that pushes the conversation aside
+ * for the sidebar does not, so the entry's next click leaves the glanced one
+ * unread. Opening a conversation any other way ends the glance
  * (`opened`, `shown`). The entry's own click never attends the page, so it
  * leaves the conversation shown before it unread as well.
  */
@@ -90,18 +91,17 @@ export function attendNotification(): void {
 }
 
 /**
- * Whether `event` acts in the conversation: in the main pane, outside its
- * header bar, and on a phone not the swipe from the screen's edge that draws
- * the sidebar's drawer in. A menu or a dialog sits outside the main pane.
+ * Whether `event` is in the conversation: in the main pane, outside its
+ * header bar. A menu or a dialog sits outside the main pane.
  */
 function inConversation(event: Event): boolean {
   const target = event.target
-  if (!(target instanceof Element) || !target.closest('main') || target.closest('header'))
-    return false
-  const x = event instanceof TouchEvent
-    ? event.touches[0]?.clientX
-    : event instanceof PointerEvent && event.pointerType === 'touch' ? event.clientX : undefined
-  return x === undefined || x > SCREEN_EDGE_PX
+  return target instanceof Element && target.closest('main') !== null && target.closest('header') === null
+}
+
+/** Whether `event` is a finger's, whose touch may yet turn out to push the main pane aside on a phone. */
+function byFinger(event: Event): boolean {
+  return event.type.startsWith('touch') || (event instanceof PointerEvent && event.pointerType === 'touch')
 }
 
 /** Follows the user's actions on the page and its leaving, until `signal` aborts. */
@@ -115,12 +115,31 @@ export function followAttention(signal: AbortSignal): void {
       attended.value = true
     }
   }
+  /**
+   * A finger is down in the conversation. It acts there at its lift, unless
+   * it dragged a pane, such as the swipe that pushes the conversation aside
+   * for the sidebar: heard as the lift captures, before the drag lets go.
+   */
+  let fingerInConversation = false
   const actOn = (event: Event): void => {
     // The unread entry's click shows another conversation and reads none.
     if (event.target instanceof Element && event.target.closest('[data-unread-entry]'))
       return
-    act(inConversation(event))
+    const inside = inConversation(event)
+    if (inside && byFinger(event)) {
+      fingerInConversation = true
+      return
+    }
+    act(inside)
   }
+  const lift = (): void => {
+    if (!fingerInConversation)
+      return
+    fingerInConversation = false
+    act(!fingerDragHolding())
+  }
+  window.addEventListener('touchend', lift, { capture: true, passive: true, signal })
+  window.addEventListener('touchcancel', lift, { capture: true, passive: true, signal })
   const front = (): void => {
     if (attendWhenInFront && inFront()) {
       attendWhenInFront = false

@@ -23,8 +23,8 @@ export const PHONE_QUERY = '(max-width: 767px)'
  * A phone's screen edges are the app's: a touch that starts this close to the left
  * or right edge never takes the browser back or forward (`phone-page.ts`).
  *
- * One at the left edge that moves right opens the sidebar's drawer
- * (SidebarLayout).
+ * One at the left edge that moves right opens the sidebar whatever is under
+ * it, since it scrolls nothing (SidebarLayout).
  */
 export const SCREEN_EDGE_PX = 16
 

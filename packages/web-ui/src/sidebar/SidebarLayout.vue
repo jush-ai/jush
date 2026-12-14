@@ -8,7 +8,7 @@ import IconButton from '../ui/IconButton.vue'
 import ResizeHandle from '../ui/ResizeHandle.vue'
 import { clampSize } from '../ui/resize-handle'
 import { SCREEN_EDGE_PX, usePhone } from '../ui/phone'
-import { createFingerDrag } from '../ui/finger-drag'
+import { createFingerDrag, takesMove } from '../ui/finger-drag'
 import { useBackClose } from '../overlay/back-close'
 import { appOverlayStore } from '../overlay/appOverlay'
 import { SIDEBAR_WIDTH } from './sidebar-width'
@@ -31,10 +31,20 @@ import { sidebarDrawerKey } from './sidebar-drawer'
  *
  * On a phone (`ui/phone.ts`) one pane shows at a time:
  *
- * - The sidebar is a drawer from the left, 85% of the screen and at most 320 px,
- *   over a scrim. A tap on the scrim closes it, as do a swipe left on it, Escape
- *   and Back. A swipe right from the screen's left edge (`SCREEN_EDGE_PX`) opens
- *   it, following the finger in as the closing swipe follows it out.
+ * - The sidebar and the main pane slide as one strip: the sidebar, 85% of the
+ *   screen and at most 320 px, comes in from the left as it pushes the pane
+ *   aside, whose edge stays in view under a scrim. A tap on the scrim brings
+ *   the pane back, as do a swipe left on it or on the sidebar, Escape and Back.
+ *
+ *       closed             a swipe right            open
+ *       ┌────────┐      ┌─────┬──────┐      ┌─────────┬──┐
+ *       │  main  │  ──▶ │ side│ main │  ──▶ │ sidebar │▒▒│
+ *       └────────┘      └─────┴──────┘      └─────────┴──┘
+ *
+ * - A swipe right anywhere on the main pane opens it, unless what is under the
+ *   finger takes the move itself (`takesMove`): what the finger touched moves
+ *   with it. At the screen's left edge (`SCREEN_EDGE_PX`), whose touch
+ *   scrolls nothing, it always opens.
  * - Every swipe follows the finger and settles by one rule (`finger-drag.ts`).
  * - The frame shows one top bar there: a page with its own puts the sidebar's
  *   button in it (`useSidebarDrawer`), and the frame's own, the button and
@@ -59,6 +69,8 @@ const width = defineModel<number>('width', { default: SIDEBAR_WIDTH.default })
 const shownWidth = computed(() => clampSize(width.value, SIDEBAR_WIDTH))
 
 const frame = ref<HTMLElement | null>(null)
+/** The main pane, where a swipe right opens the sidebar on a phone. */
+const pane = ref<HTMLElement | null>(null)
 
 const phone = usePhone()
 /** Whether the sidebar is out of the way on a computer, which a phone never is: its drawer is `open`. */
@@ -93,76 +105,80 @@ useEscapeClose(() => open.value && phone.value && !appOverlayStore.hasExclusive(
   open.value = false
 })
 
-/** The drawer's share of a phone's width, and the most it takes. */
+/** The sidebar's share of a phone's width, and the most it takes. */
 const DRAWER_SHARE = 0.85
 const DRAWER_MAX_PX = 320
-/** The drawer's width on a phone: 85% of the screen, at most 320 px. */
+/** The sidebar's width on a phone: 85% of the screen, at most 320 px. */
 const DRAWER_WIDTH = `min(${DRAWER_SHARE * 100}vw, ${DRAWER_MAX_PX}px)`
 
-/** The drawer's width in px, which a swipe measures itself against: known before the drawer shows. */
+/** The sidebar's width on a phone in px, which a swipe measures itself against: known before it shows. */
 function drawerWidth(): number {
   return Math.min(window.innerWidth * DRAWER_SHARE, DRAWER_MAX_PX)
 }
 
 /**
- * How far a swipe has pulled the drawer left of its place, in px; null at rest.
- *
- * - A swipe that closes it leaves it here, so the drawer and the scrim go on closing
- *   from where they stand, until the drawer has left.
- * - One that opens it from the edge starts it here a whole width away.
+ * How far a swipe has pulled the sidebar left of its open place, in px, while
+ * a finger holds it; null at rest. A swipe that opens it starts it a whole
+ * width away.
  */
 const drawerPull = ref<number | null>(null)
-/** Whether a finger holds the drawer now, which then follows it without easing. */
-const pulling = ref(false)
-/** Whether a finger is drawing the closed drawer in from the screen's edge, which shows it while it does. */
-const drawingIn = ref(false)
-/** How dark the scrim is, from 1 with the drawer in place to 0 with it pulled its whole width away. */
-const scrimShade = computed(() => drawerPull.value === null
-  ? 1
-  : Math.max(0, 1 - drawerPull.value / drawerWidth()))
+/** Whether a finger holds the strip now, which then follows it without easing. */
+const pulling = computed(() => drawerPull.value !== null)
+/** Whether the sidebar is in view on a phone, open or held by a finger. */
+const shown = computed(() => open.value || pulling.value)
 
-/** A swipe left on the open drawer, which closes it. */
+/**
+ * The px of the sidebar in view on a phone, which the sidebar, the main pane
+ * and the scrim all stand by: its width open, 0 closed, and the finger's
+ * travel during a swipe.
+ */
+const reveal = computed(() => {
+  if (drawerPull.value !== null)
+    return `${Math.max(0, drawerWidth() - drawerPull.value)}px`
+  return open.value ? 'var(--drawer-width)' : '0px'
+})
+/** How dark the scrim is, from 1 with the sidebar open to 0 with it gone. */
+const scrimShade = computed(() => {
+  if (drawerPull.value !== null)
+    return Math.max(0, 1 - drawerPull.value / drawerWidth())
+  return open.value ? 1 : 0
+})
+
+/** A swipe left on the open sidebar or on the pane's edge beside it, which brings the pane back. */
 const drawerOut = createFingerDrag({
   way: -1,
   size: drawerWidth,
   hold: () => {
-    pulling.value = true
+    drawerPull.value = 0
   },
   follow: (moved) => {
     drawerPull.value = moved
   },
   settle: (goes) => {
-    pulling.value = false
-    if (goes) {
-      // It goes on closing from where it stands; once it has left, it rests (`drawerSettled`).
+    // The strip goes on from where the finger left it, to either place.
+    drawerPull.value = null
+    if (goes)
       open.value = false
-    } else {
-      drawerPull.value = null
-    }
   },
 })
 
-/** A swipe right from the screen's edge over the conversation, which draws the closed drawer in. */
+/** A swipe right on the main pane, which pushes it aside for the sidebar. */
 const drawerIn = createFingerDrag({
   way: 1,
   size: drawerWidth,
   hold: () => {
-    pulling.value = true
-    drawingIn.value = true
+    drawerPull.value = drawerWidth()
   },
   follow: (moved) => {
     drawerPull.value = Math.max(0, drawerWidth() - moved)
   },
   settle: (goes) => {
-    pulling.value = false
-    drawingIn.value = false
-    if (goes) {
-      // It goes on into its place from where the finger left it.
+    drawerPull.value = null
+    if (goes)
       open.value = true
-      drawerPull.value = null
-    }
-    // Otherwise it slides back out from where the finger left it, and rests once it has left (`drawerSettled`).
   },
+  // A long press's menu, or the text it selected, keeps the finger's move.
+  allows: () => !appOverlayStore.hasExclusive() && (window.getSelection()?.isCollapsed ?? true),
 })
 
 const drags = [drawerOut, drawerIn]
@@ -172,9 +188,9 @@ onBeforeUnmount(() => {
 })
 
 /**
- * A finger down anywhere on the frame: on a phone, one at the screen's left
- * edge over the conversation, with the drawer closed, draws the drawer in. A
- * second finger takes any drag under way from the first.
+ * A finger down anywhere on the frame: on a phone, with the sidebar closed,
+ * one on the main pane may push it aside (`drawerIn`). A second finger takes
+ * any drag under way from the first.
  */
 function frameTouchStart(event: TouchEvent): void {
   if (event.touches.length !== 1) {
@@ -183,60 +199,57 @@ function frameTouchStart(event: TouchEvent): void {
     return
   }
   const x = event.touches[0]?.clientX
-  if (phone.value && !open.value && x !== undefined && x <= SCREEN_EDGE_PX)
+  const target = event.target
+  if (!phone.value || open.value || x === undefined || !(target instanceof Element) || !pane.value?.contains(target))
+    return
+  if (x <= SCREEN_EDGE_PX || !takesMove(target, 1, pane.value))
     drawerIn.start(event)
 }
 
-/**
- * The scrim starts to leave: it drops its following of the finger, which a
- * leaving node is no longer patched to drop, so it eases from where it stands.
- */
-function dropPulled(element: Element): void {
-  element.removeAttribute('data-pulled')
-}
-
-/** The drawer has left, or came back before it had: the next one opens in place. */
-function drawerSettled(): void {
-  drawerPull.value = null
+/** A finger down on the sidebar or the scrim: on a phone, a swipe left closes the sidebar. */
+function drawerTouchStart(event: TouchEvent): void {
+  if (phone.value)
+    drawerOut.start(event)
 }
 
 useEventListener(frame, 'touchstart', frameTouchStart, { passive: true })
 </script>
 
 <template>
-  <div ref="frame" class="flex h-full bg-surface-base text-fg">
-    <Transition name="frame-scrim" @before-leave="dropPulled">
-      <div
-        v-if="(open || drawingIn) && phone"
-        class="frame-scrim fixed inset-0 z-30 bg-black/50"
-        :style="{ '--scrim-shade': scrimShade }"
-        :data-pulled="pulling ? '' : undefined"
-        @click="open = false"
-      />
-    </Transition>
-    <!-- On a phone the sidebar is a drawer, which slides in over the scrim. -->
-    <Transition name="frame-drawer" :css="phone" @after-leave="drawerSettled" @leave-cancelled="drawerSettled">
-      <div
-        v-show="open || drawingIn || !phone"
-        data-region
-        data-sidebar
-        class="h-full shrink-0"
-        :class="phone ? 'frame-drawer fixed inset-y-0 left-0 z-40 bg-surface-base pt-[var(--safe-top)] pb-[var(--safe-bottom)]' : 'frame-sidebar overflow-hidden'"
-        :style="{
-          '--sidebar-width': phone ? DRAWER_WIDTH : `${shownWidth}px`,
-          '--sidebar-shown': hidden ? 0 : 1,
-          '--drawer-pull': drawerPull === null ? undefined : `${-drawerPull}px`,
-        }"
-        :data-pulled="pulling ? '' : undefined"
-        :inert="hidden"
-        @touchstart.passive="drawerOut.start"
-      >
-        <!-- On a computer the sidebar keeps its width and slides out of the wrapper, which narrows to nothing. -->
-        <div class="frame-sidebar-slide h-full">
-          <slot name="sidebar" />
-        </div>
+  <div
+    ref="frame"
+    class="flex h-full bg-surface-base text-fg phone:overflow-clip"
+    :style="phone ? { '--drawer-width': DRAWER_WIDTH, '--reveal': reveal } : undefined"
+  >
+    <!-- On a phone the scrim covers the main pane's edge beside the open sidebar, and moves with it. -->
+    <div
+      v-if="phone"
+      class="frame-scrim fixed inset-0 z-30 bg-black/50"
+      :style="{ '--scrim-shade': scrimShade }"
+      :data-shown="shown ? '' : undefined"
+      :data-pulled="pulling ? '' : undefined"
+      @click="open = false"
+      @touchstart.passive="drawerTouchStart"
+    />
+    <div
+      data-region
+      data-sidebar
+      class="h-full shrink-0"
+      :class="phone ? 'frame-drawer fixed inset-y-0 left-0 z-40 bg-surface-base pt-[var(--safe-top)] pb-[var(--safe-bottom)]' : 'frame-sidebar overflow-hidden'"
+      :style="{
+        '--sidebar-width': phone ? 'var(--drawer-width)' : `${shownWidth}px`,
+        '--sidebar-shown': hidden ? 0 : 1,
+      }"
+      :data-shown="shown ? '' : undefined"
+      :data-pulled="pulling ? '' : undefined"
+      :inert="hidden || (phone && !shown)"
+      @touchstart.passive="drawerTouchStart"
+    >
+      <!-- On a computer the sidebar keeps its width and slides out of the wrapper, which narrows to nothing. -->
+      <div class="frame-sidebar-slide h-full">
+        <slot name="sidebar" />
       </div>
-    </Transition>
+    </div>
     <ResizeHandle
       v-show="!hidden"
       v-model="width"
@@ -249,7 +262,14 @@ useEventListener(frame, 'touchstart', frameTouchStart, { passive: true })
     />
     <!-- On a phone the pane is the conversation's surface from the first frame, its top bar too, which stands
          behind the status bar: a page that has not drawn its own yet shows no band of the base surface. -->
-    <main data-region class="isolate flex min-w-0 flex-1 flex-col overflow-hidden phone:bg-surface">
+    <main
+      ref="pane"
+      data-region
+      class="isolate flex min-w-0 flex-1 flex-col overflow-hidden phone:bg-surface"
+      :class="{ 'frame-pane': phone }"
+      :data-shown="shown ? '' : undefined"
+      :data-pulled="pulling ? '' : undefined"
+    >
       <!-- The frame's own top bar, while no page shows its own (`useSidebarDrawer`). -->
       <div
         v-if="phone && barOwners === 0"
@@ -290,38 +310,57 @@ useEventListener(frame, 'touchstart', frameTouchStart, { passive: true })
   translate: calc((1 - var(--sidebar-shown)) * -100%) 0;
 }
 
+/*
+ * On a phone the sidebar, the main pane and the scrim stand by one number,
+ * `--reveal`, the px of the sidebar in view. A closed sidebar hides once it
+ * has slid out, and the pane at rest stands untransformed, so what it lays
+ * out as fixed stays the screen's.
+ */
 .frame-drawer {
-  translate: var(--drawer-pull, 0px) 0;
+  translate: calc(var(--reveal) - 100%) 0;
+  transition: translate 300ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s 300ms;
+}
+
+.frame-pane[data-shown] {
+  translate: var(--reveal) 0;
+}
+
+.frame-pane {
   transition: translate 300ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 
-.frame-drawer[data-pulled] {
-  transition: none;
-}
-
-.frame-drawer-enter-from,
-.frame-drawer-leave-to {
-  translate: -100% 0 !important;
-}
-
-/* The scrim lightens as the drawer is pulled, and eases back with it when it springs back. */
+/* The scrim darkens as the sidebar comes in. */
 .frame-scrim {
-  opacity: var(--scrim-shade, 1);
-  transition: opacity 300ms cubic-bezier(0.32, 0.72, 0, 1);
+  translate: var(--reveal) 0;
+  opacity: var(--scrim-shade);
+  transition: translate 300ms cubic-bezier(0.32, 0.72, 0, 1), opacity 300ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s 300ms;
 }
 
+.frame-drawer:not([data-shown]),
+.frame-scrim:not([data-shown]) {
+  visibility: hidden;
+}
+
+/* A scrim on its way out lets the pane's touches through at once. */
+.frame-scrim:not([data-shown]) {
+  pointer-events: none;
+}
+
+.frame-drawer[data-shown],
+.frame-scrim[data-shown] {
+  transition-delay: 0s;
+}
+
+.frame-drawer[data-pulled],
+.frame-pane[data-pulled],
 .frame-scrim[data-pulled] {
   transition: none;
-}
-
-.frame-scrim-enter-from,
-.frame-scrim-leave-to {
-  opacity: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .frame-sidebar,
   .frame-drawer,
+  .frame-pane,
   .frame-scrim {
     transition: none;
   }
