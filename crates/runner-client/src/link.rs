@@ -346,7 +346,7 @@ pub(crate) struct Inner {
     /// How busy the machine is, as the runner last reported; none before its
     /// first report. It goes with the connection: a report means nothing
     /// once the device is gone.
-    usage: RefCell<Option<wire::Usage>>,
+    usage: watch::Sender<Option<wire::Usage>>,
     /// The device's jobs, which outlive the connection.
     device_jobs: DeviceJobs,
     /// The device's session, which this connection carries on.
@@ -750,7 +750,7 @@ impl Link {
             shell: options.shell,
             memory: options.memory,
             booted_at: options.booted_at,
-            usage: RefCell::default(),
+            usage: watch::Sender::new(None),
             device_jobs: options.jobs.clone(),
             session: options.session.clone(),
             control,
@@ -954,6 +954,12 @@ impl Link {
     /// before its first report, which comes a second after it connects.
     pub fn usage(&self) -> Option<wire::Usage> {
         self.0.usage.borrow().clone()
+    }
+
+    /// How busy the device's machine is, from now on, as its runner reports
+    /// every 10 seconds: none before its first report.
+    pub fn watch_usage(&self) -> watch::Receiver<Option<wire::Usage>> {
+        self.0.usage.subscribe()
     }
 
     /// The `SHELL` a process the runner starts inherits, as its hello
@@ -1705,7 +1711,7 @@ impl Link {
             }
             Outbound::HttpFailed { id, message } => self.refuse(&id, DeviceError::failed(None, message)),
             Outbound::Usage { usage } => {
-                self.0.usage.replace(Some(usage));
+                self.0.usage.send_replace(Some(usage));
             }
             Outbound::DirectRefused { id, code, message } => {
                 let answer = Answer::Direct(DirectAnswer::Refused(code, message));

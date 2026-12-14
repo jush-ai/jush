@@ -1456,9 +1456,9 @@ impl MachinePlacement {
                 ))
             })?;
             lap(&mut steps.system);
-            // The machine keeps as many idle processes as its memory holds.
+            // The machine's idle processes close as its memory runs short.
             if let (Some(machines), Some(link)) = (shard.subscriptions_machine(), shard.devices().link(&access.device.id)) {
-                machines.idle_of(&self.machine).hold_memory(link.memory());
+                shard.follow_memory(&access.device.id, &link, machines.idle_of(&self.machine));
             }
             let site = CliSite {
                 executable,
@@ -1942,7 +1942,9 @@ impl Drop for MachineDir {
 /// - the versions being installed beside the one in use, of each CLI on each
 ///   machine;
 /// - what it keeps of the accounts' machines it holds: each run directory's
-///   real path there and the gates of the accounts whose processes it starts.
+///   real path there, the runner connection whose memory reports it hands to
+///   the machine's idle processes, and the gates of the accounts whose
+///   processes it starts.
 #[derive(Default)]
 pub(crate) struct SubscriptionCli {
     versions: RefCell<HashMap<VersionsKey, KeptVersions>>,
@@ -1952,6 +1954,9 @@ pub(crate) struct SubscriptionCli {
     /// Each machine's run directory with its links resolved, and the runner
     /// connection it was resolved over: a new connection resolves it again.
     run_dir: RefCell<HashMap<DeviceId, (WeakLink, String)>>,
+    /// Each machine's runner connection whose memory reports reach the
+    /// machine's idle processes: a new connection is followed anew.
+    memory_followed: RefCell<HashMap<DeviceId, WeakLink>>,
     /// One removal of the machines nobody names at a time.
     sweeping: jush_shared_gates::SerialGate,
 }
@@ -2038,11 +2043,42 @@ impl SubscriptionCli {
     fn forget_machine(&self, device: &DeviceId) {
         self.forget_versions(device);
         self.run_dir.borrow_mut().remove(device);
+        self.memory_followed.borrow_mut().remove(device);
         self.gates.forget_machine(device);
     }
 }
 
 impl Shard {
+    /// Hands each memory report of `link`, the runner connection of the
+    /// machine `device`, to the machine's `idle` processes until the
+    /// connection ends; a connection already followed is left as it is.
+    fn follow_memory(&self, device: &DeviceId, link: &Link, idle: Arc<IdleProcesses>) {
+        {
+            let mut followed = self.subscription_cli().memory_followed.borrow_mut();
+            if followed.get(device).is_some_and(|over| over.is(link)) {
+                return;
+            }
+            followed.insert(device.clone(), link.downgrade());
+        }
+        let total = link.memory();
+        let mut usage = link.watch_usage();
+        let link = link.clone();
+        self.tasks().spawn_local(async move {
+            loop {
+                let used = usage.borrow_and_update().as_ref().map(|usage| usage.memory_used);
+                if let Some(used) = used {
+                    idle.hold_memory(total, total.saturating_sub(used));
+                }
+                tokio::select! {
+                    changed = usage.changed() => if changed.is_err() {
+                        return;
+                    },
+                    () = link.ended() => return,
+                }
+            }
+        });
+    }
+
     /// What the machine `access` holds tells a process in `run_dir` of itself, as
     /// a CLI reads it to describe its environment.
     ///
