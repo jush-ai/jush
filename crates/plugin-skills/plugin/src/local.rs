@@ -12,6 +12,15 @@
 //! watch changes: the names in the skills directories, the coming of one that
 //! is not there yet, and each skill's `SKILL.md`.
 //!
+//! A known gap: each of those is a watch of one file or folder, and a runner
+//! on macOS keeps at most 64 of them outside a watched tree. A home's skills
+//! directory, or a project's outside a working tree, with more skills than
+//! that left keeps its last search's skills until the runner reconnects; a
+//! change to one past the limit goes unnoticed. The way out, refused for now
+//! as a runner change of its own, is a subscription to a folder's whole tree,
+//! which the runner keeps as one FSEvents stream whatever its size, in place
+//! of a watch per `SKILL.md`.
+//!
 //! Their files stay where they are, and the catalog names each `SKILL.md` at
 //! its own path. Jush does not check them first: the user chose the directory,
 //! and the agent runs its code in any case.
