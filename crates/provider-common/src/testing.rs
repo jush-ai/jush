@@ -4,7 +4,7 @@
 
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
-use jush_shared_types::{Clock, Model, Timestamp, TokenUsage};
+use jush_shared_types::{Clock, Model, ModelWire, Timestamp, TokenUsage};
 use futures_util::{
     StreamExt,
     future::LocalBoxFuture,
@@ -98,7 +98,9 @@ struct Script {
     turns: VecDeque<Turn>,
     requests: Vec<InferenceRequest>,
     closes: usize,
+    compaction_clones: usize,
     limits: RequestLimits,
+    wire: Option<ModelWire>,
 }
 
 impl ScriptedRuntime {
@@ -108,11 +110,13 @@ impl ScriptedRuntime {
                 turns: turns.into_iter().collect(),
                 requests: Vec::new(),
                 closes: 0,
+                compaction_clones: 0,
                 limits: RequestLimits {
                     messages: MediaKinds::ALL,
                     tool_results: MediaKinds::ALL,
                     ..RequestLimits::default()
                 },
+                wire: None,
             })),
         }
     }
@@ -123,6 +127,13 @@ impl ScriptedRuntime {
     #[must_use]
     pub fn with_limits(self, limits: RequestLimits) -> Self {
         self.script.borrow_mut().limits = limits;
+        self
+    }
+
+    /// Wire-protocol facts this scripted runtime advertises for every model.
+    #[must_use]
+    pub fn with_model_wire(self, wire: ModelWire) -> Self {
+        self.script.borrow_mut().wire = Some(wire);
         self
     }
 
@@ -139,6 +150,11 @@ impl ScriptedRuntime {
     /// How often a runtime of this script was closed.
     pub fn closes(&self) -> usize {
         self.script.borrow().closes
+    }
+
+    /// How often `for_compaction` was called on a runtime of this script.
+    pub fn compaction_clones(&self) -> usize {
+        self.script.borrow().compaction_clones
     }
 }
 
@@ -166,6 +182,11 @@ impl ProviderRuntime for ScriptedRuntime {
         Box::new(self.clone())
     }
 
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        self.script.borrow_mut().compaction_clones += 1;
+        Box::new(self.clone())
+    }
+
     fn close(&mut self) -> LocalBoxFuture<'_, ()> {
         self.script.borrow_mut().closes += 1;
         Box::pin(async {})
@@ -181,6 +202,10 @@ impl ProviderRuntime for ScriptedRuntime {
 
     fn request_limits(&self, _model: &Model) -> RequestLimits {
         self.script.borrow().limits
+    }
+
+    fn model_wire(&self, _model_id: &str) -> Option<ModelWire> {
+        self.script.borrow().wire
     }
 }
 

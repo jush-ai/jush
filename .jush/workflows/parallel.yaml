@@ -40,8 +40,8 @@ profiles:
       You answer the questions asked, each with its source. You change nothing.
   - id: review
     description: "Use to review a delivered change before it is merged."
-    model: claude-opus-5-5
-    effort: xhigh
+    model: gpt-6.3-astra
+    effort: high
     instructions: |
       You are a code reviewer of the branch the brief names. You build and run nothing.
   - id: investigate

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use jush_provider_common::{MediaBytes, Medium, ToolDefinition};
 use jush_shared_types::{
     MessageComment,
-    B64Bytes, Block, DocumentSource, KeptMessage, Model, ModelMediaKind, ResponseBlock,
+    B64Bytes, Block, DocumentSource, KeptMessage, ModelMediaKind, ResponseBlock,
     ToolResultContentBlock, UserContentBlock, comments_content, sent_whole,
 };
 
@@ -126,14 +126,15 @@ pub struct ContextAnchor {
     pub from: usize,
 }
 
-/// The anchor of the next request of `model` over the replayed `blocks`.
+/// The anchor of the next request over the replayed `blocks`.
 ///
-/// There is none when a compaction came after the latest response, when the
-/// last compaction has no marker yet, or when the usage is larger than the
-/// model's own context window, which one request's usage cannot be.
-pub fn context_anchor(blocks: &[Block], model: &Model) -> ContextAnchor {
-    let window = model.context_window;
-    match usage_anchor(blocks).filter(|(_, tokens)| window == 0 || *tokens <= u64::from(window)) {
+/// There is none when a compaction came after the latest response or when the
+/// last compaction has no marker yet. Reported usage above a model's declared
+/// context window is still trusted, since a vendor backend may accept prompts
+/// past the catalog's default window and falling back to an unanchored
+/// estimate would undercount and hide the overflow.
+pub fn context_anchor(blocks: &[Block]) -> ContextAnchor {
+    match usage_anchor(blocks) {
         Some((index, tokens)) => ContextAnchor {
             anchored: true,
             tokens,
@@ -156,7 +157,7 @@ pub fn context_anchor(blocks: &[Block], model: &Model) -> ContextAnchor {
 /// the history alone.
 pub fn context_tokens(request: &RequestView, system_prompt: &str) -> u64 {
     let blocks = request.blocks();
-    let anchor = context_anchor(blocks, request.model());
+    let anchor = context_anchor(blocks);
     anchor_tokens(&anchor, system_prompt, request.tools())
         + blocks_tokens(&blocks[anchor.from..], request)
 }

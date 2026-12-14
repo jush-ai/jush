@@ -181,6 +181,17 @@ pub trait ProviderRuntime {
     /// provider shares and none of this runtime's execution state.
     fn fresh(&self) -> Box<dyn ProviderRuntime>;
 
+    /// A runtime for a compaction pass's summary request, which runs while
+    /// this runtime is idle and extends its conversation's prefix.
+    ///
+    /// Defaults to [`fresh`](Self::fresh). A transport-stateful runtime such
+    /// as Codex overrides this to share its kept WebSocket, continuation
+    /// baseline and turn sticky-routing state without closing them when the
+    /// compaction copy is disposed.
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        self.fresh()
+    }
+
     /// Releases what outlives a run, such as a kept process.
     ///
     /// Releasing a process on another machine takes time, so closing is an

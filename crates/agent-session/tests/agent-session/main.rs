@@ -62,6 +62,8 @@ struct TestRuntime {
     together: Vec<&'static str>,
     /// The commands the node's calls left running.
     commands: Rc<TestCommands>,
+    /// Optional cache-routing affinity key for the node's requests.
+    affinity: Option<String>,
     /// Whether the node is a child, whose turn a device's absence does not
     /// leave unfinished.
     child: bool,
@@ -179,6 +181,10 @@ impl SessionRuntime for TestRuntime {
 
     fn agent(&self) -> Option<u64> {
         Some(0)
+    }
+
+    fn affinity(&self) -> Option<String> {
+        self.affinity.clone()
     }
 
     /// The node is the root: every agent is below it.
@@ -442,6 +448,7 @@ fn test_runtime(tools: Vec<(String, Invoke)>) -> TestRuntime {
         together: Vec::new(),
         commands: Rc::default(),
         child: false,
+        affinity: None,
     }
 }
 

@@ -71,7 +71,7 @@ use jush_conversation_lane_protocol::AgentCode;
 use super::{
     ErrorReport, SessionEvent, SessionShared, TurnError,
     cancel::{CancelReason, TurnCancel},
-    compaction::{self, Trigger},
+    compaction::{self, ThresholdCheck, Trigger},
     core::{SendNow, SessionCore, TurnStage, WaitStart, with_request_id},
     input::Take,
     media::model_view,
@@ -82,10 +82,13 @@ use super::{
     },
 };
 
-/// How many compactions one turn runs after responses over the threshold.
+/// How many consecutive compactions one turn runs while responses stay at or
+/// over the threshold without an intervening response below it.
 ///
-/// Bounded so a turn whose responses stay over the threshold ends instead of
-/// compacting without end.
+/// Bounded so a turn whose responses cannot drop below the threshold stops
+/// auto-compacting instead of looping without end, while a long turn whose
+/// compactions keep bringing context back below the threshold compacts as
+/// many times as needed.
 const MAX_AUTO_COMPACTIONS: u32 = 3;
 
 /// How many filtered replies one turn goes on after.
@@ -120,7 +123,7 @@ async fn run_turn(
     cancel: &TurnCancel,
     mut switch_first: bool,
 ) -> Result<(), TurnError> {
-    let mut auto_compactions = 0;
+    let mut consecutive_auto_compactions = 0;
     let mut filtered = 0;
     // The turn's first request follows its new input; each later one
     // continues the running turn.
@@ -148,8 +151,8 @@ async fn run_turn(
         let resumes = filtered < MAX_FILTERED_RESUMES && !s.read(|core| core.one_request);
         let streamed = stream(s, cancel, continues, resumes).await?;
         continues = true;
-        let reached = match streamed {
-            Streamed::Answered(reached) => reached,
+        let threshold = match streamed {
+            Streamed::Answered(threshold) => threshold,
             // The next request is usually not filtered: the turn goes on as
             // a Resume would, the model told why, and what the filtered
             // reply wrote stays as it showed.
@@ -172,6 +175,14 @@ async fn run_turn(
                 again = WaitStart::Filtered;
                 continue;
             }
+        };
+        let reached = match threshold {
+            ThresholdCheck::Reached(trigger) => Some(trigger),
+            ThresholdCheck::Under => {
+                consecutive_auto_compactions = 0;
+                None
+            }
+            ThresholdCheck::None => None,
         };
         let recover = reached.is_some();
         cancel.check()?;
@@ -201,20 +212,23 @@ async fn run_turn(
         if ends_for_message(s).await? {
             return Ok(());
         }
-        if let Some(trigger) = reached.clone().filter(|_| auto_compactions < MAX_AUTO_COMPACTIONS) {
+        if let Some(trigger) = reached
+            .clone()
+            .filter(|_| consecutive_auto_compactions < MAX_AUTO_COMPACTIONS)
+        {
             let before_compaction = estimate(s, cancel).await?;
             let compacted =
                 compaction::compacting(s, compaction::run_pass(s, cancel, &trigger)).await?;
-            // Looping on a pass that freed nothing would summarize its own
-            // summaries and pile up `resume` blocks.
-            if compacted && estimate(s, cancel).await? < before_compaction {
-                auto_compactions += 1;
-                s.update(|core| core.push_resume(None));
-                again = WaitStart::CompactionEnd;
-                s.read(|core| core.log_continued("after_compaction"));
-                continue;
-            }
             if compacted {
+                consecutive_auto_compactions += 1;
+                // Looping on a pass that freed nothing would summarize its own
+                // summaries and pile up `resume` blocks.
+                if estimate(s, cancel).await? < before_compaction {
+                    s.update(|core| core.push_resume(None));
+                    again = WaitStart::CompactionEnd;
+                    s.read(|core| core.log_continued("after_compaction"));
+                    continue;
+                }
                 s.read(|core| {
                     session_log!(
                         core,
@@ -228,7 +242,8 @@ async fn run_turn(
                 });
             }
         } else if reached.is_some() {
-            // The turn goes on over the threshold: the limit is why.
+            // The turn stayed over the threshold across consecutive passes: the
+            // consecutive limit stops it from looping without end.
             s.read(|core| {
                 session_log!(
                     core,
@@ -238,7 +253,7 @@ async fn run_turn(
                     turn = %core.turn(),
                     reason = "auto_limit",
                     limit = MAX_AUTO_COMPACTIONS,
-                    "a turn over its token threshold compacts no more"
+                    "a turn that stayed over its token threshold compacts no more"
                 );
             });
         }
@@ -357,9 +372,9 @@ async fn write_inputs_since(s: &SessionShared, arrivals: u64) -> Result<(), Turn
 
 /// How a request ended for the turn.
 enum Streamed {
-    /// Its response came, with the trigger of a pass when its usage reached
-    /// the compaction threshold.
-    Answered(Option<Trigger>),
+    /// Its response came, with what its usage said about the compaction
+    /// threshold.
+    Answered(ThresholdCheck),
     /// The vendor's filter stopped the reply, with the failure's message.
     Filtered(String),
 }
@@ -371,9 +386,10 @@ enum Streamed {
 /// pass compacts; one refused for its size does not. `continues` says it
 /// continues a running turn, so the first pass is followed by a `resume` block.
 ///
-/// Returns the trigger of a pass when the usage of a response that requested a
-/// tool reached the compaction threshold, or, when `resumes`, the vendor's
-/// filter stopping the reply, which the turn goes on after.
+/// Returns what the response's usage said about the compaction threshold
+/// (reaching the threshold triggers a pass only when the response requested a
+/// tool), or, when `resumes`, the vendor's filter stopping the reply, which
+/// the turn goes on after.
 ///
 /// The stage stays streaming across the waits, so steers keep being accepted. A
 /// message the user sent now cuts the stream, or the wait before a retry,
@@ -491,7 +507,7 @@ async fn stream(
             biased;
             () = sent_now(s) => {
                 s.update(|core| core.set_stage(TurnStage::Preparing));
-                return Ok(Streamed::Answered(None));
+                return Ok(Streamed::Answered(ThresholdCheck::None));
             }
             slept = cancel.guard(tokio::time::sleep(delay)) => slept?,
         }
@@ -679,9 +695,9 @@ pub(super) async fn system_prompt(
 /// - Open answer text completes when anything but more text follows it.
 ///
 /// The run's failure is handed back unrecorded, for the retry to decide on. The
-/// inner result is the trigger of a pass when the usage of a response that
-/// requested a tool reached the compaction threshold of the run's `model`,
-/// whose window in use is `window`.
+/// inner result reports what the response's usage said about the compaction
+/// threshold of the run's `model`, whose window in use is `window` (reaching
+/// the threshold triggers a pass only when the response requested a tool).
 ///
 /// A message the user sent now ends it where it is, cancelling the request
 /// through `request_cancel`, as a Stop would, and what streamed stays.
@@ -692,8 +708,8 @@ async fn read(
     model: &ModelSelection,
     mut events: ProviderRun<'_>,
     request_cancel: &CancellationToken,
-) -> Result<Result<Option<Trigger>, ProviderFailure>, TurnError> {
-    let mut reached = None;
+) -> Result<Result<ThresholdCheck, ProviderFailure>, TurnError> {
+    let mut threshold = ThresholdCheck::None;
     // The frames of an answered response are held until the turn goes on;
     // more of the run after it is the turn going on, as when Claude Code
     // answers two messages of one run in turns of their own.
@@ -744,15 +760,22 @@ async fn read(
                     event,
                     ProviderEvent::TextDelta(_) | ProviderEvent::ThinkingSignature(_)
                 );
-                // Every response's usage is checked, so a misreport is
-                // logged; only a call that requested a tool starts a pass:
+                // Every response's usage is checked, so an over-window report
+                // is logged; only a call that requested a tool starts a pass:
                 // one that ended the turn as answered is not continued, and
                 // the pass before the next turn compacts.
-                if let ProviderEvent::Response(Some(usage)) = &event
-                    && let Some(trigger) = s.config.compaction.reached(window, model, usage)
-                    && !answered
-                {
-                    reached = Some(trigger);
+                if let ProviderEvent::Response(Some(usage)) = &event {
+                    match s.config.compaction.check(window, model, usage) {
+                        ThresholdCheck::Reached(trigger) if !answered => {
+                            threshold = ThresholdCheck::Reached(trigger);
+                        }
+                        ThresholdCheck::Under
+                            if !matches!(threshold, ThresholdCheck::Reached(_)) =>
+                        {
+                            threshold = ThresholdCheck::Under;
+                        }
+                        _ => {}
+                    }
                 }
                 // The page says Requesting under text the model finished, so
                 // its end starts the wait again within the run, until something
@@ -786,7 +809,7 @@ async fn read(
     }
     drop(events);
     complete_text(s);
-    Ok(Ok(reached))
+    Ok(Ok(threshold))
 }
 
 /// Marks open answer text at the end complete, so a Fork may end at it.

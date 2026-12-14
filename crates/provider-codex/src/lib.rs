@@ -294,6 +294,7 @@ impl Provider for CodexProvider {
             shared: self.shared.clone(),
             http: env.http,
             session: session::Session::default(),
+            owns_session: true,
         }))
     }
 }
@@ -304,6 +305,10 @@ struct CodexRuntime {
     shared: Arc<Shared>,
     http: jush_provider_common::ProviderHttp,
     session: session::Session,
+    /// Whether `close()` shuts down `session`'s kept WebSocket. False on a
+    /// compaction copy created by `for_compaction()`, which borrows the parent
+    /// session's transport state while the parent is idle.
+    owns_session: bool,
 }
 
 impl ProviderRuntime for CodexRuntime {
@@ -321,11 +326,23 @@ impl ProviderRuntime for CodexRuntime {
             shared: self.shared.clone(),
             http: self.http.clone(),
             session: session::Session::default(),
+            owns_session: true,
+        })
+    }
+
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        Box::new(CodexRuntime {
+            shared: self.shared.clone(),
+            http: self.http.clone(),
+            session: self.session.clone(),
+            owns_session: false,
         })
     }
 
     fn close(&mut self) -> LocalBoxFuture<'_, ()> {
-        self.session.close();
+        if self.owns_session {
+            self.session.close();
+        }
         Box::pin(async {})
     }
 

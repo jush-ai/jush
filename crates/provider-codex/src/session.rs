@@ -16,8 +16,9 @@ use crate::request::{Encoded, EncodedItem, SemanticItem};
 /// sticky-routing token.
 pub(crate) const TURN_STATE_HEADER: &str = "x-codex-turn-state";
 
-/// Shared handle to a single `CodexRuntime`'s session state (one local
-/// session, never shared across concurrent runs).
+/// Shared handle to one session's Codex transport state, also borrowed by its
+/// sequential compaction copy (`for_compaction`), never shared across
+/// concurrent runs.
 #[derive(Clone, Default)]
 pub(crate) struct Session(Rc<RefCell<SessionState>>);
 
