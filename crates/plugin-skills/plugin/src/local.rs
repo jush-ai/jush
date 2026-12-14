@@ -1,20 +1,23 @@
-//! Project skills: the skills a project carries in `.agents/skills` and
-//! `.claude/skills` of its directory, and nowhere else, found through device
-//! reads that never wake the device.
+//! Local skills: the skills a device holds where they are, found through
+//! device reads that never wake the device. Two places hold them:
+//!
+//! - a project, in `.agents/skills` and `.claude/skills` of its directory;
+//! - a device's home, in `~/.agents/skills`, the directory agents share, and
+//!   not in another agent's own, such as `~/.claude/skills`, whose skills may
+//!   name that agent's tools. It is searched only while the user turns on
+//!   device skills.
 //!
 //! Each round of the search reads every path it needs in one request. The
 //! backend keeps the result and searches again when what the search names to
 //! watch changes: the names in the skills directories, the coming of one that
 //! is not there yet, and each skill's `SKILL.md`.
 //!
-//! Project skills are always available: they come with the project, their files
-//! stay where they are, and the catalog names each `SKILL.md` at its own path.
-//! Jush does not check them first: the user chose the directory, and the agent
-//! runs its code in any case.
+//! Their files stay where they are, and the catalog names each `SKILL.md` at
+//! its own path. Jush does not check them first: the user chose the directory,
+//! and the agent runs its code in any case.
 //!
-//! Only these two directories of the project's own directory are read, never
-//! one above it, a subagent's own working directory, the user's home or another
-//! agent's configuration.
+//! Only these directories are read, never one above a project's own directory
+//! or a subagent's own working directory.
 
 use jush_device_paths::DevicePaths;
 use jush_plugin_interface::{PluginPort, PortFailure, SubscriptionKind, WatchSubject};
@@ -31,13 +34,16 @@ const MAX_DIRECTORIES: usize = 2_000;
 /// reason.
 const MAX_DEPTH: usize = 6;
 
-/// The skills directories of the project, the first over the second.
-const SKILLS_DIRECTORIES: [&str; 2] = [".agents/skills", ".claude/skills"];
+/// The skills directories of a project, the first over the second.
+pub(crate) const PROJECT_SKILLS: &[&str] = &[".agents/skills", ".claude/skills"];
 
-/// A project skill, listed at its own path on the device.
+/// The skills directory of a device's home.
+pub(crate) const HOME_SKILLS: &[&str] = &[".agents/skills"];
+
+/// A local skill, listed at its own path on the device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ProjectSkill {
+pub(crate) struct LocalSkill {
     pub(crate) name: String,
     pub(crate) description: String,
     /// The path of its `SKILL.md` on the device.
@@ -45,16 +51,17 @@ pub(crate) struct ProjectSkill {
     pub(crate) disable_model_invocation: bool,
 }
 
-/// The project skills of `directory`, one per name, `.agents/skills` over
-/// `.claude/skills`, with what tells of a change to them.
+/// The local skills of `skills`, the skills directories below `directory`
+/// that it reads, one per name, an earlier directory's over a later's, with
+/// what tells of a change to them.
 ///
 /// What tells of a change is:
 ///
 /// - the names of every directory the search listed;
 /// - the coming of a skills directory that is not there, or of the folder it
-///   is in, `.agents` or `.claude`, when that is missing too: a subscription
-///   to a missing path watches its folder, which must be there, and one to
-///   the project directory's names would count every file made in it;
+///   is in, such as `.agents`, when that is missing too: a subscription to a
+///   missing path watches its folder, which must be there, and one to
+///   `directory`'s names would count every file made in it;
 /// - every `SKILL.md` it looked for below them, found, missing or not a skill,
 ///   so a manifest created in an empty skill directory, a skill added to a
 ///   group or a manifest repaired is seen.
@@ -68,7 +75,8 @@ pub(crate) async fn search(
     port: &PluginPort,
     paths: DevicePaths,
     directory: &str,
-) -> Result<(Vec<ProjectSkill>, Vec<WatchSubject>), PortFailure> {
+    skills: &[&str],
+) -> Result<(Vec<LocalSkill>, Vec<WatchSubject>), PortFailure> {
     let join = |directory: &str, name: &str| paths.join(directory, name);
     let above = |skills: &str| paths.parent(skills).expect("a skills directory is in a folder");
     let file = |path: String| WatchSubject {
@@ -76,7 +84,7 @@ pub(crate) async fn search(
         path,
         suffix: None,
     };
-    let mut frontier: Vec<Node> = SKILLS_DIRECTORIES
+    let mut frontier: Vec<Node> = skills
         .iter()
         .enumerate()
         .map(|(rank, skills)| Node {
@@ -86,7 +94,7 @@ pub(crate) async fn search(
         })
         .collect();
     let mut watch: Vec<WatchSubject> = Vec::new();
-    let mut found: Vec<(usize, ProjectSkill)> = Vec::new();
+    let mut found: Vec<(usize, LocalSkill)> = Vec::new();
     let mut read = 0;
     while !frontier.is_empty() && read < MAX_DIRECTORIES {
         let room = MAX_DIRECTORIES - read;
@@ -129,7 +137,7 @@ pub(crate) async fn search(
             } else {
                 watch.push(file(join(&node.path, "SKILL.md")));
                 if let DeviceFile::File { bytes, size } = second {
-                    if let Some(skill) = project_skill(paths, &node.path, bytes.as_bytes(), *size) {
+                    if let Some(skill) = local_skill(paths, &node.path, bytes.as_bytes(), *size) {
                         found.push((node.rank, skill));
                     }
                     continue;
@@ -160,20 +168,20 @@ pub(crate) async fn search(
     }
     // Stable: in one skills directory, the search's order holds.
     found.sort_by_key(|(rank, _)| *rank);
-    let mut skills: Vec<ProjectSkill> = Vec::new();
+    let mut kept: Vec<LocalSkill> = Vec::new();
     for (_, skill) in found {
-        match skills.iter().find(|kept| kept.name == skill.name) {
-            Some(kept) => tracing::info!(
+        match kept.iter().find(|earlier| earlier.name == skill.name) {
+            Some(earlier) => tracing::info!(
                 event = "skill.shadowed",
                 skill = %skill.location,
-                kept = %kept.location,
-                by = "earlier_project_skill",
-                "a project skill is shadowed by one of the same name"
+                kept = %earlier.location,
+                by = "earlier_local_skill",
+                "a local skill is shadowed by one of the same name"
             ),
-            None => skills.push(skill),
+            None => kept.push(skill),
         }
     }
-    Ok((skills, watch))
+    Ok((kept, watch))
 }
 
 /// A directory the search reads.
@@ -186,7 +194,7 @@ struct Node {
 
 /// The skill in `directory` whose `SKILL.md` is `text`, of `size` bytes;
 /// none, logged, when it is not one.
-fn project_skill(paths: DevicePaths, directory: &str, text: &[u8], size: u64) -> Option<ProjectSkill> {
+fn local_skill(paths: DevicePaths, directory: &str, text: &[u8], size: u64) -> Option<LocalSkill> {
     let location = paths.join(directory, "SKILL.md");
     let name = paths.file_name(directory);
     let too_large = usize::try_from(size).map_or(true, |size| size > SKILL_MD_MAX_BYTES);
@@ -198,9 +206,9 @@ fn project_skill(paths: DevicePaths, directory: &str, text: &[u8], size: u64) ->
     match parsed {
         Ok(parsed) => {
             for warning in &parsed.warnings {
-                tracing::info!(event = "project_skill.warned", skill = %location, %warning, "a project skill has a warning");
+                tracing::info!(event = "local_skill.warned", skill = %location, %warning, "a local skill has a warning");
             }
-            Some(ProjectSkill {
+            Some(LocalSkill {
                 name: parsed.name,
                 description: parsed.description,
                 location,
@@ -208,7 +216,7 @@ fn project_skill(paths: DevicePaths, directory: &str, text: &[u8], size: u64) ->
             })
         }
         Err(reason) => {
-            tracing::info!(event = "project_skill.rejected", skill = %location, %reason, "a project SKILL.md is not a skill");
+            tracing::info!(event = "local_skill.rejected", skill = %location, %reason, "a local SKILL.md is not a skill");
             None
         }
     }

@@ -74,6 +74,6 @@ pub use providers::{
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };
 pub use request::{PluginError, Reply, Request, SourceBlock};
-/// What a project search names to watch (`Reply::Project`).
+/// What a project or home search names to watch (`Reply::Search`).
 pub use jush_web_api_protocol::files::SubscriptionKind;
 pub use jush_web_api_protocol::workflows::WatchSubject;

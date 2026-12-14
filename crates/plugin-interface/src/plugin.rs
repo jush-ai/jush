@@ -186,6 +186,7 @@ impl Plugin for CommandPlugin {
                 | Request::SourceBlock { .. } => Err(PluginError::undeclared("page")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
+                Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
@@ -219,6 +220,7 @@ impl Plugin for NoRequests {
             | Request::SourceBlock { .. } => "page",
             Request::Context { .. } => "context source",
             Request::ProjectSearch { .. } => "project search",
+            Request::HomeSearch { .. } => "home search",
             Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => "conversations",
             Request::ConversationRunning { .. } => "running",
             Request::PackageMessage { .. } | Request::PackageLost { .. } => "package messages",

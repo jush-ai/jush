@@ -449,8 +449,19 @@ where
                 Err(SearchError::NotRunning) => {
                     state.refused.replace(None);
                 }
-                // The conversation moved, which releases what it used here.
-                Err(SearchError::Moved) => {}
+                // The conversation it searched for works on another device
+                // now: another that still uses this one is searched for at
+                // once, as no subscription of a failed search would wake it.
+                Err(SearchError::Moved) => {
+                    state.users.borrow_mut().remove(&conversation);
+                    if state.users.borrow().is_empty()
+                        && let Some(inner) = inner.upgrade()
+                    {
+                        // Ends this task.
+                        inner.entries.borrow_mut().remove(&(device.clone(), key.clone()));
+                    }
+                    continue;
+                }
                 Err(SearchError::Access(error)) => {
                     tracing::warn!(event = "project_search.refresh_failed", what, device_id = %device, kind = "refusal", %error, kept = "last_result", "a project search failed");
                     state.refused.replace(Some(error));

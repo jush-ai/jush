@@ -5,8 +5,10 @@
 //! - the user's skill sources, fetched from git and pinned to a commit, whose
 //!   skills the user turns on one by one and which the devices that run the
 //!   conversations offered them receive as directories;
-//! - the skills a repository carries;
-//! - the catalog of both, which reaches the model as a context block.
+//! - the skills a repository carries, and, while the user turns device skills
+//!   on, those in `~/.agents/skills` of a conversation's primary device, both
+//!   read where they are (`local.rs`);
+//! - the catalog of them all, which reaches the model as a context block.
 //!
 //! Nothing else in Jush knows skills.
 //!
@@ -22,6 +24,18 @@
 //! A repository is a source in one place, since a source's id is its
 //! repository's. A workspace's deletion takes its sources with it: the next
 //! read of the sources removes those of a workspace that no longer exists.
+//!
+//! # Which skill a name offers
+//!
+//! The nearer skill of a name is offered and the others are shadowed: a
+//! project's over a device's, and a device's over a source's, since a skill
+//! read where it is was put there for the work at hand.
+//!
+//! ```text
+//!   project  .agents/skills, .claude/skills ──┐
+//!   device   ~/.agents/skills (switch on) ────┼──► catalog, one per name
+//!   sources  Global, the workspace's ─────────┘
+//! ```
 //!
 //! # Which skills are on
 //!
@@ -78,10 +92,11 @@
 
 mod catalog;
 mod commands;
+mod device_skills;
 mod fetch;
 mod heads;
+mod local;
 mod origin;
-mod project;
 mod skill;
 mod sources;
 use std::cell::RefCell;
@@ -108,7 +123,7 @@ use crate::catalog::{Entry, NONE_AVAILABLE};
 use crate::fetch::FetchError;
 use crate::heads::{CHECK_INTERVAL, Heads};
 use crate::origin::Origin;
-use crate::project::ProjectSkill;
+use crate::local::LocalSkill;
 use crate::sources::{Places, Source, Sources};
 use jush_web_api_protocol::ids::{DeviceId, WorkspaceId};
 use jush_plugin_interface::{GitRefusal, PortFailure, PortRefusal};
@@ -152,10 +167,11 @@ impl Skills {
         let mut manifest = Manifest::new(
             PluginId::try_from(SKILLS_SOURCE).expect("a valid plugin id"),
             "Skills",
-            "Teaches the agent workflows with skills from Git repositories you add with jush skills, and from your repository.",
+            "Teaches the agent workflows with skills from Git repositories you add with jush skills, from your repository, and, if you turn it on, from the device a conversation runs on.",
         );
         manifest.context = true;
         manifest.project_search = true;
+        manifest.home_search = Some(device_skills::KEY.to_owned());
         manifest.commands = commands::commands().manifest_commands();
         manifest.page = Some(page());
         Self {
@@ -212,6 +228,14 @@ pub struct SetFetcher {
     pub fetcher: Option<DeviceId>,
 }
 
+/// `set_device_skills { enabled }`: whether each conversation is also offered
+/// the skills of its primary device.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetDeviceSkills {
+    pub enabled: bool,
+}
+
 /// What `add_source` answers: the new source's id.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AddedSource {
@@ -255,6 +279,10 @@ fn page() -> Page {
         .method(Method::new::<SetEnabled, ()>("set_enabled", Scope::User))
         .method(Method::new::<SetSourceEnabled, ()>(
             "set_source_enabled",
+            Scope::User,
+        ))
+        .method(Method::new::<SetDeviceSkills, ()>(
+            "set_device_skills",
             Scope::User,
         ))
 }
@@ -350,18 +378,28 @@ impl Plugin for Instance {
     ) -> LocalBoxFuture<'_, Result<Reply, PluginError>> {
         Box::pin(async move {
             match request {
-                Request::Context { conversation, seen, project, .. } => {
+                Request::Context { conversation, seen, project, home, .. } => {
                     let span = tracing::info_span!("skills_context", conversation = %conversation);
-                    let text = self.0.context(&port, project, &seen).instrument(span).await?;
+                    let text = self.0.context(&port, project, home, &seen).instrument(span).await?;
                     Ok(Reply::Context { text })
                 }
                 Request::ProjectSearch {
                     conversation, directory, paths, ..
                 } => {
                     let span = tracing::info_span!("skills_search", conversation = %conversation);
-                    let (skills, watch) = project::search(&port, paths, &directory).instrument(span).await?;
-                    let found = serde_json::to_value(skills).expect("project skills encode as JSON");
-                    Ok(Reply::Project { found, watch })
+                    let (skills, watch) = local::search(&port, paths, &directory, local::PROJECT_SKILLS).instrument(span).await?;
+                    let found = serde_json::to_value(skills).expect("local skills encode as JSON");
+                    Ok(Reply::Search { found, watch })
+                }
+                // Asked only while the user has device skills on: the
+                // manifest names the switch, which the backend reads first.
+                Request::HomeSearch {
+                    conversation, directory, paths, ..
+                } => {
+                    let span = tracing::info_span!("skills_home_search", conversation = %conversation);
+                    let (skills, watch) = local::search(&port, paths, &directory, local::HOME_SKILLS).instrument(span).await?;
+                    let found = serde_json::to_value(skills).expect("local skills encode as JSON");
+                    Ok(Reply::Search { found, watch })
                 }
                 Request::PageState { .. } => {
                     self.0.follow(&port);
@@ -447,6 +485,13 @@ impl State {
                 self.switch(&port, &source, every, enabled).await?;
                 Ok(Value::Null)
             }
+            "set_device_skills" => {
+                let SetDeviceSkills { enabled } = decode(params)?;
+                device_skills::write(&port, enabled).await?;
+                port.home_searches_changed().await?;
+                port.changed(Scope::User).await?;
+                Ok(Value::Null)
+            }
             method => Err(PluginError::failed(format!("no method \"{method}\""))),
         }
     }
@@ -483,8 +528,9 @@ impl State {
     /// The page's state of the user's sources.
     async fn state(&self, port: &PluginPort) -> Result<SkillsState, PluginError> {
         let (sources, _) = self.sources(port).await?;
+        let device_skills = device_skills::read(port).await?;
         let fetching = self.fetching.borrow();
-        Ok(sources::state(&sources, |id| fetching.contains_key(id), &self.heads_of(&sources)))
+        Ok(sources::state(&sources, |id| fetching.contains_key(id), &self.heads_of(&sources), device_skills))
     }
 
     /// The heads of `sources`: the server's from the heads every instance
@@ -921,31 +967,39 @@ impl State {
     }
 
     /// The node's catalog block, when it differs from the newest of `seen`,
-    /// the plugin's blocks the model receives: the project skills the
-    /// backend holds, `project`, and the user's skills that are on in Global
-    /// and in the conversation's workspace.
+    /// the plugin's blocks the model receives: the local skills the backend
+    /// holds, the project's, `project`, over the device's, `home`, and the
+    /// user's skills that are on in Global and in the conversation's
+    /// workspace.
     async fn context(
         &self,
         port: &PluginPort,
         project: Option<Value>,
+        home: Option<Value>,
         seen: &[String],
     ) -> Result<Option<String>, PluginError> {
-        let project: Vec<ProjectSkill> = match project.map(serde_json::from_value) {
-            None => Vec::new(),
-            Some(Ok(skills)) => skills,
-            // What the backend holds is what this plugin's search answered.
-            Some(Err(error)) => {
-                return Err(PluginError::failed(format!("the project skills held do not read: {error}")));
-            }
-        };
         let mut entries: Vec<Entry> = Vec::new();
-        for skill in project {
-            if !skill.disable_model_invocation {
-                entries.push(Entry {
-                    name: skill.name,
-                    description: skill.description,
-                    location: skill.location,
-                });
+        for (held, by) in [(project, "project"), (home, "device")] {
+            let skills: Vec<LocalSkill> = match held.map(serde_json::from_value) {
+                None => Vec::new(),
+                Some(Ok(skills)) => skills,
+                // What the backend holds is what this plugin's search answered.
+                Some(Err(error)) => {
+                    return Err(PluginError::failed(format!("the {by} skills held do not read: {error}")));
+                }
+            };
+            for skill in skills {
+                if let Some(kept) = entries.iter().find(|entry| entry.name == skill.name) {
+                    tracing::info!(event = "skill.shadowed", skill = %skill.location, kept = %kept.location, by = "project", "a device skill is shadowed by a project skill");
+                    continue;
+                }
+                if !skill.disable_model_invocation {
+                    entries.push(Entry {
+                        name: skill.name,
+                        description: skill.description,
+                        location: skill.location,
+                    });
+                }
             }
         }
         let (all, places) = self.sources(port).await?;
@@ -956,7 +1010,7 @@ impl State {
             for skill in source.skills.iter().filter(|skill| skill.enabled) {
                 let shadowed = entries.iter().any(|entry| entry.name == skill.name);
                 if shadowed {
-                    tracing::info!(event = "skill.shadowed", skill = %skill.name, origin = %source.origin, by = "project", "a user skill is shadowed by a project skill");
+                    tracing::info!(event = "skill.shadowed", skill = %skill.name, origin = %source.origin, by = "local", "a user skill is shadowed by a local skill");
                     continue;
                 }
                 if !skill.disable_model_invocation {

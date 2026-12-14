@@ -7,6 +7,10 @@
     "globalDescription": "在所有工作區中可用。",
     "workspaceDescription": "僅在此工作區中可用。"
   },
+  "deviceSkills": {
+    "label": "使用裝置上的技能",
+    "description": "對話也會使用其執行裝置上 ~/.agents/skills 中的技能。"
+  },
   "sources": {
     "add": "新增來源…",
     "none": "沒有來源",
@@ -57,7 +61,8 @@
     "remove": "無法移除來源",
     "switchSkill": "無法切換技能",
     "switchSkills": "無法切換技能",
-    "setFetcher": "無法變更擷取方式"
+    "setFetcher": "無法變更擷取方式",
+    "setDeviceSkills": "無法變更裝置技能"
   },
   "problems": {
     "fetch": {

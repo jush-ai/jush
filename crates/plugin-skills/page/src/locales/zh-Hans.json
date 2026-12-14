@@ -7,6 +7,10 @@
     "globalDescription": "在所有工作空间中可用。",
     "workspaceDescription": "仅在此工作空间中可用。"
   },
+  "deviceSkills": {
+    "label": "使用设备上的技能",
+    "description": "对话也会使用其运行设备上 ~/.agents/skills 中的技能。"
+  },
   "sources": {
     "add": "添加来源…",
     "none": "没有来源",
@@ -57,7 +61,8 @@
     "remove": "无法移除来源",
     "switchSkill": "无法切换技能",
     "switchSkills": "无法切换技能",
-    "setFetcher": "无法更改拉取方式"
+    "setFetcher": "无法更改拉取方式",
+    "setDeviceSkills": "无法更改设备技能"
   },
   "problems": {
     "fetch": {

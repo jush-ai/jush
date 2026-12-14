@@ -487,16 +487,13 @@ impl ContextSource for PluginContext {
                 .map_err(|error| format!("the plugin {} was not asked: {error}", self.plugin))?
                 .directory;
             // A plugin the user has off keeps nothing, and is not asked.
-            let searches = shard
-                .plugins()
-                .searches_projects(&self.plugin)
-                .await
-                .map_err(|error| format!("the plugin {} was not asked: {error}", self.plugin))?;
-            let project = if searches {
-                shard.kept_project_search(&self.plugin, node.root).await
-            } else {
-                None
-            };
+            let not_asked = |error| format!("the plugin {} was not asked: {error}", self.plugin);
+            let plugins = shard.plugins();
+            let searches_projects = plugins.searches_projects(&self.plugin).await.map_err(not_asked)?;
+            let searches_homes = plugins.searches_homes(&self.plugin).await.map_err(not_asked)?;
+            let (project, home) = shard
+                .kept_plugin_searches(&self.plugin, node.root, searches_projects, searches_homes)
+                .await;
             let asked = ContextAsk {
                 conversation,
                 node: node.node.clone(),
@@ -505,6 +502,7 @@ impl ContextSource for PluginContext {
                 turn: turn.clone(),
                 seen: seen.iter().map(|block| block.text.to_owned()).collect(),
                 project,
+                home,
             };
             // The request ends with the provider request it serves, which
             // drops this future.

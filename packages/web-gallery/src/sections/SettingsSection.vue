@@ -664,7 +664,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Skills · Every State"
-        note="Every source state and every skill state, pinned, in a tab of the Work workspace: Global’s sources, then Work’s; Personal’s writing-kit stays out of sight, yet its outline keeps Work’s drafts › outline off, a taken name in another place. Add Source… of each group adds to that place, and adding a repository another place has says which. Fetchers: the Server; alex-mbp, by an SSH address only a device’s keys open; build-01, offline, so archive waits for it and its Update is off; and a device no longer paired, which missing asks to replace. Each pack’s first row chooses its fetcher. Sources: all on, some on, all off, updating, update available, failed after a good fetch (keeps its skills), first fetch failed (no commit, no skills), skipped files. Skills, in web-kit: on, off, a warning, a taken name, never offered to the agent. Every control acts on the showcase’s own state."
+        note="Every source state and every skill state, pinned, in a tab of the Work workspace, under Use skills on devices, on: Global’s sources, then Work’s; Personal’s writing-kit stays out of sight, yet its outline keeps Work’s drafts › outline off, a taken name in another place. Add Source… of each group adds to that place, and adding a repository another place has says which. Fetchers: the Server; alex-mbp, by an SSH address only a device’s keys open; build-01, offline, so archive waits for it and its Update is off; and a device no longer paired, which missing asks to replace. Each pack’s first row chooses its fetcher. Sources: all on, some on, all off, updating, update available, failed after a good fetch (keeps its skills), first fetch failed (no commit, no skills), skipped files. Skills, in web-kit: on, off, a warning, a taken name, never offered to the agent. Every control acts on the showcase’s own state."
       >
         <GallerySpecimen variant="Wide" wide>
           <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">
@@ -745,7 +745,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Skills · Calls and Unreadable States"
-        note="A control waits for its call’s answer, success or failure, and then shows the plugin’s state again. Turning on web-kit’s review is refused, since review-kit’s review is on: a toast says why and the switch stays off. Backend of an Earlier Build sends the plugin’s state without updateAvailable, as a backend from before that field would: a toast says once, in plain words, that the page cannot read the plugin’s data, the browser console names the missing field, the page keeps the last state it read, and every control still waits only for its own answer."
+        note="A control waits for its call’s answer, success or failure, and then shows the plugin’s state again: Use skills on devices starts off and turns on or off after a beat. Turning on web-kit’s review is refused, since review-kit’s review is on: a toast says why and the switch stays off. Backend of an Earlier Build sends the plugin’s state without updateAvailable, as a backend from before that field would: a toast says once, in plain words, that the page cannot read the plugin’s data, the browser console names the missing field, the page keeps the last state it read, and every control still waits only for its own answer."
       >
         <GallerySpecimen variant="Wide" wide>
           <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">

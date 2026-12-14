@@ -7,6 +7,10 @@
     "globalDescription": "In jedem Arbeitsbereich verfügbar.",
     "workspaceDescription": "Nur in diesem Arbeitsbereich verfügbar."
   },
+  "deviceSkills": {
+    "label": "Skills auf Geräten verwenden",
+    "description": "Unterhaltungen verwenden auch die Skills in ~/.agents/skills auf dem Gerät, auf dem sie laufen."
+  },
   "sources": {
     "add": "Quelle hinzufügen …",
     "none": "Keine Quellen",
@@ -57,7 +61,8 @@
     "remove": "Quelle konnte nicht entfernt werden",
     "switchSkill": "Skill konnte nicht umgeschaltet werden",
     "switchSkills": "Skills konnten nicht umgeschaltet werden",
-    "setFetcher": "Abrufendes Gerät konnte nicht geändert werden"
+    "setFetcher": "Abrufendes Gerät konnte nicht geändert werden",
+    "setDeviceSkills": "Geräte-Skills konnten nicht geändert werden"
   },
   "problems": {
     "fetch": {

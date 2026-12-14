@@ -7,6 +7,10 @@
     "globalDescription": "Disponible en todos los espacios de trabajo.",
     "workspaceDescription": "Disponible solo en este espacio de trabajo."
   },
+  "deviceSkills": {
+    "label": "Usar habilidades de los dispositivos",
+    "description": "Las conversaciones también usan las habilidades de ~/.agents/skills del dispositivo donde se ejecutan."
+  },
   "sources": {
     "add": "Agregar fuente…",
     "none": "No hay fuentes",
@@ -57,7 +61,8 @@
     "remove": "No se pudo eliminar la fuente",
     "switchSkill": "No se pudo cambiar la habilidad",
     "switchSkills": "No se pudieron cambiar las habilidades",
-    "setFetcher": "No se pudo cambiar qué obtiene la fuente"
+    "setFetcher": "No se pudo cambiar qué obtiene la fuente",
+    "setDeviceSkills": "No se pudieron cambiar las habilidades de los dispositivos"
   },
   "problems": {
     "fetch": {

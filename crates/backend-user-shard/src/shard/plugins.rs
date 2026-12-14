@@ -28,8 +28,8 @@ use jush_runner_client::ResidentCallError;
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceErrorKind, JobCaller, PortError};
 use jush_plugin_interface::{
-    AskedVideo, AudioAsk, AudioVoices, CallKind, ImageAsk, MadeAudio, MediaListing, MadeImage, PortFailure,
-    PortRefusal, VideoAsk,
+    AskedVideo, AudioAsk, AudioVoices, CallKind, ImageAsk, MadeAudio, MediaListing, MadeImage, PluginId,
+    PortFailure, PortRefusal, VideoAsk,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{B64Bytes, BlobRef, MediaKind, Timestamp};
@@ -40,6 +40,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::Shard;
+use crate::conversation::project_files::Searched;
 use crate::services::Services;
 
 /// The most bytes of a package call's JSON answer.
@@ -144,6 +145,15 @@ impl ProductPort for ShardPort {
     fn directories_changed(&self) {
         if let Ok(shard) = self.shard() {
             (&*shard as &dyn DeviceShard).install_everywhere();
+        }
+    }
+
+    fn home_searches_changed(&self, plugin: &PluginId) {
+        if let Ok(shard) = self.shard() {
+            shard
+                .project_files()
+                .plugins
+                .forget(|(kept, searched)| kept == plugin && *searched == Searched::Home);
         }
     }
 

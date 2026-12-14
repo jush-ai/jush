@@ -137,6 +137,10 @@ pub trait ProductPort {
     /// receives in the background.
     fn directories_changed(&self);
 
+    /// What `plugin`'s home search answers changed without a file changing:
+    /// every home kept for it is searched again at its next use.
+    fn home_searches_changed(&self, plugin: &PluginId);
+
     /// The devices the conversation reaches, as its device access admits
     /// them: its primary device first, then the attached ones, then those a
     /// live subagent works on. It asks no device.
@@ -1082,6 +1086,7 @@ impl UserPlugins {
             turn: asked.turn,
             seen: asked.seen,
             project: asked.project,
+            home: asked.home,
         };
         let reply = self
             .0
@@ -1103,6 +1108,26 @@ impl UserPlugins {
         Ok(registered.factory.manifest().project_search && self.enabled().await?[index])
     }
 
+    /// Whether `plugin` declares a home search, the user has it on, and the
+    /// value its manifest names turns the search on for the user.
+    pub async fn searches_homes(&self, plugin: &PluginId) -> Result<bool, StoreError> {
+        let Some((index, registered)) = self.0.registry.plugin(plugin.as_str()) else {
+            return Ok(false);
+        };
+        let Some(key) = &registered.factory.manifest().home_search else {
+            return Ok(false);
+        };
+        if !self.enabled().await?[index] {
+            return Ok(false);
+        }
+        let switch = self
+            .0
+            .store
+            .value(self.0.user.clone(), registered.id().as_str().to_owned(), key.clone())
+            .await?;
+        Ok(switch.is_some_and(|stored| stored.document == Value::Bool(true)))
+    }
+
     /// Asks `plugin`, which declares a project search, to search
     /// `directory`, the conversation's project directory on the primary device
     /// of `device`, which its reads are bound to: what it found and what
@@ -1116,6 +1141,46 @@ impl UserPlugins {
         paths: jush_device_paths::DevicePaths,
         cancel: CancellationToken,
     ) -> Result<Option<(Value, Vec<WatchSubject>)>, PluginError> {
+        let request = Request::ProjectSearch {
+            user: self.0.user.clone(),
+            conversation: conversation.clone(),
+            directory,
+            paths,
+        };
+        self.search(plugin, conversation, device, request, cancel).await
+    }
+
+    /// Asks `plugin`, which declares a home search, to search `directory`,
+    /// the home of `device`, the conversation's primary device, as
+    /// [`Self::project_search`] asks of a project's directory.
+    pub async fn home_search(
+        &self,
+        plugin: &PluginId,
+        conversation: &ConversationId,
+        device: &DeviceId,
+        directory: String,
+        paths: jush_device_paths::DevicePaths,
+        cancel: CancellationToken,
+    ) -> Result<Option<(Value, Vec<WatchSubject>)>, PluginError> {
+        let request = Request::HomeSearch {
+            user: self.0.user.clone(),
+            conversation: conversation.clone(),
+            directory,
+            paths,
+        };
+        self.search(plugin, conversation, device, request, cancel).await
+    }
+
+    /// Sends `plugin` the search `request` on `device`; none while the user
+    /// has it off.
+    async fn search(
+        &self,
+        plugin: &PluginId,
+        conversation: &ConversationId,
+        device: &DeviceId,
+        request: Request,
+        cancel: CancellationToken,
+    ) -> Result<Option<(Value, Vec<WatchSubject>)>, PluginError> {
         let Some((index, _)) = self.0.registry.plugin(plugin.as_str()) else {
             return Ok(None);
         };
@@ -1123,20 +1188,14 @@ impl UserPlugins {
         if !enabled[index] {
             return Ok(None);
         }
-        let request = Request::ProjectSearch {
-            user: self.0.user.clone(),
-            conversation: conversation.clone(),
-            directory,
-            paths,
-        };
         let reply = self
             .0
             .request_on(index, request, Some(conversation.clone()), Some(device.clone()), None, cancel)
             .await?;
         match reply {
-            Reply::Project { found, watch } => Ok(Some((found, watch))),
+            Reply::Search { found, watch } => Ok(Some((found, watch))),
             reply => Err(PluginError::failed(format!(
-                "the plugin answered a project search with {reply:?}"
+                "the plugin answered a search with {reply:?}"
             ))),
         }
     }
@@ -1693,6 +1752,9 @@ pub struct ContextAsk {
     /// What the plugin's project search last found, for a plugin that
     /// declares one.
     pub project: Option<Value>,
+    /// What the plugin's home search last found, for a plugin that declares
+    /// one.
+    pub home: Option<Value>,
 }
 
 /// One request's port: the call's rpc port for a command, the user's
@@ -1818,6 +1880,10 @@ impl RequestPort {
             PortMessage::SetDirectories { directories } => PortAnswer::Directories {
                 paths: shared.set_directories(self.plugin, directories).await?,
             },
+            PortMessage::HomeSearchesChanged => {
+                product.home_searches_changed(shared.registry.plugins[self.plugin].id());
+                PortAnswer::Done
+            }
             PortMessage::ReadDeviceFiles { reads } => PortAnswer::DeviceFiles {
                 files: product
                     .read_device_files(self.conversation()?, &self.read_on, reads, &self.cancel)
