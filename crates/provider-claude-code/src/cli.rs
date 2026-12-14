@@ -212,6 +212,9 @@ pub(crate) fn args(request: &InferenceRequest, session: &str, searches: Searches
 /// - The account's directory is the configuration directory, and the process's
 ///   own directory of sessions is there.
 /// - The CLI's updater is off, since Jush alone changes its version.
+/// - The CLI is told it runs in a sandbox, which it does: otherwise it
+///   refuses to bypass its permissions as root, and under Simple Isolation
+///   every process of a machine runs as a faked root.
 /// - Its automatic compaction is off, since Jush compacts the conversation
 ///   itself.
 /// - An MCP tool-output limit of one million tokens means the CLI never cuts a
@@ -246,6 +249,7 @@ fn environment(site: &CliSite, entrypoint: Option<&str>) -> BTreeMap<String, Opt
         ("CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(), set(&site.process_dir)),
         ("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".to_owned(), set("1")),
         ("DISABLE_AUTOUPDATER".to_owned(), set("1")),
+        ("IS_SANDBOX".to_owned(), set("1")),
         ("DISABLE_AUTO_COMPACT".to_owned(), set("1")),
         ("MAX_MCP_OUTPUT_TOKENS".to_owned(), set("1000000")),
         ("CLAUDE_CODE_SILENT_TURN_REMINDER".to_owned(), set("0")),
