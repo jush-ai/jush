@@ -1,4 +1,4 @@
-import type { UserContentBlock } from '@jush-ai/protocol'
+import { MODEL_MEDIA_MAX_BYTES, type UserContentBlock } from '@jush-ai/protocol'
 import { delay } from '@jush-ai/utils'
 import type { MessageEditContent } from '@jush-ai/web-ui/agent/message-editing'
 import { clampUnit, encodeRemoteReference, type ClaimFile, type UploadedFile, type UploadFile } from '@jush-ai/web-ui/agent/message-input/attachments'
@@ -82,16 +82,17 @@ export function galleryUploads() {
         return [part]
       }
       const blob = blobs.get(part.sha256)
+      const sizeBytes = blob?.file.size ?? 0
       const record: UserContentBlock = {
         type: 'attachment',
         name: part.fileName,
         id: `a${nextAttachment++}`,
         mediaType: part.mediaType,
-        sizeBytes: blob?.file.size ?? 0,
+        sizeBytes,
         sha256: part.sha256,
         ...(part.snippet ? { snippet: part.snippet } : {}),
       }
-      return part.mediaType.startsWith('image/') && blob
+      return part.mediaType.startsWith('image/') && blob && sizeBytes <= MODEL_MEDIA_MAX_BYTES
         ? [{ type: 'image', source: { type: 'url', url: blob.url } }, record]
         : [record]
     })

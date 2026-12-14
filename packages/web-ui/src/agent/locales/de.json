@@ -349,7 +349,7 @@
     "uploading": "Wird hochgeladen {percent} % · {name}",
     "attaching": "Wird angehängt · {name}",
     "failed": "{name} wurde nicht hochgeladen. Versuche es erneut oder lösche die Datei.",
-    "refused": "{name} ist leer oder größer als {limit}.",
+    "refused": "{name} ist leer.",
     "retryOrRemove": "Wiederhole oder entferne die Anhänge, die nicht hochgeladen wurden",
     "waitForUpload": "Warte, bis die Anhänge hochgeladen sind",
     "pastedNames": "{list}: stattdessen wurde der Name eingefügt. | {list}: stattdessen wurden die Namen eingefügt.",

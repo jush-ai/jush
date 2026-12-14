@@ -303,13 +303,13 @@ pub(super) async fn offer(
         .shards
         .of(&owner)
         .call_while_closing(move |shard, _| async move {
-            shard.pipes().offers().bytes(&id, device.id.as_str())
+            shard.pipes().offers().body(&id, device.id.as_str())
         })
         .await;
     match offered {
-        Ok(Some(bytes)) => {
+        Ok(Some(body)) => {
             let from = range.map_or(0, |TypedHeader(range)| range_start(&range));
-            offer_response(bytes, from)
+            offer_response(body, from).await
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such offer").into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),

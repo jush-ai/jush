@@ -349,7 +349,7 @@
     "uploading": "Envoi {percent} % · {name}",
     "attaching": "Ajout · {name}",
     "failed": "{name} n’a pas été envoyé. Réessayez ou supprimez-le.",
-    "refused": "{name} est vide ou dépasse {limit}.",
+    "refused": "{name} est vide.",
     "retryOrRemove": "Réessayez ou retirez les pièces jointes qui n’ont pas été envoyées",
     "waitForUpload": "Attendez la fin de l’envoi des pièces jointes",
     "pastedNames": "{list} : le nom a été collé à la place. | {list} : les noms ont été collés à la place.",

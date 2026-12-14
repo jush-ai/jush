@@ -842,6 +842,7 @@ impl<'a> RequestView<'a> {
     ) -> Result<MediaBytes, String> {
         let data = match self.view.held(blob) {
             Held::Bytes(data) => data,
+            Held::TooLarge => return Err(unsent(kind, name, "too large for the model's requests")),
             Held::Missing => return Err(missing_text(kind)),
         };
         if let Some(reason) = refused.or_else(|| self.too_large(data)) {

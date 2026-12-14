@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use jush_conversation_lane_protocol::ClientContent;
-use jush_web_api_protocol::attachments::ATTACHMENT_MAX_BYTES;
+use jush_shared_types::MODEL_MEDIA_MAX_BYTES;
 
 use super::{Gone, blocking, failed, invalid};
 use crate::shard::Shard;
@@ -69,8 +69,9 @@ impl Shard {
     /// Uploads `bytes` as the page uploads a file, and names the upload as a
     /// message does.
     async fn acp_upload(&self, name: String, media_type: &str, bytes: Bytes) -> Result<ClientContent, Error> {
-        if bytes.is_empty() || bytes.len() > ATTACHMENT_MAX_BYTES {
-            return Err(invalid(format!("A file of a prompt holds 1 to {ATTACHMENT_MAX_BYTES} bytes")));
+        let max_bytes = MODEL_MEDIA_MAX_BYTES as usize;
+        if bytes.is_empty() || bytes.len() > max_bytes {
+            return Err(invalid(format!("A file of a prompt holds 1 to {max_bytes} bytes")));
         }
         let services = self.services();
         let blob = services.blobs.for_user(self.user()).put(bytes.clone()).await.map_err(failed)?;

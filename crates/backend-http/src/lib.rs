@@ -154,6 +154,8 @@ pub struct Edge {
     serving_runners: Vec<JoinHandle<()>>,
     /// The management socket's server, when the backend has the socket.
     serving_management: Option<JoinHandle<()>>,
+    /// Reaps idle chunked uploads and aborts remaining ones on shutdown.
+    reaping_uploads: JoinHandle<()>,
 }
 
 /// Opens the backend's runner socket at `path`, replacing the file a previous
@@ -320,6 +322,26 @@ impl Listening {
         }
         let serving_management = manage_socket
             .map(|socket| tokio::spawn(manage::serve(socket, state.clone(), stop.clone())));
+        let reaping_uploads = {
+            let uploads = state.uploads.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(attachments::UPLOAD_REAP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => {
+                            uploads.abort_all().await;
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            uploads.reap_idle().await;
+                        }
+                    }
+                }
+            })
+        };
         let app = router(state.clone(), closing.clone(), web_directory);
         *routes.write().unwrap_or_else(std::sync::PoisonError::into_inner) = app;
         Edge {
@@ -330,6 +352,7 @@ impl Listening {
             serving,
             serving_runners,
             serving_management,
+            reaping_uploads,
         }
     }
 
@@ -365,7 +388,8 @@ impl Edge {
         if let Some(serving) = self.serving_management {
             serving.await.map_err(io::Error::other)?;
         }
-        self.serving.await.map_err(io::Error::other)
+        self.serving.await.map_err(io::Error::other)?;
+        self.reaping_uploads.await.map_err(io::Error::other)
     }
 }
 
@@ -397,11 +421,19 @@ pub struct AppState {
     pub debug: Arc<DebugLinks>,
     /// The update before this start, which `GET /api/update` says is over.
     pub update: Arc<jush_backend_database::update::Update>,
+    /// In-flight chunked attachment uploads.
+    pub uploads: Arc<attachments::AttachmentUploads>,
 }
 
 impl FromRef<AppState> for Arc<jush_backend_database::update::Update> {
     fn from_ref(state: &AppState) -> Self {
         state.update.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<attachments::AttachmentUploads> {
+    fn from_ref(state: &AppState) -> Self {
+        state.uploads.clone()
     }
 }
 
@@ -489,6 +521,14 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route(
             "/attachments",
             post(attachments::upload).layer(DefaultBodyLimit::max(attachments::BODY_LIMIT)),
+        )
+        .route("/attachments/uploads", post(attachments::start_upload))
+        .route(
+            "/attachments/uploads/{id}",
+            put(attachments::upload_chunk)
+                .head(attachments::upload_status)
+                .delete(attachments::cancel_upload)
+                .layer(DefaultBodyLimit::max(attachments::CHUNK_BODY_LIMIT)),
         )
         .route("/blobs/{sha256}", get(blobs::blob))
         .route("/models/refresh", post(models::refresh))

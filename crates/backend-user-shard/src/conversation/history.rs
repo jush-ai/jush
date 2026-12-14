@@ -34,7 +34,7 @@ use jush_backend_database::tree::{self, Transcript};
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_backend_device_access::{DeviceShard, root_of};
 use jush_device_interface::{
-    Call, FileContents, GroupBuilder, Device as _, LeafBuilder, RpcError, RpcPort, TypedRpc, WhenExists, WriteOptions,
+    Call, GroupBuilder, Device as _, LeafBuilder, RpcError, RpcPort, TypedRpc, WhenExists, WriteOptions,
 };
 use jush_shared_types::{
     AgentMessageEvent, Block, CommandEnd, CommandId, DocumentSource, MediaSource, NodeId, ShellViewStatus, Timestamp,
@@ -1381,12 +1381,16 @@ async fn save<A>(
     };
     let invocation = &call.invocation;
     let devices: &dyn DeviceShard = shard;
-    let bytes = devices
-        .blobs()
-        .get(blob)
+    let blobs = devices.blobs();
+    let size = blobs
+        .head_size(blob)
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("the file's bytes are no longer stored"))?;
+    let stream = jush_backend_device_access::attachment_commands::blob_offer_stream(
+        blobs,
+        blob.clone(),
+    );
     let conversation = conversation_of(invocation)?;
     let device = DeviceId::try_from(invocation.device.as_str())
         .map_err(|_| failed(format!("{}: names no device", invocation.device)))?;
@@ -1415,8 +1419,7 @@ async fn save<A>(
             }
             let written = admitted
                 .device
-                .fs()
-                .write_file(&path, FileContents::Bytes(bytes), options)
+                .download_stream(&path, size, stream, blob.as_str().to_owned(), options)
                 .await
                 .map_err(|error| error.message)?;
             Ok(identity.paths.join(&scratch, &written))

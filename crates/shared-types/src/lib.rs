@@ -121,9 +121,9 @@ pub use comment::{
 pub use cost::{Cost, Currency};
 pub use catalog::{CatalogRecord, ModelCost, ProviderModel, ProviderModelList, ServiceTier, UnavailableSetting};
 pub use content::{
-    Attachment, BlobRef, DocumentSource, GoneCause, MediaSource, PixelSize, ToolMediaSource,
-    ToolResultContentBlock, UserContentBlock, attachment_tag, char_offset, is_blank, push_escaped, thousands, trim,
-    xml_escaped,
+    Attachment, BlobHasher, BlobRef, DocumentSource, GoneCause, MODEL_MEDIA_MAX_BYTES, MediaSource,
+    PixelSize, ToolMediaSource, ToolResultContentBlock, UserContentBlock, attachment_tag,
+    char_offset, is_blank, push_escaped, thousands, trim, xml_escaped,
 };
 pub use failure::{
     ContinueWith, FailureSource, OfflineDevice, ProviderErrorDiagnostics, ProviderFailureFacts, SignedOutAccount,

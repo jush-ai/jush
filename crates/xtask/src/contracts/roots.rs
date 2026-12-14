@@ -266,6 +266,7 @@ pub fn web() -> Vec<Root> {
         receives::<shares::SharedTranscriptPage>(),
         receives::<attachments::AttachmentAnswer>(),
         receives::<attachments::AttachmentCheckAnswer>(),
+        receives::<attachments::AttachmentUploadAnswer>(),
         receives::<attachments::ConversationAttachment>(),
         receives::<files::Directory>(),
         receives::<files::DeviceDrives>(),

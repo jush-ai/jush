@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use jush_backend_database::shares::ShareRecord;
 use jush_backend_user_shard::conversation::{named_blocks, reply_block_facts};
-use jush_backend_user_shard::conversation::shares::{ShareBlobError, ShareRefusal};
+use jush_backend_user_shard::conversation::shares::ShareRefusal;
 use jush_backend_user_shard::services::Services;
 use jush_shared_types::{BlobRef, Block, BlockId};
 use jush_backend_database::tree::{Entry, PageRead};
@@ -34,7 +34,7 @@ use jush_web_api_protocol::attachments::ConversationAttachment;
 use jush_backend_database::conversation_attachments::AttachmentNumber;
 
 use super::AppState;
-use super::blobs::blob_answer;
+use super::blobs::stream_blob_answer;
 use super::body::JsonBody;
 use jush_plugin_host::PageCallError;
 use super::conversations::owned;
@@ -364,17 +364,20 @@ pub(super) async fn blob(
     let share = found(&state.services, token).await?;
     let blob = BlobRef::try_from(name).map_err(|_| not_found())?;
     let owner = share.owner.clone();
-    let bytes = state
+    let wanted = blob.clone();
+    let shown = state
         .shards
         .of(&owner)
-        .call(move |shard, _| async move { shard.share_blob(&share, blob).await })
+        .call(move |shard, _| async move { shard.share_shows_blob(&share, wanted).await })
         .await?
-        .map_err(|error| match error {
-            ShareBlobError::Storage(error) => ApiError::conversation_unreadable(error),
-            ShareBlobError::Objects(error) => error.into(),
-        })?
-        .ok_or_else(not_found)?;
-    Ok(blob_answer(&bytes, query.as_deref(), &request))
+        .map_err(ApiError::conversation_unreadable)?;
+    if !shown {
+        return Err(not_found());
+    }
+    let blobs = state.services.blobs.for_user(&owner);
+    stream_blob_answer(&blobs, &blob, query.as_deref(), &request)
+        .await?
+        .ok_or_else(not_found)
 }
 
 /// What every answer of the public routes carries: not indexed, no referrer that would

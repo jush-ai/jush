@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { PlaceholderText } from '@jush-ai/web-ui/ui/ui-text'
 import { computed, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue'
-import { previewMediaType, type ContextUsage, type UserContentBlock } from '@jush-ai/protocol'
+import { MODEL_MEDIA_MAX_BYTES, previewMediaType, type ContextUsage, type UserContentBlock } from '@jush-ai/protocol'
 import { GLOBAL_PROFILES, OFFERED_PROFILES, useCardCost } from '../fixtures/cost'
 import SessionComposer from '@jush-ai/web-ui/agent/SessionComposer.vue'
 import { nothingToClear } from '@jush-ai/web-ui/agent/session-status'
@@ -15,6 +15,7 @@ import {
   type CopiedStoredFile,
   type PasteHost,
 } from '@jush-ai/web-ui/agent/message-input/copied-message'
+import { t } from '@jush-ai/web-ui/agent/locales/text'
 import { showToast } from '@jush-ai/web-ui/infra/toast'
 import { createId } from '@jush-ai/utils'
 import { savedParts, type SavedRow } from '@jush-ai/web-ui/agent/saved'
@@ -365,16 +366,19 @@ function sentBlocks(item: ComposerAttachment): UserContentBlock[] {
     return [{ type: 'reference', reference: encodeRemoteReference(item.device, item.path, item.device) }]
   }
   const answer = answers.get(item.id)
+  const sizeBytes = picked.get(item.id)?.size ?? 0
   const record: UserContentBlock = {
     type: 'attachment',
     name: item.name,
     id: `a${nextAttachment++}`,
     mediaType: answer?.mediaType ?? 'application/octet-stream',
-    sizeBytes: picked.get(item.id)?.size ?? 0,
+    sizeBytes,
     sha256: answer?.sha256 ?? '0'.repeat(64),
     ...(item.snippet ? { snippet: item.snippet } : {}),
   }
-  return item.src ? [{ type: 'image', source: { type: 'url', url: item.src } }, record] : [record]
+  return item.src && sizeBytes <= MODEL_MEDIA_MAX_BYTES
+    ? [{ type: 'image', source: { type: 'url', url: item.src } }, record]
+    : [record]
 }
 
 /**
@@ -741,7 +745,9 @@ const paste: PasteHost = {
 function takeFiles(files: File[]): ComposerAttachment[] {
   const taken: ComposerAttachment[] = []
   for (const file of files) {
-    if (attachmentFileError(file)) {
+    const error = attachmentFileError(file)
+    if (error) {
+      showToast({ title: t('composer.couldntAttach'), message: error, tone: 'danger' })
       continue
     }
     const item = composerAttachmentFromFile(file)

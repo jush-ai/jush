@@ -27,8 +27,9 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use object_store::ObjectStore;
+use object_store::{ClientOptions, ObjectStore};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, Checksum};
 use object_store::signer::Signer;
 use url::Url;
@@ -85,7 +86,14 @@ impl S3Config {
     /// The bucket's client, which checksums every upload with SHA-256 and
     /// creates an object only if its key is free when asked to.
     pub fn builder(&self) -> AmazonS3Builder {
+        // Use an idle read timeout (60 s) instead of object_store's default 30 s
+        // whole-request timeout so large streaming downloads do not fail while
+        // bytes are continuously moving.
+        let client_options = ClientOptions::default()
+            .with_timeout_disabled()
+            .with_read_timeout(Duration::from_secs(60));
         let builder = aws_environment()
+            .with_client_options(client_options)
             .with_bucket_name(&self.bucket)
             .with_region(&self.region)
             .with_checksum_algorithm(Checksum::SHA256);

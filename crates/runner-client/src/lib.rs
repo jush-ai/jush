@@ -50,7 +50,7 @@ pub use link::{
     END_GRACE, PING_INTERVAL, WeakLink,
 };
 pub use manifest::{ArtifactResolver, CommandCatalog, CommandSelection};
-pub use offers::{FileOffers, Offer};
+pub use offers::{FileOffers, Offer, OfferBody, OfferStream};
 #[cfg(feature = "edge")]
 pub use offers::offer_response;
 pub use output_records::{decode_output, encode_output};

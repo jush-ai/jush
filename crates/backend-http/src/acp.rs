@@ -51,7 +51,7 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use jush_backend_database::accounts::{ResolvedSession, TokenHash};
 use jush_backend_user_shard::acp::{AcpClient, AcpMessage};
-use jush_web_api_protocol::attachments::ATTACHMENT_MAX_BYTES;
+use jush_shared_types::MODEL_MEDIA_MAX_BYTES;
 use jush_web_api_protocol::error::ErrorCode;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -72,11 +72,11 @@ const CONNECTION_ID: HeaderName = HeaderName::from_static("acp-connection-id");
 /// private code that reads as HTTP's 401.
 const SESSION_ENDED: u16 = 4401;
 
-/// The most bytes of one message of the client's: a prompt that holds the
-/// largest attachment as base64, with room for its text.
+/// The most bytes of one message of the client's: a prompt that holds an
+/// inline model medium as base64, with room for its text.
 ///
-/// Bounded because a message is read whole into memory.
-const MAX_MESSAGE_BYTES: usize = ATTACHMENT_MAX_BYTES / 3 * 4 + 1024 * 1024;
+/// Bounded because a WebSocket JSON message is read whole into memory.
+const MAX_MESSAGE_BYTES: usize = MODEL_MEDIA_MAX_BYTES as usize / 3 * 4 + 1024 * 1024;
 
 /// The most bytes of a message parsed on the reader's task; a longer one, with
 /// a file in it, takes more than about a millisecond and is parsed on the

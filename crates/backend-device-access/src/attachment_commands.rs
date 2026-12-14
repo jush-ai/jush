@@ -7,8 +7,8 @@
 //!
 //! 1. The runner of the invocation's device, the conversation's primary device or
 //!    an attached one a `jush device shell` job runs on, hashes each file beside
-//!    the invocation, through the conversation's device access. It refuses one
-//!    over 25 MiB before reading a byte.
+//!    the invocation, through the conversation's device access, streaming on the
+//!    device with no file-size cap.
 //! 2. A blob the conversation owner's namespace holds already is not read
 //!    again from the device. Its first 64 KiB come from the object store, for
 //!    its media type, and the whole of an image or a video, for its size.
@@ -47,18 +47,23 @@
 //! from the message itself, and fetches a file with `download` only for a
 //! command that works on it, which never replaces a file.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use bytes::Bytes;
-use jush_agent_store::attachments::upload_media_type;
+use futures_util::TryStreamExt as _;
+use futures_util::stream::BoxStream;
+use jush_agent_store::attachments::{MODEL_MEDIA_MAX_BYTES, upload_media_type};
 use jush_agent_store::pixels::{has_pixel_size, pixel_size};
-use jush_backend_blobs::blobs::{FetchError, OPENING_BYTES};
+use jush_backend_blobs::blobs::{BlobUpload, FetchError, UserBlobs};
 use jush_backend_database::conversation_attachments::{
     self, AttachmentNumber, AttachmentRow, AttachmentSource, StoredAttachment,
 };
 use jush_backend_database::conversations::ConversationDb;
 use jush_backend_database::{StorageError, sequences};
-use jush_runner_client::collect_pipe;
+use jush_runner_client::OfferStream;
 use jush_runner_protocol::wire::FileHash;
 use jush_device_interface::{
     ByteRange, Call, GroupBuilder, Device as _, DeviceError, DeviceErrorKind, LeafBuilder, RpcError, RpcPort, TypedRpc, WhenExists, WriteOptions,
@@ -67,7 +72,6 @@ use jush_shared_types::{
     BlobRef, NodeId, PictureFailure, PixelSize, Sequence, preview_media_type,
     output::{Cell, Table},
 };
-use jush_web_api_protocol::attachments::ATTACHMENT_MAX_BYTES;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -83,7 +87,7 @@ const SUMMARY: &str = "Give the user files of this device as attachments of the 
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "Makes a device file an attachment of the conversation, or downloads one.";
 
-const UPLOAD_SUMMARY: &str = "Copy files into the conversation as attachments a1, a2, ..., each kept as it is now, whatever later becomes of the file, and print each one's number. Deliver one in your reply as <attachment id=\"a3\" /> on a line of its own, not also a link to its path: an image shows, a video and audio play, and any other file is a card the user opens. A file is at most 25 MiB. Returns no medium; jush file view shows you a file.";
+const UPLOAD_SUMMARY: &str = "Copy files into the conversation as attachments a1, a2, ..., each kept as it is now, whatever later becomes of the file, and print each one's number. Deliver one in your reply as <attachment id=\"a3\" /> on a line of its own, not also a link to its path: an image shows, a video and audio play, and any other file is a card the user opens. Returns no medium; jush file view shows you a file.";
 
 const DOWNLOAD_SUMMARY: &str = "Write attachments of the conversation, such as a file the user sent as <attachment id=\"a7\" ... />, into the current directory, or the one --dir names, under their names, and print each one's path. A file never replaces another: it takes the first free name, and the same file already there is that file.";
 
@@ -239,12 +243,13 @@ async fn fetch(
         .flatten()
         .ok_or_else(unknown)?;
     resolved("found");
-    let bytes = shard
-        .blobs()
-        .get(&row.blob)
+    let blobs = shard.blobs();
+    let size = blobs
+        .head_size(&row.blob)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("the bytes of {id} are no longer stored"))?;
+    let stream = blob_offer_stream(blobs, row.blob.clone());
     let options = WriteOptions {
         exists: WhenExists::Rename,
     };
@@ -254,7 +259,7 @@ async fn fetch(
             let paths = admitted.device.identity().paths;
             let path = paths.join(&paths.resolve(cwd, directory), &row.name);
             admitted.device
-                .download_file(&path, bytes, row.blob.as_str().to_owned(), options)
+                .download_stream(&path, size, stream, row.blob.as_str().to_owned(), options)
                 .await
         })
         .await
@@ -335,8 +340,11 @@ enum CopyError {
     /// The device has no such file.
     #[error("{0}")]
     Missing(String),
-    /// The file is over the limit of an attachment.
-    #[error("the file is {size} bytes; an attachment is at most 25 MiB ({} bytes)", ATTACHMENT_MAX_BYTES)]
+    /// The file holds zero bytes.
+    #[error("the file is empty")]
+    Empty,
+    /// The file is over the limit reported by the device.
+    #[error("the file is {size} bytes; too large to copy")]
     TooLarge { size: u64 },
     /// The file is no image, and a picture must be.
     #[error("the file is not an image ({0})")]
@@ -354,6 +362,7 @@ impl CopyError {
     fn failure(&self) -> PictureFailure {
         match self {
             Self::Missing(_) => PictureFailure::Missing,
+            Self::Empty => PictureFailure::Unreadable,
             Self::TooLarge { size } => PictureFailure::TooLarge { size: *size },
             Self::NotAnImage(media_type) => PictureFailure::NotAnImage {
                 media_type: media_type.clone(),
@@ -460,48 +469,44 @@ async fn store(
 ) -> Result<AttachmentRow, CopyError> {
     let hash = on_device(shard, conversation, device, purpose, async |admitted| {
         admitted.device
-            .hash_file_in(cwd, path, ATTACHMENT_MAX_BYTES as u64)
+            .hash_file_in(cwd, path, u64::MAX)
             .await
     })
     .await??;
     // The full path of the file the device read, as it writes it, which a file
     // card opens in the Files window in the copy's place.
-    let (sha256, full_path) = match hash {
-        // A file that grew past the limit since the device looked at its size
-        // is refused all the same.
-        FileHash::Hashed { size, sha256, path } => {
-            within_limit(size)?;
-            (sha256, path)
-        }
+    let (file_size, sha256, full_path) = match hash {
+        FileHash::Hashed { size: 0, .. } => return Err(CopyError::Empty),
+        FileHash::Hashed { size, sha256, path } => (size, sha256, path),
         FileHash::TooLarge { size } => return Err(CopyError::TooLarge { size }),
     };
     let blobs = shard.blobs();
     let held = blobs
-        .opening(&sha256)
+        .claim_opening(&sha256)
         .await
         .map_err(|error| CopyError::Unreadable(error.to_string()))?;
     let deduplicated = held.is_some();
-    // The media type comes from the file's opening, so a held blob is read
-    // only that far, and a file read whole is read only that far too: the
-    // same file gets the same record. An image's or a video's size comes from
-    // the whole file, which a held blob is then read for.
-    let (blob, opening, whole, size) = match held {
-        Some(opening) => (sha256, opening.bytes, None, opening.size),
+    // Stream the file directly from the runner pipe into the object store so
+    // memory stays bounded regardless of file size; media-type sniffing reads
+    // only the opening, and pixel dimensions are read only for media within
+    // `MODEL_MEDIA_MAX_BYTES`.
+    let (blob, opening, size) = match held {
+        Some(opening) => (sha256, opening.bytes, opening.size),
         None => {
             // A copy of the same bytes under way is waited for, not made twice.
-            let read = || async move {
-                on_device(shard, conversation, device, purpose, async |admitted| {
-                    read(&admitted.device, cwd, path).await
+            let fetched = blobs
+                .fetch_once_stream(&sha256, Some(file_size), async |upload| {
+                    on_device(shard, conversation, device, purpose, async |admitted| {
+                        stream_pipe_into(&admitted.device, cwd, path, upload).await
+                    })
+                    .await?
                 })
-                .await?
-            };
-            let bytes = blobs.fetch_once(&sha256, read).await.map_err(|error| match error {
-                FetchError::Read(error) => error,
-                error => CopyError::Unreadable(error.to_string()),
-            })?;
-            let size = u64::try_from(bytes.len()).expect("an attachment's size fits u64");
-            let opened = bytes.len().min(OPENING_BYTES as usize);
-            (sha256, bytes.slice(..opened), Some(bytes), size)
+                .await
+                .map_err(|error| match error {
+                    FetchError::Read(error) => error,
+                    error => CopyError::Unreadable(error.to_string()),
+                })?;
+            (sha256, fetched.bytes, fetched.size)
         }
     };
     let sent = preview_media_type(path).unwrap_or(UNKNOWN_MEDIA_TYPE);
@@ -509,15 +514,15 @@ async fn store(
     if purpose == Purpose::Picture && !media_type.starts_with("image/") {
         return Err(CopyError::NotAnImage(media_type));
     }
-    let whole = match whole {
-        Some(bytes) => Some(bytes),
-        None if has_pixel_size(&media_type) => blobs
+    let pixels = if has_pixel_size(&media_type) && size <= MODEL_MEDIA_MAX_BYTES {
+        blobs
             .get(&blob)
             .await
-            .map_err(|error| CopyError::Unreadable(error.to_string()))?,
-        None => None,
+            .map_err(|error| CopyError::Unreadable(error.to_string()))?
+            .and_then(|bytes| pixel_size(bytes, &media_type))
+    } else {
+        None
     };
-    let pixels = whole.and_then(|bytes| pixel_size(bytes, &media_type));
     let name = path
         .rsplit(['/', '\\'])
         .next()
@@ -642,24 +647,55 @@ pub(crate) fn commit(
     }
 }
 
-/// Refuses a file over the limit of the user's own uploads: the backend holds
-/// an attachment whole in memory while it stores it.
-fn within_limit(size: u64) -> Result<(), CopyError> {
-    if size > ATTACHMENT_MAX_BYTES as u64 {
-        return Err(CopyError::TooLarge { size });
+/// Streams `path` beside `cwd` from `device`'s pipe directly into `upload`
+/// without buffering the file in memory.
+async fn stream_pipe_into(
+    device: &jush_runner_client::RemoteDevice,
+    cwd: &str,
+    path: &str,
+    upload: &mut BlobUpload,
+) -> Result<(), CopyError> {
+    let mut opened = device.read_pipe_in(cwd, path, ByteRange::default()).await?;
+    while let Some(chunk) = opened.body.next().await {
+        let bytes = chunk.map_err(|failure| DeviceError::interrupted(failure.to_string()))?;
+        upload
+            .write(bytes)
+            .await
+            .map_err(|error| CopyError::Unreadable(error.to_string()))?;
     }
     Ok(())
 }
 
-/// The bytes of the file at `path` beside `cwd`. A file that grew past the
-/// limit since it was hashed is refused before a byte is read.
-async fn read(
-    device: &jush_runner_client::RemoteDevice,
-    cwd: &str,
-    path: &str,
-) -> Result<Bytes, CopyError> {
-    let opened = device.read_pipe_in(cwd, path, ByteRange::default()).await?;
-    // Dropping the reader stops the read.
-    within_limit(opened.stat.size)?;
-    Ok(collect_pipe(opened.body, ATTACHMENT_MAX_BYTES).await?)
+/// Creates an [`OfferStream`] that serves `blob` from `blobs` from any byte
+/// offset without buffering the file in memory.
+pub fn blob_offer_stream(blobs: UserBlobs, blob: BlobRef) -> Arc<dyn OfferStream> {
+    Arc::new(BlobOfferStream { blobs, blob })
+}
+
+/// Streams a stored blob to a runner's `GET /api/offers/{id}` from any byte
+/// offset so attachment downloads never buffer the file in memory.
+struct BlobOfferStream {
+    blobs: UserBlobs,
+    blob: BlobRef,
+}
+
+impl OfferStream for BlobOfferStream {
+    fn open(
+        &self,
+        from: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BoxStream<'static, Result<Bytes, String>>>, String>> + Send>>
+    {
+        let blobs = self.blobs.clone();
+        let blob = self.blob.clone();
+        Box::pin(async move {
+            let opened = blobs
+                .open_from(&blob, from)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(opened.map(|stream| {
+                Box::pin(stream.stream.map_err(|error| error.to_string()))
+                    as BoxStream<'static, Result<Bytes, String>>
+            }))
+        })
+    }
 }

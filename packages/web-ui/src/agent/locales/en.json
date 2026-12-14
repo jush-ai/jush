@@ -349,7 +349,7 @@
     "uploading": "Uploading {percent}% · {name}",
     "attaching": "Attaching · {name}",
     "failed": "{name} did not upload. Retry or delete it.",
-    "refused": "{name} is empty or over {limit}.",
+    "refused": "{name} is empty.",
     "retryOrRemove": "Retry or remove the attachments that did not upload",
     "waitForUpload": "Wait for attachments to finish uploading",
     "pastedNames": "{list}: pasted the name instead. | {list}: pasted the names instead.",
