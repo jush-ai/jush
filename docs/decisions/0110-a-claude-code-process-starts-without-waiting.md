@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0413
 ---
 
 # A Claude Code process starts without waiting on the network, and an idle one closes

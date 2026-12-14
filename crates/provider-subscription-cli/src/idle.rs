@@ -6,22 +6,27 @@
 //! waiting on its tool calls belongs to its action and is never idle, however
 //! long its tools run.
 //!
-//! An idle Claude Code process holds about 100 MB of the machine's memory and
-//! saves its next request about a second of starting. So every idle process
-//! takes a seat among its machine's, and closes, SIGTERM first:
+//! An idle Claude Code process holds memory of its own, from about 40 MB to
+//! about 100 MB by sandbox and session, and saves its next request about a
+//! second of starting. So every idle process takes a seat among its
+//! machine's, and closes, SIGTERM first:
 //!
 //! - after five idle minutes, whatever pages show its conversation; the next
 //!   request starts a new process, which resumes the session;
-//! - when the machine has more idle processes than a quarter of its memory
-//!   holds, the oldest first;
+//! - when the machine's runner reports less than its reserve available, a
+//!   quarter of its memory up to 1 GiB and never under a tenth, the oldest
+//!   first, one for each report, so that the next report, 10 seconds later,
+//!   says whether that was enough;
 //! - a prepared one, when its entry's active account changed, since it runs in
 //!   the previous account's directory.
 //!
 //! ```text
 //! runtime (user's shard)        IdleProcesses (the machine's, any shard)
-//!   action ends:  Kept ---seat---> [oldest ... newest]  <= memory / 4 / 128 MB
-//!   prepare:  Prepared --seat--->      | five idle minutes, or beyond the
-//!   next run takes it: seat freed      v limit: the holder closes it
+//!   action ends:  Kept ---seat---> [oldest ... newest]
+//!   prepare:  Prepared --seat--->      | five idle minutes, or a report
+//!   next run takes it: seat freed      v under the reserve available:
+//!                                        the holder closes the oldest
+//! runner's usage report, every 10 s ---> hold_memory(total, available)
 //! ```
 
 use std::cell::RefCell;
@@ -44,9 +49,22 @@ use crate::placement::{Placement, WorkLease};
 /// a kept process came within 5.5 minutes of the last.
 pub const IDLE_FOR: Duration = Duration::from_secs(5 * 60);
 
-/// The memory an idle process is counted at: an idle Claude Code process
-/// measured 100 to 110 MB of its own on Linux.
-const PROCESS_BYTES: u64 = 128 * 1024 * 1024;
+/// The most of a machine's memory its reserve holds.
+const RESERVE_MOST: u64 = 1024 * 1024 * 1024;
+
+/// The memory of a machine of `total` bytes that stays available for its own
+/// work: below it, idle processes close. A quarter of the machine's memory,
+/// at most 1 GiB, and never less than a tenth.
+///
+/// The quarter, up to 1 GiB, is room for the machine's own work, a build or a
+/// browser, to grow in the 10 seconds between two reports, which does not
+/// grow with the machine: an idle process saves a second when it is used
+/// again, while that work cannot be started again for free. The tenth is
+/// where an out-of-memory guard such as earlyoom acts, which idle processes
+/// never push a large machine toward.
+fn reserve(total: u64) -> u64 {
+    (total / 4).min(RESERVE_MOST).max(total / 10)
+}
 
 /// What an idle process is waiting as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +99,26 @@ struct State {
     seats: VecDeque<SeatRecord>,
     /// How many seats were taken, which numbers them.
     taken: u64,
-    /// The machine's physical memory in bytes; none before its runner was
-    /// reached, when no process has started there yet.
-    memory: Option<u64>,
+    /// The machine's last memory report that no close answered yet; none
+    /// before its runner's first report.
+    reading: Option<MemoryReading>,
+}
+
+/// The machine's memory as its runner reported it.
+#[derive(Debug, Clone, Copy)]
+struct MemoryReading {
+    total: u64,
+    available: u64,
+}
+
+impl MemoryReading {
+    fn reserve(self) -> u64 {
+        reserve(self.total)
+    }
+
+    fn short(self) -> bool {
+        self.available < self.reserve()
+    }
 }
 
 struct SeatRecord {
@@ -98,26 +133,27 @@ struct SeatRecord {
 }
 
 impl State {
-    /// Tells the oldest seats beyond what the machine's memory holds to close.
+    /// Tells the oldest seat to close when the last report showed the machine
+    /// short of memory. The close answers the report: the next one says
+    /// whether it was enough.
     fn trim(&mut self) {
-        let Some(memory) = self.memory else {
+        let Some(reading) = self.reading.filter(|reading| reading.short()) else {
             return;
         };
-        let most = usize::try_from(memory / 4 / PROCESS_BYTES).unwrap_or(usize::MAX);
-        while self.seats.len() > most {
-            let Some(oldest) = self.seats.pop_front() else {
-                break;
-            };
-            oldest.close.cancel();
-            tracing::info!(
-                event = "subscription_cli_process.idle_closed",
-                provider = oldest.entry,
-                process = oldest.idle.as_str(),
-                reason = "memory",
-                limit = most,
-                "an idle CLI process was closed for a newer one: the machine's memory holds no more"
-            );
-        }
+        let Some(oldest) = self.seats.pop_front() else {
+            return;
+        };
+        self.reading = None;
+        oldest.close.cancel();
+        tracing::info!(
+            event = "subscription_cli_process.idle_closed",
+            provider = oldest.entry,
+            process = oldest.idle.as_str(),
+            reason = "memory",
+            available_bytes = reading.available,
+            reserve_bytes = reading.reserve(),
+            "an idle CLI process was closed: the machine has less than its reserve of memory available"
+        );
     }
 }
 
@@ -127,17 +163,18 @@ impl IdleProcesses {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the machine's physical memory, `bytes`, as its runner reported it,
-    /// and closes the oldest idle processes beyond what it holds.
-    pub fn hold_memory(&self, bytes: u64) {
+    /// Takes the machine's memory as its runner reported it now, `total`
+    /// bytes of which `available` are available, and closes the oldest idle
+    /// process when less than its reserve is.
+    pub fn hold_memory(&self, total: u64, available: u64) {
         let mut state = self.state();
-        state.memory = Some(bytes);
+        state.reading = Some(MemoryReading { total, available });
         state.trim();
     }
 
     /// A seat for a process of `entry`'s runtime in the directory of
-    /// `account`, idle from now; the oldest beyond the machine's memory is told
-    /// to close.
+    /// `account`, idle from now; the oldest is told to close when the machine's
+    /// last report showed it short of memory and no close answered it yet.
     pub fn seat(self: &Arc<Self>, entry: &str, account: Option<&str>, idle: Idle) -> Seat {
         let close = CancellationToken::new();
         let mut state = self.state();
