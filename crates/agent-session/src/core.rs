@@ -3468,7 +3468,7 @@ impl SessionCore {
     pub(super) fn context_estimate(&self, system_prompt: &str) -> Result<u64, Vec<BlobRef>> {
         let start = self.transcript.replay_start();
         let replayed = self.replayed();
-        let anchor = context_anchor(replayed, &self.model.model);
+        let anchor = context_anchor(replayed);
         let weighed = ModelView::of(start + anchor.from, &replayed[anchor.from..], &self.media)?;
         Ok(anchor_tokens(&anchor, system_prompt, &self.tools)
             + blocks_tokens(&weighed.blocks, &self.request_view(&weighed)))

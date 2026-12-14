@@ -448,6 +448,13 @@ impl ProviderRuntime for MeteredRuntime {
         })
     }
 
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        Box::new(Self {
+            inner: self.inner.for_compaction(),
+            ledger: self.ledger.clone(),
+        })
+    }
+
     fn close(&mut self) -> LocalBoxFuture<'_, ()> {
         self.inner.close()
     }

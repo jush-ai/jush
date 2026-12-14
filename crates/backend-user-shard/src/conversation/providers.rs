@@ -1156,6 +1156,25 @@ impl ProviderRuntime for ConversationRuntime {
         })
     }
 
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        // A compaction copy extends the parent session's prefix while the
+        // parent is idle, so it borrows the current runtime's transport state.
+        // The account itself comes from `request.account` during `admit`.
+        Box::new(Self {
+            scope: self.scope.clone(),
+            selection: self.selection.clone(),
+            wire: self.wire,
+            current: self.current.as_ref().map(|current| Current {
+                provider: current.provider.clone(),
+                model: current.model.clone(),
+                runtime: current.runtime.for_compaction(),
+            }),
+            prepares_ahead: self.prepares_ahead,
+            account: None,
+            running: None,
+        })
+    }
+
     /// The session's action ended: the agent keeps its account, but no
     /// longer counts as running on it, and its runtime lets go of what it
     /// held for the action.

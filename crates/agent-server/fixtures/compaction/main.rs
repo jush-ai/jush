@@ -289,8 +289,8 @@ struct Request {
 type Requests = Rc<RefCell<Vec<Request>>>;
 
 /// A DeepSeek runtime that records each request with its answer and usage.
-/// Its fresh runtimes, which the session copy that writes a summary uses,
-/// record into the same list.
+/// Its `fresh` and `for_compaction` runtimes, which the session copy that
+/// writes a summary uses, record into the same list.
 struct Recorded {
     inner: Box<dyn ProviderRuntime>,
     requests: Requests,
@@ -323,6 +323,13 @@ impl ProviderRuntime for Recorded {
     fn fresh(&self) -> Box<dyn ProviderRuntime> {
         Box::new(Self {
             inner: self.inner.fresh(),
+            requests: self.requests.clone(),
+        })
+    }
+
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        Box::new(Self {
+            inner: self.inner.for_compaction(),
             requests: self.requests.clone(),
         })
     }

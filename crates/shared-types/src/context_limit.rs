@@ -7,9 +7,8 @@
 //!
 //! A limit replaces the model's window wherever Jush uses the window for
 //! itself, the compaction thresholds and the usage indicator. It changes
-//! nothing a vendor receives or enforces: the request limits and the check that
-//! a reported usage can belong to one request still follow the model's own
-//! window.
+//! nothing a vendor receives or enforces: the request limits still follow the
+//! model's own window.
 
 use std::str::FromStr;
 

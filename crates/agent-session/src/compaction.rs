@@ -168,38 +168,57 @@ impl CompactionConfig {
         Some(token_threshold(window, model.output_limit))
     }
 
-    /// The trigger of a pass when one response's usage reached the threshold of
-    /// `model`, whose window in use is `window`; none when it did not.
+    /// Checks one response's usage against the active compaction threshold of
+    /// `model`, whose window in use is `window`.
     ///
-    /// An input above the model's own window cannot be one call's, so it
-    /// reaches nothing and is logged with its provider: a provider that
-    /// misreports is found rather than compacting every turn.
-    pub(crate) fn reached(
+    /// An input above the model's declared context window is logged as a
+    /// warning so anomalous vendor counts remain visible, and still triggers
+    /// compaction: vendor backends can accept prompts past their catalog's
+    /// default window, and skipping compaction would let context grow
+    /// unboundedly.
+    pub(crate) fn check(
         &self,
         window: Option<u64>,
         model: &ModelSelection,
         usage: &TokenUsage,
-    ) -> Option<Trigger> {
-        let input = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+    ) -> ThresholdCheck {
+        let input = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_tokens)
+            .saturating_add(usage.cache_write_tokens);
         let model_window = u64::from(model.model.context_window);
         if model_window > 0 && input > model_window {
-            tracing::error!(
-                event = "compaction.skipped",
-                reason = "input_over_window",
+            tracing::warn!(
+                event = "compaction.input_over_window",
                 provider = %model.provider_id,
                 model = %model.model.id,
                 input_tokens = usage.input_tokens,
                 cache_read_tokens = usage.cache_read_tokens,
                 cache_write_tokens = usage.cache_write_tokens,
                 context_window = model_window,
-                "a response reported more input than its model's context window; it triggers no compaction"
+                "a response reported more input than its model's context window; compaction still runs"
             );
-            return None;
         }
-        let tokens = input + usage.output_tokens;
-        let threshold = self.threshold(window, &model.model)?;
-        (tokens >= threshold).then_some(Trigger::Usage { tokens, threshold })
+        let Some(threshold) = self.threshold(window, &model.model) else {
+            return ThresholdCheck::None;
+        };
+        let tokens = input.saturating_add(usage.output_tokens);
+        if tokens >= threshold {
+            ThresholdCheck::Reached(Trigger::Usage { tokens, threshold })
+        } else {
+            ThresholdCheck::Under
+        }
     }
+}
+
+/// What one response's usage said about the active compaction threshold.
+pub(crate) enum ThresholdCheck {
+    /// No active threshold was checked, or a final answer ended over it.
+    None,
+    /// Usage fell below the active threshold.
+    Under,
+    /// Usage reached or exceeded the active threshold.
+    Reached(Trigger),
 }
 
 /// What started a compaction pass, with the numbers it compared: a pass
@@ -966,8 +985,10 @@ async fn ask_copy(
 ///
 /// - the session's id, which its requests carry so that the vendor keeps them
 ///   with the session's;
-/// - the session's model, retry policy, system prompt and tools;
-/// - a fresh runtime of the same provider;
+/// - the session's model (with persistent reasoning clamped), retry policy,
+///   system prompt and tools;
+/// - a compaction runtime of the same provider (`for_compaction`), which
+///   borrows transport cache state where the provider supports it;
 /// - the bytes the session holds for the history's media.
 ///
 /// It sends one request and runs no tool, never compacts, saves nowhere, and
@@ -980,12 +1001,17 @@ async fn ask_copy(
 fn session_copy(s: &Rc<SessionShared>, history: Vec<Block>, media: HeldMedia) -> AgentSession {
     let parts = s.read(|core| CoreParts {
         id: core.id.clone(),
-        model: core.model.clone(),
+        // A summary request is a single non-tool checkpoint, never an uncapped
+        // persistent turn. Clamp `persistent` to `low` (else the lowest
+        // non-persistent effort) while leaving fixed non-persistent efforts
+        // untouched; providers with in-band reasoning updates keep the
+        // window's baseline effort and switch via `configuration_update`.
+        model: core.model.clone().without_persistent_low(),
         provider: core
             .provider
             .held()
             .expect("the provider runtime is in its slot between runs")
-            .fresh(),
+            .for_compaction(),
         transcript: TranscriptLog::new(history, s.ids.clone(), core.clock()),
         media,
         tools: core.tools.clone(),

@@ -24,9 +24,12 @@ use jush_agent_store::{
 use jush_agent_transcript::{
     COMPACTION_NOTE, RequestView, estimate::block_tokens, testing::RESUME_TEXT,
 };
-use jush_provider_common::{PromptCache, ProviderFailure, RequestLimits, testing::TokioClock};
+use jush_provider_common::{
+    PromptCache, ProviderFailure, RequestLimits, RequestPurpose, testing::TokioClock,
+};
 use jush_shared_types::{
-    BlockId, EditCopies, EditKind, EditSegment, EditedFile, Entry, MediaSource, PathChange, QueuedMessage, TokenUsage,
+    BlockId, EditCopies, EditKind, EditSegment, EditedFile, Entry, MediaSource, ModelWire,
+    PathChange, QueuedMessage, ThinkingCapability, ThinkingConfig, TokenUsage,
 };
 
 use super::*;
@@ -1024,6 +1027,364 @@ async fn a_turn_whose_usage_keeps_reaching_the_threshold_compacts_at_most_three_
     assert_eq!(provider.remaining(), 0);
 }
 
+#[tokio::test(flavor = "local")]
+async fn a_long_turn_that_drops_below_the_threshold_after_each_pass_compacts_more_than_three_times()
+{
+    // A productive long turn reaches the 500-token threshold four times, with
+    // each pass bringing the next response back below the threshold (200).
+    // Because the cap counts consecutive over-threshold passes, all four
+    // compactions run in one turn.
+    let round = |call: &str, tokens: u64| {
+        Turn::Events(vec![
+            event::tool_call(call, "work", json!({})),
+            event::response(tokens, 0),
+        ])
+    };
+    let provider = ScriptedRuntime::new([
+        answer(&"f".repeat(1_600)),
+        round("c1", 900),
+        answer("summary one"),
+        round("c2", 200),
+        round("c3", 900),
+        answer("summary two"),
+        round("c4", 200),
+        round("c5", 900),
+        answer("summary three"),
+        round("c6", 200),
+        round("c7", 900),
+        answer("summary four"),
+        Turn::Events(vec![event::text("done"), event::response(200, 0)]),
+    ]);
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output(&"w".repeat(800))) }));
+    let session = small_session(&provider, vec![work], &store).await;
+    session.send(text("start"), turn("t1")).unwrap().await.unwrap();
+
+    session
+        .send(text("go on"), turn("t2"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let blocks = session.history().await.unwrap().blocks;
+    let count = |kind: &str| kinds(&blocks).iter().filter(|each| *each == kind).count();
+    assert_eq!(count("compaction_boundary"), 4);
+    assert_eq!(count("resume"), 4);
+    assert_eq!(provider.remaining(), 0);
+}
+
+#[tokio::test(flavor = "local")]
+async fn responses_without_usage_do_not_reset_the_consecutive_compaction_cap() {
+    let round = |call: &str, tokens: u64| {
+        Turn::Events(vec![
+            event::tool_call(call, "work", json!({})),
+            event::response(tokens, 0),
+        ])
+    };
+    let no_usage_round = |call: &str| {
+        Turn::Events(vec![
+            event::tool_call(call, "work", json!({})),
+            ProviderEvent::Response(None),
+        ])
+    };
+    let provider = ScriptedRuntime::new([
+        answer(&"f".repeat(1_600)),
+        round("c1", 900),
+        answer("summary one"),
+        round("c2", 900),
+        answer("summary two"),
+        round("c3", 900),
+        answer("summary three"),
+        no_usage_round("c4"),
+        round("c5", 900),
+        Turn::Events(vec![event::text("done"), event::response(900, 0)]),
+    ]);
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output(&"w".repeat(800))) }));
+    let session = small_session(&provider, vec![work], &store).await;
+    session.send(text("start"), turn("t1")).unwrap().await.unwrap();
+
+    session
+        .send(text("go on"), turn("t2"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let blocks = session.history().await.unwrap().blocks;
+    let count = |kind: &str| kinds(&blocks).iter().filter(|each| *each == kind).count();
+    assert_eq!(count("compaction_boundary"), 3);
+    assert_eq!(count("resume"), 3);
+    assert_eq!(provider.remaining(), 0);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_turn_whose_compactions_free_no_tokens_stops_at_three_consecutive_passes() {
+    // Each pass produces a summary larger than the 500-token pre-pass estimate
+    // (`no_gain`), so no `resume` block is appended. Those passes still count
+    // toward the three-pass consecutive limit.
+    let round = |call: &str| {
+        Turn::Events(vec![
+            event::tool_call(call, "work", json!({})),
+            event::response(500, 0),
+        ])
+    };
+    let bloated_summary = || answer(&"s".repeat(2_400));
+    let provider = ScriptedRuntime::new([
+        answer("ready"),
+        round("c1"),
+        bloated_summary(),
+        round("c2"),
+        bloated_summary(),
+        round("c3"),
+        bloated_summary(),
+        round("c4"),
+        Turn::Events(vec![event::text("done"), event::response(500, 0)]),
+    ]);
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output("ok")) }));
+    let session = small_session(&provider, vec![work], &store).await;
+    session.send(text("start"), turn("t1")).unwrap().await.unwrap();
+
+    session
+        .send(text("go on"), turn("t2"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let blocks = session.history().await.unwrap().blocks;
+    let count = |kind: &str| kinds(&blocks).iter().filter(|each| *each == kind).count();
+    assert_eq!(count("compaction_boundary"), 3);
+    assert_eq!(count("resume"), 0);
+    assert_eq!(provider.remaining(), 0);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_compaction_copy_uses_compaction_runtime_keeps_affinity_and_clamps_persistent_effort_to_low()
+{
+    let mut model = small_model();
+    model.model.thinking = vec![ThinkingCapability::Effort {
+        efforts: vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "persistent".to_owned(),
+        ],
+        summaries: Vec::new(),
+        default_summary: None,
+    }];
+    model.thinking = Some(ThinkingConfig::Effort {
+        effort: "persistent".to_owned(),
+        summary: None,
+    });
+
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![
+            event::tool_call("c1", "work", json!({})),
+            event::response(900, 0),
+        ]),
+        answer("compact summary"),
+        Turn::Events(vec![event::text("done"), event::response(200, 0)]),
+    ])
+    .with_model_wire(ModelWire {
+        reasoning_effort_updates: true,
+        ..ModelWire::default()
+    });
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output(&"w".repeat(800))) }));
+    let mut runtime = test_runtime(vec![work]);
+    runtime.affinity = Some("shared-cache-key".to_owned());
+    let session = start_on(&provider, runtime, &store, SessionConfig::default()).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model),
+            runtime: None,
+        })
+        .unwrap();
+
+    session
+        .send(text("run the long task"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    assert_eq!(provider.remaining(), 0);
+    assert_eq!(provider.compaction_clones(), 1);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+
+    let persistent = Some(ThinkingConfig::Effort {
+        effort: "persistent".to_owned(),
+        summary: None,
+    });
+    let low = Some(ThinkingConfig::Effort {
+        effort: "low".to_owned(),
+        summary: None,
+    });
+
+    // Request 0: parent turn starts on persistent with no baseline yet.
+    assert_eq!(requests[0].purpose, RequestPurpose::Turn);
+    assert_eq!(requests[0].affinity.as_deref(), Some("shared-cache-key"));
+    assert_eq!(requests[0].thinking, persistent);
+    assert_eq!(requests[0].baseline_thinking, None);
+
+    // Request 1: compaction copy borrows transport via `for_compaction`, keeps
+    // `turn_id` and `affinity`, pins top-level `baseline_thinking` to
+    // persistent so `meta_json` stays identical, and clamps effort to `low`
+    // via an in-band `ReasoningUpdate`.
+    assert_eq!(requests[1].purpose, RequestPurpose::Compaction);
+    assert_eq!(requests[1].turn_id, requests[0].turn_id);
+    assert_eq!(requests[1].affinity.as_deref(), Some("shared-cache-key"));
+    assert_eq!(requests[1].thinking, low);
+    assert_eq!(requests[1].baseline_thinking, persistent);
+    assert_eq!(
+        requests[1].items.last(),
+        Some(&InferenceItem::ReasoningUpdate {
+            effort: "low".to_owned(),
+        })
+    );
+
+    // Request 2: parent session stays on persistent; its kept tool round after
+    // the boundary pins baseline_thinking to persistent with no reasoning
+    // update appended.
+    assert_eq!(requests[2].purpose, RequestPurpose::Turn);
+    assert_eq!(requests[2].turn_id, requests[0].turn_id);
+    assert_eq!(requests[2].affinity.as_deref(), Some("shared-cache-key"));
+    assert_eq!(requests[2].thinking, persistent);
+    assert_eq!(requests[2].baseline_thinking, persistent);
+    assert!(
+        !requests[2]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::ReasoningUpdate { .. }))
+    );
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_compaction_copy_falls_back_to_lowest_effort_without_low_and_leaves_fixed_efforts_alone()
+{
+    // Without `low` in the catalog, clamping `persistent` falls back to the
+    // lowest listed non-persistent effort (`minimal`), not `xhigh`.
+    let mut model = small_model();
+    model.model.thinking = vec![ThinkingCapability::Effort {
+        efforts: vec![
+            "minimal".to_owned(),
+            "medium".to_owned(),
+            "xhigh".to_owned(),
+            "persistent".to_owned(),
+        ],
+        summaries: Vec::new(),
+        default_summary: None,
+    }];
+    model.thinking = Some(ThinkingConfig::Effort {
+        effort: "persistent".to_owned(),
+        summary: None,
+    });
+
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![
+            event::tool_call("c1", "work", json!({})),
+            event::response(900, 0),
+        ]),
+        answer("compact summary"),
+        Turn::Events(vec![event::text("done"), event::response(200, 0)]),
+    ])
+    .with_model_wire(ModelWire {
+        reasoning_effort_updates: true,
+        ..ModelWire::default()
+    });
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output(&"w".repeat(800))) }));
+    let session = start(&provider, vec![work], &store, SessionConfig::default()).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model),
+            runtime: None,
+        })
+        .unwrap();
+
+    session
+        .send(text("run without low"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests[1].purpose, RequestPurpose::Compaction);
+    assert_eq!(
+        requests[1].thinking,
+        Some(ThinkingConfig::Effort {
+            effort: "minimal".to_owned(),
+            summary: None,
+        })
+    );
+    assert_eq!(
+        requests[1].items.last(),
+        Some(&InferenceItem::ReasoningUpdate {
+            effort: "minimal".to_owned(),
+        })
+    );
+
+    // Non-persistent fixed efforts are left untouched on compaction copies.
+    let mut fixed_model = small_model();
+    fixed_model.model.thinking = vec![ThinkingCapability::Effort {
+        efforts: vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "persistent".to_owned(),
+        ],
+        summaries: Vec::new(),
+        default_summary: None,
+    }];
+    let high = Some(ThinkingConfig::Effort {
+        effort: "high".to_owned(),
+        summary: None,
+    });
+    fixed_model.thinking = high.clone();
+
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![
+            event::tool_call("c1", "work", json!({})),
+            event::response(900, 0),
+        ]),
+        answer("compact summary"),
+        Turn::Events(vec![event::text("done"), event::response(200, 0)]),
+    ])
+    .with_model_wire(ModelWire {
+        reasoning_effort_updates: true,
+        ..ModelWire::default()
+    });
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output(&"w".repeat(800))) }));
+    let session = start(&provider, vec![work], &store, SessionConfig::default()).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(fixed_model),
+            runtime: None,
+        })
+        .unwrap();
+
+    session
+        .send(text("run the fixed-effort task"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests[1].purpose, RequestPurpose::Compaction);
+    assert_eq!(requests[1].thinking, high);
+    assert_eq!(requests[1].baseline_thinking, high);
+    assert!(
+        !requests[1]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::ReasoningUpdate { .. }))
+    );
+}
+
 // One session and four scripted requests: a few milliseconds.
 #[tokio::test(flavor = "local")]
 async fn a_final_answer_over_the_threshold_ends_its_turn_and_the_next_send_compacts_first() {
@@ -1993,23 +2354,25 @@ async fn a_response_without_usage_compacts_nothing_and_leaves_the_estimate_on_th
     assert_eq!(provider.remaining(), 0);
 }
 
-// One turn of two scripted requests: a few milliseconds.
+// One turn of three scripted requests: a few milliseconds.
 #[tokio::test(flavor = "local")]
-async fn a_response_that_reports_more_input_than_the_models_window_compacts_nothing() {
-    // 1,100 tokens of input cannot be one request's in a window of 1,000,
-    // as when a provider sums the calls of its run: the round goes on
-    // without a pass, where its usage would otherwise be over the threshold
-    // of 500.
+async fn a_response_that_reports_more_input_than_the_models_window_triggers_compaction() {
+    // A vendor backend may accept prompts past the catalog's declared window
+    // (1,100 input tokens on a 1,000-token window): the response still crosses
+    // the 500-token threshold and triggers compaction rather than letting the
+    // conversation grow unchecked.
+    let over_window = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 1,
+        cache_read_tokens: 600,
+        cache_write_tokens: 400,
+    };
     let provider = ScriptedRuntime::new([
         Turn::Events(vec![
             event::tool_call("call-1", "count", json!({})),
-            ProviderEvent::Response(Some(TokenUsage {
-                input_tokens: 100,
-                output_tokens: 1,
-                cache_read_tokens: 600,
-                cache_write_tokens: 400,
-            })),
+            ProviderEvent::Response(Some(over_window)),
         ]),
+        answer("summary"),
         answer("continued"),
     ]);
     let store = MemoryTreeStore::new();
@@ -2024,10 +2387,62 @@ async fn a_response_that_reports_more_input_than_the_models_window_compacts_noth
 
     assert_eq!(runs.get(), 1);
     assert_eq!(provider.remaining(), 0);
+    let blocks = session.history().await.unwrap().blocks;
     assert_eq!(
-        kinds(&session.history().await.unwrap().blocks),
-        ["user", "tool_call:completed", "response", "text", "response"]
+        kinds(&blocks),
+        [
+            "user",
+            "compaction_boundary",
+            "tool_call:completed",
+            "response",
+            "compaction_marker",
+            "resume",
+            "text",
+            "response",
+        ]
     );
+}
+
+// Two turns of three scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn a_final_answer_over_the_models_window_anchors_usage_and_preflight_compacts() {
+    let over_window = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 1,
+        cache_read_tokens: 600,
+        cache_write_tokens: 400,
+    };
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![
+            event::text("big answer"),
+            ProviderEvent::Response(Some(over_window)),
+        ]),
+        answer("preflight summary"),
+        answer("next answer"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session(&provider, Vec::new(), &store).await;
+
+    session
+        .send(text("start"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let usage = session.context_usage().await.unwrap();
+    assert_eq!(usage.tokens, 1_101);
+    assert_eq!(usage.window, Some(1_000));
+    assert_eq!(usage.compact_from, Some(500));
+
+    session
+        .send(text("follow up"), turn("t2"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    assert_eq!(provider.remaining(), 0);
+    let blocks = session.history().await.unwrap().blocks;
+    assert!(kinds(&blocks).iter().any(|kind| kind == "compaction_boundary"));
 }
 
 #[tokio::test(flavor = "local")]
