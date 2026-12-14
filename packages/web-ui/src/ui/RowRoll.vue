@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { beginRowHeightMotion } from '../composables/row-motion'
 import { CHROME_ROLL_EASING, CHROME_ROLL_MS } from './chrome-roll'
 
 /**
@@ -28,11 +29,14 @@ const rolling = ref(false)
 /** The copy of the old face moving out, and the animations under way. */
 let outgoing: HTMLElement | null = null
 let animations: Animation[] = []
+let endHeightMotion: (() => void) | null = null
 /** Counts the changes of face, so only the latest one rolls when two come before a render. */
 let changes = 0
 
 function finish(): void {
   // A roll cancelled by the next one or by unmounting ends here too.
+  endHeightMotion?.()
+  endHeightMotion = null
   for (const animation of animations) {
     animation.cancel()
   }
@@ -79,6 +83,7 @@ watch(() => props.faceKey, (next, previous) => {
     // its face rising into it.
     const shorter = current.offsetHeight
     if (shorter < height) {
+      endHeightMotion = beginRowHeightMotion(host)
       animations.push(host.animate([{ height: `${height}px` }, { height: `${shorter}px` }], timing))
     }
     // A cancelled roll rejects `finished`; the roll that cancelled it cleans up.

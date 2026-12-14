@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { nextTick, ref, useTemplateRef, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { beginRowHeightMotion } from '../composables/row-motion'
 import { FOLD_MS } from './fold'
+import { prefersReducedMotion } from './stream-reveal'
 
 /**
  * A panel that opens and closes by height. The content mounts when the panel
@@ -21,17 +23,56 @@ const opened = ref(props.open)
  */
 const expanded = ref(props.open)
 const root = useTemplateRef<HTMLElement>('root')
+
+let endMotion: (() => void) | null = null
+let motionTimer: ReturnType<typeof setTimeout> | null = null
+
+function stopMotion(): void {
+  if (motionTimer !== null) {
+    clearTimeout(motionTimer)
+    motionTimer = null
+  }
+  endMotion?.()
+  endMotion = null
+}
+
+function startMotion(): void {
+  stopMotion()
+  if (prefersReducedMotion())
+    return
+  endMotion = beginRowHeightMotion(root.value)
+  // Fallback when no CSS transition runs (such as empty or hidden content).
+  motionTimer = setTimeout(stopMotion, FOLD_MS + 50)
+}
+
+function setExpanded(next: boolean): void {
+  if (expanded.value === next)
+    return
+  expanded.value = next
+  startMotion()
+}
+
+function onTransitionDone(event: TransitionEvent): void {
+  const el = root.value
+  if (!el || event.target !== el || event.propertyName !== 'grid-template-rows')
+    return
+  if (!el.getAnimations?.().some((animation) => animation.playState === 'running'))
+    stopMotion()
+}
+
 watch(() => props.open, async (open) => {
   if (!open || opened.value) {
-    expanded.value = open
+    setExpanded(open)
     return
   }
   opened.value = true
   await nextTick()
   // Reading a layout value makes the browser compute the closed state now.
   void root.value?.offsetHeight
-  expanded.value = props.open
+  setExpanded(props.open)
 })
+
+onBeforeUnmount(stopMotion)
 </script>
 
 <template>
@@ -40,6 +81,8 @@ watch(() => props.open, async (open) => {
     class="fold"
     :class="expanded ? 'is-open' : ''"
     :style="{ '--fold-ms': `${FOLD_MS}ms` }"
+    @transitionend="onTransitionDone"
+    @transitioncancel="onTransitionDone"
   >
     <div class="fold-clip overflow-hidden" :inert="!open">
       <slot v-if="opened" />

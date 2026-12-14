@@ -44,47 +44,138 @@ export interface TranscriptRequests {
   requestOf: ReadonlyMap<string, TranscriptRequest>
 }
 
+interface StoredRequestState {
+  request: TranscriptRequest
+  calls: Map<string, ToolCallBlock>
+  latest: readonly ChangedFile[]
+}
+
+const EMPTY_CHANGED_FILES: readonly ChangedFile[] = []
+/** Per-result snapshot used to reuse unchanged `TranscriptRequest` instances across streaming updates. */
+const storedStates = new WeakMap<TranscriptRequests, ReadonlyMap<string, StoredRequestState>>()
+
+function sameCallMap(a: ReadonlyMap<string, ToolCallBlock>, b: ReadonlyMap<string, ToolCallBlock>): boolean {
+  if (a.size !== b.size)
+    return false
+  for (const [id, block] of a) {
+    if (b.get(id) !== block)
+      return false
+  }
+  return true
+}
+
 /**
  * The requests of a window of one agent's transcript, each with the files
  * its latest call stored. Every block names the request it belongs to, its
  * own for a `user` block, so a window that starts inside a request, as a
  * compacted agent's does, finds that request's edits without its `user`
  * block; a block before the first `user` block names none.
+ *
+ * When `previous` is passed, unchanged `TranscriptRequest` instances keep
+ * their references (and `previous` itself is returned when no request or
+ * block-to-request mapping changed), so unrelated rows stay idle on
+ * streaming text updates.
  */
-export function storedRequests(blocks: readonly Block[]): TranscriptRequests {
-  const requests: TranscriptRequest[] = []
-  const requestOf = new Map<string, TranscriptRequest>()
-  const held = new Map<string, { request: TranscriptRequest; calls: Map<string, ToolCallBlock>; latest: ChangedFile[] }>()
+export function storedRequests(blocks: readonly Block[], previous?: TranscriptRequests): TranscriptRequests {
+  const held = new Map<string, { id: string; calls: Map<string, ToolCallBlock>; latest: readonly ChangedFile[] }>()
   for (const block of blocks) {
     const id = block.request
     if (id === undefined)
       continue
     let current = held.get(id)
     if (!current) {
-      current = { request: { id, files: [] }, calls: new Map(), latest: [] }
+      current = { id, calls: new Map(), latest: EMPTY_CHANGED_FILES }
       held.set(id, current)
-      requests.push(current.request)
     }
-    requestOf.set(block.id, current.request)
-    const view = block.type === 'tool_call' ? storedShellView(block) : null
-    if (block.type === 'tool_call' && view) {
-      current.calls.set(view.commandId, block)
-      if (view.requestFiles)
-        current.latest = view.requestFiles
+    if (block.type === 'tool_call') {
+      const view = storedShellView(block)
+      if (view) {
+        current.calls.set(view.commandId, block)
+        if (view.requestFiles)
+          current.latest = view.requestFiles
+      }
     }
   }
-  for (const { request, calls, latest } of held.values())
-    request.files = latest.map((file) => requestFile(file, calls))
-  return { requests, requestOf }
+
+  const prevStates = previous ? storedStates.get(previous) : undefined
+  const requests: TranscriptRequest[] = []
+  const nextStates = new Map<string, StoredRequestState>()
+  const ownByCall = new Map<ToolCallBlock, ReadonlyMap<string, EditedFile>>()
+  let sameRequests = previous !== undefined && held.size === previous.requests.length
+  let index = 0
+  for (const { id, calls, latest } of held.values()) {
+    const prev = prevStates?.get(id)
+    const unchanged = prev !== undefined && (
+      (latest.length === 0 && prev.latest.length === 0)
+      || (prev.latest === latest && sameCallMap(prev.calls, calls))
+    )
+    const request = unchanged
+      ? prev.request
+      : { id, files: latest.map((file) => requestFile(file, calls, ownByCall)) }
+    requests.push(request)
+    nextStates.set(id, { request, calls, latest })
+    if (sameRequests && previous!.requests[index] !== request)
+      sameRequests = false
+    index += 1
+  }
+
+  if (previous && sameRequests) {
+    let count = 0
+    let sameMap = true
+    for (const block of blocks) {
+      const id = block.request
+      if (id === undefined)
+        continue
+      count += 1
+      if (previous.requestOf.get(block.id)?.id !== id) {
+        sameMap = false
+        break
+      }
+    }
+    if (sameMap && count === previous.requestOf.size)
+      return previous
+  }
+
+  const requestOf = new Map<string, TranscriptRequest>()
+  for (const block of blocks) {
+    const id = block.request
+    if (id !== undefined)
+      requestOf.set(block.id, nextStates.get(id)!.request)
+  }
+  const result: TranscriptRequests = { requests, requestOf }
+  storedStates.set(result, nextStates)
+  return result
+}
+
+/** A call's own changed files indexed by path for O(1) edit attribution. */
+function callFilesByPath(
+  call: ToolCallBlock,
+  cache: Map<ToolCallBlock, ReadonlyMap<string, EditedFile>>,
+): ReadonlyMap<string, EditedFile> {
+  let byPath = cache.get(call)
+  if (!byPath) {
+    const map = new Map<string, EditedFile>()
+    for (const entry of storedShellView(call)?.files ?? []) {
+      if (!map.has(entry.path))
+        map.set(entry.path, entry)
+    }
+    cache.set(call, map)
+    byPath = map
+  }
+  return byPath
 }
 
 /** A stored file of a request, its edits named by their calls' titles. */
-function requestFile(file: ChangedFile, calls: ReadonlyMap<string, ToolCallBlock>): RequestFile {
+function requestFile(
+  file: ChangedFile,
+  calls: ReadonlyMap<string, ToolCallBlock>,
+  ownByCall: Map<ToolCallBlock, ReadonlyMap<string, EditedFile>>,
+): RequestFile {
   return {
     ...file,
     edits: file.edits.map((edit) => {
       const call = calls.get(edit.call)
-      const own = call ? storedShellView(call)?.files?.find((entry) => entry.path === edit.path) : undefined
+      const own = call ? callFilesByPath(call, ownByCall).get(edit.path) : undefined
       return {
         ...edit,
         title: call ? toolCallTitle(call) : '',
@@ -131,31 +222,63 @@ function ownFiles(block: ToolCallBlock): EditedFile[] {
  * here.
  */
 export function runPills(calls: readonly ToolCallBlock[]): ChangeFile[] {
-  const lists = calls.map((call) => storedShellView(call)?.runFiles ?? null)
+  const snapshots: { at: number; byPath: Map<string, ChangedFile> }[] = []
+  for (let at = 0; at < calls.length; at += 1) {
+    const list = storedShellView(calls[at]!)?.runFiles
+    if (!list)
+      continue
+    const byPath = new Map<string, ChangedFile>()
+    for (const entry of list) {
+      if (!byPath.has(entry.path))
+        byPath.set(entry.path, entry)
+    }
+    snapshots.push({ at, byPath })
+  }
   const latest = [...runFiles(calls)].reverse()
   const same = (a: ChangedFile | undefined, b: ChangedFile) =>
     !!a && a.kind === b.kind && a.from === b.from && a.edits.length === b.edits.length
   const changedAt = (file: ChangedFile): number => {
-    for (let at = lists.length - 1; at >= 0; at -= 1) {
-      const list = lists[at]
-      if (!list) {
-        continue
-      }
-      const before = lists.slice(0, at).reverse().find((earlier) => earlier !== null) ?? []
-      if (!same(before.find((entry) => entry.path === file.path), list.find((entry) => entry.path === file.path) ?? file)) {
-        return at
-      }
+    for (let i = snapshots.length - 1; i >= 0; i -= 1) {
+      const current = snapshots[i]!.byPath.get(file.path) ?? file
+      const previous = i > 0 ? snapshots[i - 1]!.byPath.get(file.path) : undefined
+      if (!same(previous, current))
+        return snapshots[i]!.at
     }
     return -1
   }
+  const ownIndexByAt = new Map<number, { length: number; byPath: Map<string, number> }>()
   const placeIn = (at: number, file: ChangedFile): number => {
-    const own = at >= 0 ? ownFiles(calls[at]!) : []
-    const place = own.findIndex((entry) => entry.path === file.path || file.path.startsWith(`${entry.path}/`))
-    return place < 0 ? own.length : place
+    if (at < 0)
+      return 0
+    let indexed = ownIndexByAt.get(at)
+    if (!indexed) {
+      const own = ownFiles(calls[at]!)
+      const byPath = new Map<string, number>()
+      for (let i = 0; i < own.length; i += 1) {
+        const path = own[i]!.path
+        if (!byPath.has(path))
+          byPath.set(path, i)
+      }
+      indexed = { length: own.length, byPath }
+      ownIndexByAt.set(at, indexed)
+    }
+    let best = indexed.length
+    const exact = indexed.byPath.get(file.path)
+    if (exact !== undefined && exact < best)
+      best = exact
+    // A renamed directory entry appears as a prefix of each path under it.
+    for (let slash = file.path.indexOf('/'); slash >= 0; slash = file.path.indexOf('/', slash + 1)) {
+      const prefix = indexed.byPath.get(file.path.slice(0, slash))
+      if (prefix !== undefined && prefix < best)
+        best = prefix
+    }
+    return best
   }
   return latest
-    .map((file, order) => ({ file, order, at: changedAt(file) }))
-    .map((entry) => ({ ...entry, place: placeIn(entry.at, entry.file) }))
+    .map((file, order) => {
+      const at = changedAt(file)
+      return { file, order, at, place: placeIn(at, file) }
+    })
     .sort((a, b) => b.at - a.at || a.place - b.place || a.order - b.order)
     .map(({ file }) => changeFile(file))
 }
@@ -230,6 +353,95 @@ export const requestEditSelectionSchema = z.object({
 })
 export type RequestEditSelection = z.infer<typeof requestEditSelectionSchema>
 
+interface RequestIndex {
+  /** First non-deleted edit for each `(call, path)` pair (`${call}\0${path}`). */
+  pillEdits: Map<string, { file: RequestFile; edit: RequestEdit }>
+  /** First file entry for each current `path`. */
+  filesByPath: Map<string, RequestFile>
+}
+
+const requestsById = new WeakMap<TranscriptRequests, Map<string, TranscriptRequest>>()
+const requestIndexes = new WeakMap<TranscriptRequest, RequestIndex>()
+const fileEditIndexes = new WeakMap<RequestFile, Map<string, number>>()
+
+function requestById(requests: TranscriptRequests): ReadonlyMap<string, TranscriptRequest> {
+  let map = requestsById.get(requests)
+  if (!map) {
+    map = new Map()
+    for (const request of requests.requests) {
+      if (!map.has(request.id))
+        map.set(request.id, request)
+    }
+    requestsById.set(requests, map)
+  }
+  return map
+}
+
+function requestIndex(request: TranscriptRequest): RequestIndex {
+  let index = requestIndexes.get(request)
+  if (!index) {
+    const pillEdits = new Map<string, { file: RequestFile; edit: RequestEdit }>()
+    const filesByPath = new Map<string, RequestFile>()
+    for (const file of request.files) {
+      if (!filesByPath.has(file.path))
+        filesByPath.set(file.path, file)
+      if (file.kind === 'deleted')
+        continue
+      for (const edit of file.edits) {
+        const key = `${edit.call}\0${edit.path}`
+        if (!pillEdits.has(key))
+          pillEdits.set(key, { file, edit })
+      }
+    }
+    index = { pillEdits, filesByPath }
+    requestIndexes.set(request, index)
+  }
+  return index
+}
+
+function editIndexByRef(file: RequestFile): ReadonlyMap<string, number> {
+  let map = fileEditIndexes.get(file)
+  if (!map) {
+    map = new Map()
+    for (let i = 0; i < file.edits.length; i += 1) {
+      const edit = file.edits[i]!
+      const key = `${edit.call}\0${edit.path}\0${edit.segment}`
+      if (!map.has(key))
+        map.set(key, i)
+    }
+    fileEditIndexes.set(file, map)
+  }
+  return map
+}
+
+/**
+ * What a file pill opens inside `request`: the non-deleted file whose edits
+ * hold the call `call`'s edit of `path`, at that edit, under the name the
+ * file has in `request` now.
+ *
+ * It is null once a later call removed the file, or for a file the call only
+ * removed or renamed. `root` is the directory the call's agent worked in,
+ * null for the conversation's own.
+ */
+export function requestPillSelection(
+  node: string | null,
+  request: TranscriptRequest,
+  call: string,
+  path: string,
+  root: string | null,
+): RequestEditSelection | null {
+  const match = requestIndex(request).pillEdits.get(`${call}\0${path}`)
+  if (!match)
+    return null
+  return {
+    node,
+    request: request.id,
+    file: match.file.path,
+    edit: editRef(match.edit),
+    ...(root === null ? {} : { root }),
+  }
+}
+
 /**
  * What a file pill opens: the file of the request whose edits hold the call
  * `call`'s edit of `path`, at that edit, under the name the file has there now.
@@ -247,14 +459,7 @@ export function pillSelection(
   root: string | null,
 ): RequestEditSelection | null {
   const request = requests.requestOf.get(block.id)
-  for (const file of request?.files ?? []) {
-    if (file.kind === 'deleted')
-      continue
-    const first = file.edits.find((edit) => edit.call === call && edit.path === path)
-    if (request && first)
-      return { node, request: request.id, file: file.path, edit: editRef(first), ...(root === null ? {} : { root }) }
-  }
-  return null
+  return request ? requestPillSelection(node, request, call, path, root) : null
 }
 
 /** How a selection names `edit`. */
@@ -278,7 +483,7 @@ export function offersAllChanges(file: RequestFile): boolean {
  * does not offer it answers with its first edit with contents, or its first.
  */
 export function editIndex(file: RequestFile, edit: RequestEditRef | null): number | null {
-  const index = edit ? file.edits.findIndex((entry) => sameEditRef(editRef(entry), edit)) : -1
+  const index = edit ? (editIndexByRef(file).get(`${edit.call}\0${edit.path}\0${edit.segment}`) ?? -1) : -1
   if (index >= 0) {
     return index
   }
@@ -323,12 +528,21 @@ export function selectionIsBinary(file: RequestFile, index: number | null): bool
 }
 
 /**
+ * Whether what `selection` opens in `request` shows no diff because the file
+ * is binary (`selectionIsBinary`).
+ */
+export function requestSelectsBinary(request: TranscriptRequest, selection: RequestEditSelection): boolean {
+  const file = requestIndex(request).filesByPath.get(selection.file)
+  return file !== undefined && selectionIsBinary(file, editIndex(file, selection.edit))
+}
+
+/**
  * Whether what `selection` opens shows no diff because the file is binary,
  * as the request it names records (`selectionIsBinary`).
  */
 export function selectsBinary(requests: TranscriptRequests, selection: RequestEditSelection): boolean {
-  const file = requests.requests.find((request) => request.id === selection.request)?.files.find((each) => each.path === selection.file)
-  return file !== undefined && selectionIsBinary(file, editIndex(file, selection.edit))
+  const request = requestById(requests).get(selection.request)
+  return request !== undefined && requestSelectsBinary(request, selection)
 }
 
 /**

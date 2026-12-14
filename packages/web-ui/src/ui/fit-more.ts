@@ -14,8 +14,10 @@ import { useEventListener } from '@vueuse/core'
 export interface FitMoreInput {
   /** The width of one line. */
   room: number
-  /** The width of each item, in order. */
+  /** The width of each item, in order (or of the leading candidates when `total` exceeds `widths.length`). */
   widths: readonly number[]
+  /** Total item count when only a leading candidate window was measured; defaults to `widths.length`. */
+  total?: number
   /** The space between neighbours. */
   gap: number
   /** How wide the count of `rest` hidden items is drawn. */
@@ -38,18 +40,23 @@ export interface FitMore {
  */
 export function fitMore(input: FitMoreInput): FitMore {
   const { room, widths, gap, countWidth } = input
-  const all = widths.length
+  const all = input.total ?? widths.length
+  const maxShown = Math.min(all, widths.length)
 
   /** Whether the first `shown` items and then the count of the rest fit on the line. */
   function fits(shown: number): boolean {
-    const placed = widths.slice(0, shown)
-    if (shown < all)
-      placed.push(countWidth(all - shown))
-    const used = placed.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, placed.length - 1)
+    let used = 0
+    for (let i = 0; i < shown; i += 1)
+      used += widths[i]!
+    const hasMore = shown < all
+    if (hasMore)
+      used += countWidth(all - shown)
+    const count = hasMore ? shown + 1 : shown
+    used += gap * Math.max(0, count - 1)
     return used <= room
   }
 
-  for (let shown = all; shown >= 0; shown -= 1) {
+  for (let shown = maxShown; shown >= 0; shown -= 1) {
     if (fits(shown))
       return { shown, more: all - shown }
   }
@@ -61,13 +68,20 @@ export interface FitMoreOptions {
   items: () => readonly unknown[]
   /** The box whose width is the room; a change of its size fits again. */
   box: () => HTMLElement | null | undefined
-  /** The widths of the items as they stand with all of them shown; null when the box cannot be measured. */
-  measure: () => FitMoreInput | null
+  /**
+   * Upper bound on how many leading items can fit on one line, so a box with
+   * many items mounts only a single line's candidates to measure instead of
+   * every item. If all candidates fit, the window doubles until the line fills
+   * or every item is measured.
+   */
+  limit?: () => number
+  /** The widths of the first `count` items as they stand shown; null when the box cannot be measured. */
+  measure: (count: number) => FitMoreInput | null
 }
 
 /**
- * How many of a box's items show. Every item shows first, so `measure` reads them
- * all.
+ * How many of a box's items show. The candidate items (all items, or up to
+ * `limit()` when given) show first so `measure` reads their widths.
  *
  * Then the count settles, again whenever the box's width changes, the items change
  * or a web font finishes loading (it changes the widths without changing the box).
@@ -76,18 +90,52 @@ export interface FitMoreOptions {
  * and the control beside it stay as they are.
  */
 export function useFitMore(options: FitMoreOptions): Ref<number> {
-  const shown = ref(options.items().length)
+  function candidateLimit(): number {
+    const total = options.items().length
+    if (!options.limit)
+      return total
+    return Math.min(total, Math.max(1, options.limit()))
+  }
+
+  const shown = ref(candidateLimit())
   let observer: ResizeObserver | undefined
   let current = 0
 
   async function fit(): Promise<void> {
     const mine = ++current
-    shown.value = options.items().length
-    await nextTick()
-    const measured = options.measure()
-    if (mine !== current || !measured || options.items().length === 0)
+    if (options.items().length === 0) {
+      shown.value = 0
       return
-    shown.value = fitMore(measured).shown
+    }
+    // A hidden box (such as a minimized window with `display: none`) has zero
+    // width: mount no candidates now and let ResizeObserver fit once visible.
+    const box = options.box()
+    if (options.limit && box && box.clientWidth <= 0) {
+      shown.value = 0
+      return
+    }
+    let cap = candidateLimit()
+    while (true) {
+      shown.value = cap
+      await nextTick()
+      const total = options.items().length
+      if (mine !== current || total === 0)
+        return
+      const measured = options.measure(Math.min(cap, total))
+      if (!measured)
+        return
+      if (measured.room <= 0) {
+        shown.value = 0
+        return
+      }
+      const result = fitMore(measured)
+      const all = measured.total ?? measured.widths.length
+      if (result.shown < cap || cap >= all) {
+        shown.value = result.shown
+        return
+      }
+      cap = Math.min(all, cap * 2)
+    }
   }
 
   onMounted(() => {

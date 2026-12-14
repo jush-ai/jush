@@ -5,7 +5,7 @@ import type { ToolCallBlock } from '../block-types'
 import { storedShellView } from '../block-helpers'
 import { pillAction, useEditSelection, useFilePills, useTranscript } from '../edit-selection'
 import { useMessageFiles } from '../../markdown/message-files'
-import { callPills, pillSelection } from '../../files/request-changes'
+import { callPills, requestPillSelection } from '../../files/request-changes'
 import FileChangePills from './FileChangePills.vue'
 
 /**
@@ -21,27 +21,37 @@ const transcript = useTranscript()
 const messageFiles = useMessageFiles()
 const pillsShown = useFilePills()
 const files = computed(() => pillsShown() ? callPills(props.block) : [])
+// Scoped to this call's own request so updates to later requests leave this row's pills idle.
+const request = computed(() =>
+  transcript ? transcript.requests().requestOf.get(props.block.id) ?? null : null,
+)
 
 /**
  * What each pill opens, by path; none while the call belongs to no request,
  * for a file it only removed or renamed, or once a later call removed it.
  */
-function selection(path: string) {
+function selection(path: string, root: string | null) {
   const call = storedShellView(props.block)?.commandId
-  return transcript && call
-    ? pillSelection(transcript.node, transcript.requests(), props.block, call, path, transcript.directory(props.block.id))
+  const req = request.value
+  return transcript && call && req
+    ? requestPillSelection(transcript.node, req, call, path, root)
     : null
 }
-/** What a pill's click does: its edit, or a binary file as it is now (`pillAction`). */
-function action(path: string): (() => void) | null {
-  const picked = selection(path)
-  return picked && transcript ? pillAction(select(), transcript.requests(), messageFiles(), picked) : null
-}
+/** Whether a pill opens anything; avoids reading per-block working directories during render. */
 function selectable(path: string): boolean {
-  return action(path) !== null
+  const req = request.value
+  if (!req)
+    return false
+  const picked = selection(path, null)
+  return picked !== null && pillAction(select(), req, messageFiles(), picked) !== null
 }
 function pick(path: string): void {
-  action(path)?.()
+  const req = request.value
+  if (!req || !transcript)
+    return
+  const picked = selection(path, transcript.directory(props.block.id))
+  if (picked)
+    pillAction(select(), req, messageFiles(), picked)?.()
 }
 </script>
 
