@@ -107,9 +107,12 @@ const emit = defineEmits<{
 
 const attrs = useAttrs()
 const transcript = useTranscript()
-// A child's messages name files from the directory it wrote them in.
+// A child's messages name files from the directory it wrote them in; scoping
+// the directory in a computed keeps unrelated rows idle when later blocks join.
 const files = useMessageFiles()
-provideMessageFiles(() => blockMessageFiles(files(), transcript?.directory(props.block.id) ?? null))
+const blockDirectory = computed(() => transcript?.directory(props.block.id) ?? null)
+const scopedFiles = computed(() => blockMessageFiles(files(), blockDirectory.value))
+provideMessageFiles(() => scopedFiles.value)
 // A light block's row opens to read it whole.
 provideBlockScope(() => ('createdAt' in props.block ? props.block : undefined))
 /** Rows built on FunctionalBlock enter as chrome. Text streams in on its own. */

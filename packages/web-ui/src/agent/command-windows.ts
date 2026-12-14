@@ -4,7 +4,7 @@ import type { ContextMenuGroup } from '../ui/context-menu'
 import type { OwnWindow } from '../windows/SessionWindows.vue'
 import { t as windowsText } from '../windows/locales/text'
 import { deviceTags, type SessionDevice } from '../windows/device-tags'
-import { commandKindOf, isTerminalRunning, runningOfKind, terminalStatus, type CommandKind, type TerminalRecord } from './terminals'
+import { commandKindOf, isTerminalRunning, runningTerminals, terminalStatus, type CommandKind, type TerminalRecord } from './terminals'
 import { t } from './locales/text'
 
 /**
@@ -41,21 +41,74 @@ export function useCommandWindows(
 } {
   const active = ref<Record<CommandKind, string | null>>({ command: null, service: null })
 
+  function sameList(previous: TerminalRecord[] | undefined, next: TerminalRecord[]): TerminalRecord[] {
+    return previous && previous.length === next.length && previous.every((item, i) => item === next[i]) ? previous : next
+  }
+
+  function sortEnded(items: readonly TerminalRecord[]): TerminalRecord[] {
+    const stamped = items.map((terminal) => ({ terminal, at: Date.parse(terminal.endedAt ?? terminal.startedAt) }))
+    stamped.sort((a, b) => b.at - a.at)
+    return stamped.map((entry) => entry.terminal)
+  }
+
+  // Partition terminals without parsing or sorting ended histories; the taskbar
+  // reads only running tabs and presence while closed, and ended histories sort
+  // lazily when their Completed menus render.
+  const partitioned = computed(() => {
+    const all = terminals()
+    const runningCommand: TerminalRecord[] = []
+    const runningService: TerminalRecord[] = []
+    for (const terminal of runningTerminals(all)) {
+      ;(commandKindOf(terminal) === 'service' ? runningService : runningCommand).push(terminal)
+    }
+    const endedCommand: TerminalRecord[] = []
+    const endedService: TerminalRecord[] = []
+    const byId = new Map<string, TerminalRecord>()
+    for (const terminal of all) {
+      byId.set(terminal.id, terminal)
+      if (!isTerminalRunning(terminal.phase))
+        (commandKindOf(terminal) === 'service' ? endedService : endedCommand).push(terminal)
+    }
+    return {
+      byId,
+      running: { command: runningCommand, service: runningService },
+      ended: { command: endedCommand, service: endedService },
+    }
+  })
+
+  function computeTabs(kind: CommandKind): TerminalRecord[] {
+    const running = partitioned.value.running[kind]
+    const currentId = active.value[kind]
+    const current = currentId ? partitioned.value.byId.get(currentId) : undefined
+    return current && !running.includes(current) && commandKindOf(current) === kind ? [...running, current] : running
+  }
+
+  const commandTabs = computed<TerminalRecord[]>((previous) => sameList(previous, computeTabs('command')))
+  const serviceTabs = computed<TerminalRecord[]>((previous) => sameList(previous, computeTabs('service')))
+  // Preserve unsorted ended-list references so live-command updates do not re-sort unchanged histories.
+  const rawEndedCommand = computed<TerminalRecord[]>((previous) => sameList(previous, partitioned.value.ended.command))
+  const rawEndedService = computed<TerminalRecord[]>((previous) => sameList(previous, partitioned.value.ended.service))
+  const commandEnded = computed<TerminalRecord[]>(() => sortEnded(rawEndedCommand.value))
+  const serviceEnded = computed<TerminalRecord[]>(() => sortEnded(rawEndedService.value))
+  const commandShown = computed(() => {
+    const all = commandTabs.value
+    return all.some((tab) => tab.id === active.value.command) ? active.value.command : all[0]?.id ?? null
+  })
+  const serviceShown = computed(() => {
+    const all = serviceTabs.value
+    return all.some((tab) => tab.id === active.value.service) ? active.value.service : all[0]?.id ?? null
+  })
+
   function tabs(kind: CommandKind): TerminalRecord[] {
-    const running = runningOfKind(terminals(), kind)
-    const shown = terminals().find((terminal) => terminal.id === active.value[kind])
-    return shown && !running.includes(shown) && commandKindOf(shown) === kind ? [...running, shown] : running
+    return kind === 'service' ? serviceTabs.value : commandTabs.value
   }
 
   function shown(kind: CommandKind): string | null {
-    const all = tabs(kind)
-    return all.some((tab) => tab.id === active.value[kind]) ? active.value[kind] : all[0]?.id ?? null
+    return kind === 'service' ? serviceShown.value : commandShown.value
   }
 
   function ended(kind: CommandKind): TerminalRecord[] {
-    return terminals()
-      .filter((terminal) => !isTerminalRunning(terminal.phase) && commandKindOf(terminal) === kind)
-      .toSorted((a, b) => Date.parse(b.endedAt ?? b.startedAt) - Date.parse(a.endedAt ?? a.startedAt))
+    return kind === 'service' ? serviceEnded.value : commandEnded.value
   }
 
   function pick(kind: CommandKind, id: string): void {
@@ -84,7 +137,7 @@ export function useCommandWindows(
   }
 
   function window(kind: CommandKind, id: string, icon: typeof Activity, name: string): OwnWindow {
-    const count = runningOfKind(terminals(), kind).length
+    const count = partitioned.value.running[kind].length
     const shownTabs = tabs(kind)
     const tags = deviceTags(shownTabs.map(deviceOf), devices())
     return {
@@ -92,7 +145,7 @@ export function useCommandWindows(
       icon,
       name,
       count,
-      used: terminals().some((terminal) => commandKindOf(terminal) === kind),
+      used: count > 0 || partitioned.value.ended[kind].length > 0,
       // A running command has the accent's steady dot; a service that runs is
       // in its settled state, so Services has none.
       dot: kind === 'command' && count > 0 ? 'steady' : undefined,

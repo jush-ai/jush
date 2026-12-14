@@ -13,7 +13,8 @@ import { useLiveCalls } from '../live-calls'
 import { runLabel, stepKey, stepsRunning, type WorkGroupBlock } from '../work-groups'
 import { pillAction, useEditSelection, useFilePills, useTranscript } from '../edit-selection'
 import { useMessageFiles } from '../../markdown/message-files'
-import { pillSelection, runFiles, runPills } from '../../files/request-changes'
+import type { ChangedFile } from '@jush-ai/protocol'
+import { requestPillSelection, runFiles, runPills } from '../../files/request-changes'
 import { foldedMedia, splitMedia } from '../tool-media'
 
 /**
@@ -57,8 +58,21 @@ const pillsShown = useFilePills()
 // file whose ends were not kept is named alone. A conversation outside a
 // project shows none.
 const changed = computed(() => runFiles(calls.value))
+const changedByPath = computed(() => {
+  const byPath = new Map<string, ChangedFile>()
+  for (const file of changed.value) {
+    if (!byPath.has(file.path))
+      byPath.set(file.path, file)
+  }
+  return byPath
+})
 const files = computed(() => pillsShown() ? runPills(calls.value) : [])
 const media = computed(() => splitMedia(foldedMedia(props.group.steps)))
+// Scoped to this run's own request so updates to later requests leave this row's pills idle.
+const request = computed(() => {
+  const call = calls.value.at(-1)
+  return transcript && call ? transcript.requests().requestOf.get(call.id) ?? null : null
+})
 
 // A step enters once, as it joins, the way a row joining the transcript does:
 // one that joins while the row is open slides in. Opening the row shows the
@@ -87,23 +101,29 @@ onBeforeUnmount(() => {
  * A summed pill opens its file at the first of the run's calls that
  * changed it, under the name the file has in the request now.
  */
-function selection(path: string) {
-  const first = changed.value.find((file) => file.path === path)?.edits[0]
-  const call = calls.value.at(-1)
-  return transcript && first && call
-    ? pillSelection(transcript.node, transcript.requests(), call, first.call, first.path, transcript.directory(call.id))
+function selection(path: string, root: string | null) {
+  const first = changedByPath.value.get(path)?.edits[0]
+  const req = request.value
+  return transcript && first && req
+    ? requestPillSelection(transcript.node, req, first.call, first.path, root)
     : null
 }
-/** What a pill's click does: its edit, or a binary file as it is now (`pillAction`). */
-function action(path: string): (() => void) | null {
-  const picked = selection(path)
-  return picked && transcript ? pillAction(select(), transcript.requests(), messageFiles(), picked) : null
-}
+/** Whether a pill opens anything; avoids reading per-block working directories during render. */
 function selectable(path: string): boolean {
-  return action(path) !== null
+  const req = request.value
+  if (!req)
+    return false
+  const picked = selection(path, null)
+  return picked !== null && pillAction(select(), req, messageFiles(), picked) !== null
 }
 function pick(path: string): void {
-  action(path)?.()
+  const req = request.value
+  const call = calls.value.at(-1)
+  if (!req || !call || !transcript)
+    return
+  const picked = selection(path, transcript.directory(call.id))
+  if (picked)
+    pillAction(select(), req, messageFiles(), picked)?.()
 }
 </script>
 

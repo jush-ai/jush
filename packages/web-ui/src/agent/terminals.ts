@@ -553,12 +553,17 @@ export function shellRowTime(call: ToolCallBlock, command: TerminalRecord | unde
   return stored && stored.status !== 'running' ? { kind: 'ran', ms: stored.runningMs } : null
 }
 
+/** Running commands, oldest first, with single-pass timestamp parsing. */
 export function runningTerminals(
   terminals: readonly TerminalRecord[],
 ): TerminalRecord[] {
-  return terminals
-    .filter((terminal) => isTerminalRunning(terminal.phase))
-    .toSorted((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt))
+  const running: { terminal: TerminalRecord; at: number }[] = []
+  for (const terminal of terminals) {
+    if (isTerminalRunning(terminal.phase))
+      running.push({ terminal, at: Date.parse(terminal.startedAt) })
+  }
+  running.sort((a, b) => a.at - b.at)
+  return running.map((entry) => entry.terminal)
 }
 
 /**
@@ -569,11 +574,6 @@ export type CommandKind = 'command' | 'service'
 
 export function commandKindOf(terminal: Pick<TerminalRecord, 'service'>): CommandKind {
   return terminal.service ? 'service' : 'command'
-}
-
-/** The running commands of `kind`, oldest first, which its window's button counts. */
-export function runningOfKind(terminals: readonly TerminalRecord[], kind: CommandKind): TerminalRecord[] {
-  return runningTerminals(terminals).filter((terminal) => commandKindOf(terminal) === kind)
 }
 
 /**

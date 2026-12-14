@@ -2263,7 +2263,7 @@ html[data-theme="light"] .file-pill {
 .markdown-body .math-waiting,
 .markdown-body > [data-math-held],
 [data-math-held-after] > .markdown-body[data-math-waiting]:not([data-shown]) ~ *,
-[data-row-key]:has(.markdown-body[data-math-waiting]:not([data-shown])) ~ [data-row-key] {
+[data-row-key][data-math-held-row] ~ [data-row-key] {
   visibility: hidden;
 }
 

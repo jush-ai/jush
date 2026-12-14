@@ -152,10 +152,18 @@ export function followMathWait(body: Element): void {
     block.toggleAttribute('data-math-held', held)
   }
   const holder = body.parentElement
-  holder?.toggleAttribute(
-    'data-math-held-after',
-    holder.querySelector(':scope > .markdown-body[data-math-waiting]:not([data-shown])') !== null,
-  )
+  if (holder) {
+    const holdsAfter = hiding || (holder.hasAttribute('data-math-held-after')
+      && holder.querySelector(':scope > .markdown-body[data-math-waiting]:not([data-shown])') !== null)
+    holder.toggleAttribute('data-math-held-after', holdsAfter)
+  }
+  // Mark the row itself so `base.css` hides following rows without a `:has(...)` sibling selector.
+  const row = body.closest('[data-row-key]')
+  if (row) {
+    const holdsRow = hiding || (row.hasAttribute('data-math-held-row')
+      && row.querySelector('.markdown-body[data-math-waiting]:not([data-shown])') !== null)
+    row.toggleAttribute('data-math-held-row', holdsRow)
+  }
 }
 
 /**

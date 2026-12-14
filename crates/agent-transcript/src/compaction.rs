@@ -18,7 +18,7 @@ use super::{
 
 /// What the model reads first of a `compaction_boundary`, before the
 /// messages it kept and its summary.
-pub const COMPACTION_NOTE: &str = "The conversation before this point was compacted: the user's messages as they were written, each with its index, then a summary of the rest. `jush conversation history` reads what the summary leaves out.";
+pub const COMPACTION_NOTE: &str = "The conversation before this point was compacted: the user's recent messages as they were written, each with its index, then a summary of the rest. `jush conversation history` (`search`, `read`, `open`) reads what the summary leaves out.";
 
 /// The summary of a `compaction_boundary` as the model reads it: in
 /// `<summary>` tags.

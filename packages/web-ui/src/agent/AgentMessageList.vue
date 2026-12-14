@@ -40,7 +40,7 @@ import { highlightFound } from '../ui/found-highlight'
 import { provideTranscript } from './edit-selection'
 import { useOpenRuns } from './open-runs'
 import { followedBlockId } from './work-groups'
-import { storedRequests } from '../files/request-changes'
+import { storedRequests, type TranscriptRequests } from '../files/request-changes'
 import { blockDirectories, blockMessageFiles } from './working-directory'
 import { provideMessageFiles, useMessageFiles } from '../markdown/message-files'
 import type { MessageFiles } from '../markdown/types'
@@ -388,28 +388,28 @@ const paneStatus = computed(() =>
 )
 const mutedIds = keptComputed(() => messageEditSuffixIds(renderBlocks.value, props.editTargetId))
 // The transcript's requests, which its rows' file pills read for what each
-// opens. Every streamed delta re-renders the visible rows, so the lookup must
-// not rescan the transcript per row.
-const requests = computed(() => storedRequests(props.blocks))
+// opens. Passing `previous` keeps unchanged `TranscriptRequest` references so
+// unrelated rows do not re-render on streamed deltas.
+const requests = computed<TranscriptRequests>((previous) => storedRequests(props.blocks, previous))
 // Where a subagent wrote each block, from the working directory blocks of its
 // transcript.
-const directories = computed(() => props.cwd === undefined ? null : blockDirectories(props.blocks, props.cwd))
+const directories = keptComputed(() => props.cwd === undefined ? null : blockDirectories(props.blocks, props.cwd))
 const shownFiles = useMessageFiles()
 // A subagent on another device than the conversation's names files the
 // conversation's windows do not show: its rows keep the conversation's
 // attachments, such as the copies of its pictures, and open no device file.
-const conversationFiles = (): MessageFiles | undefined => {
+const conversationFiles = computed<MessageFiles | undefined>(() => {
   const files = shownFiles()
   if (!props.elsewhere || !files)
     return files
   return { cwd: files.cwd, attachment: files.attachment, openAttachment: files.openAttachment, credentials: files.credentials }
-}
-provideMessageFiles(conversationFiles)
+})
+provideMessageFiles(() => conversationFiles.value)
 const mediaAddress = useMediaAddress()
 // The pictures the media viewer steps through, read only while one is open.
 const pictures = computed(() => transcriptPictures(renderBlocks.value, {
   node: props.node ?? null,
-  files: (blockId) => blockMessageFiles(conversationFiles(), directories.value?.get(blockId) ?? props.cwd ?? null),
+  files: (blockId) => blockMessageFiles(conversationFiles.value, directories.value?.get(blockId) ?? props.cwd ?? null),
   address: mediaAddress,
 }))
 // The conversation's own transcript offers its pictures to the page's viewer,

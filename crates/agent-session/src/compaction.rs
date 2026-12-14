@@ -53,22 +53,24 @@ use super::{
 /// The summary instruction: what a session copy receives after the whole
 /// history, as one more text block of the user message that ends it when
 /// there is one.
-pub const COMPACTION_SUMMARY_INSTRUCTION: &str = "Summarize the conversation above as a checkpoint another model continues the work from. Output only the summary: do not continue the conversation, answer anything in it, or call a tool.
+pub const COMPACTION_SUMMARY_INSTRUCTION: &str = "Summarize the conversation above as a concise working-memory checkpoint another model continues the work from. Output only the summary: do not continue the conversation, answer anything in it, or call a tool.
 
-The user's messages are kept beside the summary as they were written, so capture what they mean for the work, not their words.
+This is working memory, not an archive. The resuming model still has its system instructions, pinned documents, the device's files, the user's recent messages as they were written beside this summary, and `jush conversation history` to search, read, or open anything left out. Capture what the user's messages mean for the work, not their words. Keep only what the next turns actively need; omit rules already in the system instructions, detail easily re-read from the device or history, and anything inactive or superseded.
 
 ## Goal
 ## The user's constraints and preferences
 ## Decisions
-What was decided, why, and what was ruled out.
+Active decisions, why, and what was ruled out.
 ## Progress
 ### Done
+Active-task milestones; condense finished earlier tasks to a one-line cue for `jush conversation history`.
 ### In progress
 ## Next steps
+Short ordered steps, high-level for later phases.
 ## Critical context
-Paths, names, ids, commands, numbers and error text needed to go on.
+Active locations, identifiers, error text, and non-obvious gotchas needed right away.
 
-Write \"(none)\" for an empty section, and keep every identifier exact. If the conversation starts with an earlier summary, update it: keep what still holds, change what changed, and drop what no longer holds.";
+Write \"(none)\" for an empty section, keep active identifiers exact, and drop inactive ones. When updating an earlier summary, prune aggressively: keep what still actively applies, update what changed, and replace finished or superseded detail with at most a one-line lookup cue.";
 
 /// How many passes a model switch runs to fit the new model's window, and how
 /// many a request the vendor refuses for its tokens runs before it fails.

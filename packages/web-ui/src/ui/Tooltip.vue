@@ -132,6 +132,16 @@ const props = withDefaults(defineProps<{
    * tip follows the pointer and the focus on it and stands by it.
    */
   trigger?: HTMLElement | null
+  /**
+   * A container whose matching descendants share this one tip instead of
+   * mounting a tip per item: `container` receives the delegated pointer and
+   * focus listeners, and `resolve` maps each event target to its trigger
+   * element and tip text (or null when the target carries no tip).
+   */
+  delegate?: {
+    container: HTMLElement | null | undefined
+    resolve: (target: Element) => { trigger: HTMLElement; content: SentenceText } | null
+  }
 }>(), {
   offset: 8,
   disabled: false,
@@ -149,13 +159,18 @@ const emit = defineEmits<{
 
 followPointer()
 
-/** The wrapper this component renders around its slot; none while `trigger` stands in for it. */
+/** The wrapper this component renders around its slot; none while `trigger` or `delegate` stands in for it. */
 const wrapperRef = ref<HTMLElement | null>(null)
+const delegatedTrigger = ref<HTMLElement | null>(null)
+const delegatedContent = ref<SentenceText | undefined>(undefined)
 /**
- * What the tip describes: the `trigger` element, or the wrapper. A computed rather than one ref both fill, since
- * the wrapper goes when a trigger arrives after the first render and would clear a shared ref as it unmounts.
+ * What the tip describes: the active delegated item, the `trigger` element, or
+ * the wrapper. A computed rather than one ref both fill, since the wrapper
+ * goes when a trigger arrives after the first render and would clear a shared
+ * ref as it unmounts.
  */
-const triggerRef = computed(() => props.trigger ?? wrapperRef.value)
+const triggerRef = computed(() => props.delegate ? delegatedTrigger.value : (props.trigger ?? wrapperRef.value))
+const tipContent = computed(() => props.delegate ? delegatedContent.value : props.content)
 const floatingRef = ref<HTMLElement | null>(null)
 const isOpen = ref(false)
 const hiddenByScroll = ref(false)
@@ -168,7 +183,7 @@ const elevation = useLayerElevation()
 const z = showAbove()
 const blockedByExclusive = computed(() => family == null && overlayStore.value.hasExclusive())
 const hasOverlay = computed(() => !!slots.overlay)
-const hasContent = computed(() => !!props.content?.trim() || hasOverlay.value)
+const hasContent = computed(() => !!tipContent.value?.trim() || hasOverlay.value)
 const canShow = computed(() => hasContent.value && !props.disabled && !blockedByExclusive.value)
 // One thing under the pointer gets one tip. A tip inside this one says the more
 // specific thing (why a control is disabled, under the tip that names it), so
@@ -246,6 +261,7 @@ let closeTimer: ReturnType<typeof setTimeout> | null = null
 let askedTimer: ReturnType<typeof setTimeout> | null = null
 let scrollTargets: EventTarget[] = []
 let stopClickOutside: (() => void) | undefined
+let triggerObserver: MutationObserver | undefined
 
 function onAnchorScroll() {
   hiddenByScroll.value = true
@@ -272,6 +288,8 @@ function unbindDismiss() {
   scrollTargets = []
   stopClickOutside?.()
   stopClickOutside = undefined
+  triggerObserver?.disconnect()
+  triggerObserver = undefined
 }
 
 // Listeners exist only while the tip is showing: dozens of tooltips sit idle on a screen.
@@ -289,6 +307,15 @@ function bindDismiss() {
     clearTimers()
     closeNow()
   })
+  // Dismiss if a delegated trigger unmounts while its tip is visible.
+  const host = props.delegate?.container
+  if (host) {
+    triggerObserver = new MutationObserver(() => {
+      if (delegatedTrigger.value && !delegatedTrigger.value.isConnected)
+        clearDelegated()
+    })
+    triggerObserver.observe(host, { childList: true, subtree: true })
+  }
 }
 
 function clearOpenTimer() {
@@ -323,6 +350,8 @@ function wanted(): boolean {
   if (!canShow.value)
     return false
   const trigger = triggerRef.value
+  if (props.delegate && !trigger?.isConnected)
+    return false
   return !props.showIf || (trigger != null && props.showIf(trigger))
 }
 
@@ -462,6 +491,109 @@ defineExpose({
   },
 })
 
+/** Which delegated trigger was pressed, so a click on one item never suppresses keyboard tips on another. */
+let pressedTrigger: HTMLElement | null = null
+
+function clearDelegated(): void {
+  clearTimers()
+  closeNow()
+  enteredAtRest = null
+  pressed = false
+  pressedTrigger = null
+  dismissed = false
+  delegatedTrigger.value = null
+  delegatedContent.value = undefined
+}
+
+function resolveDelegated(target: EventTarget | null) {
+  return props.delegate && target instanceof Element ? props.delegate.resolve(target) : null
+}
+
+function onDelegatedPointerover(event: PointerEvent) {
+  const resolved = resolveDelegated(event.target)
+  if (!resolved)
+    return
+  // Ignore moves between descendants of the same trigger, matching `pointerenter`.
+  if (resolveDelegated(event.relatedTarget)?.trigger === resolved.trigger)
+    return
+  if (resolved.trigger === delegatedTrigger.value) {
+    delegatedContent.value = resolved.content
+    return
+  }
+  if (delegatedTrigger.value)
+    onPointerleave()
+  pressed = resolved.trigger === pressedTrigger
+  delegatedTrigger.value = resolved.trigger
+  delegatedContent.value = resolved.content
+  onPointerenter(event)
+}
+
+function onDelegatedPointerout(event: PointerEvent) {
+  const left = resolveDelegated(event.target)?.trigger ?? null
+  if (!left)
+    return
+  const next = resolveDelegated(event.relatedTarget)?.trigger ?? null
+  if (next === left)
+    return
+  if (left === pressedTrigger) {
+    pressedTrigger = null
+    pressed = false
+  }
+  // Leaving an unrelated trigger must not dismiss another trigger's keyboard tip.
+  if (left !== delegatedTrigger.value)
+    return
+  onPointerleave()
+  delegatedTrigger.value = null
+  delegatedContent.value = undefined
+}
+
+function onDelegatedPointermove(event: PointerEvent) {
+  const current = delegatedTrigger.value
+  if (!current || resolveDelegated(event.target)?.trigger !== current)
+    return
+  onPointermove(event)
+}
+
+function onDelegatedPointerdown(event: PointerEvent) {
+  const resolved = resolveDelegated(event.target)
+  if (!resolved)
+    return
+  pressedTrigger = resolved.trigger
+  if (resolved.trigger !== delegatedTrigger.value) {
+    delegatedTrigger.value = resolved.trigger
+    delegatedContent.value = resolved.content
+  }
+  onPointerdown()
+}
+
+function onDelegatedFocusin(event: FocusEvent) {
+  const resolved = resolveDelegated(event.target)
+  if (!resolved)
+    return
+  if (delegatedTrigger.value !== resolved.trigger) {
+    clearTimers()
+    closeNow()
+    dismissed = false
+    enteredAtRest = null
+    delegatedTrigger.value = resolved.trigger
+  }
+  delegatedContent.value = resolved.content
+  pressed = resolved.trigger === pressedTrigger
+  onFocusin(event)
+}
+
+function onDelegatedFocusout(event: FocusEvent) {
+  const left = resolveDelegated(event.target)?.trigger ?? null
+  if (!left || left !== delegatedTrigger.value)
+    return
+  const next = resolveDelegated(event.relatedTarget)?.trigger ?? null
+  if (next === left)
+    return
+  scheduleClose()
+  delegatedTrigger.value = null
+  delegatedContent.value = undefined
+}
+
 /** Gives a `trigger` element the listeners the slot's wrapper has in the template, or takes them away. */
 function listen(element: HTMLElement, on: boolean): void {
   if (on) {
@@ -481,11 +613,39 @@ function listen(element: HTMLElement, on: boolean): void {
   element.removeEventListener('focusout', scheduleClose)
 }
 
+/** Gives a `delegate.container` element delegated pointer and focus listeners, or takes them away. */
+function listenDelegated(element: HTMLElement, on: boolean): void {
+  if (on) {
+    element.addEventListener('pointerover', onDelegatedPointerover)
+    element.addEventListener('pointerout', onDelegatedPointerout)
+    element.addEventListener('pointermove', onDelegatedPointermove)
+    element.addEventListener('pointerdown', onDelegatedPointerdown, { capture: true })
+    element.addEventListener('focusin', onDelegatedFocusin)
+    element.addEventListener('focusout', onDelegatedFocusout)
+    return
+  }
+  element.removeEventListener('pointerover', onDelegatedPointerover)
+  element.removeEventListener('pointerout', onDelegatedPointerout)
+  element.removeEventListener('pointermove', onDelegatedPointermove)
+  element.removeEventListener('pointerdown', onDelegatedPointerdown, { capture: true })
+  element.removeEventListener('focusin', onDelegatedFocusin)
+  element.removeEventListener('focusout', onDelegatedFocusout)
+}
+
 watch(() => props.trigger, (element, before) => {
   if (before)
     listen(before, false)
   if (element)
     listen(element, true)
+}, { immediate: true })
+
+watch(() => props.delegate?.container, (element, before) => {
+  if (before) {
+    listenDelegated(before, false)
+    clearDelegated()
+  }
+  if (element)
+    listenDelegated(element, true)
 }, { immediate: true })
 
 onBeforeUnmount(() => {
@@ -498,13 +658,15 @@ onBeforeUnmount(() => {
   }
   if (props.trigger)
     listen(props.trigger, false)
+  if (props.delegate?.container)
+    listenDelegated(props.delegate.container, false)
 })
 </script>
 
 <template>
   <component
     :is="props.tag"
-    v-if="!props.trigger"
+    v-if="!props.trigger && !props.delegate"
     ref="wrapperRef"
     v-bind="attrs"
     @pointerenter="onPointerenter"
@@ -548,7 +710,7 @@ onBeforeUnmount(() => {
         role="tooltip"
       >
         <slot v-if="hasOverlay" name="overlay" />
-        <span v-else class="line-clamp-(--hint-lines)">{{ props.content }}</span>
+        <span v-else class="line-clamp-(--hint-lines)">{{ tipContent }}</span>
       </div>
     </Transition>
   </Teleport>

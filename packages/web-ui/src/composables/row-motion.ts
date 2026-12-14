@@ -117,29 +117,68 @@ export function keptStill(before: RowsBefore, kept: readonly KeptRow[], indexOf:
   return { ...before, tops, heights }
 }
 
-/** The moves of a row that are running. */
-function moving(row: HTMLElement): Animation[] {
-  return row.getAnimations().filter((move) => move.id === ROW_MOVE_ID)
+/** Running `ROW_MOVE_ID` animations per row, avoiding `row.getAnimations()` style flushes. */
+const rowMoves = new WeakMap<HTMLElement, Set<Animation>>()
+
+/** Active height-changing animations (such as `Fold` and `RowRoll`) counted per row. */
+const heightMotionCount = new WeakMap<HTMLElement, number>()
+
+function cancelRowMoves(row: HTMLElement): void {
+  const active = rowMoves.get(row)
+  if (!active)
+    return
+  rowMoves.delete(row)
+  for (const move of active)
+    move.cancel()
+}
+
+function trackRowMove(row: HTMLElement, move: Animation): void {
+  let active = rowMoves.get(row)
+  if (!active) {
+    active = new Set()
+    rowMoves.set(row, active)
+  }
+  active.add(move)
+  const release = () => {
+    const current = rowMoves.get(row)
+    if (!current)
+      return
+    current.delete(move)
+    if (current.size === 0)
+      rowMoves.delete(row)
+  }
+  // A move that a later one replaces is canceled, which rejects `finished`.
+  move.finished.then(release, release)
+}
+
+/**
+ * Marks `element`'s enclosing list row as animating its own height until the
+ * returned cleanup runs. Called by in-row height animations (`Fold`,
+ * `RowRoll`) so `moveRows` checks each row in O(1) without walking the DOM
+ * subtree via `getAnimations({ subtree: true })`.
+ */
+export function beginRowHeightMotion(element: Element | null | undefined): () => void {
+  const row = element?.closest<HTMLElement>(ROW) ?? null
+  if (!row)
+    return () => {}
+  heightMotionCount.set(row, (heightMotionCount.get(row) ?? 0) + 1)
+  let ended = false
+  return () => {
+    if (ended)
+      return
+    ended = true
+    const next = (heightMotionCount.get(row) ?? 1) - 1
+    if (next <= 0)
+      heightMotionCount.delete(row)
+    else
+      heightMotionCount.set(row, next)
+  }
 }
 
 /** Puts every row of `scroller` at its place at once, ending the moves that run. */
 export function stopRowMoves(scroller: HTMLElement): void {
   for (const row of scroller.querySelectorAll<HTMLElement>(ROW))
-    for (const move of moving(row))
-      move.cancel()
-}
-
-/** The properties whose animation changes an element's height. */
-const HEIGHT_PROPERTIES = new Set(['height', 'maxHeight', 'blockSize', 'gridTemplateRows', 'grid-template-rows', 'max-height', 'block-size'])
-
-/** Whether `animation` changes the height of its element, as a fold or a roll of a row's face does. */
-function changesHeight(animation: Animation): boolean {
-  if (animation.id === ROW_MOVE_ID)
-    return false
-  if (animation instanceof CSSTransition)
-    return HEIGHT_PROPERTIES.has(animation.transitionProperty)
-  const effect = animation.effect
-  return effect instanceof KeyframeEffect && effect.getKeyframes().some((frame) => Object.keys(frame).some((name) => HEIGHT_PROPERTIES.has(name)))
+    cancelRowMoves(row)
 }
 
 /**
@@ -186,13 +225,24 @@ export function moveRows(scroller: HTMLElement, before: RowsBefore, heights: Map
     return
   }
   const keys = rows.map((row) => row.dataset['rowKey']!)
-  const growing = rows.findIndex((row) => row.getAnimations({ subtree: true }).some(changesHeight))
-  const changed = keys.some((key) => !before.tops.has(key)) || [...before.tops.keys()].some((key) => !keys.includes(key))
-  const starts = rows.flatMap((row, index) =>
-    growing < 0 || !before.tops.has(keys[index]!) || (changed && index < growing) ? [row] : [])
-  for (const row of starts)
-    for (const move of moving(row))
-      move.cancel()
+  const keySet = new Set(keys)
+  const growing = rows.findIndex((row) => (heightMotionCount.get(row) ?? 0) > 0)
+  let changed = keys.some((key) => !before.tops.has(key))
+  if (!changed) {
+    for (const key of before.tops.keys()) {
+      if (!keySet.has(key)) {
+        changed = true
+        break
+      }
+    }
+  }
+  const starts = new Set<HTMLElement>()
+  for (const [index, row] of rows.entries()) {
+    if (growing < 0 || !before.tops.has(keys[index]!) || (changed && index < growing)) {
+      starts.add(row)
+      cancelRowMoves(row)
+    }
+  }
   const top = scroller.getBoundingClientRect().top
   const scrolled = scroller.scrollTop - before.scrollTop
   const view = scroller.clientHeight
@@ -228,7 +278,7 @@ export function moveRows(scroller: HTMLElement, before: RowsBefore, heights: Map
     const now = box.top - top
     const was = before.tops.get(key)
     let from = 0
-    if (starts.includes(row)) {
+    if (starts.has(row)) {
       if (was !== undefined) {
         from = was + grown.get(key)! - now
         if (from > 0 && index <= tailRow)
@@ -251,7 +301,6 @@ export function moveRows(scroller: HTMLElement, before: RowsBefore, heights: Map
       { duration: ROW_MOVE_MS, easing: CHROME_ROLL_EASING, composite: 'add' },
     )
     move.id = ROW_MOVE_ID
-    // A move that a later one replaces is canceled, which rejects `finished`.
-    move.finished.catch(() => {})
+    trackRowMove(row, move)
   }
 }
