@@ -302,7 +302,14 @@
     "auth_unsupported": "Der Anbieter akzeptiert diese Art von Zugangsdaten nicht.",
     "auth_refresh_failed": "Die Anmeldung beim Anbieter konnte nicht erneuert werden.",
     "interrupted": "Die Runde wurde unterbrochen, bevor sie fertig war.",
-    "edit_media_not_stored": "Eine Datei dieser Nachricht ist nicht beim Chat gespeichert, daher kann eine Bearbeitung sie nicht behalten."
+    "edit_media_not_stored": "Eine Datei dieser Nachricht ist nicht beim Chat gespeichert, daher kann eine Bearbeitung sie nicht behalten.",
+    "proxy_name_taken": "Ein anderer Proxy hat bereits diesen Namen.",
+    "proxy_not_found": "Der Proxy wurde nicht gefunden.",
+    "proxy_in_use": "Dieser Proxy wird verwendet. Wähle zuerst einen anderen Proxy für die Konten, die ihn nutzen, oder warte, bis eine Anmeldung darüber endet.",
+    "account_on_shared_machine": "Dieses Konto ist auf dem gemeinsamen Abonnement-Rechner. Melde dich erneut an, um über einen Proxy zu verbinden.",
+    "machine_not_stopped": "Die Änderung ist gespeichert, aber der Rechner eines Kontos wurde nicht angehalten. Er nimmt keine neuen Anfragen an und hält vor der nächsten an.",
+    "proxies_unavailable": "Dieser Server kann gerade keine Verbindungen über Proxys herstellen. Eine Person mit Administratorrechten sieht den Grund unter Einstellungen › Proxys.",
+    "choose_through": "Wähle, ob das Konto über den Server oder einen Proxy verbindet."
   },
   "common": {
     "ok": "OK",

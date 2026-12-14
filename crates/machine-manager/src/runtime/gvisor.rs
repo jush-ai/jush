@@ -6,7 +6,7 @@ use std::{net::Ipv4Addr, path::Path, rc::Rc};
 
 use jush_machine_manager_protocol::image::PROGRAMS_PATH;
 use jush_machine_manager_protocol::{
-    BaseVersion, Capacity, DeviceId, LeftSandbox, MachineImageState, SandboxMachine, Volume,
+    BaseVersion, Capacity, DeviceId, LeftSandbox, MachineImageState, MachineNetwork, SandboxMachine, Volume,
 };
 use jush_runner_protocol::boot::ManagedBoot;
 
@@ -15,10 +15,7 @@ use crate::{
     blocking,
     config::Config,
     manager::{Core, OpError, Parts},
-    network::{
-        CloudNetwork,
-        slots::{Slot, SlotPool},
-    },
+    network::{CloudNetwork, slots::Slot},
     sandbox::{
         Sandbox,
         files::USER_ID,
@@ -32,15 +29,15 @@ use crate::{
         store::{ImagePair, ImageStore, Retention},
         working::{WorkingPair, new_generation},
     },
-    tools::{Tool, ToolError, Tools},
+    tools::{Tool, Tools},
 };
 
-/// What the gVisor runtime's devices share, made once at startup.
+/// What the gVisor runtime's devices share, made once at startup; its
+/// sandboxes take their network slots from the core's.
 pub struct Gvisor {
     pub runsc: Runsc,
     pub store: ImageStore,
     pub network: CloudNetwork,
-    pub slots: SlotPool,
 }
 
 impl Gvisor {
@@ -50,7 +47,6 @@ impl Gvisor {
             runsc: Runsc::new(tools.clone(), config.runtime(), config.limits.is_some()),
             network: CloudNetwork::new(config.subnet, dns, tools.path(Tool::Nft).to_owned()),
             store: ImageStore::new(config.images()),
-            slots: SlotPool::new(config.subnet, config.slots),
         }
     }
 }
@@ -129,7 +125,8 @@ impl Device {
                 boot,
                 machine,
                 capacity,
-            } => self.wake(&boot, machine, capacity).await,
+                network,
+            } => self.wake(&boot, machine, capacity, &network).await,
             DeviceOp::Hibernate { retention } => {
                 self.stop().await?;
                 self.save(retention).await
@@ -160,23 +157,36 @@ impl Device {
         }
     }
 
-    /// Waits for the sandbox's exit; without a sandbox, forever.
-    pub async fn exited(&mut self) -> Result<(), ToolError> {
+    /// Waits for the sandbox's exit, or its sing-box's; without a sandbox,
+    /// forever.
+    pub async fn exited(&mut self) -> std::io::Result<()> {
         match &mut self.sandbox {
             Some(sandbox) => sandbox.exited().await,
             None => std::future::pending().await,
         }
     }
 
-    /// The slot and the machine of the running sandbox; none when it is
-    /// stopped.
-    pub fn running(&self) -> Option<(Slot, SandboxMachine)> {
-        self.sandbox.as_ref().and_then(Sandbox::admitted)
+    /// The slot the host's firewall admits and the machine of the running
+    /// sandbox; none when it is stopped. One behind a proxy has no such
+    /// slot.
+    pub fn running(&self) -> Option<(Option<Slot>, SandboxMachine)> {
+        let sandbox = self.sandbox.as_ref()?;
+        let (slot, machine) = sandbox.admitted()?;
+        Some(((!sandbox.proxied()).then_some(slot), machine))
+    }
+
+    /// Whether the running sandbox is behind a proxy.
+    pub fn proxied(&self) -> bool {
+        self.sandbox.as_ref().is_some_and(Sandbox::proxied)
     }
 
     /// Hands the running sandbox's boot, programs' base and machine over
-    /// to the next manager, releasing nothing of it.
+    /// to the next manager, releasing nothing of it; one behind a proxy is
+    /// not handed over.
     pub fn leave(mut self) -> Option<LeftSandbox> {
+        if self.proxied() {
+            return None;
+        }
         let (record, programs, machine) = self.sandbox.take().and_then(Sandbox::leave)?;
         Some(LeftSandbox {
             device: self.device.clone(),
@@ -199,7 +209,7 @@ impl Device {
     }
 
     /// Stops the sandbox, if any; a failed close keeps it, and its slot.
-    async fn stop(&mut self) -> Result<(), OpError> {
+    pub async fn stop(&mut self) -> Result<(), OpError> {
         let Some(mut sandbox) = self.sandbox.take() else {
             return Ok(());
         };
@@ -225,14 +235,19 @@ impl Device {
     /// Starts the device's sandbox on its newest storage: the working pair a
     /// crash left, saved first, else the committed generation, else a new one
     /// at `capacity`. An image smaller than `capacity` is enlarged before it
-    /// is mounted.
+    /// is mounted. The sandbox reaches the network as `network` says; a
+    /// running one with another network is refused.
     async fn wake(
         &mut self,
         boot: &ManagedBoot,
         machine: SandboxMachine,
         capacity: Capacity,
+        network: &MachineNetwork,
     ) -> Result<(), OpError> {
-        if self.sandbox.is_some() {
+        if let Some(sandbox) = &self.sandbox {
+            if sandbox.network() != network {
+                return Err(OpError::NetworkChanged);
+            }
             return Ok(());
         }
         self.save(Retention::of(machine)).await?;
@@ -257,7 +272,7 @@ impl Device {
         let copied = self.stage_working(state, capacity, stage.path()).await;
         stage.remove().await;
         copied?;
-        let lease = self.core.gvisor().slots.take()?;
+        let lease = self.core.slots.take()?;
         let mut sandbox = Sandbox::new(&self.core, lease);
         let started = sandbox
             .start(
@@ -269,6 +284,7 @@ impl Device {
                 &runner_release,
                 boot,
                 machine,
+                network,
             )
             .await;
         let Err(error) = started else {

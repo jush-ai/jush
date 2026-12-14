@@ -8,7 +8,7 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use jush_web_api_protocol::ids::{CredentialId, ProviderId, UserId};
+use jush_web_api_protocol::ids::{CredentialId, ProviderId, ProxyId, UserId};
 
 const NONCE_BYTES: usize = 12;
 
@@ -24,6 +24,8 @@ pub enum Row<'a> {
     Config(&'a ProviderId),
     /// A subscription account's secret document.
     Secret(&'a ProviderId, &'a CredentialId),
+    /// A proxy's configuration.
+    Proxy(&'a ProxyId),
     /// A plugin's secret for a user, by the plugin's id and the secret's
     /// name.
     PluginSecret {
@@ -55,6 +57,7 @@ impl Row<'_> {
                 b"demi account secret",
                 vec![provider.as_str(), credential.as_str()],
             ),
+            Self::Proxy(proxy) => (b"jush proxy config", vec![proxy.as_str()]),
             Self::PluginSecret { plugin, user, name } => {
                 (b"demi plugin secret", vec![*plugin, user.as_str(), *name])
             }

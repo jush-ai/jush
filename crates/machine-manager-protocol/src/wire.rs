@@ -7,6 +7,7 @@ use jush_runner_protocol::boot::ManagedBoot;
 use jush_shared_types::LogLine;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::proxy::{MachineNetwork, ProxyConfig};
 use crate::{BaseVersion, Isolation, MachineImageState, MoveStatus, NetworkRules, RuntimeOffer, RuntimeState, Volume};
 
 /// The longest line either end reads, its newline excluded: a reader holds a
@@ -17,7 +18,7 @@ pub const MAX_LINE_BYTES: usize = 1 << 20;
 /// The wire's version, which the manager's `hello` names. The backend and
 /// the manager of a deployment run one release, so a change to any message
 /// changes it.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// A request: an id the client chooses, which its reply names, and the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
@@ -47,6 +48,8 @@ pub enum MachineCall {
     Reset(#[garde(dive)] ResetParams),
     SetNetworkRules(#[garde(skip)] SetNetworkRulesParams),
     SetIsolation(#[garde(skip)] SetIsolationParams),
+    Remove(#[garde(dive)] RemoveParams),
+    TestProxy(#[garde(skip)] TestProxyParams),
 }
 
 impl MachineCall {
@@ -64,6 +67,8 @@ impl MachineCall {
             Self::Reset(_) => "reset",
             Self::SetNetworkRules(_) => "set_network_rules",
             Self::SetIsolation(_) => "set_isolation",
+            Self::Remove(_) => "remove",
+            Self::TestProxy(_) => "test_proxy",
         }
     }
 }
@@ -164,17 +169,49 @@ pub struct WakeParams {
     /// Which machine the device is, whose memory limit the sandbox gets.
     #[garde(skip)]
     pub machine: SandboxMachine,
+    /// How the machine reaches the network, fixed until it stops: a proxy
+    /// only for an account's machine, which the manager refuses otherwise.
+    #[garde(skip)]
+    pub network: MachineNetwork,
 }
 
 /// Which managed machine a sandbox runs
-/// (`crates/backend-cloud/src/lib.rs`): a user's Cloud, or the
-/// Subscriptions machine, which has a memory limit of its own and keeps only its
-/// current generation.
+/// (`crates/backend-cloud/src/lib.rs`): a user's Cloud; the Subscriptions
+/// machine; or the machine of one subscription account. The last two have
+/// memory limits of their own, keep only their current generation and reach
+/// the internet whatever the network policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMachine {
     Cloud,
     Subscriptions,
+    Account,
+}
+
+/// End the device's sandbox, if it runs, and delete its storage on either
+/// isolation: a device that has none is no error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveParams {
+    #[garde(length(min = 1))]
+    pub device_id: String,
+}
+
+/// Connect through a proxy from an egress namespace of its own, with no
+/// machine, and answer where the connection came out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestProxyParams {
+    pub proxy: ProxyConfig,
+}
+
+/// What a test of a proxy found: the address the internet saw, and how long
+/// the request took, in milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProxyTested {
+    pub address: String,
+    pub ms: u64,
 }
 
 /// Stop execution, save storage and release runtime resources.
@@ -228,12 +265,15 @@ pub struct ResetParams {
 )]
 pub enum MachineResponse {
     /// The manager's first message on a connection: the wire version it
-    /// speaks, and what it can do with each isolation.
+    /// speaks, what it can do with each isolation, and why it can't run an
+    /// account's machine behind a proxy, none when it can.
     Hello {
         #[garde(skip)]
         version: u32,
         #[garde(skip)]
         runtimes: Vec<RuntimeOffer>,
+        #[garde(skip)]
+        proxies_unavailable: Option<String>,
     },
     /// The operation's result, which the client decodes as the operation's
     /// [`Operation::Output`] once it knows which request this answers.
@@ -328,6 +368,8 @@ operations! {
     ResetParams => Reset: (),
     SetNetworkRulesParams => SetNetworkRules: (),
     SetIsolationParams => SetIsolation: (),
+    RemoveParams => Remove: (),
+    TestProxyParams => TestProxy: ProxyTested,
 }
 
 /// A line that is not a message of this wire.

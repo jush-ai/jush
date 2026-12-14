@@ -48,7 +48,7 @@ pub use releases::{Distribution, Fetch, FollowedReleases};
 pub use tools::{ToolEvent, ToolServer, tool_result};
 pub use placement::{
     AccountMachine, AccountWork, CliSite, CliStart, CliStarter, CliSystem, CliWork, ConfigDir,
-    Handover, Placed, Placement, StartError, StartStage, StartSteps, WorkLease,
+    Handover, MachineTarget, Placed, Placement, StartError, StartStage, StartSteps, WorkLease,
 };
 
 /// A subscription's CLI, as the Subscriptions machine runs it.

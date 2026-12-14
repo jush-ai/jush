@@ -48,6 +48,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use jush_device_interface::{DeviceError, Process, SpawnRequest};
+use jush_provider_common::credentials::{AccountMachineRef, LoginPlace};
 use jush_shared_types::DownloadProgress;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 use tokio_util::sync::CancellationToken;
@@ -214,6 +215,13 @@ pub trait Placement {
     /// The idle processes of the placement's machine, which every placement
     /// of that machine shares, of every CLI.
     fn idle(&self) -> Arc<IdleProcesses>;
+
+    /// The machine of the account's own a sign-in's placement made for it,
+    /// with the hold that keeps it until the account names it; none on the
+    /// Subscriptions machine, and for any other work.
+    fn sign_in_machine(&self) -> Option<AccountMachineRef> {
+        None
+    }
 }
 
 /// A started CLI process and its own directory, with how long each step of
@@ -304,12 +312,27 @@ pub trait ConfigDir {
 pub type AccountWork =
     Box<dyn FnOnce(Rc<dyn Placement>, CancellationToken) -> LocalBoxFuture<'static, ()> + Send>;
 
-/// The machine account work runs on, the Subscriptions machine, as the backend
-/// gives it to a sign-in and a usage probe from any thread.
+/// Which machine account work runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineTarget {
+    /// A sign-in's: the Subscriptions machine, or a new machine of the
+    /// account's own, as the server's choice and the sign-in's place decide.
+    SignIn(LoginPlace),
+    /// The account `id`'s: the machine its record names.
+    Account(String),
+    /// The account `id`'s, for routine work, such as a usage reading nobody
+    /// asked for: the Subscriptions machine, or the account's own only while
+    /// it runs. Routine work starts no machine.
+    Routine(String),
+}
+
+/// The machines account work runs on, the Subscriptions machine and the
+/// accounts' own, as the backend gives them to a sign-in and a usage probe
+/// from any thread.
 pub trait AccountMachine: Send + Sync {
     /// Runs `work` of the CLI `cli` for the provider entry `entry`, or the
-    /// login that is to make it, where the machine is reached, and answers
-    /// once it ended.
+    /// login that is to make it, where `target`'s machine is reached, and
+    /// answers once it ended.
     ///
     /// Dropping the answer fires the token `work` received; `work` runs to its
     /// end either way.
@@ -317,12 +340,26 @@ pub trait AccountMachine: Send + Sync {
         &self,
         cli: &'static Cli,
         entry: String,
+        target: MachineTarget,
         work: AccountWork,
     ) -> BoxFuture<'static, Result<(), StartError>>;
 
-    /// Deletes the directory of the removed account `account`.
+    /// Deletes the directory of `account`, which the entry `entry` removes.
     ///
     /// No process of it starts meanwhile, every one it has is closed and
-    /// awaited first, and a start that waited fails with the removal.
-    fn remove_account(&self, account: String) -> BoxFuture<'static, Result<(), StartError>>;
+    /// awaited first, and a start that waited fails with the removal. The
+    /// same vendor account in another user's entry has the same id, and so
+    /// the same directory: the directory goes with the last account that
+    /// names it, and until then nothing of it changes.
+    fn remove_account(&self, entry: String, account: String) -> BoxFuture<'static, Result<(), StartError>>;
+
+    /// Whether routine work of `account` of the entry `entry`, such as a usage
+    /// reading nobody asked for, may run now: the Subscriptions machine
+    /// always takes it, and starts for it; a machine of the account's own
+    /// only while it runs, so that reading every account's usage starts no
+    /// machine.
+    fn takes_routine_work(&self, entry: String, account: String) -> BoxFuture<'static, Result<bool, StartError>> {
+        let _ = (entry, account);
+        Box::pin(async { Ok(true) })
+    }
 }

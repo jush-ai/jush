@@ -16,6 +16,7 @@ import {
   Info,
   ListOrdered,
   MonitorX,
+  Network,
   Plug,
   Plus,
   RefreshCw,
@@ -93,11 +94,14 @@ import {
   type SettingsModelSearch,
   type SettingsModelEditor,
   type SettingsCompatibleShapes,
+  type SettingsProviderAccount,
   type SettingsProviderEntry,
   type SettingsProviderHeader,
   type SettingsProviderOperation,
   type SettingsProviderModel,
+  type SettingsProxyChoice,
   type SettingsRotation,
+  type SettingsThrough,
   type SettingsVendor,
 } from './types'
 import { formatTokens } from '../ui/token-count'
@@ -139,6 +143,10 @@ import type { TitleText } from '../ui/ui-text'
  * Smart first warn, once, that several accounts or their rotation may
  * violate the provider's terms, at the user's own risk
  * (`crates/provider-registry/src/rotation.rs`).
+ *
+ * An account whose CLI runs on the server's machines has its own Connect
+ * Through once the server has a complete proxy: the server, or one of the
+ * proxies (`crates/backend-http/src/proxies.rs`).
  *
  * The list has no Subscriptions group while the instance offers none.
  */
@@ -196,6 +204,14 @@ const props = defineProps<{
    */
   devices?: MenuDevice[]
   /**
+   * The server's complete proxies, which an account on the server's machines
+   * may connect through (its Connect Through); absent until the page knows
+   * them. Without one, only an account that goes through a proxy has the row.
+   */
+  proxyChoices?: readonly SettingsProxyChoice[]
+  /** Changes what an account on a machine of its own connects through. */
+  onSetAccountThrough?: Action<[provider: SettingsProviderEntry, accountId: string, through: SettingsThrough]>
+  /**
    * Share's keys, by which another Jush server uses an entry the user
    * manages, as every entry the page lists is; absent, no entry has Share.
    */
@@ -221,7 +237,12 @@ const emit = defineEmits<{
   addCompatible: []
   /** Another Jush's provider, created at once without its share key. */
   addBorrowed: []
-  signIn: [provider: SettingsProviderEntry]
+  /**
+   * Sign in to the provider: `through` is what the account connects through,
+   * for a sign-in to an account that already has its place; absent, the host
+   * asks when the family's CLI runs on the server's machines.
+   */
+  signIn: [provider: SettingsProviderEntry, through?: SettingsThrough]
   /** Test the provider; a subscription names the account to test with. */
   test: [provider: SettingsProviderEntry, accountId?: string]
   refresh: [provider: SettingsProviderEntry]
@@ -1031,6 +1052,79 @@ function throughDescriptions(provider: SettingsProviderEntry): { text: string; s
   ]
 }
 
+/**
+ * Whether an account has its own Connect Through: one on the server's
+ * machines, once the server has a complete proxy, or while it goes through
+ * a proxy, so it can come back to the server.
+ */
+function accountThroughShown(account: SettingsProviderAccount): boolean {
+  const place = account.place
+  return !!place && !!props.proxyChoices && (props.proxyChoices.length > 0 || place.through.kind === 'proxy')
+}
+
+/** The proxy an account goes through, among the complete ones; null for the server, and for one no longer complete. */
+function accountProxy(account: SettingsProviderAccount): SettingsProxyChoice | null {
+  const through = account.place?.through
+  return through?.kind === 'proxy' ? props.proxyChoices?.find((proxy) => proxy.id === through.id) ?? null : null
+}
+
+/** What an account's Connect Through shows: Server, its proxy's name, or Incomplete Proxy. */
+function accountThroughLabel(account: SettingsProviderAccount): string {
+  if (account.place?.through.kind !== 'proxy') {
+    return t('providers.connection.throughServer')
+  }
+  return accountProxy(account)?.name ?? t('providers.connection.throughProxyIncomplete')
+}
+
+function sameThrough(a: SettingsThrough, b: SettingsThrough): boolean {
+  return a.kind === b.kind && (a.kind === 'server' || (b.kind === 'proxy' && a.id === b.id))
+}
+
+/**
+ * Chooses what an account connects through:
+ *
+ * - Back to the server asks first, since the vendor then sees the server's
+ *   address.
+ * - From one proxy to another changes at once.
+ * - A proxy for an account on the Subscriptions machine asks to sign in
+ *   again, which gives it a machine of its own behind the proxy.
+ */
+function chooseAccountThrough(provider: SettingsProviderEntry, account: SettingsProviderAccount, through: SettingsThrough): void {
+  const place = account.place
+  if (!place || sameThrough(place.through, through)) {
+    return
+  }
+  const operation = providerOperation(provider.id, { kind: 'account', accountId: account.id, action: 'through' })
+  if (through.kind === 'server') {
+    const proxy = accountProxy(account)
+    ask({
+      title: t('providers.place.server.title'),
+      action: t('providers.place.server.action'),
+      body: [
+        proxy
+          ? t('providers.place.server.body', { account: account.label, proxy: proxy.name })
+          : t('providers.place.server.bodyUnnamed', { account: account.label }),
+      ],
+      operation,
+      run: () => props.onSetAccountThrough?.(provider, account.id, through),
+    })
+    return
+  }
+  const chosen = through.id
+  const proxy = props.proxyChoices?.find((choice) => choice.id === chosen)?.name ?? ''
+  if (!place.ownMachine) {
+    ask({
+      title: t('providers.place.signIn.title', { proxy }),
+      action: t('providers.account.signInAgain'),
+      body: [t('providers.place.signIn.body', { account: account.label, proxy })],
+      operation,
+      run: () => emit('signIn', provider, through),
+    })
+    return
+  }
+  void props.onSetAccountThrough?.(provider, account.id, through)
+}
+
 /** Whether the backend's catalog, which lists the shapes a compatible API may choose, is read. */
 const shapesRead = computed(() => (props.vendorLoad ?? 'ready') === 'ready')
 
@@ -1353,14 +1447,53 @@ function endpointDescription(provider: SettingsProviderEntry): string | undefine
                       :observed-at="account.quotaAt"
                       :error="usageFailures?.[selected.id]?.[account.id]"
                     />
+                    <!-- An account on the server's machines reaches the vendor from the server
+                         or through one of its proxies, its own choice, as the vendor sees it. -->
+                    <div
+                      v-if="accountThroughShown(account)"
+                      class="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5"
+                    >
+                      <span class="select-none text-setting-small text-fg-body">{{ t('providers.connection.through') }}</span>
+                      <Dropdown
+                        size="sm"
+                        :overlay-store="overlayStore"
+                        variant="default"
+                        :trigger-label="t('providers.connection.through')"
+                        :icon="account.place?.through.kind === 'proxy' ? Network : Server"
+                        :disabled="busy(selected.id)"
+                      >
+                        <template #trigger>{{ accountThroughLabel(account) }}</template>
+                        <template #content="{ close }">
+                          <Menu>
+                            <MenuItem
+                              :icon="Server"
+                              :label="t('providers.connection.throughServer')"
+                              choice
+                              :is-selected="account.place?.through.kind === 'server'"
+                              @select="close(); chooseAccountThrough(selected!, account, { kind: 'server' })"
+                            />
+                            <MenuDivider v-if="proxyChoices?.length" />
+                            <MenuItem
+                              v-for="proxy in proxyChoices ?? []"
+                              :key="proxy.id"
+                              :icon="Network"
+                              :label="proxy.name"
+                              choice
+                              :is-selected="account.place?.through.kind === 'proxy' && account.place.through.id === proxy.id"
+                              @select="close(); chooseAccountThrough(selected!, account, { kind: 'proxy', id: proxy.id })"
+                            />
+                          </Menu>
+                        </template>
+                      </Dropdown>
+                    </div>
                   </template>
                   <!-- A sign-in that names the account replaces its sign-in, so it skips the
-                       warning about several accounts. -->
+                       warning about several accounts, and keeps what it connects through. -->
                   <Button
                     size="sm"
                     v-if="account.signedOut"
                     :disabled="busy(selected.id)"
-                    @click="emit('signIn', selected)"
+                    @click="emit('signIn', selected, account.place?.through)"
                     >{{ t('providers.account.signInAgain') }}</Button
                   >
                   <Button

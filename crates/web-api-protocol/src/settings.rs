@@ -101,6 +101,36 @@ pub enum IsolationDownload {
     Failed { message: String },
 }
 
+/// Where a new sign-in of a subscription account that connects from the
+/// server runs, which the master chooses in Settings › Cloud. A sign-in
+/// through a proxy always gets a machine of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionMachines {
+    /// On the one Subscriptions machine.
+    #[default]
+    Shared,
+    /// On a machine of the account's own.
+    PerAccount,
+}
+
+serde_plain::derive_display_from_serialize!(SubscriptionMachines);
+serde_plain::derive_fromstr_from_deserialize!(SubscriptionMachines);
+
+/// `GET /settings/subscription-machines`, which only the master reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscriptionMachinesSetting {
+    pub machines: SubscriptionMachines,
+}
+
+/// `PUT /settings/subscription-machines`, which only the master sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct SetSubscriptionMachines {
+    #[garde(skip)]
+    pub machines: SubscriptionMachines,
+}
+
 /// `PUT /settings/cloud-isolation`, which only the master sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields)]

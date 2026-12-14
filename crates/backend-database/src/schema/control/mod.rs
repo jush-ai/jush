@@ -90,6 +90,7 @@ mod from_0_1_65_dev_device_tabs;
 mod from_0_1_65_dev_interrupted_roots;
 mod from_0_1_65_dev_comments_on;
 mod from_0_1_65_dev_subagent_web_search;
+mod from_0_1_65_dev_account_machines;
 mod from_0_1_65_dev_credential_requests;
 mod from_0_1_5979_devices;
 mod from_0_1_5979_subscription_devices;
@@ -484,5 +485,9 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_1_65_dev_subagent_web_search.sql"),
         migration: from_0_1_65_dev_subagent_web_search::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_1_65_dev_account_machines.sql"),
+        migration: from_0_1_65_dev_account_machines::MIGRATION,
     },
 ];

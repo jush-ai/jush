@@ -266,7 +266,7 @@ export function cloudSection(): SettingsNavItem {
     label: t('cloud.title'),
     icon: CloudCog,
     keywords: words(t('sections.cloud.keywords')),
-    settings: [{ label: t('cloud.isolation') }, { label: t('cloud.policy') }],
+    settings: [{ label: t('cloud.isolation') }, { label: t('cloud.machines') }, { label: t('cloud.policy') }],
   }
 }
 
@@ -279,6 +279,33 @@ export function withCloudSection(groups: SettingsNavGroup[], role: UserRole): Se
   return groups.map((group) =>
     group.items.some((item) => item.id === 'users')
       ? { ...group, items: group.items.flatMap((item) => (item.id === 'users' ? [item, cloud] : [item])) }
+      : group,
+  )
+}
+
+/** Settings › Proxies, which only the master and admins have. */
+export function proxiesSection(): SettingsNavItem {
+  return {
+    id: 'proxies',
+    label: t('proxies.title'),
+    icon: Network,
+    keywords: words(t('sections.proxies.keywords')),
+  }
+}
+
+/**
+ * The rail with Proxies after Users and Cloud, for a user whose role manages
+ * accounts; the rail unchanged for a user's.
+ */
+export function withProxiesSection(groups: SettingsNavGroup[], role: UserRole): SettingsNavGroup[] {
+  if (role === 'user') {
+    return groups
+  }
+  const proxies = proxiesSection()
+  const after = groups.some((group) => group.items.some((item) => item.id === 'cloud')) ? 'cloud' : 'users'
+  return groups.map((group) =>
+    group.items.some((item) => item.id === after)
+      ? { ...group, items: group.items.flatMap((item) => (item.id === after ? [item, proxies] : [item])) }
       : group,
   )
 }

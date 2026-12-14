@@ -302,7 +302,14 @@
     "auth_unsupported": "供应商不接受此类凭据。",
     "auth_refresh_failed": "无法刷新供应商的登录。",
     "interrupted": "轮次在完成前被中断。",
-    "edit_media_not_stored": "此消息中的某个文件未随对话存储，因此编辑时无法保留。"
+    "edit_media_not_stored": "此消息中的某个文件未随对话存储，因此编辑时无法保留。",
+    "proxy_name_taken": "已有另一个代理使用这个名称。",
+    "proxy_not_found": "找不到这个代理。",
+    "proxy_in_use": "这个代理正在使用中。请先为使用它的账户选择其他代理，或等待通过它进行的登录结束。",
+    "account_on_shared_machine": "这个账户位于共享的订阅机器上。要通过代理连接，请重新登录。",
+    "machine_not_stopped": "更改已保存，但有一个账户的机器没有停止。它不再接受新请求，并会在下一个请求前停止。",
+    "proxies_unavailable": "这台服务器目前无法通过代理连接。管理员可以在“设置 › 代理”中查看原因。",
+    "choose_through": "请选择这个账户通过服务器还是代理连接。"
   },
   "common": {
     "ok": "确定",

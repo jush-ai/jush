@@ -496,6 +496,9 @@
     },
     "updates": {
       "keywords": "アップデート,更新,バージョン,リリース,canary,beta,ベータ"
+    },
+    "proxies": {
+      "keywords": "プロキシ,proxy,SOCKS,SOCKS5,sing-box,VLESS,VMess,Trojan,Shadowsocks,Hysteria,VPN,IP,アドレス,地域,アウトバウンド"
     }
   },
   "andMore": "{names}、ほか {count} 件",
@@ -699,7 +702,21 @@
     "pending": "保存しました。マシンマネージャーが復旧すると、クラウドに変更が適用されます。",
     "failed": "ネットワークポリシーを変更できませんでした",
     "loadFailed": "クラウドの設定を読み込めませんでした",
-    "loading": "クラウドの設定を読み込んでいます…"
+    "loading": "クラウドの設定を読み込んでいます…",
+    "machines": "サブスクリプション用マシン",
+    "machinesChoices": {
+      "shared": "共有",
+      "per_account": "アカウントごと"
+    },
+    "machinesDescriptions": {
+      "shared": "プロキシを使わないアカウントは 1 台のマシンで動作します。",
+      "per_account": "各アカウントが専用のマシンでサインインします。"
+    },
+    "machinesMoving": {
+      "shared": "プロキシを使わない新しいサインインは、サブスクリプション用マシンを共有します。サインイン済みのアカウントは、もう一度サインインするまで今のマシンのままです。",
+      "per_account": "新しいサインインには専用のマシンが割り当てられます。サインイン済みのアカウントは、もう一度サインインするまで今のマシンのままです。"
+    },
+    "machinesFailed": "サブスクリプション用マシンの設定を変更できませんでした"
   },
   "addUser": {
     "title": "ユーザーを追加",
@@ -947,7 +964,8 @@
       "throughDeviceSubscription": "リクエストは {device} から送信されます。",
       "throughOffline": "{device} はオフラインです。接続されるまでリクエストは失敗します。",
       "throughRemoved": "削除されたデバイス",
-      "throughRemovedDescription": "デバイスは削除されました。別のデバイスを選ぶまでリクエストは失敗します。"
+      "throughRemovedDescription": "デバイスは削除されました。別のデバイスを選ぶまでリクエストは失敗します。",
+      "throughProxyIncomplete": "未完了のプロキシ"
     },
     "vendorHeaders": {
       "anthropic-workspace-id": {
@@ -1055,6 +1073,18 @@
       "revokeBody": "そのサーバーは {name} を使えなくなります。再び使うには、そのチャットに新しいキーが必要です。",
       "makeFailed": "共有キーを作成できませんでした",
       "revokeFailed": "キーを取り消せませんでした"
+    },
+    "place": {
+      "server": {
+        "title": "サーバーから接続しますか？",
+        "action": "サーバーから接続",
+        "body": "{account} は {proxy} を経由しなくなり、ベンダーにはサーバーのアドレスが見えるようになります。",
+        "bodyUnnamed": "{account} はプロキシを経由しなくなり、ベンダーにはサーバーのアドレスが見えるようになります。"
+      },
+      "signIn": {
+        "title": "{proxy} 経由で接続するため、もう一度サインインしますか？",
+        "body": "{account} は共有のサブスクリプション用マシンにあります。{proxy} 経由で接続するには、専用のマシンでもう一度サインインします。"
+      }
     }
   },
   "addProvider": {
@@ -1150,7 +1180,9 @@
     "pasteToken": "リフレッシュトークンを貼り付け",
     "token": "リフレッシュトークン",
     "waitingToken": "リフレッシュトークンを待っています",
-    "waitingTokenExpires": "リフレッシュトークンを待っています · 有効期限まであと {left}"
+    "waitingTokenExpires": "リフレッシュトークンを待っています · 有効期限まであと {left}",
+    "choose": "選択…",
+    "throughHint": "アカウントはこれを経由してサインインし、動作します。"
   },
   "provider": {
     "endpointInvalid": "http または https のアドレスを入力してください。"
@@ -1159,5 +1191,44 @@
     "title": "開発者",
     "showUnexpectedErrors": "予期しないエラーを表示",
     "showUnexpectedErrorsDescription": "このページでエラーが起きると、コピーできる ID を添えて通知します。"
+  },
+  "proxies": {
+    "title": "プロキシ",
+    "description": "専用マシンで動くサブスクリプションのアカウントはプロキシを経由して接続でき、ベンダーにはサーバーではなくプロキシのアドレスが見えます。",
+    "unavailable": "このサーバーはプロキシ経由で接続できません: {reason}",
+    "count": "{count} 件のプロキシ",
+    "add": "プロキシを追加",
+    "none": "プロキシはありません",
+    "listDetail": "{kind} | {kind} · 1 アカウント | {kind} · {count} アカウント",
+    "incomplete": "未完了",
+    "incompleteHint": "設定が完了すると、アカウントで選択できるようになります。",
+    "name": "名前",
+    "nameMissing": "名前を入力してください。",
+    "type": "種類",
+    "kinds": {
+      "socks5": "SOCKS5",
+      "sing_box": "sing-box"
+    },
+    "server": "サーバー",
+    "port": "ポート",
+    "portProblem": "1〜65535 のポートを入力してください。",
+    "user": "ユーザー",
+    "userDescription": "省略可能。ユーザー名とパスワードを求めるプロキシの場合に入力します。",
+    "password": "パスワード",
+    "outbound": "アウトバウンド",
+    "outboundDescription": "sing-box のアウトバウンド 1 つ（JSON オブジェクト）。",
+    "outboundStored": "{summary} を使用しています。置き換えるには別のアウトバウンドを貼り付けます。",
+    "usedBy": "使用しているアカウントはありません | 1 アカウントが使用中 | {count} アカウントが使用中",
+    "test": "テスト",
+    "testIncomplete": "テストするにはプロキシの設定を完了してください",
+    "remove": "削除…",
+    "works": "{name} は動作しています",
+    "address": "アドレスは {address} です。",
+    "testFailed": "プロキシをテストできませんでした",
+    "saveFailed": "プロキシを保存できませんでした",
+    "addFailed": "プロキシを追加できませんでした",
+    "removeFailed": "プロキシを削除できませんでした",
+    "removeTitle": "「{name}」を削除しますか？",
+    "removeBody": "アカウントで選択できなくなり、設定も削除されます。"
   }
 }

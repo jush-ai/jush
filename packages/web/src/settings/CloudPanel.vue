@@ -14,6 +14,7 @@ import {
   type IsolationDownload,
   type NetworkGroup,
   type NetworkPolicy,
+  type SubscriptionMachines,
   withPolicy,
 } from '@jush-ai/web-ui/settings/cloud'
 import type { SentenceText } from '@jush-ai/web-ui/ui/ui-text'
@@ -21,10 +22,12 @@ import { ApiError, apiRequest, jsonBody, readResponse } from '../api/client'
 import {
   cloudIsolationSchema,
   cloudNetworkSchema,
+  subscriptionMachinesSettingSchema,
   type CloudIsolation,
   type IsolationDownload as IsolationDownloadRead,
   type SetCloudIsolation,
   type SetCloudNetwork,
+  type SetSubscriptionMachines,
 } from '../api/generated/web-api'
 import { useHeldList, useProduct } from '../state/product'
 
@@ -32,13 +35,15 @@ import { useHeldList, useProduct } from '../state/product'
  * Settings › Cloud for the product. Only the master has the page. The
  * isolation is a list the page holds while it shows (`cloud_isolation`),
  * which the channel changes as the master chooses and as the server
- * downloads gVisor; the network policy is read when the page opens. A
- * change is stored even when the machine manager cannot take it
- * (`cloud_unavailable`): the page shows it as saved and says when it applies.
+ * downloads gVisor; the network policy and Subscription Machines are read
+ * when the page opens. A change is stored even when the machine manager
+ * cannot take it (`cloud_unavailable`): the page shows it as saved and says
+ * when it applies.
  */
 const product = useProduct()
 useHeldList('cloud_isolation')
 const network = ref<CloudNetworkSetting | null>(null)
+const machines = ref<SubscriptionMachines | null>(null)
 const networkLoad = ref<'loading' | 'ready' | 'failed'>('loading')
 const loadDetail = ref<string | null>(null)
 
@@ -74,10 +79,15 @@ const load = computed(() => {
   return isolationLoad === 'ready' && networkLoad.value === 'ready' ? 'ready' : 'loading'
 })
 
-async function readNetwork(): Promise<void> {
+async function readSettings(): Promise<void> {
   networkLoad.value = 'loading'
   try {
-    network.value = await readResponse(await apiRequest('/settings/cloud-network'), cloudNetworkSchema)
+    const [policy, setting] = await Promise.all([
+      apiRequest('/settings/cloud-network').then((response) => readResponse(response, cloudNetworkSchema)),
+      apiRequest('/settings/subscription-machines').then((response) => readResponse(response, subscriptionMachinesSettingSchema)),
+    ])
+    network.value = policy
+    machines.value = setting.machines
     networkLoad.value = 'ready'
   } catch (error) {
     loadDetail.value = shownError(error).message
@@ -86,14 +96,14 @@ async function readNetwork(): Promise<void> {
   }
 }
 
-onMounted(readNetwork)
+onMounted(readSettings)
 
 function retry(): void {
   if (product.listLoad('cloud_isolation') === 'failed') {
     product.retryList('cloud_isolation')
   }
   if (networkLoad.value === 'failed') {
-    void readNetwork()
+    void readSettings()
   }
 }
 
@@ -126,6 +136,21 @@ async function setIsolation(next: Isolation): Promise<void> {
       return
     }
     reportError(t('cloud.isolationFailed'), error, { site: 'cloud.isolationFailed', userVisible: true })
+  }
+}
+
+/**
+ * Chooses where subscription accounts without a proxy sign in. Only new
+ * sign-ins follow it, which a toast says.
+ */
+async function setMachines(next: SubscriptionMachines): Promise<void> {
+  try {
+    const request: SetSubscriptionMachines = { machines: next }
+    const response = await apiRequest('/settings/subscription-machines', { method: 'PUT', ...jsonBody(request) })
+    machines.value = (await readResponse(response, subscriptionMachinesSettingSchema)).machines
+    showToast({ title: t('cloud.title'), message: t(`cloud.machinesMoving.${next}`), tone: 'neutral' })
+  } catch (error) {
+    reportError(t('cloud.machinesFailed'), error, { site: 'cloud.machinesFailed', userVisible: true })
   }
 }
 
@@ -179,12 +204,14 @@ function saveAllowed(allowed: string[]): Promise<SentenceText | null> {
 <template>
   <SettingsCloud
     :isolation="isolation"
+    :machines="machines"
     :network="network"
     :load="load"
     :load-detail="loadDetail"
     :on-retry="retry"
     :overlay-store="appOverlayStore"
     :on-set-isolation="setIsolation"
+    :on-set-machines="setMachines"
     :on-set-policy="setPolicy"
     :on-set-group="setGroup"
     :save-allowed="saveAllowed"

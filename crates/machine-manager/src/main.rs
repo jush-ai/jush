@@ -114,7 +114,7 @@ fn main() -> std::process::ExitCode {
         let entered = match jush_machine_manager::handover::read_left() {
             // Only gVisor sandboxes live in the saved namespace; Simple
             // Isolation Clouds a manager left need none.
-            Ok(Some(left)) if !left.sandboxes.is_empty() => {
+            Ok(Some(left)) if !left.sandboxes.is_empty() || !left.accounts.is_empty() => {
                 let namespace = jush_machine_manager::namespace::SavedNamespace::new(&config);
                 // A namespace that holds another state directory's
                 // sandboxes is refused, as its recovery refuses it.
@@ -200,7 +200,7 @@ mod service {
         lock::{self, ManagerLock},
         manager::{Core, Manager},
         namespace::SavedNamespace,
-        network::CloudNetwork,
+        network::{self, CloudNetwork, egress},
         preflight, recovery,
         runtime::simple,
         sandbox::{cgroup, runsc::Runsc},
@@ -318,6 +318,10 @@ mod service {
             Ok(()) => println!("ok: Simple Isolation"),
             Err(error) => println!("Simple Isolation isn't available: {error}"),
         }
+        match egress::check(&tools, config.subnet).await {
+            Ok(()) => println!("ok: proxies"),
+            Err(reason) => println!("Machines behind a proxy can't run here: {reason}"),
+        }
         let probed = match gvisor(&config, &tools, namespace).await {
             Ok(dns) => {
                 println!("ok: network");
@@ -338,7 +342,8 @@ mod service {
     /// Runs a gVisor sandbox on the storage a start uses, for the host
     /// check, removing what it made.
     async fn probe_gvisor(config: Config, tools: Tools, dns: Vec<Ipv4Addr>) -> Result<(), Failure> {
-        let core = Rc::new(Core::new(config, tools, Ok(dns)));
+        // The probe runs no machine behind a proxy.
+        let core = Rc::new(Core::new(config, tools, Ok(dns), Err(String::new())));
         let runtime = core.config.runtime().to_owned();
         blocking::run(move |off| durable::create_private(off, &runtime)).await?;
         preflight::probe_storage(&core).await?;
@@ -386,7 +391,19 @@ mod service {
             }
             tracing::warn!(event = "machine_manager.gvisor_unavailable", reason, "gVisor isn't available; Clouds run on Simple Isolation");
         }
-        let core = Rc::new(Core::new(config, tools, gvisor));
+        let mut proxies = egress::check(&tools, config.subnet).await;
+        // Machines behind proxies have network namespaces on either runtime;
+        // without gVisor nothing else mounts their directory, and a mount
+        // that fails leaves the manager without proxies alone.
+        if gvisor.is_err() && proxies.is_ok() {
+            if let Err(error) = network::mount_namespace_directory().await {
+                proxies = Err(format!("the directory of network namespaces can't be mounted: {error}"));
+            }
+        }
+        if let Err(reason) = &proxies {
+            tracing::info!(event = "machine_manager.proxies_unavailable", reason, "machines behind a proxy can't run here");
+        }
+        let core = Rc::new(Core::new(config, tools, gvisor, proxies));
         let runs_gvisor = core.gvisor.is_ok();
         // Only root has the runtime directory, where an upgrade asks a
         // manager to leave its Clouds and the manager records those it left.
@@ -424,16 +441,16 @@ mod service {
         // inside the saved namespace that holds them, which this process
         // entered when `adopting`; its Simple Isolation Clouds need none.
         let saved = adopting && left.is_some();
-        let left_sandboxes: &[LeftSandbox] = match &left {
-            Some(left) if adopting => &left.sandboxes,
-            _ => &[],
+        let left_sandboxes: Vec<LeftSandbox> = match &left {
+            Some(left) if adopting => left.sandboxes.iter().chain(&left.accounts).cloned().collect(),
+            _ => Vec::new(),
         };
         let left_simple: &[LeftSimple] = left.as_ref().map_or(&[], |left| &left.simple);
         // Taking over reads records and asks runsc, and touches no disk
         // image, so the sweep below knows what to keep before anything does.
         let mut adopted = Vec::new();
         let mut owners = Vec::new();
-        for sandbox in left_sandboxes {
+        for sandbox in &left_sandboxes {
             match handover::take_over(&core, sandbox).await {
                 Ok(Some(taken)) => {
                     tracing::info!(event = "cloud_runtime.taken_over", device_id = %sandbox.device, "a Cloud the manager before this one left running was taken over");

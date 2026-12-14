@@ -496,6 +496,9 @@
     },
     "updates": {
       "keywords": "更新,升级,版本,发布,canary,beta"
+    },
+    "proxies": {
+      "keywords": "代理,proxy,socks,socks5,sing-box,vless,vmess,trojan,shadowsocks,hysteria,vpn,ip,地址,地区,出站"
     }
   },
   "andMore": "{names} 等 {count} 个",
@@ -699,7 +702,21 @@
     "pending": "已保存。机器管理器恢复后，云端就会应用这项更改。",
     "failed": "无法更改网络策略",
     "loadFailed": "无法加载云端设置",
-    "loading": "正在加载云端设置…"
+    "loading": "正在加载云端设置…",
+    "machines": "订阅机器",
+    "machinesChoices": {
+      "shared": "共享",
+      "per_account": "每个账户一台"
+    },
+    "machinesDescriptions": {
+      "shared": "未使用代理的账户在同一台机器上运行。",
+      "per_account": "每个账户在专属机器上登录。"
+    },
+    "machinesMoving": {
+      "shared": "未使用代理的新登录共享订阅机器。已登录的账户保持原样，直到重新登录。",
+      "per_account": "新的登录会获得专属机器。已登录的账户保持原样，直到重新登录。"
+    },
+    "machinesFailed": "无法更改订阅机器"
   },
   "addUser": {
     "title": "添加用户",
@@ -947,7 +964,8 @@
       "throughDeviceSubscription": "请求从 {device} 发出。",
       "throughOffline": "{device} 离线：连上之前请求会失败。",
       "throughRemoved": "已移除的设备",
-      "throughRemovedDescription": "该设备已被移除：选择其他设备之前请求会失败。"
+      "throughRemovedDescription": "该设备已被移除：选择其他设备之前请求会失败。",
+      "throughProxyIncomplete": "未完成的代理"
     },
     "vendorHeaders": {
       "anthropic-workspace-id": {
@@ -1055,6 +1073,18 @@
       "revokeBody": "那台服务器将无法再使用 {name}。它的对话需要新的密钥才能再次使用。",
       "makeFailed": "无法创建共享密钥",
       "revokeFailed": "无法撤销密钥"
+    },
+    "place": {
+      "server": {
+        "title": "从服务器连接？",
+        "action": "从服务器连接",
+        "body": "{account} 将不再经过 {proxy}，供应商会看到服务器的地址。",
+        "bodyUnnamed": "{account} 将不再经过代理，供应商会看到服务器的地址。"
+      },
+      "signIn": {
+        "title": "重新登录以通过 {proxy} 连接？",
+        "body": "{account} 位于共享的订阅机器上。要通过 {proxy} 连接，需要在专属机器上重新登录。"
+      }
     }
   },
   "addProvider": {
@@ -1150,7 +1180,9 @@
     "pasteToken": "粘贴 Refresh Token",
     "token": "Refresh Token",
     "waitingToken": "正在等待 Refresh Token",
-    "waitingTokenExpires": "正在等待 Refresh Token · {left} 后过期"
+    "waitingTokenExpires": "正在等待 Refresh Token · {left} 后过期",
+    "choose": "选择…",
+    "throughHint": "账户将通过它登录和工作。"
   },
   "provider": {
     "endpointInvalid": "输入 http 或 https 地址。"
@@ -1159,5 +1191,44 @@
     "title": "开发者",
     "showUnexpectedErrors": "显示意外错误",
     "showUnexpectedErrorsDescription": "页面出错时显示通知，并附上可复制的 ID。"
+  },
+  "proxies": {
+    "title": "代理",
+    "description": "使用专属机器的订阅账户可以通过代理连接，供应商看到的将是代理的地址，而不是服务器的地址。",
+    "unavailable": "这台服务器无法通过代理连接：{reason}",
+    "count": "{count} 个代理",
+    "add": "添加代理",
+    "none": "没有代理",
+    "listDetail": "{kind} | {kind} · 1 个账户 | {kind} · {count} 个账户",
+    "incomplete": "未完成",
+    "incompleteHint": "设置完成后，账户即可选择它。",
+    "name": "名称",
+    "nameMissing": "请输入名称。",
+    "type": "类型",
+    "kinds": {
+      "socks5": "SOCKS5",
+      "sing_box": "sing-box"
+    },
+    "server": "服务器",
+    "port": "端口",
+    "portProblem": "请输入 1 到 65535 之间的端口。",
+    "user": "用户",
+    "userDescription": "可选。用于需要用户名和密码的代理。",
+    "password": "密码",
+    "outbound": "出站",
+    "outboundDescription": "一个 sing-box 出站，格式为 JSON 对象。",
+    "outboundStored": "正在使用 {summary}。粘贴另一个出站即可替换。",
+    "usedBy": "没有账户使用 | 1 个账户在使用 | {count} 个账户在使用",
+    "test": "测试",
+    "testIncomplete": "完成代理设置后才能测试",
+    "remove": "移除…",
+    "works": "{name} 可以使用",
+    "address": "它的地址是 {address}。",
+    "testFailed": "无法测试代理",
+    "saveFailed": "无法保存代理",
+    "addFailed": "无法添加代理",
+    "removeFailed": "无法移除代理",
+    "removeTitle": "移除“{name}”？",
+    "removeBody": "账户将无法再选择它，它的设置也会被删除。"
   }
 }

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::rust::{double_option, unwrap_or_skip};
 
 use crate::ids::{CredentialId, DeviceId, LoginId, ProviderId};
+use crate::proxies::{AccountPlace, Through};
 use crate::text::{EndpointUrl, Trimmed};
 
 /// How an entry authenticates (`crates/provider-registry/src/families.rs`).
@@ -601,6 +602,11 @@ pub struct AccountDto {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<QuotaSnapshot>")]
     pub quota: Option<QuotaSnapshot>,
+    /// Where the account's CLI runs and how it reaches the network; null for
+    /// an account of a family whose requests are the server's own.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<AccountPlace>")]
+    pub place: Option<AccountPlace>,
 }
 
 /// What `GET /providers/:id/status` answers, read when it answers and never
@@ -791,6 +797,9 @@ pub struct SubscriptionFamily {
     /// The ways its accounts sign in, the first the one a sign-in starts
     /// with; a family with more lets the user choose.
     pub login_methods: Vec<LoginMethod>,
+    /// Whether its accounts' CLIs run on the server's machines, whose network
+    /// a sign-in chooses as Connect Through.
+    pub runs_on_machine: bool,
 }
 
 /// How a sign-in proves the account.
@@ -898,10 +907,17 @@ pub struct SubscriptionLogin {
     #[serde(default)]
     #[garde(skip)]
     pub method: LoginMethod,
+    /// How a family whose CLI runs on the server's machines signs in and
+    /// works: required on a server with a proxy, and the server without it
+    /// on one with none.
+    #[serde(default, with = "unwrap_or_skip")]
+    #[schemars(with = "Through")]
+    #[garde(skip)]
+    pub through: Option<Through>,
 }
 
-/// `POST /providers/:id/accounts/login`: another account of the entry, by
-/// its sign-in.
+/// `POST /providers/:id/accounts/login`: another account of the entry, or
+/// one of its accounts again, by its sign-in.
 #[derive(Debug, Default, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountLogin {
@@ -909,6 +925,11 @@ pub struct AccountLogin {
     #[serde(default)]
     #[garde(skip)]
     pub method: LoginMethod,
+    /// As [`SubscriptionLogin::through`].
+    #[serde(default, with = "unwrap_or_skip")]
+    #[schemars(with = "Through")]
+    #[garde(skip)]
+    pub through: Option<Through>,
 }
 
 /// `POST /providers/subscription-login/:id/code`: the code the vendor's

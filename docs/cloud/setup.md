@@ -52,6 +52,16 @@ gVisor needs, in addition:
   installs one with `networkingMode=mirrored` in `.wslconfig`; its default,
   `nat`, does not.
 
+Machines behind a proxy, on either runtime, need
+([Proxies](#proxies)):
+
+- The manager running as root, in a private mount namespace.
+- The TUN device, `/dev/net/tun`. A container needs it passed in, with
+  `--device /dev/net/tun` and the `NET_ADMIN` capability for Docker.
+- Network namespaces, veth interfaces and nftables, as gVisor does.
+- A network pool that doesn't overlap `172.18.0.0/30`, which each machine
+  behind a proxy uses for DNS.
+
 An ordinary hardware-virtualized VPS provides these without exposing KVM. A
 restricted container sold as a VPS may not: check the facilities, not the
 provider's product name.
@@ -71,6 +81,16 @@ gVisor needs, in addition:
   release that pins it runs.
 - `mke2fs`, `e2fsck` and `resize2fs` from e2fsprogs.
 - `nft` from nftables 0.9.3 or later, which reads the firewall's JSON.
+
+Machines behind a proxy need, in addition:
+
+- `sing-box`, the version `crates/machine-manager/runtime/sing-box.json`
+  pins, from `/opt/jush/sing-box/<version>/`. The manager downloads it from
+  [sing-box's releases](https://github.com/SagerNet/sing-box/releases) the
+  first time one starts, and refuses a download whose SHA-512 differs from
+  the pinned one. A release that pins no digest for the host's architecture
+  downloads nothing. A program already at that path is used as it is.
+- `nft`, as above.
 
 Docker and containerd are not required.
 
@@ -132,6 +152,7 @@ The backend's definition of each holds.
 | `JUSH_MANAGED_LIMITS` | `on` (default) or `off`: whether gVisor sandboxes run under the cgroup CPU, memory and PID limits. |
 | `JUSH_MANAGED_CPUS`, `JUSH_MANAGED_MEM_MIB` | Per-sandbox CPU budget and total memory limit, with the limits on. Either one with `JUSH_MANAGED_LIMITS=off` fails configuration. |
 | `JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB` | The memory limit of the Subscriptions machine, which runs every user's subscription CLIs, with the limits on; default 4096. With `JUSH_MANAGED_LIMITS=off` it fails configuration. |
+| `JUSH_MANAGED_ACCOUNT_MEM_MIB` | The memory limit of each machine of a subscription account's own, with the limits on; default 1024. With `JUSH_MANAGED_LIMITS=off` it fails configuration. |
 | `JUSH_MANAGED_SUBNET`, `JUSH_MANAGED_SLOTS` | The IPv4 address pool and the maximum number of network slots. |
 
 The sizing defaults and limits are in `crates/backend-cloud/src/tuning.rs`
@@ -203,6 +224,43 @@ reconnects, within a few seconds.
 A Cloud that needs the company's HTTP proxy exports `HTTPS_PROXY` in its
 `~/.profile`, which every command reads; the choice only has to allow the
 proxy's address.
+
+### Proxies
+
+A subscription account, such as a Claude account, can connect through one of
+the server's proxies, which admins add in Settings › Proxies: a SOCKS5 server
+or one sing-box outbound. The account then runs on a machine of its own,
+whose only way out is that proxy:
+
+- Every program on it, every DNS question included, goes through the proxy,
+  whether or not it reads a proxy setting. Names are resolved where the
+  traffic comes out.
+- Only TCP and UDP go out. A ping fails.
+- When the proxy is down or refuses, the machine has no network. It never
+  falls back to the server's own connection. A proxy whose settings are
+  incomplete, or a host that can't run proxies, keeps the machine from
+  starting.
+- Private destinations are refused as for the Subscriptions machine. A proxy
+  may itself be on the private network or on the server, since only admins
+  add one.
+
+It doesn't cover:
+
+- The sign-in page, which opens in the user's own browser.
+- The commands an agent runs, which run on the conversation's Cloud or
+  device.
+- The lookup of the proxy's own name, which uses the server's resolver.
+- The backend's own requests, such as the check for a CLI's newest version.
+  An API key's or ChatGPT's requests keep their own Connect Through.
+
+A machine behind a proxy stops when the manager does, saved, and starts at
+its next request. Settings › Proxies says why when the host can't run them,
+and so does `jush-machine-manager --check-host`.
+
+Each account machine takes its own copy of the system under Simple
+Isolation, and at most 16 run at once, apart from the Clouds; Settings ›
+Cloud › Subscription Machines gives every new sign-in a machine of its own
+whether or not it has a proxy.
 
 ### A reverse proxy
 
@@ -318,5 +376,9 @@ becomes an argument of a privileged program.
    - packages and home files that persist across stop and wake;
    - reset of a broken system.
 4. Check network refusal and failure cleanup.
-5. Measure each execution host's performance separately. Results on one host
+5. On a server with proxies, test each one in Settings › Proxies. Then, with
+   a capture on the host, sign in to an account behind a proxy and send it a
+   message: no packet of its machine may leave but to the proxy. Stop the
+   proxy and check that the account's requests fail.
+6. Measure each execution host's performance separately. Results on one host
    do not certify another host, image, runtime or concurrent-user capacity.

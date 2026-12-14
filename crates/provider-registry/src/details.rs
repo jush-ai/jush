@@ -9,6 +9,7 @@ use std::sync::Arc;
 use jush_provider_common::Provider;
 use jush_provider_common::quota::ProbeCost;
 use jush_shared_types::{AuthState, Rotation, RuntimeState};
+use jush_web_api_protocol::proxies::{AccountPlace, Through};
 use jush_web_api_protocol::providers::{
     AccountDto, Availability, ProbeCost as ProbeCostDto, ProviderDetails, QuotaCapability,
     SetupPart, UnavailableReason,
@@ -114,11 +115,21 @@ impl ProviderRegistry {
             EntryCredential::Subscription { .. } => self.store().accounts(entry.id.clone()).await?,
             EntryCredential::ApiKey(_) => Vec::new(),
         };
+        // An account whose CLI runs on the server's machines shows how it
+        // reaches the network.
+        let runs_on_machine = cli_name.is_some();
         let accounts: Vec<AccountDto> = accounts
             .iter()
             .map(|record| AccountDto {
                 account: record.meta().info(),
                 quota: self.quotas().latest(&entry.id, record),
+                place: runs_on_machine.then(|| AccountPlace {
+                    through: match &record.proxy {
+                        Some(id) => Through::Proxy { id: id.clone() },
+                        None => Through::Server,
+                    },
+                    own_machine: record.machine.is_some(),
+                }),
             })
             .collect();
         let active = entry.active().cloned();

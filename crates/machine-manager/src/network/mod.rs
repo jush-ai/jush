@@ -42,6 +42,8 @@
 //!   refusal through a real sandbox.
 
 #[cfg(target_os = "linux")]
+pub mod egress;
+#[cfg(target_os = "linux")]
 mod netlink;
 #[cfg(target_os = "linux")]
 mod netns;
@@ -51,7 +53,7 @@ pub mod ruleset;
 pub mod slots;
 
 #[cfg(target_os = "linux")]
-pub use linux::{CloudNetwork, NetworkError};
+pub use linux::{CloudNetwork, NetworkError, mount_namespace_directory, unpair};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -59,7 +61,7 @@ mod linux {
         io,
         net::Ipv4Addr,
         os::fd::AsRawFd,
-        path::PathBuf,
+        path::{Path, PathBuf},
         rc::Rc,
     };
 
@@ -109,7 +111,7 @@ mod linux {
     /// Has `nft` read `ruleset` and check it against the kernel, applying
     /// nothing, so a kernel that lacks what the table uses refuses it before
     /// the manager starts.
-    fn check_ruleset(
+    pub(super) fn check_ruleset(
         nft: &std::path::Path,
         ruleset: &nftables::schema::Nftables<'_>,
     ) -> Result<(), NetworkError> {
@@ -123,7 +125,7 @@ mod linux {
     /// Refuses an `nft` older than [`NFT_OLDEST`], by what `nft --version`
     /// prints, `nftables v0.9.3 (Topsy)`. A version it does not print so
     /// leaves the judgment to [`check_ruleset`].
-    fn check_version(nft: &std::path::Path) -> Result<(), NetworkError> {
+    pub(super) fn check_version(nft: &std::path::Path) -> Result<(), NetworkError> {
         let output = std::process::Command::new(nft)
             .arg("--version")
             .output()
@@ -236,7 +238,7 @@ mod linux {
         /// the manager's mount namespace; once, after the saved namespace is
         /// pinned and before the first attach.
         pub async fn mount_namespace_directory(&self) -> Result<(), NetworkError> {
-            Ok(blocking::run(netns::mount_directory).await?)
+            mount_namespace_directory().await
         }
 
         /// The file that holds `slot`'s network namespace.
@@ -283,54 +285,7 @@ mod linux {
         /// and admits the slot's pair to the firewall as a `machine`'s. A
         /// kernel without IPv6 has none to turn off on either end.
         pub async fn attach(&self, slot: &Slot, machine: SandboxMachine) -> Result<(), NetworkError> {
-            let namespace = slot.namespace();
-            let host = slot.host_interface();
-            let peer = slot.peer_interface();
-            netns::create(&namespace).await?;
-            let file = netns::path(&namespace);
-            let opened = blocking::run({
-                let file = file.clone();
-                move |_| fs_err::File::open(file)
-            })
-            .await?;
-            let gateway = slot.gateway;
-            netlink::session(|handle| {
-                let (host, peer) = (host.clone(), peer.clone());
-                async move {
-                    netlink::add_veth(&handle, &host, &peer).await?;
-                    netlink::move_to_namespace(&handle, &peer, opened.as_raw_fd()).await?;
-                    netlink::address_and_up(&handle, &host, gateway, 30).await
-                }
-            })
-            .await?;
-            let ipv6 = blocking::run({
-                let host = host.clone();
-                move |_| -> io::Result<bool> {
-                    if !std::path::Path::new(IPV6_SETTINGS).try_exists()? {
-                        return Ok(false);
-                    }
-                    fs_err::write(format!("{IPV6_SETTINGS}/conf/{host}/disable_ipv6"), "1")?;
-                    Ok(true)
-                }
-            })
-            .await?;
-            let address = slot.address;
-            thread_ns::run(Namespace::Network(file), move |_| {
-                if ipv6 {
-                    fs_err::write(format!("{IPV6_SETTINGS}/conf/all/disable_ipv6"), "1")?;
-                }
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_io()
-                    .build()?;
-                runtime
-                    .block_on(netlink::session(|handle| async move {
-                        netlink::up(&handle, "lo").await?;
-                        netlink::address_and_up(&handle, &peer, address, 30).await?;
-                        netlink::default_route(&handle, gateway).await
-                    }))
-                    .map_err(io::Error::other)
-            })
-            .await?;
+            pair(slot, None).await?;
             let element = ruleset::add_slot(slot, machine);
             let nft = self.nft.clone();
             blocking::run(move |_| apply(&nft, &element)).await?;
@@ -370,12 +325,107 @@ mod linux {
             let removal = ruleset::remove_slot(slot);
             let nft = self.nft.clone();
             blocking::run(move |_| apply(&nft, &removal)).await?;
-            let host = slot.host_interface();
-            netlink::session(|handle| async move { netlink::delete(&handle, &host).await }).await?;
-            let namespace = slot.namespace();
-            blocking::run(move |off| netns::remove(off, &namespace)).await?;
-            Ok(())
+            unpair(slot).await
         }
     }
 
+    /// Mounts the directory of the slots' namespace files, private to the
+    /// manager's mount namespace; once, before the first namespace is made.
+    pub async fn mount_namespace_directory() -> Result<(), NetworkError> {
+        Ok(blocking::run(netns::mount_directory).await?)
+    }
+
+    /// Whether the kernel runs with IPv6, which then is turned off where a
+    /// sandbox could reach it.
+    pub(super) fn ipv6() -> io::Result<bool> {
+        Path::new(IPV6_SETTINGS).try_exists()
+    }
+
+    /// Turns IPv6 off on `interface`, or on `all` or `default` interfaces,
+    /// of the calling thread's network namespace.
+    pub(super) fn disable_ipv6(interface: &str) -> io::Result<()> {
+        fs_err::write(format!("{IPV6_SETTINGS}/conf/{interface}/disable_ipv6"), "1")
+    }
+
+    /// Creates `slot`'s namespace and veth pair, gives both ends their
+    /// addresses with IPv6 off, and routes the sandbox through the host end.
+    /// The host end stays in the host's namespace, or goes into the egress
+    /// namespace bound at `egress`. A kernel without IPv6 has none to turn
+    /// off on either end.
+    pub(super) async fn pair(slot: &Slot, egress: Option<&Path>) -> Result<(), NetworkError> {
+        let namespace = slot.namespace();
+        let host = slot.host_interface();
+        let peer = slot.peer_interface();
+        netns::create(&namespace).await?;
+        let file = netns::path(&namespace);
+        let (opened, egress_opened) = blocking::run({
+            let (file, egress) = (file.clone(), egress.map(Path::to_owned));
+            move |_| -> io::Result<_> { Ok((fs_err::File::open(file)?, egress.map(fs_err::File::open).transpose()?)) }
+        })
+        .await?;
+        let gateway = slot.gateway;
+        netlink::session(|handle| {
+            let (host, peer) = (host.clone(), peer.clone());
+            async move {
+                netlink::add_veth(&handle, &host, &peer).await?;
+                netlink::move_to_namespace(&handle, &peer, opened.as_raw_fd()).await?;
+                match &egress_opened {
+                    None => netlink::address_and_up(&handle, &host, gateway, 30).await,
+                    Some(egress) => netlink::move_to_namespace(&handle, &host, egress.as_raw_fd()).await,
+                }
+            }
+        })
+        .await?;
+        let ipv6 = blocking::run(|_| ipv6()).await?;
+        match egress {
+            None if ipv6 => {
+                let host = host.clone();
+                blocking::run(move |_| disable_ipv6(&host)).await?;
+            }
+            None => {}
+            Some(egress) => {
+                let host = host.clone();
+                thread_ns::run(Namespace::Network(egress.to_owned()), move |_| {
+                    if ipv6 {
+                        disable_ipv6(&host)?;
+                    }
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+                    runtime
+                        .block_on(netlink::session(|handle| async move {
+                            netlink::address_and_up(&handle, &host, gateway, 30).await
+                        }))
+                        .map_err(io::Error::other)
+                })
+                .await?;
+            }
+        }
+        let address = slot.address;
+        thread_ns::run(Namespace::Network(file), move |_| {
+            if ipv6 {
+                disable_ipv6("all")?;
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()?;
+            runtime
+                .block_on(netlink::session(|handle| async move {
+                    netlink::up(&handle, "lo").await?;
+                    netlink::address_and_up(&handle, &peer, address, 30).await?;
+                    netlink::default_route(&handle, gateway).await
+                }))
+                .map_err(io::Error::other)
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Removes `slot`'s veth pair and namespace, each only if it exists. A
+    /// host end in an egress namespace ends with that namespace.
+    pub async fn unpair(slot: &Slot) -> Result<(), NetworkError> {
+        let host = slot.host_interface();
+        netlink::session(|handle| async move { netlink::delete(&handle, &host).await }).await?;
+        let namespace = slot.namespace();
+        blocking::run(move |off| netns::remove(off, &namespace)).await?;
+        Ok(())
+    }
 }

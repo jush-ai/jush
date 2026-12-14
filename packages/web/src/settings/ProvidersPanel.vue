@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from './locales/text'
-import { computed, watch } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
 import SettingsProvidersPage from '@jush-ai/web-ui/settings/SettingsProvidersPage.vue'
@@ -20,7 +20,7 @@ const resources = useResources()
 const preferences = usePreferences()
 const product = useProduct()
 const settings = useProviderSettings()
-const { providers, login } = storeToRefs(settings)
+const { providers, login, proxyChoices } = storeToRefs(settings)
 const {
   report,
   change,
@@ -31,7 +31,10 @@ const {
   removeProvider,
   beginLogin,
   restartLogin,
+  connectThrough,
   closeLogin,
+  loadProxyChoices,
+  setAccountThrough,
   test,
   refresh,
   refreshUsage,
@@ -72,6 +75,9 @@ function loadVendors(): void {
 function openUrl(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
+
+// The proxies an account may connect through, which nothing announces, are read as the page opens.
+onMounted(loadProxyChoices)
 // A process provider's newest CLI version is read when the page shows that
 // provider set up; an install's progress and end arrive with the providers.
 watch(
@@ -119,6 +125,8 @@ watch(
     @sign-in="beginLogin"
     @test="test"
     :devices="devices"
+    :proxy-choices="proxyChoices"
+    @set-account-through="setAccountThrough"
     @refresh="refresh"
     @refresh-usage="refreshUsage"
     @check-cli="checkCli"
@@ -154,5 +162,6 @@ watch(
     @retry="restartLogin(login.method)"
     @submit-code="submitCode"
     @switch-method="restartLogin"
+    @connect-through="connectThrough"
   />
 </template>

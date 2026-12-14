@@ -16,7 +16,7 @@ use jush_provider_common::CatalogError;
 use jush_provider_common::credentials::AuthFailure;
 use jush_provider_common::quota::QuotaError;
 use jush_provider_subscription_cli::{
-    AccountMachine, CliStarter, Probed, Question, Tail, Unanswered, probe,
+    AccountMachine, CliStarter, CliWork, Probed, Question, Tail, Unanswered, probe,
 };
 use jush_shared_types::StreamKind;
 use serde::Deserialize as _;
@@ -61,10 +61,11 @@ pub(crate) struct Prober {
 }
 
 impl Prober {
-    /// What a new session of the account answers.
-    pub(crate) async fn session(&self) -> Result<NewSession, ProbeFailure> {
+    /// What a new session of the account answers; a `routine` one starts no
+    /// machine of the account's own.
+    pub(crate) async fn session(&self, routine: bool) -> Result<NewSession, ProbeFailure> {
         let answered = self
-            .ask(Arc::new(start::probe), Box::new(|probed| Box::pin(new_session(probed))))
+            .ask(routine, Arc::new(start::probe), Box::new(|probed| Box::pin(new_session(probed))))
             .await?;
         match answered {
             Ok(session) => NewSession::deserialize(session).map_err(|error| {
@@ -80,22 +81,44 @@ impl Prober {
         }
     }
 
-    /// What `agy --print /usage` printed for the account, as its JSON.
-    pub(crate) async fn usage(&self) -> Result<Value, ProbeFailure> {
-        let printed = self.ask(Arc::new(start::usage), Box::new(|probed| Box::pin(printed(probed)))).await?;
+    /// What `agy --print /usage` printed for the account, as its JSON; a
+    /// `routine` read starts no machine of the account's own.
+    pub(crate) async fn usage(&self, routine: bool) -> Result<Value, ProbeFailure> {
+        let printed = self.ask(routine, Arc::new(start::usage), Box::new(|probed| Box::pin(printed(probed)))).await?;
         serde_json::from_slice(&printed).map_err(|error| {
             ProbeFailure::Invalid(format!("Antigravity's usage cannot be read: {error}"))
         })
     }
 
+    /// Whether routine work of the account may run now
+    /// (`AccountMachine::takes_routine_work`); a provider built without the
+    /// machine finds out at its probe.
+    pub(crate) async fn takes_routine_work(&self) -> Result<bool, ProbeFailure> {
+        let Some(machine) = self.machine.clone() else {
+            return Ok(true);
+        };
+        match self.auth.work().await.map_err(ProbeFailure::Auth)? {
+            CliWork::Account { account, .. } => machine
+                .takes_routine_work(self.entry.clone(), account)
+                .await
+                .map_err(|error| ProbeFailure::Unavailable(error.0)),
+            CliWork::Login => Ok(true),
+        }
+    }
+
     /// What the process `start` says answers `question`, on the account's
     /// machine.
-    async fn ask<T: Send + 'static>(&self, start: CliStarter, question: Question<T>) -> Result<T, ProbeFailure> {
+    async fn ask<T: Send + 'static>(
+        &self,
+        routine: bool,
+        start: CliStarter,
+        question: Question<T>,
+    ) -> Result<T, ProbeFailure> {
         let machine = self.machine.clone().ok_or_else(|| {
             ProbeFailure::Unavailable("The Subscriptions machine is not available".into())
         })?;
         let work = self.auth.work().await.map_err(ProbeFailure::Auth)?;
-        probe(&*machine, &CLI, self.entry.clone(), work, start, question)
+        probe(&*machine, &CLI, self.entry.clone(), work, routine, start, question)
             .await
             .map_err(ProbeFailure::Unavailable)
     }

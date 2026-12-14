@@ -302,7 +302,14 @@
     "auth_unsupported": "供應商不接受此類憑證。",
     "auth_refresh_failed": "無法重新整理供應商的登入。",
     "interrupted": "輪次在完成前遭到中斷。",
-    "edit_media_not_stored": "此訊息中的某個檔案未隨對話儲存，因此編輯時無法保留。"
+    "edit_media_not_stored": "此訊息中的某個檔案未隨對話儲存，因此編輯時無法保留。",
+    "proxy_name_taken": "已有另一個代理伺服器使用這個名稱。",
+    "proxy_not_found": "找不到這個代理伺服器。",
+    "proxy_in_use": "這個代理伺服器正在使用中。請先為使用它的帳號選擇其他代理伺服器，或等待透過它進行的登入結束。",
+    "account_on_shared_machine": "這個帳號位於共用的訂閱機器上。若要透過代理伺服器連線，請重新登入。",
+    "machine_not_stopped": "變更已儲存，但有一個帳號的機器沒有停止。它不再接受新要求，並會在下一個要求前停止。",
+    "proxies_unavailable": "這台伺服器目前無法透過代理伺服器連線。管理員可以在「設定 › 代理伺服器」中查看原因。",
+    "choose_through": "請選擇這個帳號透過伺服器還是代理伺服器連線。"
   },
   "common": {
     "ok": "確定",

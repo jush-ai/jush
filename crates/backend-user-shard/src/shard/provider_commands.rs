@@ -71,7 +71,7 @@ const UNHIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, 
 
 const ACCOUNTS_SUMMARY: &str = "A subscription entry's accounts: list them, choose the one it infers with, and put them in the order In Order takes them. Signing in to an account is the user's, in Settings > Providers.";
 
-const ACCOUNTS_LIST_SUMMARY: &str = "List a subscription entry's accounts in their order: each one's id, label and whether the entry infers with it now. A read.";
+const ACCOUNTS_LIST_SUMMARY: &str = "List a subscription entry's accounts in their order: each one's id, label, whether the entry infers with it now and, for an account whose CLI runs on the server's machines, whether it connects through the server or a proxy, which only Settings changes. A read.";
 
 const ACCOUNTS_ACTIVATE_SUMMARY: &str = "Make one of a subscription entry's accounts the one it infers with.";
 
@@ -210,6 +210,18 @@ struct ListedAccount {
     label: String,
     /// Whether the entry infers with it now.
     active: bool,
+    /// For an account whose CLI runs on the server's machines, what it
+    /// connects through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connects_through: Option<ConnectsThrough>,
+}
+
+/// What an account connects through: the server, or a proxy by its name.
+#[derive(Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ConnectsThrough {
+    Server,
+    Proxy { name: String },
 }
 
 /// The input of `order`.
@@ -1057,14 +1069,34 @@ async fn accounts_answer(
     entry: &ProviderEntry,
     disclose: bool,
 ) -> Result<u8, RpcError> {
-    let listed = vault_accounts::list(&shard.services().vault, entry, disclose)
+    let vault = &shard.services().vault;
+    let listed = vault_accounts::list(vault, entry, disclose)
         .await
         .map_err(failed)?;
+    // An account whose CLI runs on the server's machines connects through
+    // the server or a proxy.
+    let mut through = std::collections::HashMap::new();
+    if disclose && shard.services().provider_registry.cli(entry).is_some() {
+        for record in vault.accounts(entry.id.clone()).await.map_err(failed)? {
+            let connects = match &record.proxy {
+                Some(proxy) => ConnectsThrough::Proxy {
+                    name: vault
+                        .proxy_name(proxy)
+                        .await
+                        .map_err(failed)?
+                        .unwrap_or_else(|| proxy.to_string()),
+                },
+                None => ConnectsThrough::Server,
+            };
+            through.insert(record.id.into_string(), connects);
+        }
+    }
     let accounts: Vec<ListedAccount> = listed
         .accounts
         .into_iter()
         .map(|account| ListedAccount {
             active: listed.active.as_ref().is_some_and(|active| active.as_str() == account.id),
+            connects_through: through.remove(&account.id),
             id: account.id,
             label: account.label,
         })
@@ -1081,7 +1113,12 @@ async fn accounts_answer(
     let mut text = String::new();
     for account in &accounts {
         let mark = if account.active { " (active)" } else { "" };
-        text.push_str(&format!("{}  {}{mark}\n", account.id, account.label));
+        let through = match &account.connects_through {
+            Some(ConnectsThrough::Server) => "  connects through the server".to_owned(),
+            Some(ConnectsThrough::Proxy { name }) => format!("  connects through {name}"),
+            None => String::new(),
+        };
+        text.push_str(&format!("{}  {}{mark}{through}\n", account.id, account.label));
     }
     out(port, text).await
 }

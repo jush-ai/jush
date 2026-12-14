@@ -49,6 +49,20 @@
 //! A Cloud on Simple Isolation has no checkpoints, since its files are its
 //! storage (a checkpoint syncs them), no storage, CPU or memory limits, and
 //! no network of its own: it shares the host's network and ports.
+//!
+//! A machine behind a proxy is the exception: it gets a network namespace of
+//! its own, whose way out is its egress (`crate::network::egress`), as under
+//! gVisor. It differs from one on the host's network in four ways:
+//!
+//! - proot starts from a thread already in the machine's namespace: the
+//!   process changes its user before `pre_exec` runs, too late to enter one.
+//! - The runner reaches the backend through its socket file, bound at
+//!   `/run/jush-backend` as under gVisor: an abstract socket belongs to the
+//!   host's network namespace.
+//! - That thread takes a mount namespace of its own with the host's `/run`
+//!   covered, so a program that gets past proot finds no host daemon that
+//!   would open connections for it.
+//! - Its `/etc/resolv.conf` names sing-box at the far end of its TUN device.
 
 use std::{
     cell::RefCell,
@@ -62,11 +76,11 @@ use std::{
 };
 
 use jush_machine_manager_protocol::{
-    BaseVersion, DeviceId, LeftSimple, SandboxMachine,
+    BaseVersion, DeviceId, LeftSimple, MachineNetwork, ProxyConfig, SandboxMachine,
     image::{INIT_PATH, PROGRAMS_PATH, RUNNER_PATH},
 };
 use jush_runner_protocol::{
-    boot::{ManagedBoot, TEMPORARY_DIRECTORY, abstract_socket},
+    boot::{BACKEND_SOCKET, ManagedBoot, TEMPORARY_DIRECTORY, abstract_socket},
     release::RELEASE_ENV,
 };
 use serde::{Deserialize, Serialize};
@@ -79,7 +93,16 @@ use super::DeviceOp;
 use crate::{
     blocking::{self, OffLoop},
     config::Config,
-    manager::{Core, OpError},
+    linux::{
+        mount,
+        thread_ns::{self, Namespace},
+    },
+    manager::{Core, OpError, Parts},
+    network::{
+        self,
+        egress::{self, Egress},
+        slots::SlotLease,
+    },
     sandbox::{files, oci::BOOT_RECORD},
     storage::{
         base,
@@ -606,8 +629,17 @@ pub struct Process {
     pid: i32,
     started: u64,
     machine: SandboxMachine,
+    /// How the machine reaches the network.
+    network: MachineNetwork,
     /// Ends when proot exits.
     waiter: Option<JoinHandle<io::Result<()>>>,
+}
+
+/// The network of a machine behind a proxy: its egress and the slot that
+/// names both namespaces.
+struct Behind {
+    egress: Egress,
+    lease: SlotLease,
 }
 
 impl Drop for Process {
@@ -651,6 +683,8 @@ impl Process {
             pid: record.pid,
             started: record.started,
             machine: record.machine,
+            // A manager leaves no machine behind a proxy.
+            network: MachineNetwork::Direct,
             waiter: Some(waiter),
         }))
     }
@@ -666,6 +700,55 @@ fn signal(pid: i32, signal: rustix::process::Signal) {
     if let Some(pid) = rustix::process::Pid::from_raw(pid) {
         let _ = process::signal_process(pid, signal);
     }
+}
+
+/// The directory a machine behind a proxy finds the backend's socket in, as
+/// a gVisor sandbox does.
+fn backend_directory() -> &'static str {
+    BACKEND_SOCKET.rsplit_once('/').map_or("/", |(directory, _)| directory)
+}
+
+/// Gives the calling thread, which proot starts from, a mount namespace of
+/// its own whose `/run` is an empty tmpfs but for the backend's socket
+/// directory `socket`, bound at [`backend_directory`]. The host's daemons
+/// that listen under `/run` are out of reach of whatever gets past proot.
+fn own_run(off: &OffLoop, socket: &Path) -> io::Result<()> {
+    use rustix::{
+        fs::{Mode, OFlags},
+        mount::MountPropagationFlags,
+        thread::UnshareFlags,
+    };
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: CLONE_FS and CLONE_NEWNS give this thread its own root,
+    // working directory, umask and mount namespace; the descriptor table
+    // stays shared.
+    unsafe { rustix::thread::unshare_unsafe(UnshareFlags::FS | UnshareFlags::NEWNS) }?;
+    // The mounts below stay in this namespace.
+    rustix::mount::mount_change("/", MountPropagationFlags::PRIVATE | MountPropagationFlags::REC)?;
+    // Opened before `/run` is covered, where the socket's directory may lie.
+    let directory = rustix::fs::open(socket, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+    // It holds one directory, for the bind below; 1 MiB keeps whatever gets
+    // past proot from filling the host's memory through it.
+    mount::tmpfs(off, Path::new("/run"), "mode=0755,size=1m")?;
+    let backend = Path::new(backend_directory());
+    fs_err::create_dir(backend)?;
+    mount::bind(off, &PathBuf::from(format!("/proc/thread-self/fd/{}", directory.as_raw_fd())), backend)?;
+    // Read-only as under gVisor: a machine without a user of its own runs as
+    // root, which could otherwise remove the socket.
+    mount::remount_read_only(off, backend)
+}
+
+/// Waits until `process`'s proot exits, then forgets its waiter; without
+/// one, forever.
+async fn proot_exited(process: &mut Option<Process>) -> io::Result<()> {
+    let Some(waiter) = process.as_mut().and_then(|process| process.waiter.as_mut()) else {
+        return std::future::pending().await;
+    };
+    let outcome = waiter.await;
+    if let Some(process) = process.as_mut() {
+        process.waiter = None;
+    }
+    outcome.map_err(io::Error::other)?
 }
 
 /// Whether the process `waiter` waits for ends within `within`; one already
@@ -684,6 +767,9 @@ pub struct Device {
     /// The base a device's first system is copied from.
     base: BaseVersion,
     process: Option<Process>,
+    /// The network of a machine behind a proxy, from its start until a stop
+    /// removes it, which may outlast its proot.
+    behind: Option<Behind>,
 }
 
 impl Device {
@@ -693,6 +779,7 @@ impl Device {
             core,
             base,
             process: None,
+            behind: None,
         }
     }
 
@@ -714,7 +801,7 @@ impl Device {
 
     pub async fn operate(&mut self, op: DeviceOp) -> Result<(), OpError> {
         match op {
-            DeviceOp::Wake { boot, machine, .. } => self.wake(boot, machine).await,
+            DeviceOp::Wake { boot, machine, network, .. } => self.wake(boot, machine, network).await,
             DeviceOp::Hibernate { .. } => self.stop().await,
             // Its files are its storage: a checkpoint makes them durable.
             DeviceOp::Checkpoint { .. } => self.sync().await,
@@ -722,16 +809,24 @@ impl Device {
         }
     }
 
-    /// Waits for proot's exit; without one, forever.
+    /// Waits for proot's exit, or the sing-box of a machine behind a proxy;
+    /// without either, forever.
     pub async fn exited(&mut self) -> io::Result<()> {
-        let Some(waiter) = self.process.as_mut().and_then(|process| process.waiter.as_mut()) else {
-            return std::future::pending().await;
-        };
-        let outcome = waiter.await;
-        if let Some(process) = self.process.as_mut() {
-            process.waiter = None;
+        let (process, behind) = (&mut self.process, &mut self.behind);
+        tokio::select! {
+            outcome = proot_exited(process) => outcome,
+            outcome = async {
+                match behind {
+                    Some(behind) => behind.egress.exited().await,
+                    None => std::future::pending().await,
+                }
+            } => outcome,
         }
-        outcome.map_err(io::Error::other)?
+    }
+
+    /// Whether the machine is behind a proxy.
+    pub fn proxied(&self) -> bool {
+        self.behind.is_some()
     }
 
     /// proot exited without being asked to: end what remains of the device.
@@ -749,8 +844,12 @@ impl Device {
         self.process.as_ref().map(|process| process.machine)
     }
 
-    /// What the next manager takes over of the running device.
+    /// What the next manager takes over of the running device; nothing of
+    /// one behind a proxy.
     pub fn leave(mut self) -> Option<LeftSimple> {
+        if self.proxied() {
+            return None;
+        }
         let process = self.process.take()?;
         Some(LeftSimple {
             device: self.device.clone(),
@@ -780,11 +879,18 @@ impl Device {
     }
 
     /// Starts proot on the device's tree, made first from the configured base
-    /// when there is none.
-    async fn wake(&mut self, boot: ManagedBoot, machine: SandboxMachine) -> Result<(), OpError> {
-        if self.process.is_some() {
+    /// when there is none, reaching the network as `network` says; a running
+    /// one with another network is refused.
+    async fn wake(&mut self, boot: ManagedBoot, machine: SandboxMachine, network: MachineNetwork) -> Result<(), OpError> {
+        if let Some(process) = &self.process {
+            if process.network != network {
+                return Err(OpError::NetworkChanged);
+            }
             return Ok(());
         }
+        // What a stop that failed midway left of an earlier network.
+        self.release_network().await?;
+        let proxied = matches!(network, MachineNetwork::Proxy(_));
         let mut record = match self.record().await? {
             Some(record) => record,
             None => self.initialize(&self.base.clone()).await?,
@@ -804,8 +910,10 @@ impl Device {
         let configured = self.core.bases().join(&self.base);
         let runner_release = base::runner_release(&configured).await?;
         let programs = configured.join("rootfs").join(PROGRAMS_PATH.trim_start_matches('/'));
+        // Behind a proxy the runner has its own network namespace, which the
+        // host's abstract socket isn't in, and reaches the socket file.
         let boot = ManagedBoot {
-            abstract_socket: Some(abstract_socket(&self.core.config.runner_socket)),
+            abstract_socket: (!proxied).then(|| abstract_socket(&self.core.config.runner_socket)),
             ..boot
         };
         let tree = self.tree();
@@ -820,13 +928,19 @@ impl Device {
                 for (path, mode) in [("/run", 0o755), ("/tmp", 0o1777)] {
                     empty_directory(off, &within(&tree, path, user)?, user, mode)?;
                 }
+                if proxied {
+                    // Where proot binds the backend's socket directory.
+                    empty_directory(off, &within(&tree, backend_directory(), user)?, user, 0o755)?;
+                }
                 empty_directory(off, &tree.shm(), user, 0o1777)?;
                 empty_directory(off, &tree.scratch(), user, 0o700)?;
                 place(&within(&tree, BOOT_RECORD, user)?, &serde_json::to_vec(&boot)?, user, 0o400)?;
                 // The host's own resolver file, unless the configuration
                 // names others: a Cloud on the host's network reaches what
-                // the host does, a stub on loopback included.
+                // the host does, a stub on loopback included. Behind a proxy,
+                // sing-box answers at the far end of its device.
                 let resolver = match &dns {
+                    _ if proxied => egress::resolver(),
                     Some(dns) => files::resolver(dns),
                     None => match fs_err::read_to_string(HOST_RESOLVER) {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -842,7 +956,11 @@ impl Device {
             }
         })
         .await?;
-        let process = self.start(&tree, user, &runner_release, machine).await?;
+        let mut process = match &network {
+            MachineNetwork::Direct => self.start(&tree, user, &runner_release, machine).await?,
+            MachineNetwork::Proxy(proxy) => self.start_behind(&tree, user, &runner_release, machine, proxy).await?,
+        };
+        process.network = network;
         let record = ProcessRecord {
             pid: process.pid,
             started: process.started,
@@ -856,7 +974,7 @@ impl Device {
     }
 
     /// Starts proot, in a session of its own, as the device's user when it
-    /// has one.
+    /// has one, on the host's network.
     async fn start(
         &self,
         tree: &Tree,
@@ -864,6 +982,124 @@ impl Device {
         runner_release: &str,
         machine: SandboxMachine,
     ) -> Result<Process, OpError> {
+        let mut command = self.command(tree, user, runner_release, false).await?;
+        let mut child = command.spawn()?;
+        let pid = child.id().ok_or_else(|| io::Error::other("proot exited as it started"))? as i32;
+        let started = process::started(pid).ok_or_else(|| io::Error::other("proot exited as it started"))?;
+        let waiter = tokio::task::spawn_local(async move { child.wait().await.map(drop) });
+        tracing::info!(event = "cloud_runtime.started", device_id = %self.device, pid, "a Cloud started on Simple Isolation");
+        Ok(Process {
+            pid,
+            started,
+            machine,
+            network: MachineNetwork::Direct,
+            waiter: Some(waiter),
+        })
+    }
+
+    /// Starts the machine's egress through `proxy`, its namespace and veth
+    /// pair, then proot in that namespace, from a thread that entered it and
+    /// a mount namespace of its own with the host's `/run` covered. A failure
+    /// undoes what was made, in reverse.
+    async fn start_behind(
+        &mut self,
+        tree: &Tree,
+        user: Option<u32>,
+        runner_release: &str,
+        machine: SandboxMachine,
+        proxy: &ProxyConfig,
+    ) -> Result<Process, OpError> {
+        // Root could enter the host's network namespace and leave without
+        // the proxy; a user of its own can't. A tree made while the manager
+        // didn't run as root has none.
+        if user.is_none() {
+            return Err(egress::EgressError::Unavailable(
+                "this machine's files were made without a user of its own, which a machine behind a proxy runs as; reset it to make them anew".into(),
+            )
+            .into());
+        }
+        let lease = self.core.slots.take()?;
+        let egress = Egress::start(self.core.proxies()?, lease.slot(), proxy).await?;
+        self.behind = Some(Behind { egress, lease });
+        let error = match self.spawn_behind(tree, user, runner_release, machine).await {
+            Ok(process) => return Ok(process),
+            Err(error) => error,
+        };
+        match self.release_network().await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(OpError::StartAndCleanup(Parts(vec![error, cleanup]))),
+        }
+    }
+
+    async fn spawn_behind(
+        &self,
+        tree: &Tree,
+        user: Option<u32>,
+        runner_release: &str,
+        machine: SandboxMachine,
+    ) -> Result<Process, OpError> {
+        let behind = self.behind.as_ref().expect("the egress started");
+        behind.egress.attach().await?;
+        let command = self.command(tree, user, runner_release, true).await?.into_std();
+        let socket = self
+            .core
+            .config
+            .runner_socket
+            .parent()
+            .expect("the configured socket lies in a directory")
+            .to_owned();
+        let namespace = behind.egress.machine_namespace_file();
+        let mut child = thread_ns::run(Namespace::Network(namespace), move |off| {
+            own_run(off, &socket)?;
+            let mut command = command;
+            command.spawn()
+        })
+        .await?;
+        let pid = child.id() as i32;
+        let started = process::started(pid);
+        let descriptor = rustix::process::Pid::from_raw(pid)
+            .ok_or_else(|| io::Error::other("proot has no process id"))
+            .and_then(|pid| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).map_err(io::Error::from));
+        let (Some(started), Ok(descriptor)) = (started, descriptor) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("proot exited as it started").into());
+        };
+        let waiter = tokio::task::spawn_local(async move {
+            let readable = tokio::io::unix::AsyncFd::new(descriptor)?;
+            // A process's descriptor becomes readable when it exits, which
+            // the wait then reaps at once.
+            let _ = readable.readable().await?;
+            child.wait().map(drop)
+        });
+        tracing::info!(event = "cloud_runtime.started", device_id = %self.device, pid, "a machine behind a proxy started on Simple Isolation");
+        Ok(Process {
+            pid,
+            started,
+            machine,
+            network: MachineNetwork::Direct,
+            waiter: Some(waiter),
+        })
+    }
+
+    /// Removes the network of a machine behind a proxy, if it has one: its
+    /// namespace and veth pair, then its egress. A failure keeps what
+    /// remains for the next stop.
+    async fn release_network(&mut self) -> Result<(), OpError> {
+        let Some(behind) = self.behind.as_mut() else {
+            return Ok(());
+        };
+        network::unpair(behind.lease.slot()).await?;
+        behind.egress.close().await?;
+        self.behind = None;
+        Ok(())
+    }
+
+    /// The proot command for the device's tree, in a session of its own, as
+    /// the device's user when it has one; with `backend`, the backend's
+    /// socket directory, which the starting thread binds at its own `/run`,
+    /// is bound at the same path.
+    async fn command(&self, tree: &Tree, user: Option<u32>, runner_release: &str, backend: bool) -> Result<tokio::process::Command, OpError> {
         let path = tree.log();
         // Each boot's log replaces the last, so the file never outgrows one.
         let log = blocking::run(move |_| fs_err::OpenOptions::new().create(true).write(true).truncate(true).open(path)).await?;
@@ -877,7 +1113,11 @@ impl Device {
             .arg(format!("{}:/home", tree.home().display()))
             .args(["-b", "/dev", "-b", "/proc", "-b", "/sys"])
             .arg("-b")
-            .arg(format!("{}:/dev/shm", tree.shm().display()))
+            .arg(format!("{}:/dev/shm", tree.shm().display()));
+        if backend {
+            command.args(["-b", backend_directory()]);
+        }
+        command
             // tini is not the first process here, as it is on gVisor, so it
             // registers as a subreaper (`-s`) to reap what the Cloud's
             // programs leave.
@@ -902,22 +1142,13 @@ impl Device {
         unsafe {
             command.pre_exec(|| rustix::process::setsid().map(drop).map_err(io::Error::from));
         }
-        let mut child = command.spawn()?;
-        let pid = child.id().ok_or_else(|| io::Error::other("proot exited as it started"))? as i32;
-        let started = process::started(pid).ok_or_else(|| io::Error::other("proot exited as it started"))?;
-        let waiter = tokio::task::spawn_local(async move { child.wait().await.map(drop) });
-        tracing::info!(event = "cloud_runtime.started", device_id = %self.device, pid, "a Cloud started on Simple Isolation");
-        Ok(Process {
-            pid,
-            started,
-            machine,
-            waiter: Some(waiter),
-        })
+        Ok(command)
     }
 
     /// Ends the device's processes: its first process, so proot ends the
-    /// rest, then whatever remains, and syncs its tree.
-    async fn stop(&mut self) -> Result<(), OpError> {
+    /// rest, then whatever remains, and the network of a machine behind a
+    /// proxy, and syncs its tree.
+    pub async fn stop(&mut self) -> Result<(), OpError> {
         let record = self.record().await?;
         let user = record.as_ref().and_then(|record| record.user);
         if let Some(mut process) = self.process.take() {
@@ -945,9 +1176,10 @@ impl Device {
             process.waiter = None;
         }
         if record.is_none() {
-            return Ok(());
+            return self.release_network().await;
         }
         self.simple().fence(&self.device, user).await?;
+        self.release_network().await?;
         let path = self.tree().process();
         blocking::run(move |_| match fs_err::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),

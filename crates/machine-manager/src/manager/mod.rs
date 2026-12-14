@@ -19,14 +19,13 @@ pub use linux::{Core, Manager};
 mod linux {
     use std::{
         cell::RefCell,
-        collections::HashMap,
         net::Ipv4Addr,
         rc::{Rc, Weak},
     };
 
     use jush_machine_manager_protocol::{
-        BaseVersion, Capacity, CheckpointParams, CurrentBaseVersionParams, DiskUsageParams, DRAIN_RECORD, DeviceId, Download, DrainRecord, HibernateParams, ImageStateParams, Isolation, LeftRecord, MachineCall, ManagerEvent, NetworkRules, Offer, Operation,
-        ReconcileParams, Reconciled, ResetParams, RuntimeOffer, RuntimeState, RuntimeStateParams, SandboxMachine, SetIsolationParams, SetNetworkRulesParams, Unavailable, WakeParams,
+        BaseVersion, Capacity, CheckpointParams, CurrentBaseVersionParams, DiskUsageParams, DRAIN_RECORD, DeviceId, Download, DrainRecord, HibernateParams, ImageStateParams, Isolation, LeftRecord, MachineCall, MachineNetwork, ManagerEvent, NetworkRules, Offer, Operation,
+        ReconcileParams, Reconciled, RemoveParams, ResetParams, RuntimeOffer, RuntimeState, RuntimeStateParams, SandboxMachine, SetIsolationParams, SetNetworkRulesParams, TestProxyParams, Unavailable, WakeParams,
     };
     use tokio::{
         sync::{mpsc, oneshot, watch},
@@ -36,13 +35,16 @@ mod linux {
 
     use super::{
         admission::Admission,
-        device::{DeviceCommand, DeviceWorker, Mover, Placement},
+        device::{DeviceCommand, DeviceWorker, Mover, Placement, Workers},
         errors::{OpError, Parts},
     };
     use crate::{
         blocking,
         config::Config,
-        network::slots::Slot,
+        network::{
+            egress::{self, EgressError, Proxies},
+            slots::{Slot, SlotPool},
+        },
         recovery,
         runtime::{
             DeviceOp, DeviceRuntime, Left, Reports, Running,
@@ -66,21 +68,39 @@ mod linux {
     pub struct Core {
         pub config: Config,
         pub tools: Tools,
+        /// The network slots, which gVisor sandboxes and machines behind a
+        /// proxy on either runtime take.
+        pub slots: SlotPool,
         /// The gVisor runtime, or why this manager cannot run it.
         pub gvisor: Result<Gvisor, String>,
         pub simple: Simple,
+        /// What runs machines behind proxies, or why this manager can't.
+        pub proxies: Result<Proxies, String>,
     }
 
     impl Core {
         /// A core that runs gVisor, with the resolvers `gvisor` holds, unless
-        /// it says why it cannot.
-        pub fn new(config: Config, tools: Tools, gvisor: Result<Vec<Ipv4Addr>, String>) -> Self {
+        /// it says why it cannot, and machines behind proxies unless
+        /// `proxies` says why it cannot.
+        pub fn new(
+            config: Config,
+            tools: Tools,
+            gvisor: Result<Vec<Ipv4Addr>, String>,
+            proxies: Result<(), String>,
+        ) -> Self {
             Self {
+                slots: SlotPool::new(config.subnet, config.slots),
                 gvisor: gvisor.map(|dns| Gvisor::new(&config, &tools, dns)),
                 simple: Simple::new(&config),
+                proxies: proxies.map(|()| Proxies::new(&tools, config.subnet)),
                 tools,
                 config,
             }
+        }
+
+        /// What runs machines behind proxies, or why this manager can't.
+        pub fn proxies(&self) -> Result<&Proxies, EgressError> {
+            self.proxies.as_ref().map_err(|reason| EgressError::Unavailable(reason.clone()))
         }
 
         /// The gVisor runtime, which only a manager that runs it reaches.
@@ -129,7 +149,8 @@ mod linux {
         core: Rc<Core>,
         base: BaseVersion,
         admission: Admission,
-        devices: RefCell<HashMap<DeviceId, mpsc::Sender<DeviceCommand>>>,
+        /// Shared with the workers, which leave it when they retire.
+        devices: Rc<Workers>,
         workers: RefCell<JoinSet<()>>,
         deaths: mpsc::Sender<DeviceId>,
         changes: mpsc::Sender<DeviceId>,
@@ -160,7 +181,7 @@ mod linux {
                 core,
                 base,
                 admission: Admission::new(),
-                devices: RefCell::default(),
+                devices: Rc::default(),
                 workers: RefCell::default(),
                 network_rules: RefCell::default(),
                 placement: Rc::new(Placement::new(offers)),
@@ -206,6 +227,24 @@ mod linux {
             Ok(self.start(device, runtime, reports))
         }
 
+        /// Only a worker that removed its device takes its queue off the
+        /// list. A closed queue still on the list means the worker died
+        /// and its sandbox may still be running.
+        async fn send(&self, device: &DeviceId, mut command: DeviceCommand) -> Result<(), OpError> {
+            loop {
+                let worker = self.worker(device).await?;
+                match worker.send(command).await {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::error::SendError(unsent)) => {
+                        if self.devices.borrow().get(device).is_some_and(|listed| listed.same_channel(&worker)) {
+                            return Err(OpError::WorkerStopped);
+                        }
+                        command = unsent;
+                    }
+                }
+            }
+        }
+
         /// Whether `device`'s storage is on gVisor, and whether on Simple
         /// Isolation.
         async fn storage_of(&self, device: &DeviceId) -> Result<(bool, bool), OpError> {
@@ -225,8 +264,11 @@ mod linux {
                 base: self.base.clone(),
                 placement: self.placement.clone(),
             };
-            let worker = DeviceWorker::new(runtime, reports, mover);
-            self.workers.borrow_mut().spawn_local(worker.run(inbox));
+            let worker = DeviceWorker::new(runtime, reports, mover, Rc::downgrade(&self.devices), sender.downgrade());
+            let mut workers = self.workers.borrow_mut();
+            // A JoinSet keeps even a retired worker's task until joined.
+            while workers.try_join_next().is_some() {}
+            workers.spawn_local(worker.run(inbox));
             self.devices.borrow_mut().insert(device.clone(), sender.clone());
             sender
         }
@@ -269,6 +311,7 @@ mod linux {
             let mut left = LeftRecord {
                 sandboxes: Vec::new(),
                 simple: Vec::new(),
+                accounts: Vec::new(),
             };
             for worker in workers {
                 let (reply, answer) = oneshot::channel();
@@ -277,6 +320,7 @@ mod linux {
                     continue;
                 }
                 match answer.await {
+                    Ok(Some(Left::Gvisor(sandbox))) if sandbox.machine == SandboxMachine::Account => left.accounts.push(sandbox),
                     Ok(Some(Left::Gvisor(sandbox))) => left.sandboxes.push(sandbox),
                     Ok(Some(Left::Simple(process))) => left.simple.push(process),
                     _ => {}
@@ -291,22 +335,31 @@ mod linux {
         async fn run(&self, device: &DeviceId, op: DeviceOp) -> Result<(), OpError> {
             let _admitted = self.admission.enter().await?;
             let (reply, answer) = oneshot::channel();
-            self.worker(device)
-                .await?
-                .send(DeviceCommand::Run { op, reply })
-                .await
-                .map_err(|_| OpError::WorkerStopped)?;
+            self.send(device, DeviceCommand::Run { op, reply }).await?;
             answer.await.map_err(|_| OpError::WorkerStopped)?
+        }
+
+        /// Ends `device`'s machine if it runs, with its egress, and deletes
+        /// its storage on either runtime; a device with none is no error. A
+        /// device whose storage is on gVisor where this manager can't run it
+        /// runs nothing, and its storage goes all the same.
+        async fn remove(&self, device: &DeviceId) -> Result<(), OpError> {
+            let _admitted = self.admission.enter().await?;
+            let (reply, answer) = oneshot::channel();
+            match self.send(device, DeviceCommand::Remove { reply }).await {
+                Ok(()) => answer.await.map_err(|_| OpError::WorkerStopped)?,
+                Err(OpError::GvisorUnavailable(_)) => {
+                    moves::remove_gvisor(&self.core, device).await?;
+                    self.core.simple.remove(device).await
+                }
+                Err(error) => Err(error),
+            }
         }
 
         async fn runtime_state(&self, device: &DeviceId) -> Result<RuntimeState, OpError> {
             let _admitted = self.admission.enter().await?;
             let (reply, answer) = oneshot::channel();
-            self.worker(device)
-                .await?
-                .send(DeviceCommand::Running { reply })
-                .await
-                .map_err(|_| OpError::WorkerStopped)?;
+            self.send(device, DeviceCommand::Running { reply }).await?;
             Ok(match answer.await.map_err(|_| OpError::WorkerStopped)? {
                 Some(_) => RuntimeState::Running,
                 None => RuntimeState::Stopped,
@@ -433,17 +486,15 @@ mod linux {
                 let Ok(_admitted) = self.admission.enter().await else {
                     return Ok(());
                 };
-                let worker = match self.worker(&device).await {
-                    Ok(worker) => worker,
+                let (reply, answer) = oneshot::channel();
+                match self.send(&device, DeviceCommand::Settle { reply }).await {
+                    // A worker that stopped moves nothing.
+                    Ok(()) => {
+                        let _ = answer.await;
+                    }
                     Err(error) => {
                         tracing::warn!(event = "cloud_move.skipped", device_id = %device, error = %crate::server::chain(&error), "a Cloud to move has no worker");
-                        continue;
                     }
-                };
-                let (reply, answer) = oneshot::channel();
-                // A worker that stopped moves nothing.
-                if worker.send(DeviceCommand::Settle { reply }).await.is_ok() {
-                    let _ = answer.await;
                 }
             }
             Ok(())
@@ -641,6 +692,10 @@ mod linux {
             self.placement.offers()
         }
 
+        fn proxies_unavailable(&self) -> Option<String> {
+            self.core.proxies.as_ref().err().cloned()
+        }
+
         async fn handle(&self, call: MachineCall) -> Result<serde_json::Value, OpError> {
             match call {
                 MachineCall::Reconcile(_) => Ok(reply::<ReconcileParams>(self.reconcile().await?)),
@@ -674,13 +729,34 @@ mod linux {
                 }
                 MachineCall::Wake(params) => {
                     let device = DeviceId::parse(params.device_id)?;
+                    // Refused before anything starts: a machine that can't
+                    // have its proxy never starts without it.
+                    if let MachineNetwork::Proxy(proxy) = &params.network {
+                        if params.machine != SandboxMachine::Account {
+                            return Err(OpError::ProxyNotAccount);
+                        }
+                        proxy.check()?;
+                        self.core.proxies()?;
+                    }
                     let op = DeviceOp::Wake {
                         boot: params.boot,
                         machine: params.machine,
                         capacity: params.capacity,
+                        network: params.network,
                     };
                     self.run(&device, op).await?;
                     Ok(reply::<WakeParams>(()))
+                }
+                MachineCall::Remove(params) => {
+                    let device = DeviceId::parse(params.device_id)?;
+                    self.remove(&device).await?;
+                    Ok(reply::<RemoveParams>(()))
+                }
+                MachineCall::TestProxy(params) => {
+                    let _admitted = self.admission.enter().await?;
+                    params.proxy.check()?;
+                    let tested = egress::test(self.core.proxies()?, &self.core.slots, &params.proxy).await?;
+                    Ok(reply::<TestProxyParams>(tested))
                 }
                 MachineCall::Hibernate(params) => {
                     let device = DeviceId::parse(params.device_id)?;

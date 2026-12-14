@@ -302,7 +302,14 @@
     "auth_unsupported": "The provider doesn’t accept this kind of credential.",
     "auth_refresh_failed": "The provider’s sign-in couldn’t be refreshed.",
     "interrupted": "The turn was interrupted before it finished.",
-    "edit_media_not_stored": "A file of this message isn’t stored with the conversation, so an edit can’t keep it."
+    "edit_media_not_stored": "A file of this message isn’t stored with the conversation, so an edit can’t keep it.",
+    "proxy_name_taken": "Another proxy has this name.",
+    "proxy_not_found": "The proxy wasn’t found.",
+    "proxy_in_use": "This proxy is in use. Choose another proxy for the accounts that use it, or wait for a sign-in through it to end.",
+    "account_on_shared_machine": "This account is on the shared Subscriptions machine. Sign in to it again to connect through a proxy.",
+    "machine_not_stopped": "The change is saved, but an account’s machine didn’t stop. It takes no new requests and stops before its next one.",
+    "proxies_unavailable": "This server can’t connect through proxies right now. An administrator can see why in Settings › Proxies.",
+    "choose_through": "Choose whether the account connects through the server or a proxy."
   },
   "common": {
     "ok": "OK",

@@ -214,7 +214,7 @@ impl Provider for AntigravityProvider {
             let session = self
                 .shared
                 .prober
-                .session()
+                .session(false)
                 .await
                 .map_err(|failure| failure.catalog_error())?;
             let snapshot = self

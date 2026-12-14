@@ -496,6 +496,9 @@
     },
     "updates": {
       "keywords": "atualização,upgrade,versão,lançamento,canary,beta"
+    },
+    "proxies": {
+      "keywords": "proxy,socks,socks5,sing-box,vless,vmess,trojan,shadowsocks,hysteria,vpn,ip,endereço,região,outbound"
     }
   },
   "andMore": "{names} e mais {count}",
@@ -699,7 +702,21 @@
     "pending": "Salvo. As nuvens recebem a alteração assim que o gerenciador de máquinas estiver disponível novamente.",
     "failed": "Não foi possível alterar a política de rede",
     "loadFailed": "Não foi possível carregar as configurações da nuvem",
-    "loading": "Carregando as configurações da nuvem…"
+    "loading": "Carregando as configurações da nuvem…",
+    "machines": "Máquinas de assinaturas",
+    "machinesChoices": {
+      "shared": "Compartilhada",
+      "per_account": "Uma por conta"
+    },
+    "machinesDescriptions": {
+      "shared": "Contas sem proxy rodam em uma única máquina.",
+      "per_account": "Cada conta entra em uma máquina própria."
+    },
+    "machinesMoving": {
+      "shared": "Novos logins sem proxy compartilham a máquina de assinaturas. Contas que já entraram ficam onde estão até entrarem novamente.",
+      "per_account": "Novos logins ganham uma máquina própria. Contas que já entraram ficam onde estão até entrarem novamente."
+    },
+    "machinesFailed": "Não foi possível alterar as máquinas de assinaturas"
   },
   "addUser": {
     "title": "Adicionar usuário",
@@ -947,7 +964,8 @@
       "throughDeviceSubscription": "As solicitações saem de {device}.",
       "throughOffline": "{device} está offline: as solicitações falham até ele se conectar.",
       "throughRemoved": "Dispositivo removido",
-      "throughRemovedDescription": "O dispositivo foi removido: as solicitações falham até você escolher outro."
+      "throughRemovedDescription": "O dispositivo foi removido: as solicitações falham até você escolher outro.",
+      "throughProxyIncomplete": "Proxy incompleto"
     },
     "vendorHeaders": {
       "anthropic-workspace-id": {
@@ -1055,6 +1073,18 @@
       "revokeBody": "Esse servidor não poderá mais usar {name}. As conversas dele precisam de uma chave nova para usá-lo de novo.",
       "makeFailed": "Não foi possível criar a chave de compartilhamento",
       "revokeFailed": "Não foi possível revogar a chave"
+    },
+    "place": {
+      "server": {
+        "title": "Conectar a partir do servidor?",
+        "action": "Conectar pelo servidor",
+        "body": "{account} deixará de passar por {proxy}, e o fornecedor verá o endereço do servidor.",
+        "bodyUnnamed": "{account} deixará de passar pelo proxy, e o fornecedor verá o endereço do servidor."
+      },
+      "signIn": {
+        "title": "Entrar novamente para se conectar por meio de {proxy}?",
+        "body": "{account} está na máquina de assinaturas compartilhada. Para se conectar por meio de {proxy}, ela entra novamente em uma máquina própria."
+      }
     }
   },
   "addProvider": {
@@ -1150,7 +1180,9 @@
     "pasteToken": "Cole o token de atualização",
     "token": "Token de atualização",
     "waitingToken": "Aguardando o token de atualização",
-    "waitingTokenExpires": "Aguardando o token de atualização · expira em {left}"
+    "waitingTokenExpires": "Aguardando o token de atualização · expira em {left}",
+    "choose": "Escolher…",
+    "throughHint": "A conta entra e trabalha por meio dele."
   },
   "provider": {
     "endpointInvalid": "Digite um endereço http ou https."
@@ -1159,5 +1191,44 @@
     "title": "Desenvolvedor",
     "showUnexpectedErrors": "Mostrar erros inesperados",
     "showUnexpectedErrorsDescription": "Mostra um aviso com um ID que você pode copiar quando esta página falhar."
+  },
+  "proxies": {
+    "title": "Proxies",
+    "description": "Contas de assinatura com máquina própria podem se conectar por meio de um proxy, e o fornecedor vê o endereço do proxy em vez do endereço do servidor.",
+    "unavailable": "Este servidor não consegue se conectar por meio de proxies: {reason}",
+    "count": "1 proxy | {count} proxies",
+    "add": "Adicionar proxy",
+    "none": "Nenhum proxy",
+    "listDetail": "{kind} | {kind} · 1 conta | {kind} · {count} contas",
+    "incomplete": "Incompleto",
+    "incompleteHint": "As contas poderão escolhê-lo quando as configurações estiverem completas.",
+    "name": "Nome",
+    "nameMissing": "Digite um nome.",
+    "type": "Tipo",
+    "kinds": {
+      "socks5": "SOCKS5",
+      "sing_box": "sing-box"
+    },
+    "server": "Servidor",
+    "port": "Porta",
+    "portProblem": "Digite uma porta de 1 a 65535.",
+    "user": "Usuário",
+    "userDescription": "Opcional. Para um proxy que pede nome de usuário e senha.",
+    "password": "Senha",
+    "outbound": "Outbound",
+    "outboundDescription": "Um outbound do sing-box, como objeto JSON.",
+    "outboundStored": "Usa {summary}. Cole outro outbound para substituí-lo.",
+    "usedBy": "Nenhuma conta usa | Usado por 1 conta | Usado por {count} contas",
+    "test": "Testar",
+    "testIncomplete": "Complete as configurações do proxy para testá-lo",
+    "remove": "Remover…",
+    "works": "{name} funciona",
+    "address": "O endereço dele é {address}.",
+    "testFailed": "Não foi possível testar o proxy",
+    "saveFailed": "Não foi possível salvar o proxy",
+    "addFailed": "Não foi possível adicionar um proxy",
+    "removeFailed": "Não foi possível remover o proxy",
+    "removeTitle": "Remover “{name}”?",
+    "removeBody": "As contas não poderão mais escolhê-lo, e as configurações dele serão apagadas."
   }
 }

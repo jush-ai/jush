@@ -5,7 +5,7 @@
 
 use std::{io, path::Path, time::Duration};
 
-use jush_machine_manager_protocol::{BaseVersion, SandboxMachine, Volume};
+use jush_machine_manager_protocol::{BaseVersion, MachineNetwork, SandboxMachine, Volume};
 use jush_runner_protocol::boot::ManagedBoot;
 use tokio::task::JoinHandle;
 
@@ -21,6 +21,8 @@ use crate::{
     manager::Core,
     network::{
         NetworkError,
+        egress::{self, Egress, EgressError},
+        ruleset::EGRESS_DNS,
         slots::{Slot, SlotLease},
     },
     storage::{
@@ -56,6 +58,8 @@ pub enum SandboxError {
     #[error(transparent)]
     Network(#[from] NetworkError),
     #[error(transparent)]
+    Egress(#[from] EgressError),
+    #[error(transparent)]
     Cgroup(#[from] CgroupError),
     #[error(transparent)]
     Oci(#[from] oci_spec::OciSpecError),
@@ -79,6 +83,10 @@ pub struct Sandbox {
     /// Which machine the boot runs, from its start; none for a boot recovery
     /// found, which is fenced and never admitted to the firewall.
     machine: Option<SandboxMachine>,
+    /// How the boot reaches the network, from its start.
+    network: MachineNetwork,
+    /// The egress of a boot behind a proxy, from its start.
+    egress: Option<Egress>,
 }
 
 /// What a checkpoint's frozen window produced: whether the copies were
@@ -103,6 +111,8 @@ impl Sandbox {
             waiter: None,
             programs: None,
             machine: None,
+            network: MachineNetwork::Direct,
+            egress: None,
         }
     }
 
@@ -126,6 +136,9 @@ impl Sandbox {
             waiter: Some(tokio::task::spawn_local(async move { runsc.wait(&id).await })),
             programs: Some(programs),
             machine: Some(machine),
+            // A manager leaves no boot behind a proxy.
+            network: MachineNetwork::Direct,
+            egress: None,
         }
     }
 
@@ -147,17 +160,29 @@ impl Sandbox {
     pub fn recorded(core: &Core, record: SandboxRecord) -> Self {
         Self {
             directory: RuntimeDirectory::new(core.config.runtime(), record.id.as_str()),
-            slot: core.gvisor().slots.slot(record.slot),
+            slot: core.slots.slot(record.slot),
             _lease: None,
             record,
             waiter: None,
             programs: None,
             machine: None,
+            network: MachineNetwork::Direct,
+            egress: None,
         }
     }
 
     pub fn id(&self) -> &SandboxId {
         &self.record.id
+    }
+
+    /// How the boot reaches the network.
+    pub fn network(&self) -> &MachineNetwork {
+        &self.network
+    }
+
+    /// Whether the boot is behind a proxy.
+    pub fn proxied(&self) -> bool {
+        matches!(self.network, MachineNetwork::Proxy(_))
     }
 
     /// The network slot the sandbox runs on.
@@ -173,8 +198,9 @@ impl Sandbox {
 
     /// Starts the boot on the working pair with the base at `base` and
     /// Jush's programs from `programs`, of base `programs_base`, the
-    /// configured base's, whose runner is of `runner_release`. On an error
-    /// the caller closes the sandbox, which releases what it holds.
+    /// configured base's, whose runner is of `runner_release`, on `network`.
+    /// On an error the caller closes the sandbox, which releases what it
+    /// holds.
     pub async fn start(
         &mut self,
         core: &Core,
@@ -185,9 +211,11 @@ impl Sandbox {
         runner_release: &str,
         boot: &ManagedBoot,
         machine: SandboxMachine,
+        network: &MachineNetwork,
     ) -> Result<(), SandboxError> {
         self.programs = Some(programs_base.clone());
         self.machine = Some(machine);
+        self.network = network.clone();
         if boot.backend_url.url() != &core.config.backend_url {
             return Err(SandboxError::Allowlist);
         }
@@ -231,7 +259,11 @@ impl Sandbox {
         }
         let directory = self.directory.clone();
         let credentials = boot.clone();
-        let dns = core.gvisor().network.dns().to_vec();
+        // Behind a proxy, sing-box answers at the far end of its device.
+        let dns = match network {
+            MachineNetwork::Direct => core.gvisor().network.dns().to_vec(),
+            MachineNetwork::Proxy(_) => vec![EGRESS_DNS],
+        };
         blocking::run(move |off| -> io::Result<()> {
             crate::renamed::move_home(&directory.home())?;
             mount::system_overlay(
@@ -245,7 +277,14 @@ impl Sandbox {
             Ok(())
         })
         .await?;
-        core.gvisor().network.attach(&self.slot, machine).await?;
+        match network {
+            MachineNetwork::Direct => core.gvisor().network.attach(&self.slot, machine).await?,
+            MachineNetwork::Proxy(proxy) => {
+                let egress = Egress::start(core.proxies()?, &self.slot, proxy).await?;
+                let egress = self.egress.insert(egress);
+                egress.attach().await?;
+            }
+        }
         let spec = oci::spec(&oci::Boot {
             directory: &self.directory,
             namespace: &core.gvisor().network.namespace_file(&self.slot),
@@ -279,20 +318,19 @@ impl Sandbox {
         Ok(())
     }
 
-    /// Waits until the sandbox exits; a sandbox without a waiter never does.
-    /// Dropping the wait keeps the waiter, so it is safe in a `select!`.
-    pub async fn exited(&mut self) -> Result<(), ToolError> {
-        let Some(waiter) = self.waiter.as_mut() else {
-            return std::future::pending().await;
-        };
-        let outcome = waiter.await;
-        self.waiter = None;
-        match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => Err(ToolError::Spawn {
-                tool: Tool::Runsc,
-                source: io::Error::other(error),
-            }),
+    /// Waits until the sandbox exits, or the sing-box of a sandbox behind a
+    /// proxy does; a sandbox without a waiter never does. Dropping the wait
+    /// keeps the waiter, so it is safe in a `select!`.
+    pub async fn exited(&mut self) -> io::Result<()> {
+        let (waiter, egress) = (&mut self.waiter, &mut self.egress);
+        tokio::select! {
+            outcome = sandbox_exited(waiter) => outcome.map_err(io::Error::other),
+            outcome = async {
+                match egress {
+                    Some(egress) => egress.exited().await,
+                    None => std::future::pending().await,
+                }
+            } => outcome,
         }
     }
 
@@ -377,6 +415,14 @@ impl Sandbox {
         })
         .await?;
         core.gvisor().network.detach(&self.slot).await?;
+        match self.egress.as_mut() {
+            Some(egress) => egress.close().await?,
+            // What a manager that stopped left of an egress of this slot,
+            // which only one that runs proxies makes.
+            None if core.proxies.is_ok() => egress::clear(&self.slot).await?,
+            None => {}
+        }
+        self.egress = None;
         let directory = self.directory.clone();
         let pair = working.clone();
         blocking::run(move |off| -> io::Result<()> {
@@ -427,6 +473,23 @@ impl Drop for Sandbox {
         if let Some(waiter) = &self.waiter {
             waiter.abort();
         }
+    }
+}
+
+/// Waits until `waiter`'s sandbox exits, then forgets the waiter; without
+/// one, forever.
+async fn sandbox_exited(waiter: &mut Option<JoinHandle<Result<(), ToolError>>>) -> Result<(), ToolError> {
+    let Some(handle) = waiter.as_mut() else {
+        return std::future::pending().await;
+    };
+    let outcome = handle.await;
+    *waiter = None;
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => Err(ToolError::Spawn {
+            tool: Tool::Runsc,
+            source: io::Error::other(error),
+        }),
     }
 }
 

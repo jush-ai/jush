@@ -117,5 +117,7 @@ pub mod renamed;
 pub mod runtime;
 pub mod sandbox;
 pub mod server;
+#[cfg(target_os = "linux")]
+pub mod singbox_release;
 pub mod storage;
 pub mod tools;

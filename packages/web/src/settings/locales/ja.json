@@ -46,7 +46,10 @@
     "switchFailed": "アカウントを切り替えられませんでした",
     "cancelLoginFailed": "サインインをキャンセルできませんでした",
     "loginStopped": "このサインインはすでに終了しています。",
-    "removeModelFailed": "モデルを削除できませんでした"
+    "removeModelFailed": "モデルを削除できませんでした",
+    "throughFailed": "接続を変更できませんでした",
+    "throughSaved": "接続を保存しました",
+    "proxyChoicesFailed": "プロキシを読み込めませんでした"
   },
   "subagents": {
     "turnOnFailed": "サブエージェントをオンにできませんでした",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "認証情報を読み取れませんでした"
+  },
+  "proxies": {
+    "loading": "プロキシを読み込んでいます…",
+    "loadFailed": "プロキシを読み込めませんでした。",
+    "saved": "プロキシを保存しました"
   }
 }

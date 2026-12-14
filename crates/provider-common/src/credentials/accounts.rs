@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Secret,
-    credentials::{AccountMeta, CredentialPool, PoolError, credential_id_for, find_by_identity},
+    credentials::{AccountMachineRef, AccountMeta, CredentialPool, PoolError, credential_id_for, find_by_identity},
 };
 
 pub trait SubscriptionAccounts: Send + Sync {
@@ -96,6 +96,19 @@ pub struct LoginIo<'a> {
     pub codes: mpsc::UnboundedReceiver<Secret>,
     /// Fires when the login is cancelled or its time is up.
     pub stop: CancellationToken,
+    /// Where a sign-in of a family whose CLI runs on the server's machines
+    /// runs; other families leave it.
+    pub place: LoginPlace,
+}
+
+/// Where a sign-in of a family whose CLI runs on the server's machines runs:
+/// for the user who owns the entry, which a machine of the account's own
+/// belongs to, and through a proxy or from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginPlace {
+    pub owner: String,
+    /// The proxy's id; none from the server.
+    pub proxy: Option<String>,
 }
 
 impl LoginIo<'_> {
@@ -169,6 +182,9 @@ pub struct NewAccount {
     /// whose sign-in is kept elsewhere, such as Claude Code's CLI.
     pub secret: Option<String>,
     pub label: AccountLabel,
+    /// The machine of its own the account signed in on; none for one on the
+    /// Subscriptions machine, and for one whose secret is this.
+    pub machine: Option<AccountMachineRef>,
 }
 
 /// What a family adds to the account operations.
@@ -208,7 +224,7 @@ impl<K: AccountKit> Accounts<K> {
     /// entry without an active one becomes its active account.
     async fn import(&self, account: NewAccount, kind: LoginKind) -> Result<AccountInfo, LoginError> {
         let stored = |error: PoolError| LoginError::Failed(AccountsError::from(error).to_string());
-        let NewAccount { secret, label } = account;
+        let NewAccount { secret, label, machine } = account;
         let existing = match &label.identity_key {
             Some(key) => find_by_identity(&*self.pool, key).await.map_err(stored)?,
             None => None,
@@ -230,6 +246,7 @@ impl<K: AccountKit> Accounts<K> {
             .to_owned(),
             identity_key: label.identity_key,
             signed_out: false,
+            machine,
         };
         let info = meta.info();
         self.pool.write(meta, secret).await.map_err(stored)?;

@@ -24,7 +24,7 @@ use std::io;
 
 use std::rc::Rc;
 
-use jush_machine_manager_protocol::{BaseVersion, Capacity, DeviceId, Isolation, LeftSandbox, LeftSimple, SandboxMachine};
+use jush_machine_manager_protocol::{BaseVersion, Capacity, DeviceId, Isolation, LeftSandbox, LeftSimple, MachineNetwork, SandboxMachine};
 use jush_runner_protocol::boot::ManagedBoot;
 use tokio::sync::mpsc;
 
@@ -40,6 +40,8 @@ pub enum DeviceOp {
         boot: ManagedBoot,
         machine: SandboxMachine,
         capacity: Capacity,
+        /// How the machine reaches the network until it stops.
+        network: MachineNetwork,
     },
     /// Stop and save; also what shutdown does to every device.
     Hibernate { retention: Retention },
@@ -86,8 +88,9 @@ pub enum DeviceRuntime {
 /// A running device as the manager sees it.
 pub struct Running {
     pub machine: SandboxMachine,
-    /// The gVisor sandbox's network slot; a Simple Isolation Cloud, on the
-    /// host's network, has none.
+    /// The gVisor sandbox's network slot, which the host's firewall admits;
+    /// a Simple Isolation Cloud, on the host's network, and a machine behind
+    /// a proxy, whose way out is its egress namespace, have none.
     pub slot: Option<Slot>,
 }
 
@@ -124,11 +127,28 @@ impl DeviceRuntime {
         }
     }
 
-    /// Waits for the device's runtime to end; while none runs, forever.
+    /// Waits for the device's runtime to end, or the sing-box of a machine
+    /// behind a proxy; while none runs, forever.
     pub async fn exited(&mut self) -> io::Result<()> {
         match self {
-            Self::Gvisor(device) => device.exited().await.map_err(io::Error::other),
+            Self::Gvisor(device) => device.exited().await,
             Self::Simple(device) => device.exited().await,
+        }
+    }
+
+    /// Ends the device's runtime, if it runs, without saving its storage.
+    pub async fn stop(&mut self) -> Result<(), OpError> {
+        match self {
+            Self::Gvisor(device) => device.stop().await,
+            Self::Simple(device) => device.stop().await,
+        }
+    }
+
+    /// Whether the running device is behind a proxy.
+    pub fn proxied(&self) -> bool {
+        match self {
+            Self::Gvisor(device) => device.proxied(),
+            Self::Simple(device) => device.proxied(),
         }
     }
 
@@ -144,16 +164,13 @@ impl DeviceRuntime {
     /// The running device; none when it is stopped.
     pub fn running(&self) -> Option<Running> {
         match self {
-            Self::Gvisor(device) => device.running().map(|(slot, machine)| Running {
-                machine,
-                slot: Some(slot),
-            }),
+            Self::Gvisor(device) => device.running().map(|(slot, machine)| Running { machine, slot }),
             Self::Simple(device) => device.running().map(|machine| Running { machine, slot: None }),
         }
     }
 
     /// What the next manager takes over of the running device; none when it
-    /// is stopped. Nothing of it is released.
+    /// is stopped or behind a proxy. Nothing of it is released.
     pub fn leave(self) -> Option<Left> {
         match self {
             Self::Gvisor(device) => device.leave().map(Left::Gvisor),

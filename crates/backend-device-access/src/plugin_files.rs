@@ -318,7 +318,7 @@ async fn pass(shard: &dyn DeviceShard, device: &DeviceId) -> Result<(), String> 
         .device(device.clone())
         .await
         .map_err(|error| error.to_string())?;
-    if record.is_none_or(|record| record.machine == Some(ManagedMachine::Subscriptions)) {
+    if record.is_none_or(|record| record.machine.is_some_and(ManagedMachine::runs_accounts)) {
         return Ok(());
     }
     let sets = shard.directory_sets().await?;

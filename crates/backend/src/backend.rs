@@ -595,6 +595,12 @@ impl Backend {
         // does not stop the start: a conversation not indexed here is
         // indexed by its next change.
         start_step("search_index", index_at_start(&services.control, &shards.shards())).await;
+        // The machines of accounts' own that no account names, as a sign-in
+        // the last run cut short left them, go with their storage, in the
+        // background on each owner's shard.
+        if let Some(machines) = services.subscriptions_machine.get() {
+            machines.sweep_every_owner().await;
+        }
         let state = AppState {
             services: services.clone(),
             shards: shards.shards(),

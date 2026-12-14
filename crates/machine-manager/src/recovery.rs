@@ -96,7 +96,7 @@ pub async fn fence_and_save(core: &Core, running: &[DeviceId]) -> Result<(), Rec
         })
         .await?;
         if let Some(record) = record {
-            if !core.gvisor().slots.contains(record.slot) {
+            if !core.slots.contains(record.slot) {
                 return Err(RecoveryError::Slot);
             }
             Sandbox::recorded(core, record).close(core, &pair).await?;

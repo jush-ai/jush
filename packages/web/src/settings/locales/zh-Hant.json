@@ -46,7 +46,10 @@
     "switchFailed": "無法切換帳號",
     "cancelLoginFailed": "無法取消登入",
     "loginStopped": "此登入已不再執行。",
-    "removeModelFailed": "無法移除模型"
+    "removeModelFailed": "無法移除模型",
+    "throughFailed": "無法變更連線",
+    "throughSaved": "連線方式已儲存",
+    "proxyChoicesFailed": "無法載入代理伺服器"
   },
   "subagents": {
     "turnOnFailed": "無法開啟子智慧體",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "無法讀取憑證"
+  },
+  "proxies": {
+    "loading": "正在載入代理伺服器…",
+    "loadFailed": "無法載入代理伺服器。",
+    "saved": "代理伺服器已儲存"
   }
 }

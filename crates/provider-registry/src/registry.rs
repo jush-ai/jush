@@ -168,6 +168,11 @@ impl ProviderRegistry {
                 tracing::debug!(event = "account_usage.background_read_waits", provider = %entry, account = %account, %until, "a background usage read waits after an earlier attempt");
                 BackgroundRead::Waits(until)
             }
+            // Its next request, or the user's own reading, reads it.
+            Err(QuotaError::Stopped) => {
+                tracing::debug!(event = "account_usage.background_read_skipped", provider = %entry, account = %account, reason = "machine_stopped", "a background usage read was skipped: the account's machine is stopped");
+                BackgroundRead::Failed
+            }
             Err(error) => {
                 tracing::warn!(event = "account_usage.background_read_failed", provider = %entry, account = %account, %error, "a background usage read failed; the snapshot stays");
                 BackgroundRead::Failed
@@ -513,6 +518,9 @@ impl ProviderRegistry {
                     Ok(_) => {}
                     Err(QuotaError::Waiting { until }) => {
                         tracing::debug!(event = "account_usage.read_waits", provider = %provider_id, account = %probed, kept = "snapshot", %until, "an account's usage was not read before a choice: its probes wait after an attempt; its snapshot stays");
+                    }
+                    Err(QuotaError::Stopped) => {
+                        tracing::debug!(event = "account_usage.read_skipped", provider = %provider_id, account = %probed, kept = "snapshot", reason = "machine_stopped", "an account's usage was not read before a choice: its machine is stopped; its snapshot stays");
                     }
                     Err(error) => {
                         tracing::warn!(event = "account_usage.read_failed", provider = %provider_id, account = %probed, kept = "snapshot", %error, "an account's usage was not read before a choice; its snapshot stays");

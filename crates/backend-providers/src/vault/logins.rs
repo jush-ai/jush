@@ -32,10 +32,11 @@ use std::time::Duration;
 
 use jush_backend_page_sync::{Part, SyncRegistry};
 use jush_provider_common::Secret;
-use jush_provider_common::credentials::{LoginError, LoginIo, LoginKind, MemoryCredentialPool};
+use jush_provider_common::credentials::{LoginError, LoginIo, LoginKind, LoginPlace, MemoryCredentialPool};
 use jush_shared_types::{Clock, DownloadProgress, LoginPending, LoginStage, RequestId, Timestamp};
 use jush_web_api_protocol::ids::{CredentialId, LoginId, ProviderId, UserId};
 use jush_web_api_protocol::providers::{CredentialKind, ListedLogin, LoginMethod, LoginState};
+use jush_web_api_protocol::proxies::Through;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -101,6 +102,13 @@ pub enum LoginRefusal {
     /// of another kind, which names none.
     #[error("Another provider operation is still running")]
     Busy(Option<LoginId>),
+    /// The family's CLI runs on the server's machines, the server has
+    /// proxies, and the request named none and not the server either.
+    #[error("Choose whether the account connects through the server or a proxy")]
+    ChooseThrough,
+    /// The proxy the request named doesn't exist or isn't complete.
+    #[error("The account can't connect through this proxy")]
+    NoProxy,
     #[error(transparent)]
     Registry(#[from] RegistryError),
 }
@@ -115,6 +123,10 @@ pub struct LoginFlows {
     clock: Arc<dyn Clock>,
     /// Where a login's change is announced to its starter's pages.
     sync: SyncRegistry,
+    /// Told the owner of each account a sign-in stored: a sign-in that moved
+    /// the account off a machine of its own leaves that machine to no
+    /// account, which then goes.
+    signed_in: Arc<dyn Fn(&UserId) + Send + Sync>,
     tasks: TaskTracker,
     closing: CancellationToken,
     /// A `std` mutex: the edge's requests and the login tasks update the
@@ -214,6 +226,8 @@ struct Ending {
     codes: mpsc::UnboundedReceiver<Secret>,
     /// The entry the login adds to or makes, held until it ends.
     held: OperationGuard,
+    /// Where a sign-in that runs a process runs.
+    place: LoginPlace,
 }
 
 /// How a login ended without an account.
@@ -242,6 +256,7 @@ impl LoginFlows {
         timing: LoginTiming,
         clock: Arc<dyn Clock>,
         sync: SyncRegistry,
+        signed_in: Arc<dyn Fn(&UserId) + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new(Self {
             vault,
@@ -250,6 +265,7 @@ impl LoginFlows {
             timing,
             clock,
             sync,
+            signed_in,
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
             flows: Mutex::default(),
@@ -269,8 +285,10 @@ impl LoginFlows {
     /// Starts `starter`'s login of `family` the way `method` says, one of
     /// the family's, which the request `request` asked for: into
     /// `existing`, or into a new entry of the starter's labelled `label`. A
-    /// login that runs a process runs it on the
-    /// Subscriptions machine. Only `starter` reads, answers and cancels it.
+    /// login that runs a process runs it on a machine of the server's, which
+    /// reaches the network as `through` says. Only `starter` reads, answers
+    /// and cancels it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         self: &Arc<Self>,
         starter: UserId,
@@ -278,6 +296,7 @@ impl LoginFlows {
         label: String,
         existing: Option<ProviderEntry>,
         method: LoginMethod,
+        through: Option<Through>,
         request: RequestId,
     ) -> Result<LoginId, LoginRefusal> {
         if self.closing.is_cancelled() {
@@ -298,7 +317,25 @@ impl LoginFlows {
         if !owners.manages(CredentialKind::Subscription) {
             return Err(LoginRefusal::NotOffered);
         }
+        let stored = |error| LoginRefusal::Registry(RegistryError::from(StoreError::new(error)));
+        let proxy = match (registered.cli().is_some(), through) {
+            (false, _) | (true, Some(Through::Server)) => None,
+            (true, Some(Through::Proxy { id })) => {
+                if self.vault.proxy_config(&id).await.map_err(stored)?.is_none() {
+                    return Err(LoginRefusal::NoProxy);
+                }
+                Some(id.into_string())
+            }
+            (true, None) if self.vault.has_proxies().await.map_err(stored)? => {
+                return Err(LoginRefusal::ChooseThrough);
+            }
+            (true, None) => None,
+        };
         let owner = starter.clone();
+        let place = LoginPlace {
+            owner: existing.as_ref().map_or(&owner, |entry| &entry.owner).as_str().to_owned(),
+            proxy,
+        };
         let id = LoginId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
         let provider_id = existing.as_ref().map(|entry| entry.id.clone());
         // The entry the login adds to or makes is held from here, so a
@@ -449,6 +486,7 @@ impl LoginFlows {
             cancel,
             codes: pasted,
             held,
+            place,
         };
         let flows = self.clone();
         let login = id.clone();
@@ -636,6 +674,7 @@ impl LoginFlows {
             cancel,
             codes,
             held: _held,
+            place,
         } = ending;
         let pending = {
             let flows = self.clone();
@@ -663,6 +702,7 @@ impl LoginFlows {
             download: &download,
             codes,
             stop: stop.clone(),
+            place,
         });
         tokio::pin!(login);
         let mut expired = false;
@@ -679,10 +719,14 @@ impl LoginFlows {
             }
         };
         match outcome {
-            Ok(account) => self
-                .publish(owner, target, account.id)
-                .await
-                .map_err(Unfinished::Failed),
+            Ok(account) => {
+                let published = self
+                    .publish(owner.clone(), target, account.id)
+                    .await
+                    .map_err(Unfinished::Failed);
+                (self.signed_in)(&owner);
+                published
+            }
             Err(LoginError::Stopped) if expired => {
                 Err(Unfinished::Failed("The login expired".to_owned()))
             }

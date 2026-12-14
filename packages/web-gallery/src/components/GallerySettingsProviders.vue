@@ -9,10 +9,12 @@ import ProviderLoginDialog, {
 import type { ProviderLoginMethod, ProviderLoginStage } from '@jush-ai/web-ui/settings/types'
 import SettingsProvidersPage from '@jush-ai/web-ui/settings/SettingsProvidersPage.vue'
 import {
+  type SettingsAccountPlace,
   type SettingsModelDraft,
   type SettingsProviderAccount,
   type SettingsProviderEntry,
   type SettingsProviderModel,
+  type SettingsThrough,
   type SettingsVendor,
 } from '@jush-ai/web-ui/settings/types'
 import {
@@ -508,11 +510,32 @@ function searchModels(_providerId: string, query: string, signal: AbortSignal) {
   return searchMockModels(query, signal)
 }
 
+/**
+ * As the backend sets what an account connects through, which the page
+ * shows once its list is read again. The page asks for a sign-in first for
+ * an account on the Subscriptions machine, so the server's refusal of it
+ * never comes here.
+ */
+function setAccountThrough(p: SettingsProviderEntry, accountId: string, through: SettingsThrough) {
+  return operations.start(providerOperation(p.id, { kind: 'account', accountId, action: 'through' }), () =>
+    slow(600).then(() => {
+      const account = p.accounts.find((candidate) => candidate.id === accountId)
+      if (account?.place) {
+        account.place = { ...account.place, through }
+      }
+    }),
+  )
+}
+
 // Sign-in runs in its own dialog; the mock walks each flow to completion.
 const login = ref<{
   provider: SettingsProviderEntry
   phase: ProviderLoginPhase
   method: ProviderLoginMethod
+  /** What the account connects through, once chosen or given; null while the dialog asks. */
+  through: SettingsThrough | null
+  /** Whether the page gave `through`, as for an account it signs in again, rather than the dialog asking. */
+  given: boolean
 } | null>(null)
 /** The ways the family signs in, as the product offers them: Antigravity's two, another family's one. */
 const loginMethods = computed<ProviderLoginMethod[]>(() =>
@@ -523,23 +546,66 @@ const loginMethods = computed<ProviderLoginMethod[]>(() =>
 const loginOpen = ref(false)
 let loginTimer = 0
 
+/** Whether the family's CLI runs on the server's machines, whose accounts connect through the server or a proxy. */
+function runsOnMachine(p: SettingsProviderEntry): boolean {
+  const family = (p as MockProvider).family
+  return family === 'claude-code' || family === 'antigravity'
+}
+
+/** A sign-in the page starts, through what the account connects through when it gives that. */
+function signIn(p: SettingsProviderEntry, through?: SettingsThrough) {
+  beginLogin(p, 'browser', through ?? null, through !== undefined)
+}
+
 /**
  * Claude Code and Antigravity sign in on their vendor's page, whose code the
  * user pastes back; Codex and Grok Build confirm a device code in a web
  * browser. Antigravity also takes a refresh token, pasted once its sign-in has
- * started. The mock walks each to done.
+ * started. As the product's, a sign-in of Claude Code or Antigravity first
+ * asks what the account connects through, while there are proxies and the
+ * page did not say. The mock walks each to done.
  */
-function beginLogin(p: SettingsProviderEntry, method: ProviderLoginMethod = 'browser') {
+function beginLogin(p: SettingsProviderEntry, method: ProviderLoginMethod, through: SettingsThrough | null, given: boolean) {
   window.clearTimeout(loginTimer)
   loginOpen.value = true
-  const mock = p as MockProvider
   login.value = {
     provider: p,
     phase: { kind: 'starting', stage: 'preparing' },
     method,
+    through,
+    given,
   }
+  if (through === null && runsOnMachine(p) && s.value.proxyChoices.length) {
+    // The product reads the proxies first.
+    loginTimer = window.setTimeout(() => {
+      if (login.value) {
+        login.value.phase = { kind: 'through', proxies: s.value.proxyChoices }
+      }
+    }, 300)
+    return
+  }
+  walkLogin()
+}
+
+/** Starts the sign-in the dialog asked about, through what the user chose. */
+function connectThrough(through: SettingsThrough) {
+  if (login.value?.phase.kind !== 'through') {
+    return
+  }
+  login.value.through = through
+  login.value.phase = { kind: 'starting', stage: 'preparing' }
+  walkLogin()
+}
+
+/** Walks the dialog's sign-in to done, as its vendor's runs. */
+function walkLogin() {
+  if (!login.value) {
+    return
+  }
+  const { provider: p, method } = login.value
+  const mock = p as MockProvider
   // As the product's: a sign-in on the Subscriptions machine waits for it and the command-line tool's start first.
-  const onMachine = mock.family === 'claude-code' || mock.family === 'antigravity'
+  const onMachine = runsOnMachine(p)
   const stages: ProviderLoginStage[] = onMachine ? ['waiting_for_machine', 'starting'] : []
   const next = () => {
     if (!login.value) {
@@ -632,11 +698,15 @@ function submitCode(code: string) {
       }
       return
     }
-    // The user signs in to the account the vendor signed out, when there is one, as after
-    // Sign In Again.
-    const signedOut = login.value.provider.accounts.find((a) => a.signedOut)
+    // The user signs in again to the account on the Subscriptions machine when the page
+    // gave a proxy, as after Connect Through asked; else to the account the vendor signed
+    // out, when there is one, as after Sign In Again.
+    const accounts = login.value.provider.accounts
+    const again = (login.value.given && login.value.through?.kind === 'proxy'
+      ? accounts.find((a) => a.place && !a.place.ownMachine)
+      : undefined) ?? accounts.find((a) => a.signedOut)
     const plan = family === 'antigravity' ? 'Google AI Pro' : 'max'
-    finishLogin(signedOut ? `${signedOut.label} · ${signedOut.plan}` : `alex@example.com · ${plan}`)
+    finishLogin(again ? `${again.label} · ${again.plan}` : `alex@example.com · ${plan}`)
   }, 1500)
 }
 
@@ -687,16 +757,23 @@ function closeLogin() {
       }
     }
     const [label = phase.account, plan = ''] = phase.account.split(' · ')
+    // As the backend places a sign-in: through a proxy on a machine of its own, from the
+    // server on the Subscriptions machine, which Settings › Cloud shares by default.
+    const through = login.value.through ?? { kind: 'server' as const }
+    const place = (kept?: SettingsAccountPlace | null): SettingsAccountPlace | null =>
+      runsOnMachine(p) ? { through, ownMachine: through.kind === 'proxy' || (kept?.ownMachine ?? false) } : null
     // As the product's: a sign-in to an account already there replaces its sign-in.
     const again = p.accounts.find((a) => a.label === label)
     if (again) {
       again.signedOut = false
+      again.place = place(again.place)
     } else {
       p.accounts.push({
       id: `a-${Date.now()}`,
       label,
       plan,
       active: phase.active,
+      place: place(),
       quota: [
         {
           id: 'hour',
@@ -740,9 +817,11 @@ function closeLogin() {
     @add-borrowed="addBorrowed"
     :share-service="shareService"
     @remove="removeProvider"
-    @sign-in="beginLogin"
+    @sign-in="signIn"
     @test="test"
     :devices="offered"
+    :proxy-choices="s.proxyChoices"
+    @set-account-through="setAccountThrough"
     @refresh="refresh"
     @refresh-usage="refreshUsage"
     @check-cli="checkCli"
@@ -768,8 +847,9 @@ function closeLogin() {
     :method="login.method"
     @close="closeLogin"
     @open="openUrl"
-    @retry="beginLogin(login.provider, login.method)"
+    @retry="beginLogin(login.provider, login.method, login.through, login.given)"
     @submit-code="submitCode"
-    @switch-method="(method) => beginLogin(login!.provider, method)"
+    @switch-method="(method) => beginLogin(login!.provider, method, login!.through, login!.given)"
+    @connect-through="connectThrough"
   />
 </template>

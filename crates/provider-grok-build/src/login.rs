@@ -95,6 +95,7 @@ impl GrokKit {
         Ok(NewAccount {
             label: secret.label(),
             secret: Some(secret.encode()),
+            machine: None,
         })
     }
 

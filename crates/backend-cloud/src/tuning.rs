@@ -30,6 +30,10 @@ pub struct CloudTuning {
     /// or resetting at once: each holds the machine's memory, which is
     /// finite.
     pub capacity: usize,
+    /// How many subscription accounts' own machines may be booting, running
+    /// or saving at once, apart from the Clouds, so that a user's accounts
+    /// never keep another user's Cloud from starting; each holds memory too.
+    pub account_capacity: usize,
 }
 
 impl Default for CloudTuning {
@@ -44,6 +48,7 @@ impl Default for CloudTuning {
             sync_timeout: Duration::from_secs(5),
             reset_hold: Duration::from_secs(30),
             capacity: 16,
+            account_capacity: 16,
         }
     }
 }

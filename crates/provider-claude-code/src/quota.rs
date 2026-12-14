@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use jush_device_interface::ProcessOutput;
 use jush_provider_common::quota::{
-    Observation, ObservedWindows, ProbeCost, ProbeReading, QuotaError, QuotaSource,
+    Observation, ObservedWindows, ProbeAsk, ProbeCost, ProbeReading, QuotaError, QuotaSource,
     clamp_used_percent, plan_label, rfc3339, severity,
 };
 use jush_provider_common::wire::{NonEmpty, Reported, Tagged};
@@ -108,7 +108,7 @@ impl QuotaSource for ClaudeQuota {
     /// It holds its `rate_limits`, the vendor's usage object, and its
     /// `subscription_type`, the plan. A sign-in an earlier release kept in the
     /// account's record is handed over first.
-    fn probe(&self) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
+    fn probe(&self, ask: ProbeAsk) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
         Box::pin(async move {
             let machine = self.machine.clone().ok_or_else(|| {
                 QuotaError::Unavailable("The Subscriptions machine is not available".into())
@@ -119,6 +119,14 @@ impl QuotaSource for ClaudeQuota {
                 .await
                 .map_err(|failure| failure.quota_error())?;
             if let CliWork::Account { account, .. } = &account.work {
+                if ask == ProbeAsk::Routine
+                    && !machine
+                        .takes_routine_work(self.entry.clone(), account.clone())
+                        .await
+                        .map_err(|error| QuotaError::Unavailable(error.0))?
+                {
+                    return Err(QuotaError::Stopped);
+                }
                 self.state.flags.refreshed(account);
             }
             let entrypoint = self.entrypoint.clone();
@@ -127,6 +135,7 @@ impl QuotaSource for ClaudeQuota {
                 &CLI,
                 self.entry.clone(),
                 account.work,
+                ask == ProbeAsk::Routine,
                 Arc::new(move |site| cli::probe(site, entrypoint.as_deref())),
                 Box::new(|probed| Box::pin(ask_usage(probed))),
             )

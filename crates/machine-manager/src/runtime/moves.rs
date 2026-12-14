@@ -192,7 +192,7 @@ async fn mount_generation(
 }
 
 /// Removes `device`'s gVisor storage: its generations and any working pair.
-async fn remove_gvisor(core: &Core, device: &DeviceId) -> Result<(), OpError> {
+pub async fn remove_gvisor(core: &Core, device: &DeviceId) -> Result<(), OpError> {
     let store = ImageStore::new(core.config.images());
     let working = WorkingPair::new(&core.config.working(), device);
     let id = device.clone();

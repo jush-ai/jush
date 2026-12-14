@@ -46,7 +46,10 @@
     "switchFailed": "No se pudo cambiar de cuenta",
     "cancelLoginFailed": "No se pudo cancelar el inicio de sesión",
     "loginStopped": "Este inicio de sesión ya no está en curso.",
-    "removeModelFailed": "No se pudo eliminar el modelo"
+    "removeModelFailed": "No se pudo eliminar el modelo",
+    "throughFailed": "No se pudo cambiar la conexión",
+    "throughSaved": "Conexión guardada",
+    "proxyChoicesFailed": "No se pudieron cargar los proxies"
   },
   "subagents": {
     "turnOnFailed": "No se pudieron activar los subagentes",
@@ -82,5 +85,10 @@
   },
   "credentials": {
     "revealFailed": "No se pudo leer la credencial"
+  },
+  "proxies": {
+    "loading": "Cargando proxies…",
+    "loadFailed": "No se pudieron cargar los proxies.",
+    "saved": "Proxy guardado"
   }
 }

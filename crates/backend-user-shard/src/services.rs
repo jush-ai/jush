@@ -474,6 +474,7 @@ impl Services {
             }
         });
         let operations = Arc::new(ProviderOperations::default());
+        let machines = providers.subscriptions_machine.clone();
         let logins = LoginFlows::new(
             vault.clone(),
             provider_registry.clone(),
@@ -481,6 +482,11 @@ impl Services {
             providers.logins,
             clock.clone(),
             sync.clone(),
+            Arc::new(move |owner: &jush_web_api_protocol::ids::UserId| {
+                if let Some(machines) = machines.get() {
+                    machines.sweep(owner.clone());
+                }
+            }),
         );
         Ok(Self {
             clock,

@@ -26,7 +26,7 @@
 //! made takes a lease of its own, refused while the Cloud is not running.
 
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::ops::{Deref, DerefMut};
@@ -43,10 +43,11 @@ use jush_backend_runners::codes::new_device_token;
 use jush_device_interface::{DeviceError, DeviceErrorKind};
 use jush_backend_database::control::ControlService;
 use jush_machine_manager_protocol::{
-    Capacity, HibernateParams, RuntimeState, RuntimeStateParams, SandboxMachine, WakeParams,
+    Capacity, HibernateParams, MachineNetwork, RemoveParams, RuntimeState, RuntimeStateParams, SandboxMachine,
+    WakeParams,
 };
 use jush_runner_protocol::boot::ManagedBoot;
-use jush_shared_gates::{ActivityGate, GateLease, Purpose};
+use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_web_api_protocol::cloud::CloudState;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{DeviceId, OperationId};
@@ -57,8 +58,20 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::CloudShard;
-use crate::capacity::CapacityPermit;
+use crate::capacity::{CapacityPermit, CloudCapacity};
 use crate::client::MachinesError;
+
+/// How long an account's machine stays awake with no work: an idle process of
+/// its CLI closes after five minutes, after which the machine holds nothing a
+/// start would reuse.
+pub(crate) const ACCOUNT_IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// Why an account's machine stops when its proxy changes, which its jobs
+/// learn.
+const PROXY_CHANGED: &str = "The account's proxy changed";
+
+/// Why an account's machine stops for its removal, which its jobs learn.
+const ACCOUNT_REMOVED: &str = "The account's machine was removed";
 
 /// The manager's name for the managed machine `device` is: whose memory
 /// limit its sandbox gets and whose generations its saves keep.
@@ -66,18 +79,19 @@ pub(crate) fn sandbox_machine(device: &DeviceRecord) -> SandboxMachine {
     match device.machine.unwrap_or(ManagedMachine::Cloud) {
         ManagedMachine::Cloud => SandboxMachine::Cloud,
         ManagedMachine::Subscriptions => SandboxMachine::Subscriptions,
+        ManagedMachine::Account => SandboxMachine::Account,
     }
 }
 
 /// The capacities the backend names for the disks of `device`, a managed
 /// machine: its account's Cloud storage, and always the default for the
-/// Subscriptions machine.
+/// machines that run subscription accounts' CLIs.
 pub(crate) async fn capacity(
     control: &ControlService,
     device: &DeviceRecord,
 ) -> Result<Capacity, StorageError> {
     let storage = match device.machine.unwrap_or(ManagedMachine::Cloud) {
-        ManagedMachine::Subscriptions => CloudStorage::DEFAULT,
+        ManagedMachine::Subscriptions | ManagedMachine::Account => CloudStorage::DEFAULT,
         ManagedMachine::Cloud => control
             .cloud_storage(device.user.clone())
             .await?
@@ -156,13 +170,15 @@ pub struct CloudAdmission {
 /// waits.
 pub(crate) type Transition = Shared<LocalBoxFuture<'static, Result<(), CloudError>>>;
 
-/// The user's managed machines, in the user's shard: the Cloud, and for the
-/// master the Subscriptions machine, each made on the first need, and whether
-/// the shard is closing them.
+/// The user's managed machines, in the user's shard: the Cloud, for the
+/// master the Subscriptions machine, and the machines of the user's
+/// subscription accounts that have one, each made on the first need, and
+/// whether the shard is closing them.
 #[derive(Default)]
 pub struct Cloud {
     machine: RefCell<Option<Rc<Machine>>>,
     subscriptions: RefCell<Option<Rc<Machine>>>,
+    accounts: RefCell<HashMap<DeviceId, Rc<Machine>>>,
     closed: Cell<bool>,
 }
 
@@ -172,12 +188,27 @@ impl Cloud {
         self.machine.borrow().clone()
     }
 
-    /// The slot of the managed machine `kind`.
-    fn slot(&self, kind: ManagedMachine) -> &RefCell<Option<Rc<Machine>>> {
-        match kind {
-            ManagedMachine::Cloud => &self.machine,
-            ManagedMachine::Subscriptions => &self.subscriptions,
+    /// The machine the shard made for `device`, if it made one.
+    fn made(&self, device: &DeviceRecord) -> Option<Rc<Machine>> {
+        match device.machine.unwrap_or(ManagedMachine::Cloud) {
+            ManagedMachine::Cloud => self.machine(),
+            ManagedMachine::Subscriptions => self.subscriptions.borrow().clone(),
+            ManagedMachine::Account => self.accounts.borrow().get(&device.id).cloned(),
         }
+    }
+
+    /// Keeps `machine` as the one of its device.
+    fn keep(&self, machine: Rc<Machine>) {
+        match machine.kind() {
+            ManagedMachine::Cloud => drop(self.machine.replace(Some(machine))),
+            ManagedMachine::Subscriptions => drop(self.subscriptions.replace(Some(machine))),
+            ManagedMachine::Account => drop(self.accounts.borrow_mut().insert(machine.device.id.clone(), machine)),
+        }
+    }
+
+    /// The account machine of `device`, if the shard made one.
+    pub(crate) fn account(&self, device: &DeviceId) -> Option<Rc<Machine>> {
+        self.accounts.borrow().get(device).cloned()
     }
 
     /// Every managed machine the shard made.
@@ -185,6 +216,7 @@ impl Cloud {
         [self.machine(), self.subscriptions.borrow().clone()]
             .into_iter()
             .flatten()
+            .chain(self.accounts.borrow().values().cloned())
             .collect()
     }
 
@@ -219,6 +251,11 @@ pub(crate) struct Machine {
     deaths: RefCell<VecDeque<Instant>>,
     /// Why the last boot, save or reset failed, until a boot succeeds.
     pub(crate) error: RefCell<Option<String>>,
+    /// An account's machine that runs as it may no longer: its proxy changed
+    /// since it booted, a backend that didn't boot it found it running, or a
+    /// failed boot's stop wasn't confirmed. It admits no operation, and stops
+    /// before its next boot, which takes its proxy anew.
+    stop_first: Cell<bool>,
     /// The user's pages, which show the Cloud's state; none for the
     /// Subscriptions machine, which no page shows.
     marks: Option<UserMarks>,
@@ -310,6 +347,7 @@ impl Machine {
             operation: RefCell::new(operation),
             deaths: RefCell::new(VecDeque::new()),
             error: RefCell::new(None),
+            stop_first: Cell::new(false),
             marks,
         }
     }
@@ -423,7 +461,7 @@ impl Machine {
     /// A lease for one operation of a device the admission made, refused while
     /// the machine is not running or while a transition reserves it.
     fn admit(&self) -> Result<GateLease, DeviceError> {
-        if !self.is_running() {
+        if !self.is_running() || self.stop_first.get() {
             return Err(DeviceError::new(
                 DeviceErrorKind::Unavailable,
                 "Cloud is not accepting operations",
@@ -444,8 +482,7 @@ impl dyn CloudShard {
         device: &DeviceRecord,
     ) -> Result<Rc<Machine>, StorageError> {
         let kind = device.machine.unwrap_or(ManagedMachine::Cloud);
-        let slot = self.cloud().slot(kind);
-        if let Some(machine) = slot.borrow().clone() {
+        if let Some(machine) = self.cloud().made(device) {
             return Ok(machine);
         }
         let operation = self
@@ -454,12 +491,12 @@ impl dyn CloudShard {
             .await?;
         // Two first needs may both have read; the first to get here makes
         // the machine, and no await separates this check from the store.
-        if let Some(machine) = slot.borrow().clone() {
+        if let Some(machine) = self.cloud().made(device) {
             return Ok(machine);
         }
         let marks = (kind == ManagedMachine::Cloud).then(|| self.marks());
         let machine = Rc::new(Machine::new(device.clone(), operation, marks));
-        slot.replace(Some(machine.clone()));
+        self.cloud().keep(machine.clone());
         Ok(machine)
     }
 
@@ -509,6 +546,35 @@ impl dyn CloudShard {
         }
     }
 
+    /// The admission of `machine` if it runs now, its runner connected and
+    /// nothing changing it, taken without an await between the check and the
+    /// lease, so that it wakes nothing and no stop slips between them; none
+    /// otherwise.
+    pub(crate) fn admit_running(&self, machine: &Rc<Machine>) -> Option<CloudAdmission> {
+        if !self.takes_work_now(machine) {
+            return None;
+        }
+        let lease = machine.gate.try_enter(Purpose::Demand)?;
+        let per_operation = {
+            let machine = machine.clone();
+            Admission::Leased(Rc::new(move || machine.admit()))
+        };
+        Some(CloudAdmission {
+            device: machine.device.id.clone(),
+            per_operation,
+            _held: lease,
+        })
+    }
+
+    /// Whether `machine` runs, its runner connected and nothing changing it,
+    /// so that work it admits now wakes nothing.
+    fn takes_work_now(&self, machine: &Machine) -> bool {
+        machine.is_running()
+            && !machine.stop_first.get()
+            && machine.transition().is_none()
+            && self.devices().connected(&machine.device.id)
+    }
+
     /// Makes the machine run, for an admission that holds a lease.
     ///
     /// The method does one of three things:
@@ -531,6 +597,13 @@ impl dyn CloudShard {
                 let mut phase = machine.phase();
                 match &*phase {
                     Phase::Resetting { .. } => return Ok(Ready::Resetting),
+                    // A machine that runs as it may no longer stops before
+                    // it takes anything more.
+                    Phase::Running(_) if machine.stop_first.get() => {
+                        drop(phase);
+                        self.hibernate_running(machine).await?;
+                        continue;
+                    }
                     Phase::Running(_) if self.devices().connected(&machine.device.id) => {
                         return Ok(Ready::Running);
                     }
@@ -550,8 +623,7 @@ impl dyn CloudShard {
                             return Err(CloudError::CrashLoop);
                         }
                         let permit = self
-                            .cloud_services()
-                            .capacity
+                            .capacity_of(machine.kind())
                             .try_take()
                             .ok_or(CloudError::Capacity)?;
                         *phase = Phase::Booting(permit);
@@ -571,6 +643,16 @@ impl dyn CloudShard {
                 })
             };
             transition.await?;
+        }
+    }
+
+    /// The capacity the machine of `kind` takes a permit of: the account
+    /// machines have one of their own, so that a user's accounts never keep
+    /// another user's Cloud from starting.
+    fn capacity_of(&self, kind: ManagedMachine) -> &CloudCapacity {
+        match kind {
+            ManagedMachine::Account => &self.cloud_services().account_capacity,
+            ManagedMachine::Cloud | ManagedMachine::Subscriptions => &self.cloud_services().capacity,
         }
     }
 
@@ -619,6 +701,11 @@ impl dyn CloudShard {
             // is logged beside it.
             if let Err(saved) = self.cloud_services().machines.call(hibernate).await {
                 tracing::warn!(event = "cloud.boot_save_failed", device_id = %device, %error, save_error = %saved, "a Cloud whose boot failed was not saved");
+                // An account's machine that may still run keeps its permit,
+                // as after a failed save (`saving`).
+                if machine.kind() == ManagedMachine::Account && !self.sandbox_stopped(device).await {
+                    machine.stop_first.set(true);
+                }
             }
             self.devices().disconnect(device, "Cloud boot failed");
         }
@@ -636,6 +723,7 @@ impl dyn CloudShard {
             .get()
             .cloned()
             .ok_or_else(|| CloudError::Failed("The backend does not listen yet".into()))?;
+        machine.stop_first.set(false);
         let wake = WakeParams {
             device_id: device.to_string(),
             capacity: capacity(self.control(), &machine.device).await?,
@@ -645,6 +733,7 @@ impl dyn CloudShard {
                 abstract_socket: None,
             },
             machine: sandbox_machine(&machine.device),
+            network: self.network(&machine.device).await?,
         };
         let cloud = self.cloud_services();
         cloud.machines.call(wake).await?;
@@ -658,6 +747,7 @@ impl dyn CloudShard {
                 let name = match machine.kind() {
                     ManagedMachine::Cloud => "Your Cloud",
                     ManagedMachine::Subscriptions => "The Subscriptions machine",
+                    ManagedMachine::Account => "The account's machine",
                 };
                 connected.map_err(|_| CloudError::Failed(format!(
                     "{name} didn’t start. Its runner didn’t connect in {} seconds.",
@@ -669,6 +759,30 @@ impl dyn CloudShard {
         // takes the running Cloud over.
         self.control().record_cloud_boot(device.clone()).await?;
         Ok(())
+    }
+
+    /// How the machine of `device` reaches the network from this boot: an
+    /// account's machine through the proxy its record names now, which a
+    /// change made since the machine was first needed may have replaced;
+    /// every other machine as the server does.
+    async fn network(&self, device: &DeviceRecord) -> Result<MachineNetwork, CloudError> {
+        if device.machine != Some(ManagedMachine::Account) {
+            return Ok(MachineNetwork::Direct);
+        }
+        let current = self
+            .control()
+            .device(device.id.clone())
+            .await?
+            .ok_or_else(|| CloudError::Failed(ACCOUNT_REMOVED.into()))?;
+        let Some(proxy) = current.proxy else {
+            return Ok(MachineNetwork::Direct);
+        };
+        let config = self
+            .vault()
+            .proxy_config(&proxy)
+            .await?
+            .ok_or_else(|| CloudError::Failed("The account's proxy isn't complete".into()))?;
+        Ok(MachineNetwork::Proxy(config))
     }
 
     /// Ends the boot under way: a machine whose runner connected runs, one
@@ -689,6 +803,9 @@ impl dyn CloudShard {
             }
             Err(error) => {
                 machine.error.replace(Some(error.to_string()));
+                if machine.stop_first.get() {
+                    *phase = Phase::Running(self.running(machine, permit, Instant::now()));
+                }
             }
         }
     }
@@ -790,39 +907,74 @@ impl dyn CloudShard {
     /// Stops a running machine and saves it, under a reservation of its gate
     /// that the caller holds.
     ///
-    /// The runner flushes the filesystems, best effort, the manager saves and
-    /// stops the machine, and it is off, with the error kept when the save
-    /// failed.
+    /// A boot or recovery already under way finishes first.
     pub(crate) async fn hibernate_reserved(&self, machine: &Rc<Machine>) -> Result<(), CloudError> {
         if let Some(transition) = machine.transition() {
-            // A boot that failed left the machine off; one that succeeded is
-            // stopped below.
             let _ = transition.await;
         }
-        {
+        self.hibernate_running(machine).await
+    }
+
+    /// Starts the save once no transition is under way and either a gate
+    /// reservation or a change of proxy blocks new work.
+    async fn hibernate_running(&self, machine: &Rc<Machine>) -> Result<(), CloudError> {
+        let started_at = {
             let mut phase = machine.phase();
             match std::mem::replace(&mut *phase, Phase::Off) {
-                Phase::Running(running) => *phase = Phase::Saving(running.permit),
+                Phase::Running(running) => {
+                    *phase = Phase::Saving(running.permit);
+                    running.started_at
+                }
                 other => {
                     *phase = other;
                     return Ok(());
                 }
             }
-        }
+        };
         let shard = self.this();
         let target = machine.clone();
-        let save = self.spawn_transition(machine, async move {
-            let saved = shard.save(&target).await;
-            let mut phase = target.phase();
-            if matches!(&*phase, Phase::Saving(_)) {
-                *phase = Phase::Off;
-            }
-            if let Err(error) = &saved {
-                target.error.replace(Some(error.to_string()));
-            }
-            saved
-        });
+        let save = self.spawn_transition(machine, async move { shard.saving(&target, started_at).await });
         save.await
+    }
+
+    /// A failed save leaves a Cloud or the Subscriptions machine off. An
+    /// account machine keeps its permit and its original lifetime until the
+    /// manager confirms that its sandbox stopped.
+    async fn saving(&self, machine: &Rc<Machine>, started_at: Instant) -> Result<(), CloudError> {
+        let saved = self.save(machine).await;
+        let keep_running = saved.is_err()
+            && machine.kind() == ManagedMachine::Account
+            && !self.sandbox_stopped(&machine.device.id).await;
+        let mut phase = machine.phase();
+        if let Phase::Saving(_) = &*phase {
+            let Phase::Saving(permit) = std::mem::replace(&mut *phase, Phase::Off) else {
+                unreachable!("the phase was just matched")
+            };
+            if keep_running {
+                *phase = Phase::Running(self.running(machine, permit, started_at));
+            }
+        }
+        if let Err(error) = &saved {
+            machine.error.replace(Some(error.to_string()));
+        }
+        saved
+    }
+
+    /// Whether the manager says the sandbox of `device` is stopped; a manager
+    /// that doesn't answer says nothing.
+    async fn sandbox_stopped(&self, device: &DeviceId) -> bool {
+        let state = self
+            .cloud_services()
+            .machines
+            .call(RuntimeStateParams { device_id: device.to_string() })
+            .await;
+        match state {
+            Ok(state) => state == RuntimeState::Stopped,
+            Err(error) => {
+                tracing::warn!(event = "cloud.state_unknown", device_id = %device, %error, "whether a sandbox whose save failed stopped could not be read; it counts as running");
+                false
+            }
+        }
     }
 
     /// Flushes and saves the machine's disks and stops its sandbox, then
@@ -914,9 +1066,16 @@ impl dyn CloudShard {
             if !matches!(&*phase, Phase::Off) {
                 return Ok(());
             }
-            if let Some(permit) = self.cloud_services().capacity.try_take() {
+            if let Some(permit) = self.capacity_of(machine.kind()).try_take() {
                 let started_at = self.boot_instant(device);
                 *phase = Phase::Running(self.running(&machine, permit, started_at));
+                // Which proxy an account's machine booted with is known only
+                // to the backend that booted it, and may have changed since:
+                // it takes no work, and stops before its next need or when
+                // idle.
+                if machine.kind() == ManagedMachine::Account {
+                    machine.stop_first.set(true);
+                }
                 return Ok(());
             }
         }
@@ -927,6 +1086,85 @@ impl dyn CloudShard {
         };
         self.cloud_services().machines.call(hibernate).await?;
         Ok(())
+    }
+}
+
+impl dyn CloudShard {
+    /// Whether the account machine `device` takes work now without being
+    /// woken, as routine work asks.
+    pub fn account_machine_runs(&self, device: &DeviceId) -> bool {
+        self.cloud()
+            .account(device)
+            .is_some_and(|machine| self.takes_work_now(&machine))
+    }
+
+    /// Stops the account machine `device` if it runs, as a change of its
+    /// proxy does: its jobs end, and it starts with the new proxy at its next
+    /// need.
+    ///
+    /// A machine that doesn't stop now admits nothing more, and stops before
+    /// its next need starts it anew.
+    pub async fn stop_account_machine(&self, device: &DeviceId) -> Result<(), CloudError> {
+        let Some(machine) = self.cloud().account(device) else {
+            return Ok(());
+        };
+        if !matches!(machine.state(), CloudState::Off) {
+            machine.stop_first.set(true);
+        }
+        let _reserved = self.reserve_ending_jobs(&machine, PROXY_CHANGED).await;
+        self.hibernate_reserved(&machine).await
+    }
+
+    /// Removes the account machine `device`: it stops if it runs, the manager
+    /// deletes its storage, and its record goes. A manager that can't be
+    /// reached leaves the record, which the next removal finds.
+    pub async fn remove_account_machine(&self, device: &DeviceId) -> Result<(), CloudError> {
+        let reserved = match self.cloud().account(device) {
+            Some(machine) => {
+                let reserved = self.reserve_ending_jobs(&machine, ACCOUNT_REMOVED).await;
+                if let Some(transition) = machine.transition() {
+                    let _ = transition.await;
+                }
+                // The permit goes back once the manager ended the sandbox.
+                Some((machine, reserved))
+            }
+            None => None,
+        };
+        self.cloud_services()
+            .machines
+            .call(RemoveParams { device_id: device.to_string() })
+            .await?;
+        self.devices().disconnect(device, ACCOUNT_REMOVED);
+        self.packages_lost(device);
+        if let Some((machine, _reserved)) = reserved {
+            *machine.phase() = Phase::Off;
+            self.cloud().accounts.borrow_mut().remove(device);
+        }
+        self.control().delete_device(device.clone()).await?;
+        tracing::info!(event = "account_machine.removed", device_id = %device, "an account's machine was removed");
+        Ok(())
+    }
+
+    /// Reserves the machine's gate, ending the jobs that hold it first when
+    /// it isn't free, within the reset hold; a reservation that doesn't come
+    /// in time is none, and the caller goes on without it.
+    async fn reserve_ending_jobs(&self, machine: &Rc<Machine>, reason: &'static str) -> Option<Reservation> {
+        let device = machine.device.id.clone();
+        let reserving = machine.gate.reserve();
+        tokio::pin!(reserving);
+        if let Some(reserved) = futures_util::future::poll_immediate(reserving.as_mut()).await {
+            return Some(reserved);
+        }
+        self.devices().jobs(&device).lose_all(reason);
+        self.devices().disconnect(&device, reason);
+        let hold = self.cloud_services().tuning.reset_hold;
+        match tokio::time::timeout(hold, reserving).await {
+            Ok(reserved) => Some(reserved),
+            Err(_) => {
+                tracing::warn!(event = "cloud.jobs_end_timed_out", device_id = %device, step = reason, waited_ms = u64::try_from(hold.as_millis()).unwrap_or(u64::MAX), "the machine's jobs did not end in time");
+                None
+            }
+        }
     }
 }
 

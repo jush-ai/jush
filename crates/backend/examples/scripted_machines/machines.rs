@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::runner::{RunnerProcess, RunnerProcessOptions, runner_binary};
 use jush_device_interface::SpawnEnv;
 use jush_machine_manager_protocol::{
-    BaseVersion, Enforces, GenerationId, Isolation, MachineCall, MachineImageState, MachineResponse, Offer, RuntimeOffer,
+    BaseVersion, Enforces, GenerationId, Isolation, MachineCall, MachineImageState, MachineNetwork, MachineResponse, Offer, RuntimeOffer,
     RuntimeState, WIRE_VERSION, decode_request, encode_line,
 };
 use futures_util::FutureExt as _;
@@ -140,6 +140,7 @@ async fn connection(stream: UnixStream, shared: Arc<Shared>) {
             RuntimeOffer { isolation: Isolation::Simple, offer: Offer::Runs(enforces(false)) },
             RuntimeOffer { isolation: Isolation::Gvisor, offer: Offer::Runs(enforces(true)) },
         ],
+        proxies_unavailable: Some(NO_PROXIES.to_owned()),
     });
     lines.try_send(hello).expect("a new connection's queue has room");
     let writer = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -199,6 +200,10 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "the manager's handler panicked".into())
 }
 
+/// Why the scripted machines connect through no proxy: they run on the host's
+/// own network.
+const NO_PROXIES: &str = "The scripted machines run on the host's network and connect through no proxy";
+
 async fn handle(shared: &Arc<Shared>, call: MachineCall) -> Result<serde_json::Value, String> {
     let json = |value: serde_json::Value| Ok(value);
     match call {
@@ -253,6 +258,18 @@ async fn handle(shared: &Arc<Shared>, call: MachineCall) -> Result<serde_json::V
                 RuntimeState::Stopped
             };
             json(serde_json::to_value(state).unwrap())
+        }
+        // A machine whose network goes only through a proxy never starts on
+        // the host's own.
+        MachineCall::Wake(params) if matches!(params.network, MachineNetwork::Proxy(_)) => Err(NO_PROXIES.to_owned()),
+        MachineCall::TestProxy(_) => Err(NO_PROXIES.to_owned()),
+        MachineCall::Remove(params) => {
+            let device = params.device_id;
+            let worker = shared.worker(&device);
+            let _turn = worker.acquire().await.unwrap();
+            stop_runner(shared, &device).await;
+            shared.lock().guests.remove(&device);
+            json(serde_json::Value::Null)
         }
         MachineCall::Wake(params) => {
             let device = params.device_id;

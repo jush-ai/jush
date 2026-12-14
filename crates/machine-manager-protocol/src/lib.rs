@@ -38,6 +38,7 @@
 pub mod image;
 pub mod isolation;
 pub mod network;
+pub mod proxy;
 pub mod runtime;
 pub mod store;
 mod state;
@@ -83,6 +84,14 @@ pub struct LeftRecord {
     /// Absent from a record of a release without Simple Isolation.
     #[serde(default)]
     pub simple: Vec<LeftSimple>,
+    /// The gVisor sandboxes of account machines, apart from `sandboxes`: a
+    /// rollback's manager, which knows no account machine, reads this record
+    /// before it starts and would fail on the machine's name. It ignores
+    /// this field and ends them as after a crash. A machine behind a proxy is
+    /// never left: the manager that leaves saves it, so it never runs without
+    /// its sing-box.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<LeftSandbox>,
 }
 
 /// A Simple Isolation Cloud a manager left running: its device, and its
@@ -155,10 +164,11 @@ pub use network::{Allowed, Destination, Domain, DomainName, NetworkRules};
 pub use wire::{
     Capacity, CheckpointParams, CurrentBaseVersionParams, DiskUsageParams, DecodeError, HibernateParams,
     ImageStateParams, MAX_LINE_BYTES, MachineCall, MachineRequest, MachineResponse, ManagerEvent, Message,
-    Operation, ReconcileParams, Reconciled, ResetParams, RuntimeStateParams, VERSION as WIRE_VERSION,
-    SandboxMachine, SetIsolationParams, SetNetworkRulesParams, WakeParams, decode_request, decode_response,
-    encode_line,
+    Operation, ProxyTested, ReconcileParams, Reconciled, RemoveParams, ResetParams, RuntimeStateParams,
+    VERSION as WIRE_VERSION, SandboxMachine, SetIsolationParams, SetNetworkRulesParams, TestProxyParams, WakeParams,
+    decode_request, decode_response, encode_line,
 };
+pub use proxy::{Hidden, MachineNetwork, ProxyConfig, ProxyError};
 
 /// The room a large write to a server's disk leaves free: the backend's
 /// databases and logs keep writing while it runs, and a full disk breaks them,

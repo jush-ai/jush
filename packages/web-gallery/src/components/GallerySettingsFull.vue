@@ -39,6 +39,7 @@ import GalleryAgent from './GalleryAgent.vue'
 import GalleryAbout from './GalleryAbout.vue'
 import GalleryUpdates from './GalleryUpdates.vue'
 import GalleryCloud from './GalleryCloud.vue'
+import GalleryProxies from './GalleryProxies.vue'
 import GalleryPortForwards from './GalleryPortForwards.vue'
 import GalleryStorage from './GalleryStorage.vue'
 import { slow } from '../fixtures/slow'
@@ -422,6 +423,7 @@ function resetShortcuts() {
   <GalleryAbout v-else-if="tab === 'about'" />
   <GalleryUpdates v-else-if="tab === 'updates'" />
   <GalleryCloud v-else-if="tab === 'cloud'" />
+  <GalleryProxies v-else-if="tab === 'proxies'" />
 
   <SettingsData
     v-else-if="tab === 'data'"

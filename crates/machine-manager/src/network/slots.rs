@@ -41,9 +41,22 @@ impl Slot {
     pub fn namespace(&self) -> String {
         format!("jush-{}", self.index)
     }
+
+    /// The egress namespace of a sandbox behind a proxy, such as
+    /// `jush-egress-3`.
+    pub fn egress_namespace(&self) -> String {
+        format!("jush-egress-{}", self.index)
+    }
+
+    /// The TUN device sing-box makes in the egress namespace, such as
+    /// `jusht3`.
+    pub fn tun_interface(&self) -> String {
+        format!("jusht{}", self.index)
+    }
 }
 
-/// The slots of the configured pool.
+/// The slots of the configured pool; a clone shares them.
+#[derive(Clone)]
 pub struct SlotPool {
     subnet: Ipv4Net,
     count: u16,

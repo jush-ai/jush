@@ -37,6 +37,15 @@ export interface CloudIsolationSetting {
   runtimes: IsolationRuntime[] | null
 }
 
+/**
+ * Where subscription accounts without a proxy sign in: all on the one
+ * Subscriptions machine, or each on a machine of its own.
+ */
+export type SubscriptionMachines = 'shared' | 'per_account'
+
+/** The choices in the order the menu offers them. */
+export const SUBSCRIPTION_MACHINES: readonly SubscriptionMachines[] = ['shared', 'per_account']
+
 /** What the server's Clouds reach (`crates/web-api-protocol/src/settings.rs`). */
 export type NetworkPolicy = 'noNetwork' | 'developerServices' | 'internetOnly' | 'internetAndPrivateNetwork' | 'custom'
 

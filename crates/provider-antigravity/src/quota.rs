@@ -20,7 +20,7 @@
 
 use futures_util::future::BoxFuture;
 use jush_provider_common::quota::{
-    ObservedWindows, Observation, ProbeCost, ProbeReading, QuotaError, QuotaSource, clamp_used_percent,
+    ObservedWindows, Observation, ProbeAsk, ProbeCost, ProbeReading, QuotaError, QuotaSource, clamp_used_percent,
     rfc3339, severity,
 };
 use jush_shared_types::{QuotaKind, QuotaPlan, QuotaScope, QuotaUnit, QuotaWindow};
@@ -41,10 +41,14 @@ impl QuotaSource for AgyQuota {
     /// The plan a new session of the account names, and the windows its
     /// usage read reports. A usage read that fails fails the probe, so the
     /// page shows why and the next probe waits as after any failed read.
-    fn probe(&self) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
+    fn probe(&self, ask: ProbeAsk) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
         Box::pin(async move {
-            let session = self.0.session().await.map_err(|failure| failure.quota_error())?;
-            let printed = self.0.usage().await.map_err(|failure| failure.quota_error())?;
+            if ask == ProbeAsk::Routine && !self.0.takes_routine_work().await.map_err(|failure| failure.quota_error())? {
+                return Err(QuotaError::Stopped);
+            }
+            let routine = ask == ProbeAsk::Routine;
+            let session = self.0.session(routine).await.map_err(|failure| failure.quota_error())?;
+            let printed = self.0.usage(routine).await.map_err(|failure| failure.quota_error())?;
             let windows = windows(printed, &models::offered(&session)).map_err(QuotaError::Invalid)?;
             let tier = session
                 .meta

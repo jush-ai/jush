@@ -496,6 +496,9 @@
     },
     "updates": {
       "keywords": "更新,升級,版本,發布,canary,beta"
+    },
+    "proxies": {
+      "keywords": "代理伺服器,proxy,socks,socks5,sing-box,vless,vmess,trojan,shadowsocks,hysteria,vpn,ip,位址,地區,出站"
     }
   },
   "andMore": "{names} 等 {count} 個",
@@ -699,7 +702,21 @@
     "pending": "已儲存。機器管理程式恢復後，雲端就會套用這項變更。",
     "failed": "無法變更網路原則",
     "loadFailed": "無法載入雲端設定",
-    "loading": "正在載入雲端設定…"
+    "loading": "正在載入雲端設定…",
+    "machines": "訂閱機器",
+    "machinesChoices": {
+      "shared": "共用",
+      "per_account": "每個帳號一台"
+    },
+    "machinesDescriptions": {
+      "shared": "未使用代理伺服器的帳號在同一台機器上執行。",
+      "per_account": "每個帳號在專屬機器上登入。"
+    },
+    "machinesMoving": {
+      "shared": "未使用代理伺服器的新登入共用訂閱機器。已登入的帳號維持原狀，直到重新登入。",
+      "per_account": "新的登入會取得專屬機器。已登入的帳號維持原狀，直到重新登入。"
+    },
+    "machinesFailed": "無法變更訂閱機器"
   },
   "addUser": {
     "title": "新增使用者",
@@ -947,7 +964,8 @@
       "throughDeviceSubscription": "請求從 {device} 送出。",
       "throughOffline": "{device} 離線：連線之前請求會失敗。",
       "throughRemoved": "已移除的裝置",
-      "throughRemovedDescription": "該裝置已被移除：選擇其他裝置之前請求會失敗。"
+      "throughRemovedDescription": "該裝置已被移除：選擇其他裝置之前請求會失敗。",
+      "throughProxyIncomplete": "未完成的代理伺服器"
     },
     "vendorHeaders": {
       "anthropic-workspace-id": {
@@ -1055,6 +1073,18 @@
       "revokeBody": "那台伺服器將無法再使用 {name}。它的對話需要新的金鑰才能再次使用。",
       "makeFailed": "無法建立共享金鑰",
       "revokeFailed": "無法撤銷金鑰"
+    },
+    "place": {
+      "server": {
+        "title": "從伺服器連線？",
+        "action": "從伺服器連線",
+        "body": "{account} 將不再經過 {proxy}，供應商會看到伺服器的位址。",
+        "bodyUnnamed": "{account} 將不再經過代理伺服器，供應商會看到伺服器的位址。"
+      },
+      "signIn": {
+        "title": "重新登入以透過 {proxy} 連線？",
+        "body": "{account} 位於共用的訂閱機器上。若要透過 {proxy} 連線，需要在專屬機器上重新登入。"
+      }
     }
   },
   "addProvider": {
@@ -1150,7 +1180,9 @@
     "pasteToken": "貼上 Refresh Token",
     "token": "Refresh Token",
     "waitingToken": "正在等待 Refresh Token",
-    "waitingTokenExpires": "正在等待 Refresh Token · {left} 後過期"
+    "waitingTokenExpires": "正在等待 Refresh Token · {left} 後過期",
+    "choose": "選擇…",
+    "throughHint": "帳號會透過它登入和運作。"
   },
   "provider": {
     "endpointInvalid": "請輸入 http 或 https 網址。"
@@ -1159,5 +1191,44 @@
     "title": "開發者",
     "showUnexpectedErrors": "顯示非預期的錯誤",
     "showUnexpectedErrorsDescription": "頁面發生錯誤時顯示通知，並附上可複製的 ID。"
+  },
+  "proxies": {
+    "title": "代理伺服器",
+    "description": "使用專屬機器的訂閱帳號可以透過代理伺服器連線，供應商看到的會是代理伺服器的位址，而不是伺服器的位址。",
+    "unavailable": "這台伺服器無法透過代理伺服器連線：{reason}",
+    "count": "{count} 個代理伺服器",
+    "add": "新增代理伺服器",
+    "none": "沒有代理伺服器",
+    "listDetail": "{kind} | {kind} · 1 個帳號 | {kind} · {count} 個帳號",
+    "incomplete": "未完成",
+    "incompleteHint": "設定完成後，帳號即可選擇它。",
+    "name": "名稱",
+    "nameMissing": "請輸入名稱。",
+    "type": "類型",
+    "kinds": {
+      "socks5": "SOCKS5",
+      "sing_box": "sing-box"
+    },
+    "server": "伺服器",
+    "port": "連接埠",
+    "portProblem": "請輸入 1 到 65535 之間的連接埠。",
+    "user": "使用者",
+    "userDescription": "選填。用於需要使用者名稱和密碼的代理伺服器。",
+    "password": "密碼",
+    "outbound": "出站",
+    "outboundDescription": "一個 sing-box 出站，格式為 JSON 物件。",
+    "outboundStored": "正在使用 {summary}。貼上另一個出站即可取代。",
+    "usedBy": "沒有帳號使用 | 1 個帳號正在使用 | {count} 個帳號正在使用",
+    "test": "測試",
+    "testIncomplete": "完成代理伺服器設定後才能測試",
+    "remove": "移除…",
+    "works": "{name} 可以使用",
+    "address": "它的位址是 {address}。",
+    "testFailed": "無法測試代理伺服器",
+    "saveFailed": "無法儲存代理伺服器",
+    "addFailed": "無法加入代理伺服器",
+    "removeFailed": "無法移除代理伺服器",
+    "removeTitle": "移除「{name}」？",
+    "removeBody": "帳號將無法再選擇它，它的設定也會被刪除。"
   }
 }

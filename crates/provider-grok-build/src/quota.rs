@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use jush_provider_common::{
     quota::{
-        Observation, ObservedWindows, ProbeCost, ProbeReading, QuotaError, QuotaSource,
+        Observation, ObservedWindows, ProbeAsk, ProbeCost, ProbeReading, QuotaError, QuotaSource,
         clamp_used_percent, header_number, rfc3339, severity, used_percent_from_ratio,
     },
     wire::{Reported, ReportedString},
@@ -38,7 +38,7 @@ impl QuotaSource for GrokQuota {
 
     /// `GET /v1/user?include=subscription` and `GET
     /// /v1/billing?format=credits`, sent together.
-    fn probe(&self) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
+    fn probe(&self, _: ProbeAsk) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
         Box::pin(async move {
             let credentials = self
                 .auth
