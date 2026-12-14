@@ -95,6 +95,8 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+# ACP's messages, which Jush serves.
+agent-client-protocol-schema = { version = "1.25", default-features = false }
 base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"

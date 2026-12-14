@@ -13,7 +13,7 @@ import {
   type PreferencesPatch,
   type ShortcutsPatch,
 } from '../api/generated/web-api'
-import { useProduct, type Answer, type ProductChange } from './product'
+import { alongside, useProduct, withStartingChoice, type Answer, type ProductChange } from './product'
 import { appShortcuts } from '@jush-ai/web-ui/settings/shortcuts'
 import { shortcutSet } from '@jush-ai/web-ui/ui/shortcut'
 import { appThemeStore } from '@jush-ai/web-ui/theme/appTheme'
@@ -96,8 +96,6 @@ export const usePreferences = defineStore('preferences', () => {
    */
   let queued: { patch: PreferencesPatch; changes: ProductChange[] } = { patch: {}, changes: [] }
 
-  const lastModel = computed(() => product.snapshot?.preferences?.lastModel)
-  const lastWorkflow = computed(() => product.snapshot?.preferences?.lastWorkflow)
   const lastProjectDevice = computed(() => product.snapshot?.preferences?.lastProjectDevice)
   /** The language the user chose; absent means System. */
   const language = computed(() => product.snapshot?.preferences?.language ?? 'system')
@@ -200,10 +198,16 @@ export const usePreferences = defineStore('preferences', () => {
 
   /** Shows `patch` of the preferences at once, until its write lands. */
   function show(patch: PreferencesPatch): ProductChange {
-    return product.change('preferences', (state) => ({
+    const shown = product.change('preferences', (state) => ({
       ...state,
       preferences: state.preferences && withPatch(state.preferences, patch),
     }))
+    const { lastModel, lastWorkflow } = patch
+    if (!lastModel && !lastWorkflow) {
+      return shown
+    }
+    return alongside(shown, product.change('starting_choices', (state) =>
+      withStartingChoice(state, null, { lastModel, lastWorkflow })))
   }
 
   const appearance = computed(() => ({
@@ -383,8 +387,6 @@ export const usePreferences = defineStore('preferences', () => {
 
   return {
     language,
-    lastModel,
-    lastWorkflow,
     lastProjectDevice,
     sendWhileRunning,
     resumeAtRetry,

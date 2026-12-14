@@ -25,7 +25,7 @@ use jush_web_api_protocol::files::{
     CreateDeviceDirectory, CreatedDirectory, DeviceDirectoryQuery, DeviceDrives, Directory,
 };
 use jush_web_api_protocol::ids::DeviceId;
-use jush_web_api_protocol::workflows::{KeptWorkflowList, WorkflowsQuery};
+use jush_web_api_protocol::workflows::{NewConversationWorkflows, WorkflowsQuery};
 use jush_backend_user_shard::conversation::workflows::DeviceWorkflowsRefusal;
 
 use super::AppState;
@@ -210,16 +210,17 @@ pub(super) async fn drives(
     Ok(super::files::read_answer(&read_at, Json(DeviceDrives { drives })))
 }
 
-/// `GET /devices/:id/workflows?directory=`: the Workflow menu's list for a new
-/// conversation that works in `directory` of a paired device, before its first
-/// message gives it a record
+/// `GET /devices/:id/workflows?directory=&chosen=`: the Workflow menu's list
+/// for a new conversation that works in `directory` of a paired device, before
+/// its first message gives it a record, and what one that chose `chosen`
+/// starts with there
 /// (`crates/backend-user-shard/src/conversation/workflows.rs`).
 pub(super) async fn workflows(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
     query: Result<QueryParams<WorkflowsQuery>, ApiError>,
-) -> Result<Json<KeptWorkflowList>, ApiError> {
+) -> Result<Json<NewConversationWorkflows>, ApiError> {
     // A Cloud project's are read as a paired device's, through device
     // access, which wakes no stopped Cloud.
     let device = owned_device(&state, &user.id, &id, None).await?;
@@ -231,7 +232,7 @@ pub(super) async fn workflows(
         .of(&user.id)
         .call(move |shard, _| async move {
             shard
-                .device_workflows(&device.id, query.directory.as_str())
+                .new_conversation_workflows(&device.id, query.directory.as_str(), query.chosen)
                 .await
                 .map_err(|refusal| match refusal {
                     DeviceWorkflowsRefusal::Offline => ApiError::device_offline(),

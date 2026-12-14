@@ -5,7 +5,8 @@
 //! - the shard threads, each user's shard with the calls into it, and the
 //!   shared services every shard is given;
 //! - the conversations as the agent sees them, their idle watches, and the
-//!   pages' product state and synchronization channels.
+//!   pages' product state and synchronization channels;
+//! - the sessions an ACP client drives conversations by (`acp`).
 //!
 //! The shard implements what the Cloud, the conversations' device access, the
 //! credential requests and the plugin host need of it (`CloudShard`,
@@ -22,7 +23,8 @@
 //!   conversation stores, blobs, vault, provider registry, Cloud capacity,
 //!   pending runner claims, login limiter, the registry of sync channels
 //!      |  shards.of(user).call(|shard, cancel| ..)   owned data in and out
-//!      |  adopt(socket)    conversation, synchronization and runner sockets
+//!      |  adopt(socket)    conversation, synchronization and runner sockets,
+//!      |                   and an ACP connection's messages
 //!      |  lease and pipe ends back to the edge       transfers, user streams
 //!      |  a mark in the registry        a part a page shows has changed
 //! v shard threads: each a LocalRuntime hosting the shards of its pinned
@@ -103,6 +105,10 @@
 //! Its own behavior is `impl Shard` blocks, one per module. The crate serves no
 //! HTTP.
 
+// The text the shard writes to an ACP client, one catalogue per language.
+rust_i18n::i18n!("locales", fallback = "en");
+
+pub mod acp;
 pub mod schedules;
 pub mod conversation;
 pub mod lifecycle;
@@ -114,3 +120,4 @@ pub mod shard;
 pub mod sync;
 pub mod tuning;
 pub mod upgrades;
+pub mod uploads;

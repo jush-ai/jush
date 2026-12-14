@@ -3,7 +3,7 @@ import type { WorkflowList } from '@jush-ai/web-ui/agent/workflow-menu'
 import { t } from './locales/text'
 import { ApiError, apiRequest, readResponse } from '../api/client'
 import { fileBrowserError } from '../api/files'
-import { keptWorkflowListSchema, type KeptWorkflowList } from '../api/generated/web-api'
+import { newConversationWorkflowsSchema, type KeptWorkflowList } from '../api/generated/web-api'
 import { executionFor } from '../targets/execution'
 import { useProduct } from '../state/product'
 import { useConversations } from './store'
@@ -56,8 +56,8 @@ function failed(error: unknown): WorkflowList {
  * - The page never follows the device for them: the backend holds what it
  *   read, or that it has read nothing yet.
  * - A conversation that moves to another directory shows that directory's.
- * - A new conversation's remembered workflow that the list lacks settles to No
- *   Subagents.
+ * - A new conversation that chose a workflow its directory does not have takes
+ *   what the backend says it starts with.
  */
 export function useConversationWorkflows(conversation: () => Conversation): ComputedRef<WorkflowList> {
   const product = useProduct()
@@ -82,22 +82,33 @@ export function useConversationWorkflows(conversation: () => Conversation): Comp
     const value = place()
     return value && value.conversationId === null ? JSON.stringify([value.deviceId, value.directory]) : null
   })
+  /** The id of the workflow the conversation chose, if it chose one. */
+  const chosen = computed(() => {
+    const { workflow } = conversation()
+    return workflow.type === 'workflow' ? workflow.id : null
+  })
   const read = shallowRef<WorkflowList>(NONE)
-  const stop = watch(unrecordedKey, (key, _before, onCleanup) => {
+  const stop = watch([unrecordedKey, chosen, () => conversation().id], ([key, choice, id], [before], onCleanup) => {
     const at = place()
     if (key === null || at === null) {
       read.value = NONE
       return
     }
-    read.value = { state: 'reading' }
+    // Another choice in the same place keeps the list shown while it is read.
+    if (key !== before) {
+      read.value = { state: 'reading' }
+    }
     const abort = new AbortController()
     onCleanup(() => abort.abort())
-    const route = `/devices/${encodeURIComponent(at.deviceId)}/workflows?${new URLSearchParams({ directory: at.directory })}`
-    apiRequest(route, { signal: abort.signal })
-      .then((response) => readResponse(response, keptWorkflowListSchema))
+    const query = new URLSearchParams({ directory: at.directory, ...(choice === null ? {} : { chosen: choice }) })
+    apiRequest(`/devices/${encodeURIComponent(at.deviceId)}/workflows?${query}`, { signal: abort.signal })
+      .then((response) => readResponse(response, newConversationWorkflowsSchema))
       .then(
-        (kept) => {
-          read.value = listOf(kept)
+        ({ list, starting }) => {
+          read.value = listOf(list)
+          if (choice !== null && starting) {
+            store.settleStartingWorkflow(id, choice, starting)
+          }
         },
         (error: unknown) => {
           // A read the next place replaced says nothing.
@@ -133,13 +144,5 @@ export function useConversationWorkflows(conversation: () => Conversation): Comp
     }
     return { ...project, worktree }
   })
-  // A new conversation that started with a workflow its directory does not
-  // have goes on with No Subagents once the workflows are read.
-  const stopSettling = watch(
-    () => [conversation().id, conversation().workflow, list.value] as const,
-    ([id, , shown]) => store.settleStartingWorkflow(id, shown),
-    { immediate: true },
-  )
-  onScopeDispose(stopSettling)
   return list
 }

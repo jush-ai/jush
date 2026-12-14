@@ -45,6 +45,7 @@ pub mod settings;
 pub mod shares;
 mod lane;
 mod metadata_changes;
+pub(crate) mod starting;
 mod summary;
 mod turn_timing;
 mod user_time;
@@ -79,6 +80,7 @@ pub use self::fork::{ForkRefusal, recover_forks};
 pub use self::idle_compaction::arm_idle_compactions;
 pub use self::restart_resume::resume_after_restart;
 pub use self::announcement::AgentsError;
+pub(crate) use self::lane::{ConversationFiles, LaneAnswer};
 pub(crate) use self::product::ShardDevices;
 pub(crate) use self::providers::{lent_limits, lent_runtime};
 use self::product::{

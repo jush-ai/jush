@@ -1,0 +1,12 @@
+_version: 1
+acp:
+  credential_request: "認証情報「%{name}」を待っています。Jush のチャットで保存してください: %{link}"
+  answer_restarts: "回答を最初からやり直します。"
+  model_missing: "新規チャットのモデルが選択されていません。Jush でモデルを選択してから、もう一度お試しください。"
+  model_missing_project: "%{project} の新規チャットのモデルが選択されていません。Jush でモデルを選択してから、もう一度お試しください。"
+  model_gone: "新規チャット用に選択したモデル %{model} は利用できなくなりました。Jush でモデルを選択してから、もう一度お試しください。"
+  model_gone_project: "%{project} の新規チャット用に選択したモデル %{model} は利用できなくなりました。Jush でモデルを選択してから、もう一度お試しください。"
+  other_directory: "このチャットは %{device} の %{directory} で作業しています。そのフォルダを開いてから、もう一度読み込んでください。"
+  other_directory_cloud: "このチャットはクラウドの %{directory} で作業しています。そのフォルダを作業ディレクトリに指定して読み込んでください。"
+  settings_gone: "%{model} は、新規チャット用に選択した推論や速度に対応しなくなりました。Jush でモデルを選択してから、もう一度お試しください。"
+  settings_gone_project: "%{model} は、%{project} の新規チャット用に選択した推論や速度に対応しなくなりました。Jush でモデルを選択してから、もう一度お試しください。"

@@ -52,6 +52,7 @@ pub mod settings;
 pub mod shares;
 pub mod side_questions;
 pub mod sidebar;
+pub mod starting;
 pub mod state;
 pub mod storage;
 pub mod subagents;

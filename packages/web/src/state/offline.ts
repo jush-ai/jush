@@ -115,7 +115,7 @@ const database = new IndexedDatabase('jush-offline', 3, (request) => {
  * known without them.
  */
 const COPIED_GROUPS = {
-  conversations: ['user', 'conversations', 'workspaces', 'projects', 'devices', 'plugins', 'preferences', 'publicUrl'],
+  conversations: ['user', 'conversations', 'workspaces', 'projects', 'startingChoices', 'devices', 'plugins', 'preferences', 'publicUrl'],
   /** The providers, their models' catalog, and the subagent profiles, which name models. */
   models: ['providers', 'models', 'subagents'],
 } as const satisfies Record<string, readonly (keyof ReadState)[]>

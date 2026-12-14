@@ -30,7 +30,8 @@
 //!
 //! The synchronization channel checks the session cookie itself, since the gate
 //! would renew the session and a channel never does: only requests renew a
-//! session.
+//! session. `WS /api/acp` reads no cookie, only a bearer token, and renews its
+//! session as a request does (`acp.rs`).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -42,7 +43,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
-use jush_backend_database::accounts::TokenHash;
+use jush_backend_database::StorageError;
+use jush_backend_database::accounts::{ResolvedSession, TokenHash};
 use jush_backend_page_sync::Part;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::auth::{Role, UserDto};
@@ -226,7 +228,7 @@ pub(super) async fn session(
         return ApiError::unauthenticated().into_response();
     };
     let jar = if earlier { cookies::remove_earlier(jar, https) } else { jar };
-    let session = match services.sessions.resolve(&token).await {
+    let session = match resolve_session(&services, &token).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return (cookies::remove(jar, https), ApiError::unauthenticated()).into_response();
@@ -235,10 +237,6 @@ pub(super) async fn session(
     };
     // Every line of the request names its caller.
     tracing::Span::current().record("user_id", tracing::field::display(&session.user.id));
-    if session.active {
-        services.sync.mark(&session.user.id, Part::Sessions);
-        services.sync.mark_everyone(&Part::Users);
-    }
     if session.user.chooses_password && !opens_before_password_choice(request.method(), request.uri().path()) {
         return ApiError::password_choice_required().into_response();
     }
@@ -256,6 +254,21 @@ pub(super) async fn session(
     }
     let renewed = jar.add(cookies::session(&token, session.expires_at, https));
     (renewed, response).into_response()
+}
+
+/// The live session the token `token` names, renewed as a request renews it;
+/// a request that wrote the session's last activity marks the account's
+/// sessions for its pages.
+pub(super) async fn resolve_session(
+    services: &Services,
+    token: &str,
+) -> Result<Option<ResolvedSession>, StorageError> {
+    let session = services.sessions.resolve(token).await?;
+    if let Some(session) = session.as_ref().filter(|session| session.active) {
+        services.sync.mark(&session.user.id, Part::Sessions);
+        services.sync.mark_everyone(&Part::Users);
+    }
+    Ok(session)
 }
 
 /// Whether a request opens for an account still to choose its password: reading who

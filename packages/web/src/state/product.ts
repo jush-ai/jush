@@ -8,6 +8,7 @@ import { Slot, type SlotAnswer } from '@jush-ai/web-ui/infra/slot'
 import { browserOnline, waitToReconnect, type ReconnectWait } from '@jush-ai/web-ui/transport/liveness'
 import { Lane, backendRestarting, connectionFailures, openLane } from '@jush-ai/web-ui/transport/page-connection'
 import { backendUnreachable, connectionCause, connectionState, type ConnectionState } from '@jush-ai/web-ui/transport/connection'
+import type { RememberedChoices } from '@jush-ai/web-ui/agent/starting-choices'
 import { reloadFailedMedia } from '@jush-ai/web-ui/files/media-reload'
 import { t } from './locales/text'
 import { ApiError, apiRequest, logReadAnswered, logReadFailed, notifySessionEnded, readResponse, unreachable as backendNotReached, waitForBackendWith } from '../api/client'
@@ -69,6 +70,51 @@ export interface ProductChange {
    * and `answer`, what the backend has, applies as `answered` applies it.
    */
   drop(answer?: Answer): void
+}
+
+/**
+ * `change` with `also`, a change of another part that the same write makes: an
+ * answer says nothing of that part, so `also` stands until the channel brings
+ * it.
+ */
+export function alongside(change: ProductChange, also: ProductChange): ProductChange {
+  return {
+    send: () => {
+      change.send()
+      also.send()
+    },
+    land: (answer) => {
+      change.land(answer)
+      also.land()
+    },
+    drop: (answer) => {
+      change.drop(answer)
+      also.drop()
+    },
+  }
+}
+
+/**
+ * `state` with `choice`, just made in the project `projectId`, or outside
+ * projects for null, as what a new conversation there starts with. The channel
+ * brings what the backend makes of it in every place.
+ */
+export function withStartingChoice(state: PageState, projectId: string | null, choice: RememberedChoices): PageState {
+  const choices = state.startingChoices
+  if (!choices) {
+    return state
+  }
+  const made = (before: typeof choices.outside) => ({
+    ...before,
+    ...(choice.lastModel && { model: choice.lastModel }),
+    ...(choice.lastWorkflow && { workflow: choice.lastWorkflow }),
+  })
+  return {
+    ...state,
+    startingChoices: projectId === null
+      ? { ...choices, outside: made(choices.outside) }
+      : { ...choices, projects: { ...choices.projects, [projectId]: made(choices.projects[projectId] ?? choices.outside) } },
+  }
 }
 
 function partOf(event: PartEvent): Part {
@@ -149,6 +195,8 @@ function partEvent(state: ProductState, part: Part): PartEvent {
       return { type: 'workspaces', workspaces: known(state.workspaces, part) }
     case 'projects':
       return { type: 'projects', projects: known(state.projects, part) }
+    case 'starting_choices':
+      return { type: 'starting_choices', startingChoices: known(state.startingChoices, part) }
     case 'devices':
       return { type: 'devices', devices: known(state.devices, part) }
     case 'plugins':
@@ -210,6 +258,8 @@ export function withPart(state: ProductState, event: PartEvent): ProductState {
       return { ...state, workspaces: event.workspaces }
     case 'projects':
       return { ...state, projects: event.projects }
+    case 'starting_choices':
+      return { ...state, startingChoices: event.startingChoices }
     case 'devices':
       return { ...state, devices: event.devices }
     case 'plugins':

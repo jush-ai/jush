@@ -22,11 +22,15 @@
 //! - A Cloud guest always presents its token and never pairs.
 //!
 //! Web sessions and the `Origin` check are the `gate`'s.
+//!
+//! An ACP client drives conversations over a WebSocket of its own, which its
+//! session's token opens (`acp.rs`).
 
 // The text of the pages the backend renders, one catalogue per language.
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod accounts;
+mod acp;
 mod assets;
 mod attachments;
 mod auth;
@@ -427,7 +431,8 @@ impl FromRef<AppState> for Shards {
 /// - the shares' public routes, and the debug links';
 /// - the routes that authenticate with device credentials instead;
 /// - the page connection, which checks the session without renewing it, and
-///   the synchronization channel of a page of an earlier build.
+///   the synchronization channel of a page of an earlier build;
+/// - the ACP endpoint, which a bearer token authenticates.
 ///
 /// The pipes stay outside the 503 of a closing backend, whose shutdown needs
 /// them, and outside the body limit, since their bodies have none.
@@ -757,6 +762,10 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             get(connection::connect).layer(Extension(connection::Closing(closing.clone()))),
         )
         .route("/api/sync", get(sync::legacy))
+        .route(
+            "/api/acp",
+            get(acp::connect).layer(Extension(connection::Closing(closing.clone()))),
+        )
         .merge(public_shares())
         .merge(debug_links())
         .merge(html_views())

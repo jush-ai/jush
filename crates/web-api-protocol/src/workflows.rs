@@ -5,13 +5,14 @@
 //!   directory as the backend last read them, with when, under their
 //!   revision, so a page hears of a change with its value.
 //! - `GET /devices/:id/workflows?directory=` lists those of a new
-//!   conversation's directory before its first message.
+//!   conversation's directory before its first message, and with `chosen`
+//!   says what a conversation that chose that workflow starts with there.
 
 use jush_runner_protocol::files::SubscriptionKind;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use jush_shared_types::{MAX_SAFE_INTEGER, Nullable, Timestamp};
+use jush_shared_types::{MAX_SAFE_INTEGER, Nullable, Timestamp, WorkflowChoice};
 
 use crate::error::ErrorCode;
 use crate::files::AbsolutePath;
@@ -53,6 +54,19 @@ pub enum KeptWorkflowList {
         status: u16,
         message: String,
     },
+}
+
+/// The workflows of a new conversation's directory, as
+/// `GET /devices/:id/workflows` answers them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NewConversationWorkflows {
+    pub list: KeptWorkflowList,
+    /// What a conversation that chose the request's `chosen` workflow starts
+    /// with there; none when it named none.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "WorkflowChoice")]
+    pub starting: Option<WorkflowChoice>,
 }
 
 /// The workflows of a conversation's working directory as its metadata
@@ -122,4 +136,7 @@ pub struct WatchSubject {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowsQuery {
     pub directory: AbsolutePath,
+    /// The id of the workflow the new conversation chose, if it chose one.
+    #[serde(default)]
+    pub chosen: Option<String>,
 }

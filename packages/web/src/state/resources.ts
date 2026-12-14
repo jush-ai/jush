@@ -17,7 +17,7 @@ import {
 } from '../api/generated/web-api'
 import type { SavedScope } from '@jush-ai/protocol'
 import { useSession } from '../auth/session'
-import { known, useProduct } from './product'
+import { alongside, known, useProduct, withStartingChoice } from './product'
 import { usePreferences } from './preferences'
 import { modelInfo, providerView, setupOf, wireApi } from './catalog'
 import { SIDEBAR_WIDTH } from '@jush-ai/web-ui/sidebar/sidebar-width'
@@ -328,10 +328,13 @@ export const useResources = defineStore('resources', () => {
    * other pages.
    */
   function rememberInProject(id: string, choice: RememberedChoices): void {
-    const change = product.change('projects', (state) => ({
-      ...state,
-      projects: known(state.projects, 'projects').map((project) => project.id === id ? { ...project, ...choice } : project),
-    }))
+    const change = alongside(
+      product.change('projects', (state) => ({
+        ...state,
+        projects: known(state.projects, 'projects').map((project) => project.id === id ? { ...project, ...choice } : project),
+      })),
+      product.change('starting_choices', (state) => withStartingChoice(state, id, choice)),
+    )
     const { signal } = controller
     void choices
       .run(id, async () => {

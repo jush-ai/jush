@@ -3,7 +3,7 @@ import { computed, reactive, ref } from 'vue'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
 import Segmented from '@jush-ai/web-ui/ui/Segmented.vue'
 import type { ModelSettings } from '@jush-ai/web-ui/agent/model-selection'
-import { startingChoices, startingWorkflow, type RememberedChoices } from '@jush-ai/web-ui/agent/starting-choices'
+import type { RememberedChoices } from '@jush-ai/web-ui/agent/starting-choices'
 import type { WorkflowChoice } from '@jush-ai/web-ui/agent/workflow-menu'
 import type { WorkflowList } from '@jush-ai/web-ui/agent/workflow-menu'
 import { projectWorkflows } from '../fixtures/workflows'
@@ -38,9 +38,11 @@ const outside = reactive<RememberedChoices>({
 const opened = ref(0)
 /** A conversation outside projects has no directory before its first message, so no workflows. */
 const workflows = computed<WorkflowList>(() => place.value === 'outside' ? { state: 'nowhere' } : projectWorkflows)
+/** What the backend says a conversation in the place starts with. */
 const starting = computed(() => {
-  const choices = startingChoices(place.value === 'outside' ? null : projects[place.value], outside)
-  return { model: choices.model, workflow: startingWorkflow(choices.workflow, workflows.value) }
+  const project: RememberedChoices = place.value === 'outside' ? {} : projects[place.value]
+  const workflow: WorkflowChoice = project.lastWorkflow ?? outside.lastWorkflow ?? { type: 'none' }
+  return { model: project.lastModel ?? outside.lastModel, workflow }
 })
 
 function remember(choice: { lastModel?: ModelSettings; lastWorkflow?: WorkflowChoice }) {

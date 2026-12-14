@@ -105,6 +105,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-client-protocol-schema"
+version = "1.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8da5b5b7c498fc876f75aa003443fb4b54874685079833a92917e99815ffafb7"
+dependencies = [
+ "anyhow",
+ "derive_more",
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "strum 0.28.0",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -851,6 +866,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bs58"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "bstr"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1373,6 +1397,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
+name = "convert_case"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
+dependencies = [
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1763,6 +1796,9 @@ name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive_arbitrary"
@@ -1804,6 +1840,29 @@ checksum = "ab63b0e2bf4d5928aff72e83a7dace85d7bba5fe12dcc3c5a572d78caffd3f3c"
 dependencies = [
  "derive_builder_core",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "derive_more"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
+dependencies = [
+ "derive_more-impl",
+]
+
+[[package]]
+name = "derive_more-impl"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
+dependencies = [
+ "convert_case",
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "syn 2.0.119",
+ "unicode-xid",
 ]
 
 [[package]]
@@ -3585,7 +3644,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "http",
- "indexmap",
+ "indexmap 2.14.2",
  "slab",
  "tokio",
  "tokio-util",
@@ -3611,6 +3670,12 @@ checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
 dependencies = [
  "byteorder",
 ]
+
+[[package]]
+name = "hashbrown"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
 
 [[package]]
 name = "hashbrown"
@@ -4395,6 +4460,17 @@ checksum = "964de6e86d545b246d84badc0fef527924ace5134f30641c203ef52ba83f58d5"
 
 [[package]]
 name = "indexmap"
+version = "1.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd070e393353796e801d209ad339e89596eb4c8d430d18ede6a1cced8fafbd99"
+dependencies = [
+ "autocfg",
+ "hashbrown 0.12.3",
+ "serde",
+]
+
+[[package]]
+name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
@@ -4783,7 +4859,7 @@ dependencies = [
  "jush-shared-types",
  "regex",
  "reqwest",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -4810,7 +4886,7 @@ dependencies = [
  "jush-shared-gates",
  "jush-shared-types",
  "rand 0.9.5",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -4854,7 +4930,7 @@ dependencies = [
  "jush-device-interface",
  "jush-provider-common",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -5112,7 +5188,7 @@ dependencies = [
  "jush-shared-gates",
  "jush-shared-types",
  "jush-web-api-protocol",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "shlex",
@@ -5127,6 +5203,7 @@ dependencies = [
 name = "jush-backend-http"
 version = "0.1.65"
 dependencies = [
+ "agent-client-protocol-schema",
  "async-stream",
  "axum",
  "axum-extra",
@@ -5271,6 +5348,7 @@ dependencies = [
 name = "jush-backend-user-shard"
 version = "0.1.65"
 dependencies = [
+ "agent-client-protocol-schema",
  "async-stream",
  "axum",
  "base64 0.22.1",
@@ -5320,7 +5398,8 @@ dependencies = [
  "object_store",
  "rand 0.9.5",
  "reqwest",
- "schemars",
+ "rust-i18n",
+ "schemars 1.2.2",
  "semver",
  "serde",
  "serde_json",
@@ -5364,7 +5443,7 @@ version = "0.1.65"
 dependencies = [
  "clap",
  "jsonschema",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_with",
@@ -5420,7 +5499,7 @@ dependencies = [
  "jush-shared-recording-protocol",
  "jush-shared-types",
  "regex",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_plain",
@@ -5434,7 +5513,7 @@ version = "0.1.65"
 dependencies = [
  "garde",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_with",
@@ -5447,7 +5526,7 @@ version = "0.1.65"
 dependencies = [
  "garde",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_with",
@@ -5462,7 +5541,7 @@ dependencies = [
  "jush-live-view-protocol",
  "jush-shared-recording-protocol",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_plain",
@@ -5491,7 +5570,7 @@ dependencies = [
  "garde",
  "gix-imara-diff",
  "jiff",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
@@ -5531,7 +5610,7 @@ version = "0.1.65"
 dependencies = [
  "garde",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_plain",
@@ -5550,7 +5629,7 @@ dependencies = [
  "jush-command-protocol",
  "jush-device-paths",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_with",
@@ -5644,7 +5723,7 @@ dependencies = [
  "bytes",
  "garde",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_with",
@@ -5772,7 +5851,7 @@ dependencies = [
  "jush-plugin-interface",
  "jush-plugin-media",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
 ]
@@ -5788,7 +5867,7 @@ dependencies = [
  "jush-plugin-interface",
  "jush-shared-types",
  "jush-web-api-protocol",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_plain",
@@ -5858,7 +5937,7 @@ dependencies = [
  "jush-plugin-interface",
  "jush-plugin-media",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "tokio",
@@ -5874,7 +5953,7 @@ dependencies = [
  "jush-device-paths",
  "jush-shared-types",
  "jush-web-api-protocol",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5892,7 +5971,7 @@ dependencies = [
  "jush-device-interface",
  "jush-plugin-interface",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
 ]
@@ -5908,7 +5987,7 @@ dependencies = [
  "jush-live-view-protocol",
  "jush-plugin-interface",
  "jush-web-api-protocol",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_plain",
@@ -5927,7 +6006,7 @@ dependencies = [
  "jush-plugin-interface",
  "jush-shared-types",
  "jush-web-api-protocol",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -5947,7 +6026,7 @@ dependencies = [
  "jush-plugin-interface",
  "jush-plugin-media",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
 ]
@@ -5963,7 +6042,7 @@ dependencies = [
  "jush-command-package-fetch-protocol",
  "jush-device-interface",
  "jush-plugin-interface",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -5983,7 +6062,7 @@ dependencies = [
  "jush-device-interface",
  "jush-plugin-interface",
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
 ]
@@ -6101,14 +6180,14 @@ dependencies = [
  "futures-util",
  "http",
  "httpdate",
- "indexmap",
+ "indexmap 2.14.2",
  "jiff",
  "jush-shared-artifacts",
  "jush-shared-gates",
  "jush-shared-types",
  "regex",
  "reqwest",
- "schemars",
+ "schemars 1.2.2",
  "semver",
  "serde",
  "serde_json",
@@ -6242,7 +6321,7 @@ dependencies = [
  "jush-shared-types",
  "reqwest",
  "rmp-serde",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6489,7 +6568,7 @@ dependencies = [
  "jush-device-paths",
  "jush-shared-types",
  "rmp-serde",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -6698,7 +6777,7 @@ name = "jush-shared-recording-protocol"
 version = "0.1.65"
 dependencies = [
  "jush-shared-types",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_with",
@@ -6715,7 +6794,7 @@ dependencies = [
  "jiff",
  "mp4parse",
  "regex",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_plain",
@@ -6769,7 +6848,7 @@ dependencies = [
  "jush-shared-types",
  "p256",
  "regex",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_plain",
@@ -7316,7 +7395,7 @@ version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c57e7343eed9e9330e084eef12651b15be3c8ed7825915a0ffa33736b852bed"
 dependencies = [
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -7966,7 +8045,7 @@ checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
 dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
- "indexmap",
+ "indexmap 2.14.2",
 ]
 
 [[package]]
@@ -8323,7 +8402,7 @@ name = "process-wrap"
 version = "11.1.0"
 dependencies = [
  "futures",
- "indexmap",
+ "indexmap 2.14.2",
  "nix 0.32.0",
  "tokio",
  "windows",
@@ -8973,11 +9052,11 @@ checksum = "5b6317cd8c13e3ec9033cf2aa5aa92cd743f0f4f8a93cddc42ea0ae6ce3b8898"
 dependencies = [
  "chrono",
  "futures",
- "indexmap",
+ "indexmap 2.14.2",
  "pastey 0.2.3",
  "pin-project-lite",
  "rmcp-macros",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -9315,6 +9394,18 @@ dependencies = [
 
 [[package]]
 name = "schemars"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cd191f9397d57d581cddd31014772520aa448f65ef991055d7f61582c65165f"
+dependencies = [
+ "dyn-clone",
+ "ref-cast",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "687274d293b6cdc6e73e0fee520bf2049650090d7164f87672d212a3c530cf4a"
@@ -9538,7 +9629,7 @@ version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
 dependencies = [
- "indexmap",
+ "indexmap 2.14.2",
  "itoa",
  "memchr",
  "serde",
@@ -9604,7 +9695,31 @@ version = "3.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "935177bb8c0cd8ca1a4e6d1a2ac8988bea69cab4f9d3a31311e012ad27868ea4"
 dependencies = [
+ "base64 0.23.1",
+ "bs58",
+ "chrono",
+ "hex",
+ "indexmap 1.9.3",
+ "indexmap 2.14.2",
+ "jiff",
+ "schemars 0.9.0",
+ "schemars 1.2.2",
  "serde_core",
+ "serde_json",
+ "serde_with_macros",
+ "time",
+]
+
+[[package]]
+name = "serde_with_macros"
+version = "3.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d607aa01a3cb0ad757d6fd216136910db3c97b102fe686585689615a02dbcdc"
+dependencies = [
+ "darling 0.24.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
 ]
 
 [[package]]
@@ -10542,7 +10657,7 @@ version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
- "indexmap",
+ "indexmap 2.14.2",
  "serde",
  "serde_spanned",
  "toml_datetime",
@@ -10629,7 +10744,7 @@ checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
 dependencies = [
  "futures-core",
  "futures-util",
- "indexmap",
+ "indexmap 2.14.2",
  "pin-project-lite",
  "slab",
  "sync_wrapper",
@@ -10842,6 +10957,12 @@ checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"
@@ -12161,7 +12282,7 @@ dependencies = [
  "reqwest",
  "resvg",
  "rustix",
- "schemars",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -12308,7 +12429,7 @@ dependencies = [
  "arbitrary",
  "crc32fast",
  "flate2",
- "indexmap",
+ "indexmap 2.14.2",
  "memchr",
  "zopfli",
 ]

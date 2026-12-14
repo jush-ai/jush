@@ -12,6 +12,7 @@ The following diagram shows the programs and how they talk to each other:
 
 ```text
 web app (packages/web)  --- HTTP, the page connection's lanes --->
+ACP client, an editor   --- ACP on a WebSocket, /api/acp ------->
 backend (crates/backend, backend-*)
    |   links the libraries: agent-* (the agent runtime),
    |   provider-* (model providers), plugin-* (capabilities),
@@ -299,6 +300,7 @@ The following table shows where each wire or data family is defined:
 | --- | --- |
 | The web app's HTTP routes | `web-api-protocol` |
 | Conversation lane frames, blocks, patches | `conversation-lane-protocol`, `shared-types` |
+| The Agent Client Protocol messages Jush serves | the `agent-client-protocol-schema` crate |
 | Runner wire, its manifests and the managed boot record | `runner-protocol` |
 | Command invocations | `command-protocol` |
 | One command package's operations | its `command-package-<name>-protocol` |
