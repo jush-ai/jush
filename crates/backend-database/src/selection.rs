@@ -68,6 +68,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, UserId, Wo
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::StorageError;
+use super::control::ControlService;
 use super::conversation_index::ExecutionTarget;
 use super::devices::{DeviceRecord, cloud_device_in, device_in, managed_device_in};
 use super::projects::{ProjectRecord, new_project_id, project_at};
@@ -216,6 +217,45 @@ pub(crate) fn select(
                 _ => Err(Unselectable::ProjectNotFound),
             })
         }
+    }
+}
+
+impl ControlService {
+    /// The project a new conversation of `owner`'s in `path` on the paired
+    /// device `device` would be in, by [`select`]'s rule for a directory,
+    /// looked for in each of the user's workspaces in their order and making
+    /// nothing: none for the device's home, and for a directory no project
+    /// has yet.
+    pub async fn directory_project(
+        &self,
+        owner: UserId,
+        device: DeviceId,
+        path: String,
+    ) -> Result<Option<ProjectRecord>, StorageError> {
+        self.call(move |connection, _| {
+            let Some(device) = device_in(connection, &device)?
+                .filter(|device| device.user == owner && device.kind == DeviceKind::User)
+            else {
+                return Ok(None);
+            };
+            let paths = device.platform.paths();
+            let path = directory(paths, &path);
+            if device.home.as_deref().is_some_and(|home| directory(paths, home) == path) {
+                return Ok(None);
+            }
+            for workspace in super::workspaces::workspaces_of(connection, &owner)? {
+                if let Some(project) = project_at(connection, &workspace.id, &device.id, &path)? {
+                    return Ok(Some(project));
+                }
+                if let Some(Selection::Project { project_id, .. }) =
+                    worktree_at(connection, &workspace.id, &device, &path)?
+                {
+                    return super::projects::project_in(connection, &project_id);
+                }
+            }
+            Ok(None)
+        })
+        .await
     }
 }
 

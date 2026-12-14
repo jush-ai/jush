@@ -1,0 +1,12 @@
+_version: 1
+acp:
+  credential_request: "Die Zugangsdaten „%{name}“ werden benötigt. Speichere sie im Chat in Jush: %{link}"
+  answer_restarts: "Die Antwort beginnt von vorn."
+  model_missing: "Für neue Chats ist kein Modell ausgewählt. Wähle in Jush ein Modell aus und versuche es erneut."
+  model_missing_project: "Für neue Chats in %{project} ist kein Modell ausgewählt. Wähle in Jush ein Modell aus und versuche es erneut."
+  model_gone: "%{model}, das für neue Chats ausgewählte Modell, ist nicht mehr verfügbar. Wähle in Jush ein Modell aus und versuche es erneut."
+  model_gone_project: "%{model}, das für neue Chats in %{project} ausgewählte Modell, ist nicht mehr verfügbar. Wähle in Jush ein Modell aus und versuche es erneut."
+  other_directory: "Dieser Chat arbeitet in %{directory} auf %{device}. Öffne diesen Ordner und lade den Chat erneut."
+  other_directory_cloud: "Dieser Chat arbeitet in %{directory} in der Cloud. Lade ihn mit diesem Ordner als Arbeitsverzeichnis."
+  settings_gone: "%{model} bietet das für neue Chats gewählte Denken oder Tempo nicht mehr an. Wähle in Jush ein Modell aus und versuche es erneut."
+  settings_gone_project: "%{model} bietet das für neue Chats in %{project} gewählte Denken oder Tempo nicht mehr an. Wähle in Jush ein Modell aus und versuche es erneut."

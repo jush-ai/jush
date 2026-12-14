@@ -209,8 +209,8 @@ impl OwnPlacement for Option<Placement> {
     }
 }
 
-/// The tool's name.
-const SHELL: &str = "shell";
+/// The tool's name, by which a transcript's `tool_call` block names it.
+pub const SHELL: &str = "shell";
 
 /// What the `shell` tool does, as the model is told.
 const SHELL_DESCRIPTION: &str = "Run a shell script on the conversation's device, or with device on another one. The call returns the output when the script ends; a command that moves to the background wakes you when it ends. background: true starts a command you do not wait for, such as a long build: the call returns at once, and its end wakes you. service: true runs a command until it is stopped, such as a server: the call returns once its output is quiet for 2 s, and only its exit wakes you. Calls in one response run in parallel.";

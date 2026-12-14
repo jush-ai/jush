@@ -134,6 +134,15 @@ impl Ending {
     }
 }
 
+/// What came of a frame handed over by [`Shard::lane_frame`].
+pub(crate) struct LaneAnswer {
+    /// What the backend refused the frame with, before the session saw it;
+    /// empty once it was delivered.
+    pub(crate) refused: Vec<ServerFrame>,
+    /// What the connection's outbox holds, the session's answer among it.
+    pub(crate) sent: Vec<ServerFrame>,
+}
+
 /// What handling one message came to.
 enum Handled {
     /// The frame reached its session, or the backend refused it with these
@@ -489,17 +498,8 @@ impl Shard {
         let steps = [ClientFrame::Open { draft: None, follows: Vec::new(), understands: Vec::new() }, ClientFrame::Send(message)];
         for frame in steps {
             let sending = matches!(frame, ClientFrame::Send(_));
-            let replies = match self.handle_frame(conversation, &connection, frame).await {
-                Handled::Replies(replies) | Handled::Opened { replies } | Handled::OpenRefused { replies } => replies,
-                Handled::Following { .. } | Handled::NotJson => Vec::new(),
-            };
-            // What the backend refused before the session saw the frame, then
-            // what the session answered, which waits in the outbox.
-            let mut answered = replies;
-            while let Some(Outgoing::Frames(step)) = frames.try_recv() {
-                answered.extend(step);
-            }
-            for reply in answered {
+            let LaneAnswer { refused, sent } = self.lane_frame(conversation, &connection, &mut frames, frame).await;
+            for reply in refused.into_iter().chain(sent) {
                 match reply {
                     ServerFrame::Rejected { refusal, .. } => return FirstMessageAnswer::Refused { refusal },
                     ServerFrame::Error { message, code, .. } => {
@@ -516,6 +516,27 @@ impl Shard {
         FirstMessageAnswer::Refused {
             refusal: Refusal::new(ErrorCode::SendFailed, "The session did not answer the message"),
         }
+    }
+
+    /// Hands `frame` to `connection` as a page's lane does, and answers what
+    /// came of it. A connection that is no page's lane, a new conversation's
+    /// first message or an ACP session's (`acp`), sends its frames by this.
+    pub(crate) async fn lane_frame(
+        &self,
+        conversation: &ConversationId,
+        connection: &jush_agent_server::Connection<super::ShardDevices>,
+        frames: &mut jush_agent_server::FrameRx,
+        frame: ClientFrame,
+    ) -> LaneAnswer {
+        let refused = match self.handle_frame(conversation, connection, frame).await {
+            Handled::Replies(replies) | Handled::Opened { replies } | Handled::OpenRefused { replies } => replies,
+            Handled::Following { .. } | Handled::NotJson => Vec::new(),
+        };
+        let mut sent = Vec::new();
+        while let Some(Outgoing::Frames(step)) = frames.try_recv() {
+            sent.extend(step);
+        }
+        LaneAnswer { refused, sent }
     }
 
     /// Whether the backend would deliver the user's Resume of the
@@ -679,7 +700,17 @@ impl Shard {
                     drop((files, settings));
                     return Handled::Opened { replies: Vec::new() };
                 }
+                // A conversation's first message says what its user chose to
+                // start with, as a change of its model does.
+                let first = sent.is_some()
+                    && self
+                        .agent()
+                        .tree(&root_of(conversation))
+                        .is_some_and(|tree| !tree.root().session().has_messages());
                 let taken = connection.handle_as(frame, command).await;
+                if taken && first {
+                    self.remember_first_model(conversation).await;
+                }
                 if let (true, Some((message, attachments))) = (taken, sent) {
                     // The plugins' directories reach the devices it may use
                     // while the model reads the message.
@@ -795,6 +826,25 @@ impl Shard {
             _ => {}
         }
         Ok(Prepared::Deliver)
+    }
+
+    /// Remembers the model the conversation's first message was sent with. A
+    /// failure leaves the choice remembered before; it is logged, since the
+    /// send it follows has happened and has its own answer.
+    async fn remember_first_model(&self, conversation: &ConversationId) {
+        let remembered = match self.services().control.conversation(conversation.clone()).await {
+            Ok(Some(record)) => self.remember_model_of(&record).await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = remembered {
+            tracing::warn!(
+                event = "starting_model.unremembered",
+                %conversation,
+                error = &error as &dyn std::error::Error,
+                "a first message's model was not remembered"
+            );
+        }
     }
 
     /// Takes the saved message `id`, which the session took, off the
@@ -1262,7 +1312,7 @@ fn to_text(frame: &ServerFrame) -> String {
 /// which it does from the blob, so a device that is slow to reach, offline or a
 /// stopped Cloud never holds a message. A command that needs the file fetches it
 /// with `jush attachment download`.
-pub(super) struct ConversationFiles {
+pub(crate) struct ConversationFiles {
     /// Weak: the shard owns the agent server that holds this resolver.
     shard: Weak<Shard>,
     conversation: ConversationId,
@@ -1270,7 +1320,7 @@ pub(super) struct ConversationFiles {
 
 impl ConversationFiles {
     /// The resolver of the files of `shard`'s conversation `conversation`.
-    pub(super) fn of(shard: &Rc<Shard>, conversation: ConversationId) -> Self {
+    pub(crate) fn of(shard: &Rc<Shard>, conversation: ConversationId) -> Self {
         Self {
             shard: Rc::downgrade(shard),
             conversation,

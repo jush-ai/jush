@@ -52,6 +52,7 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgr
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
+use jush_backend_database::StorageError;
 use jush_backend_database::accounts::TokenHash;
 use jush_backend_user_shard::services::Services;
 use jush_backend_user_shard::shard::lane::{
@@ -376,7 +377,17 @@ async fn serve(
                     break Ending::SessionEnded;
                 }
             }
-            ending = &mut expiry => break ending,
+            ended = &mut expiry => match ended {
+                Ok(()) => break Ending::SessionEnded,
+                Err(error) => {
+                    tracing::error!(
+                        event = "page_connection.session_read_failed",
+                        error = &error as &dyn std::error::Error,
+                        "a page connection's session could not be read"
+                    );
+                    break Ending::SessionUnread;
+                }
+            },
             _ = &mut writer => break Ending::WriteFailed,
             message = stream.next() => match message {
                 Some(Ok(Message::Binary(bytes))) => {
@@ -798,28 +809,25 @@ fn refusal(error: ApiError, request: &RequestId, connection: &RequestId, lane: u
     }
 }
 
-/// Resolves as the connection's session expires: at the expiry it holds, it
+/// Resolves as a connection's session expires: at the expiry it holds, it
 /// looks at the session again, since a request may have renewed it, and
-/// waits for the new expiry if one did.
-async fn session_expiry(services: Arc<Services>, token: TokenHash, mut expires_at: Timestamp) -> Ending {
+/// waits for the new expiry if one did. An error is a session that could not
+/// be read.
+pub(super) async fn session_expiry(
+    services: Arc<Services>,
+    token: TokenHash,
+    mut expires_at: Timestamp,
+) -> Result<(), StorageError> {
     loop {
         let left = expires_at.to_jiff().duration_since(services.clock.now().to_jiff());
         // An expiry already past is due at once.
         tokio::time::sleep(Duration::try_from(left).unwrap_or(Duration::ZERO)).await;
-        match services.sessions.check(&token).await {
-            Ok(Some(renewed)) if renewed.expires_at > expires_at => expires_at = renewed.expires_at,
+        match services.sessions.check(&token).await? {
+            Some(renewed) if renewed.expires_at > expires_at => expires_at = renewed.expires_at,
             // A session the clock has not yet passed is checked again at the
             // expiry it holds.
-            Ok(Some(_)) => {}
-            Ok(None) => return Ending::SessionEnded,
-            Err(error) => {
-                tracing::error!(
-                    event = "page_connection.session_read_failed",
-                    error = &error as &dyn std::error::Error,
-                    "a page connection's session could not be read"
-                );
-                return Ending::SessionUnread;
-            }
+            Some(_) => {}
+            None => return Ok(()),
         }
     }
 }

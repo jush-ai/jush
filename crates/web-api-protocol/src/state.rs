@@ -20,6 +20,7 @@ use crate::plugins::PluginEntry;
 use crate::providers::{ListedLogin, ModelCatalog, ProviderState};
 use crate::sessions::SessionDto;
 use crate::settings::{InstanceMode, Preferences};
+use crate::starting::StartingChoicesByPlace;
 use crate::subagents::SubagentSettings;
 use crate::users::ListedUser;
 use crate::projects::ProjectDto;
@@ -60,6 +61,8 @@ pub struct ProductState {
     /// The user's workspaces, in their order.
     pub workspaces: Vec<WorkspaceDto>,
     pub projects: Vec<ProjectDto>,
+    /// What a new conversation starts with, in each place.
+    pub starting_choices: StartingChoicesByPlace,
     pub devices: Vec<DeviceDto>,
     /// The URL runners connect to (`JUSH_BACKEND_PUBLIC_URL`).
     pub public_url: String,
@@ -199,6 +202,12 @@ pub enum SyncEvent {
     },
     Preferences {
         preferences: Preferences,
+    },
+    /// What a new conversation starts with changed, with the preferences or
+    /// the projects that keep the choices.
+    StartingChoices {
+        #[serde(rename = "startingChoices")]
+        starting_choices: StartingChoicesByPlace,
     },
     /// The master changed the instance mode, and with it which kinds of the
     /// entries the user infers with are their own.

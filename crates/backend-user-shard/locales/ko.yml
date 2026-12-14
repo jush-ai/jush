@@ -1,0 +1,12 @@
+_version: 1
+acp:
+  credential_request: "자격 증명 ‘%{name}’을(를) 기다리고 있습니다. Jush의 대화에서 저장하십시오: %{link}"
+  answer_restarts: "답변을 처음부터 다시 시작합니다."
+  model_missing: "새 대화에 선택된 모델이 없습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."
+  model_missing_project: "%{project}의 새 대화에 선택된 모델이 없습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."
+  model_gone: "새 대화에 선택한 모델 %{model}을(를) 더 이상 사용할 수 없습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."
+  model_gone_project: "%{project}의 새 대화에 선택한 모델 %{model}을(를) 더 이상 사용할 수 없습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."
+  other_directory: "이 대화는 %{device}의 %{directory}에서 작업합니다. 해당 폴더를 연 다음 다시 불러오십시오."
+  other_directory_cloud: "이 대화는 클라우드의 %{directory}에서 작업합니다. 해당 폴더를 작업 디렉터리로 지정하여 불러오십시오."
+  settings_gone: "%{model}은(는) 새 대화에 선택한 추론 또는 속도를 더 이상 제공하지 않습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."
+  settings_gone_project: "%{model}은(는) %{project}의 새 대화에 선택한 추론 또는 속도를 더 이상 제공하지 않습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."

@@ -17,7 +17,6 @@ use axum::extract::{Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
-use jush_agent_store::attachments::{is_text, snippet, upload_media_type};
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::attachments::{
     ATTACHMENT_MAX_BYTES, AttachmentAnswer, AttachmentCheckAnswer, AttachmentDto, UploadQuery,
@@ -31,6 +30,7 @@ use super::error::ApiError;
 use super::gate::AuthUser;
 use super::query::QueryParams;
 use jush_backend_user_shard::services::Services;
+use jush_backend_user_shard::uploads::record_upload;
 
 fn too_large() -> ApiError {
     ApiError::new(
@@ -116,9 +116,7 @@ pub(super) async fn upload(
     }
 }
 
-/// Records an upload of the blob `sha256` names, read from `opening`, the
-/// file's opening or all of it: the media type the bytes say, else the one
-/// they were sent as, and a text file's snippet.
+/// Records an upload of the page's (`record_upload`) and answers it.
 async fn record(
     services: &Services,
     user: &UserId,
@@ -129,14 +127,7 @@ async fn record(
     sha256: BlobRef,
     deduplicated: bool,
 ) -> Result<AttachmentDto, ApiError> {
-    let media_type = upload_media_type(sent, opening);
-    // The record keeps the snippet, so a draft that names the upload shows
-    // it on every page.
-    let snippet = is_text(name, &media_type).then(|| snippet(opening));
-    let record = services
-        .control
-        .create_attachment(user.clone(), media_type, size_bytes, sha256, snippet)
-        .await?;
+    let record = record_upload(services, user, name, sent, opening, size_bytes, sha256).await?;
     // The request's span names the user; no conversation holds the upload
     // until a message sends it.
     tracing::info!(

@@ -25,6 +25,7 @@ use sha2::{Digest as _, Sha256};
 use std::time::Instant;
 use futures_util::future::join_all;
 
+use crate::conversation::starting::starting_choices_by_place;
 use crate::provider_settings::CatalogError;
 use crate::shard::Shard;
 
@@ -162,6 +163,7 @@ impl Shard {
             mode: services.vault.mode(),
             shared_subscriptions: services.vault.shared_subscriptions(),
             manages,
+            starting_choices: starting_choices_by_place(&preferences, &projects),
             preferences,
             providers,
             models,
@@ -245,6 +247,12 @@ impl Shard {
                     .into_iter()
                     .map(|project| project.dto())
                     .collect(),
+            },
+            Part::StartingChoices => SyncEvent::StartingChoices {
+                starting_choices: starting_choices_by_place(
+                    &control.preferences(self.user().clone()).await?,
+                    &control.projects(self.user().clone()).await?,
+                ),
             },
             Part::Devices => SyncEvent::Devices {
                 devices: self.device_list().await?,

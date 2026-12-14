@@ -39,6 +39,7 @@ jush-runner-protocol = { path = "../runner-protocol" }
 jush-shared-lanes = { path = "../shared-lanes" }
 jush-device-interface = { path = "../device-interface" }
 jush-web-api-protocol = { path = "../web-api-protocol" }
+agent-client-protocol-schema.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 axum-extra = { version = "0.12", features = ["cookie", "typed-header"] }
 base64.workspace = true

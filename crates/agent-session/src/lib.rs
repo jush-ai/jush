@@ -972,6 +972,15 @@ impl AgentSession {
         self.shared.read(|core| core.transcript.version())
     }
 
+    /// Whether a message of the user's was ever written into the transcript.
+    pub fn has_messages(&self) -> bool {
+        self.shared.read(|core| {
+            // Blocks a compaction let go of followed a message.
+            core.transcript.start() > 0
+                || core.transcript.blocks().iter().any(|block| matches!(block, Block::User(_)))
+        })
+    }
+
     /// The blocks the session holds at one moment, its window, with its
     /// version: the whole transcript while no compaction let go of the
     /// blocks before it.

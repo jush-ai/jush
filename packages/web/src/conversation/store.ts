@@ -112,8 +112,7 @@ import {
 } from '../api/generated/web-api'
 import type { WorkflowChoice } from '@jush-ai/protocol'
 import { isEmptyMessage, joinMessageContent, storedMessageContent } from '@jush-ai/web-ui/agent/message-input/message-content'
-import { startingChoices, startingWorkflow, type RememberedChoices } from '@jush-ai/web-ui/agent/starting-choices'
-import type { WorkflowList } from '@jush-ai/web-ui/agent/workflow-menu'
+import type { RememberedChoices } from '@jush-ai/web-ui/agent/starting-choices'
 import { blobPicture, commentFileIds, createConversationUploads, pendingFileIds, referenced, sendingFileIds } from './uploads'
 import { useWorkspaces } from '../state/workspaces'
 import { useResources } from '../state/resources'
@@ -2820,16 +2819,15 @@ export const useConversations = defineStore('conversations', () => {
   function create(projectId: string | null = null, workspaceId?: string): string {
     const project = product.snapshot?.projects?.find((candidate) => candidate.id === projectId) ?? null
     const workspace = project?.workspaceId ?? workspaceId ?? useWorkspaces().current ?? ''
-    const starting = startingChoices(
-      project,
-      { lastModel: preferences.lastModel, lastWorkflow: preferences.lastWorkflow },
-    )
+    const choices = product.snapshot?.startingChoices
+    const starting = (projectId === null ? undefined : choices?.projects[projectId]) ?? choices?.outside
+    const workflow: WorkflowChoice = starting?.workflow ?? { type: 'none' }
     const empty = items.value.find(
       (item) => isEmptyDraft(item) && !item.archived && item.projectId === projectId && item.workspaceId === workspace,
     )
     if (empty) {
-      empty.model = initialModelSettings(starting.model)
-      empty.workflow = starting.workflow
+      empty.model = initialModelSettings(starting?.model)
+      empty.workflow = workflow
       saveDrafts()
       return empty.id
     }
@@ -2854,10 +2852,10 @@ export const useConversations = defineStore('conversations', () => {
       createdAt: now,
       updatedAt: now,
       status: 'idle',
-    }, { model: initialModelSettings(starting.model), workflow: starting.workflow })
+    }, { model: initialModelSettings(starting?.model), workflow })
     conversation.persistence = 'draft'
     conversation.persistence = 'draft'
-    conversation.model = initialModelSettings(starting.model)
+    conversation.model = initialModelSettings(starting?.model)
     conversation.load = 'ready'
     restored.add(conversation.id)
     items.value.unshift(conversation)
@@ -3240,18 +3238,17 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   /**
-   * A new conversation that started with a workflow its directory no longer
-   * has goes on with No Subagents once the directory's workflows are read;
-   * nothing is remembered.
+   * A new conversation that chose the workflow `chosen`, which its directory
+   * does not have, goes on with `starting`, what the backend says it starts
+   * with; nothing is remembered.
    */
-  function settleStartingWorkflow(id: string, list: WorkflowList): void {
+  function settleStartingWorkflow(id: string, chosen: string, starting: WorkflowChoice): void {
     const conversation = items.value.find((item) => item.id === id)
-    if (!conversation || conversation.persistence !== 'draft') {
+    if (!conversation || conversation.persistence !== 'draft' || starting.type === 'workflow') {
       return
     }
-    const workflow = startingWorkflow(conversation.workflow, list)
-    if (!sameWorkflow(workflow, conversation.workflow)) {
-      conversation.workflow = workflow
+    if (conversation.workflow.type === 'workflow' && conversation.workflow.id === chosen) {
+      conversation.workflow = starting
       saveDrafts()
     }
   }
@@ -3352,10 +3349,6 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   /** Whether two choices of the Workflow menu are the same. */
-  function sameWorkflow(a: WorkflowChoice, b: WorkflowChoice): boolean {
-    return a.type === b.type && (a.type !== 'workflow' || (b.type === 'workflow' && a.id === b.id))
-  }
-
   /** The conversation's model settings become the last choice where it belongs. */
   function rememberModel(conversation: Conversation): void {
     const settings = conversation.model

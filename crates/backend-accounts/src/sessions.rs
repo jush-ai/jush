@@ -29,8 +29,9 @@
 //!   synchronization channel's `sessions` part, whose new session names the
 //!   code that made it. The laptop never asks.
 //!
-//! Signing a session out deletes it and closes its channel and its conversation
-//! sockets with `session_ended`. An expiry does the same.
+//! Signing a session out deletes it and closes its page connections, with
+//! their channels and conversation lanes, and its ACP connections with
+//! `session_ended`. An expiry does the same.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

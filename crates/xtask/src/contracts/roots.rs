@@ -313,7 +313,7 @@ pub fn web() -> Vec<Root> {
         sends::<sidebar::SidebarReorder>(),
         sends::<work::WorkChanges>(),
         receives::<work::WorkAnswer>(),
-        receives::<workflows::KeptWorkflowList>(),
+        receives::<workflows::NewConversationWorkflows>(),
         sends::<conversations::SuggestedReplyUsed>(),
         sends::<drafts::DraftSave>(),
         receives::<drafts::DraftAnswer>(),

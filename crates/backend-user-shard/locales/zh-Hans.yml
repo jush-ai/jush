@@ -1,0 +1,12 @@
+_version: 1
+acp:
+  credential_request: "正在等待凭据“%{name}”。请在 Jush 的对话中保存：%{link}"
+  answer_restarts: "回答将重新开始。"
+  model_missing: "尚未为新对话选择模型。请在 Jush 中选择模型，然后重试。"
+  model_missing_project: "尚未为“%{project}”中的新对话选择模型。请在 Jush 中选择模型，然后重试。"
+  model_gone: "为新对话选择的模型 %{model} 已不可用。请在 Jush 中选择模型，然后重试。"
+  model_gone_project: "为“%{project}”中的新对话选择的模型 %{model} 已不可用。请在 Jush 中选择模型，然后重试。"
+  other_directory: "此对话在 %{device} 上的 %{directory} 中工作。请打开该文件夹，然后重新载入。"
+  other_directory_cloud: "此对话在云端的 %{directory} 中工作。请将该文件夹设为工作目录后载入。"
+  settings_gone: "%{model} 不再提供为新对话选择的推理或速度。请在 Jush 中选择模型，然后重试。"
+  settings_gone_project: "%{model} 不再提供为“%{project}”中的新对话选择的推理或速度。请在 Jush 中选择模型，然后重试。"

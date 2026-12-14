@@ -1,0 +1,12 @@
+_version: 1
+acp:
+  credential_request: "Aguardando a credencial “%{name}”. Salve-a na conversa no Jush: %{link}"
+  answer_restarts: "A resposta recomeça do início."
+  model_missing: "Nenhum modelo está escolhido para novas conversas. Escolha um modelo no Jush e tente novamente."
+  model_missing_project: "Nenhum modelo está escolhido para novas conversas em %{project}. Escolha um modelo no Jush e tente novamente."
+  model_gone: "%{model}, o modelo escolhido para novas conversas, não está mais disponível. Escolha um modelo no Jush e tente novamente."
+  model_gone_project: "%{model}, o modelo escolhido para novas conversas em %{project}, não está mais disponível. Escolha um modelo no Jush e tente novamente."
+  other_directory: "Esta conversa trabalha em %{directory} em %{device}. Abra essa pasta e carregue a conversa novamente."
+  other_directory_cloud: "Esta conversa trabalha em %{directory} na nuvem. Carregue-a com essa pasta como diretório de trabalho."
+  settings_gone: "%{model} não oferece mais o raciocínio ou a velocidade escolhidos para novas conversas. Escolha um modelo no Jush e tente novamente."
+  settings_gone_project: "%{model} não oferece mais o raciocínio ou a velocidade escolhidos para novas conversas em %{project}. Escolha um modelo no Jush e tente novamente."

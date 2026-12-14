@@ -65,6 +65,9 @@ pub enum Part {
     /// name them.
     Workspaces,
     Projects,
+    /// What a new conversation starts with, which the preferences and the
+    /// projects decide: a channel sends it after them.
+    StartingChoices,
     Devices,
     Providers,
     /// The user's sign-ins; after the entries, so that a completed login's
@@ -367,6 +370,9 @@ impl SyncRegistry {
         // preferences: a change of either is one of the catalog too.
         if matches!(parts[0], Part::Providers | Part::Preferences) {
             parts.push(Part::Models);
+        }
+        if matches!(parts[0], Part::Preferences | Part::Projects) {
+            parts.push(Part::StartingChoices);
         }
         // A conversation's metadata or draft alone is no change of the state.
         if !matches!(parts[0], Part::Metadata(_)) {

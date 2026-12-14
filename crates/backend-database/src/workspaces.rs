@@ -386,7 +386,7 @@ fn insert_workspace(
     Ok(id)
 }
 
-fn workspaces_of(connection: &Connection, user: &UserId) -> Result<Vec<WorkspaceRecord>, StorageError> {
+pub(crate) fn workspaces_of(connection: &Connection, user: &UserId) -> Result<Vec<WorkspaceRecord>, StorageError> {
     let mut statement = connection
         .prepare_cached(&format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE user_id = ?1 ORDER BY sort_order, id"))?;
     let mut rows = statement.query([user.as_str()])?;
