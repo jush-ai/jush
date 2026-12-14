@@ -1,11 +1,12 @@
 //! What the shard keeps of its conversations' project files
 //! (`crates/backend-user-shard/src/conversation/workflows.rs`).
 //!
-//! The shard keeps three things, per device and directory:
+//! The shard keeps four things, per device and directory:
 //!
 //! - the instruction files of each node's working directory;
 //! - the workflows of each conversation's directory;
-//! - each plugin's project search of it.
+//! - each plugin's project search of it, and its home search of the
+//!   device's home.
 //!
 //! The runner's file watch keeps them current through device access ([`Kept`]). An
 //! agent's request takes what is held; only a directory's first search holds
@@ -40,9 +41,18 @@ pub(crate) struct ProjectFiles {
     pub(crate) instructions: Kept<String, Rc<[ProjectFile]>>,
     /// The workflows of each conversation directory.
     pub(crate) workflows: Kept<String, Rc<ProjectWorkflows>>,
-    /// What each plugin's project search found in each conversation
-    /// directory.
-    pub(crate) plugins: Kept<(PluginId, String), Value>,
+    /// What each plugin's searches found: of each conversation directory,
+    /// and of each device's home, which the conversations on it share.
+    pub(crate) plugins: Kept<(PluginId, Searched), Value>,
+}
+
+/// What a plugin's search reads on a conversation's primary device.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Searched {
+    /// The conversation's project directory.
+    Project(String),
+    /// The device's home.
+    Home,
 }
 
 impl ProjectFiles {
@@ -85,8 +95,8 @@ impl ProjectFiles {
         let plugins = {
             let searcher = shard.clone();
             Kept::new(
-                "a plugin's project search",
-                Box::new(move |conversation, device: DeviceId, (plugin, directory): (PluginId, String)| {
+                "a plugin's search",
+                Box::new(move |conversation, device: DeviceId, (plugin, searched): (PluginId, Searched)| {
                     let shard = searcher.clone();
                     Box::pin(async move {
                         let shard = shard.upgrade().ok_or_else(closing)?;
@@ -94,16 +104,25 @@ impl ProjectFiles {
                             .primary_device_paths(&conversation)
                             .await
                             .map_err(|error| SearchError::Failed(error.to_string()))?;
-                        let found = shard
-                            .plugins()
-                            .project_search(&plugin, &conversation, &device, directory, paths, CancellationToken::new())
-                            .await
-                            .map_err(|error| match error {
-                                jush_plugin_interface::PluginError::Port {
-                                    refusal: jush_plugin_interface::PortRefusal::NotRunning,
-                                } => SearchError::NotRunning,
-                                error => SearchError::Failed(format!("{plugin}: {error}")),
-                            })?;
+                        let plugins = shard.plugins();
+                        let cancel = CancellationToken::new();
+                        let found = match searched {
+                            Searched::Project(directory) => {
+                                plugins.project_search(&plugin, &conversation, &device, directory, paths, cancel).await
+                            }
+                            Searched::Home => {
+                                // Known while the device's runner is connected;
+                                // its coming online searches again.
+                                let home = shard.devices().home(&device).ok_or(SearchError::NotRunning)?;
+                                plugins.home_search(&plugin, &conversation, &device, home, paths, cancel).await
+                            }
+                        }
+                        .map_err(|error| match error {
+                            jush_plugin_interface::PluginError::Port {
+                                refusal: jush_plugin_interface::PortRefusal::NotRunning,
+                            } => SearchError::NotRunning,
+                            error => SearchError::Failed(format!("{plugin}: {error}")),
+                        })?;
                         // Turned off meanwhile: its switch forgets the entry.
                         let Some((found, watch)) = found else {
                             return Err(SearchError::Failed(format!("{plugin} is off")));
@@ -247,33 +266,57 @@ impl Shard {
         })
     }
 
-    /// What `plugin`'s project search holds for the conversation of `root`.
+    /// What `plugin`'s searches hold for the conversation of `root`, the
+    /// project search's when `project` and the home search's when `home`,
+    /// waited for together.
     ///
-    /// None outside a project, whatever its directory, which is then neither
-    /// searched nor watched: a conversation working in the home folder would
-    /// otherwise take another agent's own skills for a project's. A move into or
-    /// out of a project releases what was kept, so the next request starts or
-    /// skips the search.
-    pub(crate) async fn kept_project_search(&self, plugin: &PluginId, root: &NodeId) -> Option<Value> {
+    /// The project search's is none outside a project, whatever its
+    /// directory, which is then neither searched nor watched: a conversation
+    /// working in the home folder would otherwise take another agent's own
+    /// skills for a project's. A move into or out of a project releases what
+    /// was kept, so the next request starts or skips the search. The home
+    /// search's is of the home of its primary device, wherever on it the
+    /// conversation works.
+    pub(crate) async fn kept_plugin_searches(
+        &self,
+        plugin: &PluginId,
+        root: &NodeId,
+        project: bool,
+        home: bool,
+    ) -> (Option<Value>, Option<Value>) {
         let id = conversation_of(root);
         let at = match self.kept_at(&id).await {
             Ok(at) => at,
             Err(error) => {
-                tracing::warn!(event = "project_search.read_failed", conversation = %id, %plugin, %error, "a plugin's project search was not taken");
-                return None;
+                tracing::warn!(event = "project_search.read_failed", conversation = %id, %plugin, %error, "a plugin's searches were not taken");
+                return (None, None);
             }
         };
-        if !at.in_project {
-            return None;
-        }
-        let key = (plugin.clone(), at.directory);
-        self.project_files()
-            .plugins
-            .get(&id, &at.device?, key, at.loaded)
-            .await
-            // A refusal is logged where the search met it.
-            .ok()
-            .flatten()
+        let Some(device) = at.device.clone() else {
+            return (None, None);
+        };
+        let kept = &self.project_files().plugins;
+        let held = |searched: Searched| {
+            let key = (plugin.clone(), searched);
+            let (id, device) = (&id, &device);
+            async move {
+                // A refusal is logged where the search met it.
+                kept.get(id, device, key, at.loaded).await.ok().flatten()
+            }
+        };
+        let project = async {
+            match (project && at.in_project).then(|| at.directory.clone()) {
+                Some(directory) => held(Searched::Project(directory)).await,
+                None => None,
+            }
+        };
+        let home = async {
+            match home {
+                true => held(Searched::Home).await,
+                false => None,
+            }
+        };
+        futures_util::join!(project, home)
     }
 }
 

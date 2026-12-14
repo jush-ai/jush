@@ -7,6 +7,10 @@
     "globalDescription": "すべてのワークスペースで使えます。",
     "workspaceDescription": "このワークスペースでのみ使えます。"
   },
+  "deviceSkills": {
+    "label": "デバイスのスキルを使う",
+    "description": "会話は、実行中のデバイスの ~/.agents/skills にあるスキルも使います。"
+  },
   "sources": {
     "add": "ソースを追加…",
     "none": "ソースはありません",
@@ -57,7 +61,8 @@
     "remove": "ソースを削除できませんでした",
     "switchSkill": "スキルを切り替えられませんでした",
     "switchSkills": "スキルを切り替えられませんでした",
-    "setFetcher": "フェッチ方法を変更できませんでした"
+    "setFetcher": "フェッチ方法を変更できませんでした",
+    "setDeviceSkills": "デバイスのスキルを変更できませんでした"
   },
   "problems": {
     "fetch": {

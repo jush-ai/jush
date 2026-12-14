@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::fetch::{FetchProblem, Fetched, Skipped};
+use crate::device_skills;
 use crate::heads::Head;
 use crate::skill;
 
@@ -144,11 +145,13 @@ pub(crate) fn live(sources: Sources, places: &Places) -> (Sources, Vec<(String, 
     (live, gone)
 }
 
-/// Every source of the user's.
+/// Every source of the user's: every value of the plugin's but the device
+/// skills switch.
 pub(crate) async fn read(port: &PluginPort) -> Result<Sources, PluginError> {
     port.values()
         .await?
         .into_iter()
+        .filter(|(id, _)| id != device_skills::KEY)
         .map(|(id, stored)| Ok((id, decode(stored)?)))
         .collect()
 }
@@ -379,6 +382,9 @@ pub(crate) fn location(plugin: &PluginId, skill: &UserSkill) -> String {
 pub struct SkillsState {
     /// Every source, in the order the user added them.
     pub sources: Vec<SourceState>,
+    /// Whether each conversation is also offered the skills of its primary
+    /// device.
+    pub device_skills: bool,
 }
 
 /// A source as the page shows it.
@@ -434,6 +440,7 @@ pub(crate) fn state(
     sources: &Sources,
     fetching: impl Fn(&str) -> bool,
     heads: &BTreeMap<String, Head>,
+    device_skills: bool,
 ) -> SkillsState {
     let mut ordered: Vec<(&String, &Source)> = sources
         .iter()
@@ -484,5 +491,6 @@ pub(crate) fn state(
                 skipped: source.skipped.clone(),
             })
             .collect(),
+        device_skills,
     }
 }

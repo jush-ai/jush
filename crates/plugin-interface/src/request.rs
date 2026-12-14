@@ -38,6 +38,8 @@ pub enum Request {
     /// - `project`: what the plugin's project search last found in the
     ///   conversation's project directory, for a plugin that declares one; none
     ///   until a search answered.
+    /// - `home`: what the plugin's home search last found in the home of the
+    ///   conversation's primary device, likewise.
     Context {
         user: UserId,
         conversation: ConversationId,
@@ -48,6 +50,8 @@ pub enum Request {
         seen: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home: Option<Value>,
     },
     /// The plugin declares a project search: it searches `directory`, the
     /// conversation's project directory, on its primary device, with the port's
@@ -58,6 +62,16 @@ pub enum Request {
     /// holds to each context request
     /// (`crates/backend-device-access/src/plugin_files.rs`).
     ProjectSearch {
+        user: UserId,
+        conversation: ConversationId,
+        directory: String,
+        paths: DevicePaths,
+    },
+    /// The plugin declares a home search: it searches `directory`, the home of
+    /// the conversation's primary device, as a project search searches a
+    /// project's, and the backend keeps the answer the same way, once per
+    /// device.
+    HomeSearch {
         user: UserId,
         conversation: ConversationId,
         directory: String,
@@ -199,9 +213,9 @@ pub enum Reply {
     Result { result: Value },
     /// A request that answers nothing, such as a `tab_closed` or a `topic`.
     Done,
-    /// A project search's result, and the files and folders whose change
-    /// changes it.
-    Project {
+    /// A project or home search's result, and the files and folders whose
+    /// change changes it.
+    Search {
         found: Value,
         watch: Vec<WatchSubject>,
     },

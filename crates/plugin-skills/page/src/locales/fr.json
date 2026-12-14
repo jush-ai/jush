@@ -7,6 +7,10 @@
     "globalDescription": "Disponible dans tous les espaces de travail.",
     "workspaceDescription": "Disponible uniquement dans cet espace de travail."
   },
+  "deviceSkills": {
+    "label": "Utiliser les compétences des appareils",
+    "description": "Les conversations utilisent aussi les compétences de ~/.agents/skills sur l’appareil où elles s’exécutent."
+  },
   "sources": {
     "add": "Ajouter une source…",
     "none": "Aucune source",
@@ -57,7 +61,8 @@
     "remove": "Impossible de supprimer la source",
     "switchSkill": "Impossible de basculer la compétence",
     "switchSkills": "Impossible de basculer les compétences",
-    "setFetcher": "Impossible de modifier ce qui récupère la source"
+    "setFetcher": "Impossible de modifier ce qui récupère la source",
+    "setDeviceSkills": "Impossible de modifier les compétences des appareils"
   },
   "problems": {
     "fetch": {

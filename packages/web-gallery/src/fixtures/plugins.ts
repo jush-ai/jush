@@ -23,6 +23,7 @@ import {
   setEnabledSchema,
   setFetcherSchema,
   setSourceEnabledSchema,
+  setDeviceSkillsSchema,
   sourceCallSchema,
   type SkillsState,
   type SourceState,
@@ -314,6 +315,7 @@ function withTakenNames(state: SkillsState): SkillsState {
     }
   }
   return {
+    ...state,
     sources: state.sources.map((source) => ({
       ...source,
       skills: source.skills.map((skill) => {
@@ -435,6 +437,7 @@ export async function openExaSignIn(url: string | Promise<string>): Promise<void
  *   another skill on has its name or it is never offered to the agent.
  * - A switch is answered after a beat, as the backend writes the change first.
  * - Checking for updates finds none: the fixture's repositories never move.
+ * - Device skills turn on or off after a beat; no device is searched.
  */
 export function skillsPlugin(state: SkillsState): GalleryPlugin {
   /** Refuses `fetcher` for `origin` as the backend's plugin does. */
@@ -560,6 +563,12 @@ export function skillsPlugin(state: SkillsState): GalleryPlugin {
           for (const skill of skills) {
             skill.enabled = enabled
           }
+          return null
+        }
+        case 'set_device_skills': {
+          const { enabled } = setDeviceSkillsSchema.parse(params)
+          await beat(400)
+          state.deviceSkills = enabled
           return null
         }
       }

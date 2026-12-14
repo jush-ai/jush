@@ -94,6 +94,7 @@ export function skillsCalls(): SkillsState {
         ],
       }),
     ],
+    deviceSkills: false,
   }
 }
 
@@ -112,6 +113,7 @@ export const SKILLS_CALLS_OPEN = ['web-kit'] as const
  *   offline, so the source waits for it; and a device no longer paired.
  * - Skills: on, off, with a warning, of a taken name, and never offered to the
  *   agent.
+ * - Device skills: on.
  */
 export function skillsShowcase(): SkillsState {
   return {
@@ -178,6 +180,7 @@ export function skillsShowcase(): SkillsState {
         ],
       }),
     ],
+    deviceSkills: true,
   }
 }
 
@@ -1308,7 +1311,7 @@ export function createSettingsState() {
       {
         id: 'skills',
         name: 'Skills',
-        description: 'Teaches the agent workflows with skills from Git repositories you add with jush skills, and from your repository.',
+        description: 'Teaches the agent workflows with skills from Git repositories you add with jush skills, from your repository, and, if you turn it on, from the device a conversation runs on.',
         enabled: true,
       },
       {
@@ -1392,6 +1395,7 @@ export function createSettingsState() {
           skipped: [],
         },
       ],
+      deviceSkills: false,
     } as SkillsState,
     web: { account: null, key: null, inUse: 'anonymous' } as WebState,
     archived: [

@@ -7,6 +7,10 @@
     "globalDescription": "Available in every workspace.",
     "workspaceDescription": "Available only in this workspace."
   },
+  "deviceSkills": {
+    "label": "Use skills on devices",
+    "description": "Conversations also use the skills in ~/.agents/skills on the device they run on."
+  },
   "sources": {
     "add": "Add Source…",
     "none": "No sources",
@@ -57,7 +61,8 @@
     "remove": "Could Not Remove the Source",
     "switchSkill": "Could Not Switch the Skill",
     "switchSkills": "Could Not Switch the Skills",
-    "setFetcher": "Could Not Change What Fetches the Source"
+    "setFetcher": "Could Not Change What Fetches the Source",
+    "setDeviceSkills": "Could Not Change Device Skills"
   },
   "problems": {
     "fetch": {

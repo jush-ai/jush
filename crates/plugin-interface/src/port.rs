@@ -70,6 +70,9 @@ pub enum PortMessage {
     SetDirectories {
         directories: Vec<DeviceDirectory>,
     },
+    /// What the plugin's home search answers changed for the user without
+    /// a file changing, such as by a setting of its own.
+    HomeSearchesChanged,
     /// Reads paths on the request's conversation's primary device, if it is
     /// running, without waking it.
     ReadDeviceFiles {
@@ -804,6 +807,12 @@ impl PluginPort {
             PortAnswer::Directories { paths } => Ok(paths),
             answer => Err(unexpected("set_directories", &answer)),
         }
+    }
+
+    /// Tells the backend that what the plugin's home search answers changed
+    /// without a file changing: every home it keeps is searched again.
+    pub async fn home_searches_changed(&self) -> Result<(), PortFailure> {
+        self.done("home_searches_changed", PortMessage::HomeSearchesChanged).await
     }
 
     /// Reads `reads` on the conversation's primary device, one answer per read;

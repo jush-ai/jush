@@ -120,6 +120,14 @@ pub struct Manifest {
     /// backend keeps current and gives to its context requests.
     #[serde(default)]
     pub project_search: bool,
+    /// Whether it searches the home of each conversation's primary device
+    /// ([`Request::HomeSearch`](crate::Request::HomeSearch)), which the
+    /// backend keeps current and gives to its context requests: the key of
+    /// the plugin's value that turns the search on for a user while it is
+    /// `true`. Off, the backend neither searches nor watches the device for
+    /// it, so a user who never asked pays nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_search: Option<String>,
     /// Whether it keeps something of a conversation, and so is told when the
     /// user deletes or forks one ([`Request::ConversationDeleted`](crate::Request::ConversationDeleted),
     /// [`Request::ConversationForked`](crate::Request::ConversationForked)).
@@ -151,6 +159,7 @@ impl Manifest {
             features: Vec::new(),
             context: false,
             project_search: false,
+            home_search: None,
             conversations: false,
             running: false,
             streams: Vec::new(),

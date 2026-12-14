@@ -25,7 +25,7 @@ const earlier = ref(false)
 
 /** `sent` as a backend from before `updateAvailable` would send it. */
 function earlierBuild(sent: SkillsState): unknown {
-  return { sources: sent.sources.map(({ updateAvailable: _dropped, ...source }) => source) }
+  return { ...sent, sources: sent.sources.map(({ updateAvailable: _dropped, ...source }) => source) }
 }
 
 providePageHost(

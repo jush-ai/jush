@@ -23,6 +23,9 @@ import type { AddSourceAnswer, SettingsSkill, SettingsSkillDevice, SettingsSkill
  * Skill sources: one git repository is a pack, pinned to a commit, whose state is a status
  * label after its name.
  *
+ * - First, the switch of device skills: whether conversations also use the skills in
+ *   `~/.agents/skills` of the device they run on, which no page lists, since no page state asks
+ *   a device.
  * - Two groups: Global's packs, which every workspace's conversations are offered, and the
  *   packs of the tab's workspace, which only its conversations are. Each group adds a pack
  *   to itself.
@@ -42,6 +45,8 @@ import type { AddSourceAnswer, SettingsSkill, SettingsSkillDevice, SettingsSkill
 const SKILL_LIST_CAP = 6
 
 const props = defineProps<{
+  /** Whether conversations also use the skills of the device they run on. */
+  deviceSkills: boolean
   /** Global's sources, which every workspace's conversations are offered. */
   global: SettingsSkillSource[]
   /** The tab's workspace, with its sources; none while the tab has no workspace. */
@@ -66,6 +71,8 @@ const props = defineProps<{
   onSwitchSource?: Action<[source: string, enabled: boolean]>
   /** Has a device fetch a source, or the server for null; it fetches it again then. */
   onSetFetcher?: Action<[source: string, fetcher: string | null]>
+  /** Turns device skills on or off; the switch works until it settles. */
+  onSetDeviceSkills?: Action<[enabled: boolean]>
 }>()
 
 const addOpen = ref(false)
@@ -231,6 +238,17 @@ async function confirmRemove(): Promise<void> {
     :title="t('title')"
     :description="t('description')"
   >
+    <SettingsGroup>
+      <SettingsRow :label="t('deviceSkills.label')" :description="t('deviceSkills.description')">
+        <Switch
+          :model-value="deviceSkills"
+          size="sm"
+          :operation="operation('set_device_skills', 'device_skills')"
+          :aria-label="t('deviceSkills.label')"
+          @update:model-value="(on) => onSetDeviceSkills?.(on)"
+        />
+      </SettingsRow>
+    </SettingsGroup>
     <SettingsGroup
       v-for="group in groups"
       :key="group.key"

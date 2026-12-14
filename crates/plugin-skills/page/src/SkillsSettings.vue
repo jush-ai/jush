@@ -13,6 +13,7 @@ import {
   type SetEnabled,
   type SetSourceEnabled,
   type SetFetcher,
+  type SetDeviceSkills,
   type Failure,
   type SourceCall,
   type Skipped,
@@ -116,7 +117,11 @@ const openIds = ref<string[]>([...(props.open ?? [])])
  * Calls `method`, which answers nothing; a refusal says why in a toast. Its
  * control's operation (`page.operation`) runs until the call is answered.
  */
-function change(method: string, params: SourceCall | SetEnabled | SetSourceEnabled | SetFetcher, couldNot: HeadlineText): Promise<void> {
+function change(
+  method: string,
+  params: SourceCall | SetEnabled | SetSourceEnabled | SetFetcher | SetDeviceSkills,
+  couldNot: HeadlineText,
+): Promise<void> {
   return plugin.call(method, params, z.null()).then(
     () => {},
     (error: unknown) => page.errors.report(couldNot, error),
@@ -190,6 +195,7 @@ async function add(draft: SettingsSkillDraft, workspace: string | null): Promise
 <template>
   <SettingsSkills
     v-model:open="openIds"
+    :device-skills="state?.deviceSkills ?? false"
     :global="global"
     :workspace="workspace"
     :devices="devices"
@@ -201,5 +207,6 @@ async function add(draft: SettingsSkillDraft, workspace: string | null): Promise
     @switch="(source, skill, enabled) => change('set_enabled', { source, skill, enabled }, t('failures.switchSkill'))"
     @switch-source="(source, enabled) => change('set_source_enabled', { source, enabled }, t('failures.switchSkills'))"
     @set-fetcher="(source, fetcher) => change('set_fetcher', fetcher ? { source, fetcher } : { source }, t('failures.setFetcher'))"
+    @set-device-skills="(enabled) => change('set_device_skills', { enabled }, t('failures.setDeviceSkills'))"
   />
 </template>

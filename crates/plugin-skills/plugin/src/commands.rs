@@ -18,10 +18,10 @@ use crate::origin::Origin;
 use crate::sources::{self, Source, SourceState};
 use crate::{Fetched, State};
 
-const SUMMARY: &str = "The user's skills: list, add, update, remove, enable, disable. A source is Global, whose skills every conversation receives, or a workspace's, whose skills that workspace's conversations receive; these commands see Global's and this conversation's workspace's. Jush sees only the skills these commands install; one another tool installs reaches no other device and no other conversation. Name a source by its repository, owner/repo for GitHub or an https URL; any spelling of one repository names the same source.";
+const SUMMARY: &str = "The user's skills: list, add, update, remove, enable, disable. A source is Global, whose skills every conversation receives, or a workspace's, whose skills that workspace's conversations receive; these commands see Global's and this conversation's workspace's. A skill another tool installs reaches no other device, and this conversation only from ~/.agents/skills of its device while the user has device skills on in Settings › Skills. Name a source by its repository, owner/repo for GitHub or an https URL; any spelling of one repository names the same source.";
 
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "The user's skills: list, add, update, remove, enable, disable; a skill is installed only this way.";
+const ENTRY: &str = "The user's skills: list, add, update, remove, enable, disable; a skill another tool installs reaches no other device.";
 
 const REFUSED_OUTPUT: &str =
     "writes the reason to stderr and exits non-zero, having changed nothing the reason does not name";

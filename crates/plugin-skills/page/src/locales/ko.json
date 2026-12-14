@@ -7,6 +7,10 @@
     "globalDescription": "모든 워크스페이스에서 사용할 수 있습니다.",
     "workspaceDescription": "이 워크스페이스에서만 사용할 수 있습니다."
   },
+  "deviceSkills": {
+    "label": "기기의 스킬 사용",
+    "description": "대화가 실행 중인 기기의 ~/.agents/skills에 있는 스킬도 사용합니다."
+  },
   "sources": {
     "add": "소스 추가…",
     "none": "소스 없음",
@@ -57,7 +61,8 @@
     "remove": "소스를 제거할 수 없습니다",
     "switchSkill": "스킬을 켜거나 끌 수 없습니다",
     "switchSkills": "스킬을 켜거나 끌 수 없습니다",
-    "setFetcher": "가져오기 방법을 변경할 수 없음"
+    "setFetcher": "가져오기 방법을 변경할 수 없음",
+    "setDeviceSkills": "기기 스킬을 변경할 수 없음"
   },
   "problems": {
     "fetch": {
