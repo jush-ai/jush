@@ -2,12 +2,14 @@ import { dragCloses, dragVelocity } from './drag-close'
 
 /**
  * A finger dragging a side pane sideways on a phone, the one owner of how such a
- * drag goes: the sidebar's drawer swiped closed, or drawn in from the screen's left
- * edge (SidebarLayout).
+ * drag goes: the sidebar swiped closed, or drawn in by a swipe right on the main
+ * pane (SidebarLayout).
  *
  * The finger's first clear move decides what the touch is. One mostly the drag's
  * way takes the pane, which then follows the finger from where it first touched.
- * Any other leaves the touch to scroll what is under it.
+ * Any other leaves the touch to scroll what is under it, as does one the browser
+ * has started to scroll, whose moves it can no longer cancel, and one the drag's
+ * owner does not allow then (`allows`).
  *
  * At the lift the pane settles by the sheets' and drawers' rule (`dragCloses`):
  *
@@ -46,6 +48,12 @@ export interface FingerDragOptions {
   follow(moved: number): void
   /** The finger let go of a pane it held: it goes on its way (true) or springs back (false). */
   settle(goes: boolean): void
+  /**
+   * Whether the drag may take the pane now, asked at the finger's first clear
+   * move: what the touch has opened or selected while it was held, such as a
+   * long press's menu, keeps it.
+   */
+  allows?(): boolean
 }
 
 /** A finger that moves this far settles whether it drags the pane or scrolls what is under it. */
@@ -66,6 +74,51 @@ function firstFingerDown(event: TouchEvent): void {
     if (drag.holding())
       drag.cancel()
   }
+}
+
+/** Whether a drag holds its pane now: the touch under way is a drag, not an action on what it touched. */
+export function fingerDragHolding(): boolean {
+  for (const drag of drags) {
+    if (drag.holding())
+      return true
+  }
+  return false
+}
+
+/** Sub-pixel layout leaves a box a fraction of a px wider than it shows, or a scroller that far from its end: no room to scroll. */
+const SCROLL_EPSILON_PX = 1
+
+/** What the browser's caret and selection take a finger's move in, while it has the focus. */
+const EDITABLE = 'input, textarea, [contenteditable]:not([contenteditable=false])'
+
+/**
+ * Whether `target`, or a box around it inside `within`, takes a move of the
+ * finger along `way` (right 1, left -1) itself, which a drag of the box
+ * `within` then leaves to it:
+ *
+ * - A box whose `touch-action` keeps sideways moves for itself, such as a
+ *   picture that swipes (`touch-none`): every other box pans (`base.css`).
+ * - A box that scrolls sideways and has room to scroll the finger's way. A
+ *   finger moving right scrolls toward the start, so one at its start scrolls
+ *   nothing and leaves the move.
+ * - A text field being edited, where the finger moves the caret.
+ */
+export function takesMove(target: Element, way: 1 | -1, within: Element): boolean {
+  const active = document.activeElement
+  if (active?.matches(EDITABLE) && active.contains(target))
+    return true
+  for (let box: Element | null = target; box && box !== within; box = box.parentElement) {
+    const style = getComputedStyle(box)
+    const action = style.touchAction
+    if (action !== 'auto' && action !== 'manipulation' && !/pan-x|pan-left|pan-right/.test(action))
+      return true
+    if (box.scrollWidth - box.clientWidth > SCROLL_EPSILON_PX && /auto|scroll/.test(style.overflowX)) {
+      const room = way === 1 ? box.scrollLeft : box.scrollWidth - box.clientWidth - box.scrollLeft
+      if (room > SCROLL_EPSILON_PX)
+        return true
+    }
+  }
+  return false
 }
 
 /** Keeps the pane's drag; `dispose` releases the listeners of a touch still under way. */
@@ -104,8 +157,9 @@ export function createFingerDrag(options: FingerDragOptions): FingerDrag & { dis
     if (!touch.holding) {
       if (Math.hypot(dx, dy) < SLOP_PX)
         return
-      // A move mostly the drag's way takes the pane; any other scrolls what is under the finger.
-      if (!(along > 0 && Math.abs(dx) > Math.abs(dy))) {
+      // A move mostly the drag's way takes the pane; any other scrolls what is under the finger,
+      // as does one the browser already scrolls with.
+      if (!(along > 0 && Math.abs(dx) > Math.abs(dy)) || !event.cancelable || options.allows?.() === false) {
         touch = null
         release()
         return
