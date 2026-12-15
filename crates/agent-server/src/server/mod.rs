@@ -564,6 +564,13 @@ impl<H: DeviceResolver> AgentServer<H> {
         tree.may_move(agent).map(drop)
     }
 
+    /// The agent of `root`'s open tree that [`Self::wake`] would deliver a
+    /// message for `agent` to now (`Tree::wake_recipient`).
+    pub async fn wake_recipient(&self, root: &NodeId, agent: &NodeId) -> Result<NodeId, String> {
+        let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
+        tree.wake_recipient(agent).await
+    }
+
     /// Gives `wake` to the agent `agent` of the conversation `root`'s open
     /// tree, which goes on when it ended by itself, or to the nearest live
     /// agent above it (`Tree::wake`). Answers the agent that took it once

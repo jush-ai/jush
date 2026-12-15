@@ -33,10 +33,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use jush_backend_database::StorageError;
 use jush_backend_database::schedules::{NewCall, PendingCall, RunCause};
+use jush_backend_database::tree;
+use jush_backend_device_access::access::ConversationDevice;
+use jush_backend_device_access::root_of;
+use jush_command_protocol::CommandCaller;
 use jush_device_interface::{FileContents, Device, WhenExists, WriteOptions};
-use jush_shared_types::{ScheduleId, ScheduleRunId, Timestamp};
+use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp};
 use jush_web_api_protocol::schedules::{RunState, Trigger};
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -283,49 +287,79 @@ impl Shard {
         }
     }
 
-    /// Writes each call's body to the conversation's scratch directory on
-    /// its device, never the project (`crates/runner-jobs/src/scratch.rs`), and
+    /// Writes each call's body to `recipient`'s scratch directory on its
+    /// device, never the project (`crates/runner-jobs/src/scratch.rs`), and
     /// answers each file's path, none for an empty body.
     pub(crate) async fn write_bodies(
         &self,
         conversation: &ConversationId,
+        recipient: &NodeId,
         run: &ScheduleRunId,
         calls: &[Call],
     ) -> Result<Vec<Option<String>>, String> {
+        if calls.iter().all(|call| call.body.is_empty()) {
+            return Ok(vec![None; calls.len()]);
+        }
+        let record = if *recipient == root_of(conversation) {
+            None
+        } else {
+            let node = recipient.clone();
+            self.services()
+                .conversations
+                .read(conversation, move |connection| tree::node_record(connection, &node))
+                .await
+                .map_err(|error| error.to_string())?
+                .flatten()
+        };
+        let device = record
+            .as_ref()
+            .and_then(|record| record.placement.as_ref())
+            .and_then(|placement| placement.device.as_deref())
+            .and_then(|device| DeviceId::try_from(device.to_owned()).ok());
+        let folder = record
+            .as_ref()
+            .and_then(|record| CommandCaller::agent(record.number).scratch_folder());
         let cancel = CancellationToken::new();
-        self.device_shard()
-            .with_device(conversation, None, &cancel, async |device| {
-                let identity = device.device.identity();
-                if identity.scratch_root.is_empty() {
-                    return Err("the device has not named its scratch directory".to_owned());
+        let write = async |admitted: &ConversationDevice| {
+            let identity = admitted.device.identity();
+            if identity.scratch_root.is_empty() {
+                return Err("the device has not named its scratch directory".to_owned());
+            }
+            let mut scratch = identity
+                .paths
+                .join(&identity.scratch_root, &jush_command_protocol::scratch_name(conversation.as_str()));
+            if let Some(folder) = &folder {
+                scratch = identity.paths.join(&scratch, folder);
+            }
+            let mut written = Vec::with_capacity(calls.len());
+            let short: String = run.as_str().chars().take(8).collect();
+            for (index, call) in calls.iter().enumerate() {
+                if call.body.is_empty() {
+                    written.push(None);
+                    continue;
                 }
-                let scratch = identity.paths.join(&identity.scratch_root, &jush_command_protocol::scratch_name(conversation.as_str()));
-                let mut written = Vec::with_capacity(calls.len());
-                let short: String = run.as_str().chars().take(8).collect();
-                for (index, call) in calls.iter().enumerate() {
-                    if call.body.is_empty() {
-                        written.push(None);
-                        continue;
-                    }
-                    let json = call.headers.iter().any(|(name, value)| {
-                        name == "content-type" && value.to_ascii_lowercase().contains("json")
-                    });
-                    let file = format!("schedule-{short}-call-{}.{}", index + 1, if json { "json" } else { "txt" });
-                    let path = identity.paths.join(&scratch, &file);
-                    let name = device
-                        .device
-                        .fs()
-                        .write_file(&path, FileContents::Bytes(call.body.clone()), WriteOptions {
-                            exists: WhenExists::Rename,
-                        })
-                        .await
-                        .map_err(|error| error.message)?;
-                    written.push(Some(identity.paths.join(&scratch, &name)));
-                }
-                Ok(written)
-            })
-            .await
-            .map_err(|error| error.to_string())?
+                let json = call.headers.iter().any(|(name, value)| {
+                    name == "content-type" && value.to_ascii_lowercase().contains("json")
+                });
+                let file = format!("schedule-{short}-call-{}.{}", index + 1, if json { "json" } else { "txt" });
+                let path = identity.paths.join(&scratch, &file);
+                let name = admitted
+                    .device
+                    .fs()
+                    .write_file(&path, FileContents::Bytes(call.body.clone()), WriteOptions {
+                        exists: WhenExists::Rename,
+                    })
+                    .await
+                    .map_err(|error| error.message)?;
+                written.push(Some(identity.paths.join(&scratch, &name)));
+            }
+            Ok(written)
+        };
+        let written = match &device {
+            Some(device) => self.device_shard().with_agent_device(conversation, device, &cancel, write).await,
+            None => self.device_shard().with_device(conversation, None, &cancel, write).await,
+        };
+        written.map_err(|error| error.to_string())?
     }
 }
 
