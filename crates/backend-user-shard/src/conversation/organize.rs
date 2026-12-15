@@ -26,6 +26,7 @@ use jush_shared_types::WorkflowChoice;
 use jush_web_api_protocol::conversations::{ConversationPatch, ConversationStatus, ConversationTarget, FieldResult};
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_backend_device_access::root_of;
+use jush_agent_server::Wake;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{self, Cell, Table};
 use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, NodeId, Sender as AgentSender, SenderConversation, Timestamp};
@@ -269,14 +270,15 @@ struct Sender {
 }
 
 impl Shard {
-    /// Admits the message `message` builds for its recipient into the agent
-    /// `node` of the conversation, or into its nearest live ancestor when
-    /// that agent is closed: an agent's message to another conversation, and
-    /// the notice of its end (`wakes.rs`).
+    /// Wakes the agent `node` of the conversation with the message `message`
+    /// builds for the agent that takes it (`AgentServer::wake`): an agent's
+    /// message to another conversation, and the notice of its end
+    /// (`wakes.rs`).
     ///
     /// Opens the conversation's tree, as an open does, when the tree is
-    /// closed. Answers the recipient once the message is in its checkpoint.
-    pub(crate) async fn admit_agent_message(
+    /// closed. Answers the agent that took it once the message is in its
+    /// checkpoint.
+    pub(crate) async fn wake_agent(
         &self,
         conversation: &ConversationId,
         node: &NodeId,
@@ -293,7 +295,7 @@ impl Shard {
             self.restore_tree(conversation).await?;
         }
         self.settle_failure_hold(conversation).await;
-        self.agent().admit_from_user(&root, node, message).await
+        self.agent().wake(&root, node, Wake::Notice(message)).await
     }
 }
 
@@ -316,7 +318,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, content: &
         event: AgentMessageEvent::Message {},
         origin: sender.origin.clone(),
     };
-    shard.admit_agent_message(to, &root_of(to), &message).await?;
+    shard.wake_agent(to, &root_of(to), &message).await?;
     if sender.agent.conversation.as_ref().is_some_and(|conversation| conversation.wakes) {
         let wake = PendingWake {
             recipient: to.clone(),

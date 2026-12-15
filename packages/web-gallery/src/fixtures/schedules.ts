@@ -17,9 +17,9 @@ function nextWeekday(weekday: number, hour: number): string {
 
 /**
  * The schedules of a conversation, as its Schedules window lists them: a
- * weekly report, a change watch, one that runs when another conversation
- * finishes, a once schedule, a paused one, and one whose last wake failed
- * because its device was offline.
+ * weekly report, a change watch a subagent made, which wakes it, one that
+ * runs when another conversation finishes, a once schedule, a paused one, and
+ * one whose last wake failed because its device was offline.
  */
 export function gallerySchedules(): ConversationSchedule[] {
   const weekly = nextWeekday(1, 10)
@@ -40,6 +40,7 @@ export function gallerySchedules(): ConversationSchedule[] {
       paused: false,
       nextAt: weekly,
       lastRun: { at: ago(5 * DAY), state: 'done', note: null },
+      agent: null,
     },
     {
       id: 'sc-ci',
@@ -49,6 +50,7 @@ export function gallerySchedules(): ConversationSchedule[] {
       paused: false,
       nextAt: null,
       lastRun: { at: ago(3 * MINUTE), state: 'notified', note: null },
+      agent: { number: 3, description: 'Fix the checkout build' },
     },
     {
       id: 'sc-login',
@@ -59,6 +61,7 @@ export function gallerySchedules(): ConversationSchedule[] {
       paused: false,
       nextAt: null,
       lastRun: { at: ago(42 * MINUTE), state: 'done', note: null },
+      agent: null,
     },
     {
       id: 'sc-remind',
@@ -68,6 +71,7 @@ export function gallerySchedules(): ConversationSchedule[] {
       paused: false,
       nextAt: reminder,
       lastRun: null,
+      agent: null,
     },
     {
       id: 'sc-cleanup',
@@ -77,6 +81,7 @@ export function gallerySchedules(): ConversationSchedule[] {
       paused: true,
       nextAt: null,
       lastRun: { at: ago(2 * DAY), state: 'done', note: null },
+      agent: null,
     },
     {
       id: 'sc-sync',
@@ -86,6 +91,7 @@ export function gallerySchedules(): ConversationSchedule[] {
       paused: false,
       nextAt: ahead(12 * MINUTE),
       lastRun: { at: ago(18 * MINUTE), state: 'failed', note: { kind: 'offline', device: 'Mac mini' } },
+      agent: null,
     },
   ]
 }

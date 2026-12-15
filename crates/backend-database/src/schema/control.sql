@@ -438,8 +438,9 @@ CREATE INDEX user_credentials_by_expiry ON user_credentials (keep_until) WHERE k
 -- secret, sealed with the schedule as the additional data; and a change
 -- watch's last output, its standard output's last 16 KB, the SHA-256 of the
 -- whole of it, which a check compares, and its exit status, with when its
--- command last ran, all null before its first. A schedule wakes its
--- conversation only and goes with it.
+-- command last ran, all null before its first; and the node of the agent
+-- that created it, which it wakes, null for the main agent. A schedule wakes
+-- an agent of its conversation only and goes with it.
 CREATE TABLE schedules (
   id               TEXT PRIMARY KEY,
   conversation_id  TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
@@ -457,14 +458,16 @@ CREATE TABLE schedules (
   watch_exit       INTEGER,
   watch_checked_at INTEGER,
   created_at       INTEGER NOT NULL,
-  updated_at       INTEGER NOT NULL
+  updated_at       INTEGER NOT NULL,
+  agent_id         TEXT
 ) STRICT;
 CREATE INDEX schedules_by_conversation ON schedules (conversation_id, created_at);
 -- Each schedule's runs: what fired it, when, its state with a note as JSON,
 -- schedule run note format 1, the `RunNote` of the web contract, the start
 -- of its agent's last answer, the turn its message started, whether its
--- agent notified, which makes it end Notified, and the repeat's task that
--- started it, null for a single trigger's.
+-- agent notified, which makes it end Notified, the repeat's task that
+-- started it, null for a single trigger's, and the node of the agent its
+-- message reached, null for the main agent.
 CREATE TABLE schedule_runs (
   id          TEXT PRIMARY KEY,
   schedule_id TEXT NOT NULL REFERENCES schedules (id) ON DELETE CASCADE,
@@ -475,7 +478,8 @@ CREATE TABLE schedule_runs (
   line        TEXT,
   turn_id     TEXT,
   notified    INTEGER NOT NULL CHECK (notified IN (0, 1)),
-  task_id     TEXT
+  task_id     TEXT,
+  agent_id    TEXT
 ) STRICT;
 CREATE INDEX schedule_runs_by_schedule ON schedule_runs (schedule_id, at);
 -- The wakes a message to another conversation asked for (`jush conversation

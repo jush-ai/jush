@@ -210,6 +210,13 @@ impl<H: DeviceResolver> Child<H> {
     pub(super) fn stop_supervision(&self) {
         self.supervision.borrow_mut().take();
     }
+
+    /// Resolves once the child has closed.
+    pub(super) async fn wait_closed(&self) {
+        let mut closed = self.closed.subscribe();
+        // The sender lives in the child this call holds.
+        let _ = closed.wait_for(|closed| *closed).await;
+    }
 }
 
 /// What a start does.
@@ -223,14 +230,25 @@ pub(crate) enum StartInput {
         /// caller's own.
         cwd: Option<String>,
     },
-    /// `jush agent send` to a child that has ended; `profile_name` moves the
-    /// child to another profile for this round on, none keeps the one it
-    /// runs on.
+    /// `jush agent send` to a child that has ended, or a wake for it
+    /// (`wakes.rs`); `profile_name` moves the child to another profile for
+    /// this round on, none keeps the one it runs on.
     Reopen {
         id: NodeId,
-        message: String,
+        first: FirstInput,
         profile_name: Option<String>,
     },
+}
+
+/// What a child that goes on takes first in its new round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FirstInput {
+    /// A message, as its parent's `jush agent send` or a schedule's run
+    /// queues one.
+    Queued(QueuedMessage),
+    /// An agent message: the notice that a message's work in another
+    /// conversation ended, or a message from there.
+    Notice(AgentMessage),
 }
 
 /// Why a start did not start its child.
@@ -533,9 +551,9 @@ impl<H: DeviceResolver> Tree<H> {
                 } => Ok(tree.spawn(&owner, prompt, profile_name, description, cwd).await?),
                 StartInput::Reopen {
                     id,
-                    message,
+                    first,
                     profile_name,
-                } => tree.reopen(&owner, id, message, profile_name).await,
+                } => tree.reopen(&owner, id, first, profile_name).await,
             }
         }
         .in_current_span());
@@ -609,7 +627,7 @@ impl<H: DeviceResolver> Tree<H> {
             model: child.model,
             first_message: Some(self.text_message(prompt)),
         };
-        self.start_child(&server, owner, origin, runtime, None, Some(slot), epoch)
+        self.start_child(&server, owner, origin, runtime, None, Some(slot), epoch, None)
             .await?;
         Ok(number)
     }
@@ -681,7 +699,8 @@ impl<H: DeviceResolver> Tree<H> {
     }
 
     /// Reopens an archived child of `owner` in one commit, a new round with
-    /// the message queued, and restores it from its preserved transcript.
+    /// `first` queued, or taken as it starts, before anything can close it,
+    /// for an agent message, and restores it from its preserved transcript.
     /// Answers its number.
     ///
     /// With `profile_name` the child moves to that profile; without, it goes
@@ -699,7 +718,7 @@ impl<H: DeviceResolver> Tree<H> {
         self: &Rc<Self>,
         owner: &Rc<Node<H>>,
         id: NodeId,
-        message: String,
+        first: FirstInput,
         profile_name: Option<String>,
     ) -> Result<u64, StartError> {
         let stored = self
@@ -803,19 +822,17 @@ impl<H: DeviceResolver> Tree<H> {
         };
         let round = record.round + 1;
         let started_at = self.clock.now();
+        let (queued, notice) = match first {
+            FirstInput::Queued(message) => (Some(message), None),
+            FirstInput::Notice(notice) => (None, Some(notice)),
+        };
         self.store
-            .reopen_node(
-                &id,
-                round,
-                started_at,
-                Some(self.text_message(message)),
-                reprofile,
-            )
+            .reopen_node(&id, round, started_at, queued, reprofile)
             .await
             .map_err(|error| error.to_string())?;
         // The reopen queued the message in its checkpoint.
         let reopened = self.stored(&id).await?;
-        self.start_child(&server, owner, reopened, runtime, switch, Some(slot), epoch)
+        self.start_child(&server, owner, reopened, runtime, switch, Some(slot), epoch, notice)
             .await?;
         Ok(number)
     }
@@ -872,6 +889,7 @@ impl<H: DeviceResolver> Tree<H> {
         switch: Option<ModelSwitch>,
         slot: Option<LiveSlot<H>>,
         epoch: u64,
+        notice: Option<AgentMessage>,
     ) -> Result<NodeId, String> {
         let deps = &server.deps;
         // A round runs on the record's model, which the switch lands at its
@@ -939,6 +957,14 @@ impl<H: DeviceResolver> Tree<H> {
         // across them would wait behind a reservation that waits for it.
         drop(activity);
         self.restore_children(&child.node).await;
+        // Taken before its supervision starts, so the child is not quiescent
+        // and closes only once it has read it.
+        if let Some(notice) = notice {
+            let notice = AgentMessage { recipient_id: id.clone(), ..notice };
+            if let Err(error) = child.node.session().accept_agent_message(notice).await {
+                self.report(format!("subagent {id} did not take the message it went on with: {error}"));
+            }
+        }
         self.supervise(&child);
         self.follow_after_start(&id, epoch).await;
         Ok(id)
@@ -1117,11 +1143,16 @@ impl<H: DeviceResolver> Tree<H> {
                 let id = node.id().clone();
                 let paths = self.paths.clone();
                 let running = Cell::new(node.session().phase() != SessionPhase::Idle);
+                let root = self.root.id().clone();
+                let phase_changed = self.server.upgrade().map(|server| server.deps.subagent_phase_changed.clone());
                 // A step's frames go to each page as one change.
                 move |step: &[SessionEvent]| agents.step(|| for event in step {
                     cut_path(&paths, event);
                     note_agent(&agents, &id, event);
                     note_running(&sink, &id, &running, event);
+                    if let (SessionEvent::PhaseChanged { .. }, Some(phase_changed)) = (event, &phase_changed) {
+                        phase_changed(&root);
+                    }
                     match event {
                         SessionEvent::TranscriptChanged { patches, version } => {
                             if let Some(child) = child.upgrade() {
@@ -1250,7 +1281,7 @@ impl<H: DeviceResolver> Tree<H> {
                         continue;
                     }
                 };
-                if let Err(error) = self.start_child(&server, owner, origin, runtime, switch, None, epoch).await {
+                if let Err(error) = self.start_child(&server, owner, origin, runtime, switch, None, epoch, None).await {
                     self.close_unrebuilt(owner, record, error).await;
                     continue;
                 }
@@ -1614,6 +1645,9 @@ impl<H: DeviceResolver> Tree<H> {
         }
         self.leaving.borrow_mut().remove(&record.id);
         child.closed.send_replace(true);
+        if let Some(server) = self.server.upgrade() {
+            (server.deps.subagent_phase_changed)(self.root.id());
+        }
     }
 
     /// Keeps the shells of the closed or closing child `record` while a
@@ -1837,7 +1871,7 @@ impl<H: DeviceResolver> Tree<H> {
             }
             let input = StartInput::Reopen {
                 id: id.clone(),
-                message: content.clone(),
+                first: FirstInput::Queued(self.text_message(content.clone())),
                 profile_name: profile_name.clone(),
             };
             match self.start(caller, input).await {

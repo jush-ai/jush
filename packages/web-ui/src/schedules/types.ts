@@ -16,6 +16,15 @@ export interface ConversationSchedule {
   nextAt: string | null
   /** The last wake, ISO 8601 `at`; none before it woke the conversation. */
   lastRun: LastRun | null
+  /** The subagent it wakes, the one that created it; none for the main agent. */
+  agent: ScheduleAgent | null
+}
+
+/** The subagent a schedule wakes, as the Agents window names it. */
+export interface ScheduleAgent {
+  number: number
+  /** What it was spawned to do; empty for one spawned without a description. */
+  description: string
 }
 
 /**

@@ -11,9 +11,10 @@
 //!
 //! ```text
 //!   admit ─► keep ─► check ──┐
-//!                            ├─► settle: notice kept ─► admit to the
-//!   rest after the message ──┘   sender, or the nearest agent above
-//!                                it ─► forget
+//!                            ├─► settle: notice kept ─► wake the agent
+//!   rest after the message ──┘   that sent it, which goes on when it
+//!                                has ended (`AgentServer::wake`)
+//!                                ─► forget
 //! ```
 //!
 //! The notice is kept before it goes, its id naming the end and the agent it
@@ -196,7 +197,7 @@ impl Shard {
         let waiting = sender.is_some_and(|record| record.owner == *self.user() && !record.archived());
         if waiting {
             let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
-            if let Err(error) = self.admit_agent_message(&wake.sender, &wake.sender_node, &message).await {
+            if let Err(error) = self.wake_agent(&wake.sender, &wake.sender_node, &message).await {
                 // The notice stays; the next try delivers it.
                 tracing::warn!(event = "wake.undelivered", conversation = %wake.recipient, to_conversation = %wake.sender, %error, "a wake's notice was not delivered");
                 return;

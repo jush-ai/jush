@@ -22,7 +22,7 @@ use std::{
 };
 
 use jush_agent_session::{
-    AgentMessageError, Continuation, ForkError, ForkSeed, IdleCompactionDue, ModelSwitch, SessionConfig, fork_seed,
+    Continuation, ForkError, ForkSeed, IdleCompactionDue, ModelSwitch, SessionConfig, fork_seed,
 };
 use jush_agent_store::media::HeldMedia;
 use jush_agent_store::{AgentTreeStore, NodeRecord, Placement, SideOf, StoreError};
@@ -36,13 +36,13 @@ use jush_agent_transcript::{ForkEnd, IdSource};
 use jush_provider_common::{Ahead, ProviderRuntime};
 use jush_device_interface::{CommandSet, RegisterError};
 use jush_shared_gates::KeyedSerialGate;
-use jush_shared_types::{AgentMessage, BlockId, Clock, ModelSelection, NodeId, SessionPhase, UserContentBlock};
+use jush_shared_types::{BlockId, Clock, ModelSelection, NodeId, SessionPhase, UserContentBlock};
 use futures_util::future::{LocalBoxFuture, join_all};
 use tokio_util::task::TaskTracker;
 
 pub use connection::{Connection, Follows, FrameRx, Outgoing};
 pub use content::{ContentError, ContentResolver, FileReference, ResolvedFiles, resolve_content};
-pub use tree::{AskError, KeptAgents, SideCard, Tree, side_instruction};
+pub use tree::{AskError, KeptAgents, SideCard, Tree, Wake, side_instruction};
 
 use tree::{OpenError, Reach};
 
@@ -207,6 +207,10 @@ pub struct ServerDeps<H: DeviceResolver> {
     /// root's phase changed, or that was disposed: a product that shows each
     /// conversation's status reads it again.
     pub status_changed: Rc<dyn Fn(&NodeId)>,
+    /// Told the root of a live tree one of whose subagents started or ended
+    /// a turn, or closed: a product that waits for a subagent's turn, such
+    /// as a schedule's run, reads it again.
+    pub subagent_phase_changed: Rc<dyn Fn(&NodeId)>,
     /// Told when the root of a live tree compacts while idle changed
     /// (`SessionEvent::IdleCompactionDue`): the product keeps the time, starts
     /// the pass at it and reopens the tree for it.
@@ -538,51 +542,14 @@ impl<H: DeviceResolver> AgentServer<H> {
         }
     }
 
-    /// Admits a message from the user into the agent `asking` of the
-    /// conversation `root`'s open tree.
-    ///
-    /// When that agent is closed or closing, the message goes into its nearest
-    /// live ancestor, the root at last. `message` builds the message for the
-    /// recipient it is given. Answers the recipient once its session accepted
-    /// the message durably; an error when no tree is open or the recipient
-    /// refused it.
-    pub async fn admit_from_user(
-        &self,
-        root: &NodeId,
-        asking: &NodeId,
-        message: impl Fn(&NodeId) -> AgentMessage,
-    ) -> Result<NodeId, String> {
+    /// Gives `wake` to the agent `agent` of the conversation `root`'s open
+    /// tree, which goes on when it ended by itself, or to the nearest live
+    /// agent above it (`Tree::wake`). Answers the agent that took it once
+    /// its session holds it durably; an error when no tree is open or that
+    /// agent refused it.
+    pub async fn wake(&self, root: &NodeId, agent: &NodeId, wake: Wake<'_>) -> Result<NodeId, String> {
         let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
-        let mut current = asking.clone();
-        loop {
-            // A message reaches a child on its setup as it is now, taken
-            // before the check that it is live, so nothing comes between
-            // that check and the message's admission.
-            if &current != root && tree.live_agent(&current).is_some() {
-                tree.follow_from(&current, Reach::Changed).await;
-            }
-            if let Some(node) = tree.live_agent(&current) {
-                match node.session().accept_agent_message(message(&current)).await {
-                    Ok(()) => return Ok(current),
-                    // It closed meanwhile: its ancestor owns its work.
-                    Err(AgentMessageError::Closed) => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-            if &current == root {
-                return Err("the conversation's root is closing".into());
-            }
-            let record = tree
-                .store()
-                .node(&current)
-                .await
-                .map_err(|error| error.to_string())?;
-            current = match record.and_then(|record| record.parent) {
-                Some(parent) => parent,
-                // A node the tree no longer knows: the root owns its work.
-                None => root.clone(),
-            };
-        }
+        tree.wake(agent, wake).await
     }
 
     /// The live node `node` of the conversation `root`: where the backend's
