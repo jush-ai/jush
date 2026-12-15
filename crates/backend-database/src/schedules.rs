@@ -2,12 +2,12 @@
 //!
 //! The module stores each schedule's parts as the web contract carries them,
 //! its URL secret sealed by the caller, a change watch's last output, and every
-//! run. A schedule belongs to one conversation, whose owner is the schedule's:
-//! the schedule is deleted with the conversation. The backend's scheduler reads
-//! what it needs of these when it starts and when one changes; nothing here
-//! polls.
+//! run. A schedule belongs to one conversation, whose owner is the schedule's,
+//! and wakes the agent of it that created it: the schedule is deleted with the
+//! conversation. The backend's scheduler reads what it needs of these when it
+//! starts and when one changes; nothing here polls.
 
-use jush_shared_types::{ScheduleId, ScheduleRunId, Timestamp, TurnId};
+use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 use jush_web_api_protocol::schedules::{IfBusy, RunNote, RunState, Trigger};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -23,16 +23,19 @@ const CALLS: &str = "schedule_calls";
 const COLUMNS: &str = "id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy, prompt,
      paused, since, secret IS NOT NULL AS has_secret,
      (SELECT archived_at IS NOT NULL FROM conversations WHERE id = schedules.conversation_id) AS conversation_archived,
-     watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at";
+     watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id";
 
-const RUN_COLUMNS: &str = "id, schedule_id, cause, at, state, note, line, turn_id, notified, task_id";
+const RUN_COLUMNS: &str = "id, schedule_id, cause, at, state, note, line, turn_id, notified, task_id, agent_id";
 
 /// A schedule as it is stored, without its secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredSchedule {
     pub id: ScheduleId,
-    /// The conversation it wakes, and nothing else.
+    /// The conversation whose agent it wakes, and nothing else.
     pub conversation: ConversationId,
+    /// The agent of the conversation that created it, which it wakes; none
+    /// for the main agent, whose node the conversation's id names.
+    pub agent: Option<NodeId>,
     pub name: String,
     pub trigger: Trigger,
     pub time_zone: String,
@@ -155,6 +158,10 @@ pub struct StoredRun {
     pub line: Option<String>,
     /// The turn its message started; none for a run skipped before it.
     pub turn: Option<TurnId>,
+    /// The agent its message reached: the schedule's, or the nearest live
+    /// one above it when that one could not take it; none for the main
+    /// agent.
+    pub agent: Option<NodeId>,
     /// Its agent ran `jush notify send` while it worked: it ends Notified.
     pub notified: bool,
 }
@@ -232,9 +239,11 @@ fn schedule_row(row: &Row<'_>) -> Result<StoredSchedule, StorageError> {
         }
     };
     let limit: Option<i64> = row.get("max_runs_per_day")?;
+    let agent: Option<String> = row.get("agent_id")?;
     Ok(StoredSchedule {
         id: decode(TABLE, "id", ScheduleId::try_from(row.get::<_, String>("id")?))?,
         conversation: decode(TABLE, "conversation_id", ConversationId::try_from(row.get::<_, String>("conversation_id")?))?,
+        agent: agent.map(|id| decode(TABLE, "agent_id", NodeId::try_from(id))).transpose()?,
         name: row.get("name")?,
         trigger: json(TABLE, "trigger", &row.get::<_, String>("trigger")?)?,
         time_zone: row.get("time_zone")?,
@@ -256,6 +265,7 @@ fn schedule_row(row: &Row<'_>) -> Result<StoredSchedule, StorageError> {
 fn run_row(row: &Row<'_>) -> Result<StoredRun, StorageError> {
     let note: Option<String> = row.get("note")?;
     let turn: Option<String> = row.get("turn_id")?;
+    let agent: Option<String> = row.get("agent_id")?;
     Ok(StoredRun {
         id: decode(RUNS, "id", ScheduleRunId::try_from(row.get::<_, String>("id")?))?,
         schedule: decode(RUNS, "schedule_id", ScheduleId::try_from(row.get::<_, String>("schedule_id")?))?,
@@ -268,6 +278,7 @@ fn run_row(row: &Row<'_>) -> Result<StoredRun, StorageError> {
             .transpose()?,
         line: row.get("line")?,
         turn: turn.map(|id| decode(RUNS, "turn_id", TurnId::try_from(id))).transpose()?,
+        agent: agent.map(|id| decode(RUNS, "agent_id", NodeId::try_from(id))).transpose()?,
         notified: row.get("notified")?,
     })
 }
@@ -386,8 +397,8 @@ impl ControlService {
             let a = &schedule;
             transaction.execute(
                 "INSERT INTO schedules (id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy,
-                   prompt, paused, since, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                   prompt, paused, since, created_at, updated_at, agent_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT (id) DO UPDATE SET name = ?3, trigger = ?4, time_zone = ?5,
                    max_runs_per_day = ?6, if_busy = ?7, prompt = ?8, paused = ?9,
                    since = ?10, updated_at = ?12
@@ -405,6 +416,7 @@ impl ControlService {
                     a.since.as_millisecond(),
                     a.created_at.as_millisecond(),
                     a.updated_at.as_millisecond(),
+                    a.agent.as_ref().map(|id| id.as_str()),
                 ],
             )?;
             if let Some(secret) = secret {
@@ -522,7 +534,7 @@ impl ControlService {
     pub async fn insert_schedule_run(&self, run: StoredRun) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                &format!("INSERT INTO schedule_runs ({RUN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+                &format!("INSERT INTO schedule_runs ({RUN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
                 params![
                     run.id.as_str(),
                     run.schedule.as_str(),
@@ -534,6 +546,7 @@ impl ControlService {
                     run.turn.as_ref().map(|id| id.as_str()),
                     run.notified,
                     run.task,
+                    run.agent.as_ref().map(|id| id.as_str()),
                 ],
             )?;
             Ok(())
@@ -541,11 +554,12 @@ impl ControlService {
         .await
     }
 
-    /// Writes a run's state, note, line and turn as `run` holds them.
+    /// Writes a run's state, note, line, turn and agent as `run` holds them.
     pub async fn update_schedule_run(&self, run: StoredRun) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                "UPDATE schedule_runs SET state = ?2, note = ?3, line = ?4, turn_id = ?5, notified = ?6
+                "UPDATE schedule_runs SET state = ?2, note = ?3, line = ?4, turn_id = ?5, notified = ?6,
+                   agent_id = ?7
                  WHERE id = ?1",
                 params![
                     run.id.as_str(),
@@ -554,6 +568,7 @@ impl ControlService {
                     run.line,
                     run.turn.as_ref().map(|id| id.as_str()),
                     run.notified,
+                    run.agent.as_ref().map(|id| id.as_str()),
                 ],
             )?;
             Ok(())
@@ -762,7 +777,7 @@ impl ControlService {
             connection
                 .prepare(
                     "SELECT r.id, r.schedule_id, r.cause, r.at, r.state, r.note, r.line, r.turn_id, r.notified,
-                            r.task_id, s.conversation_id
+                            r.task_id, r.agent_id, s.conversation_id
                      FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
                      JOIN conversations c ON c.id = s.conversation_id
                      WHERE c.user_id = ?1 AND r.state = 'running' ORDER BY r.at",

@@ -6,6 +6,7 @@ import MenuItem from '../ui/MenuItem.vue'
 import Switch from '../ui/Switch.vue'
 import Tooltip from '../ui/Tooltip.vue'
 import { useSendTargets } from '../agent/send-to-conversation'
+import { agentName } from '../agent/subagents'
 import { usePhone } from '../ui/phone'
 import { t } from './locales/text'
 import { REVEAL_PX, useSwipeDelete } from './swipe-delete'
@@ -19,7 +20,8 @@ import { lastWakeReason, triggerWords, wakeWords } from './words'
  * off, as the Clock app's alarms are.
  *
  * - On a computer a row is one line, as wide as its text needs. The name, the
- *   trigger after it and, in the warning color, why its last wake failed or was
+ *   trigger after it, then the subagent it wakes, named as the Agents window
+ *   names it, and, in the warning color, why its last wake failed or was
  *   skipped stand at the start; the time from now stands before the switch in
  *   the menu's value column, so the times of all rows line up. A row that is
  *   off is faded and has no time. Over the pointer's row, Delete takes the
@@ -48,7 +50,11 @@ const emit = defineEmits<{
 const phone = usePhone()
 // A conversation the trigger waits for, by its title as the sidebar shows it.
 const targets = useSendTargets()
-const trigger = computed(() => triggerWords(props.schedule, props.now, (id) => targets?.describe(id) ?? null))
+const trigger = computed(() => {
+  const words = triggerWords(props.schedule, props.now, (id) => targets?.describe(id) ?? null)
+  const agent = props.schedule.agent
+  return agent ? `${words} · ${agentName(agent.description, agent.number)}` : words
+})
 const wake = computed(() => (props.archived ? null : wakeWords(props.schedule, props.now)))
 const reason = computed(() => lastWakeReason(props.schedule))
 const { offset, dragging, start, tap } = useSwipeDelete()

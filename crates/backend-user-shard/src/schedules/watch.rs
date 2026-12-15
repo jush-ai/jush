@@ -1,8 +1,9 @@
 //! Change watches.
 //!
-//! Every interval, the watch's command runs on the conversation's device in its
-//! directory, as the agent's shell would run it, through the conversation's device
-//! access.
+//! Every interval, the watch's command runs where the schedule's agent works,
+//! as its shell would run it, through the conversation's device access: a
+//! subagent's own device and directory, where it last worked once it has
+//! ended, and the main agent's in the conversation's.
 //!
 //! The SHA-256 of its whole standard output and its exit status are compared
 //! with the last ones, and its output's last 16 KB kept for the message. The
@@ -17,6 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use jush_backend_database::schedules::{RunCause, StoredSchedule, WatchOutput};
+use jush_backend_device_access::access::ConversationDevice;
 use jush_backend_page_sync::Part;
 use jush_runner_client::{ContextSource, EnvironmentOptions, RemoteDevice, RemoteShellEnvironment};
 use jush_command_protocol::{CommandCaller, CommandContext, Viewable};
@@ -24,6 +26,7 @@ use jush_device_interface::{
     CommandRecord, Ending, ExecRequest, DeviceError, JobCaller, Numbers, OutputRecord, PageFeed, ShellEnvironment,
 };
 use jush_shared_types::{NodeId, Sequence, StreamKind, Timestamp};
+use jush_web_api_protocol::ids::DeviceId;
 use jush_web_api_protocol::schedules::{RunNote, RunState, Trigger};
 use futures_util::future::LocalBoxFuture;
 use sha2::{Digest, Sha256};
@@ -288,7 +291,7 @@ impl Shard {
         Ok(())
     }
 
-    /// Runs the watch's command on the conversation's device as the agent's
+    /// Runs the watch's command where the schedule's agent works, as its
     /// shell would, or answers why it cannot.
     async fn run_watch_command(&self, schedule: &StoredSchedule, script: String, stop: &CancellationToken) -> Checked {
         let control = &self.services().control;
@@ -307,12 +310,19 @@ impl Shard {
             Ok(context) => context,
             Err(error) => return failed(&error),
         };
+        let placement = match self.agent_placement(schedule).await {
+            Ok(placement) => placement,
+            Err(error) => return failed(&error),
+        };
+        let device = placement.as_ref().and_then(|placement| placement.device.as_deref());
+        let device = device.and_then(|device| DeviceId::try_from(device.to_owned()).ok());
+        let cwd = placement.map(|placement| placement.directory);
         let cancel = CancellationToken::new();
-        self.device_shard()
-            .with_device(&schedule.conversation, None, &cancel, async |device| {
-                run_command(device.device.clone(), None, context, script, stop).await
-            })
-            .await
-            .unwrap_or_else(|error| failed(&error))
+        let run = async |device: &ConversationDevice| run_command(device.device.clone(), cwd, context, script, stop).await;
+        let ran = match &device {
+            Some(device) => self.device_shard().with_agent_device(&schedule.conversation, device, &cancel, run).await,
+            None => self.device_shard().with_device(&schedule.conversation, None, &cancel, run).await,
+        };
+        ran.unwrap_or_else(|error| failed(&error))
     }
 }

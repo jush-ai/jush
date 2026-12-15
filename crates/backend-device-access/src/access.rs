@@ -187,13 +187,12 @@ pub enum JobAgent {
     /// The root's or a side question's, which work where the conversation
     /// does, or a `jush device shell`'s.
     Following,
-    /// A subagent's, on a device one of its calls names: a move leaves it
-    /// where it runs, and a detach stops it.
-    Named,
-    /// The subagent `node`'s, on its own device: a move leaves it where it
-    /// runs, and a detach stops it only once the subagent no longer works
-    /// there.
-    OwnDevice(NodeId),
+    /// The subagent `node`'s: a move leaves it where it runs, and a detach
+    /// stops it unless the subagent works on that device then. Whether a
+    /// call named the device decides nothing: the subagent's calls that name
+    /// a device and those on its own device share one environment there,
+    /// and it may move to a device it named.
+    Subagent(NodeId),
 }
 
 impl JobAgent {
@@ -313,11 +312,11 @@ impl ConversationSlot {
     }
 
     /// Asks every job of the conversation on `device`, a device it detached, to
-    /// stop for `reason`, except the jobs on its own device of a subagent that
-    /// `works_there` says still works there; waits for none.
+    /// stop for `reason`, except the jobs of a subagent that `works_there`
+    /// says still works there; waits for none.
     pub fn withdraw_jobs_on(&self, device: &DeviceId, reason: &str, works_there: impl Fn(&NodeId) -> bool) {
         for entry in self.jobs.borrow().iter().filter(|entry| entry.device == *device) {
-            if let JobAgent::OwnDevice(node) = &entry.agent
+            if let JobAgent::Subagent(node) = &entry.agent
                 && works_there(node)
             {
                 continue;
@@ -599,6 +598,11 @@ pub struct Waits<'a> {
     /// is the same one however the conversation moves, and its jobs wait for
     /// the device as the primary device's do.
     pub agent: bool,
+    /// Whether the subagent may have ended, so the conversation may reach
+    /// its device no more: a change watch of its schedule runs where it last
+    /// worked, on any device the user owns. An agent's job reaches only the
+    /// devices the conversation reaches, which its own live device is.
+    pub unreached: bool,
 }
 
 /// How an agent's job waits while the conversation's primary device is a
@@ -628,6 +632,7 @@ impl<'a> Waits<'a> {
             device: None,
             creates: true,
             agent: false,
+            unreached: false,
         }
     }
 
@@ -640,12 +645,22 @@ impl<'a> Waits<'a> {
             device: Some(device),
             creates: true,
             agent: !device.follows,
+            unreached: false,
         }
     }
 
     /// These waits, for a subagent's own device.
     pub fn for_agent(self) -> Self {
         Self { agent: true, ..self }
+    }
+
+    /// These waits, for the device of a subagent that may have ended.
+    pub fn for_ended_agent(self) -> Self {
+        Self {
+            agent: true,
+            unreached: true,
+            ..self
+        }
     }
 
     /// The waits of a file transfer or a user stream, which also end when a
@@ -657,6 +672,7 @@ impl<'a> Waits<'a> {
             device: None,
             creates: true,
             agent: false,
+            unreached: false,
         }
     }
 
@@ -752,6 +768,23 @@ impl dyn DeviceShard + '_ {
         Ok(output)
     }
 
+    /// [`Self::with_device`] on the device `device` that the conversation's
+    /// subagent works on, or last worked on once it has ended, which the
+    /// conversation may reach no more: a change watch of the subagent's
+    /// schedule runs there.
+    pub async fn with_agent_device<T>(
+        &self,
+        id: &ConversationId,
+        device: &DeviceId,
+        cancel: &CancellationToken,
+        operation: impl AsyncFnOnce(&ConversationDevice) -> T,
+    ) -> Result<T, DeviceAccessError> {
+        let admitted = self.admit_device(id, Some(device), Waits::request(cancel).for_ended_agent()).await?;
+        let output = operation(&admitted.device).await;
+        drop(admitted);
+        Ok(output)
+    }
+
     /// [`Self::with_device`] for a request the user makes of a device that is not
     /// a read of its files, such as starting a plugin's resident: it makes no
     /// directory.
@@ -816,7 +849,7 @@ impl dyn DeviceShard + '_ {
             if let Some(reason) = waiting.as_ref().and_then(HeldWait::failed) {
                 return Err(DeviceError::new(DeviceErrorKind::Unavailable, reason).into());
             }
-            let mut selected = self.select_device(&record.id, device, true, waits.agent).await?;
+            let mut selected = self.select_device(&record.id, device, true, waits.agent, waits.unreached).await?;
             // A read of a Cloud conversation's directory makes it, once the
             // gate is let go (`with_unheld_device`).
             let unmade = (!waits.creates && matches!(selected.typed, Some(TypedDirectory::Cloud(_))))
@@ -929,7 +962,7 @@ impl dyn DeviceShard + '_ {
         let mut waited_for_return = false;
         let (files, mut selected) = loop {
             let files = waits.wait(slot.files.enter(purpose)).await?;
-            let selected = self.select_device(&record.id, device, false, false).await?;
+            let selected = self.select_device(&record.id, device, false, false, false).await?;
             match self.returning(&selected.device.id) {
                 Some(rest) if !waited_for_return => {
                     drop(files);
@@ -1009,13 +1042,14 @@ impl dyn DeviceShard + '_ {
     /// The device an operation reaches and where its work starts, found
     /// without waiting for any device. `allocate` makes the user's Cloud
     /// device on its first use; without it, a Cloud never made counts as
-    /// stopped.
+    /// stopped. `agent` and `unreached` are as [`Waits`] says.
     async fn select_device(
         &self,
         id: &ConversationId,
         device: Option<&DeviceId>,
         allocate: bool,
         agent: bool,
+        unreached: bool,
     ) -> Result<Selected, DeviceAccessError> {
         let control = self.control();
         let record = self.owned_conversation(id).await?;
@@ -1025,13 +1059,24 @@ impl dyn DeviceShard + '_ {
         let target = self.resolve_target(&record).await?;
         let named = match device {
             None => None,
-            Some(device) => Some(
-                self.reachable_devices(&record, &target)
+            Some(device) => {
+                let reached = self
+                    .reachable_devices(&record, &target)
                     .await?
                     .into_iter()
-                    .find(|reached| reached.device == *device)
-                    .ok_or(Refusal::NotAttached)?,
-            ),
+                    .find(|reached| reached.device == *device);
+                match reached {
+                    Some(reached) => Some(reached),
+                    // Its owner is checked below, as every device's is.
+                    None if unreached => Some(ReachableDevice {
+                        name: String::new(),
+                        device: device.clone(),
+                        path: String::new(),
+                        role: DeviceRole::Agent,
+                    }),
+                    None => return Err(Refusal::NotAttached.into()),
+                }
+            }
         };
         let found = match (&named, &target) {
             (Some(reached), _) => control.device(reached.device.clone()).await?,

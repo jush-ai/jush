@@ -217,6 +217,15 @@ pub(crate) fn conversation_parts(
                 marks.mark(Part::Conversation(conversation));
             })
         },
+        subagent_phase_changed: {
+            let shard = shard.clone();
+            // A schedule's run that woke a subagent ends with its turn.
+            Rc::new(move |root: &NodeId| {
+                if let Some(shard) = shard.upgrade() {
+                    shard.follow_runs(&conversation_of(root));
+                }
+            })
+        },
         agents: Rc::new(ShardAgents { shard: shard.clone() }),
         reply_files: Rc::new(ShardReplyFiles { shard: shard.clone() }),
         idle_compaction_due: {

@@ -3,7 +3,7 @@
 //! alike. The backend's scheduler reads the timing; this crate only carries
 //! it.
 
-use jush_shared_types::{Nullable, ScheduleId, ScheduleRunId, Timestamp};
+use jush_shared_types::{MAX_SAFE_INTEGER, Nullable, ScheduleId, ScheduleRunId, Timestamp};
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -404,8 +404,25 @@ pub struct ScheduleDto {
     #[schemars(with = "Nullable<Timestamp>")]
     pub next_at: Option<Timestamp>,
     pub created_at: Timestamp,
+    /// The subagent it wakes, the one that created it; null for the main
+    /// agent.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<ScheduleAgent>")]
+    pub agent: Option<ScheduleAgent>,
     /// Its latest runs, newest first, [`RUNS_SHOWN`] at most.
     pub runs: Vec<ScheduleRunDto>,
+}
+
+/// The subagent a schedule wakes, as the Agents window names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleAgent {
+    /// Its number in the conversation.
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub number: u64,
+    /// What it was spawned to do; empty for one spawned without a
+    /// description.
+    pub description: String,
 }
 
 /// What `jush schedule create` and `edit` change; a new schedule starts from
@@ -470,6 +487,10 @@ pub struct ConversationSchedule {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<LastRun>")]
     pub last_run: Option<LastRun>,
+    /// The subagent it wakes; null for the main agent.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<ScheduleAgent>")]
+    pub agent: Option<ScheduleAgent>,
 }
 
 /// `PATCH /conversations/:id/schedules/:schedule`: the user pauses or resumes

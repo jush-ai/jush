@@ -3,10 +3,11 @@
 //! scheduler that owns every trigger, a run from its trigger to its turn's
 //! end, the change watches, and the calls of the URL triggers.
 //!
-//! A schedule belongs to one conversation and wakes only it; the conversation's
-//! deletion deletes it, and while the conversation is archived it wakes nothing,
-//! which is read from the conversation's archived state and never written to
-//! the schedule's own `paused`.
+//! A schedule belongs to one conversation and wakes only the agent of it that
+//! created it (`AgentServer::wake`); the conversation's deletion deletes it,
+//! and while the conversation is archived it wakes nothing, which is read
+//! from the conversation's archived state and never written to the
+//! schedule's own `paused`.
 //!
 //! The scheduler is one task per shard. It reads the user's schedules when
 //! the shard starts and whenever one changes, fires what is due, and sleeps
@@ -28,14 +29,16 @@ use std::time::Duration;
 use base64::Engine;
 use jush_backend_database::StorageError;
 use jush_agent_session::EndedTurn;
+use jush_agent_store::Placement;
 use jush_backend_database::schedules::{RunCause, StoredRun, StoredSchedule};
+use jush_backend_database::tree;
 use jush_backend_page_sync::Part;
 use jush_backend_providers::vault::seal::Row;
-use jush_shared_types::{ScheduleId, Timestamp};
+use jush_shared_types::{NodeId, ScheduleId, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::schedules::{
-    ConversationSchedule, IfBusy, LastRun, MonthDay, NEW_NAME, RUNS_SHOWN, Repeat, RepeatUnit, ScheduleDto,
-    SchedulePatch, ScheduleRunDto, Task, Timing, Trigger, Weekday,
+    ConversationSchedule, IfBusy, LastRun, MonthDay, NEW_NAME, RUNS_SHOWN, Repeat, RepeatUnit, ScheduleAgent,
+    ScheduleDto, SchedulePatch, ScheduleRunDto, Task, Timing, Trigger, Weekday,
 };
 use rand::RngCore;
 use tokio::sync::Notify;
@@ -223,6 +226,7 @@ impl Shard {
                     state: run.state,
                     note: run.note,
                 });
+            let agent = self.schedule_agent(&schedule).await?;
             listed.push(ConversationSchedule {
                 id: schedule.id,
                 name: schedule.name,
@@ -231,6 +235,7 @@ impl Shard {
                 paused: schedule.paused,
                 next_at,
                 last_run,
+                agent,
             });
         }
         Ok(listed)
@@ -259,7 +264,9 @@ impl Shard {
             .schedule_runs(schedule.id.clone(), RUNS_SHOWN)
             .await?;
         let next_at = self.next_fire(&schedule).await?;
+        let agent = self.schedule_agent(&schedule).await?;
         Ok(ScheduleDto {
+            agent,
             id: schedule.id,
             name: schedule.name,
             trigger: schedule.trigger,
@@ -272,6 +279,41 @@ impl Shard {
             created_at: schedule.created_at,
             runs: runs.into_iter().map(run_dto).collect(),
         })
+    }
+
+    /// The subagent `schedule` wakes, by its number and description; none for
+    /// the main agent, and for an agent its conversation no longer has.
+    async fn schedule_agent(&self, schedule: &StoredSchedule) -> Result<Option<ScheduleAgent>, StorageError> {
+        let Some(node) = schedule.agent.clone() else {
+            return Ok(None);
+        };
+        let record = self
+            .services()
+            .conversations
+            .read(&schedule.conversation, move |connection| tree::node_record(connection, &node))
+            .await?
+            .flatten();
+        Ok(record.map(|record| ScheduleAgent {
+            number: record.number,
+            description: record.description,
+        }))
+    }
+
+    /// Where the subagent `schedule` wakes works, or last worked once it has
+    /// ended: its own placement; none for the main agent, which works where
+    /// the conversation does, and for a subagent with no placement of its
+    /// own.
+    pub(crate) async fn agent_placement(&self, schedule: &StoredSchedule) -> Result<Option<Placement>, StorageError> {
+        let Some(node) = schedule.agent.clone() else {
+            return Ok(None);
+        };
+        let record = self
+            .services()
+            .conversations
+            .read(&schedule.conversation, move |connection| tree::node_record(connection, &node))
+            .await?
+            .flatten();
+        Ok(record.and_then(|record| record.placement))
     }
 
     /// When the schedule next fires by itself, as its menu says it.
@@ -302,8 +344,9 @@ impl Shard {
         })
     }
 
-    /// `jush schedule create`: a new schedule of `conversation` from its
-    /// defaults, with `patch` over them.
+    /// `jush schedule create`: a new schedule of `conversation` that wakes
+    /// its subagent `agent`, or the main agent for none, from its defaults,
+    /// with `patch` over them.
     ///
     /// The defaults are *New Schedule*, paused, every day with one task at
     /// 09:00 in the user's time zone and no message, which waits while the
@@ -312,6 +355,7 @@ impl Shard {
     pub async fn create_schedule(
         &self,
         conversation: &ConversationId,
+        agent: Option<NodeId>,
         patch: SchedulePatch,
     ) -> Result<(ScheduleDto, Option<String>), ScheduleError> {
         let control = &self.services().control;
@@ -333,6 +377,7 @@ impl Shard {
         let defaults = StoredSchedule {
             id: new_schedule_id(),
             conversation: conversation.clone(),
+            agent,
             name,
             trigger: Trigger::Time {
                 timing: Timing::Repeat {

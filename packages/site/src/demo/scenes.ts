@@ -151,7 +151,7 @@ interface Helper {
 
 /** A schedule's fields the helpers share: on, in the user's time zone, run never yet. */
 function scheduled(id: string, name: string, trigger: ConversationSchedule['trigger'], nextInMinutes: number): ConversationSchedule {
-  return { id, name, trigger, timeZone: 'America/Los_Angeles', paused: false, nextAt: ago(-nextInMinutes), lastRun: null }
+  return { id, name, trigger, timeZone: 'America/Los_Angeles', paused: false, nextAt: ago(-nextInMinutes), lastRun: null, agent: null }
 }
 
 /** A repeat's one task, at `time` on `days`. */
@@ -663,6 +663,7 @@ export const SCENES: Record<DemoId, Scene> = {
       paused: false,
       nextAt: ago(-9 * 60),
       lastRun: { at: ago(15 * 60), state: 'done', note: null },
+      agent: null,
     }],
     workflow: {
       choice: { type: 'workflow', id: 'review' },
