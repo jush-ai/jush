@@ -12,8 +12,10 @@
 //! - `attach` attaches a device at once.
 //! - `detach` detaches a device at once, stopping the conversation's commands
 //!   there except those of a subagent that works there.
-//! - `move` makes a device and a directory where the conversation runs, at once,
-//!   and answers once it is made.
+//! - `move` makes a device and a directory where the calling agent works, at
+//!   once, and answers once it is made: the main agent's moves the
+//!   conversation, a subagent's moves only that subagent, as its `jush agent
+//!   cwd` does, and the device stays unattached, reached through it.
 //!
 //! A call that names a device the conversation does not reach attaches it,
 //! asking nothing, as the user attaches one on the page. Pairing attaches the
@@ -57,8 +59,9 @@ use jush_backend_database::conversation_index::{
 };
 use jush_runner_client::{JobEnd, JobStart, Pipe, RemoteJob, Withdrawal};
 use jush_command_declarations::MAX_STDIN_BODY;
+use jush_agent_store::Placement;
 use jush_device_interface::{
-    Call, GroupBuilder, LeafBuilder, ProcessEnd, RpcError,
+    Call, Device as _, FileKind, GroupBuilder, LeafBuilder, ProcessEnd, RpcError,
     RpcInvocation, RpcPort, TypedRpc,
 };
 use jush_web_api_protocol::conversations::ConversationTarget;
@@ -75,20 +78,20 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::DeviceShard;
+use crate::{DeviceShard, root_of};
 use crate::machine::Machine;
 use crate::access::{DeviceRole, JobAgent, ReachableDevice};
 use crate::transition::ChangeRefusal;
 
 const SUMMARY: &str =
-    "The devices this conversation reaches: list them with their machines and how busy each is, show one in full or the primary one, stream bytes to or from another, pair a computer, attach or detach one, move this conversation to another device, forward a port from one device to another.";
+    "The devices this conversation reaches: list them with their machines and how busy each is, show one in full or the primary one, stream bytes to or from another, pair a computer, attach or detach one, move where you work to another device or directory, forward a port from one device to another.";
 
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "Devices and their machines: list, show, stream bytes between two, attach, detach, move the conversation, forward ports, pair.";
+const ENTRY: &str = "Devices and their machines: list, show, stream bytes between two, attach, detach, move where you work, forward ports, pair.";
 
-const MOVE_SUMMARY: &str = "Make another device where this conversation runs, or another directory there: `jush device move <device> <directory>`, the device by name or id from `jush device list` (`Cloud` for the user's Cloud), the directory an absolute path that exists there. The move applies at once: commands already running finish where they are, every later command runs there, and the device it leaves stays attached.";
+const MOVE_SUMMARY: &str = "Make another device where you work, or another directory there: `jush device move <device> <directory>`, the device by name or id from `jush device list` (`Cloud` for the user's Cloud), the directory an absolute path that exists there. The main agent moves the conversation, and the device it leaves stays attached; a subagent moves only itself, and attaches nothing: a device only it works on is the conversation's while it works there. The move applies at once: commands already running finish where they are, every later command runs there.";
 
-const ATTACH_SUMMARY: &str = "Attach one of the user's devices or the Cloud to this conversation, by name or id from `jush device list`, so a `shell` call's `device` reaches it; that call, `jush device shell` and `jush device move` attach one themselves.";
+const ATTACH_SUMMARY: &str = "Attach one of the user's devices or the Cloud to this conversation, by name or id from `jush device list`, so a `shell` call's `device` reaches it; that call, `jush device shell` and the main agent's `jush device move` attach one themselves.";
 
 const INSTALL_COMMAND_SUMMARY: &str = "The command that installs the runner on a computer, as Add Device shows it; run it there and pass the pairing code it shows to `jush device pair`.";
 
@@ -96,7 +99,7 @@ const PAIR_SUMMARY: &str = "Pair the computer whose installer shows `<code>` wit
 
 const DETACH_SUMMARY: &str = "Detach an attached device, by name or id from `jush device list`, at once; this conversation's commands that run there end, except those of a subagent that works there.";
 
-const LIST_SUMMARY: &str = "List the user's devices and the Cloud, each with what it is to this conversation: name, id, status (a stopped Cloud wakes for work), role (primary, attached, subagent for a device only a subagent works on, or none), its system, CPU, memory and disk with how busy each is now, and the directory commands start in. A `shell` call's `device`, `jush device shell --device` and `jush device move` take any of them, attaching one the conversation does not reach.";
+const LIST_SUMMARY: &str = "List the user's devices and the Cloud, each with what it is to this conversation: name, id, status (a stopped Cloud wakes for work), role (primary, attached, subagent for a device only a subagent works on, or none), its system, CPU, memory and disk with how busy each is now, and the directory commands start in. A `shell` call's `device`, `jush device shell --device` and `jush device move` take any of them; all but a subagent's move attach one the conversation does not reach.";
 
 const SHOW_SUMMARY: &str = "Show one device of `jush device list`, by name or id, in full: its system, processor, GPUs, memory, disk, uptime and runner release, with how busy it is now.";
 
@@ -774,7 +777,15 @@ async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort
         invocation,
     } = call;
     let conversation = conversation_of(&invocation)?;
+    let subagent = invocation.caller.as_ref().map(|caller| &caller.node).filter(|node| **node != root_of(&conversation));
+    // Refused before the device is looked at, which may wake the Cloud.
+    if let Some(node) = subagent {
+        shard.agent_may_move(&conversation, node).map_err(RpcError::Failed)?;
+    }
     let named = resolve_device(&*shard, &conversation, &device).await?;
+    if let Some(node) = subagent {
+        return move_agent(&*shard, &conversation, node, &named, &directory, &port).await;
+    }
     let target = if named.cloud {
         ConversationTarget::Cloud {
             path: Some(directory),
@@ -801,6 +812,70 @@ async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort
                 .await?;
         }
     }
+    Ok(0)
+}
+
+/// `jush device move` of the subagent `node`: checks the directory on the
+/// device, on any device the user owns as its schedules' watches reach it,
+/// moves only the subagent there, and answers where the conversation stays.
+async fn move_agent(
+    shard: &dyn DeviceShard,
+    conversation: &ConversationId,
+    node: &jush_shared_types::NodeId,
+    named: &NamedDevice,
+    directory: &str,
+    port: &RpcPort,
+) -> Result<u8, RpcError> {
+    let cancel = CancellationToken::new();
+    let checked = shard
+        .with_agent_device(conversation, &named.device, &cancel, async |device| {
+            let paths = device.device.identity().paths;
+            if !paths.is_absolute(directory) {
+                return Err(format!("{directory}: not an absolute path"));
+            }
+            let path = paths.resolve(directory, ".");
+            match device.device.fs().stat(&path).await {
+                Ok(stat) if stat.kind == FileKind::Directory => Ok(path),
+                Ok(_) => Err(format!("{path}: not a directory")),
+                Err(error) if error.code() == Some("ENOENT") => Err(format!("{path}: no such directory on {}", named.name)),
+                Err(error) => Err(format!("{path}: {error}")),
+            }
+        })
+        .await
+        .map_err(|error| RpcError::Failed(format!("{}: {error}", named.name)))?
+        .map_err(RpcError::Failed)?;
+    // What the answer says of the conversation is read before the move, so
+    // a failed read moves nothing.
+    let failed = |error: &dyn std::fmt::Display| RpcError::Failed(error.to_string());
+    let record = shard.owned_conversation(conversation).await.map_err(|error| failed(&error))?;
+    let target = shard.resolve_target(&record).await.map_err(|error| failed(&error))?;
+    let stays = match target.device() {
+        Some(device) => {
+            let cloud = shard.control().managed_device(shard.user().clone()).await.map_err(|error| failed(&error))?;
+            if cloud.is_some_and(|cloud| cloud.id == *device) {
+                "the Cloud".to_owned()
+            } else {
+                shard
+                    .control()
+                    .device(device.clone())
+                    .await
+                    .map_err(|error| failed(&error))?
+                    .map_or_else(|| device.to_string(), |device| device.name)
+            }
+        }
+        None => "the Cloud".to_owned(),
+    };
+    let placement = Placement {
+        device: Some(named.device.to_string()),
+        directory: checked.clone(),
+    };
+    shard.move_agent(conversation, node, placement).await.map_err(RpcError::Failed)?;
+    let moved = if named.cloud { "the Cloud".to_owned() } else { named.name.clone() };
+    port.stdout(format!(
+        "Moved you to {moved} ({checked}); this conversation stays on {stays} ({}).\n",
+        target.path()
+    ))
+    .await?;
     Ok(0)
 }
 

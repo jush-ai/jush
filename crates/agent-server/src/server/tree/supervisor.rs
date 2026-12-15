@@ -153,6 +153,7 @@ const ROOT_CWD: &str = "The main agent works in the conversation's directory; mo
 const SIDE_SPAWNS: &str = "a side question cannot start subagents";
 const SIDE_SENDS: &str = "a side question cannot send messages to agents";
 const SIDE_CWD: &str = "a side question works in the conversation's directory and cannot change it";
+const SIDE_MOVE: &str = "a side question works where the conversation does and cannot move";
 pub(super) const OWNER_CLOSING: &str = "owner session is closing";
 
 /// A child of the tree, live or closed, as its agent entry shows it
@@ -1125,6 +1126,31 @@ impl<H: DeviceResolver> Tree<H> {
             .map_err(|error| error.to_string())?;
         self.remember(&child.node.record(), &child.runs_on.borrow());
         Ok(cwd)
+    }
+
+    /// Whether `caller` may move to another device or directory with `jush
+    /// device move`: a live child may, a side question may not.
+    pub(crate) fn may_move(&self, caller: &NodeId) -> Result<Rc<Child<H>>, String> {
+        if self.is_side(caller) {
+            return Err(SIDE_MOVE.to_owned());
+        }
+        self.child(caller).ok_or_else(|| "this session is not in the agent directory".to_owned())
+    }
+
+    /// Moves the live child `caller` to `placement`, a directory the caller
+    /// checked on that device, from its next `shell` call on, and tells the
+    /// pages and the device access, which reaches the device through it from
+    /// then on (`jush device move`).
+    pub(crate) async fn move_child(&self, caller: &NodeId, placement: Placement) -> Result<(), String> {
+        let child = self.may_move(caller)?;
+        child
+            .node
+            .set_placement(placement)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.remember(&child.node.record(), &child.runs_on.borrow());
+        self.bump();
+        Ok(())
     }
 
     /// Registers a new live child, shows it in its agent entry, sends its

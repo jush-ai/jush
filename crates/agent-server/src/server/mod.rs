@@ -542,6 +542,21 @@ impl<H: DeviceResolver> AgentServer<H> {
         }
     }
 
+    /// Moves the subagent `agent` of the conversation `root`'s open tree to
+    /// `placement`, a directory checked on that device; the conversation and
+    /// its other agents stay where they are.
+    pub async fn move_agent(&self, root: &NodeId, agent: &NodeId, placement: Placement) -> Result<(), String> {
+        let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
+        tree.move_child(agent, placement).await
+    }
+
+    /// Whether the agent `agent` of the conversation `root`'s open tree may
+    /// move with `jush device move`: a subagent may, a side question may not.
+    pub fn may_move_agent(&self, root: &NodeId, agent: &NodeId) -> Result<(), String> {
+        let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
+        tree.may_move(agent).map(drop)
+    }
+
     /// Gives `wake` to the agent `agent` of the conversation `root`'s open
     /// tree, which goes on when it ended by itself, or to the nearest live
     /// agent above it (`Tree::wake`). Answers the agent that took it once

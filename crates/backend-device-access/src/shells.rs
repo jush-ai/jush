@@ -316,10 +316,8 @@ impl ShellEnvironmentFactory<RemoteDevice> for ShardShellEnvironments {
                 conversation: conversation.clone(),
                 agent: if scope.follows {
                     JobAgent::Following
-                } else if scope.named.is_some() {
-                    JobAgent::Named
                 } else {
-                    JobAgent::OwnDevice(scope.node.clone())
+                    JobAgent::Subagent(scope.node.clone())
                 },
             }));
             let device = device_of(&remote.key())

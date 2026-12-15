@@ -187,13 +187,12 @@ pub enum JobAgent {
     /// The root's or a side question's, which work where the conversation
     /// does, or a `jush device shell`'s.
     Following,
-    /// A subagent's, on a device one of its calls names: a move leaves it
-    /// where it runs, and a detach stops it.
-    Named,
-    /// The subagent `node`'s, on its own device: a move leaves it where it
-    /// runs, and a detach stops it only once the subagent no longer works
-    /// there.
-    OwnDevice(NodeId),
+    /// The subagent `node`'s: a move leaves it where it runs, and a detach
+    /// stops it unless the subagent works on that device then. Whether a
+    /// call named the device decides nothing: the subagent's calls that name
+    /// a device and those on its own device share one environment there,
+    /// and it may move to a device it named.
+    Subagent(NodeId),
 }
 
 impl JobAgent {
@@ -313,11 +312,11 @@ impl ConversationSlot {
     }
 
     /// Asks every job of the conversation on `device`, a device it detached, to
-    /// stop for `reason`, except the jobs on its own device of a subagent that
-    /// `works_there` says still works there; waits for none.
+    /// stop for `reason`, except the jobs of a subagent that `works_there`
+    /// says still works there; waits for none.
     pub fn withdraw_jobs_on(&self, device: &DeviceId, reason: &str, works_there: impl Fn(&NodeId) -> bool) {
         for entry in self.jobs.borrow().iter().filter(|entry| entry.device == *device) {
-            if let JobAgent::OwnDevice(node) = &entry.agent
+            if let JobAgent::Subagent(node) = &entry.agent
                 && works_there(node)
             {
                 continue;
