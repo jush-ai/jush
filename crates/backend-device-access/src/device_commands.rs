@@ -89,7 +89,7 @@ const SUMMARY: &str =
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "Devices and their machines: list, show, stream bytes between two, attach, detach, move where you work, forward ports, pair.";
 
-const MOVE_SUMMARY: &str = "Make another device where you work, or another directory there: `jush device move <device> <directory>`, the device by name or id from `jush device list` (`Cloud` for the user's Cloud), the directory an absolute path that exists there. The main agent moves the conversation, and the device it leaves stays attached; a subagent moves only itself, and attaches nothing: a device only it works on is the conversation's while it works there. The move applies at once: commands already running finish where they are, every later command runs there.";
+const MOVE_SUMMARY: &str = "Make another device where you work, or another directory there: `jush device move <device> <directory>`, the device by name or id from `jush device list` (`Cloud` for the user's Cloud), the directory an absolute path there. The main agent moves the conversation without asking the device: the directory is taken as typed and created by the first command there, a mistyped one too, and the device it leaves stays attached. A subagent moves only itself, to a directory that exists, and attaches nothing: a device only it works on is the conversation's while it works there. The move applies at once: commands already running finish where they are, every later command runs there.";
 
 const ATTACH_SUMMARY: &str = "Attach one of the user's devices or the Cloud to this conversation, by name or id from `jush device list`, so a `shell` call's `device` reaches it; that call, `jush device shell` and the main agent's `jush device move` attach one themselves.";
 
@@ -161,7 +161,7 @@ struct PairArgs {
 struct MoveArgs {
     /// Device name or device id from jush device list; Cloud for the user's Cloud
     device: String,
-    /// An absolute directory on that device, which must exist
+    /// An absolute directory on that device: the main agent's is created by its first command there, a subagent's must exist
     #[schemars(length(min = 1))]
     directory: String,
 }
@@ -768,9 +768,9 @@ async fn detach(
 }
 
 /// `jush device move`: moves the conversation to the directory on the device
-/// through the one move operation, which checks the directory, and answers
-/// once it is made. A command stopped before the move's commit starts moves
-/// nothing.
+/// through the one move operation, which takes the directory as typed without
+/// asking the device (`directories.rs`), and answers once it is made. A
+/// command stopped before the move's commit starts moves nothing.
 async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let Call {
         args: MoveArgs { device, directory },
