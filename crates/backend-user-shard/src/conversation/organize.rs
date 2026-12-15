@@ -236,7 +236,7 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
         .map_err(failed)?
         .ok_or_else(|| failed("the sending conversation is gone"))?;
     let wakes = call.args.wake_when_done == Some(true);
-    let sender = sender_of(&shard, &call, &sending, wakes)?;
+    let sender = sender_of(&shard, &call, &sending, wakes, &port).await?;
     let name = Finished::name_of(&recipient.id, recipient.title.as_deref());
     let root = root_of(&recipient.id);
     let conversations = &shard.services().conversations;
@@ -277,17 +277,52 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
 /// The calling agent of `sending` as the sender of a message to another
 /// conversation, checked before anything is sent: a side question's agent,
 /// for one, sends none.
-fn sender_of<A>(shard: &Shard, call: &Call<A>, sending: &ConversationRecord, wakes: bool) -> Result<Sender, RpcError> {
+async fn sender_of<A>(
+    shard: &Shard,
+    call: &Call<A>,
+    sending: &ConversationRecord,
+    wakes: bool,
+    port: &RpcPort,
+) -> Result<Sender, RpcError> {
     let caller = call
         .invocation
         .caller
         .as_ref()
         .ok_or_else(|| failed("only an agent's command sends a message"))?;
+    let root = root_of(&sending.id);
+    shard.ensure_tree_for_call(&sending.id, port).await.map_err(failed)?;
     let tree = shard
         .agent()
-        .tree(&root_of(&sending.id))
+        .tree(&root)
         .ok_or_else(|| failed("the sending conversation's agents are not running"))?;
-    let (mut sender, origin) = tree.sender_of(&caller.node, &caller.tool_use_id).map_err(failed)?;
+    let (mut sender, origin) = if tree.node(&caller.node).is_some() {
+        tree.sender_of(&caller.node, &caller.tool_use_id).map_err(failed)?
+    } else if caller.turn.is_none() {
+        let node = caller.node.clone();
+        let record = shard
+            .services()
+            .conversations
+            .read(&sending.id, move |connection| tree::node_record(connection, &node))
+            .await
+            .map_err(failed)?
+            .flatten()
+            .ok_or_else(|| failed("this session is not in the agent directory"))?;
+        let description = if record.parent.is_none() {
+            "root session".to_owned()
+        } else {
+            record.description
+        };
+        let sender = AgentSender {
+            id: caller.node.clone(),
+            number: record.number,
+            description,
+            round: record.round,
+            conversation: None,
+        };
+        (sender, None)
+    } else {
+        return Err(failed("this session is not in the agent directory"));
+    };
     sender.conversation = Some(SenderConversation {
         id: root_of(&sending.id),
         title: sending.title.clone(),
@@ -403,7 +438,7 @@ async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8,
         .map_err(failed)?
         .ok_or_else(|| failed("the starting conversation is gone"))?;
     let wakes = call.args.wake_when_done == Some(true);
-    let sender = sender_of(&shard, &call, &starting, wakes)?;
+    let sender = sender_of(&shard, &call, &starting, wakes, &port).await?;
     let (workspace, target, workflow) = match &call.args.project {
         Some(id) => {
             let projects = control.projects(shard.user().clone()).await.map_err(failed)?;

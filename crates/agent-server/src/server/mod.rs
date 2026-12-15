@@ -341,6 +341,13 @@ impl<H: DeviceResolver> AgentServer<H> {
         self.trees.borrow().get(root).cloned()
     }
 
+    /// Waits for any open or restore of `root` in flight to finish, then
+    /// answers its live tree if one is open.
+    pub async fn ready_tree(&self, root: &NodeId) -> Option<Rc<Tree<H>>> {
+        let _turn = self.opening.acquire(root.clone()).await;
+        self.tree(root)
+    }
+
     /// `AgentsSource::resuming` changed for the conversation `root`: the live
     /// tree's root entry says so at once, beside its phase. A tree not live
     /// reads it at its next open.
@@ -572,6 +579,23 @@ impl<H: DeviceResolver> AgentServer<H> {
     /// job of a node that is not live has none.
     pub fn node(&self, root: &NodeId, node: &NodeId) -> Option<Rc<Node<H>>> {
         self.tree(root)?.node(node)
+    }
+
+    /// The commands of `node` in the conversation `root`: the live node's own
+    /// when it is open, else the server's current toolset with the runtime
+    /// groups for `can_spawn`, as a change watch of that agent runs with.
+    pub async fn commands_for(
+        self: &Rc<Self>,
+        root: &NodeId,
+        node: &NodeId,
+        can_spawn: bool,
+    ) -> Result<Rc<CommandSet>, String> {
+        if let Some(live) = self.node(root, node) {
+            return Ok(live.commands());
+        }
+        let toolset = self.toolset().await?;
+        self.runtime_commands(&toolset.commands, can_spawn)
+            .map_err(|error| error.to_string())
     }
 
     /// A Fork's seed from the root `source` through its completed text

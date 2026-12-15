@@ -82,7 +82,8 @@ use jush_conversation_lane_protocol::{
     ClientContent, ClientFrame, ClientFrameKind, EditOutcome, FrameError, Refusal,
     RemoveOutcome, SavedDelivery, SendMessage, ServerFrame, TranscriptPatch, Understood, Version, decode_client_frame,
 };
-use jush_shared_gates::Purpose;
+use jush_device_interface::RpcPort;
+use jush_shared_gates::{GateLease, Purpose};
 use jush_shared_types::{Block, BlockId, TurnId, UserContentBlock};
 use jush_web_api_protocol::conversations::{ConversationFrame, FirstMessageAnswer};
 use jush_web_api_protocol::drafts::{ATTACHMENT_MARK, DraftFile};
@@ -434,6 +435,58 @@ impl Shard {
     /// model its record holds, and only when the backend would deliver an `open`.
     /// A tree that is live already is left as it is.
     pub(crate) async fn restore_tree(&self, conversation: &ConversationId) -> Result<(), String> {
+        let slot = self.conversations().slot(conversation);
+        let files = slot.file_gate().enter(Purpose::Demand).await;
+        self.restore_tree_under_gate(conversation, files).await
+    }
+
+    /// Ensures `conversation`'s live tree is open and fully restored for an
+    /// RPC command whose caller already holds a file-gate lease (such as a
+    /// change watch).
+    ///
+    /// Waits for any open or restore in flight before answering so concurrent
+    /// calls never read a half-restored tree. When no tree is open, spawns the
+    /// restore on `tree_openers` so cancelling `port` never drops an open
+    /// mid-flight after publication, and refuses instead of blocking when a
+    /// reservation waits on the file gate.
+    pub(crate) async fn ensure_tree_for_call(
+        &self,
+        conversation: &ConversationId,
+        port: &RpcPort,
+    ) -> Result<(), String> {
+        let root = root_of(conversation);
+        let ready = tokio::select! {
+            tree = self.agent().ready_tree(&root) => tree,
+            () = port.cancelled() => return Err("the command was stopped".to_owned()),
+        };
+        if ready.is_some() {
+            return Ok(());
+        }
+        if self.is_closing() {
+            return Err("the backend is shutting down".to_owned());
+        }
+        let slot = self.conversations().slot(conversation);
+        let Some(files) = slot.file_gate().try_enter(Purpose::Demand) else {
+            return Err("the conversation is being closed".to_owned());
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let shard = self.this();
+        let conversation = conversation.clone();
+        self.tree_openers().spawn_local(async move {
+            let result = shard.restore_tree_under_gate(&conversation, files).await;
+            let _ = tx.send(result);
+        });
+        tokio::select! {
+            restored = rx => restored.unwrap_or_else(|_| Err("the backend is shutting down".to_owned())),
+            () = port.cancelled() => Err("the command was stopped".to_owned()),
+        }
+    }
+
+    async fn restore_tree_under_gate(
+        &self,
+        conversation: &ConversationId,
+        _files: GateLease,
+    ) -> Result<(), String> {
         let services = self.services();
         services
             .control
@@ -443,7 +496,6 @@ impl Shard {
             .filter(|record| record.owner == *self.user())
             .ok_or("the conversation is gone")?;
         let slot = self.conversations().slot(conversation);
-        let _files = slot.file_gate().enter(Purpose::Demand).await;
         let _settings = slot.settings.acquire().await;
         match self
             .prepare_frame(
