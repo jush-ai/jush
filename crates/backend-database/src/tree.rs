@@ -1445,6 +1445,15 @@ pub fn turn_blocks(connection: &Connection, node: &NodeId, turn: &TurnId) -> Res
     Ok(Some(blocks_of(connection, node, &path, &kinds, from..end)?.into_iter().map(|(_, block)| block).collect()))
 }
 
+/// Whether `node`'s current path holds the block `id`, read from the store,
+/// as an agent that has ended has it (`SessionStore::position` reads a live
+/// one's).
+pub fn holds_block(connection: &Connection, node: &NodeId, id: &BlockId) -> Result<bool, StorageError> {
+    let path = Path::read(connection, node.as_str())?;
+    let length = decode("path_runs", "length", usize::try_from(path.len()))?;
+    Ok(Transcript::Agent(node.clone()).block_index(connection, id, length)?.is_some())
+}
+
 /// The blocks at the positions `range` of `node`'s current path, all of
 /// which it holds.
 pub fn agent_blocks(connection: &Connection, node: &NodeId, range: Range<usize>) -> Result<Vec<Block>, StorageError> {

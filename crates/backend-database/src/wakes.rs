@@ -18,7 +18,7 @@ use super::control::ControlService;
 
 const TABLE: &str = "pending_wakes";
 
-const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice";
+const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice, recipient_node";
 
 /// A wake a message asked for, until its sender is woken.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub struct PendingWake {
     /// The conversation the message went to, and its block there.
     pub recipient: ConversationId,
     pub message: BlockId,
+    /// The recipient's agent the message reached; none for its main agent.
+    pub recipient_node: Option<NodeId>,
     /// The conversation that sent it, and its agent that the end wakes.
     pub sender: ConversationId,
     pub sender_node: NodeId,
@@ -38,14 +40,15 @@ impl ControlService {
     pub async fn keep_wake(&self, wake: PendingWake) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                "INSERT OR IGNORE INTO pending_wakes (recipient_id, message_id, sender_id, sender_node, notice)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR IGNORE INTO pending_wakes (recipient_id, message_id, sender_id, sender_node, notice, recipient_node)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     wake.recipient.as_str(),
                     wake.message.as_str(),
                     wake.sender.as_str(),
                     wake.sender_node.as_str(),
                     wake.notice.as_ref().map(to_json),
+                    wake.recipient_node.as_ref().map(NodeId::as_str),
                 ],
             )?;
             Ok(())
@@ -124,6 +127,10 @@ fn wake(row: &Row<'_>) -> Result<PendingWake, StorageError> {
     Ok(PendingWake {
         recipient: decode(TABLE, "recipient_id", ConversationId::try_from(row.get::<_, String>("recipient_id")?))?,
         message: decode(TABLE, "message_id", BlockId::try_from(row.get::<_, String>("message_id")?))?,
+        recipient_node: row
+            .get::<_, Option<String>>("recipient_node")?
+            .map(|node| decode(TABLE, "recipient_node", NodeId::try_from(node)))
+            .transpose()?,
         sender: decode(TABLE, "sender_id", ConversationId::try_from(row.get::<_, String>("sender_id")?))?,
         sender_node: decode(TABLE, "sender_node", NodeId::try_from(row.get::<_, String>("sender_node")?))?,
         notice: row

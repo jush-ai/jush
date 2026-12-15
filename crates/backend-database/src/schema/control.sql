@@ -485,9 +485,10 @@ CREATE INDEX schedule_runs_by_schedule ON schedule_runs (schedule_id, at);
 -- The wakes a message to another conversation asked for (`jush conversation
 -- send --wake-when-done`), each kept until its sender is woken: the
 -- recipient and the message's block there, the sending conversation and
--- agent, which the end of the work the message started wakes, and once that
+-- agent, which the end of the work the message started wakes, once that
 -- work ended, the notice to deliver, as JSON, an agent message of the shared
--- types, which a failed delivery keeps for the next try. Either
+-- types, which a failed delivery keeps for the next try, and the node of the
+-- recipient's agent the message reached, null for its main agent. Either
 -- conversation's deletion drops it.
 CREATE TABLE pending_wakes (
   recipient_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
@@ -495,6 +496,7 @@ CREATE TABLE pending_wakes (
   sender_id    TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
   sender_node  TEXT NOT NULL,
   notice       TEXT,
+  recipient_node TEXT,
   PRIMARY KEY (recipient_id, message_id)
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
