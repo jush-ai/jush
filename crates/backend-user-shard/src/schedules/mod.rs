@@ -35,7 +35,7 @@ use jush_backend_database::tree;
 use jush_backend_page_sync::Part;
 use jush_backend_providers::vault::seal::Row;
 use jush_shared_types::{NodeId, ScheduleId, Timestamp};
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::schedules::{
     ConversationSchedule, IfBusy, LastRun, MonthDay, NEW_NAME, RUNS_SHOWN, Repeat, RepeatUnit, ScheduleAgent,
     ScheduleDto, SchedulePatch, ScheduleRunDto, Task, Timing, Trigger, Weekday,
@@ -59,6 +59,10 @@ pub(crate) struct Schedules {
     /// When each change watch last tried its command, recorded or not, as
     /// for an offline device, from which its next check counts.
     tried: RefCell<HashMap<ScheduleId, Timestamp>>,
+    /// Active change-watch checks running on a device, keyed by each check's
+    /// unique `tool_use_id` so a background process left behind by an earlier
+    /// check cannot regain RPC access when a later check starts.
+    active_watches: RefCell<HashSet<(ConversationId, DeviceId, NodeId, String)>>,
 }
 
 /// What a schedule has under way in the shard: a URL's burst waiting out its
@@ -281,19 +285,27 @@ impl Shard {
         })
     }
 
-    /// The subagent `schedule` wakes, by its number and description; none for
-    /// the main agent, and for an agent its conversation no longer has.
-    async fn schedule_agent(&self, schedule: &StoredSchedule) -> Result<Option<ScheduleAgent>, StorageError> {
+    /// The stored node record of the subagent `schedule` wakes; none for the
+    /// main agent, or for a subagent the conversation no longer has.
+    pub(crate) async fn schedule_agent_record(
+        &self,
+        schedule: &StoredSchedule,
+    ) -> Result<Option<jush_agent_store::NodeRecord>, StorageError> {
         let Some(node) = schedule.agent.clone() else {
             return Ok(None);
         };
-        let record = self
+        Ok(self
             .services()
             .conversations
             .read(&schedule.conversation, move |connection| tree::node_record(connection, &node))
             .await?
-            .flatten();
-        Ok(record.map(|record| ScheduleAgent {
+            .flatten())
+    }
+
+    /// The subagent `schedule` wakes, by its number and description; none for
+    /// the main agent, and for an agent its conversation no longer has.
+    async fn schedule_agent(&self, schedule: &StoredSchedule) -> Result<Option<ScheduleAgent>, StorageError> {
+        Ok(self.schedule_agent_record(schedule).await?.map(|record| ScheduleAgent {
             number: record.number,
             description: record.description,
         }))
@@ -304,16 +316,28 @@ impl Shard {
     /// the conversation does, and for a subagent with no placement of its
     /// own.
     pub(crate) async fn agent_placement(&self, schedule: &StoredSchedule) -> Result<Option<Placement>, StorageError> {
-        let Some(node) = schedule.agent.clone() else {
-            return Ok(None);
-        };
-        let record = self
-            .services()
-            .conversations
-            .read(&schedule.conversation, move |connection| tree::node_record(connection, &node))
+        Ok(self
+            .schedule_agent_record(schedule)
             .await?
-            .flatten();
-        Ok(record.and_then(|record| record.placement))
+            .and_then(|record| record.placement))
+    }
+
+    /// Whether the specific change-watch check `call` of `conversation`'s
+    /// agent `node` is running on `device` right now, so RPC calls from that
+    /// check are admitted on a device that only an ended subagent worked on.
+    pub(crate) fn watch_active_on(
+        &self,
+        conversation: &ConversationId,
+        device: &DeviceId,
+        node: &NodeId,
+        call: &str,
+    ) -> bool {
+        self.schedules().active_watches.borrow().contains(&(
+            conversation.clone(),
+            device.clone(),
+            node.clone(),
+            call.to_owned(),
+        ))
     }
 
     /// When the schedule next fires by itself, as its menu says it.

@@ -48,7 +48,7 @@ use std::sync::Arc;
 use jush_agent_server::AgentServer;
 use jush_backend_cloud::machine::Cloud;
 use jush_plugin_host::UserPlugins;
-use jush_runner_client::{ARRIVAL, Pipes};
+use jush_runner_client::{ARRIVAL, CommandCatalog, Pipes};
 use jush_backend_runners::devices::Devices;
 use jush_backend_runners::router::CommandRouter;
 use jush_shared_gates::{KeyedSerialGate, SerialGate};
@@ -111,6 +111,8 @@ pub struct Shard {
     pipes: Pipes,
     /// Each agent node's commands, for the rpc calls of its jobs.
     commands: CommandRouter,
+    /// The native command packages and artifact resolver of this shard.
+    catalog: CommandCatalog,
     /// Every task the shard spawns, which its close waits for.
     tasks: TaskTracker,
     /// Cancelled when the shard starts closing: it takes no new runner.
@@ -229,10 +231,12 @@ impl Shard {
             Rc::new(services.control.clone()),
             Rc::new(services.sync.of(&user)),
         );
+        let catalog = services.native.catalog(&services.public_url);
         let ConversationParts { agent, titles, suggested_replies } = conversation::conversation_parts(
             shard.clone(),
             user.clone(),
             services.clone(),
+            catalog.clone(),
             http.clone(),
         );
         let devices = Devices::new(
@@ -251,6 +255,7 @@ impl Shard {
             devices,
             pipes: Pipes::new(ARRIVAL),
             commands: CommandRouter::default(),
+            catalog,
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
             agent,
@@ -356,6 +361,10 @@ impl Shard {
 
     pub fn commands(&self) -> &CommandRouter {
         &self.commands
+    }
+
+    pub(crate) fn catalog(&self) -> &CommandCatalog {
+        &self.catalog
     }
 
     pub fn tasks(&self) -> &TaskTracker {

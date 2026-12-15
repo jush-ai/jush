@@ -70,6 +70,7 @@ use jush_backend_database::tree::SqliteTreeStore;
 use jush_backend_device_access::shells::ShardShellEnvironments;
 use jush_backend_device_access::{DeviceShard, conversation_of};
 use jush_backend_page_sync::Part;
+use jush_runner_client::CommandCatalog;
 use jush_shared_types::NodeId;
 use jush_web_api_protocol::ids::UserId;
 
@@ -112,6 +113,7 @@ pub(crate) fn conversation_parts(
     shard: Weak<Shard>,
     user: UserId,
     services: Arc<Services>,
+    catalog: CommandCatalog,
     http: reqwest::Client,
 ) -> ConversationParts {
     let marks = services.sync.of(&user);
@@ -181,10 +183,7 @@ pub(crate) fn conversation_parts(
         }),
         context: context_sources(&shard, &services),
         providers,
-        shells: Rc::new(ShardShellEnvironments::new(
-            devices,
-            services.native.catalog(&services.public_url),
-        )),
+        shells: Rc::new(ShardShellEnvironments::new(devices, catalog)),
         stores,
         clock: services.clock.clone(),
         ids: Rc::new(RandomIds),

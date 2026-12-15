@@ -126,10 +126,18 @@ impl Shard {
             Ok(Some(record)) if record.owner == *self.user() && !record.archived() => record,
             _ => return Err(Unrunnable::Gone),
         };
-        // The device its agent works on: a subagent's own, else the
-        // conversation's.
-        let device = match self.agent_placement(schedule).await.ok().flatten() {
-            Some(placement) => placement.device.and_then(|device| DeviceId::try_from(device).ok()),
+        // The device its agent works on: a subagent's own device when it moved
+        // to one, else the conversation's primary device (including a subagent
+        // that only changed its directory on the primary device).
+        let agent_device = self
+            .agent_placement(schedule)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|placement| placement.device)
+            .and_then(|device| DeviceId::try_from(device).ok());
+        let device = match agent_device {
+            Some(device) => Some(device),
             None => self
                 .device_shard()
                 .resolve_target(&record)
@@ -266,6 +274,9 @@ impl Shard {
         run.turn = Some(turn.clone());
         control.update_schedule_run(run.clone()).await.map_err(|error| error.to_string())?;
         self.mark(Part::Conversation(conversation.clone()));
+        self.restore_tree(&conversation).await?;
+        let root = root_of(&conversation);
+        let agent = schedule.agent.clone().unwrap_or_else(|| root.clone());
         let prompt = message::prompt_of(schedule, fired.task.as_deref());
         let text = match fired.payload {
             Payload::None => message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::None),
@@ -277,15 +288,14 @@ impl Shard {
                 &message::Extra::Change { before, now },
             ),
             Payload::Calls(calls) => {
-                let written = self.write_bodies(&conversation, &run.id, &calls).await?;
+                let recipient = self.agent().wake_recipient(&root, &agent).await?;
+                let written = self.write_bodies(&conversation, &recipient, &run.id, &calls).await?;
                 message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Calls { calls, written })
             }
             Payload::Done(finished) => {
                 message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Done(finished))
             }
         };
-        self.restore_tree(&conversation).await?;
-        let root = root_of(&conversation);
         let message = QueuedMessage {
             comments: Vec::new(),
             id: turn.clone(),
@@ -301,7 +311,6 @@ impl Shard {
             message,
             steer: schedule.if_busy == IfBusy::Steer,
         };
-        let agent = schedule.agent.clone().unwrap_or_else(|| root.clone());
         let took = self.agent().wake(&root, &agent, wake).await?;
         // Named once the agent holds the message: a settle before reads the
         // main agent, which does not hold it, and waits, where an ended

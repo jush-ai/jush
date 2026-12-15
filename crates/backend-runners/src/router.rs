@@ -47,6 +47,17 @@ impl CommandRegistration {
     pub fn replace(&self, commands: Rc<CommandSet>, selection: CommandSelection) {
         self.0.commands.replace(Commands { set: commands, selection });
     }
+
+    /// The manifest of the node's commands now.
+    pub fn selection(&self) -> CommandSelection {
+        self.0.commands.borrow().selection.clone()
+    }
+
+    /// Whether this registration already holds the exact same command set as
+    /// `commands`.
+    pub fn same_commands(&self, commands: &Rc<CommandSet>) -> bool {
+        Rc::ptr_eq(&self.0.commands.borrow().set, commands)
+    }
 }
 
 impl Drop for Node {
@@ -109,6 +120,20 @@ impl CommandRouter {
             return Err(format!("node {node} belongs to another conversation"));
         }
         Ok(registered)
+    }
+
+    /// The live registration and manifest of `node` for `conversation`, when
+    /// one is already held.
+    pub fn registered(
+        &self,
+        node: &str,
+        conversation: &ConversationId,
+    ) -> Option<(CommandRegistration, CommandSelection)> {
+        let registered = self.nodes.borrow().get(node).and_then(Weak::upgrade)?;
+        (registered.conversation == *conversation).then(|| {
+            let selection = registered.commands.borrow().selection.clone();
+            (CommandRegistration(registered), selection)
+        })
     }
 
     /// The manifest of `node`'s commands, provided it is registered for

@@ -46,6 +46,39 @@ enum GoOn {
 }
 
 impl<H: DeviceResolver> Tree<H> {
+    /// The agent of the tree that [`Self::wake`] would give a message for
+    /// `agent` to now: `agent` itself when it is live or would go on, else the
+    /// nearest live ancestor above it.
+    pub(crate) async fn wake_recipient(&self, agent: &NodeId) -> Result<NodeId, String> {
+        let root = self.root.id();
+        if agent == root || self.live_agent(agent).is_some() {
+            return Ok(agent.clone());
+        }
+        if let Some(record) = self.store.node(agent).await.map_err(|error| error.to_string())?
+            && record.side.is_none()
+            && !record
+                .closed
+                .as_ref()
+                .is_some_and(|close| matches!(close.phase, ClosePhase::Aborted))
+            && record
+                .parent
+                .as_ref()
+                .is_some_and(|parent| self.live_agent(parent).is_some())
+        {
+            return Ok(agent.clone());
+        }
+        let mut current = agent.clone();
+        loop {
+            current = match self.store.node(&current).await.map_err(|error| error.to_string())? {
+                Some(record) => record.parent.unwrap_or_else(|| root.clone()),
+                None => root.clone(),
+            };
+            if current == *root || self.live_agent(&current).is_some() {
+                return Ok(current);
+            }
+        }
+    }
+
     /// Gives `wake` to the agent `agent`, or to the nearest live agent above
     /// it when that one cannot take it, and answers the agent that took it.
     pub(crate) async fn wake(self: &Rc<Self>, agent: &NodeId, wake: Wake<'_>) -> Result<NodeId, String> {

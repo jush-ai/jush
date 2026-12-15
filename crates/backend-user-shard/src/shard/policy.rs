@@ -80,6 +80,13 @@ impl ShardPolicy {
     }
 }
 
+/// Whether an RPC command reads or mutates the conversation's live agent
+/// tree, so a call from a change watch restores an idle tree on demand.
+fn needs_live_tree(path: &[String]) -> bool {
+    matches!(path.first().map(String::as_str), Some(jush_device_interface::JUSH_ROOT))
+        && matches!(path.get(1).map(String::as_str), Some("agent" | "shell"))
+}
+
 /// One device's runner lines, stored in the backend's log under the device's ID.
 struct DeviceLines {
     log: ServerLog,
@@ -122,8 +129,7 @@ async fn watches(shard: &Shard, conversation: &ConversationId) -> GateLease {
 impl LinkPolicy for ShardPolicy {
     fn programs(&self) -> Option<CommandCatalog> {
         let shard = self.shard.upgrade()?;
-        let services = shard.services();
-        Some(services.native.catalog(&services.public_url))
+        Some(shard.catalog().clone())
     }
 
     fn device_log(&self) -> Option<Rc<dyn DeviceLog>> {
@@ -151,7 +157,12 @@ impl LinkPolicy for ShardPolicy {
             let Ok(conversation) = ConversationId::try_from(conversation) else {
                 return Ok(());
             };
-            if let Ok(devices) = shard.device_shard().conversation_devices(&conversation).await
+            let active_watch = job.caller.as_ref().is_some_and(|caller| {
+                caller.turn.is_none()
+                    && shard.watch_active_on(&conversation, &self.device, &caller.node, &caller.tool_use_id)
+            });
+            if !active_watch
+                && let Ok(devices) = shard.device_shard().conversation_devices(&conversation).await
                 && !devices.iter().any(|each| each.device == self.device)
             {
                 return Err("this device is no longer one of the conversation's".into());
@@ -171,6 +182,14 @@ impl LinkPolicy for ShardPolicy {
         Box::pin(async move {
             let shard = shard.map_err(RpcError::Failed)?;
             let commands = shard.commands().commands_of(&job).map_err(RpcError::Failed)?;
+            if needs_live_tree(&invocation.path)
+                && let Ok(conversation) = ConversationId::try_from(job.context.conversation.clone())
+            {
+                shard
+                    .ensure_tree_for_call(&conversation, &port)
+                    .await
+                    .map_err(RpcError::Failed)?;
+            }
             commands.dispatch(invocation, port).await
         })
     }
