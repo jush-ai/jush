@@ -20,7 +20,7 @@ use jush_backend_database::conversation_index::ConversationRecord;
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Registration;
 use jush_conversation_lane_protocol::{
-    ClientFrame, Follow, Followed, Refusal, SendMessage, ServerFrame, ShellStatus,
+    ClientFrame, Follow, Followed, Refusal, RemoveOutcome, SendMessage, ServerFrame, ShellStatus,
     TranscriptPatch,
 };
 use jush_shared_types::{Block, BlockId, ModelSelection, NodeId, TurnId, UserContentBlock};
@@ -220,6 +220,13 @@ struct Session {
     prompts: VecDeque<Prompting>,
     /// The messages this session sent, which the client has already.
     sent: HashSet<TurnId>,
+    /// The messages this session added to the shard's shown turns, under the
+    /// number `shows`.
+    shown: Vec<TurnId>,
+    shows: u64,
+    /// Cancelled once the client is gone, which the task may notice only
+    /// after a wait.
+    ended: CancellationToken,
     /// The model the client was last told the conversation infers with.
     model: Option<ModelSelection>,
     /// The credential requests the client was told of.
@@ -262,6 +269,9 @@ impl Shard {
             retry: Retry::default(),
             prompts: VecDeque::new(),
             sent: HashSet::new(),
+            shown: Vec::new(),
+            shows: self.shown_turns().session(),
+            ended: ended.clone(),
             model: None,
             asked: HashSet::new(),
             latest,
@@ -352,9 +362,43 @@ impl Session {
             && matches!(self.state, Conversation::Made(Some(_)))
         {
             self.state = Conversation::Made(None);
+            self.unshow_all();
         }
     }
 
+    /// Counts the turns answering `message`, which this session sends, as
+    /// shown by the client.
+    fn show(&mut self, message: &TurnId) {
+        let shown = self.shard.shown_turns();
+        self.shown.retain(|sent| shown.holds(&self.conversation, sent));
+        shown.add(&self.conversation, self.shows, message, &self.ended);
+        self.shown.push(message.clone());
+    }
+
+    /// No longer counts `message`, which the conversation did not take or
+    /// took out of its queue.
+    fn unshow(&mut self, message: &TurnId) {
+        if let Some(index) = self.shown.iter().position(|shown| shown == message) {
+            self.shown.swap_remove(index);
+            self.shard.shown_turns().remove(&self.conversation, message);
+        }
+    }
+
+    /// The client no longer follows what this session sent.
+    fn unshow_all(&mut self) {
+        let shown = std::mem::take(&mut self.shown);
+        let judged = !self.shard.rest_pending(&self.conversation);
+        self.shard.shown_turns().release(&self.conversation, &shown, judged);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.unshow_all();
+    }
+}
+
+impl Session {
     fn became_latest(&self) {
         self.latest.send_replace(Some(self.conversation.clone()));
     }
@@ -685,7 +729,9 @@ impl Session {
                     let chunk = chunk(&id, ContentBlock::Text(TextContent::new(error.message.as_str())));
                     self.peer.update(&self.id, SessionUpdate::AgentMessageChunk(chunk)).await?;
                 }
+                self.told_end(index);
             }
+            Block::Response(_) => self.told_end(index),
             Block::User(user) => {
                 let own = self.sent.contains(&user.turn_id);
                 if self.told.insert(id.clone(), Told::Whole).is_none() && !own {
@@ -731,6 +777,22 @@ impl Session {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Notes that the client was told the block at `index`, which may end a
+    /// turn answering a message this session sent.
+    fn told_end(&self, index: usize) {
+        let Conversation::Made(Some(following)) = &self.state else {
+            return;
+        };
+        let message = following.blocks[..index].iter().rev().find_map(|block| match block {
+            Block::User(user) => Some(&user.turn_id),
+            _ => None,
+        });
+        if let Some(message) = message.filter(|message| self.shown.contains(*message)) {
+            let end = following.blocks[index].id();
+            self.shard.shown_turns().told(&self.conversation, message, end);
+        }
     }
 
     /// Says that the answer starts over, when a retry took back part of it the
@@ -783,6 +845,7 @@ impl Session {
             return Err(end);
         }
         self.sent.insert(message.clone());
+        self.show(&message);
         let LaneAnswer { refused, sent } = self.frame(ClientFrame::Send(send)).await?;
         let taken = sent
             .iter()
@@ -793,6 +856,8 @@ impl Session {
                 message,
                 stopped: false,
             });
+        } else {
+            self.unshow(&message);
         }
         let why = refused.iter().chain(&sent).find_map(|frame| match frame {
             ServerFrame::Rejected { refusal, .. } => Some(refusal.clone()),
@@ -811,13 +876,16 @@ impl Session {
 
     /// Makes the conversation with the message, as the page's first send does.
     async fn first_prompt(&mut self, request: RequestId, send: SendMessage) -> Result<(), End> {
+        let message = send.message_id.clone();
+        self.show(&message);
         let Conversation::Draft(draft) = &self.state else {
+            self.unshow(&message);
             return Ok(());
         };
-        let message = send.message_id.clone();
         let answer = match self.shard.make_draft(&self.conversation, draft, send).await {
             Ok(answer) => answer,
             Err(error) => {
+                self.unshow(&message);
                 self.peer.respond(request, Err::<PromptResponse, _>(error)).await?;
                 return Ok(());
             }
@@ -831,7 +899,10 @@ impl Session {
                 message,
                 stopped: false,
             }),
-            FirstMessageAnswer::Refused { refusal } => self.refused(request, Some(refusal)).await?,
+            FirstMessageAnswer::Refused { refusal } => {
+                self.unshow(&message);
+                self.refused(request, Some(refusal)).await?
+            }
         }
         self.follow().await
     }
@@ -871,8 +942,15 @@ impl Session {
             let Some(at) = self.prompts.iter().position(|prompt| prompt.message == message_id) else {
                 continue;
             };
-            let answer = self.frame(ClientFrame::DequeueMessage { message_id }).await?;
+            let answer = self.frame(ClientFrame::DequeueMessage { message_id: message_id.clone() }).await?;
+            // A message the turn took already may still be answered.
+            let removed = answer.sent.iter().any(|frame| {
+                matches!(frame, ServerFrame::RemoveResult { id, outcome: RemoveOutcome::Removed, .. } if id == message_id.as_str())
+            });
             self.take(answer.sent).await?;
+            if removed {
+                self.unshow(&message_id);
+            }
             if let Some(prompt) = self.prompts.remove(at) {
                 self.peer.respond(prompt.request, Ok(PromptResponse::new(StopReason::Cancelled))).await?;
             }
@@ -1023,6 +1101,7 @@ impl Session {
         let idle = !tree.works();
         let queued = self.queued();
         let mut answers = Vec::new();
+        let mut left = Vec::new();
         let turns = self.turns.borrow();
         let blocks = &following.blocks;
         self.prompts.retain(|prompt| {
@@ -1034,10 +1113,18 @@ impl Session {
             if !idle && !later_turn {
                 return true;
             }
+            if turn.is_none() {
+                left.push(prompt.message.clone());
+            }
             answers.push((prompt.request.clone(), outcome(prompt, turn.map(|(turn, _)| turn), &turns)));
             false
         });
         drop(turns);
+        // A message cleared from the queue, as a page may, is answered by no
+        // turn.
+        for message in &left {
+            self.unshow(message);
+        }
         for (request, answer) in answers {
             self.peer.respond(request, answer.map(PromptResponse::new)).await?;
         }

@@ -15,7 +15,7 @@
 //!
 //! A turn notifies only when the user asked for it: one a schedule's message
 //! or another conversation's started notifies nothing
-//! (`jush_agent_session::AgentSession::take_turn_end_asked_by_user`), and its
+//! (`jush_agent_session::AgentSession::take_turn_ends_asked_by_user`), and its
 //! agent tells what is worth telling with `jush notify send`. A schedule's
 //! run queued behind the user's turn never hides it (§ Telling turns apart).
 //! The same end, kept on the conversation's row, is what alone marks the
@@ -24,7 +24,10 @@
 //!
 //! A turn the user stopped notifies nothing, since the user was there, and
 //! the end of a turn notifies no session one of whose pages is in front of
-//! the user, focused and visible: the page shows it.
+//! the user, focused and visible: the page shows it. The end of a turn that
+//! answers an ACP client's prompt, while that client follows the conversation
+//! or once it was told the end, neither notifies nor marks the conversation
+//! unread: the client shows it (`crate::acp::ShownTurns`).
 //!
 //! # The device in use
 //!
@@ -41,11 +44,11 @@
 //!
 //! A turn's end is told apart from the turns that ended before by the turn that
 //! had ended last when the tree started to work, which the shard keeps while it
-//! works. The session keeps the latest end of a turn the user asked for, judged
-//! as the turn's inputs and end arrived, and the shard takes it at each rest:
-//! the one it took at the rest after work is the one notified of, so a turn
-//! that starts after it never stands in for it, and a compaction or a retry
-//! since changes nothing.
+//! works. The session keeps the ends of turns the user asked for, judged as
+//! each turn's inputs and end arrived, and the shard takes them at each rest:
+//! the latest of those it took at the rest after work that no ACP client
+//! shows is the one notified of, so a turn that starts after it never stands
+//! in for it, and a compaction or a retry since changes nothing.
 //!
 //! - A turn that starts and ends between two status changes still notifies.
 //! - Work that ends no turn, such as a compaction or a retry the user stopped,
@@ -207,12 +210,18 @@ impl Shard {
         &self.notifications
     }
 
+    /// Whether the conversation's tree works on something whose rest
+    /// `follow_turn_end` has yet to judge.
+    pub(crate) fn rest_pending(&self, conversation: &ConversationId) -> bool {
+        self.notifications.working.borrow().contains_key(conversation)
+    }
+
     /// Follows the conversation's status: as its tree starts to run, notes
     /// the turn that had ended last; as it rests after work that ended a
     /// turn, runs the schedules that wait for it to finish
     /// (`Shard::fire_done`), and notifies of the latest turn the user asked
-    /// for that ended since, unless the user stopped the last one. Called on
-    /// each change of the tree's status.
+    /// for that ended since and no ACP client shows, unless the user stopped
+    /// the last one. Called on each change of the tree's status.
     pub(crate) fn follow_turn_end(&self, conversation: &ConversationId) {
         if self.is_closing() {
             return;
@@ -233,7 +242,14 @@ impl Shard {
                 let session = tree.root().session();
                 // Taken at every rest, whatever follows, so a turn is
                 // notified of at most once, and only at the rest after it.
-                let asked = session.take_turn_end_asked_by_user();
+                // A turn an ACP client shows is the client's, as a page in
+                // front of the user shows it.
+                let ends = session.take_turn_ends_asked_by_user();
+                let taken = ends.len();
+                let asked = self.shown_turns().unshown(conversation, ends);
+                if taken > 0 && asked.is_none() {
+                    tracing::info!(event = "conversation.turn_end_shown", %conversation, "an ACP client shows the ends of the turns it asked for");
+                }
                 let Some(before) = working.remove(conversation) else {
                     return;
                 };
@@ -253,7 +269,7 @@ impl Shard {
                 if last.outcome == TurnOutcome::Stopped {
                     return;
                 }
-                let Some(ended) = asked else {
+                let Some(ended) = asked.map(|asked| asked.end) else {
                     return;
                 };
                 let this = self.this();

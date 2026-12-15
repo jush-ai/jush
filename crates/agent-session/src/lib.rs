@@ -1102,8 +1102,8 @@ impl AgentSession {
         })
     }
 
-    /// Takes the latest turn the user asked for that ended with an answer
-    /// or an error since the last take, as it ended; none when none did.
+    /// Takes the turns the user asked for that ended with an answer or an
+    /// error since the last take, as they ended, in order.
     ///
     /// The user asked for a turn that their own message or steer started or
     /// joined, or that continues work they last asked for; not one a
@@ -1111,13 +1111,19 @@ impl AgentSession {
     /// continues it, until the user writes again. Each turn is judged as its
     /// inputs and its end arrive, so a compaction or a retry since changes
     /// nothing.
-    pub fn take_turn_end_asked_by_user(&self) -> Option<EndedTurn> {
-        self.shared.update(|core| core.transcript.take_asked_end()).map(|end| EndedTurn {
-            id: end.id,
-            at: end.at,
-            outcome: if end.failed { TurnOutcome::Failed } else { TurnOutcome::Answered },
-            answer: end.answer,
-        })
+    pub fn take_turn_ends_asked_by_user(&self) -> Vec<AskedTurnEnd> {
+        let ends = self.shared.update(|core| core.transcript.take_asked_ends());
+        ends.into_iter()
+            .map(|end| AskedTurnEnd {
+                request: end.request,
+                end: EndedTurn {
+                    id: end.id,
+                    at: end.at,
+                    outcome: if end.failed { TurnOutcome::Failed } else { TurnOutcome::Answered },
+                    answer: end.answer,
+                },
+            })
+            .collect()
     }
 
     /// The record of the last turn when it failed: the `error` block that
@@ -1815,4 +1821,13 @@ pub struct EndedTurn {
     pub outcome: TurnOutcome,
     /// The Markdown of its last text that is not blank.
     pub answer: Option<String>,
+}
+
+/// The end of a turn the user asked for, as
+/// [`AgentSession::take_turn_ends_asked_by_user`] takes it: the request it
+/// answers, which the latest message before it names, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedTurnEnd {
+    pub request: Option<TurnId>,
+    pub end: EndedTurn,
 }

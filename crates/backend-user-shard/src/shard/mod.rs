@@ -182,6 +182,8 @@ pub struct Shard {
     /// The turns its conversations' trees work on, and the agents' own
     /// notifications, for the user's push notifications.
     pub(crate) notifications: Notifications,
+    /// The messages ACP clients sent, whose turns' ends they show.
+    pub(crate) shown_turns: crate::acp::ShownTurns,
     /// The videos' jobs borrowers of the user's lent entries asked for.
     lent_jobs: lent_media::LentJobs,
     /// The media jobs the user's calls asked for, while they run.
@@ -276,6 +278,7 @@ impl Shard {
             restart_resumes: RestartResumes::default(),
             idle_compactions: IdleCompactions::default(),
             notifications: Notifications::default(),
+            shown_turns: crate::acp::ShownTurns::default(),
             lent_jobs: lent_media::LentJobs::default(),
             media_jobs: media_jobs::MediaJobs::default(),
         }

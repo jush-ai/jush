@@ -41,6 +41,10 @@
 //! answer is `cancelled` after a stop, an error when the turn failed, also
 //! when only its closing save did, else `end_turn`.
 //!
+//! The client shows the turns that answer its prompts: while it follows the
+//! conversation, or once it was told their ends, those ends mark nothing
+//! unread and notify nothing (`shown.rs`).
+//!
 //! # Followed sessions
 //!
 //! A connection follows a session while one of its prompts waits, and the one
@@ -50,7 +54,10 @@
 mod prompt;
 mod session;
 mod settings;
+mod shown;
 mod updates;
+
+pub(crate) use shown::ShownTurns;
 
 use std::collections::HashMap;
 use std::rc::Rc;
