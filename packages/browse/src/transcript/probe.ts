@@ -159,7 +159,12 @@ export function probe(which: number, name: string, actedMs: number): void {
   const surface = () => list()?.closest('[data-session-surface]')
   /** The element of `root` that scrolls its rows, `root` itself where it does. */
   const scrollerOf = (root: HTMLElement): HTMLElement | null => {
+    // ScrollArea hides overflow while the rows fit. Waiting for the first
+    // overflow misses the start of a reply and can pick a row's own scroller.
     for (const element of [root, ...root.querySelectorAll<HTMLElement>('*')]) {
+      if (element.classList.contains('scroll-area-viewport')) {
+        return element
+      }
       const overflow = getComputedStyle(element).overflowY
       if (overflow === 'auto' || overflow === 'scroll') {
         return element
