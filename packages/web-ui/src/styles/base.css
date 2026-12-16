@@ -1721,7 +1721,14 @@ html[data-theme="light"] .file-pill {
   margin-top: 0;
 }
 
-.markdown-body :is(ul, ol, .table-scroll, hr) + :not(h1, h2, h3) {
+/* Name the blocks that can follow a list, table, or rule. An unrestricted
+   sibling here makes Chromium restyle every transcript row on a scroll.
+   A document also marks its blocks, including raw HTML, with their line. */
+.markdown-body :is(ul, ol, .table-scroll, hr) + :where(
+  p, pre, blockquote, ul, ol, hr, h4, h5, h6, span, details, dl, figure, table,
+  .code-block, .table-scroll, .markdown-alert, .attachment-block, .reply-block,
+  [data-source-line]
+):not(h1, h2, h3) {
   margin-top: calc(2 * var(--markdown-block-gap));
 }
 
@@ -2263,7 +2270,7 @@ html[data-theme="light"] .file-pill {
 .markdown-body .math-waiting,
 .markdown-body > [data-math-held],
 [data-math-held-after] > .markdown-body[data-math-waiting]:not([data-shown]) ~ *,
-[data-row-key][data-math-held-row] ~ [data-row-key] {
+[data-math-held-row] ~ [data-row-key] {
   visibility: hidden;
 }
 

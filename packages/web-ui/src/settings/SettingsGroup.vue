@@ -50,7 +50,9 @@ defineProps<{
 </template>
 
 <style>
-.settings-card > * + * {
+/* A universal sibling selector makes Chromium restyle unrelated rows
+   whenever a virtual list inserts a sibling, even with Settings closed. */
+.settings-card > :where(:not(:first-child)) {
   border-top: 1px solid var(--line-subtle);
 }
 
