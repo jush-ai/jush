@@ -438,6 +438,7 @@
       "suggestedRepliesKeywords": "sugestões,respostas,resposta rápida",
       "outputSpeedKeywords": "tokens,velocidade,tokens por segundo",
       "sendKeywords": "direcionar,fila,enter,steer,queue",
+      "enterOnPhoneKeywords": "enter,nova linha,quebra de linha,teclado,celular,telefone,móvel",
       "restartKeywords": "reiniciar,atualização,continuar",
       "retryKeywords": "limite de uso,cota,redefinir",
       "compactIdleKeywords": "compactação,compactar,cache do prompt,inativo,resumo",

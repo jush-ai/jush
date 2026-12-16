@@ -608,6 +608,15 @@ pub enum SendWhileRunning {
     Queue,
 }
 
+/// What Enter does in a message field on a phone: start a new line or send.
+/// Absent means new line. A computer's Enter always sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EnterOnPhone {
+    NewLine,
+    Send,
+}
+
 /// The least prompt cache lifetime for which an idle conversation compacts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum IdleLifetime {
@@ -834,6 +843,15 @@ pub struct Preferences {
     #[schemars(with = "SendWhileRunning")]
     #[garde(skip)]
     pub send_while_running: Option<SendWhileRunning>,
+    /// What Enter does in a message field on a phone.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "EnterOnPhone")]
+    #[garde(skip)]
+    pub enter_on_phone: Option<EnterOnPhone>,
     /// Whether a turn that failed with a known time to try again, such as a
     /// usage limit that resets at 09:00, resumes by itself at that time.
     /// Absent means no.
@@ -1178,6 +1196,15 @@ pub struct PreferencesPatch {
     #[schemars(with = "SendWhileRunning")]
     #[garde(skip)]
     pub send_while_running: Option<SendWhileRunning>,
+    /// What Enter does in a message field on a phone.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "EnterOnPhone")]
+    #[garde(skip)]
+    pub enter_on_phone: Option<EnterOnPhone>,
     /// Whether a turn that failed with a known time to try again, such as a
     /// usage limit that resets at 09:00, resumes by itself at that time.
     /// Absent means no.

@@ -438,6 +438,7 @@
       "suggestedRepliesKeywords": "Vorschläge,Antworten,Schnellantwort,suggestions",
       "outputSpeedKeywords": "Tokens,Geschwindigkeit,Tokens pro Sekunde,speed",
       "sendKeywords": "lenken,einreihen,Eingabetaste,steer,queue,enter",
+      "enterOnPhoneKeywords": "Eingabetaste,neue Zeile,Zeilenumbruch,Tastatur,Telefon,Handy,mobil,enter",
       "restartKeywords": "Neustart,Update,fortsetzen,restart",
       "retryKeywords": "Nutzungslimit,Kontingent,zurücksetzen,quota",
       "compactIdleKeywords": "Komprimierung,komprimieren,Prompt-Cache,inaktiv,Zusammenfassung,compact",

@@ -84,6 +84,11 @@ export interface MessageKeyOptions {
    * send key, as Enter is elsewhere.
    */
   submit: (otherWay: boolean) => void
+  /**
+   * Whether Enter outside a code block sends now; when it does not, it
+   * starts a line as Shift+Enter does (`enter-on-phone.ts`).
+   */
+  enterSends: () => boolean
   /** Escape: true when it ended something, such as an edit. */
   cancel: () => boolean
   /**
@@ -145,7 +150,8 @@ function runListKey(editor: Editor, key: ListKey, caretOnly: boolean): boolean {
  *
  * - Enter sends and Shift+Enter starts a line, continuing a list item's or a
  *   quote's marks (`list-keys.ts`), as Backspace, Tab and Shift+Tab work
- *   them.
+ *   them. On a phone Enter starts a line too, unless the user chose Send
+ *   (`enterSends`).
  * - On a fence or in the code between fences, Enter starts a line and
  *   ⌘/Ctrl+Enter sends.
  * - Elsewhere, ⌘/Ctrl+Enter sends the other way.
@@ -160,20 +166,25 @@ const MessageKeys = Extension.create<MessageKeyOptions>({
   addOptions() {
     return {
       submit: () => {},
+      enterSends: () => true,
       cancel: () => false,
       editLast: () => false,
     }
   },
   addKeyboardShortcuts() {
+    const newLine = (editor: Editor) => runListKey(editor, listNewline, true) || editor.commands.splitBlock()
     return {
       Enter: ({ editor }) => {
         if (inCode(editor.state)) {
           return editor.commands.splitBlock()
         }
+        if (!this.options.enterSends()) {
+          return newLine(editor)
+        }
         this.options.submit(false)
         return true
       },
-      'Shift-Enter': ({ editor }) => runListKey(editor, listNewline, true) || editor.commands.splitBlock(),
+      'Shift-Enter': ({ editor }) => newLine(editor),
       'Backspace': ({ editor }) => runListKey(editor, listBackspace, true),
       'Tab': ({ editor }) => runListKey(editor, (lines, line) => listIndent(lines, line, 1), false),
       'Shift-Tab': ({ editor }) => runListKey(editor, (lines, line) => listIndent(lines, line, -1), false),
@@ -294,7 +305,12 @@ export function composerExtensions(
     MessageDecorations,
     ...(options.intake ? [ComposerIntake.configure(options.intake)] : [ComposerIntake]),
     KeepComposition,
-    MessageKeys.configure({ submit: options.submit, cancel: options.cancel, editLast: options.editLast }),
+    MessageKeys.configure({
+      submit: options.submit,
+      enterSends: options.enterSends,
+      cancel: options.cancel,
+      editLast: options.editLast,
+    }),
     Placeholder.configure({ placeholder: options.placeholder }),
     UndoRedo,
     Dropcursor.configure({ class: 'message-drop-cursor', color: false, width: 2 }),

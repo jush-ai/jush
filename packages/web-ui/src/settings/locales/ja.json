@@ -438,6 +438,7 @@
       "suggestedRepliesKeywords": "候補,返信,クイック返信",
       "outputSpeedKeywords": "トークン,速度,毎秒",
       "sendKeywords": "ステア,キュー,Enter",
+      "enterOnPhoneKeywords": "Enter,改行,キーボード,スマートフォン,モバイル",
       "restartKeywords": "再起動,アップデート,続行",
       "retryKeywords": "使用量の上限,クォータ,リセット",
       "compactIdleKeywords": "圧縮,プロンプトキャッシュ,アイドル,要約",

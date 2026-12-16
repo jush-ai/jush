@@ -53,6 +53,8 @@ import { useSession } from './auth/session'
 import { claimDevice, useInstallCommands } from './devices/pairing'
 import { blobUrl, keepPicture } from './api/uploads'
 import { providePageHost } from '@jush-ai/web-ui/plugins/page'
+import { provideEnterOnPhone } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
+import { usePreferences } from './state/preferences'
 import { productPageHost } from './plugins/host'
 import { useProduct } from './state/product'
 import { usePasskeySignals } from './auth/passkeys'
@@ -69,6 +71,8 @@ const product = useProduct()
 // The password manager follows the account's email and passkeys.
 usePasskeySignals()
 providePageHost(productPageHost())
+const preferences = usePreferences()
+provideEnterOnPhone(() => preferences.enterOnPhone)
 keepFileTree()
 // A page of another build than the backend serves loads itself again, once
 // per build; one that still gets another says so. While the update screen

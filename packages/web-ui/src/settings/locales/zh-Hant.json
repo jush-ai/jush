@@ -438,6 +438,7 @@
       "suggestedRepliesKeywords": "建議,回覆,快速回覆",
       "outputSpeedKeywords": "token,速度,每秒",
       "sendKeywords": "引導,排隊,Enter",
+      "enterOnPhoneKeywords": "Enter,換行,鍵盤,手機,行動裝置",
       "restartKeywords": "重新啟動,更新,繼續",
       "retryKeywords": "用量限制,額度,重設",
       "compactIdleKeywords": "壓縮,提示快取,閒置,摘要",

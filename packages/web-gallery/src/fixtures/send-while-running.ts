@@ -1,12 +1,13 @@
 import { reactive } from 'vue'
 import { IDLE_COMPACTION_CONTEXT } from '@jush-ai/protocol'
 import { DEFAULT_SEND_WHILE_RUNNING, type SendWhileRunning } from '@jush-ai/web-ui/agent/send-way'
+import { DEFAULT_ENTER_ON_PHONE, type EnterOnPhone } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
 import type { IdleLifetime } from '@jush-ai/web-ui/settings/types'
 
 /**
  * The gallery's stand-in for the user's message preferences:
  *
- * - What Enter does while the agent works.
+ * - What Enter does while the agent works, and on a phone.
  * - Whether a turn its offline device stopped resumes by itself once the
  *   device is back.
  * - Whether a turn a restart of Jush stopped resumes by itself once Jush is
@@ -23,6 +24,7 @@ import type { IdleLifetime } from '@jush-ai/web-ui/settings/types'
  */
 export const galleryMessages = reactive<{
   sendWhileRunning: SendWhileRunning
+  enterOnPhone: EnterOnPhone
   resumeAfterRestart: boolean
   resumeAtRetry: boolean
   compactIdle: boolean
@@ -31,6 +33,7 @@ export const galleryMessages = reactive<{
   idleContext: number
 }>({
   sendWhileRunning: DEFAULT_SEND_WHILE_RUNNING,
+  enterOnPhone: DEFAULT_ENTER_ON_PHONE,
   resumeAfterRestart: true,
   resumeAtRetry: false,
   compactIdle: false,
