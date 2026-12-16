@@ -327,11 +327,14 @@ impl Core {
                 env: BTreeMap::new(),
                 stdin: None,
                 context,
+                // Its commands go on with the work of the turn that made the
+                // schedule, as the runs' messages do.
                 caller: JobCaller {
                     node: node.clone(),
                     tool_use_id: watch_call,
                     turn: None,
-                    sender_id: None,
+                    sender_id: schedule.created_for.sender_id.clone(),
+                    assignment_id: schedule.created_for.assignment_id.clone(),
                 },
                 commands: Some(selection),
             };
