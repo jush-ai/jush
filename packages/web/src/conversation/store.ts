@@ -130,7 +130,7 @@ import { createConversationCopies } from './offline'
 import { readConversationCopy, readNodeCopy } from '../state/offline'
 import { t } from './locales/text'
 import { attending } from '../state/attention'
-import { EMPTY_TRANSCRIPT, addPage, heldEdge } from '@jush-ai/web-ui/transport/protocol'
+import { EMPTY_TRANSCRIPT, addPage, heldEdge, latestWindow } from '@jush-ai/web-ui/transport/protocol'
 import {
   deleteDraft,
   readDraft,
@@ -1490,6 +1490,9 @@ export const useConversations = defineStore('conversations', () => {
   const shownCopies = new WeakMap<AbortSignal, { held: ConversationHeld, transcript: HeldTranscript } | null>()
   /** Conversations whose record this page just created, which their opening does not read back. */
   const madeHere = new Set<string>()
+  // A creation can confirm the first message before the opening shows it.
+  // Only that message is known to precede a partial first read.
+  const takenAtCreation = new WeakSet<PendingSend>()
 
   /**
    * The client's options for the conversation `id`: the reads of what it
@@ -2929,6 +2932,14 @@ export const useConversations = defineStore('conversations', () => {
     cache.delete(conversation.id)
     if (response.status === 201) {
       madeHere.add(conversation.id)
+      // A repeated creation can submit a later message to the queue.
+      // Only a new record places the accepted message at the start.
+      if (first && result.firstMessage?.type === 'taken') {
+        const pending = conversation.pendingSends.find((each) => each.id === first.messageId)
+        if (pending) {
+          takenAtCreation.add(pending)
+        }
+      }
     }
     takeMetadata(conversation, result.metadata)
     if (result.firstMessage?.type === 'refused') {
@@ -4123,7 +4134,8 @@ export const useConversations = defineStore('conversations', () => {
 
   /** The messages on their way and those not delivered, as the conversation shows them. */
   function submissions(conversation: Conversation): PendingSubmissionState[] {
-    const sending: PendingSubmissionState[] = conversation.pendingSends.map((pending) => ({
+    const shown = conversation.pendingSends.filter((pending) => !aboveOpeningPage(conversation, pending))
+    const sending: PendingSubmissionState[] = shown.map((pending) => ({
       id: pending.id,
       way: pending.way,
       text: pending.text,
@@ -4280,7 +4292,7 @@ export const useConversations = defineStore('conversations', () => {
     } else {
       conversation.pendingSends = conversation.pendingSends.filter((each) => each.id !== id)
     }
-    if (fate === 'delivered' && !isWritten(conversation, id)) {
+    if (fate === 'delivered' && !aboveOpeningPage(conversation, pending) && !isWritten(conversation, id)) {
       // Shown as sent until the transcript the page shows holds it, with its
       // files, which leave the composer's but keep their pictures till then.
       const held = pendingFileIds(pending)
@@ -4551,9 +4563,16 @@ export const useConversations = defineStore('conversations', () => {
     conversation.removing = conversation.removing.filter((each) => each !== id)
   }
 
+  /** A long reply can put the first message above the page before it opens. */
+  function aboveOpeningPage(conversation: Conversation, pending: PendingSend): boolean {
+    return (latestWindow(conversation.history)?.start ?? 0) > 0 && takenAtCreation.has(pending)
+  }
+
   function reconcileSubmission(conversation: Conversation): void {
     for (const pending of conversation.pendingSends) {
-      if (hasAcceptedSubmission(conversation, pending.id)) {
+      // History and the agent's phase arrive separately. Keep Stop and the
+      // composer's send mode until the agent says whether it still runs.
+      if ((conversation.agentsHeld !== null && aboveOpeningPage(conversation, pending)) || hasAcceptedSubmission(conversation, pending.id)) {
         clearSubmission(conversation, pending.id)
       }
     }
