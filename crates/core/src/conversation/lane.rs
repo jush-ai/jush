@@ -71,7 +71,7 @@
 use std::rc::{Rc, Weak};
 
 use axum::extract::ws::close_code;
-use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles};
+use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles, Taken};
 use jush_agent_store::media::HeldMedia;
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::ConversationRecord;
@@ -751,10 +751,14 @@ impl Core {
                         .tree(&root_of(conversation))
                         .is_some_and(|tree| !tree.root().session().has_messages());
                 let taken = connection.handle_as(frame, command).await;
-                if taken && first {
+                // Input sent again, which the session took before, is no new
+                // message; a message saved for later leaves the list however
+                // the session holds it.
+                let now = taken == Taken::Now;
+                if now && first {
                     self.remember_first_model(conversation).await;
                 }
-                if let (true, Some((message, attachments))) = (taken, sent) {
+                if let (true, Some((message, attachments))) = (now, sent) {
                     // The plugins' directories reach the devices it may use
                     // while the model reads the message.
                     self.device_core().check_installed_everywhere();
@@ -770,7 +774,7 @@ impl Core {
                         "a message was taken by its conversation"
                     );
                 }
-                if let (true, Some((id, turn))) = (taken, saved) {
+                if let (true, Some((id, turn))) = (taken != Taken::No, saved) {
                     self.take_saved(conversation, id, turn).await;
                 }
                 Handled::Replies(Vec::new())
