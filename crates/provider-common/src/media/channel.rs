@@ -38,7 +38,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, AudioFormatAsk, AudioMaker, AudioOption, AudioRequest, MadeAudio, Voice};
-use crate::images::{ImageMaker, ImageRequest, MadeImage};
+use crate::images::{ImageEntryLimits, ImageMaker, ImageRequest, MadeImage};
 use crate::media::{MediaAnswer, MediaFailure, MediaMaker, MediaModelInfo, MediaVendor, unreadable, within_limit};
 use crate::media_catalog::Catalog;
 use crate::videos::{Change, Done, DoneVideo, JobRef, JobState, VideoMaker, VideoRequest};
@@ -143,6 +143,10 @@ pub struct Facts {
     pub speeds: Option<(f64, f64)>,
     /// [`VideoMaker::changes`].
     pub changes: Vec<Change>,
+    /// [`ImageMaker::entry_restriction`], so borrowed entries expose and
+    /// enforce the same per-entry limits as local ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_limits: Option<ImageEntryLimits>,
     pub models: Vec<ModelFacts>,
 }
 
@@ -180,7 +184,16 @@ pub async fn serve(maker: Roles<'_>, http: &crate::ProviderHttp, catalog: &Catal
     match call {
         Call::Facts => Reply::Facts(facts(maker, http, catalog).await),
         Call::Image(request) => match maker.images {
-            Some(images) => Reply::Image(images.make(http, catalog, request).await.result),
+            Some(images) => {
+                if let Some(why) = images.unsupported(&request).or_else(|| images.entry_untaken(&request)) {
+                    return Reply::Image(Err(MediaFailure::Refused {
+                        reason: Some(why),
+                        code: None,
+                        trace: Default::default(),
+                    }));
+                }
+                Reply::Image(images.make(http, catalog, request).await.result)
+            }
             None => Reply::Image(Err(none("images"))),
         },
         Call::Audio(request) => match maker.audio {
@@ -255,6 +268,7 @@ async fn facts(maker: Roles<'_>, http: &crate::ProviderHttp, catalog: &Catalog) 
         needs_voice: maker.audio.is_some_and(|audio| audio.needs_voice()),
         speeds: maker.audio.and_then(|audio| audio.speeds()),
         changes: maker.videos.map(|videos| videos.changes()).unwrap_or_default(),
+        image_limits: maker.images.and_then(|images| images.entry_restriction()),
         models,
     })
 }
@@ -262,7 +276,16 @@ async fn facts(maker: Roles<'_>, http: &crate::ProviderHttp, catalog: &Catalog) 
 /// What a maker of no kind it serves says of itself: no models, so a
 /// caller lists none rather than failing to list.
 pub fn no_facts(name: String) -> Facts {
-    Facts { name, vendor: None, confirms_model: true, needs_voice: false, speeds: None, changes: Vec::new(), models: Vec::new() }
+    Facts {
+        name,
+        vendor: None,
+        confirms_model: true,
+        needs_voice: false,
+        speeds: None,
+        changes: Vec::new(),
+        image_limits: None,
+        models: Vec::new(),
+    }
 }
 
 /// An audio request of `kind` that gives every option.
@@ -395,6 +418,10 @@ impl<C: Channel> ImageMaker for Remote<C> {
                 .await;
             Self::answered(made.and_then(|made| Ok(MadeImage { bytes: within_limit(made.bytes, "image")?, ..made })))
         })
+    }
+
+    fn entry_restriction(&self) -> Option<ImageEntryLimits> {
+        self.facts()?.image_limits.clone()
     }
 }
 

@@ -18,7 +18,7 @@ jush-plugin-media = { path = "../../plugin-media" }
 jush-shared-types = { path = "../../shared-types", features = ["whole-image"] }
 # What an image is, its size and whether it has an alpha channel, read
 # from its header.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 futures-util.workspace = true
 schemars.workspace = true
 serde.workspace = true

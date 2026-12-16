@@ -30,9 +30,14 @@ use crate::{
 /// How long one request to a vendor may take: the token's refresh, the request
 /// and the reading of the answer or the refusal.
 ///
-/// An image is one request; a video's ask, each read of its state and its
-/// download are one each.
+/// Listings, audio calls, and each video ask, state poll or download use this
+/// deadline.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long one synchronous image generation or edit request may take: high
+/// resolution (`3840×2160`), `max` quality, 16-frame GIFs and SVGs can run
+/// past [`REQUEST_TIMEOUT`].
+pub const IMAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The largest file an answer may hold, counted as it arrives: a video's
 /// longest, 15 seconds at 1080p, is tens of MiB, and ten minutes of
@@ -538,6 +543,25 @@ impl MediaCall<'_> {
         self.send(http, Ask::post_json(url, body), Holding::Json, credentials).await.and_then(|answered| Ok(answered.body))
     }
 
+    /// As [`MediaCall::post_json`], bounded by `timeout` instead of
+    /// [`REQUEST_TIMEOUT`].
+    pub async fn post_json_within<F, Fut>(
+        &self,
+        http: &crate::ProviderHttp,
+        url: &Url,
+        body: Bytes,
+        timeout: Duration,
+        credentials: F,
+    ) -> MediaAnswer<Bytes>
+    where
+        F: FnMut(Option<Secret>) -> Fut,
+        Fut: Future<Output = Result<(HeaderMap, Option<Secret>), AuthFailure>>,
+    {
+        self.send_within(http, Ask::post_json(url, body), Holding::Json, timeout, credentials)
+            .await
+            .and_then(|answered| Ok(answered.body))
+    }
+
     /// As [`MediaCall::post_json`], for an answer whose body is the file
     /// itself, such as a speech's audio, read within [`ANSWER_LIMIT`].
     pub async fn post_json_for_file<F, Fut>(&self, http: &crate::ProviderHttp, url: &Url, body: Bytes, credentials: F) -> MediaAnswer<Bytes>
@@ -562,9 +586,26 @@ impl MediaCall<'_> {
         F: FnMut(Option<Secret>) -> Fut,
         Fut: Future<Output = Result<(HeaderMap, Option<Secret>), AuthFailure>>,
     {
+        self.send_within(http, ask, holding, REQUEST_TIMEOUT, credentials).await
+    }
+
+    /// As [`MediaCall::send`], bounded by `timeout` instead of
+    /// [`REQUEST_TIMEOUT`].
+    pub async fn send_within<F, Fut>(
+        &self,
+        http: &crate::ProviderHttp,
+        ask: Ask,
+        holding: Holding,
+        timeout: Duration,
+        credentials: F,
+    ) -> MediaAnswer<Answered>
+    where
+        F: FnMut(Option<Secret>) -> Fut,
+        Fut: Future<Output = Result<(HeaderMap, Option<Secret>), AuthFailure>>,
+    {
         let mut observed = Vec::new();
         let call = self.attempts(http, &ask, holding, credentials, &mut observed);
-        let result = within_deadline(call).await;
+        let result = within_deadline_of(timeout, call).await;
         MediaAnswer { result, observed }
     }
 
@@ -786,10 +827,15 @@ fn as_events(text: &[u8]) -> Bytes {
 
 /// `call`'s result, or a failure once [`REQUEST_TIMEOUT`] has passed.
 pub(crate) async fn within_deadline<T>(call: impl Future<Output = Result<T, MediaFailure>>) -> Result<T, MediaFailure> {
-    match tokio::time::timeout(REQUEST_TIMEOUT, call).await {
+    within_deadline_of(REQUEST_TIMEOUT, call).await
+}
+
+/// `call`'s result, or a failure once `timeout` has passed.
+pub(crate) async fn within_deadline_of<T>(timeout: Duration, call: impl Future<Output = Result<T, MediaFailure>>) -> Result<T, MediaFailure> {
+    match tokio::time::timeout(timeout, call).await {
         Ok(result) => result,
         Err(_) => Err(MediaFailure::Unanswered {
-            cause: format!("no answer in {} s", REQUEST_TIMEOUT.as_secs()),
+            cause: format!("no answer in {} s", timeout.as_secs()),
             code: Some(ErrorCode::Overloaded),
             trace: VendorTrace::default(),
         }),

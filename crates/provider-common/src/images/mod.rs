@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use crate::media::jobs::Jobs;
 use crate::media::{MediaAnswer, MediaFailure, MediaMaker, unreadable};
-use crate::media_catalog::{Catalog, ImageSize};
+use crate::media_catalog::{Catalog, CustomSize, ImageCapabilities, ImageSize};
 
 /// A provider's image role.
 pub trait ImageMaker: MediaMaker {
@@ -39,6 +39,119 @@ pub trait ImageMaker: MediaMaker {
     fn jobs(&self) -> Option<&dyn Jobs<ImageRequest, MadeImage>> {
         None
     }
+
+    /// Structured restrictions of an entry whose endpoint is narrower than
+    /// its vendor's full API (such as a subscription backend). Carried across
+    /// relays in [`crate::media::channel::Facts`] so local and borrowed
+    /// entries share one source of truth.
+    fn entry_restriction(&self) -> Option<ImageEntryLimits> {
+        None
+    }
+
+    /// What `request` asks that this entry's endpoint cannot send, even when
+    /// the model's full API takes it. Derived from [`Self::entry_restriction`].
+    fn entry_untaken(&self, request: &ImageRequest) -> Option<String> {
+        self.entry_restriction().and_then(|limits| limits.untaken(request))
+    }
+
+    /// Concise summary of options this entry omits relative to `takes`, shown
+    /// in `jush image models <model>`'s Entries table. Derived from
+    /// [`Self::entry_restriction`].
+    fn entry_limits(&self, takes: &ImageCapabilities) -> Option<String> {
+        self.entry_restriction().and_then(|limits| limits.describe(takes))
+    }
+
+    /// What `request` asks that this vendor's image API protocol literally
+    /// cannot serialize at all (guarding uncataloged models from paying for
+    /// dropped options).
+    fn unsupported(&self, _request: &ImageRequest) -> Option<String> {
+        None
+    }
+}
+
+/// Structured restrictions of an entry narrower than the vendor's full image
+/// API (for example, ChatGPT/Codex omitting `xhigh`/`max` quality,
+/// `complexity`, `mask`, `input_fidelity`, `moderation`, and `svg`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageEntryLimits {
+    /// Quality levels the entry accepts, when narrower than the full API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_thinking: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_mask: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_input_fidelity: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_moderation: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_svg: bool,
+}
+
+impl ImageEntryLimits {
+    /// Why `request` cannot be sent through an entry with these restrictions.
+    pub fn untaken(&self, request: &ImageRequest) -> Option<String> {
+        if let (Some(asked), Some(allowed)) = (&request.quality, &self.qualities)
+            && !allowed.iter().any(|q| q.eq_ignore_ascii_case(asked))
+        {
+            return Some(format!("takes --quality {}", either(allowed)));
+        }
+        if self.no_thinking && request.thinking.is_some() {
+            return Some("takes no --thinking".to_owned());
+        }
+        if self.no_mask && request.mask.is_some() {
+            return Some("takes no --mask".to_owned());
+        }
+        if self.no_input_fidelity && request.input_fidelity.is_some() {
+            return Some("takes no --input-fidelity".to_owned());
+        }
+        if self.no_moderation && request.moderation.is_some() {
+            return Some("takes no --moderation".to_owned());
+        }
+        if self.no_svg && request.format == OutputFormat::Svg {
+            return Some("takes no --format svg".to_owned());
+        }
+        None
+    }
+
+    /// Concise summary of restrictions relevant to a model whose full API
+    /// supports `takes`, shown in `jush image models <model>`'s LIMITS column.
+    pub fn describe(&self, takes: &ImageCapabilities) -> Option<String> {
+        let mut limits = Vec::new();
+        if let (Some(model_qualities), Some(entry_qualities)) = (&takes.qualities, &self.qualities)
+            && model_qualities
+                .iter()
+                .any(|quality| !entry_qualities.iter().any(|allowed| allowed.eq_ignore_ascii_case(quality)))
+        {
+            let highest = entry_qualities
+                .iter()
+                .rev()
+                .find(|q| !q.eq_ignore_ascii_case("auto"))
+                .map(String::as_str);
+            match highest {
+                Some(cap) => limits.push(format!("quality ≤{cap}")),
+                None => limits.push("limited quality".to_owned()),
+            }
+        }
+        if self.no_thinking && takes.thinking.as_deref().is_some_and(|levels| !levels.is_empty()) {
+            limits.push("no thinking".to_owned());
+        }
+        if self.no_mask && takes.mask == Some(true) {
+            limits.push("no mask".to_owned());
+        }
+        if self.no_input_fidelity && takes.input_fidelity.as_deref().is_some_and(|levels| !levels.is_empty()) {
+            limits.push("no input-fidelity".to_owned());
+        }
+        if self.no_moderation && takes.moderation.as_deref().is_some_and(|levels| !levels.is_empty()) {
+            limits.push("no moderation".to_owned());
+        }
+        if self.no_svg && takes.svg == Some(true) {
+            limits.push("no svg".to_owned());
+        }
+        (!limits.is_empty()).then(|| limits.join(", "))
+    }
 }
 
 /// The shape asked for, such as 16:9, which the plugin read and checks
@@ -50,12 +163,25 @@ pub struct Aspect {
 }
 
 impl Aspect {
-    /// The shape `text` writes as `W:H`, such as the catalog's `16:9`; none
-    /// for any other text, such as `adaptive`.
+    /// The shape `text` writes as `W:H`, supporting integers (`16:9`) and
+    /// finite decimals (`19.5:9`, reduced to exact integers `13:6`); none for
+    /// any other text, such as `adaptive`.
     pub fn parse(text: &str) -> Option<Self> {
-        let (width, height) = text.split_once(':')?;
-        let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
-        (width > 0 && height > 0).then_some(Self { width, height })
+        let (width, height) = jush_shared_types::parse_aspect_ratio(text)?;
+        Some(Self { width, height })
+    }
+
+    /// Lowest terms of this shape, such as `32:18` reduced to `16:9`.
+    pub fn reduced(self) -> Self {
+        let mut a = u64::from(self.width);
+        let mut b = u64::from(self.height);
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        let divisor = a.max(1) as u32;
+        Self { width: self.width / divisor, height: self.height / divisor }
     }
 
     /// Whether `other` is the same shape, as `32:18` is `16:9`.
@@ -78,6 +204,21 @@ impl Aspect {
     }
 }
 
+/// The vendor's canonical aspect-ratio token for `aspect` (matching the
+/// catalog's exact spelling such as `"16:9"` for `32:18`, or `"19.5:9"` for
+/// `13:6`), falling back to `aspect.reduced().to_string()`.
+pub fn aspect_token(catalog: &Catalog, vendor: &str, model: &str, aspect: Aspect) -> String {
+    if let Some(ratios) = catalog
+        .model(vendor, model)
+        .and_then(|known| catalog.image(known))
+        .and_then(|takes| takes.aspect_ratios.as_deref())
+        && let Some(matched) = ratios.iter().find(|ratio| ratio_matches(ratio, aspect))
+    {
+        return matched.clone();
+    }
+    aspect.reduced().to_string()
+}
+
 /// The size of `vendor`'s `model` nearest the shape `aspect`, among the
 /// only sizes the catalog says it takes, or the sizes it lists for each
 /// shape; none when the catalog lists none.
@@ -94,16 +235,402 @@ impl fmt::Display for Aspect {
     }
 }
 
+/// The file format asked for of an image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+    Svg,
+    Gif,
+}
+
+impl OutputFormat {
+    /// The lowercase format token as vendors and `--format` name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Webp => "webp",
+            Self::Svg => "svg",
+            Self::Gif => "gif",
+        }
+    }
+
+    /// Whether this format is a raster image decoded as a single pixel grid.
+    pub fn is_raster(self) -> bool {
+        matches!(self, Self::Png | Self::Jpeg | Self::Webp)
+    }
+
+    /// Whether `self` is the default PNG format (for serde skip).
+    fn is_default(&self) -> bool {
+        *self == Self::Png
+    }
+}
+
+/// Animated GIF options, valid only with [`OutputFormat::Gif`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GifOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_duration_ms: Option<u32>,
+}
+
 /// One image to make.
-#[derive(Debug, Clone, serde::Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, serde::Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImageRequest {
     pub model: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect: Option<Aspect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<ImageSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default)]
     pub transparent: bool,
     /// The images an edit changes, combines or follows; none for a
     /// generation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<InputImage>,
+    /// An inpainting mask PNG for an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<InputImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub search: bool,
+    #[serde(default, skip_serializing_if = "OutputFormat::is_default")]
+    pub format: OutputFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif: Option<GifOptions>,
+}
+
+/// Normalizes case-insensitive option tokens on `request` to the exact
+/// spellings stated by `takes`, so vendors with case-sensitive APIs (such as
+/// Google's `"4K"` or xAI's `"2k"`) receive the spelling they require.
+pub fn normalize(takes: &ImageCapabilities, request: &mut ImageRequest) {
+    let canonical = |asked: &mut Option<String>, allowed: Option<&Vec<String>>| {
+        if let (Some(value), Some(list)) = (asked.as_mut(), allowed)
+            && let Some(matched) = list.iter().find(|entry| entry.eq_ignore_ascii_case(value))
+        {
+            *value = matched.clone();
+        }
+    };
+    canonical(&mut request.resolution, takes.resolutions.as_ref());
+    canonical(&mut request.quality, takes.qualities.as_ref());
+    canonical(&mut request.thinking, takes.thinking.as_ref());
+    canonical(&mut request.input_fidelity, takes.input_fidelity.as_ref());
+    canonical(&mut request.moderation, takes.moderation.as_ref());
+}
+
+/// What `request` asks that the model's catalog entry `takes` says it does
+/// not take, in a call's words, such as `takes --resolution 1K, 2K or 4K`,
+/// the first in the order of the options; none when the entry excludes
+/// nothing it asks. A fact the entry does not state excludes nothing.
+pub fn untaken(takes: &ImageCapabilities, request: &ImageRequest) -> Option<String> {
+    if !request.images.is_empty() {
+        if takes.edits == Some(false) {
+            return Some("edits no images".to_owned());
+        }
+        if let Some(most) = takes.max_input_images
+            && request.images.len() > most as usize
+        {
+            return Some(format!("takes at most {most} input images"));
+        }
+    }
+    if let Some(size) = request.size {
+        if request.aspect.is_some() {
+            return Some("takes --size or --aspect, not both".to_owned());
+        }
+        if request.resolution.is_some() {
+            return Some("takes --size or --resolution, not both".to_owned());
+        }
+        if let Some(why) = untaken_size(takes, size, request.format == OutputFormat::Gif) {
+            return Some(why);
+        }
+    }
+    if let Some(aspect) = request.aspect {
+        if let Some(ratios) = &takes.aspect_ratios {
+            if !ratios.iter().any(|ratio| ratio_matches(ratio, aspect)) {
+                return Some(match ratios.is_empty() {
+                    true => "takes no --aspect".to_owned(),
+                    false => format!("takes --aspect {}", either(ratios)),
+                });
+            }
+        } else if let Some(rule) = &takes.custom_size
+            && let Some(max_ratio) = rule.max_ratio
+        {
+            let (short, long) = (u64::from(aspect.width.min(aspect.height)), u64::from(aspect.width.max(aspect.height)));
+            if long > short.saturating_mul(u64::from(max_ratio)) {
+                return Some(format!("takes --aspect at most {max_ratio}:1"));
+            }
+        }
+    }
+    if let Some(asked) = &request.resolution {
+        match &takes.resolutions {
+            Some(resolutions) if resolutions.is_empty() => {
+                return Some(no_resolution_hint(takes));
+            }
+            Some(resolutions) if !resolutions.iter().any(|named| named.eq_ignore_ascii_case(asked)) => {
+                return Some(format!("takes --resolution {}", either(resolutions)));
+            }
+            None if takes.sizes.is_some() || takes.custom_size.is_some() => {
+                return Some(no_resolution_hint(takes));
+            }
+            _ => {}
+        }
+    }
+    if let Some(asked) = &request.quality
+        && let Some(qualities) = &takes.qualities
+        && !qualities.iter().any(|named| named.eq_ignore_ascii_case(asked))
+    {
+        return Some(match qualities.is_empty() {
+            true => "takes no --quality".to_owned(),
+            false => format!("takes --quality {}", either(qualities)),
+        });
+    }
+    if let Some(asked) = &request.thinking
+        && let Some(levels) = &takes.thinking
+        && !levels.iter().any(|named| named.eq_ignore_ascii_case(asked))
+    {
+        return Some(match levels.is_empty() {
+            true => "takes no --thinking".to_owned(),
+            false => format!("takes --thinking {}", either(levels)),
+        });
+    }
+    if request.transparent {
+        if request.format == OutputFormat::Jpeg {
+            return Some("takes no --transparent with --format jpeg".to_owned());
+        }
+        if request.format == OutputFormat::Gif {
+            return Some("takes no --transparent with --format gif".to_owned());
+        }
+        if takes.transparent == Some(false) {
+            return Some("takes no --transparent".to_owned());
+        }
+    }
+    if request.mask.is_some() {
+        if request.images.is_empty() {
+            return Some("takes --mask only with jush image edit".to_owned());
+        }
+        if request.format == OutputFormat::Gif {
+            return Some("takes no --mask with --format gif".to_owned());
+        }
+        if takes.mask == Some(false) {
+            return Some("takes no --mask".to_owned());
+        }
+    }
+    if let Some(asked) = &request.input_fidelity {
+        if request.images.is_empty() {
+            return Some("takes --input-fidelity only with jush image edit".to_owned());
+        }
+        if let Some(levels) = &takes.input_fidelity
+            && !levels.iter().any(|named| named.eq_ignore_ascii_case(asked))
+        {
+            return Some(match levels.is_empty() {
+                true => "takes no --input-fidelity".to_owned(),
+                false => format!("takes --input-fidelity {}", either(levels)),
+            });
+        }
+    }
+    if let Some(asked) = &request.moderation
+        && let Some(levels) = &takes.moderation
+        && !levels.iter().any(|named| named.eq_ignore_ascii_case(asked))
+    {
+        return Some(match levels.is_empty() {
+            true => "takes no --moderation".to_owned(),
+            false => format!("takes --moderation {}", either(levels)),
+        });
+    }
+    if request.seed.is_some() && takes.seed == Some(false) {
+        return Some("takes no --seed".to_owned());
+    }
+    if request.search {
+        if takes.search == Some(false) {
+            return Some("takes no --search".to_owned());
+        }
+        if request.format == OutputFormat::Svg {
+            return Some("takes no --search with --format svg".to_owned());
+        }
+    }
+    if request.format == OutputFormat::Svg && takes.svg != Some(true) {
+        return Some("takes no --format svg".to_owned());
+    }
+    if request.format == OutputFormat::Gif && takes.gif != Some(true) {
+        return Some("takes no --format gif".to_owned());
+    }
+    if request.format == OutputFormat::Webp {
+        if let Some(size) = request.size
+            && (size.width > WEBP_MAX_EDGE || size.height > WEBP_MAX_EDGE)
+        {
+            return Some(format!(
+                "takes no --format webp above {WEBP_MAX_EDGE} px per side (use --format png or jpeg)"
+            ));
+        }
+        if let (Some(resolution), Some(aspect)) = (request.resolution.as_deref(), request.aspect)
+            && webp_exceeds_edge(resolution, aspect)
+        {
+            return Some(format!(
+                "takes no --format webp at {resolution} with {aspect} (WebP is capped at {WEBP_MAX_EDGE} px per side; use --format png or jpeg)"
+            ));
+        }
+    }
+    if let Some(gif) = request.gif {
+        if request.format != OutputFormat::Gif {
+            return Some("takes --frames and --frame-ms only with --format gif".to_owned());
+        }
+        if gif.frame_count.is_some_and(|count| !(2..=16).contains(&count)) {
+            return Some("takes --frames 2 to 16".to_owned());
+        }
+        if gif.frame_duration_ms.is_some_and(|ms| !(20..=2000).contains(&ms)) {
+            return Some("takes --frame-ms 20 to 2000".to_owned());
+        }
+    }
+    if let Some(compression) = request.compression {
+        if compression > 100 {
+            return Some("takes --compression 0 to 100".to_owned());
+        }
+        if !matches!(request.format, OutputFormat::Jpeg | OutputFormat::Webp) {
+            return Some("takes --compression only with --format jpeg or webp".to_owned());
+        }
+    }
+    None
+}
+
+fn no_resolution_hint(takes: &ImageCapabilities) -> String {
+    if takes.sizes.is_some() || takes.custom_size.is_some() {
+        "takes no --resolution (use --size WxH)".to_owned()
+    } else {
+        "takes no --resolution".to_owned()
+    }
+}
+
+fn untaken_size(takes: &ImageCapabilities, size: ImageSize, is_gif: bool) -> Option<String> {
+    let fixed = takes.sizes.as_deref().unwrap_or(&[]);
+    if fixed.contains(&size) {
+        return None;
+    }
+    if let Some(rule) = &takes.custom_size {
+        return check_custom_size(rule, size, is_gif);
+    }
+    if !fixed.is_empty() {
+        let named: Vec<String> = fixed.iter().map(ToString::to_string).collect();
+        return Some(format!("takes --size {}", either(&named)));
+    }
+    if takes.sizes.is_some() || takes.aspect_ratios.is_some() || takes.resolutions.is_some() {
+        let has_res = takes.resolutions.as_deref().is_some_and(|r| !r.is_empty());
+        let has_aspect = takes.aspect_ratios.as_deref().is_some_and(|r| !r.is_empty());
+        return Some(match (has_aspect, has_res) {
+            (true, true) => "takes no --size (use --aspect and --resolution)".to_owned(),
+            (true, false) => "takes no --size (use --aspect)".to_owned(),
+            (false, true) => "takes no --size (use --resolution)".to_owned(),
+            (false, false) => "takes no --size".to_owned(),
+        });
+    }
+    None
+}
+
+/// Maximum width or height supported by the WebP bitstream and encoder.
+pub const WEBP_MAX_EDGE: u32 = 16_384;
+
+/// Whether a resolution tier + aspect ratio produces a side longer than
+/// [`WEBP_MAX_EDGE`] (for example, `8K` at `8:1` is 22528×2816).
+pub fn webp_exceeds_edge(resolution: &str, aspect: Aspect) -> bool {
+    let Some(k) = resolution
+        .trim()
+        .strip_suffix(['K', 'k'])
+        .and_then(|num| num.parse::<f64>().ok())
+        .filter(|&n| n > 0.0)
+    else {
+        return false;
+    };
+    let long = f64::from(aspect.width.max(aspect.height));
+    let short = f64::from(aspect.width.min(aspect.height)).max(1.0);
+    let expected_long = (k * 1024.0) * (long / short).sqrt();
+    expected_long > f64::from(WEBP_MAX_EDGE) + 0.5
+}
+
+fn check_custom_size(rule: &CustomSize, size: ImageSize, is_gif: bool) -> Option<String> {
+    if let Some(multiple) = rule.multiple_of.filter(|&m| m > 0)
+        && (size.width % multiple != 0 || size.height % multiple != 0)
+    {
+        return Some(format!("takes --size with edges divisible by {multiple}"));
+    }
+    let short = size.width.min(size.height);
+    let long = size.width.max(size.height);
+    if let Some(min) = rule.min_edge
+        && short < min
+    {
+        return Some(format!("takes --size with edges of at least {min}"));
+    }
+    if let Some(max) = rule.max_edge
+        && long > max
+    {
+        return Some(format!("takes --size with edges of at most {max}"));
+    }
+    if let Some(ratio) = rule.max_ratio
+        && u64::from(long) > u64::from(short).saturating_mul(u64::from(ratio))
+    {
+        return Some(format!("takes --size with aspect ratio at most {ratio}:1"));
+    }
+    let pixels = u64::from(size.width) * u64::from(size.height);
+    // Animated GIF frames may be smaller than the still-image minimum pixel
+    // floor (for example, 512x512 on GPT Image 2.6).
+    let min_pixels = if is_gif { None } else { rule.min_pixels };
+    match (min_pixels, rule.max_pixels) {
+        (Some(min), Some(max)) if pixels < min || pixels > max => {
+            return Some(format!("takes --size with {min} to {max} pixels (got {pixels})"));
+        }
+        (Some(min), None) if pixels < min => {
+            return Some(format!("takes --size with at least {min} pixels (got {pixels})"));
+        }
+        (None, Some(max)) if pixels > max => {
+            return Some(format!("takes --size with at most {max} pixels (got {pixels})"));
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Whether `aspect` matches a catalog ratio string such as `"16:9"` or `"19.5:9"`.
+fn ratio_matches(catalog_ratio: &str, aspect: Aspect) -> bool {
+    if let Some(parsed) = Aspect::parse(catalog_ratio) {
+        return parsed.same_shape(aspect);
+    }
+    let Some((w, h)) = catalog_ratio.split_once(':') else {
+        return false;
+    };
+    let (Ok(w), Ok(h)) = (w.trim().parse::<f64>(), h.trim().parse::<f64>()) else {
+        return false;
+    };
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let asked = f64::from(aspect.width) / f64::from(aspect.height);
+    ((w / h) / asked - 1.0).abs() < 1e-3
+}
+
+/// `a`, `a or b`, `a, b or c`.
+fn either(values: &[String]) -> String {
+    match values {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
 }
 
 /// An image an edit sends.
@@ -161,6 +688,10 @@ pub struct MadeImage {
     /// The cost the vendor reported, in its documented unit; none
     /// otherwise.
     pub cost: Option<Cost>,
+    /// Whether the vendor already applied the requested `--compression`
+    /// server-side (true for OpenAI API JPEG/WebP calls with compression).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compressed: bool,
 }
 
 /// The answer of the OpenAI-shaped image APIs, OpenAI's, xAI's and the
@@ -208,5 +739,6 @@ pub fn read_data_answer(text: &[u8]) -> Result<MadeImage, MediaFailure> {
         usage,
         vendor_id: datum.generation_id,
         cost: None,
+        compressed: false,
     })
 }

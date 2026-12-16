@@ -8,13 +8,13 @@
 //! logged and changes nothing.
 //!
 //! A capability the vendor does not state is left out and means unknown. What
-//! a video model takes is the one statement of a video call's options: a call
-//! that asks for what the entry states the model does not take fails before
-//! anything is sent, and an option the entry does not exclude is sent
-//! (`crate::videos::untaken`). Of images and audio the catalog describes and
-//! does not limit: a command warns when the agent asks for what the catalog
-//! does not list but sends the request anyway, since a vendor may take more
-//! than it wrote down.
+//! an image or video model takes is the one statement of a call's options: a
+//! call that asks for what the entry states the model does not take fails
+//! before anything is sent, and an option the entry does not exclude is sent
+//! (`crate::images::untaken`, `crate::videos::untaken`). Of audio the catalog
+//! describes and does not limit: a command warns when the agent asks for what
+//! the catalog does not list but sends the request anyway, since a vendor may
+//! take more than it wrote down.
 //!
 //! The types below are the file's shape, the one decoder every reader and the
 //! repository's own check use:
@@ -28,12 +28,13 @@
 //!   still updated with new models for as long as a release that reads it is
 //!   supported.
 
+use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use jush_shared_types::{Cost, Timestamp};
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -163,7 +164,7 @@ pub enum Subscription {
 
 /// What an image model takes, as the vendor states it; what it leaves out
 /// is unknown.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageCapabilities {
     /// The only sizes it takes, written `1024x1536`.
@@ -176,20 +177,54 @@ pub struct ImageCapabilities {
     /// The resolution tiers it takes, such as `2K`, as the vendor writes
     /// them.
     pub resolutions: Option<Vec<String>>,
+    /// The rendering quality levels it takes, such as `low`, `medium`, `high`,
+    /// `xhigh`, `max`, `auto`.
+    pub qualities: Option<Vec<String>>,
+    /// The pre-render planning or thinking levels it takes, as the vendor
+    /// writes them (`minimal`, `low`, `medium`, `high`, `disabled`, `auto`,
+    /// `enabled`).
+    pub thinking: Option<Vec<String>>,
     /// Whether it edits images.
     pub edits: Option<bool>,
     /// How many images an edit takes at most.
     pub max_input_images: Option<u32>,
+    /// Whether an edit takes a mask image for inpainting.
+    pub mask: Option<bool>,
+    /// The input fidelity levels an edit takes, such as `low`, `high`.
+    pub input_fidelity: Option<Vec<String>>,
+    /// The moderation levels it takes, such as `auto`, `low`.
+    pub moderation: Option<Vec<String>>,
     /// Whether it makes a transparent background.
     pub transparent: Option<bool>,
+    /// Whether it takes a random seed.
+    pub seed: Option<bool>,
+    /// Whether it takes web/image search grounding during generation.
+    pub search: Option<bool>,
+    /// Whether it makes vector SVG output.
+    pub svg: Option<bool>,
+    /// Whether it makes animated GIF output.
+    pub gif: Option<bool>,
 }
 
 /// A size in pixels, which the file writes `1024x1536`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(with = "String")]
 pub struct ImageSize {
     pub width: u32,
     pub height: u32,
+}
+
+impl fmt::Display for ImageSize {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}x{}", self.width, self.height)
+    }
+}
+
+impl From<ImageSize> for String {
+    fn from(size: ImageSize) -> Self {
+        size.to_string()
+    }
 }
 
 impl TryFrom<String> for ImageSize {
@@ -197,8 +232,8 @@ impl TryFrom<String> for ImageSize {
 
     fn try_from(text: String) -> Result<Self, String> {
         let parsed = text
-            .split_once('x')
-            .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)));
+            .split_once(['x', 'X', '×'])
+            .and_then(|(width, height)| Some((width.trim().parse().ok()?, height.trim().parse().ok()?)));
         match parsed {
             Some((width, height)) if width > 0 && height > 0 => Ok(Self { width, height }),
             _ => Err(format!("{text:?} is no size of the form 1024x1536")),
@@ -207,17 +242,56 @@ impl TryFrom<String> for ImageSize {
 }
 
 /// The sizes a model takes besides any fixed ones.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CustomSize {
-    /// What each edge is a multiple of.
+    /// What each edge is a multiple of (always non-zero when present).
     pub multiple_of: Option<u32>,
+    /// The shortest an edge may be.
+    pub min_edge: Option<u32>,
     /// The longest an edge may be.
     pub max_edge: Option<u32>,
     /// How many times the shorter edge the longer may be.
     pub max_ratio: Option<u32>,
     pub min_pixels: Option<u64>,
     pub max_pixels: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCustomSize {
+    multiple_of: Option<u32>,
+    min_edge: Option<u32>,
+    max_edge: Option<u32>,
+    max_ratio: Option<u32>,
+    min_pixels: Option<u64>,
+    max_pixels: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for CustomSize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawCustomSize::deserialize(deserializer)?;
+        if raw.multiple_of == Some(0) {
+            return Err(serde::de::Error::custom("customSize.multipleOf must be positive"));
+        }
+        if let (Some(min), Some(max)) = (raw.min_edge, raw.max_edge)
+            && min > max
+        {
+            return Err(serde::de::Error::custom("customSize.minEdge exceeds customSize.maxEdge"));
+        }
+        if let (Some(min), Some(max)) = (raw.min_pixels, raw.max_pixels)
+            && min > max
+        {
+            return Err(serde::de::Error::custom("customSize.minPixels exceeds customSize.maxPixels"));
+        }
+        Ok(Self {
+            multiple_of: raw.multiple_of,
+            min_edge: raw.min_edge,
+            max_edge: raw.max_edge,
+            max_ratio: raw.max_ratio,
+            min_pixels: raw.min_pixels,
+            max_pixels: raw.max_pixels,
+        })
+    }
 }
 
 /// What a video model takes, as the vendor states it.

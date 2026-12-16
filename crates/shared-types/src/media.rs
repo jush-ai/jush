@@ -100,3 +100,60 @@ pub fn model_accepts_media_type(model: &Model, media_type: &str) -> bool {
     };
     file_extension_support(model.accepted_extensions.as_deref(), entry.extension) == Some(true)
 }
+
+/// Parses a `W:H` aspect ratio string, supporting integers (`16:9`) and finite
+/// decimals (`19.5:9`, reduced to exact lowest terms `13:6`). Returns `None`
+/// for non-positive or malformed inputs.
+pub fn parse_aspect_ratio(text: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = text.split_once(':')?;
+    let (w_num, w_scale) = parse_decimal(w_str.trim())?;
+    let (h_num, h_scale) = parse_decimal(h_str.trim())?;
+    let scale = w_scale.max(h_scale);
+    let width = w_num.checked_mul(10u64.checked_pow(scale - w_scale)?)?;
+    let height = h_num.checked_mul(10u64.checked_pow(scale - h_scale)?)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (width, height) = if scale > 0 {
+        let divisor = gcd(width, height);
+        (width / divisor, height / divisor)
+    } else {
+        (width, height)
+    };
+    Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+}
+
+fn parse_decimal(text: &str) -> Option<(u64, u32)> {
+    if text.is_empty() {
+        return None;
+    }
+    match text.split_once('.') {
+        None => {
+            if !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((text.parse().ok()?, 0))
+        }
+        Some((int_part, frac_part)) => {
+            if int_part.is_empty()
+                || frac_part.is_empty()
+                || frac_part.len() > 4
+                || !int_part.bytes().all(|b| b.is_ascii_digit())
+                || !frac_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let combined = format!("{int_part}{frac_part}");
+            Some((combined.parse().ok()?, frac_part.len() as u32))
+        }
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}

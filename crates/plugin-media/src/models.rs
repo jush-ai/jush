@@ -8,7 +8,7 @@
 //! Notes, such as an entry whose models could not be listed, go to stderr.
 
 use jush_device_interface::RpcInvocation;
-use jush_plugin_interface::{EntryStatus, MediaModel, PluginError, PluginPort};
+use jush_plugin_interface::{EntryStatus, ImageFacts, MediaModel, PluginError, PluginPort};
 use jush_shared_types::MediaKind;
 use jush_shared_types::thousands;
 use jush_shared_types::output::{Cell, Fields, Table, instant, note, warning};
@@ -91,15 +91,20 @@ pub async fn models(invocation: &RpcInvocation, port: &PluginPort, kind: MediaKi
         notes.push_str(&note(&command, &refusal_words(kind, none, None, invocation)));
     }
     unconfirmed(&mut notes, &command, &listed);
+    limited(&mut notes, &command, kind, &listed);
     let text = if invocation.json {
         json_line(&ModelsOutput::List(listed))
     } else {
-        // An audio model's kinds are what a call chooses it by, so the
-        // list says them.
+        // An audio model's kinds are what a call chooses it by, and an image
+        // model's TAKES column tells what options each model accepts up front.
         let audio = kind == MediaKind::Audio;
+        let image = kind == MediaKind::Image;
         let mut columns = vec!["id", "vendor", "released", "entry", "name"];
         if audio {
             columns.insert(1, "kinds");
+        }
+        if image {
+            columns.push("takes");
         }
         let mut table = Table::new(columns);
         for listed in &listed {
@@ -114,6 +119,10 @@ pub async fn models(invocation: &RpcInvocation, port: &PluginPort, kind: MediaKi
             if audio {
                 let kinds: Vec<String> = model.audio.iter().flat_map(|audio| &audio.kinds).map(ToString::to_string).collect();
                 row.insert(1, (!kinds.is_empty()).then(|| kinds.join(", ")).as_deref().into());
+            }
+            if image {
+                let takes = model.image.as_ref().and_then(image_takes_summary);
+                row.push(takes.as_deref().into());
             }
             table.row(row);
         }
@@ -141,6 +150,94 @@ fn unconfirmed(notes: &mut String, command: &str, models: &[ListedModel]) {
             notes.push_str(&note(command, &format!("{} does not confirm which model answers a call", entry.provider)));
         }
     }
+}
+
+/// A note, once for each entry that would take calls now while omitting some
+/// options its models' full APIs support.
+fn limited(notes: &mut String, command: &str, kind: MediaKind, models: &[ListedModel]) {
+    let mut named: Vec<&str> = Vec::new();
+    for entry in models.iter().flat_map(|model| &model.model.entries) {
+        if entry.status == EntryStatus::Now && entry.limits.is_some() && !named.contains(&entry.provider.as_str()) {
+            named.push(&entry.provider);
+            notes.push_str(&note(
+                command,
+                &format!(
+                    "{} omits some options on models it serves (jush {kind} models <model> lists entry limits; pass --provider for another entry)",
+                    entry.provider
+                ),
+            ));
+        }
+    }
+}
+
+/// Compact one-line summary of an image model's capabilities for `jush image
+/// models`'s TAKES column.
+fn image_takes_summary(image: &ImageFacts) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(rule) = &image.custom_size {
+        match (rule.min_edge, rule.max_edge) {
+            (Some(min), Some(max)) => parts.push(format!("size ({min}–{max})")),
+            (None, Some(max)) => parts.push(format!("size (≤{max})")),
+            (Some(min), None) => parts.push(format!("size (≥{min})")),
+            (None, None) => parts.push("size".to_owned()),
+        }
+    } else if image.sizes.as_deref().is_some_and(|sizes| !sizes.is_empty()) {
+        parts.push("size".to_owned());
+    }
+    if image.aspect_ratios.as_deref().is_some_and(|ratios| !ratios.is_empty()) {
+        parts.push("aspect".to_owned());
+    }
+    if let Some(resolutions) = &image.resolutions
+        && !resolutions.is_empty()
+    {
+        match resolutions.as_slice() {
+            [one] => parts.push(format!("resolution ({one})")),
+            [first, .., last] => parts.push(format!("resolution ({first}–{last})")),
+            [] => {}
+        }
+    }
+    if let Some(qualities) = &image.qualities
+        && !qualities.is_empty()
+    {
+        let explicit: Vec<&str> = qualities
+            .iter()
+            .map(String::as_str)
+            .filter(|q| !q.eq_ignore_ascii_case("auto"))
+            .collect();
+        match explicit.as_slice() {
+            [] => parts.push("quality".to_owned()),
+            [one] => parts.push(format!("quality ({one})")),
+            [first, .., last] => parts.push(format!("quality ({first}..{last})")),
+        }
+    }
+    if image.thinking.as_deref().is_some_and(|levels| !levels.is_empty()) {
+        parts.push("thinking".to_owned());
+    }
+    if image.transparent == Some(true) {
+        parts.push("transparent".to_owned());
+    }
+    if image.mask == Some(true) {
+        parts.push("mask".to_owned());
+    }
+    if image.input_fidelity.as_deref().is_some_and(|levels| !levels.is_empty()) {
+        parts.push("fidelity".to_owned());
+    }
+    if image.moderation.as_deref().is_some_and(|levels| !levels.is_empty()) {
+        parts.push("moderation".to_owned());
+    }
+    if image.seed == Some(true) {
+        parts.push("seed".to_owned());
+    }
+    if image.search == Some(true) {
+        parts.push("search".to_owned());
+    }
+    if image.svg == Some(true) {
+        parts.push("svg".to_owned());
+    }
+    if image.gif == Some(true) {
+        parts.push("gif".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// A list the catalog states, `none` when it states it empty; `-` when it
@@ -191,20 +288,30 @@ fn show(kind: MediaKind, listed: &ListedModel) -> String {
         }
         fields.table("Prices", &prices);
     }
-    let mut entries = Table::new(["entry", "kind", "account", "price", "status"]);
+    let has_limits = model.entries.iter().any(|entry| entry.limits.is_some());
+    let mut columns = vec!["entry", "kind", "account", "price"];
+    if has_limits {
+        columns.push("limits");
+    }
+    columns.push("status");
+    let mut entries = Table::new(columns);
     for entry in &model.entries {
         let price = match (entry.subscription, rates.is_empty()) {
             (true, _) => Some("included"),
             (false, false) => Some("listed"),
             (false, true) => None,
         };
-        entries.row::<Cell>([
+        let mut row: Vec<Cell> = vec![
             entry.provider.as_str().into(),
             if entry.subscription { "subscription" } else { "api-key" }.into(),
             entry.account.as_deref().into(),
             price.into(),
-            status_words(kind, &entry.status).into(),
-        ]);
+        ];
+        if has_limits {
+            row.push(entry.limits.as_deref().into());
+        }
+        row.push(status_words(kind, &entry.status).into());
+        entries.row(row);
     }
     fields.table("Entries", &entries);
     if let Some(description) = &model.description {
@@ -213,7 +320,9 @@ fn show(kind: MediaKind, listed: &ListedModel) -> String {
     fields.render()
 }
 
-/// What an image model takes: its sizes, shapes, edits and background.
+/// What an image model takes: its sizes, shapes, resolutions, quality,
+/// planning depth, edits, masks, fidelity, moderation, background, seed,
+/// search grounding, and output formats.
 fn image_facts(fields: &mut Fields, model: &MediaModel) {
     let image = model.image.clone().unwrap_or_default();
     let custom = image.custom_size.as_ref().map(|rule| {
@@ -221,8 +330,11 @@ fn image_facts(fields: &mut Fields, model: &MediaModel) {
         if let Some(multiple) = rule.multiple_of {
             said.push(format!("each edge a multiple of {multiple}"));
         }
-        if let Some(edge) = rule.max_edge {
-            said.push(format!("each edge at most {edge}"));
+        match (rule.min_edge, rule.max_edge) {
+            (Some(min), Some(max)) => said.push(format!("each edge {min} to {max}")),
+            (Some(min), None) => said.push(format!("each edge at least {min}")),
+            (None, Some(max)) => said.push(format!("each edge at most {max}")),
+            (None, None) => {}
         }
         if let Some(ratio) = rule.max_ratio {
             said.push(format!("long:short at most {ratio}:1"));
@@ -235,14 +347,29 @@ fn image_facts(fields: &mut Fields, model: &MediaModel) {
         }
         said.join("; ")
     });
+    let mut formats = vec!["png", "jpeg", "webp"];
+    if image.svg == Some(true) {
+        formats.push("svg");
+    }
+    if image.gif == Some(true) {
+        formats.push("gif");
+    }
     fields
         .field("Sizes", joined(image.sizes.as_deref()))
         .field("Custom size", custom)
         .field("Aspect ratios", joined(image.aspect_ratios.as_deref()))
         .field("Resolutions", joined(image.resolutions.as_deref()))
+        .field("Qualities", joined(image.qualities.as_deref()))
+        .field("Thinking", joined(image.thinking.as_deref()))
         .field("Edits", image.edits)
         .field("Max input images", image.max_input_images)
-        .field("Transparent background", image.transparent);
+        .field("Mask", image.mask)
+        .field("Input fidelity", joined(image.input_fidelity.as_deref()))
+        .field("Moderation", joined(image.moderation.as_deref()))
+        .field("Transparent background", image.transparent)
+        .field("Seed", image.seed)
+        .field("Search", image.search)
+        .field("Formats", formats.join(", "));
 }
 
 /// What a video model takes: its durations, shapes, resolutions, frames,

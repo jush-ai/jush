@@ -8,10 +8,10 @@ use bytes::Bytes;
 use jush_provider_common::{
     Secret,
     credentials::AuthFailure,
-    images::{ImageMaker, ImageRequest, MadeImage, read_data_answer, xai},
+    images::{ImageMaker, ImageRequest, MadeImage, OutputFormat, aspect_token, read_data_answer, xai},
     media::{
-        MediaAnswer, MediaCall, MediaCredential, MediaFailure, MediaMaker, MediaModelInfo, MediaQuota, MediaVendor,
-        subscription_models,
+        IMAGE_REQUEST_TIMEOUT, MediaAnswer, MediaCall, MediaCredential, MediaFailure, MediaMaker, MediaModelInfo,
+        MediaQuota, MediaVendor, subscription_models,
     },
     media_catalog::{Catalog, MediaKind, Subscription},
     json_body, read_http_failure,
@@ -60,6 +60,10 @@ struct Body<'a> {
     model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<&'a str>,
     response_format: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<Image>,
@@ -72,11 +76,15 @@ struct Image {
     kind: &'static str,
 }
 
-fn encode(request: &ImageRequest) -> Bytes {
+fn encode(catalog: &Catalog, request: &ImageRequest) -> Bytes {
     let body = Body {
         prompt: &request.prompt,
         model: &request.model,
-        aspect_ratio: request.aspect.map(|aspect| aspect.to_string()),
+        aspect_ratio: request
+            .aspect
+            .map(|aspect| aspect_token(catalog, MediaVendor::Xai.id(), &request.model, aspect)),
+        resolution: request.resolution.as_deref(),
+        quality: request.quality.as_deref(),
         response_format: "b64_json",
         images: request
             .images
@@ -116,7 +124,7 @@ impl ImageMaker for GrokImages {
     fn make<'a>(
         &'a self,
         http: &'a jush_provider_common::ProviderHttp,
-        _: &'a Catalog,
+        catalog: &'a Catalog,
         request: ImageRequest,
     ) -> BoxFuture<'a, MediaAnswer<MadeImage>> {
         Box::pin(async move {
@@ -128,11 +136,51 @@ impl ImageMaker for GrokImages {
             };
             let answer = shared
                 .media_call(jush_shared_types::MediaKind::Image)
-                .post_json(http, url, encode(&request), |refused| shared.media_headers(http, refused))
+                .post_json_within(
+                    http,
+                    url,
+                    encode(catalog, &request),
+                    IMAGE_REQUEST_TIMEOUT,
+                    |refused| shared.media_headers(http, refused),
+                )
                 .await
                 .and_then(|body| read_data_answer(&body));
             // A refused shape is told with the shapes the proxy named.
             xai::with_shapes(answer)
         })
+    }
+
+    fn unsupported(&self, request: &ImageRequest) -> Option<String> {
+        if request.size.is_some() {
+            return Some("takes no --size (use --aspect and --resolution)".to_owned());
+        }
+        if request.thinking.is_some() {
+            return Some("takes no --thinking".to_owned());
+        }
+        if request.transparent {
+            return Some("takes no --transparent".to_owned());
+        }
+        if request.mask.is_some() {
+            return Some("takes no --mask".to_owned());
+        }
+        if request.input_fidelity.is_some() {
+            return Some("takes no --input-fidelity".to_owned());
+        }
+        if request.moderation.is_some() {
+            return Some("takes no --moderation".to_owned());
+        }
+        if request.seed.is_some() {
+            return Some("takes no --seed".to_owned());
+        }
+        if request.search {
+            return Some("takes no --search".to_owned());
+        }
+        if request.format == OutputFormat::Svg {
+            return Some("takes no --format svg".to_owned());
+        }
+        if request.format == OutputFormat::Gif {
+            return Some("takes no --format gif".to_owned());
+        }
+        None
     }
 }

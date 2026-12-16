@@ -58,17 +58,17 @@ use jush_backend_device_access::root_of;
 use jush_device_interface::{JobCaller, PortError};
 use jush_plugin_interface::{
     AskedVideo, AudioAsk, AudioFacts, AudioFileFormat, AudioOption, AudioVoices, MadeAudio, PcmShape, VoiceInfo,
-    CustomSizeRule, EntryStatus, ImageAsk, ImageFacts, MadeImage, MadeVideo, MediaListing, MediaModel,
+    CustomSizeRule, EntryStatus, ImageAsk, ImageFacts, ImageFormat, MadeImage, MadeVideo, MediaListing, MediaModel,
     MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PortFailure, PortRefusal, PriceRate, SentSource, Unable,
     VideoAsk, VideoChange, VideoFacts,
 };
 use jush_provider_common::ErrorCode;
 use jush_provider_common::credentials::AuthReason;
 use jush_provider_common::audio::{self, AudioFormatAsk, AudioRequest};
-use jush_provider_common::images::{Aspect, ImageRequest, InputImage};
+use jush_provider_common::images::{self, Aspect, GifOptions, ImageMaker, ImageRequest, InputImage, OutputFormat};
 use jush_provider_common::media::{MediaFailure, MediaModelInfo, MediaVendor};
 use jush_provider_common::media_catalog::{
-    self, AudioOutput, Catalog, Currency, Modality, PriceUnit, VideoCapabilities, Voices,
+    self, AudioOutput, Catalog, Currency, ImageCapabilities, ImageSize, Modality, PriceUnit, VideoCapabilities, Voices,
 };
 use jush_provider_common::videos::{self, Change, SourceVideo, VideoMaker, VideoRequest, VideoSource};
 use jush_shared_types::{AudioKind, MediaKind, Model, QuotaWindow, Rotation, Timestamp, TurnId, VendorTrace};
@@ -454,12 +454,21 @@ pub(crate) async fn media_models(shard: &Shard, kind: MediaKind) -> Result<Media
                 Standing::NotSignedIn => EntryStatus::NotSignedIn,
                 Standing::TurnedOff => EntryStatus::TurnedOff,
             };
+            let limits = (kind == MediaKind::Image)
+                .then(|| {
+                    let images = route.maker.images()?;
+                    let vendor = route.media().vendor()?;
+                    let takes = catalog.model(vendor.id(), name).and_then(|model| catalog.image(model))?;
+                    images.entry_limits(takes)
+                })
+                .flatten();
             entries.push(ModelEntry {
                 provider: route.entry.label.clone(),
                 provider_id: route.entry.id.as_str().to_owned(),
                 subscription: route.subscription(),
                 account: account_of(shard, route).await,
                 confirmed: route.media().confirms_model(),
+                limits,
                 status,
             });
         }
@@ -521,6 +530,7 @@ fn described(
             .map(|sizes| sizes.iter().map(|size| format!("{}x{}", size.width, size.height)).collect()),
         custom_size: image.custom_size.as_ref().map(|custom| CustomSizeRule {
             multiple_of: custom.multiple_of,
+            min_edge: custom.min_edge,
             max_edge: custom.max_edge,
             max_ratio: custom.max_ratio,
             min_pixels: custom.min_pixels,
@@ -528,9 +538,18 @@ fn described(
         }),
         aspect_ratios: image.aspect_ratios.clone(),
         resolutions: image.resolutions.clone(),
+        qualities: image.qualities.clone(),
+        thinking: image.thinking.clone(),
         edits: image.edits,
         max_input_images: image.max_input_images,
+        mask: image.mask,
+        input_fidelity: image.input_fidelity.clone(),
+        moderation: image.moderation.clone(),
         transparent: image.transparent,
+        seed: image.seed,
+        search: image.search,
+        svg: image.svg,
+        gif: image.gif,
     });
     let video = catalog.video(model).map(|video| VideoFacts {
         durations: video.durations.clone(),
@@ -702,6 +721,13 @@ pub(crate) async fn make_image(
         resumed_job(shard, conversation, media, cancel).await?;
         return pick(wait_kept(shard, media, cancel).await?);
     }
+    let format = match ask.format {
+        ImageFormat::Png => OutputFormat::Png,
+        ImageFormat::Jpeg => OutputFormat::Jpeg,
+        ImageFormat::Webp => OutputFormat::Webp,
+        ImageFormat::Svg => OutputFormat::Svg,
+        ImageFormat::Gif => OutputFormat::Gif,
+    };
     let request = ImageRequest {
         model: ask.model.clone(),
         prompt: ask.prompt,
@@ -709,8 +735,23 @@ pub(crate) async fn make_image(
             width: aspect.width,
             height: aspect.height,
         }),
+        size: ask.size.map(|size| ImageSize { width: size.width, height: size.height }),
+        resolution: ask.resolution,
+        quality: ask.quality,
+        thinking: ask.thinking,
         transparent: ask.transparent,
         images: ask.images.into_iter().map(input_image).collect(),
+        mask: ask.mask.map(input_image),
+        input_fidelity: ask.input_fidelity,
+        moderation: ask.moderation,
+        seed: ask.seed,
+        search: ask.search,
+        format,
+        compression: ask.compression,
+        gif: ask.gif.map(|gif| GifOptions {
+            frame_count: gif.frame_count,
+            frame_duration_ms: gif.frame_duration_ms,
+        }),
     };
     let call = Call {
         shard,
@@ -1083,6 +1124,12 @@ impl Call<'_> {
                 .and_then(|(_, listing)| listing.iter().find(|model| model.id == name))
                 .cloned()
                 .unwrap_or_else(|| MediaModelInfo::id(&name));
+            let ready_others: Vec<&Route> = offering
+                .iter()
+                .zip(&standings)
+                .filter(|(other, standing)| **standing == Standing::Ready && other.entry.id != route.entry.id)
+                .map(|(other, _)| *other)
+                .collect();
             let making = Making {
                 shard,
                 catalog: &catalog,
@@ -1090,6 +1137,7 @@ impl Call<'_> {
                 manages: Vault::manages(shard.user(), &route.entry),
                 turn: self.caller.and_then(|caller| caller.turn.clone()),
                 route: &route,
+                ready_others,
                 model: model_of(&name),
                 name,
                 agent,
@@ -1169,6 +1217,37 @@ struct ImageCall {
 impl Asking for ImageCall {
     type Made = Answered<MadeImage>;
 
+    /// An option the model's catalog entry excludes, or one this entry's
+    /// endpoint omits, fails before anything is sent, unpaid.
+    fn check(&self, making: &Making<'_>, maker: &MakerOf) -> Result<(), MediaRefusal> {
+        let images = maker.images().expect("an image call's maker makes images");
+        let unknown = ImageCapabilities::default();
+        let takes = image_takes(making, images).unwrap_or(&unknown);
+        if let Some(why) = images::untaken(takes, &self.request).or_else(|| images.unsupported(&self.request)) {
+            return Err(MediaRefusal::Untaken { model: making.name.clone(), takes: why });
+        }
+        if let Some(why) = images.entry_untaken(&self.request) {
+            let can: Vec<String> = making
+                .ready_others
+                .iter()
+                .filter(|other| {
+                    other.maker.images().is_some_and(|other_images| {
+                        other_images.unsupported(&self.request).is_none()
+                            && other_images.entry_untaken(&self.request).is_none()
+                    })
+                })
+                .map(|other| other.entry.label.clone())
+                .collect();
+            return Err(MediaRefusal::EntryUntaken {
+                provider: making.route.entry.label.clone(),
+                model: making.name.clone(),
+                takes: why,
+                can,
+            });
+        }
+        Ok(())
+    }
+
     async fn send(
         &self,
         making: &Making<'_>,
@@ -1178,7 +1257,10 @@ impl Asking for ImageCall {
     ) -> Result<Answered<MadeImage>, MediaFailure> {
         let images = maker.images().expect("an image call's maker makes images");
         let (mut row, span) = making.open_row("image", account);
-        let request = ImageRequest { model: making.name.clone(), ..self.request.clone() };
+        let mut request = ImageRequest { model: making.name.clone(), ..self.request.clone() };
+        if let Some(takes) = image_takes(making, images) {
+            images::normalize(takes, &mut request);
+        }
         let answer = MadeImage {
             bytes: Default::default(),
             model: making.name.clone(),
@@ -1186,6 +1268,7 @@ impl Asking for ImageCall {
             vendor: images.name().to_owned(),
             account: label.clone(),
             confirmed: images.confirms_model(),
+            compressed: false,
         };
         if let Some(jobs) = images.jobs() {
             let asked_at = making.shard.services().clock.now();
@@ -1215,7 +1298,11 @@ impl Asking for ImageCall {
         span.in_scope(|| tracing::info!(event = "media.ended", kind = "image", outcome, ms, "an image call ended"));
         row.write().await;
         let image = made?;
-        Ok(Answered::Made(MadeImage { bytes: image.bytes.into(), ..answer_of }))
+        Ok(Answered::Made(MadeImage {
+            bytes: image.bytes.into(),
+            compressed: image.compressed,
+            ..answer_of
+        }))
     }
 }
 
@@ -1539,6 +1626,14 @@ impl Asking for VideoCall {
     }
 }
 
+/// What the model an image call makes takes, as the call's catalog states it
+/// of the maker's vendor; none for a model it does not know.
+fn image_takes<'a>(making: &'a Making<'_>, images: &dyn ImageMaker) -> Option<&'a ImageCapabilities> {
+    let vendor = images.vendor()?;
+    let known = making.catalog.model(vendor.id(), &making.name)?;
+    making.catalog.image(known)
+}
+
 /// What the model a video call makes takes, as the call's catalog states it
 /// of the maker's vendor; none for a model it does not know.
 fn video_takes<'a>(making: &'a Making<'_>, videos: &dyn VideoMaker) -> Option<&'a VideoCapabilities> {
@@ -1557,6 +1652,9 @@ struct Making<'a> {
     /// The model as the entry's listing names it.
     listed: MediaModelInfo,
     route: &'a Route,
+    /// Other ready entries offering the same model, for naming alternatives
+    /// when `route`'s endpoint omits an asked option.
+    ready_others: Vec<&'a Route>,
     /// The name the model is sent as.
     name: String,
     /// The calling agent's number, which the ledger rows name.
