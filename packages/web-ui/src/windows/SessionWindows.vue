@@ -74,6 +74,8 @@ export interface OwnWindow extends StageWindowView {
   used?: boolean
   /** The dot its system button wears (`TaskbarItem.dot`). */
   dot?: TaskbarItem['dot']
+  /** Placed at the end of the system area, after menus such as Schedules. */
+  systemTail?: boolean
   select(tab: string): void
   closeTab?(tab: string): void
   /** Its window closed: it forgets the tab it showed. */
@@ -650,6 +652,7 @@ function itemOf(id: string): TaskbarItem | null {
     state: stateOf(id),
     count: own.count,
     dot: own.dot,
+    single: own.single,
   }
 }
 
@@ -660,7 +663,10 @@ const items = computed<TaskbarItem[]>(() => {
   return [...pins, ...standing].flatMap((id) => itemOf(id) ?? [])
 })
 const system = computed<TaskbarItem[]>(() => props.own
-  .flatMap((window) => window.count === undefined ? [] : itemOf(window.id) ?? [])
+  .flatMap((window) => window.count === undefined || window.systemTail ? [] : itemOf(window.id) ?? [])
+  .filter((item) => ownOf(item.id)?.used || item.state !== 'closed'))
+const systemAfter = computed<TaskbarItem[]>(() => props.own
+  .flatMap((window) => window.count === undefined || !window.systemTail ? [] : itemOf(window.id) ?? [])
   .filter((item) => ownOf(item.id)?.used || item.state !== 'closed'))
 /**
  * What Open lists: every window of the work but those that say it does not
@@ -775,6 +781,7 @@ function listPick(id: string): void {
       v-if="!phone"
       :items="items"
       :system="system"
+      :system-after="systemAfter"
       :opens="opens"
       @press="press"
       @pick="pick"
@@ -801,6 +808,15 @@ function listPick(id: string): void {
           @select="listPick(item.id)"
         />
         <slot name="list" />
+        <MenuItem
+          v-for="item in systemAfter"
+          :key="item.id"
+          :icon="windowIcon(item)"
+          :label="item.name"
+          :value="item.count ? String(item.count) : undefined"
+          value-faint
+          @select="listPick(item.id)"
+        />
         <MenuItem
           v-for="entry in opens.filter((open) => open.menu || !open.open)"
           :key="`open-${entry.kind}`"

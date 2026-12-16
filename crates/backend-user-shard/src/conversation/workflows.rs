@@ -98,6 +98,18 @@ impl ProjectWorkflows {
         }
     }
 
+    /// The enabled board schema of workflow `id`, `Ok(None)` when it disables
+    /// or omits a board, or `Err(reason)` when the workflow cannot be used.
+    pub(crate) fn board_schema(&self, id: &str) -> Result<Option<jush_shared_types::BoardSchema>, String> {
+        if let Some(reason) = self.unavailable(id) {
+            return Err(reason);
+        }
+        Ok(self
+            .get(id)
+            .and_then(|file| file.read.as_ref().ok())
+            .and_then(|workflow| workflow.board_schema()))
+    }
+
     /// Whether `other` offers the same workflows: the same ids, each reading
     /// as the same workflow, its instructions and profiles whole, or neither
     /// reading, wherever their files are.
@@ -128,6 +140,7 @@ impl ProjectWorkflows {
                     .map(|workflow| workflow.profiles.iter().map(|profile| profile.id.clone()).collect())
                     .unwrap_or_default(),
                 user_profiles: file.read.as_ref().is_ok_and(|workflow| workflow.user_profiles),
+                board: file.read.as_ref().ok().and_then(|workflow| workflow.board_schema()),
             })
             .collect();
         ConversationWorkflows {
@@ -592,6 +605,7 @@ impl Shard {
             profiles,
             user_profiles: workflow.user_profiles,
             subagent_instructions: workflow.subagent_instructions.clone(),
+            board: workflow.board_schema(),
         }))
     }
 

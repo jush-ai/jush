@@ -17,7 +17,8 @@
     "markdown": "Markdown",
     "phone": "手机",
     "roadmap": "路线图",
-    "schedules": "定时任务"
+    "schedules": "定时任务",
+    "board": "任务看板"
   },
   "views": {
     "errors": {

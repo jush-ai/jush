@@ -17,7 +17,8 @@
     "markdown": "Markdown",
     "phone": "Celular",
     "roadmap": "Roteiro",
-    "schedules": "Agendamentos"
+    "schedules": "Agendamentos",
+    "board": "Quadro de tarefas"
   },
   "views": {
     "errors": {

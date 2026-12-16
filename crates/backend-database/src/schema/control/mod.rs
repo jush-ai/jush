@@ -94,6 +94,7 @@ mod from_0_1_65_dev_account_machines;
 mod from_0_1_65_dev_device_skills;
 mod from_0_1_65_dev_schedule_agents;
 mod from_0_1_65_dev_wake_agents;
+mod from_0_1_65_dev_task_board;
 mod from_0_1_65_dev_credential_requests;
 mod from_0_1_5979_devices;
 mod from_0_1_5979_subscription_devices;
@@ -504,5 +505,9 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_1_65_dev_wake_agents.sql"),
         migration: from_0_1_65_dev_wake_agents::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_1_65_dev_task_board.sql"),
+        migration: from_0_1_65_dev_task_board::MIGRATION,
     },
 ];

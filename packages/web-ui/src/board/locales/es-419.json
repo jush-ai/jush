@@ -1,0 +1,30 @@
+{
+  "name": "Tablero de tareas",
+  "empty": "Sin tareas",
+  "unavailable": "Sin tablero de tareas",
+  "openWindow": "Abrir en ventana",
+  "paused": "Actualizaciones en pausa — el flujo de trabajo actual no habilita un tablero de tareas.",
+  "startedAt": "Iniciado {when}",
+  "copyValue": "Copiar valor",
+  "copyRowId": "Copiar ID de fila",
+  "unknownAgent": "Agente {number}",
+  "yes": "Sí",
+  "no": "No",
+  "rowsCount": "{count} fila | {count} filas",
+  "milliseconds": "{ms} ms",
+  "fractionalSeconds": "{seconds} s",
+  "defaultColumns": {
+    "agent": "Agente",
+    "task": "Tarea",
+    "status": "Estado",
+    "elapsed": "Transcurrido",
+    "updated": "Actualizado"
+  },
+  "defaultStatuses": {
+    "queued": "En cola",
+    "running": "En ejecución",
+    "blocked": "Bloqueado",
+    "done": "Listo",
+    "failed": "Falló"
+  }
+}

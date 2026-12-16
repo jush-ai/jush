@@ -1143,3 +1143,22 @@ CREATE TABLE server_settings (
   subscription_machines TEXT NOT NULL DEFAULT 'shared'
     CHECK (subscription_machines IN ('shared', 'per_account'))
 ) STRICT;
+
+-- A conversation's workflow-defined task board (`crates/backend-database/src/board.rs`):
+-- the last active schema snapshot and each row's typed cell values in insertion order.
+CREATE TABLE conversation_boards (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  schema_json     TEXT NOT NULL,
+  updated_at      INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE conversation_board_rows (
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  row_key         TEXT NOT NULL,
+  position        INTEGER NOT NULL CHECK (position >= 1),
+  cells_json      TEXT NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  updated_by_node TEXT,
+  PRIMARY KEY (conversation_id, row_key)
+) STRICT;
+CREATE INDEX conversation_board_rows_order ON conversation_board_rows (conversation_id, position);

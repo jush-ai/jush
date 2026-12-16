@@ -26,7 +26,7 @@ use jush_backend_device_access::kept::{Found, Kept, SearchError, Shown, Subscrib
 use jush_backend_page_sync::Part;
 use jush_plugin_interface::{PluginId, WatchSubject};
 use jush_runner_protocol::files::Subject;
-use jush_shared_types::NodeId;
+use jush_shared_types::{NodeId, WorkflowChoice};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::workflows::{ConversationWorkflowList, ConversationWorkflows, KeptWorkflowList};
 use serde_json::Value;
@@ -420,16 +420,102 @@ impl Shard {
             Err(error) => refused(&DeviceAccessError::from(error)),
         }
     }
+
+    /// The board schema of `choice` as already held in memory or stored in
+    /// `device_workflows`, never waiting on or waking a device. When the
+    /// conversation's tree is loaded, keeps its workflows watched so live
+    /// edits announce `Part::Metadata`.
+    pub(crate) async fn cached_workflow_board(
+        &self,
+        id: &ConversationId,
+        choice: &WorkflowChoice,
+    ) -> WorkflowBoardLookup {
+        let WorkflowChoice::Workflow { id: wf_id, worktree } = choice else {
+            return WorkflowBoardLookup::Disabled;
+        };
+        let Ok(at) = self.kept_at(id).await else {
+            return WorkflowBoardLookup::Unavailable(
+                "conversation device information is unavailable".to_owned(),
+            );
+        };
+        let Some(device) = at.device.clone() else {
+            return WorkflowBoardLookup::Unavailable(
+                "this conversation has no device".to_owned(),
+            );
+        };
+        let directory = at.workflows_directory(*worktree).to_owned();
+        let kept = &self.project_files().workflows;
+        if at.loaded {
+            kept.keep(id, &device, directory.clone());
+        }
+        if let Some(found) = kept.held(&device, directory.clone()) {
+            return match found.board_schema(wf_id) {
+                Ok(Some(schema)) => WorkflowBoardLookup::Enabled(schema),
+                Ok(None) => WorkflowBoardLookup::Disabled,
+                Err(reason) => WorkflowBoardLookup::Unavailable(reason),
+            };
+        }
+        let stored = match self
+            .services()
+            .control
+            .device_workflows(device, directory)
+            .await
+        {
+            Ok(Some(stored)) => stored,
+            Ok(None) => {
+                return WorkflowBoardLookup::Unavailable(
+                    "workflow list has not been read from the device yet".to_owned(),
+                );
+            }
+            Err(error) => return WorkflowBoardLookup::Unavailable(error.to_string()),
+        };
+        if let Some(reason) = stored.list.unavailable {
+            return WorkflowBoardLookup::Unavailable(reason);
+        }
+        let Some(workflow) = stored
+            .list
+            .workflows
+            .into_iter()
+            .find(|workflow| workflow.id == *wf_id)
+        else {
+            return WorkflowBoardLookup::Unavailable(
+                "it is no longer in the project's .jush/workflows/".to_owned(),
+            );
+        };
+        if let Some(reason) = workflow.unavailable {
+            return WorkflowBoardLookup::Unavailable(reason);
+        }
+        match workflow.board {
+            Some(schema) => WorkflowBoardLookup::Enabled(schema),
+            None => WorkflowBoardLookup::Disabled,
+        }
+    }
+}
+
+/// Resolution of a conversation workflow's task board configuration.
+pub(crate) enum WorkflowBoardLookup {
+    Enabled(jush_shared_types::BoardSchema),
+    Disabled,
+    Unavailable(String),
 }
 
 /// Whether two stored menus offer the same workflows by what a menu holds:
-/// the same ids, names and profiles, each usable or not, wherever their files
-/// are. What the files say beyond it is compared once both searches are held.
+/// the same ids, names, profiles and board schemas, each usable or not,
+/// wherever their files are. What the files say beyond it is compared once both
+/// searches are held.
 fn menus_offer_same(project: &ConversationWorkflows, own: &ConversationWorkflows) -> bool {
     let offered = |menu: &ConversationWorkflows| {
         menu.workflows
             .iter()
-            .map(|workflow| (workflow.id.clone(), workflow.name.clone(), workflow.profiles.clone(), workflow.unavailable.is_some()))
+            .map(|workflow| {
+                (
+                    workflow.id.clone(),
+                    workflow.name.clone(),
+                    workflow.profiles.clone(),
+                    workflow.board.clone(),
+                    workflow.unavailable.is_some(),
+                )
+            })
             .collect::<Vec<_>>()
     };
     project.unavailable.is_some() == own.unavailable.is_some() && offered(project) == offered(own)

@@ -6,6 +6,7 @@ import type { PictureCopy, PictureFailure } from '@jush-ai/protocol'
 import { codeBlockHtml } from './highlight'
 import { WEB_LINK_REL, commitFolder, isHttpUrl, linkedCommit, linkedConversation, messageFileTarget, messageImage } from './filePath'
 import { attachmentBlockAt, attachmentBlockStart } from './attachment-block'
+import { boardBlockAt, boardBlockStart } from './board-block'
 import { credentialBlockAt, credentialBlockStart } from './credential-block'
 import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE, replyBlockAt, replyBlockStart } from './reply-block'
 import { linkedAgent } from '../agent/agent-links'
@@ -680,6 +681,9 @@ const REPLY_BLOCK = 'replyBlock'
 /** The token of a credential block (`credential-block.ts`). */
 const CREDENTIAL_BLOCK = 'credentialBlock'
 
+/** The token of a task board block (`board-block.ts`). */
+const BOARD_BLOCK = 'boardBlock'
+
 /**
  * The attributes of the place of a credential block's card, which hold the
  * credential's name and the field it names, where `CredentialCard` shows
@@ -687,6 +691,9 @@ const CREDENTIAL_BLOCK = 'credentialBlock'
  */
 export const CREDENTIAL_CARD_ATTRIBUTE = 'data-credential-card'
 export const CREDENTIAL_FIELD_ATTRIBUTE = 'data-credential-field'
+
+/** The attribute of a task board block's place, where `BoardCard` shows the live board. */
+export const BOARD_CARD_ATTRIBUTE = 'data-board-card'
 
 /**
  * Whether a run of marks opens, as the message's reader reads it beside the
@@ -751,6 +758,21 @@ agentMarked.use({
     renderer(token) {
       const field = token.field === null ? '' : ` ${CREDENTIAL_FIELD_ATTRIBUTE}="${escapeHtml(token.field)}"`
       return `<div class="attachment-block" ${CREDENTIAL_CARD_ATTRIBUTE}="${escapeHtml(token.name)}"${field}></div>\n`
+    },
+  }, {
+    // A task board card, ahead of an HTML block as a credential's is: its
+    // place, which `BoardCard` fills with the conversation's live board
+    // (`StreamedMarkdown.vue`). `data-no-anchor` keeps live cell updates from
+    // shifting text-comment anchors elsewhere in the reply.
+    name: BOARD_BLOCK,
+    level: 'block',
+    start: boardBlockStart,
+    tokenizer(src) {
+      const block = boardBlockAt(src)
+      return block ? { type: BOARD_BLOCK, raw: block.raw } : undefined
+    },
+    renderer() {
+      return `<div class="reply-block" data-no-anchor ${BOARD_CARD_ATTRIBUTE}></div>\n`
     },
   }, {
     // A plugin's block, ahead of an HTML block too: its place, which the

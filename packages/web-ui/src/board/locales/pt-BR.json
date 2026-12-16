@@ -1,0 +1,30 @@
+{
+  "name": "Quadro de tarefas",
+  "empty": "Nenhuma tarefa",
+  "unavailable": "Sem quadro de tarefas",
+  "openWindow": "Abrir em janela",
+  "paused": "Atualizações pausadas — o fluxo de trabalho atual não habilita um quadro de tarefas.",
+  "startedAt": "Iniciado {when}",
+  "copyValue": "Copiar valor",
+  "copyRowId": "Copiar ID da linha",
+  "unknownAgent": "Agente {number}",
+  "yes": "Sim",
+  "no": "Não",
+  "rowsCount": "{count} linha | {count} linhas",
+  "milliseconds": "{ms} ms",
+  "fractionalSeconds": "{seconds} s",
+  "defaultColumns": {
+    "agent": "Agente",
+    "task": "Tarefa",
+    "status": "Status",
+    "elapsed": "Decorrido",
+    "updated": "Atualizado"
+  },
+  "defaultStatuses": {
+    "queued": "Na fila",
+    "running": "Em execução",
+    "blocked": "Bloqueado",
+    "done": "Concluído",
+    "failed": "Falhou"
+  }
+}

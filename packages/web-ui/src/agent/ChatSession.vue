@@ -72,6 +72,10 @@ import { selectionEntries } from '../sidebar/selection-menu'
 import ConversationDeleteDialog from '../sidebar/ConversationDeleteDialog.vue'
 import { copyId } from '../infra/copy-id'
 import StatusDot from '../ui/StatusDot.vue'
+import BoardPanel from '../board/BoardPanel.vue'
+import { provideMessageBoard } from '../board/board-context'
+import { useBoardWindow } from '../board/board-window'
+import type { ConversationBoard } from '../board/types'
 import SchedulesButton from '../schedules/SchedulesButton.vue'
 import SchedulesMenu from '../schedules/SchedulesMenu.vue'
 import { t as scheduleText } from '../schedules/locales/text'
@@ -154,6 +158,11 @@ const props = withDefaults(defineProps<{
    * button lists.
    */
   schedules?: readonly ConversationSchedule[]
+  /**
+   * The conversation's workflow-defined task board, when enabled by the active
+   * workflow or holding historical rows.
+   */
+  board?: ConversationBoard | null
   /**
    * The commands the conversation's calls left running that ended, as the
    * conversation lists them (`endedTerminal`), with their output once read,
@@ -843,6 +852,11 @@ const agentsWindow = useAgentsWindow(() => shownAgents.value, {
 /** The child the Agents window shows; none shows it empty. */
 const activeSubagentId = agentsWindow.activeId
 const commandWindows = useCommandWindows(() => terminals.value, (id) => emit('abortTerminal', id), () => props.work?.devices ?? [])
+const boardWindow = useBoardWindow(() => props.board)
+provideMessageBoard(() => ({
+  board: props.board ?? null,
+  open: props.board ? () => windowsArea.value?.show('board') : undefined,
+}))
 // Another conversation's windows show their own tabs.
 watch(() => props.conversation.id, () => {
   activeSubagentId.value = null
@@ -865,6 +879,10 @@ function showAgent(id: string | null): void {
 
 const ownWindows = computed<OwnWindow[]>(() => {
   const windows: OwnWindow[] = [agentsWindow.window.value, ...commandWindows.windows.value]
+  const board = boardWindow.value
+  if (board) {
+    windows.push(board)
+  }
   const question = fullQuestion.value
   if (question) {
     windows.push({
@@ -882,6 +900,18 @@ const ownWindows = computed<OwnWindow[]>(() => {
   }
   return windows
 })
+// When a conversation is known to have no board, remove any board window from
+// the stage — including one restored from a saved layout. (`undefined` means
+// metadata has not loaded yet.)
+watch(
+  [() => props.board, stage],
+  ([board, current]) => {
+    if (board === null && current.find('board')) {
+      current.remove('board')
+    }
+  },
+  { immediate: true },
+)
 // ↗ on a side question's card opens its window; a layout kept with one open
 // shows none, as the question it showed is not open.
 watch(fullQuestion, (question) => {
@@ -1295,6 +1325,10 @@ watch(
             :terminals="commandWindows.tabs(id === 'running' ? 'command' : 'service')"
             :active-id="commandWindows.shown(id === 'running' ? 'command' : 'service')"
             @read="(command) => emit('readOutput', command)"
+          />
+          <BoardPanel
+            v-else-if="id === 'board' && board"
+            :board="board"
           />
         </template>
         <template #trailing="{ id }">

@@ -1,0 +1,30 @@
+{
+  "name": "任務看板",
+  "empty": "尚無任務",
+  "unavailable": "無任務看板",
+  "openWindow": "在視窗中開啟",
+  "paused": "已暫停更新——目前工作流程未啟用任務看板。",
+  "startedAt": "開始於 {when}",
+  "copyValue": "複製值",
+  "copyRowId": "複製列 ID",
+  "unknownAgent": "代理 {number}",
+  "yes": "是",
+  "no": "否",
+  "rowsCount": "{count} 列",
+  "milliseconds": "{ms} 毫秒",
+  "fractionalSeconds": "{seconds} 秒",
+  "defaultColumns": {
+    "agent": "代理",
+    "task": "任務",
+    "status": "狀態",
+    "elapsed": "耗時",
+    "updated": "更新"
+  },
+  "defaultStatuses": {
+    "queued": "排隊中",
+    "running": "執行中",
+    "blocked": "已阻塞",
+    "done": "已完成",
+    "failed": "失敗"
+  }
+}

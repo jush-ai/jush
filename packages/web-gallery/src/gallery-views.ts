@@ -61,6 +61,7 @@ function galleryViews(): Record<string, readonly GalleryViewOption[]> {
       { value: 'app', label: t('views.schedules.app') },
       { value: 'phone', label: t('views.schedules.phone') },
     ],
+    '/board': [{ value: 'board', label: t('nav.board') }],
     '/settings': [{ value: 'settings', label: t('nav.settings') }],
     '/dialogs': [
       { value: 'account', label: t('views.dialogs.account') },

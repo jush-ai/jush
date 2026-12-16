@@ -121,6 +121,8 @@ struct Checked {
     profiles: Vec<CheckedProfile>,
     /// Whether its conversations spawn the user's profiles too.
     user_profiles: bool,
+    /// The enabled task board's column ids, or empty when disabled.
+    board_columns: Vec<String>,
     /// Why the name does not read as a menu item; null when it does.
     warning: Option<String>,
 }
@@ -220,6 +222,10 @@ async fn check<H: DeviceResolver>(call: Invoked<H, CheckArgs>, port: RpcPort) ->
         Ok(workflow) => workflow,
         Err(error) => return fail(&format!("{file} does not read: {error}")),
     };
+    let board_columns = workflow
+        .board_schema()
+        .map(|board| board.columns.into_iter().map(|col| col.id).collect())
+        .unwrap_or_default();
     let checked = Checked {
         file: file.clone(),
         name: workflow.name.clone(),
@@ -232,6 +238,7 @@ async fn check<H: DeviceResolver>(call: Invoked<H, CheckArgs>, port: RpcPort) ->
             })
             .collect(),
         user_profiles: workflow.user_profiles,
+        board_columns,
         warning: workflow.name_warning(),
     };
     if let Some(note) = &checked.warning {
@@ -250,6 +257,18 @@ async fn check<H: DeviceResolver>(call: Invoked<H, CheckArgs>, port: RpcPort) ->
         .field("Name", checked.name.as_str())
         .table("Profiles", &profiles)
         .field("User profiles", if checked.user_profiles { "yes" } else { "no" });
+    if checked.board_columns.is_empty() {
+        fields.field("Board", "off");
+    } else {
+        fields.field(
+            "Board",
+            format!(
+                "enabled ({} columns: {})",
+                checked.board_columns.len(),
+                checked.board_columns.join(", ")
+            ),
+        );
+    }
     out(&port, fields.render()).await
 }
 

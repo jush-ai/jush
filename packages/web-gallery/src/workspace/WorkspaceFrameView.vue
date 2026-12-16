@@ -15,6 +15,7 @@ import { galleryBrowser } from '../fixtures/live-browser'
 import { galleryConversationFiles } from '../fixtures/message-files'
 import { createGalleryProject } from '../fixtures/project'
 import { twoSaved } from '../fixtures/saved'
+import { galleryBoard } from '../fixtures/board'
 import { gallerySchedules, switched } from '../fixtures/schedules'
 import { gallerySessionWork } from '../fixtures/session-work'
 import { gallerySubagents } from '../fixtures/subagents'
@@ -61,6 +62,7 @@ const commandOf = useCallTerminals(() => session.terminals)
 provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId))
 
 const schedules = ref(gallerySchedules())
+const board = ref(galleryBoard())
 
 /** A file a message names opens in Files; a commit in Changes; an attachment in Attachments. */
 const files = galleryConversationFiles(project.source, (target) => {
@@ -122,6 +124,7 @@ const activeConversation = ref<string | null>('c-login')
         has-provider
         :work="sessionWork"
         :schedules="schedules"
+        :board="board"
         :select-edit="work.selectEdit"
         :files="files"
         :pending-submissions="flow.pendingSubmissions.value"

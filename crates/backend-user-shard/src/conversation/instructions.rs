@@ -87,6 +87,10 @@ async fn workflow_text(shard: &Shard, conversation: &ConversationId, id: &str, w
             text.push_str(&format!("\n- {USERS}"));
         }
     }
+    if let Some(board) = workflow.board_schema() {
+        text.push_str("\n\n");
+        text.push_str(&board.instructions_text());
+    }
     Some(WorkflowText {
         name: workflow.name.clone(),
         path: file.path.clone(),

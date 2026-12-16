@@ -17,7 +17,8 @@
     "markdown": "Markdown",
     "phone": "スマートフォン",
     "roadmap": "ロードマップ",
-    "schedules": "スケジュール"
+    "schedules": "スケジュール",
+    "board": "タスクボード"
   },
   "views": {
     "errors": {

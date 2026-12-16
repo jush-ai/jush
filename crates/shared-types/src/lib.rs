@@ -69,6 +69,7 @@ mod account;
 mod agent_message;
 pub mod audio;
 mod block;
+mod board;
 pub mod buffer;
 mod comment;
 mod bytes;
@@ -105,6 +106,10 @@ pub use account::{AgentAccount, Rotation};
 pub use agent_message::{
     AgentMessage, AgentMessageEvent, CompletionId, CompletionOutcome, NotCompletionId,
     PermissionOutcome, Sender, SenderConversation, done_id,
+};
+pub use board::{
+    BoardAutoStamp, BoardCellValue, BoardColumn, BoardColumnType, BoardDatetimeDisplay,
+    BoardEnumOption, BoardRow, BoardSchema, BoardTone, ConversationBoard,
 };
 pub use block::{
     AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, ScheduleMark, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,

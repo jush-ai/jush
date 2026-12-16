@@ -1,0 +1,30 @@
+{
+  "name": "작업 보드",
+  "empty": "작업 없음",
+  "unavailable": "작업 보드 없음",
+  "openWindow": "창에서 열기",
+  "paused": "업데이트가 일시 중지됨 — 현재 워크플로에 작업 보드가 활성화되어 있지 않습니다.",
+  "startedAt": "{when} 시작",
+  "copyValue": "값 복사",
+  "copyRowId": "행 ID 복사",
+  "unknownAgent": "에이전트 {number}",
+  "yes": "예",
+  "no": "아니요",
+  "rowsCount": "{count}행",
+  "milliseconds": "{ms}ms",
+  "fractionalSeconds": "{seconds}초",
+  "defaultColumns": {
+    "agent": "에이전트",
+    "task": "작업",
+    "status": "상태",
+    "elapsed": "경과 시간",
+    "updated": "업데이트"
+  },
+  "defaultStatuses": {
+    "queued": "대기 중",
+    "running": "실행 중",
+    "blocked": "차단됨",
+    "done": "완료",
+    "failed": "실패"
+  }
+}

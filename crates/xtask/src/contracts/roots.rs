@@ -101,6 +101,7 @@ pub fn protocol() -> Vec<Root> {
         receives::<core::WireApi>(),
         receives::<core::PreviewType>(),
         receives::<core::ContextLimitStep>(),
+        receives::<core::ConversationBoard>(),
         // The live view's own messages, which every source's protocol
         // carries (`crates/plugin-mobile/page/src/index.ts`).
         sends::<live::LiveHello>(),

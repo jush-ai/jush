@@ -17,7 +17,8 @@
     "markdown": "Markdown",
     "phone": "手機",
     "roadmap": "路線圖",
-    "schedules": "排程"
+    "schedules": "排程",
+    "board": "任務看板"
   },
   "views": {
     "errors": {

@@ -43,6 +43,15 @@ impl GroupBuilder {
         self
     }
 
+    /// Explicitly omits this top-level group from the static system prompt's
+    /// capability index. Use when a feature is gated by conversation or
+    /// workflow state and introduced dynamically through a context block only
+    /// while enabled, avoiding prompt pollution when off.
+    pub fn omitted_from_index(mut self) -> Self {
+        self.index_entry = Some(String::new());
+        self
+    }
+
     /// What only the group's own `--help` shows after its summary, such as
     /// the format of the files its commands read.
     pub fn details(mut self, details: impl Into<String>) -> Self {

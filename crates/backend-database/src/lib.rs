@@ -125,6 +125,7 @@ pub mod work;
 pub mod plugin_reports;
 pub mod passkeys;
 mod path;
+pub mod board;
 pub mod pins;
 pub mod plugin_secrets;
 mod plugin_store;

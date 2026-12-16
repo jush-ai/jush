@@ -33,6 +33,7 @@ pub(crate) mod notifications;
 pub(crate) mod project_files;
 pub(crate) mod organize;
 mod persistent_mode;
+pub(crate) mod board;
 pub(crate) mod pins;
 pub(crate) mod product;
 mod providers;

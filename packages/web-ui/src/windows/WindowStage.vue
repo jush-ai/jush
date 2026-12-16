@@ -30,6 +30,7 @@ import {
   type Point,
   type StageWindow,
   type WindowBox,
+  type WindowSize,
   type WindowStageModel,
 } from './stage'
 import { t } from './locales/text'
@@ -110,6 +111,8 @@ export interface StageWindowView {
   menu?: () => readonly ContextMenuGroup[]
   /** It opens anchored in the corner, and its title bar switches it between there and floating. */
   anchors?: boolean
+  /** Default anchored size share before the user resizes it; absent uses `CORNER_SHARE`. */
+  corner?: WindowSize
 }
 
 const props = defineProps<{
@@ -314,7 +317,8 @@ function placedRect(window: StageWindow): WindowRect {
     return rows.value[shownColumn.value.indexOf(window.id)] ?? own(window)
   }
   if (window.placement === 'anchored') {
-    return cornerRect(window.corner, size.value)
+    const fallback = props.windows.find((each) => each.id === window.id)?.corner
+    return cornerRect(window.corner ?? fallback, size.value)
   }
   // A drag keeps the box it would reach; the window shows it kept inside.
   const still = frozen.value?.id === window.id ? frozen.value : null
