@@ -1,13 +1,13 @@
 {
-  "serial": "20260927",
+  "serial": "20261215",
   "amd64": {
-    "url": "https://partner-images.canonical.com/oci/resolute/20260927/ubuntu-resolute-oci-amd64-root.tar.gz",
-    "size": 39620349,
-    "sha256": "8b07c194f63393b173bd71a88ebdbb89ef3dd17d78a7601e7c058a9b4680f796"
+    "url": "https://partner-images.canonical.com/oci/resolute/20261215/ubuntu-resolute-oci-amd64-root.tar.gz",
+    "size": 39914010,
+    "sha256": "5412c881dbe1e7daf2c984825f14eb77e9ee6a13d324646c133d4d805f9a6e59"
   },
   "arm64": {
-    "url": "https://partner-images.canonical.com/oci/resolute/20260927/ubuntu-resolute-oci-arm64-root.tar.gz",
-    "size": 38386315,
-    "sha256": "5abfc469f667cf5e986fcaa47475335df7324e5751b26dfc74c476388989eea3"
+    "url": "https://partner-images.canonical.com/oci/resolute/20261215/ubuntu-resolute-oci-arm64-root.tar.gz",
+    "size": 38637515,
+    "sha256": "e513a36187a0294d7005db3eaf83784bc8736af8f75bf0030bd6780f37c5157f"
   }
 }
