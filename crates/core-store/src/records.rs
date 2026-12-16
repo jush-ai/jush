@@ -46,8 +46,11 @@ use super::columns::{json, to_json};
 use super::contents::{self, Hash, LEVEL};
 
 /// The format of the blocks records hold (`blocks.body: transcript block
-/// format 23` in the schema). A release reads each format it knows:
+/// format 24` in the schema). A release reads each format it knows:
 ///
+/// - format 23 is format 24 whose work names, in place of its labels, the
+///   id its program gave its sender, which is dropped: the work reads as
+///   naming no labels ([`senders_dropped`]);
 /// - format 22 is format 23 whose blocks name no assignment, which reads as
 ///   none;
 /// - format 21 is format 22 whose `user` and `steer` blocks name no sender,
@@ -67,10 +70,11 @@ use super::contents::{self, Hash, LEVEL};
 ///   ended, which read as null ([`times_unkept`]).
 ///
 /// The SDK's releases numbered their formats apart: their format 21 named
-/// senders and their format 22 assignments, both with comments as format 20
-/// holds them. A block of either reads its senders and assignments as they
-/// are, and its comments as format 20's.
-pub(crate) const FORMAT: i64 = 23;
+/// senders, their format 22 assignments and their format 23 labels, each
+/// with comments as format 20 holds them. A block of any of them reads its
+/// assignments and labels as they are, its senders dropped and its comments
+/// as format 20's.
+pub(crate) const FORMAT: i64 = 24;
 
 /// A value of at least this many bytes is a content. A shorter one costs
 /// less inline than its marker and the lookup of its bytes.
@@ -407,8 +411,9 @@ impl<'c> Codec<'c> {
         if stored.format <= 19 {
             devices_named(&mut value);
         }
-        if stored.format <= 22 {
+        if stored.format <= 23 {
             comments_placed(&mut value);
+            senders_dropped(&mut value);
         }
         Ok(value)
     }
@@ -432,6 +437,27 @@ fn times_unkept(block: &mut Value) {
         for field in unkept {
             fields.insert((*field).to_owned(), Value::Null);
         }
+    }
+}
+
+/// A block of format 23 or earlier as format 24 reads it: the sender its
+/// work named, in a `user` block, a `steer`, an agent's message or a
+/// report, is dropped.
+fn senders_dropped(block: &mut Value) {
+    let drop_sender = |value: Option<&mut Value>| {
+        if let Some(Value::Object(fields)) = value {
+            fields.remove("senderId");
+        }
+    };
+    match block.get("type").and_then(Value::as_str) {
+        Some("user" | "steer") => drop_sender(Some(block)),
+        Some("agent_message") => drop_sender(block.get_mut("message")),
+        Some("wakeup") => {
+            if let Some(Value::Array(reports)) = block.get_mut("reports") {
+                reports.iter_mut().for_each(|report| drop_sender(Some(report)));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -513,9 +539,9 @@ fn references_named(value: &mut Value) {
     }
 }
 
-/// A block of format 20, or of the SDK releases' formats 21 and 22, as later
-/// formats read it: each comment of a `user` or `steer` block stands on the
-/// reply's block it named.
+/// A block of format 20, or of the SDK releases' formats 21, 22 and 23, as
+/// later formats read it: each comment of a `user` or `steer` block stands on
+/// the reply's block it named.
 fn comments_placed(block: &mut Value) {
     let Some(Value::Array(comments)) = block.get_mut("comments") else {
         return;

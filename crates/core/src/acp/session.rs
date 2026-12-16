@@ -23,7 +23,7 @@ use jush_conversation_lane_protocol::{
     ClientFrame, Follow, Followed, Refusal, RemoveOutcome, SendMessage, ServerFrame, ShellStatus,
     TranscriptPatch,
 };
-use jush_shared_types::{Block, BlockId, ModelSelection, NodeId, TurnId, UserContentBlock};
+use jush_shared_types::{Block, BlockId, Labels, ModelSelection, NodeId, TurnId, UserContentBlock};
 use jush_web_api_protocol::conversations::FirstMessageAnswer;
 use jush_web_api_protocol::credential_requests::{CredentialRequest, CredentialRequestId};
 use jush_web_api_protocol::error::ErrorCode;
@@ -831,7 +831,7 @@ impl Session {
             message_id: message.clone(),
             content,
             comments: Vec::new(),
-            sender_id: None,
+            labels: Labels::new(),
             assignment_id: None,
         };
         if matches!(self.state, Conversation::Draft(_)) {

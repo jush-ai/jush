@@ -28,7 +28,7 @@ use jush_provider_common::{
     PromptCache, ProviderFailure, RequestLimits, RequestPurpose, testing::TokioClock,
 };
 use jush_shared_types::{
-    BlockId, EditCopies, EditKind, EditSegment, EditedFile, Entry, MediaSource, ModelWire,
+    BlockId, EditCopies, EditKind, EditSegment, EditedFile, Entry, Labels, MediaSource, ModelWire,
     PathChange, QueuedMessage, ThinkingCapability, ThinkingConfig, TokenUsage,
 };
 
@@ -2694,7 +2694,7 @@ async fn input_that_arrives_during_a_pass_waits_outside_the_summary_for_the_firs
             id: turn("t4"),
             content: text(&fourth),
             schedule: None,
-            sender_id: None,
+            labels: Labels::new(),
             assignment_id: Some(turn("t4")),
         }]
     );

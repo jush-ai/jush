@@ -85,7 +85,7 @@ use jush_conversation_lane_protocol::{
 };
 use jush_device_interface::RpcPort;
 use jush_shared_gates::{GateLease, Purpose};
-use jush_shared_types::{Block, BlockId, TurnId, UserContentBlock};
+use jush_shared_types::{Block, BlockId, Labels, TurnId, UserContentBlock};
 use jush_web_api_protocol::conversations::{ConversationFrame, ConversationMetadata, FirstMessageAnswer};
 use jush_web_api_protocol::drafts::{ATTACHMENT_MARK, DraftFile};
 use jush_web_api_protocol::saved::SavedMessage;
@@ -1341,14 +1341,14 @@ fn saved_frame(content: Vec<ClientContent>, turn: TurnId, delivery: SavedDeliver
             message_id: turn,
             content,
             comments: Vec::new(),
-            sender_id: None,
+            labels: Labels::new(),
             assignment_id: None,
         }),
         SavedDelivery::Steer => ClientFrame::Steer {
             comments: Vec::new(),
             steer_id: BlockId::try_from(turn.into_string()).expect("a turn id is not empty"),
             content,
-            sender_id: None,
+            labels: Labels::new(),
             assignment_id: None,
         },
     }
