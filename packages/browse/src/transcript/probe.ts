@@ -50,6 +50,8 @@ export interface Frame {
   /** Whether the list's Scroll to Bottom control is shown. Null for a list without a dock. */
   scrollToBottom: boolean | null
   rows: RowReading[]
+  /** The list has content to draw even though no row stands in it. */
+  undrawn?: boolean
   /** The blocks in view, from its top down. */
   blocks: BlockReading[]
   /**
@@ -127,7 +129,7 @@ export const WATCH = '__jushTranscriptWatch'
  * `actedMs` is how long a control the reader opened or folded something with
  * is followed.
  */
-export function probe(which: number, name: string, actedMs: number): void {
+export function probe(which: number, name: string, actedMs: number, drawnScale: (element: HTMLElement) => number): void {
   const TEXT = 'p, li, pre, table, h1, h2, h3, h4, h5, h6, blockquote, img, hr'
   /** The keys a browser scrolls a focused scroller by; Space is handled apart, since it also presses a control. */
   const SCROLL_KEYS = ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']
@@ -220,15 +222,17 @@ export function probe(which: number, name: string, actedMs: number): void {
     }
     const control = target.closest('button, summary, a, [role="button"]') ?? target
     const discloses = control.matches('[aria-expanded], summary')
-    if (discloses) {
+    if (discloses && scroller) {
       const row = target.closest<HTMLElement>('[data-row-key]')
       const stands = row?.getBoundingClientRect()
+      const top = scroller.getBoundingClientRect().top
+      const scale = drawnScale(scroller)
       acted = {
         element: control,
-        top: control.getBoundingClientRect().top,
+        top: (control.getBoundingClientRect().top - top) / scale,
         row,
-        rowTop: stands?.top ?? 0,
-        rowHeight: stands?.height ?? 0,
+        rowTop: stands ? (stands.top - top) / scale : 0,
+        rowHeight: stands ? stands.height / scale : 0,
         until: performance.now() + actedMs,
       }
     }
@@ -332,14 +336,21 @@ export function probe(which: number, name: string, actedMs: number): void {
     if (root && (!scroller || !scroller.isConnected || !root.contains(scroller))) {
       scroller = scrollerOf(root)
     }
-    const id = root && scroller ? root.dataset['transcript'] ?? '' : null
+    // A minimized or collapsed window can keep the list mounted without
+    // showing any of it. Its scroll range doesn't tell us where the reader was.
+    const rect = root && scroller?.getClientRects()[0]
+    const view = rect?.width && rect.height ? rect : null
+    const id = root && view ? root.dataset['transcript'] ?? '' : null
     const changed = id !== shown ? { list: id } : {}
     shown = id
-    if (!root || !scroller) {
+    if (!root || !scroller || !view) {
       frames.push({ t, st: 0, sh: 0, ch: 0, cw: 0, boxTop: 0, boxBottom: 0, scrollToBottom: false, rows: [], blocks: [], ...changed })
       return
     }
-    const view = scroller.getBoundingClientRect()
+    // A window can scale as it opens. Measure positions inside it in the
+    // same units as scrollTop, not the pixels the window covers on screen.
+    const scale = drawnScale(scroller)
+    const distance = (px: number) => round1(px / scale)
     const rows: RowReading[] = []
     const blocks: BlockReading[] = []
     let box: Element | null = null
@@ -349,7 +360,7 @@ export function probe(which: number, name: string, actedMs: number): void {
         continue
       }
       const at = row.getBoundingClientRect()
-      rows.push([row.dataset['rowKey'] ?? '', round1(at.top - view.top), round1(at.height)])
+      rows.push([row.dataset['rowKey'] ?? '', distance(at.top - view.top), distance(at.height)])
       box ??= row.parentElement
       // Every block in view: the reader's place is the first two frames
       // share, and a block anywhere in it may move against its row.
@@ -369,7 +380,7 @@ export function probe(which: number, name: string, actedMs: number): void {
         if (stands.top >= at.bottom || stands.bottom <= at.top || inOwnScroller(row, element)) {
           continue
         }
-        blocks.push([idOf(row, element), round1(stands.top - view.top), round1(stands.height), rows.length - 1])
+        blocks.push([idOf(row, element), distance(stands.top - view.top), distance(stands.height), rows.length - 1])
       }
     }
     const stands = box?.getBoundingClientRect()
@@ -380,18 +391,21 @@ export function probe(which: number, name: string, actedMs: number): void {
       sh: scroller.scrollHeight,
       ch: scroller.clientHeight,
       cw: scroller.clientWidth,
-      boxTop: stands ? round1(stands.top - view.top) : 0,
-      boxBottom: stands ? round1(stands.bottom - view.top) : 0,
+      boxTop: stands ? distance(stands.top - view.top) : 0,
+      boxBottom: stands ? distance(stands.bottom - view.top) : 0,
       scrollToBottom: dock ? dock.querySelector('[data-scroll-to-bottom]') !== null : null,
       rows,
       blocks,
       ...changed,
     }
+    if (!rows.length && Number(root.dataset['transcriptBlocks']) > 0) {
+      reading.undrawn = true
+    }
     if (acted) {
-      reading.acted = acted.element.isConnected ? round1(acted.element.getBoundingClientRect().top - acted.top) : null
+      reading.acted = acted.element.isConnected ? round1((acted.element.getBoundingClientRect().top - view.top) / scale - acted.top) : null
       if (acted.row?.isConnected) {
         const row = acted.row.getBoundingClientRect()
-        reading.actedRow = [round1(row.top - acted.rowTop), round1(row.height - acted.rowHeight)]
+        reading.actedRow = [round1((row.top - view.top) / scale - acted.rowTop), round1(row.height / scale - acted.rowHeight)]
       }
       if (performance.now() > acted.until) {
         acted = null
@@ -449,7 +463,7 @@ export function probe(which: number, name: string, actedMs: number): void {
   const watching: Watching = {
     frames,
     inputs,
-    scroller: () => scroller,
+    scroller: () => shown == null ? null : scroller,
     stop: () => {
       cancelAnimationFrame(frame)
       rounds.disconnect()

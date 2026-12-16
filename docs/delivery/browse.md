@@ -389,6 +389,13 @@ can first show the turn, so reversing the wheel doesn't change the direction
 expected of a frame the watch already read. It checks the Scroll to Bottom
 control only for a list with its own dock, not for a subagent's list.
 
+A minimized or collapsed window can keep a list on the page without showing
+any of it. The watch records no list until it has a visible area. When the
+window opens, the watch measures the rows in scroll pixels, so scaling the
+window doesn't count as scrolling its content. If the returning list has
+content (`data-transcript-blocks`) but draws no rows, the watch reports a
+blank. It doesn't count the time the list takes to load that content.
+
 A watch's `shown()`, `grown(px)` and `still(ms)` wait for what the list shows,
 so a script acts at the same point of a transcript on a fast machine and a
 slow one. `stop()` returns the recording.

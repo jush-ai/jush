@@ -224,8 +224,9 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       continue
     }
     if (frame.rows.length === 0) {
-      // The list the reader was shown draws no row: its place and what they do carry over to the frame that does.
-      if (before) {
+      // A returning list can still be loading. Once it has content again,
+      // the first frame back must show it, just as the last one did.
+      if (before || (left.has(shown) && frame.undrawn)) {
         breach('blank', frame, frame.ch, 'the list drew no row')
       }
       continue
