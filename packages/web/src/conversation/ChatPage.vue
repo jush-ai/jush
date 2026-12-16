@@ -6,7 +6,6 @@ import { coded } from '@jush-ai/web-ui/infra/errors'
 import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
 import { viewAbandoned, viewOpened } from '@jush-ai/web-ui/infra/view-timing'
 import { loadRegionRenderers } from '@jush-ai/web-ui/infra/region-load'
-import type { PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import { provideCostWatch } from '@jush-ai/web-ui/agent/context-cost'
 import { provideHistoryReading } from '@jush-ai/web-ui/agent/history-reading'
@@ -275,13 +274,6 @@ function revealCommand(current: Conversation, commandId: string): void {
 const session = useTemplateRef<InstanceType<typeof ChatSession>>('session')
 onDraftStorageClosing(() => session.value?.savePlace())
 
-function saveScroll(id: string, state: PersistedScrollState): void {
-  const item = store.items.find((item) => item.id === id)
-  if (item) {
-    item.scroll = state
-  }
-}
-
 /** A tool call's file pill opens its edit through the `edit` intent, while a plugin opens it. */
 const selectEdit = computed<EditSelectionHandler | undefined>(() => {
   const current = conversation.value
@@ -484,7 +476,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @update:message-edit="conversation.messageEdit = $event"
     @regenerate="store.regenerate(conversation, $event)"
     @switch-version="(id, to) => store.switchVersion(conversation!, id, to)"
-    @save-scroll="saveScroll"
+    @save-scroll="store.saveScroll"
     :reveal="store.reveal?.conversationId === conversation.id ? store.reveal : null"
     @revealed="store.reveal = null"
     @reveal="(at) => (store.reveal = { conversationId: conversation!.id, ...at })"

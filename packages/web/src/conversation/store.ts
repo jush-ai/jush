@@ -1,4 +1,4 @@
-import { computed, markRaw, reactive, type Raw, ref, toRaw, watch } from 'vue'
+import { computed, effectScope, markRaw, reactive, type Raw, ref, toRaw, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { SerialQueue, deferred, delay, isAbortError, moveBefore } from '@jush-ai/utils'
 import type { HeadlineText, TitleText } from '@jush-ai/web-ui/ui/ui-text'
@@ -34,6 +34,7 @@ import { sessionShown, transcriptShown } from '@jush-ai/web-ui/agent/session-sta
 import { dismissToast, showToast } from '@jush-ai/web-ui/infra/toast'
 import { plainCopy } from '@jush-ai/web-ui/infra/plain-copy'
 import { pageLog } from '@jush-ai/web-ui/infra/log'
+import type { PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
 import { viewAbandoned, viewOpened, viewRead } from '@jush-ai/web-ui/infra/view-timing'
 import { Slot, type SlotChange } from '@jush-ai/web-ui/infra/slot'
 import { showArchived, updateArchived } from '@jush-ai/web-ui/sidebar/archived-toast'
@@ -140,6 +141,7 @@ import {
   takeLastWords,
   writeDraft,
   writeLastWords,
+  writeScroll,
   type SavedDraft,
   type SavedWrite,
   type SavedFile,
@@ -295,8 +297,20 @@ export const useConversations = defineStore('conversations', () => {
   const restored = reactive(new Set<string>())
   /** Each conversation's draft as this page last saved or restored it, in the shape `changedDraft` compares. */
   const savedDrafts = new Map<string, string>()
-  // A deleted draft database holds nothing this page saved: its next save writes every draft it holds again.
-  onDraftStorageDeleted(() => savedDrafts.clear())
+  const draftScope = effectScope()
+  const draftWatches = new Map<Conversation, () => void>()
+  const changedDrafts = new Set<Conversation>()
+  const changedPlaces = new Set<Conversation>()
+  // The next save repopulates a database another page deleted.
+  onDraftStorageDeleted(() => {
+    savedDrafts.clear()
+    for (const item of draftWatches.keys()) {
+      if (restored.has(item.id))
+        changedDrafts.add(item)
+      if (item.scroll)
+        changedPlaces.add(item)
+    }
+  })
   /** How many changes made in one step are under way (`atOnce`); none is saved halfway. */
   let steps = 0
   const uploads = createConversationUploads(saveDrafts, (error) =>
@@ -722,11 +736,6 @@ export const useConversations = defineStore('conversations', () => {
     { flush: 'sync' },
   )
 
-  /** A copy of the conversation's draft as this web browser stores it, which holds no proxy. */
-  function persisted(conversation: Conversation): SavedDraft {
-    return plainCopy(draftOf(conversation))
-  }
-
   /**
    * The conversation's draft as this web browser stores it, read through the
    * conversation's proxies: an effect that reads it deeply depends on each
@@ -783,54 +792,80 @@ export const useConversations = defineStore('conversations', () => {
             }
           : file,
       ),
-      scroll: conversation.scroll,
+      scroll: null,
     }
   }
 
   /**
-   * Saves the drafts this page changed since it last saved or restored them.
-   * Other tabs of this web browser save to the same storage, so a draft this
-   * page did not change may be another tab's newer one; writing this page's
-   * copy of it would replace that.
+   * The first row held and the row heights can change without the reader
+   * moving. A tab still at the default end has no new place to save either.
+   */
+  function samePlace(previous: PersistedScrollState | null, state: PersistedScrollState): boolean {
+    if (!state.anchor)
+      return !previous?.anchor
+    return previous?.anchor?.blockId === state.anchor.blockId &&
+      previous.anchor.offsetPx === state.anchor.offsetPx &&
+      previous.anchor.source?.block === state.anchor.source?.block &&
+      previous.end === state.end
+  }
+
+  /** The list hands over a fresh snapshot, never a live table of row sizes. */
+  function saveScroll(id: string, state: PersistedScrollState): void {
+    const item = items.value.find((item) => item.id === id)
+    if (!item || item.persistence === 'draft')
+      return
+    const previous = item.scroll
+    item.scroll = markRaw(state)
+    // Leaving an unchanged view must not undo progress in another tab.
+    if (!samePlace(previous, state))
+      changedPlaces.add(item)
+    saveDrafts()
+  }
+
+  /**
+   * Issue the writes now, including on pagehide. A tab that changed only
+   * its reading place must not replace another tab's newer draft, or vice
+   * versa. Compare before copying: the record can change without changing
+   * anything this page needs to keep.
    */
   function saveDrafts(): void {
-    // A change made in one step is saved once it is whole (`atOnce`).
-    if (steps > 0) {
+    if (steps > 0 || (!changedDrafts.size && !changedPlaces.size))
       return
-    }
-    // What a composer holds is its draft's change from the first keystroke,
-    // restored from this web browser's storage or not.
-    for (const item of items.value) {
-      if (item.persistence === 'synced') {
-        recordSync.changed(item)
-      }
-    }
     const userId = session.user?.id ?? product.snapshot?.user?.id
-    if (!userId) {
+    if (!userId)
       return
-    }
-    const changed = items.value
-      .filter((item) => restored.has(item.id))
-      .map((item) => ({
-        id: item.id,
-        draft: persisted(item),
-      }))
-      .filter((entry) => changedDraft(entry.id, entry.draft))
     const current = lifetime
-    // IndexedDB serializes readwrite transactions; issue them now, including on pagehide.
-    for (const entry of changed) {
+    for (const item of changedDrafts) {
+      changedDrafts.delete(item)
+      // Even input before the local read is a change from the first key.
+      recordSync.changed(item)
+      if (!restored.has(item.id))
+        continue
+      const draft = draftOf(item)
+      const written = changedDraft(item.id, draft)
+      if (written === null)
+        continue
       const operation =
-        entry.draft.local?.phase === 'draft' &&
-        !entry.draft.pendingSends.length &&
-        !entry.draft.text.trim() &&
-        !entry.draft.files.length
-          ? deleteDraft(userId, entry.id)
-          : writeDraft(userId, entry.id, entry.draft)
+        draft.local?.phase === 'draft' &&
+        !draft.pendingSends.length &&
+        !draft.text.trim() &&
+        !draft.files.length
+          ? deleteDraft(userId, item.id)
+          : writeDraft(userId, item.id, plainCopy(draft))
       void operation.catch((error) => {
-        // A draft that did not reach storage counts as changed, so the next
-        // save tries it again.
-        savedDrafts.delete(entry.id)
-        if (current === lifetime) {
+        if (current === lifetime && draftWatches.has(item) && savedDrafts.get(item.id) === written) {
+          savedDrafts.delete(item.id)
+          changedDrafts.add(item)
+          storageError(error, 'save')
+        }
+      })
+    }
+    for (const item of changedPlaces) {
+      changedPlaces.delete(item)
+      const scroll = item.scroll!
+      void writeScroll(userId, item.id, scroll).catch((error) => {
+        if (current === lifetime && draftWatches.has(item) && samePlace(item.scroll, scroll)) {
+          changedPlaces.add(item)
           storageError(error, 'save')
         }
       })
@@ -856,7 +891,7 @@ export const useConversations = defineStore('conversations', () => {
         continue
       }
       // The record's form without the files' bytes, which this storage cannot hold.
-      const { pendingSends, files, savedWrites } = persisted(item)
+      const { pendingSends, files, savedWrites } = draftOf(item)
       const sending = sendingFileIds(item)
       writeLastWords(userId, item.id, {
         composer: unsaved
@@ -876,17 +911,16 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   /**
-   * Whether `draft` differs from what this page last saved or restored for
-   * the conversation; it becomes what the page saved. A file is compared by
-   * its id, name and upload, as the draft names it.
+   * The shape saved, or null if unchanged since this page last saved or
+   * restored it. Compare each file by its ID, name, and upload, not its bytes.
    */
-  function changedDraft(id: string, draft: SavedDraft): boolean {
+  function changedDraft(id: string, draft: SavedDraft): string | null {
     const shape = JSON.stringify(draft)
     if (savedDrafts.get(id) === shape) {
-      return false
+      return null
     }
     savedDrafts.set(id, shape)
-    return true
+    return shape
   }
 
   async function restoreLocalDrafts(): Promise<void> {
@@ -971,9 +1005,31 @@ export const useConversations = defineStore('conversations', () => {
     }
   }
 
-  // Each change of what a draft stores saves the drafts: the watch reads every
-  // draft deeply, with no copy, as `saveDrafts` makes its own of those it saves.
-  watch(() => items.value.map(draftOf), saveDrafts, { flush: 'sync', deep: true })
+  // Each composer follows only its own draft. Its files and pending sends
+  // can still change after the view that opened it has gone.
+  function watchDraft(item: Conversation): void {
+    if (draftWatches.has(item))
+      return
+    const stop = draftScope.run(() => watch(() => draftOf(item), () => {
+      changedDrafts.add(item)
+      saveDrafts()
+    }, { flush: 'sync', deep: true }))!
+    draftWatches.set(item, stop)
+  }
+
+  watch(() => items.value.slice(), (now) => {
+    const present = new Set(now)
+    for (const [item, stop] of draftWatches) {
+      if (!present.has(item)) {
+        stop()
+        draftWatches.delete(item)
+        changedDrafts.delete(item)
+        changedPlaces.delete(item)
+        restored.delete(item.id)
+        savedDrafts.delete(item.id)
+      }
+    }
+  }, { flush: 'sync' })
 
   /**
    * Makes `change` as one step of the drafts this web browser keeps: the
@@ -993,6 +1049,11 @@ export const useConversations = defineStore('conversations', () => {
     return made
   }
 
+  /** Between receiving a draft and showing it, the old text looks like a local edit. */
+  function receiveDraft(conversation: Conversation, draft: ConversationDraft): void {
+    atOnce(() => recordSync.receiveDraft(conversation, draft))
+  }
+
   /**
    * Whether the user changed the composer since the conversation opened: a
    * synced conversation's composer may show the backend's draft, read
@@ -1009,6 +1070,7 @@ export const useConversations = defineStore('conversations', () => {
     signal: AbortSignal,
     saved?: SavedDraft,
   ): Promise<void> {
+    watchDraft(conversation)
     if (restored.has(conversation.id) || !session.user) {
       return
     }
@@ -1021,13 +1083,17 @@ export const useConversations = defineStore('conversations', () => {
     let composer: { text: string; comments: WaitingComment[]; over: number | null; attachmentIds: string[] } | null = null
     let typed = false
     try {
-      const draft = saved ?? (await readDraft(session.user.id, conversation.id))
+      const { draft, scroll } = saved
+        ? { draft: saved, scroll: saved.scroll }
+        : await readDraft(session.user.id, conversation.id)
       signal.throwIfAborted()
       if (restored.has(conversation.id)) {
         // Another call of this restore came first.
         return
       }
       typed = typedIn(conversation)
+      if (!conversation.scroll && scroll)
+        conversation.scroll = markRaw(scroll)
       if (draft) {
         // A message whose answer the page did not hear is still on its way,
         // as a message: the backend may hold it already. One refused stays not
@@ -1043,9 +1109,6 @@ export const useConversations = defineStore('conversations', () => {
         }
         if (draft.workflow && conversation.persistence !== 'synced') {
           conversation.workflow = draft.workflow
-        }
-        if (conversation.scroll === null) {
-          conversation.scroll = draft.scroll
         }
         writes = draft.savedWrites
         files = draft.files.map(savedAttachment)
@@ -1126,11 +1189,12 @@ export const useConversations = defineStore('conversations', () => {
     restored.add(conversation.id)
     if (typed) {
       // What the user typed meanwhile is not in storage: it is saved now.
+      changedDrafts.add(conversation)
       saveDrafts()
     } else {
       // The page starts from what storage held: saving the restored draft
       // unchanged could only replace a newer one another tab saved since.
-      changedDraft(conversation.id, persisted(conversation))
+      changedDraft(conversation.id, draftOf(conversation))
     }
     // A Save the backend did not confirm goes again, and shows meanwhile; once
     // answered, the stored draft lets it go.
@@ -1421,8 +1485,6 @@ export const useConversations = defineStore('conversations', () => {
     if (previous && previous.id !== id && isEmptyDraft(previous)) {
       saveDrafts()
       items.value = items.value.filter((item) => item !== previous)
-      restored.delete(previous.id)
-      savedDrafts.delete(previous.id)
       cache.delete(previous.id)
     }
     product.activeConversationId = id
@@ -1443,6 +1505,7 @@ export const useConversations = defineStore('conversations', () => {
       }
       return
     }
+    watchDraft(conversation)
     pageLog.info('conversation.activated', {
       previous: previous?.id ?? null,
       held: cache.get(conversation.id) !== undefined,
@@ -1581,7 +1644,7 @@ export const useConversations = defineStore('conversations', () => {
           // A draft no newer than the one held, as this page's own save's,
           // which its answer's revision already holds, changes nothing.
           case 'draft':
-            return { apply: () => recordSync.receiveDraft(conversation, data.draft) }
+            return { apply: () => receiveDraft(conversation, data.draft) }
         }
       },
     }
@@ -1646,7 +1709,7 @@ export const useConversations = defineStore('conversations', () => {
       metadataTags.set(fetched.detail.metadata, fetched.detail.metadataTag)
       recordSync.receiveSaved(conversation, fetched.whole.saved)
       conversation.workflows = fetched.whole.workflows
-      recordSync.receiveDraft(conversation, fetched.whole.draft)
+      receiveDraft(conversation, fetched.whole.draft)
     }
   }
 
@@ -2753,8 +2816,6 @@ export const useConversations = defineStore('conversations', () => {
   async function remove(ids: string[]): Promise<boolean> {
     const userId = session.user?.id ?? product.snapshot?.user?.id
     const forget = (id: string) => {
-      restored.delete(id)
-      savedDrafts.delete(id)
       if (userId) {
         void deleteDraft(userId, id).catch((error) => storageError(error, 'save'))
       }
@@ -2867,6 +2928,7 @@ export const useConversations = defineStore('conversations', () => {
     conversation.load = 'ready'
     restored.add(conversation.id)
     items.value.unshift(conversation)
+    watchDraft(items.value[0]!)
     return conversation.id
   }
 
@@ -4741,8 +4803,6 @@ export const useConversations = defineStore('conversations', () => {
     uploads.dispose(items.value)
     items.value = []
     deleted.clear()
-    restored.clear()
-    savedDrafts.clear()
     storageReported.clear()
   }
 
@@ -4818,6 +4878,7 @@ export const useConversations = defineStore('conversations', () => {
     arrangeFiles,
     retryFile,
     saveDrafts,
+    saveScroll,
     keepLastWords,
     /** Writes the copies for opening offline that wait for their delay, as the page hides; resolves once written. */
     keepCopies: () => copies.keep(),

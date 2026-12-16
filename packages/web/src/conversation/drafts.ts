@@ -121,6 +121,7 @@ export const draftSchema = z.object({
   workflow: workflowChoiceSchema.optional(),
   /** The files of that text, then those of a send not yet accepted. */
   files: z.array(z.union([fileSchema, remoteSchema])),
+  /** Older pages kept the reading place here. New writes leave this null. */
   scroll: z
     .object({
       /** Null when the reader followed the end. */
@@ -564,38 +565,79 @@ function dropUnreadable(keys: readonly IDBValidKey[]): Promise<void> {
     .catch(() => {})
 }
 
-/** The conversation's draft; none when it has none or its record does not decode, which is then dropped. */
+/**
+ * A tab that only read a conversation must not write over another tab's
+ * typing. The array sorts after the upper bound of `readLocalDrafts`, even
+ * on older pages, and the account still comes first for `deleteDraftsBut`.
+ */
+function scrollKey(userId: string, conversationId: string): IDBValidKey {
+  return [userId, ['scroll', conversationId]]
+}
+
+/**
+ * Move a place an earlier page kept inside its draft. Read both again in
+ * the write transaction: another tab may have typed or scrolled since.
+ * Leave fields this build doesn't know alone.
+ */
+function moveScroll(userId: string, key: IDBValidKey, place: IDBValidKey): Promise<void> {
+  return drafts.across(['drafts'], 'readwrite', (transaction) => {
+    const store = transaction.objectStore('drafts')
+    const draft = store.get(key)
+    const saved = store.get(place)
+    saved.onsuccess = () => {
+      const value = draft.result
+      if (!value?.scroll || !holds(userId))
+        return
+      if (saved.result === undefined || !draftSchema.shape.scroll.safeParse(saved.result).success)
+        store.put(value.scroll, place)
+      store.put({ ...value, scroll: null }, key)
+    }
+    return () => undefined
+  }).catch(() => {})
+}
+
+/** A conversation can have a reading place even if nobody has typed in it. */
 export async function readDraft(
   userId: string,
   conversationId: string,
-): Promise<SavedDraft | null> {
+): Promise<{ draft: SavedDraft | null; scroll: SavedDraft['scroll'] }> {
   const key = [userId, conversationId]
-  const value = await draftStorage('readonly', (store) => store.get(key))
-  if (value === undefined) {
-    return null
-  }
-  const draft = decodeDraft(value)
-  if (draft === null) {
+  const place = scrollKey(userId, conversationId)
+  const { value, saved } = await drafts.across(['drafts'], 'readonly', (transaction) => {
+    const store = transaction.objectStore('drafts')
+    const draft = store.get(key)
+    const scroll = store.get(place)
+    return () => ({ value: draft.result, saved: scroll.result })
+  })
+  const draft = value === undefined ? null : decodeDraft(value)
+  if (value !== undefined && !draft) {
     await dropUnreadable([key])
   }
-  return draft
+  // Queue the move before the first edit, without delaying the opening.
+  if (draft?.scroll)
+    void moveScroll(userId, key, place)
+  const scroll = saved === undefined ? null : draftSchema.shape.scroll.safeParse(saved).data
+  return { draft, scroll: scroll ?? draft?.scroll ?? null }
 }
 
-export async function writeDraft(
-  userId: string,
-  conversationId: string,
-  draft: SavedDraft,
-): Promise<void> {
-  // A page whose account no longer holds the browser's data writes none of it.
+async function writeRecord(userId: string, key: IDBValidKey, value: SavedDraft | NonNullable<SavedDraft['scroll']>): Promise<void> {
   if (!holds(userId)) {
     return
   }
   await draftStorage('readwrite', (store) => {
-    const request = store.put(draft, [userId, conversationId])
+    const request = store.put(value, key)
     // On reload the document can go before an automatic commit starts.
     store.transaction.commit()
     return request
   })
+}
+
+export function writeDraft(userId: string, conversationId: string, draft: SavedDraft): Promise<void> {
+  return writeRecord(userId, [userId, conversationId], draft)
+}
+
+export function writeScroll(userId: string, conversationId: string, scroll: NonNullable<SavedDraft['scroll']>): Promise<void> {
+  return writeRecord(userId, scrollKey(userId, conversationId), scroll)
 }
 
 /** The drafts of the user's new conversations; a record that does not decode is dropped, and every other is read. */
@@ -608,8 +650,33 @@ export async function readLocalDrafts(userId: string): Promise<SavedDraft[]> {
     return () => ({ values: found.result as unknown[], keys: named.result })
   })
   const decoded = values.map(decodeDraft)
-  await dropUnreadable(keys.filter((_, index) => decoded[index] === null))
-  return decoded.filter((draft): draft is SavedDraft => draft !== null && draft.local !== null)
+  const broken = keys.filter((_, index) => decoded[index] === null)
+  if (broken.length) {
+    await dropUnreadable(broken)
+  }
+  // A new conversation has no transcript until its first message is on
+  // the way. Only those that already sent one can have a place to read.
+  const local = decoded.filter((draft): draft is SavedDraft => draft !== null && draft.local !== null)
+  const sending = local.filter((draft) => draft.local?.phase === 'pending')
+  if (sending.length) {
+    // Losing the places must not keep any draft or pending send from opening.
+    await drafts.across(['drafts'], 'readonly', (transaction) => {
+      const store = transaction.objectStore('drafts')
+      for (const draft of sending) {
+        const id = draft.local!.conversation.id
+        const place = scrollKey(userId, id)
+        if (draft.scroll)
+          void moveScroll(userId, [userId, id], place)
+        const request = store.get(place)
+        request.onsuccess = () => {
+          if (request.result !== undefined)
+            draft.scroll = draftSchema.shape.scroll.safeParse(request.result).data ?? draft.scroll
+        }
+      }
+      return () => undefined
+    }).catch(() => {})
+  }
+  return local
 }
 
 /**
@@ -637,9 +704,12 @@ export async function deleteDraft(
   userId: string,
   conversationId: string,
 ): Promise<void> {
-  await draftStorage('readwrite', (store) =>
-    store.delete([userId, conversationId]),
-  )
+  await draftStorage('readwrite', (store) => {
+    store.delete(scrollKey(userId, conversationId))
+    const request = store.delete([userId, conversationId])
+    store.transaction.commit()
+    return request
+  })
 }
 
 /**
