@@ -80,6 +80,8 @@ const props = withDefaults(defineProps<{
    */
   elsewhere?: boolean
   blocks: HeldBlock[]
+  /** The window's first index, for a host that can reopen a saved page. */
+  windowStart?: number
   /**
    * What the agent does now, as its record holds it: the calls its model
    * writes, its wait and the page's own actions on their way. Absent for one
@@ -188,10 +190,7 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
-  saveScrollState: [
-    conversationId: string,
-    state: PersistedScrollState | undefined
-  ]
+  saveScrollState: [conversationId: string, state: PersistedScrollState]
   recallSteer: [id: string]
   interruptPendingSteer: [id: string]
   retryUndelivered: [id: string]
@@ -476,9 +475,19 @@ const {
     end: () => props.transcriptEnd,
   })
 
-onBeforeUnmount(() => {
-  emit('saveScrollState', props.conversationId, getPersistedState())
-})
+function savePlace(): void {
+  const state = getPersistedState()
+  // A list left before it had rows has no new place to save.
+  if (!state)
+    return
+  if (state.anchor && props.windowStart !== undefined) {
+    const source = heldBlockOf(state.anchor.blockId)
+    if (source)
+      state.anchor.source = { block: source.block, index: props.windowStart + source.index }
+  }
+  emit('saveScrollState', props.conversationId, state)
+}
+onBeforeUnmount(savePlace)
 
 // The runs the reader or a reveal opened, which stay open while the list shows
 // this transcript.
@@ -556,7 +565,9 @@ function revealComment(comment: ReplyComment): boolean {
   return true
 }
 watch(
-  [() => props.revealBlockId, () => renderBlocks.value.length, scrollContainer],
+  // Another page can have exactly as many rows. Watch the rows themselves
+  // only while a block is wanted.
+  [() => props.revealBlockId, () => props.revealBlockId && renderBlocks.value, scrollContainer],
   ([id]) => {
     if (!id)
       return
@@ -703,7 +714,7 @@ function tellShownNow(): void {
   // else a transcript that folds into few rows lets go of the page it just
   // read before, which the view asks for again, and again.
   const whole = props.atEnd && props.atStart && isAtBottom.value
-  const shown = whole ? null : blockInView()
+  const shown = whole ? null : heldBlockOf(anchorId())?.block
   if (shown === undefined) {
     return
   }
@@ -724,15 +735,16 @@ watch([scrollOffset, () => props.blocks.length], () => {
   void tellShown()
 })
 
-function blockInView(): string | undefined {
-  const id = anchorId()
-  const row = id === undefined ? undefined : renderBlocks.value.find((each) => each.id === id)
-  if (!row) {
+/** A run's row is not itself a stored block. A queued message has none. */
+function heldBlockOf(id: string | undefined): { block: string, index: number } | undefined {
+  if (id === undefined)
     return undefined
-  }
-  const held = new Set(props.blocks.map((block) => block.id))
-  const candidates = [row.id, ...('steps' in row ? row.steps.map((step) => step.id) : [])]
-  return candidates.find((id) => held.has(id))
+  const row = renderBlocks.value.find((each) => each.id === id)
+  if (!row)
+    return undefined
+  const block = row.type === 'work_group' ? row.steps[0]!.id : row.id
+  const index = props.blocks.findIndex((each) => each.id === block)
+  return index < 0 ? undefined : { block, index }
 }
 
 /**
@@ -803,6 +815,7 @@ useResizeObserver(scrollContainer, ([entry]) => {
 })
 
 defineExpose({
+  savePlace,
   isAtBottom,
   scrollToBottom,
   revealComment,

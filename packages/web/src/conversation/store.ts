@@ -7,7 +7,7 @@ import { commentsReplaced, inReadingOrder, type DraftMessage, type MessageFiles,
 import { ConversationCache, type CachedConversation } from '@jush-ai/web-ui/agent/conversation-cache'
 import { isRunning } from '@jush-ai/web-ui/agent/conversation-status'
 import { NO_COST, agentCost, conversationCost, recentOf, type CostShown, type CostWindow } from '@jush-ai/web-ui/agent/context-cost'
-import { latestBlocks, type TranscriptReveal } from '@jush-ai/web-ui/agent/history'
+import { boundedHistory, latestBlocks, type TranscriptReveal } from '@jush-ai/web-ui/agent/history'
 import { conversationTitle } from '@jush-ai/web-ui/agent/conversation-title'
 import { finishedSubagents, runningSubagents } from '@jush-ai/web-ui/agent/subagents'
 import { ConversationRuntime, RemovalRefusedError, isRecordedTurnFailure, untilUnsent } from '@jush-ai/web-ui/agent/conversation-runtime'
@@ -130,7 +130,7 @@ import { createConversationCopies } from './offline'
 import { readConversationCopy, readNodeCopy } from '../state/offline'
 import { t } from './locales/text'
 import { attending } from '../state/attention'
-import { EMPTY_TRANSCRIPT, addPage, heldEdge, latestWindow } from '@jush-ai/web-ui/transport/protocol'
+import { EMPTY_TRANSCRIPT, heldEdge, latestWindow, resetTranscript } from '@jush-ai/web-ui/transport/protocol'
 import {
   deleteDraft,
   readDraft,
@@ -174,6 +174,15 @@ const NOT_DELIVERED_AFTER_MS = 10_000
  * backend is faster than waiting for it.
  */
 const COPY_WAIT_MS = 1_000
+
+async function waitForCopy(read: Promise<void>, signal: AbortSignal): Promise<void> {
+  const waited = new AbortController()
+  try {
+    await Promise.race([read, delay(COPY_WAIT_MS, AbortSignal.any([signal, waited.signal]))])
+  } finally {
+    waited.abort()
+  }
+}
 
 /**
  * A new conversation whose draft holds nothing yet, no character and no
@@ -1776,12 +1785,10 @@ export const useConversations = defineStore('conversations', () => {
       signal.throwIfAborted()
     }
     try {
-      // The opening never waits on the web browser's storage: the stored
-      // draft and the disk's copy show, or fill in what is still empty, when
-      // they answer, and the backend's data shows when it arrives. What they
-      // fail with is told by the draft's and the copy's own reports, or is an
-      // abort.
-      void restoreDraft(conversation, signal).catch(() => {})
+      // The draft and the copy read in parallel. The first page needs the
+      // place the draft holds, but a blocked database must not keep the
+      // reader waiting or move a view that has already opened.
+      const draft = waitForCopy(restoreDraft(conversation, signal).catch(() => {}), signal)
       if (conversation.persistence !== 'synced') {
         conversation.load = 'ready'
         return
@@ -1794,13 +1801,13 @@ export const useConversations = defineStore('conversations', () => {
         // metadata its answer brought, and the composer's draft.
         conversation.load = 'ready'
       } else {
-        disk = showFromDisk(conversation, signal).catch(() => {})
+        disk = showFromDisk(conversation, signal, draft).catch(() => {})
       }
       // The saved list and the devices come with the metadata, the disk's now
       // and the lane's as it arrives.
       followMetadata(conversation)
       if (conversation.archived) {
-        await openWithoutSession(conversation, signal)
+        await openWithoutSession(conversation, signal, draft)
         return
       }
       await startSession(conversation, entry, disk)
@@ -1817,10 +1824,10 @@ export const useConversations = defineStore('conversations', () => {
    * its metadata and its agents, unless the backend's answer came first; a
    * cold opening with no copy to show shows Loading.
    */
-  async function showFromDisk(conversation: Conversation, signal: AbortSignal): Promise<void> {
+  async function showFromDisk(conversation: Conversation, signal: AbortSignal, draft: Promise<void>): Promise<void> {
     let shown = false
     try {
-      shown = await showCopy(conversation, signal)
+      shown = await showCopy(conversation, signal, draft)
     } finally {
       if (!shown && conversation.load === 'reading') {
         conversation.load = 'loading'
@@ -1829,14 +1836,16 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   /** Shows the conversation's copy on disk; answers whether it did. */
-  async function showCopy(conversation: Conversation, signal: AbortSignal): Promise<boolean> {
+  async function showCopy(conversation: Conversation, signal: AbortSignal, draft: Promise<void>): Promise<boolean> {
     const userId = session.user?.id
     if (!userId) {
       return false
     }
     const [copy, root] = await Promise.all([
       readConversationCopy(userId, conversation.id),
-      readNodeCopy(userId, conversation.id),
+      readNodeCopy(userId, conversation.id, draft.then(() => conversation.scroll?.anchor?.source)),
+      // Even without a copy, the server's first page needs the saved place.
+      draft,
     ])
     signal.throwIfAborted()
     // The opening does not wait for the copy: it shows only while the
@@ -1891,23 +1900,24 @@ export const useConversations = defineStore('conversations', () => {
    * without a model: its metadata and agents, and its latest page, read
    * together; the opening stops at its first step.
    */
-  async function openWithoutSession(conversation: Conversation, signal: AbortSignal): Promise<void> {
+  async function openWithoutSession(conversation: Conversation, signal: AbortSignal, draft?: Promise<void>): Promise<void> {
     const path = `/conversations/${encodeURIComponent(conversation.id)}`
     const [read, page] = await Promise.all([
       fetchConversation(conversation.id, signal, true),
       apiRequest(`${path}/agents/${encodeURIComponent(conversation.id)}/transcript?latest=true`, { signal })
         .then((response) => readResponse(response, transcriptPageSchema)),
+      draft,
     ])
     signal.throwIfAborted()
     takeFetched(conversation.id, read)
     takeAgents(conversation, read.detail.entries, read.detail.agents, Date.now(), true)
-    conversation.history = addPage(EMPTY_TRANSCRIPT, page, false)
+    // The disk copy can already be showing an earlier page. As in a live
+    // reset, keep it in view while the list checks its stale blocks.
+    conversation.history = boundedHistory(resetTranscript(conversation.history, page), conversation)
     if (page.cacheChart) {
       conversation.charts[conversation.id] = page.cacheChart
     }
-    conversation.shownAt = null
-    conversation.shownWithin = 0
-    conversation.failures = page.failures ?? {}
+    conversation.failures = { ...conversation.failures, ...page.failures }
     describeAttachments(conversation, page.attachments ?? [])
     describeReplyBlocks(conversation, page.replyBlocks ?? [])
     conversation.instructions = page.instructions
@@ -1984,12 +1994,7 @@ export const useConversations = defineStore('conversations', () => {
       state: conversation,
       client: createConversationClient(conversation.id, clientOptions(conversation.id), () => archiving.get(conversation.id)),
       holding: async (attempt) => {
-        const waited = new AbortController()
-        try {
-          await Promise.race([disk, delay(COPY_WAIT_MS, AbortSignal.any([attempt, waited.signal]))])
-        } finally {
-          waited.abort()
-        }
+        await waitForCopy(disk, attempt)
         return attempt.aborted ? undefined : takeShownCopy(conversation, signal)
       },
       nodes: () => sideNodes(conversation),

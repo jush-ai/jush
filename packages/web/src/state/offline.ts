@@ -16,7 +16,7 @@ import {
 import { reportError } from '@jush-ai/web-ui/infra/errors'
 import { pageLog } from '@jush-ai/web-ui/infra/log'
 import { viewSupplied } from '@jush-ai/web-ui/infra/view-timing'
-import { heldTranscript, type HeldBlock, type HeldTranscript, type TranscriptWindow } from '@jush-ai/web-ui/transport/protocol'
+import { addWindow, heldTranscript, type HeldBlock, type HeldTranscript, type TranscriptWindow } from '@jush-ai/web-ui/transport/protocol'
 import { heldAccount, holds } from './account-owner'
 import { pageBuild } from './product'
 import {
@@ -422,12 +422,15 @@ export async function writeConversationCopy(userId: string, id: string, copy: Co
 }
 
 /**
- * What the disk holds of node `node` for `userId`: the last `DISK_WINDOW`
- * blocks of its latest run, as a view shows them at once, marked viewed
- * now; none when it holds none. A database that fails says so on the
- * console, and the node has no copy then.
+ * The latest page of `node` and, when the disk holds it, the page the
+ * reader left. The saved place comes from the draft, read concurrently:
+ * only the choice of the earlier page needs it.
  */
-export async function readNodeCopy(userId: string, node: string): Promise<NodeCopy | null> {
+export async function readNodeCopy(
+  userId: string,
+  node: string,
+  place?: Promise<{ block: string, index: number } | undefined>,
+): Promise<NodeCopy | null> {
   const began = performance.now()
   /** The line of a read that found nothing whole, or something. */
   const told = (found: boolean, conversation: string | undefined, more: Record<string, number | null> = {}) =>
@@ -445,10 +448,25 @@ export async function readNodeCopy(userId: string, node: string): Promise<NodeCo
       told(false, record.conversation, { runs: record.runs.length, length: record.length })
       return null
     }
+    let transcript = heldTranscript<HeldBlock>(record.length, window.blocks.length ? [{ start, blocks: window.blocks }] : [], record.version)
+    const at = await place
+    if (at && at.index < start) {
+      const run = record.runs.find((run) => run.start <= at.index && run.end > at.index)
+      if (run) {
+        const from = Math.max(run.start, at.index - Math.floor(DISK_WINDOW / 2))
+        const earlier = await readRun(node, from, Math.min(from + DISK_WINDOW, start, run.end))
+        // A rewrite can leave another block at the same index. The ID,
+        // never the index alone, is the reader's place.
+        if (earlier?.blocks[at.index - from]?.id === at.block) {
+          transcript = addWindow(transcript, { start: from, length: record.length, blocks: earlier.blocks }, true)
+          Object.assign(window.failures, earlier.failures)
+        }
+      }
+    }
     viewSupplied(record.conversation, node === record.conversation ? null : node, 'offline_copy')
     told(true, record.conversation, { blocks: window.blocks.length, length: record.length })
     return {
-      transcript: heldTranscript(record.length, window.blocks.length ? [{ start, blocks: window.blocks }] : [], record.version),
+      transcript,
       failures: window.failures,
       instructions: record.instructions,
       summaries: record.summaries,

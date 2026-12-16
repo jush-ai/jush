@@ -8,7 +8,7 @@ import Button from '@jush-ai/web-ui/ui/Button.vue'
 import { requestPairsBlocks, transcriptDemoBlocks } from '../fixtures/blocks'
 
 const cache = new ConversationCache()
-const places = new Map<string, PersistedScrollState | undefined>()
+const places = new Map<string, PersistedScrollState>()
 const sessions = reactive(['A', 'B'].map((id) => ({
   id,
   blocks: id === 'A' ? transcriptDemoBlocks() : requestPairsBlocks(8),

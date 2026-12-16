@@ -17,6 +17,7 @@ import { useContextCard } from './context-card'
 import ProjectInfo from '../targets/ProjectInfo.vue'
 import { executionFor, primaryDeviceOf } from '../targets/execution'
 import { useConversations } from './store'
+import { onDraftStorageClosing } from './drafts'
 import { useConversationNavigation } from './navigation'
 import { useResources } from '../state/resources'
 import { targetKindOf, deviceLabel } from '../state/devices'
@@ -247,15 +248,16 @@ watch(
   { immediate: true, flush: 'post' },
 )
 
-// A search result opens at its message, and a report's title at its
-// command's call: the page reads the window around it once the
-// conversation's latest page is there, at the first step of its opening.
+// A subagent's window reads independently of the root's opening place.
 watch(
-  () => [store.reveal, !!conversation.value && transcriptShown(conversation.value.load)] as const,
-  ([reveal, shown]) => {
+  [() => store.reveal, () => conversation.value && transcriptShown(conversation.value.load) ? conversation.value.id : null],
+  ([reveal, id]) => {
     const current = conversation.value
-    if (reveal && current && reveal.conversationId === current.id && shown) {
-      readHistory(store.history.readAround(current, reveal.node, reveal.blockId))
+    if (reveal?.node && current && reveal.conversationId === id) {
+      void store.history.readAround(current, reveal.node, reveal.blockId).catch(() => {
+        if (store.reveal === reveal)
+          store.reveal = null
+      })
     }
   },
   { immediate: true },
@@ -268,7 +270,12 @@ function revealCommand(current: Conversation, commandId: string): void {
   }))
 }
 
-function saveScroll(id: string, state: PersistedScrollState | null): void {
+// Reloading does not unmount the list. A separate pagehide handler can
+// run after the page closed the connection and too late to reopen it.
+const session = useTemplateRef<InstanceType<typeof ChatSession>>('session')
+onDraftStorageClosing(() => session.value?.savePlace())
+
+function saveScroll(id: string, state: PersistedScrollState): void {
   const item = store.items.find((item) => item.id === id)
   if (item) {
     item.scroll = state
@@ -418,6 +425,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
 <template>
   <ChatSession
     v-if="pageKind === 'session' && conversation"
+    ref="session"
     :conversation="conversation"
     :work="sessionWork"
     :catching-up="catchingUp"
@@ -482,6 +490,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @reveal="(at) => (store.reveal = { conversationId: conversation!.id, ...at })"
     @open-conversation="(at) => navigation.openAt(at.conversationId, at.node, at.blockId)"
     :read-block="readBlock"
+    :read-around="(block, options) => store.history.readAround(conversation!, null, block, options)"
     :reveal-command="revealCommandOf"
     @read-before="readHistory(store.history.readBefore(conversation!, null))"
     @read-after="readHistory(store.history.readAfter(conversation!, null))"

@@ -120,9 +120,9 @@ const shownEdges = computed(() => active.value && shown.value ? windowEdges(acti
 // agent the conversation no longer holds. The active tab is already the new
 // one when the old list unmounts.
 const places = new WeakMap<SubagentRecord, PersistedScrollState>()
-function savePlace(id: string, state: PersistedScrollState | undefined): void {
+function savePlace(id: string, state: PersistedScrollState): void {
   const agent = props.agents.find((each) => each.id === id)
-  if (agent && state)
+  if (agent)
     places.set(agent, state)
 }
 /**

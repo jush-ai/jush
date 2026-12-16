@@ -88,8 +88,19 @@ const BLOCK_HEIGHT_ESTIMATES: Record<string, number> = {
   session_failure: 52,
 }
 
+/** A paragraph's place among the row's children and across the top of the view. */
+interface ParagraphPlace {
+  path: number[]
+  offset: number
+  above: number
+}
+
 export interface ScrollAnchor {
   blockId: string
+  /** A block of the row and its index in the transcript, for reading a missing page. */
+  source?: { block: string, index: number }
+  /** At another width the same pixel offset can fall past the end of the reply. */
+  paragraph?: ParagraphPlace & { width: number }
   anchorIndex: number
   offsetPx: number
   scrollTop: number
@@ -127,7 +138,7 @@ export interface PersistedScrollState {
  * either side, as for a window of older history, counts as the same, since
  * nothing says the end moved.
  */
-function sameEnd(saved: string | undefined, now: string | undefined): boolean {
+export function sameEnd(saved: string | undefined, now: string | undefined): boolean {
   return saved === undefined || now === undefined || saved === now
 }
 
@@ -458,8 +469,10 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const place = savedPlace()
     if (place) {
       const row = virtualizer.value.measurementsCache[place.index]
+      // Draw the saved row even if it is now much shorter. Only the row
+      // itself can tell where its paragraph stands after wrapping anew.
       if (row)
-        return Math.max(0, row.start - place.anchor.offsetPx)
+        return Math.max(0, row.start - Math.max(-row.size + 1, place.anchor.offsetPx))
     }
     return Math.max(0, size - initialRect.height)
   }
@@ -1324,7 +1337,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * stood, the share of it above the view's top, when the view's top cut it,
    * and how far below its row's top it stands.
    */
-  let readAt: { key: string, path: number[], element: Element, offset: number, above: number, inRow: number } | null = null
+  let readAt: (ParagraphPlace & { key: string, element: Element, inRow: number }) | null = null
   /**
    * The reader's paragraph in `row`: the element itself while the row holds
    * it, since a step that comes before it in a run moves it to another place
@@ -1384,17 +1397,17 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const row = el && at ? el.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(at.key)}"]`) : null
     if (!row || !at)
       return null
-    const { block, reached } = blockOf(row, at.path)
-    const box = block.getBoundingClientRect()
+    const { top, offset } = paragraphPlace(row, at)
     // The rows stand in a box that may start below the scrolled content's top.
     const rowsTop = (row.offsetParent ?? el!).getBoundingClientRect().top - el!.getBoundingClientRect().top + el!.scrollTop
-    return {
-      key: at.key,
-      inRow: rowsTop + box.top - row.getBoundingClientRect().top,
-      // A paragraph that is gone leaves its nearest block, by the place the
-      // paragraph had in the view, which is close by.
-      offset: reached && at.above > 0 ? -at.above * box.height : at.offset,
-    }
+    return { key: at.key, inRow: rowsTop + top - row.getBoundingClientRect().top, offset }
+  }
+  /** Where the paragraph stands now and where to keep it in the view. */
+  function paragraphPlace(row: HTMLElement, at: ParagraphPlace): { top: number, offset: number } {
+    const { block, reached } = blockOf(row, at.path)
+    const { top, height } = block.getBoundingClientRect()
+    // A paragraph that is gone leaves its nearest block in its place.
+    return { top, offset: reached && at.above > 0 ? -at.above * height : at.offset }
   }
   /** Keeps the reader's paragraph in view before the update draws the rows. */
   function placeAcrossReflow(): void {
@@ -1683,8 +1696,15 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       // rows now that the box exists, before paint. Later measurements follow
       // the same rule as while reading, not the position we just restored.
       const row = el.querySelector<HTMLElement>(`[data-index="${index}"]`)
-      const top = row ? row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - anchor.offsetPx : placement()
-      placeView(el, top)
+      if (row) {
+        const box = row.getBoundingClientRect()
+        const { top, offset } = anchor.paragraph && Math.abs(anchor.paragraph.width - box.width) >= 0.5
+          ? paragraphPlace(row, anchor.paragraph)
+          : { top: box.top, offset: anchor.offsetPx }
+        placeView(el, top - el.getBoundingClientRect().top + el.scrollTop - offset)
+      } else {
+        placeView(el, placement())
+      }
       follow(false, 'saved_place')
       logList('info', 'list.placed', { how: 'saved_place', saved: true, saved_row_held: true, row: index, scroll_top_px: Math.round(el.scrollTop) })
     } else {
@@ -1705,7 +1725,10 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       if (len === 0)
         isRestored.value = false
       if (!isRestored.value && len > 0 && el) {
-        nextTick(() => restoreScroll())
+        // The row refs measure on the next tick. Read their positions after
+        // Vue applies those heights, still before paint: the saved heights
+        // can be from a wider view, or missing on a page read again.
+        void nextTick(() => nextTick(restoreScroll))
       }
     },
     { immediate: true, flush: 'post' },
@@ -1779,6 +1802,15 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     { flush: 'pre' },
   )
 
+  function savedParagraph(anchor: ViewAnchor): ScrollAnchor['paragraph'] {
+    const at = readAt
+    if (!at || at.key !== anchor.key || !at.path.length)
+      return undefined
+    const row = virtualizer.value.elementsCache.get(at.key)
+    const width = row && rowWidths.get(row)
+    return width ? { width, path: at.path, offset: at.offset, above: at.above } : undefined
+  }
+
   function getPersistedState(): PersistedScrollState | undefined {
     const following = isRestored.value && shouldAutoScroll.value
     if (!lastAnchor && !following)
@@ -1797,6 +1829,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       end: options.end?.(),
       anchor: following || !lastAnchor ? null : {
         blockId: lastAnchor.blockId,
+        paragraph: savedParagraph(lastAnchor),
         anchorIndex: lastAnchor.anchorIndex,
         offsetPx: lastAnchor.offsetPx,
         scrollTop: scrollContainer.value ? viewTop(scrollContainer.value) : lastAnchor.scrollTop

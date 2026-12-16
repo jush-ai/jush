@@ -1,4 +1,5 @@
 import { baseName } from '@jush-ai/utils'
+import { createEventHook } from '@vueuse/core'
 import { z } from 'zod'
 import { schemaRefusal, workflowChoiceSchema } from '@jush-ai/protocol'
 import { waitingCommentSchema } from '@jush-ai/web-ui/agent/comments/comments'
@@ -126,6 +127,13 @@ export const draftSchema = z.object({
       anchor: z
         .object({
           blockId: z.string(),
+          source: z.object({ block: z.string(), index: z.int().nonnegative() }).optional(),
+          paragraph: z.object({
+            width: z.number().positive(),
+            path: z.array(z.int().nonnegative()),
+            offset: z.number(),
+            above: z.number(),
+          }).optional(),
           anchorIndex: z.number(),
           offsetPx: z.number(),
           scrollTop: z.number(),
@@ -514,8 +522,13 @@ export async function moveEarlierDrafts(): Promise<void> {
   indexedDB.deleteDatabase(EARLIER_DRAFTS)
 }
 
+const closing = createEventHook<void>()
+/** The page is closing. Issue the last writes synchronously on the open connection. */
+export const onDraftStorageClosing = closing.on
+
 /** Closes the draft database's connection; writes already issued finish, and the next use opens it again. */
 export function closeDraftStorage(): void {
+  void closing.trigger()
   drafts.close()
 }
 
@@ -577,9 +590,12 @@ export async function writeDraft(
   if (!holds(userId)) {
     return
   }
-  await draftStorage('readwrite', (store) =>
-    store.put(draft, [userId, conversationId]),
-  )
+  await draftStorage('readwrite', (store) => {
+    const request = store.put(draft, [userId, conversationId])
+    // On reload the document can go before an automatic commit starts.
+    store.transaction.commit()
+    return request
+  })
 }
 
 /** The drafts of the user's new conversations; a record that does not decode is dropped, and every other is read. */

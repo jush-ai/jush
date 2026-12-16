@@ -26,6 +26,7 @@ import type { ReplyCommenting } from './comments/comments'
 import type { ReplyAsking } from './comments/asks'
 import SideQuestionWindow from './comments/SideQuestionWindow.vue'
 import SessionSurface from '@jush-ai/web-ui/agent/SessionSurface.vue'
+import SessionStatus from './SessionStatus.vue'
 import SessionDock from '@jush-ai/web-ui/agent/SessionDock.vue'
 import SessionDockChip from '@jush-ai/web-ui/agent/SessionDockChip.vue'
 import PinnedDocuments, { type PinnedDocumentView } from '@jush-ai/web-ui/agent/PinnedDocuments.vue'
@@ -92,10 +93,10 @@ import { ICON_PX, useIconPx } from '@jush-ai/web-ui/ui/icon-metrics'
 import { provideLabelRoom } from '../ui/label-room'
 import { continueWithOffer, endsWithErrorRecord, openProvidersOffer, sessionFailureNotice, sessionShown, behindSession, CATCH_UP_WAIT_MS, transcriptShown, turnRecovery } from './session-status'
 import { getVisibleBlocks, isCompactionDivider } from './visible-blocks'
-import { latestWindow } from '@jush-ai/conversation-client'
+import { latestWindow, windowOf } from '@jush-ai/conversation-client'
 import { latestBlocks, shownWindow, transcriptEnd, windowEdges, type TranscriptReveal } from './history'
 import { provideBlockReader, type BlockReader } from './whole-blocks'
-import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
+import { sameEnd, type PersistedScrollState } from '../composables/useBlockVirtualizer'
 import { useHeldFor } from '../composables/useHeldFor'
 import CredentialRequestCard from '../requests/CredentialRequestCard.vue'
 import NotificationsCard, { type NotificationsCardView } from '../requests/NotificationsCard.vue'
@@ -216,6 +217,8 @@ const props = withDefaults(defineProps<{
    * light.
    */
   readBlock?: BlockReader
+  /** Shows the root's page around a search result or a saved place. */
+  readAround?: (block: string, options: { restore: boolean }) => Promise<void>
   /**
    * Reads the latest page of a subagent's transcript that the session does not
    * send (`subagentsStreamed`), for its work. The window shows it loading
@@ -375,11 +378,11 @@ const emit = defineEmits<{
   regenerate: [request: MessageEditRequest]
   /** Show the `to`th version at the place of the block `blockId`. */
   switchVersion: [blockId: string, to: number]
-  saveScroll: [id: string, state: PersistedScrollState | null]
+  saveScroll: [id: string, state: PersistedScrollState]
   answerCredentialRequest: [id: string, answer: CredentialRequestAnswer]
   turnOnNotifications: []
   dismissNotificationsCard: []
-  /** The block `reveal` names is in view. */
+  /** The block `reveal` names is in view or could not be read. */
   revealed: []
   /**
    * Bring this block into view and mark it, as a receipt's name asks. The host
@@ -477,6 +480,63 @@ const shownAsking = computed<ReplyAsking | undefined>(() => props.asking && {
 const activity = keptComputed(() => rootActivity(props.conversation))
 const shownEdges = keptComputed(() => windowEdges(props.conversation.history, shown.value))
 const shownLatest = computed(() => shown.value === latestWindow(props.conversation.history) || shownEdges.value.atEnd)
+
+// Choose the window once, before the list places its rows. A search can
+// replace that choice while the page is on its way. Never show the end
+// between the two or start a restore when the search clears.
+const openingPage = shallowRef<Promise<void> | null>(null)
+watch(
+  [() => transcriptShown(props.conversation.load) ? props.conversation.id : null,
+    () => props.reveal?.node === null ? props.reveal : null],
+  ([id, reveal], [previous], onCleanup) => {
+    const opening = id !== previous || openingPage.value !== null
+    openingPage.value = null
+    if (!id || !props.readAround || (!reveal && id === previous))
+      return
+    const { history, scroll } = props.conversation
+    const block = reveal?.blockId ?? scroll?.anchor?.source?.block
+    if (!block)
+      return
+    const held = windowOf(history, block)
+    if (!reveal) {
+      if (!sameEnd(scroll?.end, transcriptEnd(history))) {
+        if (!shownLatest.value)
+          emit('showLatest')
+        return
+      }
+      if (held) {
+        // Even a complete copy can split when a reset bounds the history.
+        if (props.conversation.shownAt !== block)
+          emit('shown', null, block, 0)
+        return
+      }
+      if (shownEdges.value.atStart && shownLatest.value)
+        return
+    }
+    const read = props.readAround(block, { restore: !reveal })
+    // A list already in view stays mounted: it may be waiting to mark a
+    // comment inside the block, not the block itself.
+    if (opening && !held)
+      openingPage.value = read
+    let current = true
+    onCleanup(() => { current = false })
+    void read.catch(() => {
+      if (!current)
+        return
+      // A rewrite may have removed the block. Release the search so that
+      // the list can page again, and let an opening use the latest page.
+      if (reveal)
+        emit('revealed')
+      if (openingPage.value === read)
+        emit('showLatest')
+    }).finally(() => {
+      if (openingPage.value === read)
+        openingPage.value = null
+    })
+  },
+  { immediate: true },
+)
+
 /**
  * The blocks at the transcript's end, which a turn, its recovery and the
  * message offered to edit read, as plain data.
@@ -743,11 +803,13 @@ provideEditLastMessage(() => {
   return id === null || props.conversation.phase !== 'idle' ? undefined : () => editUser(id)
 })
 const list = ref<{
+  savePlace: () => void
   isAtBottom: boolean
   scrollToBottom: () => void
   revealComment: (comment: { id: string; blockId: string; block?: { tag: string; id: string } }) => boolean
   waiting: readonly WaitingSend[]
 }>()
+defineExpose({ savePlace: () => list.value?.savePlace() })
 // Return in an empty composer sends the next waiting message, as its Send does.
 provideSendNextWaiting(() => {
   const next = nextWaitingSend(list.value?.waiting ?? [])
@@ -821,12 +883,21 @@ provideCommentRevealer((comment) => {
   }
   void revealOnDocument(comment)
 })
-/**
- * The button's way to the end: to the latest window when another is shown, then
- * to its end.
- */
+// Only the latest window shows a message on its way. From an earlier
+// page the list cannot see the send to follow it, so go there first.
+watch([() => props.conversation.id, () => props.pendingSubmissions], ([id, now], [was, before]) => {
+  if (id !== was || (shownLatest.value && !openingPage.value))
+    return
+  if (now?.some((send) => send.error === null && !send.delivered && !before?.some((old) => old.id === send.id)))
+    scrollToBottom()
+})
+
+/** Goes to the latest window when another is shown, then to its end. */
 function scrollToBottom(): void {
-  if (!shownLatest.value) {
+  if (props.reveal?.node === null)
+    emit('revealed')
+  if (!shownLatest.value || openingPage.value) {
+    openingPage.value = null
     emit('showLatest')
     void nextTick(() => list.value?.scrollToBottom())
     return
@@ -1180,12 +1251,15 @@ watch(
       >
         <SessionSurface ref="surface">
           <div class="flex h-full min-h-0 flex-col">
+            <SessionStatus v-if="openingPage" kind="loading" />
             <AgentMessageList
+              v-else
               ref="list"
               class="min-h-0 flex-1"
               :key="conversation.id"
               :conversation-id="conversation.id"
               :blocks="shown.blocks"
+              :window-start="shown.start"
               :at-start="shownEdges.atStart"
               :at-end="shownEdges.atEnd"
               :latest="shownLatest"
@@ -1218,7 +1292,7 @@ watch(
               :transcript-end="shownLatest ? transcriptEnd(conversation.history) : undefined"
               :reveal-block-id="reveal?.node === null ? reveal.blockId : null"
               @revealed="emit('revealed')"
-              @save-scroll-state="(id, state) => emit('saveScroll', id, state ?? null)"
+              @save-scroll-state="(id, state) => emit('saveScroll', id, state)"
               @recall-queued="(id) => emit('recallQueued', id)"
               @send-queued="(id) => emit('sendQueued', id)"
               @recall-steer="(id) => emit('recallSteer', id)"

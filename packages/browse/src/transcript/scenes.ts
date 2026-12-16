@@ -7,7 +7,7 @@
 // pixels, never for time to pass, so the reader acts at the same point of
 // the transcript however fast the machine is.
 import { PAGE_BLOCKS } from '@jush-ai/protocol'
-import type { Lab, Scene } from '../jush/transcript'
+import type { Lab, Scene, Watch } from '../jush/transcript'
 import type { Answer } from '../model'
 
 /** A conversation whose first turn has ended: a message and an answer of `parts` parts, drawn at once. */
@@ -48,31 +48,59 @@ async function history(lab: Lab, pairs: number): Promise<void> {
   await lab.jush.message(lab.text.sentence())
 }
 
-/** Switches away and back, with the conversation in memory or read from disk. */
-async function switchBack(lab: Lab, reload: boolean) {
-  // The first turn can arrive as a page. The next is written while the
-  // list is live, so its user message stays whole in the copy on disk.
-  if (reload)
-    await answered(lab, 1)
-  await answered(lab, 18)
+/** Reads back to a window separate from the latest page. */
+async function firstPage(lab: Lab): Promise<Watch> {
+  for (let part = 0; part < 3; part += 1)
+    await history(lab, Math.ceil(PAGE_BLOCKS / 2))
+  const seen = await lab.watch()
+  const view = lab.page.locator('[data-transcript] .scroll-area-viewport').first()
+  // Three pages of steps and the messages that began the turns.
+  for (let page = 0; page < 4; page += 1) {
+    const top = await view.evaluate((el) => el.scrollTop)
+    if (top === 0)
+      break
+    await wheel(lab, -top)
+    await seen.still()
+  }
+  await lab.page.waitForFunction(() => document.querySelector('[data-transcript] .scroll-area-viewport')?.scrollTop === 0)
+  return seen
+}
+
+/** Opens the view again from memory or from disk, with or without a visit to another conversation. */
+async function switchBack(lab: Lab, from: 'memory' | 'disk' | 'earlier' | 'refresh') {
+  let seen: Watch
+  if (from === 'earlier' || from === 'refresh') {
+    seen = await firstPage(lab)
+    await wheel(lab, 1330)
+  } else {
+    // The first turn can arrive as a page. The next is written while the
+    // list is live, so its user message stays whole in the copy on disk.
+    if (from === 'disk')
+      await answered(lab, 1)
+    await answered(lab, 18)
+    seen = await lab.watch()
+    await wheel(lab, -800)
+  }
   const own = /\/chat\/([^/?#]+)/.exec(lab.page.url())![1]!
   const row = lab.page.locator(`[data-sidebar-id="${own}"]`).first()
   const kind = await row.getAttribute('data-sidebar-kind')
-  let seen = await lab.watch()
-  await wheel(lab, -800)
   await seen.still(300)
-  const left = reload ? (await seen.stop()).frames.at(-1)! : null
-  await lab.page.locator(`[data-sidebar-kind="${kind}"]:not([data-sidebar-id="${own}"])`).first().click()
-  await lab.page.waitForURL((url) => !url.pathname.endsWith(own))
-  if (reload) {
-    // Hiding the page writes its copy, including messages sent here in
-    // their whole form. A read from the server brings those messages light.
-    await lab.jush.hide()
-    await lab.jush.show()
+  const left = from === 'memory' ? null : (await seen.stop()).frames.at(-1)!
+  if (from === 'refresh') {
     seen = await lab.cold()
-    await seen.shown()
+  } else {
+    await lab.page.locator(`[data-sidebar-kind="${kind}"]:not([data-sidebar-id="${own}"])`).first().click()
+    await lab.page.waitForURL((url) => !url.pathname.endsWith(own))
+    if (left) {
+      // Hiding the page writes its copy, including messages sent here in
+      // their whole form. A read from the server brings those messages light.
+      await lab.jush.hide()
+      await lab.jush.show()
+      seen = await lab.cold()
+      await seen.shown()
+    }
+    await row.click()
   }
-  await row.click()
   await lab.page.locator(`[data-transcript="${own}"] [data-row-key]`).first().waitFor({ state: 'attached' })
   await seen.still(1000)
   const recording = await seen.stop()
@@ -519,18 +547,8 @@ export const SCENES: Scene[] = [
     name: 'read-across-page-end',
     about: 'The reader scrolls to the end of an older page and waits there for the next page.',
     play: async (lab) => {
-      // A window around the first rows and the latest page must be separate.
-      for (let part = 0; part < 3; part += 1)
-        await history(lab, Math.ceil(PAGE_BLOCKS / 2))
-      const seen = await lab.watch()
+      const seen = await firstPage(lab)
       const view = lab.page.locator('[data-transcript] .scroll-area-viewport').first()
-      for (let page = 0; page < 4; page += 1) {
-        const top = await view.evaluate((el) => el.scrollTop)
-        if (top === 0)
-          break
-        await wheel(lab, -top)
-        await seen.still()
-      }
       // Deliver the next page after the wheel has settled. The loading row
       // is visible at the end of this window, not the end of the transcript.
       await lab.jush.net.latency(800)
@@ -543,14 +561,35 @@ export const SCENES: Scene[] = [
     },
   },
   {
+    name: 'send-from-earlier-page',
+    about: 'The reader sends a message from a page that does not reach the latest turn.',
+    play: async (lab) => {
+      const seen = await firstPage(lab)
+      await ask(lab, [[{ say: lab.text.answer(4), ms: 2000 }]])
+      await lab.jush.turn()
+      await seen.still()
+      return seen.stop()
+    },
+  },
+  {
     name: 'back-to-reading-place',
     about: 'The reader reads the earlier answer, opens another conversation from the sidebar and comes back.',
-    play: (lab) => switchBack(lab, false),
+    play: (lab) => switchBack(lab, 'memory'),
   },
   {
     name: 'back-after-reload',
     about: 'The reader switches conversations, reloads the page, then returns to the one they were reading.',
-    play: (lab) => switchBack(lab, true),
+    play: (lab) => switchBack(lab, 'disk'),
+  },
+  {
+    name: 'back-to-earlier-page',
+    about: 'The reader leaves a place several pages before the end, reloads another conversation, then comes back.',
+    play: (lab) => switchBack(lab, 'earlier'),
+  },
+  {
+    name: 'reload-earlier-page',
+    about: 'The reader reloads while reading an earlier page, without switching conversations first.',
+    play: (lab) => switchBack(lab, 'refresh'),
   },
   {
     name: 'phone-swipe-while-streaming',
