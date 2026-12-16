@@ -4010,7 +4010,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="Scroll Control Without Task Chips"
-        note="Scroll up, then return to the bottom. The left-aligned arrow fades inside a permanent control row. Transcript padding includes that row even when the arrow is hidden."
+        note="Scroll up, then click the arrow above the composer to return to the bottom. The arrow takes no room in the transcript. A conversation that reopens above the end shows the arrow in place, without an entrance."
       >
         <GalleryConnectedSession :show-activity="false" />
       </GallerySection>
