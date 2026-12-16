@@ -231,21 +231,38 @@ function showMore(key: string | null): void {
     list.focusedId.value = first.id
 }
 
-const lines = computed(() => listLines(
-  plain.value,
-  groups.value,
-  foldedSet.value,
-  new Set(foldedGroups.value),
-  props.activeId,
-  shownCounts.value,
-))
-/** The lines the keyboard reaches: those no folded group hides. */
-const entries = computed(() => lines.value.filter((line) => !line.hidden))
 const byId = keptComputed(
   () => new Map(
     props.conversations.map((conversation) => [conversation.id, conversation])
   )
 )
+// An archived conversation can be open without a row to select.
+const openRow = computed(() => props.activeId ? byId.value.get(props.activeId) : undefined)
+// Only the row a fold or a day's cut would hide changes the list's shape.
+const keptOpen = computed(() => {
+  const row = openRow.value
+  if (!row)
+    return null
+  const folded = row.projectId === null
+    ? foldedGroups.value.includes('conversations')
+    : foldedGroups.value.includes('projects') || foldedSet.value.has(row.projectId)
+  if (folded)
+    return row.id
+  const items = recentLists.value.get(row.projectId)
+  const shown = shownCounts.value.get(row.projectId)
+  return items && shown !== undefined && shown < items.length && items.findIndex((item) => item.id === row.id) >= shown
+    ? row.id : null
+})
+const lines = computed(() => listLines(
+  plain.value,
+  groups.value,
+  foldedSet.value,
+  new Set(foldedGroups.value),
+  keptOpen.value,
+  shownCounts.value,
+))
+/** The lines the keyboard reaches: those no folded group hides. */
+const entries = computed(() => lines.value.filter((line) => !line.hidden))
 const projectById = computed(() => new Map(props.projects.map((project) => [project.id, project])))
 /** The dot each folded project's row carries for the conversations its fold hides. */
 const foldedProjectDots = computed(() => new Map(groups.value.flatMap((group) => {
@@ -394,7 +411,7 @@ function togglePin(ids: string[]): void {
   emit('pin', ids, !targets.every((target) => target.pinned))
 }
 
-const list = useSidebarList(entries, computed(() => props.activeId), {
+const list = useSidebarList(entries, computed(() => openRow.value?.id ?? null), {
   open: (id) => emit('select', id),
   toggleFold: (projectId) => setFolded(projectId, !isFolded(projectId)),
   fold: setFolded,
@@ -449,7 +466,7 @@ watch(
 // The open conversation is the selection until the user makes a wider one.
 watch(() => props.activeId, (id) => {
   if (id && !list.isSelected(id))
-    list.selectOnly(id)
+    list.selectOnly(openRow.value?.id ?? null)
 }, { immediate: true })
 watch(entries, list.prune)
 
@@ -751,7 +768,7 @@ function selectProjectConversations(project: SidebarProject): void {
   setFolded(project.id, false)
   // The selection holds only listed rows (`prune`): the project shows them all first.
   shownDays.value = new Map(shownDays.value).set(project.id, Number.POSITIVE_INFINITY)
-  list.selected.value = new Set(group.items.map((item) => item.id))
+  list.replaceSelection(group.items.map((item) => item.id))
   list.focusedId.value = group.items[0]!.id
 }
 </script>
@@ -856,10 +873,13 @@ function selectProjectConversations(project: SidebarProject): void {
         />
         <!-- Rows sit a hairline apart, the way menu items and the entries above do.
              Another workspace is another list, which replaces this one at once, as a switch of
-             folder in Finder does: rows of one workspace never leave for or enter from another's. -->
+             folder in Finder does: rows of one workspace never leave for or enter from another's.
+             The group's slot tracks its own entries. Moving focus on the listbox must not
+             update the group as well: it measures every row twice to find moves. -->
         <TransitionGroup
           v-else
           :key="workspaceId ?? ''"
+          v-memo="[workspaceId]"
           name="sidebar-items"
           tag="div"
           class="relative flex flex-col gap-px"
@@ -939,7 +959,7 @@ function selectProjectConversations(project: SidebarProject): void {
                 :qualifier="qualifiers.get(entry.id)"
                 :collapsed="isFolded(entry.id)"
                 :dot="foldedProjectDots.get(entry.id) ?? null"
-                :focused="list.keyboardNav.value && list.focusedId.value === entry.id"
+                :focused="list.isFocused(entry.id)"
                 :menu="projectMenu"
                 @toggle="list.onProjectClick"
                 @create="createIn"
@@ -949,16 +969,16 @@ function selectProjectConversations(project: SidebarProject): void {
                 :id="rowId(entry.id)"
                 :count="moreRows.get(entry.projectId)?.count ?? 0"
                 :dot="moreRows.get(entry.projectId)?.dot ?? null"
-                :focused="list.keyboardNav.value && list.focusedId.value === entry.id"
+                :focused="list.isFocused(entry.id)"
                 @click="list.keyboardNav.value = false; showMore(entry.projectId)"
               />
               <SidebarRow
                 v-else
                 :id="rowId(entry.id)"
                 :conversation="byId.get(entry.id)!"
-                :open="entry.id === activeId"
-                :selected="list.isSelected(entry.id)"
-                :focused="list.keyboardNav.value && list.focusedId.value === entry.id"
+                :is-open="list.isOpen"
+                :is-selected="list.isSelected"
+                :is-focused="list.isFocused"
                 :menu-open="rowMenuOpenFor(entry.id)"
                 :renaming="renamingId === entry.id"
                 :menu="rowMenu"

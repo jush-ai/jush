@@ -20,12 +20,9 @@ import { isRunning } from '../agent/conversation-status'
 
 const props = defineProps<{
   conversation: SidebarConversation
-  /** The conversation the session shows. */
-  open: boolean
-  /** Part of the current selection. */
-  selected: boolean
-  /** The keyboard cursor is here. */
-  focused: boolean
+  isOpen: (id: string) => boolean
+  isSelected: (id: string) => boolean
+  isFocused: (id: string) => boolean
   /** The row's menu is showing, so it stays lit and its actions stay out. */
   menuOpen: boolean
   renaming: boolean
@@ -112,16 +109,22 @@ const pinClass = computed(() => {
   return props.menuOpen ? 'opacity-0' : 'group-hover/row:opacity-0'
 })
 
+// Read the selection here, not in every Fold slot. Only rows whose state
+// changed need to render when the selection or the keyboard cursor moves.
+const open = computed(() => props.isOpen(props.conversation.id))
+const selected = computed(() => props.isSelected(props.conversation.id))
+const focused = computed(() => props.isFocused(props.conversation.id))
+
 // Selected rows are lit; the open one is also emphasized, so it stays visible inside a wider selection.
 const rowClass = computed(() => [
-  props.selected
-    ? props.open
+  selected.value
+    ? open.value
       ? 'bg-active text-fg-emphasis'
       : 'bg-active text-fg'
     : props.menuOpen
       ? 'bg-hover text-fg'
       : 'text-fg-body hover:bg-hover hover:text-fg',
-  props.focused ? 'focus-ring-shown' : '',
+  focused.value ? 'focus-ring-shown' : '',
 ])
 </script>
 

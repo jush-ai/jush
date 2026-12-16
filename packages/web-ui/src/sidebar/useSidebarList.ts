@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, reactive, ref, type Ref } from 'vue'
 import { activeRow } from '../ui/active-row'
 import { matchesShortcut, shortcutFor, withCommandKey } from '../ui/shortcut'
 import {
@@ -47,34 +47,49 @@ export function useSidebarList(
   openId: Ref<string | null>,
   actions: SidebarListActions
 ) {
-  const selected = ref<Set<string>>(new Set())
+  const selected = reactive(new Set<string>())
   const focusedId = ref<string | null>(null)
   const anchorId = ref<string | null>(null)
   const keyboardNav = ref(false)
 
-  const selectedIds = computed(() => [...selected.value])
-  const selectionCount = computed(() => selected.value.size)
+  const selectedIds = computed(() => [...selected])
+  const selectionCount = computed(() => selected.size)
+
+  function isOpen(id: string): boolean {
+    return openId.value === id
+  }
 
   function isSelected(id: string): boolean {
-    return selected.value.has(id)
+    return selected.has(id)
   }
 
+  function isFocused(id: string): boolean {
+    return keyboardNav.value && focusedId.value === id
+  }
+
+  // Each row watches its own Set entry. Keep the entries already in order
+  // so a single click doesn't invalidate the selection of every other row.
   function replaceSelection(ids: readonly string[]): void {
-    selected.value = new Set(ids)
+    let kept = 0
+    for (const id of selected) {
+      if (id === ids[kept])
+        kept += 1
+      else
+        selected.delete(id)
+    }
+    for (let i = kept; i < ids.length; i += 1)
+      selected.add(ids[i]!)
   }
 
-  function selectOnly(id: string): void {
-    replaceSelection([id])
+  function selectOnly(id: string | null): void {
+    replaceSelection(id === null ? [] : [id])
     anchorId.value = id
     focusedId.value = id
   }
 
   function toggle(id: string): void {
-    const next = new Set(selected.value)
-    if (next.has(id))
-      next.delete(id)
-    else next.add(id)
-    selected.value = next
+    if (!selected.delete(id))
+      selected.add(id)
     anchorId.value = id
     focusedId.value = id
   }
@@ -97,9 +112,9 @@ export function useSidebarList(
 
   /** The rows a menu opened on `id` acts on: the selection when the row is in it, else the row alone. */
   function targetIds(id: string): string[] {
-    if (!selected.value.has(id))
+    if (!selected.has(id))
       selectOnly(id)
-    return [...selected.value]
+    return [...selected]
   }
 
   function onRowClick(id: string, event: MouseEvent): void {
@@ -118,7 +133,7 @@ export function useSidebarList(
 
   function onRowContextMenu(id: string): void {
     keyboardNav.value = false
-    if (!selected.value.has(id))
+    if (!selected.has(id))
       selectOnly(id)
     focusedId.value = id
   }
@@ -211,8 +226,8 @@ export function useSidebarList(
             selectAll()
             return true
           }
-          if (matchesShortcut(event, pinKeys()) && selected.value.size > 0) {
-            actions.togglePin([...selected.value])
+          if (matchesShortcut(event, pinKeys()) && selected.size > 0) {
+            actions.togglePin([...selected])
             return true
           }
           return false
@@ -252,20 +267,22 @@ export function useSidebarList(
       focusedId.value = null
     if (anchorId.value && !present.has(anchorId.value))
       anchorId.value = null
-    const next = [...selected.value].filter((id) => present.has(id))
+    const next = [...selected].filter((id) => present.has(id))
     if (next.length === 0 && openId.value && present.has(openId.value))
       clearSelection()
-    else if (next.length !== selected.value.size)
+    else if (next.length !== selected.size)
       replaceSelection(next)
   }
 
   return {
-    selected,
+    replaceSelection,
     selectedIds,
     selectionCount,
     focusedId,
     keyboardNav,
+    isOpen,
     isSelected,
+    isFocused,
     selectOnly,
     clearSelection,
     targetIds,

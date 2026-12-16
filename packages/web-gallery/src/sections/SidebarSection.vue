@@ -159,6 +159,27 @@ const sidebarWidth = ref<number>(SIDEBAR_WIDTH.default)
 const sidebarCollapsed = ref(false)
 let nextId = 1
 
+/** A long list for scrolling, switching, and reordering in the current workspace. */
+function addConversations(): void {
+  const added = Array.from({ length: 1_000 }, (_, index): SidebarConversation => {
+    const number = nextId++
+    return {
+      id: `c-log-${number}`,
+      title: `Station log ${number}`,
+      updatedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, -index)).toISOString(),
+      status: 'done',
+      projectId: null,
+      pinned: false,
+      unread: null,
+    }
+  })
+  const workspace = workspaceId.value
+  workspaceOf.value = { ...workspaceOf.value, ...Object.fromEntries(added.map(({ id }) => [id, workspace])) }
+  conversations.value = [...conversations.value, ...added]
+  foldedGroups.value = foldedGroups.value.filter((group) => group !== 'conversations')
+  sidebarCollapsed.value = false
+}
+
 // The live specimen's settings dialog, over the fixture the Settings view uses: an entry opens it
 // on its section, and its Plugins page turns a plugin off, which takes that plugin's entry away.
 const settings = createSettingsState()
@@ -278,9 +299,11 @@ const emptyDrafts = new Set<string>()
 /** Shows the conversation `id`; an empty draft left behind leaves the list, as the product's does. */
 function show(id: string): void {
   activeId.value = id
-  conversations.value = conversations.value.filter(
-    (conversation) => conversation.id === id || !emptyDrafts.has(conversation.id),
-  )
+  if (emptyDrafts.size) {
+    conversations.value = conversations.value.filter(
+      (conversation) => conversation.id === id || !emptyDrafts.delete(conversation.id),
+    )
+  }
 }
 
 /** The unread entry in each state it shows. */
@@ -296,9 +319,9 @@ const UNREAD_ENTRY_SPECIMENS: { variant: string; entry: UnreadEntry }[] = [
 
 function select(id: string): void {
   show(id)
-  conversations.value = conversations.value.map((conversation) => (
-    conversation.id === id ? read(conversation) : conversation
-  ))
+  const row = conversations.value.find((conversation) => conversation.id === id)
+  if (row?.unread || row?.needsYou)
+    patch(id, read)
 }
 
 /** The conversation the unread entry shows, unread until an action in it, as the product reads it. */
@@ -460,6 +483,8 @@ function dropMany(ids: string[]): void {
 
 /** Deletes the rows the dialog asked about, as the product does: they leave the list for good. */
 function deleteMany(ids: string[]): void {
+  for (const id of ids)
+    emptyDrafts.delete(id)
   const set = new Set(ids)
   conversations.value = conversations.value.filter((conversation) => !set.has(conversation.id))
   if (activeId.value && set.has(activeId.value))
@@ -819,6 +844,10 @@ onBeforeUnmount(() => {
       note="The product frame: the sidebar on the base surface, the raised session beside it, and the divider between them. Drag the divider, use the arrows on it, or double-click it to return to the default. The button at the end of the sidebar’s top row, or ⌘\, collapses the sidebar: it slides out to the left over 200 ms while the main pane widens with it, and the same button, now left of the page’s title, brings it back. Archive acts as the product does: the rows leave and the toast says so at once, and the open conversation stays open, read-only. A moment later the specimen answers as the backend would, which refuses a running conversation: its row comes back where it was, a toast says why, and the archive’s toast then counts, and its Undo brings back, only the others."
     >
       <GallerySpecimen variant="expanded · live" wide>
+        <div class="mb-3 flex flex-wrap items-center gap-3">
+          <Button size="sm" variant="ghost" @click="addConversations">Add 1,000 Conversations</Button>
+          <span class="text-[13px] text-fg-muted">Scroll down and switch rows. Only the selection should move.</span>
+        </div>
         <GalleryOverlayWell size="tall" class="w-full">
         <div class="gallery-frame flex h-[40rem] w-full overflow-hidden">
           <SidebarLayout
