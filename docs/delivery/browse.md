@@ -384,6 +384,11 @@ wheel's turn, a touch, a held pointer, a key that scrolls, a row opened or
 folded, a message sent, the Scroll to Bottom control, and the page going to
 the background.
 
+A wheel event can wait in the browser's queue. The watch records which frame
+can first show the turn, so reversing the wheel doesn't change the direction
+expected of a frame the watch already read. It checks the Scroll to Bottom
+control only for a list with its own dock, not for a subagent's list.
+
 A watch's `shown()`, `grown(px)` and `still(ms)` wait for what the list shows,
 so a script acts at the same point of a transcript on a fast machine and a
 slow one. `stop()` returns the recording.

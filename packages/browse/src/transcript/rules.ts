@@ -134,7 +134,12 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
     violations.push(violation)
   }
 
-  const inputs = [...recording.inputs].sort((a, b) => a.t - b.t)
+  // Wheel events can queue for several frames. Judge the turn from the
+  // first frame that can show it, not from its timestamp in the queue:
+  // a turn down must not change the direction of the last step up, or
+  // delay a key that reached the page first.
+  const when = (input: Input) => input.frame === undefined ? input.t - FRAME_MS : frames[input.frame]?.t ?? Infinity
+  const inputs = [...recording.inputs].sort((a, b) => when(a) - when(b))
   let next = 0
   /** The list the page shows, and how the reader left each list they went away from. */
   let shown: string | null = null
@@ -246,12 +251,12 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
     }
     /** The reader asked for the end, in this frame. */
     let asked = false
-    for (; next < inputs.length && inputs[next]!.t <= frame.t + FRAME_MS; next += 1) {
+    for (; next < inputs.length && when(inputs[next]!) <= frame.t; next += 1) {
       const input: Input = inputs[next]!
       switch (input.kind) {
         case 'wheel':
-          begin(input.t)
-          scrollUntil = input.t + SCROLL_MS
+          begin(frame.t)
+          scrollUntil = frame.t + SCROLL_MS
           way = (input.dy ?? 0) > 0 ? 1 : (input.dy ?? 0) < 0 ? -1 : way
           break
         case 'key':
@@ -386,7 +391,8 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       reaching = frame.t + REACH_MS
     }
     if (wasSettling && !settling && !busy) {
-      setMode(frame.scrollToBottom ? 'read' : 'follow')
+      const reads = frame.scrollToBottom ?? (end >= spec.atEnd)
+      setMode(reads ? 'read' : 'follow')
       if (mode === 'follow') {
         reaching = frame.t + REACH_MS
       }
@@ -459,7 +465,7 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
         if (shift !== null && Math.abs(shift) > MOVED_PX && frame.cw === before.cw) {
           breach('place-moved', frame, Math.abs(shift), `what the reader read moved ${px(shift)} with no scroll of theirs`)
         }
-        if (!frame.scrollToBottom && end >= spec.atEnd && frame.t - decided > CONTROL_MS) {
+        if (frame.scrollToBottom === false && end >= spec.atEnd && frame.t - decided > CONTROL_MS) {
           breach('scroll-to-bottom', frame, 0, 'the Scroll to Bottom control was gone while the reader read above the end')
         }
         if (end < spec.atEnd) {

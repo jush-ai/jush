@@ -47,8 +47,8 @@ export interface Frame {
   /** The top and the bottom of the box the rows stand in, below the view's top. */
   boxTop: number
   boxBottom: number
-  /** Whether the list's Scroll to Bottom control is shown. */
-  scrollToBottom: boolean
+  /** Whether the list's Scroll to Bottom control is shown. Null for a list without a dock. */
+  scrollToBottom: boolean | null
   rows: RowReading[]
   /** The blocks in view, from its top down. */
   blocks: BlockReading[]
@@ -88,6 +88,8 @@ export interface Input {
     /** The page went to the background, or came back. */
     | 'hidden' | 'shown'
   dy?: number
+  /** Index of the first frame that can show this wheel event, after delivery. */
+  frame?: number
   /** The key, `Shift+Space` for Space with Shift, which scrolls the other way. */
   key?: string
   /** The key of the row acted on. */
@@ -154,7 +156,7 @@ export function probe(which: number, name: string, actedMs: number): void {
     return root !== null && target instanceof Node && root.contains(target)
   }
   /** What holds the list and its dock, where its Scroll to Bottom control and its composer stand. */
-  const surface = (): ParentNode => list()?.closest('[data-session-surface]') ?? document
+  const surface = () => list()?.closest('[data-session-surface]')
   /** The element of `root` that scrolls its rows, `root` itself where it does. */
   const scrollerOf = (root: HTMLElement): HTMLElement | null => {
     for (const element of [root, ...root.querySelectorAll<HTMLElement>('*')]) {
@@ -247,7 +249,7 @@ export function probe(which: number, name: string, actedMs: number): void {
    * an empty composer, or in one whose menu takes it, sends nothing.
    */
   const maySend = (event: Event) => {
-    const composer = surface().querySelector('[data-composer]')
+    const composer = surface()?.querySelector('[data-composer]')
     if (!composer || (composer.textContent ?? '').trim() === '') {
       return
     }
@@ -261,7 +263,7 @@ export function probe(which: number, name: string, actedMs: number): void {
   const listeners: [target: EventTarget, type: string, listener: (event: Event) => void][] = [
     [document, 'wheel', (event) => {
       if (inList(event.target)) {
-        note(event.timeStamp, { kind: 'wheel', dy: (event as WheelEvent).deltaY })
+        note(event.timeStamp, { kind: 'wheel', dy: (event as WheelEvent).deltaY, frame: frames.length })
       }
     }],
     [document, 'touchstart', (event) => {
@@ -291,9 +293,9 @@ export function probe(which: number, name: string, actedMs: number): void {
     [document, 'click', (event) => {
       const target = event.target instanceof Element ? event.target : null
       const control = target?.closest('[data-scroll-to-bottom]')
-      if (control && surface().contains(control)) {
+      if (control && surface()?.contains(control)) {
         note(event.timeStamp, { kind: 'scroll-to-bottom' })
-      } else if (target?.closest('[data-composer-send]') && surface().contains(target)) {
+      } else if (target?.closest('[data-composer-send]') && surface()?.contains(target)) {
         maySend(event)
       } else if (inList(target)) {
         act(event)
@@ -366,6 +368,7 @@ export function probe(which: number, name: string, actedMs: number): void {
       }
     }
     const stands = box?.getBoundingClientRect()
+    const dock = surface()
     const reading: Frame = {
       t,
       st: round1(scroller.scrollTop),
@@ -374,7 +377,7 @@ export function probe(which: number, name: string, actedMs: number): void {
       cw: scroller.clientWidth,
       boxTop: stands ? round1(stands.top - view.top) : 0,
       boxBottom: stands ? round1(stands.bottom - view.top) : 0,
-      scrollToBottom: surface().querySelector('[data-scroll-to-bottom]') !== null,
+      scrollToBottom: dock ? dock.querySelector('[data-scroll-to-bottom]') !== null : null,
       rows,
       blocks,
       ...changed,
