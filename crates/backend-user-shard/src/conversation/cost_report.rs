@@ -39,6 +39,10 @@ use crate::shard::Shard;
 /// The media purposes, whose calls make a file.
 const MEDIA: [&str; 3] = ["image", "video", "audio"];
 
+fn media_kind(call: &LedgerCall) -> Option<&str> {
+    call.purpose.as_deref().filter(|purpose| MEDIA.contains(purpose))
+}
+
 /// The windows a conversation's cost is summed over besides all of it, as
 /// the context card offers them.
 const WINDOWS: [CostWindow; 2] = [CostWindow::Day, CostWindow::Hour];
@@ -329,12 +333,13 @@ pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) 
         port.stdout(text + "\n").await?;
         return Ok(0);
     }
-    // A call the vendor reported counts for, of a model whose catalog has
-    // no price for them: a call with no counts costs nothing to leave out,
-    // and a medium's is the vendor's own cost.
-    let unpriced = |call: &LedgerCall| call.usage.is_some() && call.price.is_none() && !MEDIA.contains(&call.purpose.as_str());
+    // A call the vendor reported counts for with no recorded price (either
+    // before prices were kept or of a model with no catalog price): a call
+    // with no counts costs nothing to leave out, and a medium's is the
+    // vendor's own cost.
+    let unpriced = |call: &LedgerCall| call.usage.is_some() && call.price.is_none() && media_kind(call).is_none();
     if report.sum.tokens.price.is_some() && calls.iter().any(unpriced) {
-        let note = "the price leaves out the calls of a model with no catalog price";
+        let note = "the price leaves out calls with no recorded price";
         port.stderr(output::note("jush conversation cost", note)).await?;
     }
     port.stdout(render(&report)).await?;
@@ -390,7 +395,7 @@ fn report(
             sum,
         })
         .collect();
-    let purposes = grouped(calls, |call| Some(call.purpose.clone()))
+    let purposes = grouped(calls, |call| call.purpose.clone())
         .into_iter()
         .map(|(purpose, sum)| PurposeRow { purpose, sum })
         .collect();
@@ -473,13 +478,16 @@ fn grouped<K: PartialEq>(calls: &[LedgerCall], key: impl Fn(&LedgerCall) -> Opti
 /// The media calls, by kind and by the currency the vendor named.
 fn media(calls: &[LedgerCall]) -> Vec<MediaRow> {
     let mut rows: Vec<MediaRow> = Vec::new();
-    for call in calls.iter().filter(|call| MEDIA.contains(&call.purpose.as_str())) {
+    for call in calls {
+        let Some(kind) = media_kind(call) else {
+            continue;
+        };
         let currency = call.cost.map(|cost| cost.currency);
-        let row = match rows.iter_mut().position(|row| row.kind == call.purpose && row.currency == currency) {
+        let row = match rows.iter_mut().position(|row| row.kind == kind && row.currency == currency) {
             Some(at) => &mut rows[at],
             None => {
                 rows.push(MediaRow {
-                    kind: call.purpose.clone(),
+                    kind: kind.to_owned(),
                     requests: 0,
                     answered: 0,
                     seconds: None,
@@ -649,7 +657,8 @@ pub(super) struct CallCost {
     turn: usize,
     /// Its number among its agent's turn calls; null for every other call.
     number: Option<u64>,
-    purpose: String,
+    /// Null for a row written before the ledger kept purposes.
+    purpose: Option<String>,
     model: String,
     /// `entry · account` of a subscription's call; null for an API key's.
     account: Option<String>,
@@ -683,17 +692,13 @@ pub(super) fn turn_costs(turns: &[(String, usize, Timestamp)], calls: &[LedgerCa
                 context_last: prompts.last().copied(),
                 hit_rate: turn_hit_rate(own.iter().copied()),
                 misses: own.iter().filter_map(|call| call.miss).collect(),
-                compacted: own.iter().any(|call| call.purpose == "compaction"),
+                compacted: own.iter().any(|call| call.purpose.as_deref() == Some("compaction")),
                 not_answered: own
                     .iter()
                     .filter(|call| call.outcome != "answered")
                     .map(|call| call.outcome.clone())
                     .collect(),
-                media: own
-                    .iter()
-                    .filter(|call| MEDIA.contains(&call.purpose.as_str()))
-                    .map(|call| call.purpose.clone())
-                    .collect(),
+                media: own.iter().filter_map(|call| media_kind(call).map(str::to_owned)).collect(),
             }
         })
         .collect()
@@ -807,7 +812,7 @@ pub(super) fn render_calls(calls: &[CallCost]) -> String {
         table.row::<Cell>([
             call.turn.into(),
             call.number.into(),
-            (&call.purpose).into(),
+            call.purpose.as_deref().into(),
             (&call.model).into(),
             call.account.as_deref().into(),
             call.prompt_tokens.into(),

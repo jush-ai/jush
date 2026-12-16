@@ -565,8 +565,8 @@ pub struct LedgerCall {
     /// None outside a turn.
     pub turn: Option<String>,
     /// `turn`, `compaction`, `title`, `suggested_replies`, `image`, `video`
-    /// or `audio`.
-    pub purpose: String,
+    /// or `audio`; none for a row written before the ledger kept purposes.
+    pub purpose: Option<String>,
     pub provider: ProviderId,
     /// The subscription account; none for an API key.
     pub account: Option<CredentialId>,
