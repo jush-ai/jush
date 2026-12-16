@@ -328,7 +328,13 @@ async fn sender_of<A>(
         title: sending.title.clone(),
         wakes,
     });
-    Ok(Sender { sending: sending.id.clone(), node: caller.node.clone(), agent: sender, origin })
+    Ok(Sender {
+        sending: sending.id.clone(),
+        node: caller.node.clone(),
+        agent: sender,
+        origin,
+        sender_id: caller.sender_id.clone(),
+    })
 }
 
 /// Who sends a message to another conversation, as [`sender_of`] checked it.
@@ -337,6 +343,9 @@ struct Sender {
     node: NodeId,
     agent: AgentSender,
     origin: Option<BlockId>,
+    /// Whom the call that ran the command worked for, whom the recipient's
+    /// work is then counted for.
+    sender_id: Option<String>,
 }
 
 impl Core {
@@ -388,6 +397,7 @@ async fn deliver(core: &Core, sender: &Sender, to: &ConversationId, node: &NodeI
         content: content.to_owned(),
         event: AgentMessageEvent::Message {},
         origin: sender.origin.clone(),
+        sender_id: sender.sender_id.clone(),
     };
     let took = core.wake_agent(to, node, &message).await?;
     if sender.agent.conversation.as_ref().is_some_and(|conversation| conversation.wakes) {
@@ -398,6 +408,7 @@ async fn deliver(core: &Core, sender: &Sender, to: &ConversationId, node: &NodeI
             sender: sender.sending.clone(),
             sender_node: sender.node.clone(),
             notice: None,
+            message_sender_id: sender.sender_id.clone(),
         };
         core
             .store()

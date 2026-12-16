@@ -331,6 +331,7 @@ impl Core {
                     node: node.clone(),
                     tool_use_id: watch_call,
                     turn: None,
+                    sender_id: None,
                 },
                 commands: Some(selection),
             };

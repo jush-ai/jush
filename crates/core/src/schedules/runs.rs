@@ -314,6 +314,7 @@ impl Core {
                 name: schedule.name.clone(),
                 at: fired.at,
             }),
+            sender_id: None,
         };
         let wake = Wake::Queued {
             message,

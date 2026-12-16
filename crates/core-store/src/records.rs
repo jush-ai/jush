@@ -46,8 +46,11 @@ use super::columns::{json, to_json};
 use super::contents::{self, Hash, LEVEL};
 
 /// The format of the blocks records hold (`blocks.body: transcript block
-/// format 21` in the schema). A release reads each format it knows:
+/// format 22` in the schema). A release reads each format it knows:
 ///
+/// - format 21 is format 22 whose `user` and `steer` blocks name no sender,
+///   which reads as none. The SDK's releases wrote format 21 with senders,
+///   and with comments as format 20 holds them, which read as format 20's;
 /// - format 20 is format 21 whose comments each name the reply's block they
 ///   stand on as `blockId`, where format 21 names what they stand on as `on`
 ///   ([`comments_placed`]);
@@ -61,7 +64,7 @@ use super::contents::{self, Hash, LEVEL};
 ///   ([`entries_owned`]);
 /// - format 16 is format 17 without the times a block's parts started and
 ///   ended, which read as null ([`times_unkept`]).
-pub(crate) const FORMAT: i64 = 21;
+pub(crate) const FORMAT: i64 = 22;
 
 /// A value of at least this many bytes is a content. A shorter one costs
 /// less inline than its marker and the lookup of its bytes.
@@ -398,7 +401,7 @@ impl<'c> Codec<'c> {
         if stored.format <= 19 {
             devices_named(&mut value);
         }
-        if stored.format <= 20 {
+        if stored.format <= 21 {
             comments_placed(&mut value);
         }
         Ok(value)
@@ -504,8 +507,9 @@ fn references_named(value: &mut Value) {
     }
 }
 
-/// A block of format 20 as format 21 reads it: each comment of a `user` or
-/// `steer` block stands on the reply's block it named.
+/// A block of format 20, or of the SDK releases' format 21, as later formats
+/// read it: each comment of a `user` or `steer` block stands on the reply's
+/// block it named.
 fn comments_placed(block: &mut Value) {
     let Some(Value::Array(comments)) = block.get_mut("comments") else {
         return;

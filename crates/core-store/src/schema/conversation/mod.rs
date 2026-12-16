@@ -19,6 +19,9 @@ mod from_0_1_65_dev_commands_left_running;
 mod from_0_1_65_dev_jush;
 mod from_0_1_65_dev_comments_on;
 mod from_0_1_65_dev_subagent_web_search;
+mod from_0_1_65_one_core_per_user;
+mod from_0_2_6247;
+mod from_0_2_6374;
 
 pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
@@ -67,5 +70,17 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_1_65_dev_subagent_web_search.sql"),
         migration: from_0_1_65_dev_subagent_web_search::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_1_65_one_core_per_user.sql"),
+        migration: from_0_1_65_one_core_per_user::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_2_6247.sql"),
+        migration: from_0_2_6247::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_2_6374.sql"),
+        migration: from_0_2_6374::MIGRATION,
     },
 ];
