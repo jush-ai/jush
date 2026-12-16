@@ -19,6 +19,7 @@ const files = useMessageFiles()
 const address = useMediaAddress()
 provideTranscript({
   node: null,
+  liveStart: () => props.blocks[0]?.id ?? null,
   requests: () => requests.value,
   directory: () => null,
   pictures: () => transcriptPictures(props.blocks, { node: null, files, address }),

@@ -6,6 +6,7 @@
 // A scene waits for what the list shows, such as its growth by so many
 // pixels, never for time to pass, so the reader acts at the same point of
 // the transcript however fast the machine is.
+import { PAGE_BLOCKS } from '@jush-ai/protocol'
 import type { Lab, Scene } from '../jush/transcript'
 import type { Answer } from '../model'
 
@@ -36,6 +37,51 @@ function work(lab: Lab, steps: number, parts: number, ms: number): Answer[] {
 export async function wheel(lab: Lab, dy: number): Promise<void> {
   await lab.point()
   await lab.page.mouse.wheel(0, dy)
+}
+
+/** Separate rows to page through: a single long answer never crosses a page boundary. */
+async function history(lab: Lab, pairs: number): Promise<void> {
+  await lab.jush.model.answers([Array.from({ length: pairs }, () => [
+    { think: lab.text.sentence() },
+    { say: lab.text.sentence() },
+  ]).flat()])
+  await lab.jush.message(lab.text.sentence())
+}
+
+/** Switches away and back, with the conversation in memory or read from disk. */
+async function switchBack(lab: Lab, reload: boolean) {
+  // The first turn can arrive as a page. The next is written while the
+  // list is live, so its user message stays whole in the copy on disk.
+  if (reload)
+    await answered(lab, 1)
+  await answered(lab, 18)
+  const own = /\/chat\/([^/?#]+)/.exec(lab.page.url())![1]!
+  const row = lab.page.locator(`[data-sidebar-id="${own}"]`).first()
+  const kind = await row.getAttribute('data-sidebar-kind')
+  let seen = await lab.watch()
+  await wheel(lab, -800)
+  await seen.still(300)
+  const left = reload ? (await seen.stop()).frames.at(-1)! : null
+  await lab.page.locator(`[data-sidebar-kind="${kind}"]:not([data-sidebar-id="${own}"])`).first().click()
+  await lab.page.waitForURL((url) => !url.pathname.endsWith(own))
+  if (reload) {
+    // Hiding the page writes its copy, including messages sent here in
+    // their whole form. A read from the server brings those messages light.
+    await lab.jush.hide()
+    await lab.jush.show()
+    seen = await lab.cold()
+    await seen.shown()
+  }
+  await row.click()
+  await lab.page.locator(`[data-transcript="${own}"] [data-row-key]`).first().waitFor({ state: 'attached' })
+  await seen.still(1000)
+  const recording = await seen.stop()
+  if (left) {
+    // The last view before navigating is the starting place on the new
+    // page's clock. Only row keys, not a watch's text IDs, span pages.
+    recording.frames.unshift({ ...left, t: 0, list: own, blocks: [] })
+  }
+  return recording
 }
 
 /** An answer that arrives `lots` times, a few paragraphs at once each time, `gap` milliseconds apart. */
@@ -448,24 +494,63 @@ export const SCENES: Scene[] = [
     },
   },
   {
-    name: 'back-to-reading-place',
-    about: 'The reader reads the earlier answer, opens another conversation from the sidebar and comes back.',
+    name: 'back-through-history',
+    about: 'The reader loads an earlier page, scrolls back to just above the end, then reaches the end as the list lets go of older rows.',
     play: async (lab) => {
-      await answered(lab, 18)
+      await history(lab, Math.ceil(PAGE_BLOCKS * 0.6))
       const seen = await lab.watch()
-      await wheel(lab, -800)
-      await seen.still(300)
-      // The sidebar's rows, by their hooks: this conversation's and any other of its kind.
-      const own = /\/chat\/([^/?#]+)/.exec(lab.page.url())![1]!
-      const row = lab.page.locator(`[data-sidebar-id="${own}"]`).first()
-      const kind = await row.getAttribute('data-sidebar-kind')
-      await lab.page.locator(`[data-sidebar-kind="${kind}"]:not([data-sidebar-id="${own}"])`).first().click()
-      await lab.page.waitForURL((url) => !url.pathname.endsWith(own))
-      await row.click()
-      await seen.shown()
-      await seen.still(1000)
+      const list = lab.page.locator('[data-transcript]').first()
+      const view = list.locator('.scroll-area-viewport')
+      const held = () => list.evaluate((el) => Number(el.dataset['transcriptBlocks']))
+      const latest = await held()
+      await wheel(lab, await view.evaluate((el) => el.clientHeight - el.scrollTop))
+      await lab.page.waitForFunction((count) => Number(document.querySelector('[data-transcript]')?.getAttribute('data-transcript-blocks')) > count, latest)
+      await seen.still()
+      const earlier = await held()
+      await wheel(lab, await view.evaluate((el) => el.scrollHeight - el.scrollTop - 1.5 * el.clientHeight))
+      await seen.still()
+      await wheel(lab, await view.evaluate((el) => el.scrollHeight))
+      await lab.page.waitForFunction((count) => Number(document.querySelector('[data-transcript]')?.getAttribute('data-transcript-blocks')) < count, earlier)
+      await seen.still()
       return seen.stop()
     },
+  },
+  {
+    name: 'read-across-page-end',
+    about: 'The reader scrolls to the end of an older page and waits there for the next page.',
+    play: async (lab) => {
+      // A window around the first rows and the latest page must be separate.
+      for (let part = 0; part < 3; part += 1)
+        await history(lab, Math.ceil(PAGE_BLOCKS / 2))
+      const seen = await lab.watch()
+      const view = lab.page.locator('[data-transcript] .scroll-area-viewport').first()
+      for (let page = 0; page < 4; page += 1) {
+        const top = await view.evaluate((el) => el.scrollTop)
+        if (top === 0)
+          break
+        await wheel(lab, -top)
+        await seen.still()
+      }
+      // Deliver the next page after the wheel has settled. The loading row
+      // is visible at the end of this window, not the end of the transcript.
+      await lab.jush.net.latency(800)
+      const edge = view.locator('[data-row-key="history-after"]')
+      await wheel(lab, await view.evaluate((el) => el.scrollHeight))
+      await edge.waitFor({ state: 'attached' })
+      await edge.waitFor({ state: 'detached' })
+      await seen.still()
+      return seen.stop()
+    },
+  },
+  {
+    name: 'back-to-reading-place',
+    about: 'The reader reads the earlier answer, opens another conversation from the sidebar and comes back.',
+    play: (lab) => switchBack(lab, false),
+  },
+  {
+    name: 'back-after-reload',
+    about: 'The reader switches conversations, reloads the page, then returns to the one they were reading.',
+    play: (lab) => switchBack(lab, true),
   },
   {
     name: 'phone-swipe-while-streaming',

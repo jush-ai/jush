@@ -230,7 +230,11 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       }
       continue
     }
+    // A loading row at the lower edge says there is more to read. Reaching
+    // it doesn't mean the reader asked to follow the transcript's end.
+    const more = frame.rows.at(-1)?.[0] === 'history-after'
     const end = frame.sh - frame.st - frame.ch
+    const atEnd = !more && end < spec.atEnd
     const setMode = (to: Mode) => {
       if (to === 'read' && mode !== 'read') {
         far = end
@@ -335,7 +339,7 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
     }
 
     if (mode === null) {
-      const found: Mode = end < spec.atEnd ? 'follow' : 'read'
+      const found: Mode = atEnd ? 'follow' : 'read'
       setMode(found)
       grewAt = frame.t
       const was = left.get(shown)
@@ -362,24 +366,26 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       if (before && Math.abs(frame.st - before.st) >= 0.5) {
         viewWay = Math.sign(frame.st - before.st)
       }
-      if (end < spec.atEnd) {
+      if (atEnd) {
         reachedEnd = true
-      } else if (viewWay < 0) {
+      } else if (more || viewWay < 0) {
         reachedEnd = false
       }
     }
     if (wasBusy && !busy && !asked) {
       const went = way !== 0 ? way : viewWay
-      if (reachedEnd) {
+      if (more) {
+        setMode('read')
+      } else if (reachedEnd) {
         setMode('follow')
       } else if (followed && up < spec.atEnd) {
         // A reader who followed the end and took the view up by less than
         // brings the end out of view follows it on: a tap, a held pointer,
         // a wheel's small turn.
       } else if (went > 0) {
-        setMode(end < spec.atEnd || (end <= spec.rejoin && far > spec.rejoin) ? 'follow' : 'read')
+        setMode(atEnd || (end <= spec.rejoin && far > spec.rejoin) ? 'follow' : 'read')
       } else if (went < 0) {
-        setMode(end < spec.atEnd ? 'follow' : 'read')
+        setMode(atEnd ? 'follow' : 'read')
       }
       if (mode === 'follow') {
         // The list stood still under the reader's hand, and goes to its end from where that left it.
@@ -391,7 +397,7 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       reaching = frame.t + REACH_MS
     }
     if (wasSettling && !settling && !busy) {
-      const reads = frame.scrollToBottom ?? (end >= spec.atEnd)
+      const reads = frame.scrollToBottom ?? !atEnd
       setMode(reads ? 'read' : 'follow')
       if (mode === 'follow') {
         reaching = frame.t + REACH_MS
@@ -462,13 +468,15 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
         lagging = 0
         far = Math.max(far, end)
         // A paragraph that wraps anew under the view's top keeps its share above it, not its top.
-        if (shift !== null && Math.abs(shift) > MOVED_PX && frame.cw === before.cw) {
+        if (shift === null && before.rows.at(-1)?.[0] === 'history-after' && !asked) {
+          breach('place-moved', frame, 0, 'the next page displaced everything the reader was reading')
+        } else if (shift !== null && Math.abs(shift) > MOVED_PX && frame.cw === before.cw) {
           breach('place-moved', frame, Math.abs(shift), `what the reader read moved ${px(shift)} with no scroll of theirs`)
         }
-        if (frame.scrollToBottom === false && end >= spec.atEnd && frame.t - decided > CONTROL_MS) {
+        if (frame.scrollToBottom === false && !atEnd && frame.t - decided > CONTROL_MS) {
           breach('scroll-to-bottom', frame, 0, 'the Scroll to Bottom control was gone while the reader read above the end')
         }
-        if (end < spec.atEnd) {
+        if (atEnd) {
           // The end came into view under a reader who did nothing, as when the view got taller.
           setMode('follow')
         }

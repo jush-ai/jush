@@ -46,6 +46,7 @@ const props = withDefaults(defineProps<{
   board?: ConversationBoard | null
   reveal?: TranscriptReveal | null
   streamed?: boolean
+  catchingUp?: (id: string) => boolean
   readLatest?: (id: string) => Promise<void>
   agentCost?: (id: string) => CostShown | null
   output?: (id: string) => RequestOutputReading | null
@@ -181,6 +182,7 @@ provideMessageAgents(() => ({
         :terminals="terminals"
         :reveal="reveal"
         :streamed="streamed"
+        :catching-up="catchingUp"
         :read-latest="readLatest"
         :agent-cost="agentCost"
         :output="output"

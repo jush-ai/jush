@@ -381,6 +381,10 @@ const catchingUp = computed(() => conversation.value ? store.catchingUp(conversa
 const pendingSubmissions = keptComputed(() => conversation.value ? store.submissions(conversation.value) : [])
 const editVersion = keptComputed(() => conversation.value ? store.editVersion(conversation.value) : null)
 const subagentsStreamed = computed(() => conversation.value ? store.streamsSubagents(conversation.value) : false)
+function subagentCatchingUp(id: string): boolean {
+  const current = conversation.value
+  return !!current && (current.load !== 'ready' || store.catchingUp(current, id))
+}
 const listed = keptComputed(() => {
   const current = conversation.value
   return current?.persistence === 'synced' && !current.archived ? { pinned: current.pinned } : undefined
@@ -484,6 +488,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @show-latest="store.history.showAt(conversation!, null, null)"
     :read-subagent-latest="readSubagentLatest"
     :subagents-streamed="subagentsStreamed"
+    :subagent-catching-up="subagentCatchingUp"
     @read-subagent="(id) => readHistory(store.history.readBefore(conversation!, id))"
     @read-subagent-after="(id) => readHistory(store.history.readAfter(conversation!, id))"
     @shown="(node, block, within) => store.history.showAt(conversation!, node, block, within)"

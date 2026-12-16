@@ -228,6 +228,8 @@ const props = withDefaults(defineProps<{
    * none itself.
    */
   subagentsStreamed?: boolean
+  /** Whether the child's copy is still catching up with its session. */
+  subagentCatchingUp?: (id: string) => boolean
   /**
    * The usage limits of the account a provider entry runs on, which a child's
    * context card in the Agents window shows. Absent, it shows none.
@@ -1303,6 +1305,7 @@ watch(
             :reveal="reveal?.node ? reveal : null"
             :read-latest="readSubagentLatest"
             :streamed="subagentsStreamed"
+            :catching-up="subagentCatchingUp"
             :output-speed="outputSpeed"
             @read="(id) => emit('readSubagent', id)"
             @read-after="(id) => emit('readSubagentAfter', id)"

@@ -40,11 +40,12 @@ const BAND_EM = 6
 
 const root = useTemplateRef<HTMLElement>('root')
 const band = useTemplateRef<HTMLElement>('band')
-const { width } = useElementSize(root)
 
 /** The row stopped working while a sweep was under way: the band stays until that sweep ends. */
 const finishing = ref(false)
 const shown = computed(() => props.active || finishing.value)
+// A completed step scrolling into view has no band to size.
+const { width } = useElementSize(computed(() => shown.value ? root.value : null))
 watch(() => props.active, (active) => {
   // A band that does not move, as with reduced motion or in a document
   // without the Web Animations API, has no sweep to finish.

@@ -3,13 +3,15 @@ import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 import AgentMessageList from '@jush-ai/web-ui/agent/AgentMessageList.vue'
 import { ConversationCache } from '@jush-ai/web-ui/agent/conversation-cache'
 import type { SessionLoad } from '@jush-ai/web-ui/agent/session-status'
+import type { PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
-import { transcriptDemoBlocks } from '../fixtures/blocks'
+import { requestPairsBlocks, transcriptDemoBlocks } from '../fixtures/blocks'
 
 const cache = new ConversationCache()
+const places = new Map<string, PersistedScrollState | undefined>()
 const sessions = reactive(['A', 'B'].map((id) => ({
   id,
-  blocks: transcriptDemoBlocks(),
+  blocks: id === 'A' ? transcriptDemoBlocks() : requestPairsBlocks(8),
   load: 'loading' as SessionLoad,
   reads: 0,
 })))
@@ -41,6 +43,7 @@ onBeforeUnmount(() => cache.clear())
   </div>
   <div class="gallery-frame h-[16rem] bg-surface">
     <AgentMessageList
+      :key="current.id"
       :conversation-id="current.id"
       :blocks="current.blocks"
       :pending-steers="[]"
@@ -48,7 +51,8 @@ onBeforeUnmount(() => cache.clear())
       phase="idle"
       :load="current.load"
       :bottom-offset="0"
-      :persisted-scroll-state="undefined"
+      :persisted-scroll-state="places.get(current.id)"
+      @save-scroll-state="(id, state) => places.set(id, state)"
     />
   </div>
 </template>

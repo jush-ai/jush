@@ -11,6 +11,9 @@ import type { MessageListBlock } from './pending-steers'
  *
  * A message is not just sent in these cases:
  *
+ * - a message restored from disk or read while catching up. The copy can
+ *   contain whole messages. The reader can still send one while the session
+ *   opens: it shows as a pending submission first.
  * - a message read from a page of history, in its light form, wherever the page
  *   puts it, or whole, when it arrives above the rows the list held: the page
  *   before the window, which the reader asked for by scrolling up. The window
@@ -34,15 +37,17 @@ export function useFollowSentMessages(
   blocks: () => readonly MessageListBlock[],
   keyOf: (block: MessageListBlock) => string,
   latest: () => boolean,
+  live: () => boolean,
   scrollToBottom: () => void,
 ): void {
   const rows = computed(() => blocks().map((block) => ({
     key: keyOf(block),
     content: block.type !== 'history_edge',
     message: sentMessage(block) !== undefined && !('light' in block && block.light) && !undelivered(block),
+    submission: block.type === 'pending_submission',
   })))
-  watch(() => [rows.value, latest()] as const, ([now, shownLatest], [before, shownLatestBefore]) => {
-    if (!shownLatest || !shownLatestBefore) {
+  watch([rows, latest, live], ([now, shownLatest, current], [before, shownLatestBefore, wasCurrent]) => {
+    if (!shownLatest || !shownLatestBefore || before.length === 0) {
       return
     }
     const held = new Set(before.filter((row) => row.content).map((row) => row.key))
@@ -53,7 +58,7 @@ export function useFollowSentMessages(
       now.findIndex((row) => held.has(row.key)),
       now.findLastIndex((row) => heldMessages.has(row.key)),
     )
-    if (now.some((row, index) => row.message && index > below && !held.has(row.key))) {
+    if (now.some((row, index) => row.message && (row.submission || (current && wasCurrent)) && index > below && !held.has(row.key))) {
       void nextTick(scrollToBottom)
     }
   }, { flush: 'post' })

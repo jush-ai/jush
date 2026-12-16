@@ -12,7 +12,8 @@ import RequestOutputMeter from './RequestOutputMeter.vue'
 import { provideLiveCalls } from './live-calls'
 import { agentCompaction, subagentActivity, subagentTabs, type SubagentRecord } from './subagents'
 import { useCallTerminals, type TerminalRecord } from './terminals'
-import { latestBlocks, shownWindow, windowEdges, type TranscriptReveal } from './history'
+import { latestBlocks, shownWindow, transcriptEnd, windowEdges, type TranscriptReveal } from './history'
+import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
 import type { UsageLimits } from './context-usage'
 import type { CostShown } from './context-cost'
 import { loadedInstructions } from './instructions'
@@ -66,6 +67,8 @@ const props = withDefaults(
      * one, the panel reads the child's latest page when it shows it.
      */
     streamed?: boolean
+    /** Whether the child's copy is still catching up with its session. */
+    catchingUp?: (id: string) => boolean
     /** Whether the panel shows the child's output (Settings › Agent › Output speed); off, it keeps its room. */
     outputSpeed?: boolean
   }>(),
@@ -106,12 +109,22 @@ const activeId = defineModel<string | null>('activeId', { required: true })
 
 const tabs = computed(() => subagentTabs(props.agents, activeId.value))
 const active = computed(() => tabs.value.find((agent) => agent.id === activeId.value) ?? null)
+const catchingUp = computed(() => !!active.value && !!props.catchingUp?.(active.value.id))
 const commandOf = useCallTerminals(() => props.terminals)
 provideLiveCalls((toolUseId) => active.value ? commandOf(active.value.id, toolUseId) : undefined)
 // A child's transcript shows the window around the block in view, its latest
 // at first, and the pages beside it as the reader scrolls.
 const shown = computed(() => active.value ? shownWindow(active.value.history, active.value.shownAt) : null)
 const shownEdges = computed(() => active.value && shown.value ? windowEdges(active.value.history, shown.value) : null)
+// The panel outlives a tab switch. Keep the place, not a mounted list or an
+// agent the conversation no longer holds. The active tab is already the new
+// one when the old list unmounts.
+const places = new WeakMap<SubagentRecord, PersistedScrollState>()
+function savePlace(id: string, state: PersistedScrollState | undefined): void {
+  const agent = props.agents.find((each) => each.id === id)
+  if (agent && state)
+    places.set(agent, state)
+}
 /**
  * Each child's read of its latest page while it runs, or once it failed, by the
  * child's id. A child the map does not name was read, or never needed to be.
@@ -205,6 +218,7 @@ const context = computed(() => {
       />
       <AgentMessageList
         v-else
+        :key="active.id"
         class="min-h-0 flex-1"
         :conversation-id="active.id"
         :conversation="props.conversation"
@@ -220,8 +234,12 @@ const context = computed(() => {
         :queue="[]"
         :phase="active.phase === 'running' ? active.sessionPhase : 'idle'"
         :bottom-offset="16"
-        :persisted-scroll-state="undefined"
+        :latest="shownEdges?.atEnd ?? true"
+        :catching-up="catchingUp"
+        :transcript-end="shownEdges?.atEnd ? transcriptEnd(active.history) : undefined"
+        :persisted-scroll-state="places.get(active)"
         read-only
+        @save-scroll-state="savePlace"
         :reveal-block-id="reveal?.node === active.id ? reveal.blockId : null"
         @revealed="emit('revealed')"
         @read-before="emit('read', active.id)"

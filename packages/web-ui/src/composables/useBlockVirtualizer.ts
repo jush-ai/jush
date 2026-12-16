@@ -1,5 +1,5 @@
 import { keptComputed } from '../infra/keep-same'
-import { computed, nextTick, onScopeDispose, readonly, ref, shallowRef, type Ref, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, readonly, ref, type Ref, watch } from 'vue'
 import { elementScroll, measureElement as measureRow, observeElementOffset, useVirtualizer, type Range, type VirtualItem, type Virtualizer } from '@tanstack/vue-virtual'
 import { AT_END_PX, BOTTOM_THRESHOLD_PX, distanceFromBottom } from './scroll-bottom'
 import { FOLD_MS } from '../ui/fold'
@@ -25,21 +25,19 @@ const OVERSCAN = 8
 
 /**
  * The rows the list draws: those in view, and beyond each edge up to
- * `range.overscan` rows that start or end within a view's height of it. A
+ * `OVERSCAN` rows that start or end within a view's height of it. A
  * transcript of long answers then draws no screens of them beyond the
  * next, which nobody sees as the list opens, while a run of short rows,
  * many to a screen, still has its rows ready.
  */
-function drawnRows(range: Range, rows: readonly Pick<VirtualItem, 'start' | 'end'>[], view: { offset: number, height: number }): number[] {
-  if (range.count === 0)
-    return []
+function drawnRows(range: Pick<Range, 'startIndex' | 'endIndex'>, rows: readonly VirtualItem[], offset: number, height: number): VirtualItem[] {
   let first = range.startIndex
-  while (first > 0 && range.startIndex - first < range.overscan && rows[first - 1]!.end > view.offset - view.height)
+  while (first > 0 && range.startIndex - first < OVERSCAN && rows[first - 1]!.end > offset - height)
     first -= 1
   let last = range.endIndex
-  while (last < range.count - 1 && last - range.endIndex < range.overscan && rows[last + 1]!.start < view.offset + 2 * view.height)
+  while (last < rows.length - 1 && last - range.endIndex < OVERSCAN && rows[last + 1]!.start < offset + 2 * height)
     last += 1
-  return Array.from({ length: last - first + 1 }, (_, index) => first + index)
+  return Array.from({ length: last - first + 1 }, (_, index) => rows[first + index]!)
 }
 
 /** Whether a control or a <details> is open: its `aria-expanded`, or its `open`. */
@@ -50,19 +48,6 @@ function openState(element: Element): string | null {
 /** What a row's controls and <details> hold open, each by its element. */
 function disclosures(row: HTMLElement): Map<Element, string | null> {
   return new Map([...row.querySelectorAll('[aria-expanded], details')].map((element) => [element, openState(element)]))
-}
-
-/**
- * The rows that lie in the view, by first and last index; the view's first row
- * when none does.
- */
-function rowsInView(rows: readonly Pick<VirtualItem, 'start' | 'end'>[], view: { offset: number, height: number }): Pick<Range, 'startIndex' | 'endIndex'> {
-  const firstAfter = rows.findIndex((row) => row.end > view.offset)
-  const startIndex = Math.max(0, firstAfter)
-  let endIndex = startIndex
-  while (endIndex < rows.length - 1 && rows[endIndex + 1]!.start < view.offset + view.height)
-    endIndex += 1
-  return { startIndex, endIndex }
 }
 
 /** Space between transcript rows; a row placed after the list keeps it too. */
@@ -119,8 +104,6 @@ interface ViewAnchor extends ScrollAnchor {
   /** Its row's key, which a row keeps across the forms its block takes. */
   key: string
   type: string
-  /** The agent whose transcript the list showed, which a panel's list changes in place. */
-  node: string | null
 }
 
 export interface PersistedScrollState {
@@ -188,6 +171,8 @@ export interface BlockVirtualizerOptions<Block extends VirtualizedBlock> {
    * measurements. Never, by default.
    */
   behind?: () => boolean
+  /** Whether the list reaches the transcript's end, not just the end of a page. */
+  latest?: () => boolean
   /** Where the shown transcript ends (`transcriptEnd`), while the list shows its latest window. */
   end?: () => string | undefined
 }
@@ -195,7 +180,7 @@ export interface BlockVirtualizerOptions<Block extends VirtualizedBlock> {
 export function useBlockVirtualizer<Block extends VirtualizedBlock>(
   scrollContainer: Readonly<Ref<HTMLElement | undefined>>,
   blocks: Ref<Block[]>,
-  persistedState: PersistedScrollState | undefined,
+  persistedState: () => PersistedScrollState | undefined,
   options: BlockVirtualizerOptions<Block> = {},
 ) {
   const keyOf = options.keyOf ?? ((block: Block) => block.id)
@@ -204,26 +189,11 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const node = options.log?.node()
     pageLog[level](event, { ...(node ? { node } : {}), rows: blocks.value.length, ...fields }, options.log?.conversation())
   }
-  /** The rows in view, as the first and last index the list's own measurements put there. */
-  function viewRows(): { first: number, last: number } | null {
-    const el = scrollContainer.value
-    const rows = virtualizer.value.measurementsCache
-    if (!el || rows.length === 0)
-      return null
-    const { startIndex, endIndex } = rowsInView(rows, { offset: viewTop(el), height: el.clientHeight })
-    return { first: startIndex, last: endIndex }
-  }
   /** What the virtualizer moved the view by to keep the row in view, since the last line of the scroll. */
   let resizeCorrections = 0
   let resizeCorrectedPx = 0
   /** Lines written of rows the list drew and does not hold, by their count (`MISSING_LINES`). */
   let missingLines = 0
-  /**
-   * The heights the list measured when it was last shown, by row key, until it
-   * measures them again.
-   */
-  const heightCache = new Map<string, number>(persistedState?.heightCache ?? [])
-
   const scrollOffset = ref(0)
   /**
    * Where the list last scrolled itself to, by the virtualizer or here: a scroll
@@ -342,6 +312,9 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     // view is where the view is.
     const short = from + by - el.scrollTop
     if (Math.abs(short) >= 1) {
+      // A taller view can leave too little below the paragraph to keep it
+      // at the top. Don't ask for the same unreachable position again.
+      reflowAt = null
       const share = (by - short) / by
       keptRows = keptRows.map((row) => ({ ...row, by: row.by * share }))
       virtualizer.value.scrollOffset = (virtualizer.value.scrollOffset ?? 0) - short
@@ -381,45 +354,10 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     })
   }
 
-  /** The virtualizer exists: what reads it may. */
-  const created = shallowRef(false)
-  /** Where the view is and how tall, as the scroller says it now. */
-  function view(instance: Virtualizer<HTMLElement, HTMLElement>): { offset: number, height: number } {
-    const el = scrollContainer.value
-    return {
-      offset: el ? viewTop(el) : instance.scrollOffset ?? 0,
-      height: instance.scrollRect?.height ?? windowHeight.value,
-    }
-  }
-  /**
-   * The rows `drawnRows` draws for where the view is, as a key. The virtualizer
-   * works its rows out again only when its own range of rows in view, its count
-   * or its options change, never as the view moves within a row taller than it,
-   * where the rows drawn beyond the view do change. So the range extractor is
-   * made anew whenever this does. It follows the scroll offset the list reads
-   * and each change the virtualizer announces, its measurements and the view's
-   * size among them.
-   */
-  const drawn = computed((): string => {
-    void scrollOffset.value
-    if (!created.value)
-      return ''
-    const instance: Virtualizer<HTMLElement, HTMLElement> = virtualizer.value
-    const rows = instance.measurementsCache
-    const at = view(instance)
-    return drawnRows({ ...rowsInView(rows, at), overscan: OVERSCAN, count: rows.length }, rows, at).join()
-  })
-
-  /**
-   * A range extractor of its own for the rows `key` names, so the virtualizer
-   * draws them (`drawn`).
-   */
-  function extractorFor(key: string): (range: Range) => number[] {
-    return (range) => {
-      void key
-      const instance: Virtualizer<HTMLElement, HTMLElement> = virtualizer.value
-      return drawnRows(range, instance.measurementsCache, view(instance))
-    }
+  const rowKeys = keptComputed(() => blocks.value.map(keyOf))
+  // The loading row can stay first while a whole page joins below it.
+  function prefixChanged(now: readonly string[], before: readonly string[]): boolean {
+    return now[0] !== before[0] || (blocks.value[0]?.type === 'history_edge' && now[1] !== before[1])
   }
 
   // Until the scroller is measured, as tall as the window, which it never
@@ -429,10 +367,10 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
   const initialRect = { width: 0, height: windowHeight.value }
   const virtualizer = useVirtualizer<HTMLElement, HTMLElement>(
     computed(() => ({
-      count: blocks.value.length,
+      count: rowKeys.value.length,
       // An empty list has no place yet: once it has rows, it starts at
       // `placement()`, so its first render is of the rows it will show.
-      enabled: blocks.value.length > 0,
+      enabled: rowKeys.value.length > 0,
       initialOffset: placement,
       initialRect,
       getScrollElement: () => scrollContainer.value ?? null,
@@ -440,8 +378,12 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       // the rows' shift. The position is read when it is reported: the
       // virtualizer also reports, once a scroll ends, the one it read last.
       observeElementOffset: (instance, report) =>
-        observeElementOffset(instance, (offset, isScrolling) =>
-          report(scrollContainer.value ? viewTop(scrollContainer.value) : offset + rowsShift.value, isScrolling)),
+        observeElementOffset(instance, (offset, isScrolling) => {
+          report(scrollContainer.value ? viewTop(scrollContainer.value) : offset + rowsShift.value, isScrolling)
+          // Read the anchor after the virtualizer has the same offset.
+          if (isScrolling)
+            onScroll()
+        }),
       scrollToFn: (offset, options, instance) => {
         // The list scrolls itself: what it held for the reader's scroll is
         // superseded, and the rows go back to their places first, as the
@@ -468,11 +410,16 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       // A row is measured only in the document (`measureElement` below), as
       // the observer reports only rows there.
       measureElement: (element, entry, instance) => {
-        noteRowWidth(element, entry)
-        const size = measureRow(element, entry, instance)
         const index = instance.indexFromElement(element)
         const key = instance.options.getItemKey(index)
         const known = instance.itemSizeCache.get(key)
+        // A hidden list can report a line for every letter. Keep its last
+        // measurements until the rows have a width to wrap at again.
+        const width = entry?.borderBoxSize?.[0]?.inlineSize ?? element.getBoundingClientRect().width
+        if (width <= 0)
+          return known ?? estimateSize(index)
+        noteRowWidth(element, width)
+        const size = measureRow(element, entry, instance)
         if (known !== undefined && size < known)
           keepReaderControl(element)
         // The virtualizer records a measurement only when it differs from the
@@ -486,22 +433,17 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       },
       scrollPaddingStart: revealRoom,
       overscan: OVERSCAN,
-      rangeExtractor: extractorFor(drawn.value),
       gap: BLOCK_GAP,
-      getItemKey: (index: number) => {
-        const block = blocks.value[index]
-        return block ? keyOf(block) : index
-      },
+      getItemKey: (index: number) => rowKeys.value[index] ?? index,
     })),
   )
-  created.value = true
 
   /** A row's height until it is measured: as last measured, or by its kind. */
   function estimateSize(index: number): number {
     const block = blocks.value[index]
     if (!block)
       return 40
-    return heightCache.get(keyOf(block)) ?? (BLOCK_HEIGHT_ESTIMATES[block.type] ?? 40)
+    return persistedState()?.heightCache.get(keyOf(block)) ?? (BLOCK_HEIGHT_ESTIMATES[block.type] ?? 40)
   }
 
   /**
@@ -512,14 +454,38 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * much as the rows the reader sees.
    */
   function placement(): number {
-    const anchor = persistedState?.anchor
-    if (anchor && blocks.value.some((block) => block.id === anchor.blockId))
-      return anchor.scrollTop
-    return Math.max(0, virtualizer.value.getTotalSize() - windowHeight.value)
+    const size = virtualizer.value.getTotalSize()
+    const place = savedPlace()
+    if (place) {
+      const row = virtualizer.value.measurementsCache[place.index]
+      if (row)
+        return Math.max(0, row.start - place.anchor.offsetPx)
+    }
+    return Math.max(0, size - initialRect.height)
+  }
+
+  // The list can mount empty, before the draft supplies the saved place.
+  // Read it when the first rows arrive, never to move an already placed
+  // view. Pages can come and go, so the row's ID, not its index, names it.
+  function savedPlace() {
+    const saved = persistedState()
+    const anchor = saved?.anchor
+    if (!anchor || !sameEnd(saved.end, options.end?.()))
+      return null
+    const index = blocks.value.findIndex((block) => block.id === anchor.blockId)
+    return index < 0 ? null : { anchor, index }
   }
 
   const virtualItems = keptComputed(() => {
-    const items = virtualizer.value.getVirtualItems()
+    // The visible range comes from the virtualizer's binary search. What to
+    // draw beyond it changes even within a tall row. Derive that here instead
+    // of replacing the options, which invalidates every row's measurements.
+    void scrollOffset.value
+    const instance = virtualizer.value
+    const range = instance.calculateRange()
+    if (!range)
+      return []
+    const items = drawnRows(range, instance.measurementsCache, instance.scrollOffset ?? 0, instance.scrollRect?.height ?? initialRect.height)
     // A row the virtualizer draws that the list no longer holds is a defect of
     // the page, which a render then fails on: the window says what it was.
     const missing = items.find((item) => item.index >= blocks.value.length)
@@ -570,10 +536,17 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     })
   }
 
-  const shouldAutoScroll = ref(true)
+  // Reaching a temporary edge asks for the next page, not a jump over it.
+  // Once the page arrives, the reader still has to scroll to the real end.
+  const latest = options.latest ?? (() => true)
+  const shouldAutoScroll = ref(latest())
+  watch(latest, (atEnd) => {
+    if (!atEnd)
+      follow(false, 'reading_history')
+  }, { flush: 'sync' })
   /** Whether the list follows its end, as `shouldAutoScroll` says; every change is a line, with its cause. */
   function follow(following: boolean, cause: string): void {
-    if (shouldAutoScroll.value === following)
+    if ((following && !latest()) || shouldAutoScroll.value === following)
       return
     shouldAutoScroll.value = following
     if (following)
@@ -585,7 +558,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * offered the way back to it. One rule for every way of leaving the end,
    * a small scroll up as much as a row opened at the end.
    */
-  const isAtBottom = computed(() => shouldAutoScroll.value || endDistance.value < AT_END_PX)
+  const isAtBottom = computed(() => latest() && (shouldAutoScroll.value || endDistance.value < AT_END_PX))
   let isProgrammaticScroll = false
   let pendingIntent: ScrollIntent = null
   /**
@@ -722,10 +695,30 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     logList('debug', 'list.anchor_corrected', { reason: 'reader_control', delta_px: Math.round(moved) })
   }
 
+  // Place the scroller and its virtual rows together. Scrolling to an index
+  // would keep chasing it in later frames, undoing the reader's first scroll.
+  function placeView(el: HTMLElement, top: number): void {
+    pendingScrollBy = 0
+    pendingFrom = null
+    keptRows = []
+    el.scrollTop = top
+    scrolledTo = el.scrollTop
+    scrollOffset.value = viewTop(el)
+    virtualizer.value.scrollOffset = scrollOffset.value
+    endDistance.value = distanceFromBottom(el)
+  }
+
   function scrollToBottom() {
-    isProgrammaticScroll = true
-    virtualizer.value.scrollToIndex(blocks.value.length - 1, { align: 'end' })
-    isProgrammaticScroll = false
+    const el = scrollContainer.value
+    if (!el)
+      return
+    const settled = settleShift(true)
+    if (settled) {
+      void settled.then(scrollToBottom)
+      return
+    }
+    placeView(el, el.scrollHeight)
+    followedFrom = el.scrollTop
     furthestDistanceSinceDisengage = 0
   }
 
@@ -834,8 +827,17 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * so the latest line is never hidden for one.
    */
   function keepEnd() {
+    // The dock can resize between the wheel and the scroll event. Don't
+    // erase the reader's first step while the event is still on its way.
+    const el = scrollContainer.value
+    if (!el || !latest() || (pendingIntent === 'up' && leftEnd(el)))
+      return
     follow(true, 'jump_to_end')
     scrollToBottom()
+  }
+
+  function leftEnd(el: HTMLElement): boolean {
+    return Math.min(followedFrom, el.scrollHeight - el.clientHeight) - el.scrollTop >= AT_END_PX
   }
 
   /**
@@ -871,8 +873,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       // reply streams and the end already lies a line or two below the
       // view. The list's place for the view is never past the end, where a
       // bounce at the end takes the view.
-      const place = Math.min(followedFrom, el.scrollHeight - el.clientHeight)
-      if (place - el.scrollTop >= AT_END_PX && dist >= AT_END_PX)
+      if (leftEnd(el))
         follow(false, 'reader_scrolled_up')
       // Nothing else ends following: not a scroll down, and not the list's
       // own scroll that comes after an input which scrolled nothing, as a
@@ -1133,7 +1134,9 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     gliding = false
   }
   onScopeDispose(() => cancelAnimationFrame(glideFrame))
-  watch(() => virtualizer.value.getTotalSize(), followEnd, { flush: 'post' })
+  // Dropping a row at the start can exactly offset one added at the end.
+  // The anchor moved with the remaining rows, but the end still went on.
+  watch([totalSize, rowKeys], followEnd, { flush: 'post' })
 
   // Content that comes or goes moves the rows to their places over
   // `ROW_MOVE_MS`, not in one frame (`moveRows`). They move from where the
@@ -1146,11 +1149,12 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
   let seen: RowsBefore | null = null
   let unpainted = false
   // How tall the list placed each row, by key, when it last settled.
-  const placedHeights = () => new Map(virtualizer.value.getVirtualItems().map((item) => [String(item.key), item.size]))
+  const placedHeights = () => new Map(virtualItems.value.map((item) => [String(item.key), item.size]))
   let settled = new Map<string, number>()
   // Where each row's text ended in it then, for a row that grew above its end.
   let settledTails = new Map<string, RowTail>()
-  const layout = () => `${virtualizer.value.getTotalSize()}|${virtualizer.value.getVirtualItems().map((item) => `${String(item.key)}:${item.start}`).join()}`
+  const layout = [totalSize, virtualItems, rowKeys] as const
+  let contentMeasured = false
   function seeRows(): void {
     const el = scrollContainer.value
     if (reflowing) {
@@ -1172,8 +1176,19 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       unpainted = false
     }))
   }
-  watch(layout, seeRows, { flush: 'pre' })
-  watch(layout, () => {
+  watch(layout, ([, , keys], [, , before]) => {
+    // A scroll mounts rows and replaces estimates with measurements. Neither
+    // changes the transcript. A page added or dropped above the view moves
+    // the row positions and the scroller together, never the rows on screen.
+    const changed = keys !== before
+    const history = changed && before.length > 0 && keys.length > 0 && prefixChanged(keys, before)
+    if (reflowing || (!history && (changed || contentMeasured)))
+      seeRows()
+    else
+      seen = null
+    contentMeasured = false
+  }, { flush: 'pre' })
+  watch(layout, ([size, , keys], [previousSize, , previousKeys]) => {
     const el = scrollContainer.value
     if (reflowing && el) {
       scrollPending()
@@ -1189,14 +1204,19 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       if (el && seen) {
         // Kept in `seen` itself: a later update before the next paint moves
         // the rows from there too, and must not read the follow as a move.
-        const indexOf = new Map(virtualizer.value.getVirtualItems().map((item) => [String(item.key), item.index]))
+        const indexOf = new Map(virtualItems.value.map((item) => [String(item.key), item.index]))
         seen = keptStill(seen, keptRows, (key) => indexOf.get(key))
         moveRows(el, seen, placedHeights(), shouldAutoScroll.value)
       }
     }
     keptRows = []
     settled = placedHeights()
-    settledTails = scrollContainer.value ? rowTails(scrollContainer.value) : new Map()
+    settledTails = el && (shouldAutoScroll.value || seen) ? rowTails(el) : new Map()
+    // A long scroll can land in a reply that mounts in this update. Its
+    // paragraphs arrive in the mounted hook, after this watch: the empty
+    // row would put the reader many times its own height down the reply.
+    if (isRestored.value && (size !== previousSize || keys !== previousKeys || lastAnchor?.scrollTop !== scrollOffset.value))
+      void nextTick(updateAnchor)
   }, { flush: 'post' })
 
   watch(
@@ -1207,9 +1227,11 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         _delta,
         currentInstance
       ) => {
-        // Before the first measurement the virtualizer states no offset; the
-        // top of the list is where it starts, which is what its own private
-        // getter also falls back to.
+        // A new message can be taller than its estimate. Finish placing the
+        // rows that moved for it from the same starting point before paint.
+        // A first measurement on a scroll has no move to finish.
+        if (currentInstance.itemSizeCache.has(item.key) || (unpainted && seen))
+          contentMeasured = true
         if (reflowing || holdsView())
           return false
         // The row whose part a reveal placed grows below that part, as its
@@ -1342,11 +1364,8 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * row's start, with the rows' box's own place, and below the view's top.
    */
   let reflowAt: { key: string, inRow: number, offset: number } | null = null
-  function noteRowWidth(row: Element, entry: ResizeObserverEntry | undefined): void {
-    const width = entry?.borderBoxSize?.[0]?.inlineSize ?? row.getBoundingClientRect().width
+  function noteRowWidth(row: Element, width: number): void {
     const was = rowWidths.get(row)
-    if (width <= 0)
-      return
     rowWidths.set(row, width)
     if (was === undefined || Math.abs(width - was) < 0.5 || !isRestored.value || reflowing)
       return
@@ -1377,26 +1396,22 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       offset: reached && at.above > 0 ? -at.above * box.height : at.offset,
     }
   }
-  /**
-   * Places the view for the rows' new heights, before the update draws them:
-   * at the end, or where the reader's paragraph stands where it stood.
-   */
+  /** Keeps the reader's paragraph in view before the update draws the rows. */
   function placeAcrossReflow(): void {
+    // The end is placed only after layout: the rows' total omits the space
+    // for the composer. Following both ends would alternate between them.
     const el = scrollContainer.value
-    if (!el)
+    const at = reflowAt
+    if (!el || !at)
       return
     const instance = virtualizer.value
+    const index = blocks.value.findIndex((block) => keyOf(block) === at.key)
+    const start = instance.measurementsCache[index]?.start
+    if (start === undefined)
+      return
     const now = instance.scrollOffset ?? viewTop(el)
-    let target: number | null = null
-    if (keepsEnd) {
-      target = Math.max(0, instance.getTotalSize() - el.clientHeight)
-    } else if (reflowAt) {
-      const index = blocks.value.findIndex((block) => keyOf(block) === reflowAt!.key)
-      const start = instance.measurementsCache[index]?.start
-      if (start !== undefined)
-        target = start + reflowAt.inRow - reflowAt.offset
-    }
-    if (target !== null && Math.abs(target - now) >= 0.5)
+    const target = start + at.inRow - at.offset
+    if (Math.abs(target - now) >= 0.5)
       followRowsAbove(target - now)
   }
   /**
@@ -1492,7 +1507,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       return
     const st = viewTop(el)
     const containerTop = el.getBoundingClientRect().top
-    for (const item of virtualizer.value.getVirtualItems()) {
+    for (const item of virtualItems.value) {
       // The loading row at an edge is no content: a page that arrives above
       // it moves what the reader reads, and an anchor on the row would leave
       // the view at the top of the list, on the row, where the next page is
@@ -1512,7 +1527,6 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
           start: item.start,
           key: keyOf(block),
           type: block.type,
-          node: options.log?.node() ?? null,
         }
         const bottom = containerTop + el.clientHeight
         let read = anchorEl
@@ -1546,14 +1560,18 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    */
   function rowsNear(reach: number): { first: number, last: number } | null {
     const el = scrollContainer.value
-    const rows = virtualizer.value.measurementsCache
-    if (!el || rows.length === 0)
+    if (!el)
       return null
     const top = viewTop(el)
-    const bottom = top + el.clientHeight
-    const first = rows.findIndex((row) => row.end > top - reach)
-    const last = rows.findLastIndex((row) => row.start < bottom + reach)
-    return first < 0 || last < 0 ? null : { first, last }
+    const from = top - reach
+    const to = top + el.clientHeight + reach
+    const start = virtualizer.value.getVirtualItemForOffset(from)
+    const end = virtualizer.value.getVirtualItemForOffset(to)
+    if (!start || !end)
+      return null
+    const first = start.end > from ? start.index : start.index + 1
+    const last = end.start < to ? end.index : end.index - 1
+    return first <= last ? { first, last } : null
   }
 
   function onScroll() {
@@ -1634,7 +1652,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const to = Math.round(viewTop(el))
     const from = Math.round(scrolledFrom)
     lastScrollTop = viewTop(el)
-    const inView = viewRows()
+    const inView = rowsNear(0)
     if (from !== to || resizeCorrections > 0) {
       logList('debug', 'list.scrolled', {
         from_px: from,
@@ -1658,63 +1676,25 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       return
     isRestored.value = true
 
-    const changed = !sameEnd(persistedState?.end, options.end?.())
-    const anchor = changed ? null : persistedState?.anchor
-    if (!anchor) {
+    const place = savedPlace()
+    if (place) {
+      const { anchor, index } = place
+      // The first render puts the row in view. Include the space above the
+      // rows now that the box exists, before paint. Later measurements follow
+      // the same rule as while reading, not the position we just restored.
+      const row = el.querySelector<HTMLElement>(`[data-index="${index}"]`)
+      const top = row ? row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - anchor.offsetPx : placement()
+      placeView(el, top)
+      follow(false, 'saved_place')
+      logList('info', 'list.placed', { how: 'saved_place', saved: true, saved_row_held: true, row: index, scroll_top_px: Math.round(el.scrollTop) })
+    } else {
       scrollToBottom()
-      scrollOffset.value = el.scrollTop
-      lastScrollTop = el.scrollTop
-      logList('info', 'list.placed', { how: 'end', saved: persistedState !== undefined, changed, scroll_top_px: Math.round(el.scrollTop) })
-      nextTick(() => updateAnchor())
-      return
+      const saved = persistedState()
+      const changed = !sameEnd(saved?.end, options.end?.())
+      logList('info', 'list.placed', { how: 'end', saved: saved !== undefined, changed, saved_row_held: false, scroll_top_px: Math.round(el.scrollTop) })
     }
-
-    const anchorIndex = blocks.value.findIndex((b) => b.id === anchor.blockId)
-    if (anchorIndex < 0) {
-      scrollToBottom()
-      scrollOffset.value = el.scrollTop
-      lastScrollTop = el.scrollTop
-      logList('info', 'list.placed', { how: 'end', saved: true, saved_row_held: false, scroll_top_px: Math.round(el.scrollTop) })
-      nextTick(() => updateAnchor())
-      return
-    }
-
-    el.scrollTop = anchor.scrollTop
-    scrolledTo = el.scrollTop
     lastScrollTop = el.scrollTop
-    // The reader left the end: the list does not follow it, whether or not
-    // the restored position moves the scroller and says so by a scroll event.
-    endDistance.value = distanceFromBottom(el)
-    follow(false, 'saved_place')
-    logList('info', 'list.placed', { how: 'saved_place', saved: true, saved_row_held: true, row: anchorIndex, scroll_top_px: Math.round(el.scrollTop) })
-    correctUntilConverged(el, anchorIndex, anchor.offsetPx, 3)
-  }
-
-  function correctUntilConverged(
-    el: HTMLElement,
-    anchorIndex: number,
-    targetOffset: number,
-    maxPasses: number
-  ) {
-    waitForScrollStable(el, () => {
-      const anchorEl = el.querySelector(`[data-index="${anchorIndex}"]`) as HTMLElement | null
-      if (!anchorEl) {
-        updateAnchor()
-        return
-      }
-      const correction =
-        anchorEl.getBoundingClientRect().top -
-        el.getBoundingClientRect().top -
-        targetOffset
-      if (Math.abs(correction) > 1 && maxPasses > 0) {
-        logList('debug', 'list.anchor_corrected', { reason: 'restore', delta_px: Math.round(correction), passes_left: maxPasses - 1 })
-        el.scrollTop += correction
-        scrolledTo = el.scrollTop
-        correctUntilConverged(el, anchorIndex, targetOffset, maxPasses - 1)
-      } else {
-        updateAnchor()
-      }
-    })
+    nextTick(updateAnchor)
   }
 
   watch(
@@ -1731,32 +1711,30 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     { immediate: true, flush: 'post' },
   )
 
-  // Rows added above the row in view, as an earlier page arrives, or
-  // removed, as its loading row goes, move it down or up: the view moves by
-  // as much, so the reader's row stays where it is, as a chat app keeps its
-  // place when earlier messages load. A reader who follows the end follows
-  // it instead.
-  //
-  // The row in view gone from the rows, as when the window shown is
-  // replaced, leaves the view nothing to keep its place by: the reader loses
-  // their place, which the list tells at info, with what the rows were and
-  // are, since the scroll's own lines are debug and a server keeps none. A
-  // row whose block took another form under the same key is still there,
-  // and a panel's list that shows another agent shows no place of the one
-  // before. Either way the row in view is taken anew, so the list tells a
-  // loss once and keeps the next place.
+  // Move the virtual view before Vue shrinks the list. Once the browser
+  // clamps the scroller to the new end, subtracting the discarded page
+  // from that position would take the reader back by the page a second time.
+  // A row that changed form under the same key still holds the place.
   watch(
-    () => blocks.value.map((block) => block.id),
+    rowKeys,
     (ids, was) => {
+      // The virtualizer remembers a size by key even after the row is gone.
+      // Bound the measurements to the window, not the entire scroll history.
+      if (was.length > ids.length || was.some((key, index) => ids[index] !== key)) {
+        const held = new Set(ids)
+        const measured = virtualizer.value.itemSizeCache
+        for (const key of was) {
+          if (!held.has(key))
+            measured.delete(key)
+        }
+      }
       const el = scrollContainer.value
       const anchor = lastAnchor
-      if (!el || !anchor || !isRestored.value || shouldAutoScroll.value) {
+      if (!el || !anchor || !isRestored.value)
         return
-      }
-      const index = blocks.value.findIndex((block) => block.id === anchor.blockId)
+      const index = ids.indexOf(anchor.key)
       if (index < 0) {
-        const node = options.log?.node() ?? null
-        if (node === anchor.node && !blocks.value.some((block) => keyOf(block) === anchor.key)) {
+        if (!shouldAutoScroll.value) {
           const now = new Set(ids)
           const kept = was.filter((id) => now.has(id))
           logList('info', 'list.place_lost', {
@@ -1767,58 +1745,54 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
             rows_kept: kept.length,
             first_kept_before: kept.length > 0 ? was.indexOf(kept[0]!) : null,
             first_kept_now: kept.length > 0 ? ids.indexOf(kept[0]!) : null,
-            first_block_before: was[0] ?? null,
-            first_block_now: ids[0] ?? null,
-            last_block_before: was.at(-1) ?? null,
-            last_block_now: ids.at(-1) ?? null,
+            first_key_before: was[0] ?? null,
+            first_key_now: ids[0] ?? null,
+            last_key_before: was.at(-1) ?? null,
+            last_key_now: ids.at(-1) ?? null,
             scroll_top_px: Math.round(el.scrollTop),
           })
         }
         lastAnchor = null
-        updateAnchor()
         return
       }
-      if (index === anchor.anchorIndex) {
+      // A page can replace the loading row with a single shorter row.
+      // The anchor then changes height above it without changing index.
+      if (!prefixChanged(ids, was) && (index === anchor.anchorIndex || shouldAutoScroll.value))
         return
-      }
-      const moved = virtualizer.value.measurementsCache[index]?.start
-      if (moved === undefined) {
+      const instance = virtualizer.value
+      // Refresh positions with the new keys even when the count is unchanged.
+      instance.getTotalSize()
+      const moved = instance.measurementsCache[index]?.start
+      if (moved === undefined || (moved === anchor.start && index === anchor.anchorIndex))
         return
-      }
-      // The virtualizer learns the scroller's offset from its scroll event,
-      // which comes after the new rows are measured; corrected from the old
-      // offset, they would pull the view back. So its offset moves with the
-      // scroller's, in the same step. The move starts from where the scroller
-      // stands, with the follows still held for it, not from the virtualizer's
-      // offset, which lags behind a scroll whose event has not come yet: the
-      // reader's last step would be undone.
-      const target = viewTop(el) + pendingScrollBy + moved - anchor.start
-      pendingScrollBy = 0
-      pendingFrom = null
-      virtualizer.value.scrollOffset = target
-      scrollOffset.value = target
-      el.scrollTop = target - rowsShift.value
-      scrolledTo = el.scrollTop
+      seen = null
+      instance.scrollOffset = viewTop(el) + pendingScrollBy
+      followRowsAbove(moved - anchor.start)
       logList('debug', 'list.anchor_corrected', {
         reason: moved > anchor.start ? 'rows_added_above' : 'rows_removed_above',
         delta_px: Math.round(moved - anchor.start),
         row_from: anchor.anchorIndex,
         row_to: index,
       })
-      // The anchor is its row at its new place, which the next change of the
-      // blocks measures from. updateAnchor may not find the row in view drawn
-      // yet, and would keep the old place: that change would then move the
-      // view by as much again.
-      lastAnchor = { ...anchor, anchorIndex: index, start: moved, scrollTop: target }
-      updateAnchor()
+      lastAnchor = { ...anchor, anchorIndex: index, start: moved, scrollTop: scrollOffset.value }
     },
-    { flush: 'post' },
+    { flush: 'pre' },
   )
 
   function getPersistedState(): PersistedScrollState | undefined {
     const following = isRestored.value && shouldAutoScroll.value
     if (!lastAnchor && !following)
       return undefined
+    // The draft can remember rows from a different window. Carry over only
+    // the ones still held, preferring this list's measurements.
+    const previous = persistedState()?.heightCache
+    const measured = virtualizer.value.itemSizeCache
+    const heightCache = new Map<string, number>()
+    for (const key of rowKeys.value) {
+      const size = measured.get(key) ?? previous?.get(key)
+      if (size !== undefined)
+        heightCache.set(key, size)
+    }
     return {
       end: options.end?.(),
       anchor: following || !lastAnchor ? null : {
@@ -1827,12 +1801,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         offsetPx: lastAnchor.offsetPx,
         scrollTop: scrollContainer.value ? viewTop(scrollContainer.value) : lastAnchor.scrollTop
       },
-      // The virtualizer's own measurements, keyed by block id, over the
-      // heights it was given and has not measured again.
-      heightCache: new Map([
-        ...heightCache,
-        ...[...virtualizer.value.itemSizeCache].filter((entry): entry is [string, number] => typeof entry[0] === 'string'),
-      ]),
+      heightCache,
     }
   }
 
@@ -1862,7 +1831,6 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     },
     reveal,
     rowsNear,
-    onScroll,
     /** Where the view starts in the list, as `scrollOffset` says after a scroll. */
     viewTop: (): number => (scrollContainer.value ? viewTop(scrollContainer.value) : 0),
     /** How far above their places the rows and their box are drawn (iOS, while the reader scrolls). */
@@ -1880,20 +1848,4 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       return lastAnchor?.blockId
     },
   }
-}
-
-function waitForScrollStable(el: HTMLElement, callback: () => void) {
-  let prev = el.scrollTop
-  let stable = 0
-  function check() {
-    if (el.scrollTop === prev) {
-      if (++stable >= 2)
-        return callback()
-    } else {
-      stable = 0
-      prev = el.scrollTop
-    }
-    requestAnimationFrame(check)
-  }
-  requestAnimationFrame(check)
 }

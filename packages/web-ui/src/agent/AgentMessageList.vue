@@ -21,7 +21,6 @@ import AgentMessageVirtualBlock from './blocks/AgentMessageVirtualBlock.vue'
 import SessionStatus from './SessionStatus.vue'
 import ScrollArea from '../ui/ScrollArea.vue'
 import {
-  behindSession,
   sessionPaneStatus,
   type SessionFailureNotice,
   type SessionLoad,
@@ -49,7 +48,7 @@ import { transcriptPictures } from './transcript-pictures'
 import { useMediaViewer } from '../files/media-viewer'
 import { versionPlaces, type VersionChoice } from './versions'
 import type { HeldBlock } from '@jush-ai/conversation-client'
-import type { StepsNotSharedRow } from './pending-steers'
+import type { MessageListBlock, StepsNotSharedRow } from './pending-steers'
 import CommentLayer from './comments/CommentLayer.vue'
 import DrawnSelection from '../ui/DrawnSelection.vue'
 import type { CommentOn } from '@jush-ai/protocol'
@@ -259,22 +258,19 @@ provideReplySelectionTools({
 })
 
 /**
- * Share on the answer the text block `blockId` ends, which its footer's button
- * starts.
- */
-/**
- * What a row does to its block, made once for the block's id: a row given
- * the same values as before is not drawn again when the list is.
+ * What a row does to its block. Keep the handlers stable while the block
+ * stays the same, without retaining a page the reader scrolled past.
  */
 interface RowActions {
   fork: () => Promise<void>
   share: AnswerShare
   'onUpdate:open': (open: boolean) => void
 }
-const rowActions = new Map<string, RowActions>()
-function rowActionsOf(id: string): RowActions {
-  let actions = rowActions.get(id)
+const rowActions = new WeakMap<MessageListBlock, RowActions>()
+function rowActionsOf(block: MessageListBlock): RowActions {
+  let actions = rowActions.get(block)
   if (!actions) {
+    const { id } = block
     actions = {
       fork: () => forkMessage(id),
       share: { start: () => props.share!(id) },
@@ -284,7 +280,7 @@ function rowActionsOf(id: string): RowActions {
           runs.setOpen(row, open)
       },
     }
-    rowActions.set(id, actions)
+    rowActions.set(block, actions)
   }
   return actions
 }
@@ -367,13 +363,12 @@ const summaryTokens = keptComputed(() => new Map([
   ...Object.entries(props.summaries ?? {}),
   ...compactionSummaryTokens(props.blocks),
 ]))
-// A row enters once, as it first appears, under the key the list draws it
-// under. A run's row does not enter again as its first step becomes a block,
-// nor does a row that takes another's place.
-const { isEntering } = useChromeEntrance(
-  () => renderBlocks.value.map(keyOf),
-  () => props.conversationId,
-  () => props.load ?? 'ready',
+// Catching up and paging through history show existing content, not arrivals.
+const live = computed(() => props.latest && (props.load ?? 'ready') === 'ready' && !props.catchingUp)
+const isEntering = useChromeEntrance(
+  () => renderBlocks.value,
+  keyOf,
+  () => live.value ? props.conversationId : null,
 )
 
 // The tail row alone is no transcript: it waits for one; nor is a failure told
@@ -420,6 +415,7 @@ provideTranscript({
   get node() {
     return props.node ?? null
   },
+  liveStart: () => live.value ? props.blocks[0]?.id ?? null : null,
   requests: () => requests.value,
   directory: (blockId) => directories.value?.get(blockId) ?? props.cwd ?? null,
   pictures: () => pictures.value,
@@ -467,16 +463,16 @@ const {
   holdForReader,
   reveal,
   rowsNear,
-  onScroll,
   viewTop,
   rowsShift,
   getPersistedState,
   anchorId,
 } =
-  useBlockVirtualizer(scrollContainer, renderBlocks, props.persistedScrollState, {
+  useBlockVirtualizer(scrollContainer, renderBlocks, () => props.persistedScrollState, {
     keyOf,
     log: { conversation: () => logConversation.value, node: () => props.node ?? null },
-    behind: () => behindSession(props.load ?? 'ready', props.catchingUp ?? false),
+    behind: () => !live.value,
+    latest: () => props.latest,
     end: () => props.transcriptEnd,
   })
 
@@ -606,7 +602,7 @@ provideOriginRevealer((origin) => {
 
 const { height: viewportHeight } = useElementSize(scrollContainer)
 
-useFollowSentMessages(() => renderBlocks.value, rowKey, () => props.latest, scrollToBottom)
+useFollowSentMessages(() => renderBlocks.value, rowKey, () => props.latest, () => live.value, scrollToBottom)
 
 /**
  * How many screens from an edge of the window the next page is read: far
@@ -721,6 +717,7 @@ function tellShownNow(): void {
   emit('shown', shown, within)
 }
 const tellShown = useDebounceFn(tellShownNow, SHOWN_SETTLE_MS)
+onScopeDispose(tellShown.cancel)
 // The reach changes as the reader scrolls, and as blocks arrive while the view
 // stays put: steps that fold into a row already shown move nothing.
 watch([scrollOffset, () => props.blocks.length], () => {
@@ -784,9 +781,10 @@ watch(
       return
     const wasAtBottom = isAtBottom.value
     nextTick(() => {
-      scrollOffset.value = viewTop()
       if (wasAtBottom)
         keepEnd()
+      else
+        scrollOffset.value = viewTop()
     })
   },
   { flush: 'post' },
@@ -823,6 +821,7 @@ defineExpose({
   -->
   <div
     :data-transcript="conversationId"
+    :data-transcript-blocks="blocks.length"
     class="relative h-full antialiased"
     :style="{ '--transcript-clearance': `${props.bottomOffset + COMPOSER_CLEARANCE_PX}px` }"
   >
@@ -834,7 +833,6 @@ defineExpose({
       ref="scrollArea"
       class="h-full"
       :viewport-class="paneStatus ? '[overflow-anchor:none] [scroll-padding-bottom:var(--transcript-clearance)] flex flex-col' : '[overflow-anchor:none] [scroll-padding-bottom:var(--transcript-clearance)]'"
-      @scroll="onScroll"
     >
       <SessionStatus
         v-if="paneStatus"
@@ -885,9 +883,9 @@ defineExpose({
                   :is-thinking-streaming="isStreamingThinkingAt(item.index)"
                   :is-text-streaming="isStreamingTextAt(item.index)"
                   :show-assistant-footer="footerIds.has(renderBlocks[item.index]!.id)"
-                  :fork="fork ? rowActionsOf(renderBlocks[item.index]!.id).fork : undefined"
+                  :fork="fork ? rowActionsOf(renderBlocks[item.index]!).fork : undefined"
                   :fork-state="forkStates.get(renderBlocks[item.index]!.id)"
-                  :share="share ? rowActionsOf(renderBlocks[item.index]!.id).share : undefined"
+                  :share="share ? rowActionsOf(renderBlocks[item.index]!).share : undefined"
                   :hide-fork="hideFork"
                   :failure="failures?.[renderBlocks[item.index]!.id]"
                   :summary-tokens="summaryTokens.get(renderBlocks[item.index]!.id)"
@@ -895,7 +893,7 @@ defineExpose({
                   :editable="renderBlocks[item.index]!.id === editableUserId"
                   :regenerate="renderBlocks[item.index]!.id === regenerateId ? regenerate : undefined"
                   :versions="versionChoices.get(renderBlocks[item.index]!.id)"
-                  v-bind="{ 'onUpdate:open': rowActionsOf(renderBlocks[item.index]!.id)['onUpdate:open'] }"
+                  v-bind="{ 'onUpdate:open': rowActionsOf(renderBlocks[item.index]!)['onUpdate:open'] }"
                   @recall-steer="(id) => emit('recallSteer', id)"
                   @interrupt-pending-steer="(id) => emit('interruptPendingSteer', id)"
                   @retry-undelivered="(id) => emit('retryUndelivered', id)"

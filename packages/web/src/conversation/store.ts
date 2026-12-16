@@ -2286,15 +2286,15 @@ export const useConversations = defineStore('conversations', () => {
   /**
    * Whether the page holds the conversation but not yet what its session
    * says now: its opening goes on, or its session is not connected or still
-   * reads the root's transcript again. Until then neither its status nor its
-   * copy tells whether its turn ended.
+   * reads the transcript of `node`, the root by default. Until then neither
+   * its status nor its copy tells whether its turn ended.
    */
-  function catchingUp(conversation: Conversation): boolean {
+  function catchingUp(conversation: Conversation, node = conversation.id): boolean {
     const entry = cache.get(conversation.id)
     if (!entry || conversation.archived) {
       return false
     }
-    return entry.runtime ? !entry.runtime.caughtUp : !entry.settled
+    return entry.runtime ? !entry.runtime.caughtUp(node) : !entry.settled
   }
 
   /**
@@ -4574,7 +4574,7 @@ export const useConversations = defineStore('conversations', () => {
     if (conversation.delivered.length === 0) {
       return
     }
-    const current = cache.get(conversation.id)?.runtime?.caughtUp ?? false
+    const current = cache.get(conversation.id)?.runtime?.caughtUp() ?? false
     const gone = conversation.delivered.filter((sent) =>
       isWritten(conversation, sent.id) || (current && !hasAcceptedSubmission(conversation, sent.id)))
     if (gone.length === 0) {
