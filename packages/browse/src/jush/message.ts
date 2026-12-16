@@ -1,6 +1,6 @@
 // `jush.message(text, { files, wait, timeout })`: writes a message in the open conversation's
 // composer, or in a new conversation's, in place of any draft, attaches `files` from this
-// machine as the composer's file picker does, sends it with Enter, and waits for the turn it
+// machine as the composer's file picker does, sends it, and waits for the turn it
 // starts to end. It answers the conversation and how its turn ended.
 //
 // The turn has ended when the root's latest ended turn is another than before the message.
@@ -71,7 +71,13 @@ export async function messageOn(slot: Slot, page: Page, text: string, options: M
   // messages'; this one's is the newest after it.
   const pending = page.locator(`[data-block-id^="${PENDING}"]`)
   const earlier = new Set(await blockIds(pending))
-  await composer.press('Enter')
+  // Use Send when Enter starts a line. Otherwise Enter also queues a send while
+  // the model catalog loads, when the button is still disabled.
+  if (await composer.getAttribute('enterkeyhint') === 'enter') {
+    await page.getByRole('button').and(page.locator('[data-composer-send]')).click()
+  } else {
+    await composer.press('Enter')
+  }
   await conversationAddress(page)
   const id = conversationId(page)
   if (id === null) {
