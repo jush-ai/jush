@@ -77,6 +77,11 @@
     "delete": "삭제…",
     "deleteMany": "대화 {count}개 삭제…"
   },
+  "groupMenu": {
+    "sortBy": "정렬 기준",
+    "sortManual": "수동",
+    "sortRecent": "최근 활동"
+  },
   "projectMenu": {
     "newHere": "여기에 새 대화",
     "fold": "접기",

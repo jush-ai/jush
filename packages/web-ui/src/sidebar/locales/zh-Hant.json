@@ -77,6 +77,11 @@
     "delete": "刪除…",
     "deleteMany": "刪除 {count} 個對話…"
   },
+  "groupMenu": {
+    "sortBy": "排序方式",
+    "sortManual": "手動",
+    "sortRecent": "最近活動"
+  },
   "projectMenu": {
     "newHere": "在此新增對話",
     "fold": "收合",

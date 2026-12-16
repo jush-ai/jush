@@ -77,6 +77,11 @@
     "delete": "Supprimer…",
     "deleteMany": "Supprimer {count} conversations…"
   },
+  "groupMenu": {
+    "sortBy": "Trier par",
+    "sortManual": "Manuel",
+    "sortRecent": "Activité récente"
+  },
   "projectMenu": {
     "newHere": "Nouvelle conversation ici",
     "fold": "Replier",

@@ -77,6 +77,11 @@
     "delete": "削除…",
     "deleteMany": "{count} 件のチャットを削除…"
   },
+  "groupMenu": {
+    "sortBy": "並べ替え",
+    "sortManual": "手動",
+    "sortRecent": "最近のアクティビティ"
+  },
   "projectMenu": {
     "newHere": "ここで新しいチャット",
     "fold": "折りたたむ",

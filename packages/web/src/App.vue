@@ -237,6 +237,12 @@ const foldedGroups = computed({
     resources.local.foldedGroups = value
   },
 })
+const sidebarSorts = computed({
+  get: () => resources.local.sidebarSorts ?? {},
+  set: (value) => {
+    resources.local.sidebarSorts = value
+  },
+})
 // Add Device, from the device menu or elsewhere, pairs right here rather than in settings;
 // started beside a device menu, it hands that menu the device it pairs.
 const pairing = useDevicePairing(claimDevice)
@@ -523,6 +529,7 @@ useAppShortcuts(
         <AppSidebar
           v-model:collapsed-projects="folded"
           v-model:folded-groups="foldedGroups"
+          v-model:sorts="sidebarSorts"
           :account="account"
           :projects="workspaceProjects"
           :conversations="sidebarConversations"

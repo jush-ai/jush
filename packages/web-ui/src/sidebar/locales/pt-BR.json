@@ -77,6 +77,11 @@
     "delete": "Excluir…",
     "deleteMany": "Excluir {count} conversas…"
   },
+  "groupMenu": {
+    "sortBy": "Ordenar por",
+    "sortManual": "Manual",
+    "sortRecent": "Atividade recente"
+  },
   "projectMenu": {
     "newHere": "Nova conversa aqui",
     "fold": "Recolher",

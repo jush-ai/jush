@@ -77,6 +77,11 @@
     "delete": "Delete…",
     "deleteMany": "Delete {count} Conversations…"
   },
+  "groupMenu": {
+    "sortBy": "Sort By",
+    "sortManual": "Manual",
+    "sortRecent": "Recent Activity"
+  },
   "projectMenu": {
     "newHere": "New Conversation Here",
     "fold": "Fold",

@@ -2,6 +2,7 @@
 import FoldChevron from '@jush-ai/web-ui/ui/FoldChevron.vue'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import CapCentered from '@jush-ai/web-ui/ui/CapCentered.vue'
+import { vContextMenu, type ContextMenuDeclaration } from '@jush-ai/web-ui/ui/context-menu'
 import ConversationDot from './ConversationDot.vue'
 import type { DotSource } from './conversation-dot'
 
@@ -20,12 +21,14 @@ import type { DotSource } from './conversation-dot'
  *   moves nothing.
  * - The `action` slot holds the group's button at the label's end, such as New
  *   conversation, which shows on hover.
+ * - Its menu folds the group and sets how it sorts.
  */
 defineProps<{
   label: string
   folded: boolean
   /** The conversation whose dot the label carries; none while the group is open or nothing it hides is new. */
   dot: DotSource | null
+  menu?: ContextMenuDeclaration
 }>()
 
 const emit = defineEmits<{
@@ -35,6 +38,7 @@ const emit = defineEmits<{
 
 <template>
   <div
+    v-context-menu="menu"
     class="group/heading mb-1.5 flex h-6 items-center pr-0.5 text-[11px] uppercase tracking-wide text-fg-subtle phone:h-11 phone:text-[13px]"
   >
     <!-- The button starts where the rows' content does, so the label stays on the list's line. -->

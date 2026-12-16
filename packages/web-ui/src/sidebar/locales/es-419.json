@@ -77,6 +77,11 @@
     "delete": "Eliminar…",
     "deleteMany": "Eliminar {count} chats…"
   },
+  "groupMenu": {
+    "sortBy": "Ordenar por",
+    "sortManual": "Manual",
+    "sortRecent": "Actividad reciente"
+  },
   "projectMenu": {
     "newHere": "Nuevo chat aquí",
     "fold": "Contraer",

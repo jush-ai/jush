@@ -28,7 +28,7 @@ import type {
   SidebarReorder,
   SidebarUpdate
 } from './types'
-import { plainConversations, projectGroups } from './group-conversations'
+import { plainConversations, projectGroups, type SidebarSort, type SidebarSorts } from './group-conversations'
 import { useSidebarDrag } from './useSidebarDrag'
 import { reorderPeers } from './reorder'
 import { listLines, type SidebarGroup } from './list-model'
@@ -42,7 +42,7 @@ import SidebarUnreadEntry from './SidebarUnreadEntry.vue'
 import { nextOf, unreadEntry, type EntryPlace, type UnreadEntry } from './unread-entry'
 import SidebarProjectHeader from './SidebarProjectHeader.vue'
 import { projectDeviceName, projectQualifiers } from './project-devices'
-import { projectEntries, selectionEntries } from './selection-menu'
+import { groupEntries, projectEntries, selectionEntries } from './selection-menu'
 import SidebarRow from './SidebarRow.vue'
 import ConversationDeleteDialog from './ConversationDeleteDialog.vue'
 import ProjectDeleteDialog from './ProjectDeleteDialog.vue'
@@ -61,7 +61,7 @@ import type { WorkspaceView } from '../workspaces/workspaces'
  *   workspace's.
  * - Middle: plain conversations, then each project that holds one as a collapsible
  *   group of its conversations, with one selection across all of them. The Conversations and
- *   Projects groups each fold under their label.
+ *   Projects groups each fold under their label, and each sorts as its label's menu sets.
  * - Bottom: the account and settings, and, for an administrator, the
  *   server's update while one is offered or runs: green, as Chrome's Update
  *   button, opening Settings › Updates.
@@ -154,19 +154,23 @@ const phone = usePhone()
 const collapsedProjects = defineModel<string[]>('collapsedProjects', { default: () => [] })
 /** The groups folded under their label; the host keeps them per browser. */
 const foldedGroups = defineModel<SidebarGroup[]>('foldedGroups', { default: () => [] })
+/** How each group sorts; the host keeps it per browser. */
+const sorts = defineModel<SidebarSorts>('sorts', { default: () => ({}) })
+const sortOf = (group: SidebarGroup): SidebarSort => sorts.value[group] ?? 'manual'
 const renamingId = ref<string | null>(null)
 const listRef = ref<HTMLElement>()
 const scrollArea = ref<InstanceType<typeof ScrollArea>>()
 /** The element the list scrolls in. */
 const scroller = computed(() => scrollArea.value?.el)
-const plain = computed(() => plainConversations(props.conversations))
-const groups = computed(() => projectGroups(props.projects, props.conversations))
+const plain = computed(() => plainConversations(props.conversations, sortOf('conversations')))
+const groups = computed(() => projectGroups(props.projects, props.conversations, sortOf('projects')))
 /** The projects the list shows: those that hold a listed conversation. */
 const shownProjects = computed(() => groups.value.map((group) => group.project))
 const drag = useSidebarDrag(
   scroller,
   () => shownProjects.value,
   () => props.conversations,
+  () => sorts.value,
   request => emit('reorder', request),
 )
 const foldedSet = computed(() => {
@@ -238,6 +242,17 @@ function toggleGroup(group: SidebarGroup): void {
   foldedGroups.value = foldedGroups.value.includes(group)
     ? foldedGroups.value.filter((each) => each !== group)
     : [...foldedGroups.value, group]
+}
+
+function groupMenu(group: SidebarGroup): ContextMenuDeclaration {
+  return {
+    entries: () => groupEntries({ folded: foldedGroups.value.includes(group), sort: sortOf(group) }, {
+      toggleFold: () => toggleGroup(group),
+      sort: (sort) => {
+        sorts.value = { ...sorts.value, [group]: sort }
+      },
+    }),
+  }
 }
 
 // Folding is transient; reveal the source again after layout has settled on drop or cancellation.
@@ -485,7 +500,7 @@ function onListKeydown(event: KeyboardEvent): void {
     if (!entry)
       return
     event.preventDefault()
-    const peers = reorderPeers(entry, shownProjects.value, props.conversations)
+    const peers = reorderPeers(entry, shownProjects.value, props.conversations, sorts.value)
     const index = peers.indexOf(entry.id)
     if (event.key === 'ArrowUp' && index > 0) {
       emit('reorder', {
@@ -817,6 +832,7 @@ function selectProjectConversations(project: SidebarProject): void {
               :label="entry.text"
               :folded="entry.folded"
               :dot="entry.dot"
+              :menu="groupMenu(entry.group)"
               @toggle="toggleGroup(entry.group)"
             >
               <template #action>

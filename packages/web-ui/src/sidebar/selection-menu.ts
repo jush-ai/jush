@@ -1,9 +1,11 @@
 import { h } from 'vue'
-import { Archive, ArrowRight, ChevronsDownUp, ChevronsUpDown, Copy, FolderInput, ListChecks, NotebookPen, Pin, PinOff, SquarePen, TextCursorInput, Trash2 } from '@lucide/vue'
+import { Archive, ArrowDownUp, ArrowRight, ChevronsDownUp, ChevronsUpDown, Copy, FolderInput, ListChecks, NotebookPen, Pin, PinOff, SquarePen, TextCursorInput, Trash2 } from '@lucide/vue'
 import type { ContextMenuEntry, ContextMenuGroup } from '../ui/context-menu'
 import { namedKeyCap, shortcutFor } from '../ui/shortcut'
 import { t } from './locales/text'
 import SavedScopeMenu from './SavedScopeMenu.vue'
+import SidebarSortMenu from './SidebarSortMenu.vue'
+import type { SidebarSort } from './group-conversations'
 import WorkspaceMoveMenu from '../workspaces/WorkspaceMoveMenu.vue'
 import { t as workspaceText } from '../workspaces/locales/text'
 import type { WorkspaceView } from '../workspaces/workspaces'
@@ -91,6 +93,27 @@ export function selectionEntries(
   return [
     first,
     [{ icon: Trash2, label: count > 1 ? t('selection.deleteMany', { count }) : t('selection.delete'), danger: true, run: () => actions.delete(ids) }],
+  ]
+}
+
+/** A group label's commands: Conversations' or Projects'. */
+export function groupEntries(
+  state: { folded: boolean; sort: SidebarSort },
+  actions: {
+    toggleFold: () => void
+    /** A choice of Sort By's submenu, which differs from the group's sort. */
+    sort: (sort: SidebarSort) => void
+  },
+): ContextMenuGroup[] {
+  return [
+    [
+      { icon: state.folded ? ChevronsUpDown : ChevronsDownUp, label: state.folded ? t('projectMenu.unfold') : t('projectMenu.fold'), run: actions.toggleFold },
+      {
+        icon: ArrowDownUp,
+        label: t('groupMenu.sortBy'),
+        submenu: () => h(SidebarSortMenu, { sort: state.sort, onChoose: actions.sort }),
+      },
+    ],
   ]
 }
 
