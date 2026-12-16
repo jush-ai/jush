@@ -44,7 +44,7 @@ use std::rc::Rc;
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
 use jush_backend_database::conversation_index::ConversationRecord;
-use jush_backend_database::search::{HistoryQuery, IndexedConversation, SearchKind, TranscriptChange, match_line, title_ranges};
+use jush_backend_database::search::{Found, HistoryQuery, IndexedConversation, SearchKind, TranscriptChange, match_line, title_ranges};
 use jush_backend_database::tree;
 use jush_web_api_protocol::ids::WorkspaceId;
 use jush_backend_page_sync::{Part, Registration};
@@ -288,8 +288,7 @@ impl Shard {
     async fn index_everything(&self) -> Result<(), StorageError> {
         let services = self.services();
         let user = self.user();
-        let mut records = services.control.conversations(user.clone(), false).await?;
-        records.extend(services.control.conversations(user.clone(), true).await?);
+        let mut records = services.control.conversations(user.clone(), None).await?;
         records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         // The index holds each conversation under its record's spelling.
         let present: HashSet<ConversationId> =
@@ -381,6 +380,57 @@ pub async fn follow_resets(
     }
 }
 
+/// Which conversations a listing or search covers, and how they order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListScope {
+    /// Active and archived conversations, newest change first.
+    All,
+    /// Archived conversations alone, last archived first.
+    Archived,
+}
+
+impl ListScope {
+    pub(crate) async fn load(self, services: &Services, user: &UserId) -> Result<Vec<ConversationRecord>, StorageError> {
+        let archived = match self {
+            Self::All => None,
+            Self::Archived => Some(true),
+        };
+        services.control.conversations(user.clone(), archived).await
+    }
+
+    pub(crate) fn sort(self, records: &mut [ConversationRecord]) {
+        match self {
+            Self::All => records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id))),
+            Self::Archived => records.sort_by(|a, b| b.archived_at.cmp(&a.archived_at).then_with(|| a.id.cmp(&b.id))),
+        }
+    }
+}
+
+/// Runs `query` over `user`'s conversations in `scope` (and `workspace`, if
+/// given) from the search index alone, keeping at most `RESULTS_MAX` matches:
+/// title matches first, then the rest, each ordered by `scope`.
+async fn find_records(
+    services: &Services,
+    user: &UserId,
+    query: &SearchText,
+    workspace: Option<&WorkspaceId>,
+    scope: ListScope,
+) -> Result<Vec<(ConversationRecord, Found)>, StorageError> {
+    let words = query.words();
+    // The index holds each conversation under its record's spelling.
+    let mut records = scope.load(services, user).await?;
+    records.retain(|record| workspace.is_none_or(|workspace| record.workspace == *workspace));
+    scope.sort(&mut records);
+    let ranked = records.iter().map(|record| record.id.clone()).collect();
+    let mut by_id: HashMap<ConversationId, ConversationRecord> =
+        records.into_iter().map(|record| (record.id.clone(), record)).collect();
+    let found = services.search.find(user, words, ranked, RESULTS_MAX).await?;
+    Ok(found
+        .into_iter()
+        .filter_map(|found| by_id.remove(&found.conversation).map(|record| (record, found)))
+        .collect())
+}
+
 /// Answers `query` for `user` from the user's index alone: no conversation's
 /// database is opened and no device woken.
 ///
@@ -394,21 +444,10 @@ pub async fn search(
     workspace: Option<&WorkspaceId>,
 ) -> Result<Vec<SearchResult>, StorageError> {
     let words = query.words();
-    // The index holds each conversation under its record's spelling.
-    let mut records: Vec<ConversationRecord> = Vec::new();
-    for archived in [false, true] {
-        records.extend(services.control.conversations(user.clone(), archived).await?);
-    }
-    records.retain(|record| workspace.is_none_or(|workspace| record.workspace == *workspace));
-    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-    let ranked = records.iter().map(|record| record.id.clone()).collect();
-    let mut records: HashMap<ConversationId, ConversationRecord> =
-        records.into_iter().map(|record| (record.id.clone(), record)).collect();
-    let found = services.search.find(user, words.clone(), ranked, RESULTS_MAX).await?;
+    let found = find_records(services, user, query, workspace, ListScope::All).await?;
     Ok(found
         .into_iter()
-        .filter_map(|found| {
-            let record = records.remove(&found.conversation)?;
+        .map(|(record, found)| {
             let r#match = found.message.map(|message| SearchMatch {
                 block_id: message.block,
                 text: message.line,
@@ -420,16 +459,28 @@ pub async fn search(
                 Vec::new()
             };
             let archived = record.archived();
-            Some(SearchResult {
+            SearchResult {
                 conversation_id: record.id,
                 title_ranges,
                 title: record.title,
                 archived,
                 last_active_at: record.updated_at,
                 r#match,
-            })
+            }
         })
         .collect())
+}
+
+/// The records of `user`'s conversations in `scope` that match `query`, at most
+/// `RESULTS_MAX`, from the search index alone.
+pub(crate) async fn search_records(
+    services: &Services,
+    user: &UserId,
+    query: &SearchText,
+    scope: ListScope,
+) -> Result<Vec<ConversationRecord>, StorageError> {
+    let found = find_records(services, user, query, None, scope).await?;
+    Ok(found.into_iter().map(|(record, _)| record).collect())
 }
 
 /// The messages of `conversation`'s main agent, the user's and the agent's

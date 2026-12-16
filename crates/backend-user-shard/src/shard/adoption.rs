@@ -95,7 +95,7 @@ impl Shard {
                 return;
             }
         };
-        let archived = match self.services().control.conversations(self.user().clone(), true).await {
+        let archived = match self.services().control.conversations(self.user().clone(), Some(true)).await {
             Ok(archived) => archived.iter().map(|record| record.id.to_string()).collect(),
             Err(error) => {
                 tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "archived_conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's archived conversations could not be read");

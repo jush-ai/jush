@@ -43,7 +43,7 @@ impl Shard {
     ) -> Result<Vec<ConversationSummary>, StorageError> {
         let control = &self.services().control;
         let (records, mut works) = futures_util::future::try_join(
-            control.conversations(self.user().clone(), archived),
+            control.conversations(self.user().clone(), Some(archived)),
             control.works(self.user().clone(), archived),
         )
         .await?;

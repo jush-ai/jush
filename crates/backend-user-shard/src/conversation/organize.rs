@@ -7,16 +7,17 @@
 //! (`history.rs`), sending a message to another's main agent and starting a
 //! conversation reach only the user's own conversations, all of which the
 //! user sees in the sidebar, stops and archives. An archived
-//! conversation is listed nowhere and receives nothing, so an archive keeps
-//! it out of the way. Where the conversation runs decides its project, so an
-//! agent moves it into or out of one with `jush device move`
-//! (`device_commands.rs`).
+//! conversation is read-only: `list`, `history` and `cost` read it, while
+//! `send` refuses it so an archive keeps it from running again. Where the
+//! conversation runs decides its project, so an agent moves it into or out of
+//! one with `jush device move` (`device_commands.rs`).
 //!
 //! A conversation an agent starts (`new`) is the user's own, as one they
 //! started: it takes the starting conversation's place and settings, and its
 //! first message is the brief, an agent's message from the starting
 //! conversation as `send` delivers one, so its agent can answer it.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::rc::{Rc, Weak};
 
@@ -44,7 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use super::cost_report::{ConversationCost, CostArgs, cost};
 use super::history::{history_group, shell_word};
-use super::search::search;
+use super::search::{ListScope, search_records};
 use crate::schedules::message::Finished;
 use crate::shard::Shard;
 
@@ -59,7 +60,7 @@ const RENAME_SUMMARY: &str = "Rename this conversation, as its title in the user
 
 const PROJECTS_SUMMARY: &str = "List the user's projects of every workspace: id, workspace, device, directory and name.";
 
-const LIST_SUMMARY: &str = "List the user's conversations that are not archived, newest change first, twenty to a page, of every workspace: id, title, workspace, project, status as the sidebar shows it (running, compacting, resuming, awaiting_commands, interrupted, error, stopped, completed or idle) and the time of the last change. With words, only those the app's Search finds with them in the title or the messages, fifty at most, which stderr says when more match. A conversation's id goes to history --conversation to read it, and to `send` to message it; stderr names the next page.";
+const LIST_SUMMARY: &str = "List the user's conversations of every workspace, active and archived, newest change first, twenty to a page: id, title, workspace, project, status as the sidebar shows it (running, compacting, resuming, awaiting_commands, interrupted, error, stopped, completed or idle), when it was archived and the time of the last change. --archived lists only archived conversations, last archived first. With words, only those the app's Search finds with them in the title or the messages, fifty at most, which stderr says when more match. A conversation's id goes to `history --conversation` and `cost --conversation` to read it, and to `send` for an unarchived one; stderr names the next page.";
 
 const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. A busy recipient takes it into its running turn; an idle one wakes. Returns once it is accepted, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; with --wake-when-done, you wake when the work it starts there ends, with how its main agent's last turn ended and its answer.";
 
@@ -602,6 +603,8 @@ async fn projects(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result
 struct ListArgs {
     /// Words the title or the messages hold, as the app's Search finds them
     words: Option<Vec<String>>,
+    /// List only archived conversations, last archived first
+    archived: Option<bool>,
     /// The page, from 1; twenty conversations to a page
     #[schemars(range(min = 1))]
     page: Option<u64>,
@@ -620,6 +623,8 @@ struct ListedConversation {
     project: Option<String>,
     /// Where it stands, as its sidebar row shows it.
     status: ConversationStatus,
+    /// When it was archived; null while it is not.
+    archived_at: Option<Timestamp>,
     /// When it last changed.
     changed_at: Timestamp,
 }
@@ -629,59 +634,72 @@ const LISTED_PER_PAGE: usize = 20;
 
 async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let services = shard.services();
+    let only_archived = call.args.archived == Some(true);
+    let scope = if only_archived { ListScope::Archived } else { ListScope::All };
     let given = call.args.words.clone().unwrap_or_default();
     let words = given.join(" ");
     // Whether the app's Search stopped at its most: more may match.
     let mut capped = false;
     let mut records = if words.trim().is_empty() {
-        services.control.conversations(shard.user().clone(), false).await.map_err(failed)?
+        scope.load(services, shard.user()).await.map_err(failed)?
     } else {
         let query = SearchText::try_from(words).map_err(|error| refused(error))?;
-        let mut records = Vec::new();
-        let results = search(services, shard.user(), &query, None).await.map_err(failed)?;
-        capped = results.len() >= RESULTS_MAX;
-        for found in results {
-            if let Some(record) = services.control.conversation(found.conversation_id).await.map_err(failed)?
-                && !record.archived()
-            {
-                records.push(record);
-            }
-        }
+        let records = search_records(services, shard.user(), &query, scope).await.map_err(failed)?;
+        capped = records.len() >= RESULTS_MAX;
         records
     };
-    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    scope.sort(&mut records);
     let pages = records.len().div_ceil(LISTED_PER_PAGE).max(1);
     let page = usize::try_from(call.args.page.unwrap_or(1)).unwrap_or(usize::MAX);
     if page > pages {
         return Err(failed(format!("the list has {pages} pages")));
     }
     let projects = services.control.projects(shard.user().clone()).await.map_err(failed)?;
+    let mut project_names: HashMap<ProjectId, Option<String>> = projects
+        .into_iter()
+        .map(|project| (project.id, Some(project.name)))
+        .collect();
     let workspaces = services.control.workspaces(shard.user().clone()).await.map_err(failed)?;
-    let project = |selection: &Selection| match selection {
-        Selection::Project { project_id, .. } => projects
-            .iter()
-            .find(|project| project.id == *project_id)
-            .map(|project| project.name.clone()),
-        _ => None,
-    };
     let mut listed: Vec<ListedConversation> = Vec::with_capacity(LISTED_PER_PAGE);
     for record in records.iter().skip((page - 1) * LISTED_PER_PAGE).take(LISTED_PER_PAGE) {
+        let project = match &record.target {
+            Selection::Project { project_id, .. } => match project_names.get(project_id) {
+                Some(name) => name.clone(),
+                None => {
+                    // An archived conversation keeps its project after the
+                    // project is deleted from the sidebar; `project()` reads
+                    // deleted rows too.
+                    let name = services
+                        .control
+                        .project(project_id.clone())
+                        .await
+                        .map_err(failed)?
+                        .filter(|project| project.user == *shard.user())
+                        .map(|project| project.name);
+                    project_names.insert(project_id.clone(), name.clone());
+                    name
+                }
+            },
+            _ => None,
+        };
         listed.push(ListedConversation {
             id: record.id.clone(),
             title: record.title.clone(),
             workspace: workspace_name(&workspaces, &record.workspace),
-            project: project(&record.target),
+            project,
             status: shard.conversation_status(&record.id).await,
+            archived_at: record.archived_at,
             changed_at: record.updated_at,
         });
     }
     if page < pages {
+        let archived = if only_archived { " --archived" } else { "" };
         let quoted: Vec<String> = given.iter().map(|word| shell_word(word)).collect();
         let words = if quoted.is_empty() { String::new() } else { format!(" -- {}", quoted.join(" ")) };
         let command = call.invocation.path.join(" ");
         port.stderr(output::note(
             &command,
-            &format!("page {page} of {pages}; next: jush conversation list --page {}{words}", page + 1),
+            &format!("page {page} of {pages}; next: jush conversation list{archived} --page {}{words}", page + 1),
         ))
         .await?;
     }
@@ -698,7 +716,7 @@ async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u
         port.stdout(text + "\n").await?;
         return Ok(0);
     }
-    let mut table = Table::new(["id", "title", "workspace", "project", "status", "changed"]);
+    let mut table = Table::new(["id", "title", "workspace", "project", "status", "archived", "changed"]);
     for conversation in &listed {
         table.row::<Cell>([
             conversation.id.as_str().into(),
@@ -706,6 +724,7 @@ async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u
             conversation.workspace.as_str().into(),
             conversation.project.as_deref().into(),
             status_name(conversation.status).into(),
+            conversation.archived_at.into(),
             conversation.changed_at.into(),
         ]);
     }
