@@ -31,9 +31,9 @@ use crate::store::StoreError;
 use crate::store::{MirrorOutcome, WorkOutcome};
 use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
 use jush_command_declarations::NativeOperation;
-use jush_device_interface::{CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
+use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
 use jush_plugin_interface::{
-    AskedVideo, AudioAsk, AudioVoices, Feature, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
+    AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
     StoredReport, StoredValue, UserWorkspaces, DeviceName, GitTree, SourceBlock,
@@ -1085,11 +1085,11 @@ impl UserPlugins {
     }
 
     /// The toolset of the plugins the user has on: their commands, with the
-    /// product's `product` groups under `jush`. `named` is the program's
-    /// plugins a conversation has, by id; none has them all.
-    pub async fn toolset(&self, product: Vec<GroupBuilder>, named: Option<&[String]>) -> Result<PluginToolset, StoreError> {
+    /// product's `product` groups under `jush`, of the plugins a
+    /// conversation's list `commands` reaches; none reaches them all.
+    pub async fn toolset(&self, product: Vec<GroupBuilder>, commands: Option<&CommandList>) -> Result<PluginToolset, StoreError> {
         let registry = self.0.registry();
-        let enabled = Self::named(&registry, self.enabled(&registry).await?, named);
+        let enabled = Self::reached(&registry, self.enabled(&registry).await?, commands);
         let features = self.0.features(&registry).await?;
         let commands = compose(
             &registry,
@@ -1106,38 +1106,44 @@ impl UserPlugins {
     }
 
     /// The active plugin command capabilities for a conversation now: those
-    /// of the plugins the user has on, less the program's plugins `named`
-    /// leaves out ([`toolset`](Self::toolset)), narrowed to enabled features
-    /// and sorted by command path.
-    pub async fn capabilities(&self, named: Option<&[String]>) -> Result<Vec<PluginCapability>, StoreError> {
+    /// of the plugins the user has on that the conversation's list
+    /// `commands` reaches ([`toolset`](Self::toolset)), narrowed to enabled
+    /// features and to the list, and sorted by command path.
+    pub async fn capabilities(&self, commands: Option<&CommandList>) -> Result<Vec<PluginCapability>, StoreError> {
         let registry = self.0.registry();
-        let enabled = Self::named(&registry, self.enabled(&registry).await?, named);
+        let enabled = Self::reached(&registry, self.enabled(&registry).await?, commands);
         let features = self.0.features(&registry).await?;
         Ok(plugin_capabilities(
             &registry,
             |index| enabled[index],
             |index, feature| Self::feature_on(&registry, &features, index, feature),
+            commands,
         ))
     }
 
-    /// The revision of the toolset the user's plugins give now, with the
-    /// program's plugins `named` ([`toolset`](Self::toolset)).
-    pub async fn revision(&self, named: Option<&[String]>) -> Result<String, StoreError> {
+    /// The revision of the toolset the user's plugins give now, of the
+    /// plugins `commands` reaches ([`toolset`](Self::toolset)).
+    pub async fn revision(&self, commands: Option<&CommandList>) -> Result<String, StoreError> {
         let registry = self.0.registry();
-        let enabled = Self::named(&registry, self.enabled(&registry).await?, named);
+        let enabled = Self::reached(&registry, self.enabled(&registry).await?, commands);
         let features = self.0.features(&registry).await?;
         Ok(Self::revision_of(&registry, &enabled, &features))
     }
 
-    /// `enabled`, the plugins the user has on, less the program's plugins
-    /// that `named` leaves out; the release's own follow the user's
-    /// switches alone.
-    fn named(registry: &Registry, mut enabled: Vec<bool>, named: Option<&[String]>) -> Vec<bool> {
-        let Some(named) = named else {
+    /// `enabled`, the plugins the user has on, less those with commands
+    /// that `commands` names none of; a plugin of no command is not the
+    /// list's.
+    fn reached(registry: &Registry, mut enabled: Vec<bool>, commands: Option<&CommandList>) -> Vec<bool> {
+        let Some(commands) = commands else {
             return enabled;
         };
         for (on, registered) in enabled.iter_mut().zip(&registry.plugins) {
-            if registered.declaration.is_some() && !named.iter().any(|id| id == registered.id().as_str()) {
+            if !registered.commands.is_empty()
+                && !registered
+                    .commands
+                    .iter()
+                    .any(|declared| commands.names_any(&declared.tree, declared.placement == Placement::Jush))
+            {
                 *on = false;
             }
         }
@@ -1174,14 +1180,14 @@ impl UserPlugins {
 
     /// Asks the context source `plugin` for a node's new context block.
     ///
-    /// While the user has `plugin` off, or it is a program's plugin the
-    /// conversation's list `named` leaves out, emits nothing on a fresh
-    /// window and emits one retirement notice if the current window
-    /// previously received live context from this plugin.
+    /// While the user has `plugin` off, or the conversation's list
+    /// `commands` names no command of it, emits nothing on a fresh window
+    /// and emits one retirement notice if the current window previously
+    /// received live context from this plugin.
     pub async fn context(
         &self,
         plugin: &PluginId,
-        named: Option<&[String]>,
+        commands: Option<&CommandList>,
         asked: ContextAsk,
         cancel: CancellationToken,
     ) -> Result<Option<String>, PluginError> {
@@ -1189,7 +1195,7 @@ impl UserPlugins {
         let Some((index, registered)) = registry.plugin(plugin.as_str()) else {
             return Ok(None);
         };
-        let enabled = Self::named(&registry, self.enabled(&registry).await.map_err(PluginError::failed)?, named);
+        let enabled = Self::reached(&registry, self.enabled(&registry).await.map_err(PluginError::failed)?, commands);
         if !enabled[index] {
             let retired = format!(
                 "The \"{}\" plugin is now disabled; its earlier context above no longer applies.",
@@ -1222,20 +1228,20 @@ impl UserPlugins {
     }
 
     /// Whether `plugin` declares a project search and is on for a
-    /// conversation: the user has it on, and it is not a program's plugin
-    /// the conversation's list `named` leaves out.
-    pub async fn searches_projects(&self, plugin: &PluginId, named: Option<&[String]>) -> Result<bool, StoreError> {
+    /// conversation: the user has it on, and the conversation's list
+    /// `commands` names a command of it.
+    pub async fn searches_projects(&self, plugin: &PluginId, commands: Option<&CommandList>) -> Result<bool, StoreError> {
         let registry = self.0.registry();
         let Some((index, registered)) = registry.plugin(plugin.as_str()) else {
             return Ok(false);
         };
-        Ok(registered.factory.manifest().project_search && Self::named(&registry, self.enabled(&registry).await?, named)[index])
+        Ok(registered.factory.manifest().project_search && Self::reached(&registry, self.enabled(&registry).await?, commands)[index])
     }
 
     /// Whether `plugin` declares a home search, is on for a conversation as
     /// for [`searches_projects`](Self::searches_projects), and the value its
     /// manifest names turns the search on for the user.
-    pub async fn searches_homes(&self, plugin: &PluginId, named: Option<&[String]>) -> Result<bool, StoreError> {
+    pub async fn searches_homes(&self, plugin: &PluginId, commands: Option<&CommandList>) -> Result<bool, StoreError> {
         let registry = self.0.registry();
         let Some((index, registered)) = registry.plugin(plugin.as_str()) else {
             return Ok(false);
@@ -1243,7 +1249,7 @@ impl UserPlugins {
         let Some(key) = &registered.factory.manifest().home_search else {
             return Ok(false);
         };
-        if !Self::named(&registry, self.enabled(&registry).await?, named)[index] {
+        if !Self::reached(&registry, self.enabled(&registry).await?, commands)[index] {
             return Ok(false);
         }
         let switch = self

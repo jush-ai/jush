@@ -5294,6 +5294,7 @@ version = "0.1.65"
 dependencies = [
  "clap",
  "jsonschema",
+ "jush-command-protocol",
  "schemars 1.2.2",
  "serde",
  "serde_json",

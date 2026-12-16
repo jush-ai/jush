@@ -13,6 +13,7 @@ type Migration = super::Migration<()>;
 
 mod from_0_2_6247;
 mod from_0_2_6254;
+mod from_0_2_6320;
 mod from_0_2_6374;
 
 pub(super) const HISTORY: &[Shipped] = &[
@@ -23,6 +24,10 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_2_6254.sql"),
         migration: from_0_2_6254::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_2_6320.sql"),
+        migration: from_0_2_6320::MIGRATION,
     },
     Shipped {
         sql: include_str!("from_0_2_6374.sql"),

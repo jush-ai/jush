@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use jush_command_declarations::Node;
 use jush_device_interface::{
-    CommandSet, Declared, GroupBuilder, RpcError, RpcHandler, RpcInvocation, RpcPort,
+    CommandList, CommandSet, Declared, GroupBuilder, RpcError, RpcHandler, RpcInvocation, RpcPort,
 };
 use jush_plugin_interface::{JUSH_ROOT, JUSH_SUMMARY, Feature, Placement, Reply, Request};
 use jush_web_api_protocol::ids::ConversationId;
@@ -56,9 +56,7 @@ pub(crate) fn compose(
     for (index, registered) in registry.present() {
         let manifest = registered.factory.manifest();
         if !include(index) {
-            // A program's plugin a conversation leaves out is not one the
-            // user turned off: it has no commands there at all.
-            if user.is_some() && jush && registered.declaration.is_none() {
+            if user.is_some() && jush {
                 for commands in &registered.commands {
                     if commands.placement == Placement::Jush {
                         let _ = set.disable_subcommand(
@@ -133,12 +131,14 @@ pub struct PluginCapability {
     pub text: String,
 }
 
-/// The active plugin command entries narrowed by `include` and `on`, sorted by
-/// command path so the rendered `<capabilities>` block is deterministic.
+/// The active plugin command entries narrowed by `include` and `on`, and to
+/// `list` as a conversation's toolset is, sorted by command path so the
+/// rendered `<capabilities>` block is deterministic.
 pub(crate) fn capabilities(
     registry: &Registry,
     include: impl Fn(usize) -> bool,
     on: impl Fn(usize, &Feature) -> bool,
+    list: Option<&CommandList>,
 ) -> Vec<PluginCapability> {
     let mut entries = Vec::new();
     for (index, registered) in registry.present() {
@@ -150,6 +150,13 @@ pub(crate) fn capabilities(
             let Some(tree) = narrow(&commands.tree, features, |feature| on(index, feature), None)
             else {
                 continue;
+            };
+            let tree = match list {
+                Some(list) => match list.narrowed(&tree, commands.placement == Placement::Jush) {
+                    Some(tree) => tree,
+                    None => continue,
+                },
+                None => tree,
             };
             let Node::Group(group) = tree else {
                 continue;

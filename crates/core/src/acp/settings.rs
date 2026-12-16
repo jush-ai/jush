@@ -184,7 +184,7 @@ impl Core {
                 workflow: Some(workflow),
                 browser_profile: None,
                 identity: None,
-                plugins: None,
+                commands: None,
                 first_message: Some(message),
             })
             .await
