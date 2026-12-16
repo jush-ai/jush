@@ -35,9 +35,7 @@ pub async fn bytes(tab: &BrowserTab, full_page: bool, clip: Option<&str>) -> Res
     let viewport = tab.viewport();
     // Chrome's `clip.scale`, which stays 1 (see the module's documentation).
     let scale = 1.0;
-    // An explicit rectangle or the whole page may lie beyond the viewport.
-    let beyond_viewport = full_page || clip.is_some();
-    let clip = if let Some(clip) = clip {
+    let (clip, beyond_viewport) = if let Some(clip) = clip {
         let values = clip
             .split(',')
             .map(str::parse::<f64>)
@@ -58,16 +56,25 @@ pub async fn bytes(tab: &BrowserTab, full_page: bool, clip: Option<&str>) -> Res
                 "clip requires finite nonnegative coordinates and positive dimensions".into(),
             ));
         }
-        Viewport {
+        let region = Viewport {
             x: *x,
             y: *y,
             width: *width,
             height: *height,
             scale,
-        }
+        };
+        // Chrome can briefly lay the page out at 1 × 1 when capturing beyond
+        // the viewport. A visible clip needs no such resize. Both rectangles
+        // use document coordinates, even after the page scrolls.
+        let visible = tab.page().execute(GetLayoutMetricsParams {}).await?.result.css_visual_viewport;
+        let beyond = region.x < visible.page_x
+            || region.y < visible.page_y
+            || region.x + region.width > visible.page_x + visible.client_width
+            || region.y + region.height > visible.page_y + visible.client_height;
+        (region, beyond)
     } else {
         let metrics = tab.page().execute(GetLayoutMetricsParams {}).await?.result;
-        if full_page {
+        let region = if full_page {
             let size = metrics.css_content_size;
             Viewport {
                 x: size.x,
@@ -86,7 +93,8 @@ pub async fn bytes(tab: &BrowserTab, full_page: bool, clip: Option<&str>) -> Res
                 height: f64::from(viewport.height),
                 scale,
             }
-        }
+        };
+        (region, full_page)
     };
     let mut request = CaptureScreenshotParams::builder()
         .format(CaptureScreenshotFormat::Png)
