@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use jush_core_store::StorageError;
 use jush_conversation_lane_protocol::CostTotals;
 use jush_core::Core;
-use jush_core::usage::Labels;
+use jush_core::usage::EntryNames;
 use jush_core_store::usage::{PeriodKey, PeriodRow, PeriodSum};
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::{CredentialId, ProviderId, UserId};
@@ -44,8 +44,8 @@ pub async fn report(core: &Core, edges: Vec<Timestamp>, split: UsageSplit) -> Re
             named.entry(provider.clone()).or_insert(false);
         }
     }
-    let labels = Labels::of(core, &named).await;
-    Ok(named_report(rows, &labels, &HashMap::new()))
+    let names = EntryNames::of(core, &named).await;
+    Ok(named_report(rows, &names, &HashMap::new()))
 }
 
 /// Settings › Usage's report of the User split: a row per user of the
@@ -61,7 +61,7 @@ pub async fn users_report(services: &Services, edges: Vec<Timestamp>) -> Result<
         rows.extend(store.usage_period(edges.clone(), UsageSplit::User).await?);
         emails.insert(listed.user.id, listed.user.email);
     }
-    Ok(named_report(rows, &Labels::default(), &emails))
+    Ok(named_report(rows, &EntryNames::default(), &emails))
 }
 
 /// A report's row before it is named: the key the user tells it by.
@@ -79,9 +79,9 @@ enum ShownAccount {
     Shared,
 }
 
-/// The report of `rows`, named by `labels` and, for the User split, by
+/// The report of `rows`, named by `names` and, for the User split, by
 /// `emails`.
-fn named_report(rows: Vec<PeriodRow>, labels: &Labels, emails: &HashMap<UserId, EmailAddress>) -> UsageReport {
+fn named_report(rows: Vec<PeriodRow>, names: &EntryNames, emails: &HashMap<UserId, EmailAddress>) -> UsageReport {
     // The accounts of an entry the user does not see are one row.
     let mut shown: Vec<(Shown, PeriodRow)> = Vec::new();
     for row in rows {
@@ -90,7 +90,7 @@ fn named_report(rows: Vec<PeriodRow>, labels: &Labels, emails: &HashMap<UserId, 
                 provider: provider.clone(),
                 account: match account {
                     None => ShownAccount::ApiKey,
-                    Some(account) => match labels.seen(provider, account) {
+                    Some(account) => match names.seen(provider, account) {
                         Some(account) => ShownAccount::Subscription(account),
                         None => ShownAccount::Shared,
                     },
@@ -117,18 +117,18 @@ fn named_report(rows: Vec<PeriodRow>, labels: &Labels, emails: &HashMap<UserId, 
         .map(|(key, row)| UsageRow {
             key: match key {
                 Shown::Account { provider, account } => UsageKey::Account {
-                    entry: labels.entry_name(&provider),
+                    entry: names.entry_name(&provider),
                     account: match account {
                         ShownAccount::ApiKey => UsageAccount::ApiKey,
                         ShownAccount::Subscription(account) => UsageAccount::Subscription {
-                            label: labels.account_label(&provider, &account),
+                            label: names.account_label(&provider, &account),
                         },
                         ShownAccount::Shared => UsageAccount::Shared,
                     },
                     provider_id: provider,
                 },
                 Shown::Model { provider, model } => UsageKey::Model {
-                    entry: labels.entry_name(&provider),
+                    entry: names.entry_name(&provider),
                     provider_id: provider,
                     model_id: model,
                 },

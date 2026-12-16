@@ -82,6 +82,7 @@ mod file_types;
 mod ids;
 mod idle_compaction;
 mod kept;
+mod labels;
 mod log;
 #[cfg(feature = "tracing")]
 pub mod log_layer;
@@ -114,11 +115,12 @@ pub use board::{
 pub use block::{
     AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, ScheduleMark, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,
     CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, SKILLS_SOURCE, INSTRUCTIONS_SOURCE, InstructionEntry, NODE_CAPABILITIES_SOURCE, PERSISTENT_MODE_SOURCE, PINNED_DOCUMENTS_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
-    WORKING_DIRECTORY_SOURCE, PictureCopy, PictureFailure, ReplyPicture, SENDER_ID_LIMIT, is_developer_context, is_shared_prefix_source, is_user_context, sent_whole,
+    WORKING_DIRECTORY_SOURCE, PictureCopy, PictureFailure, ReplyPicture, is_developer_context, is_shared_prefix_source, is_user_context, sent_whole,
     TextBlock, ThinkingBlock, ToolCallBlock, ToolCallStatus, UserBlock, WakeupBlock, client_block,
     client_blocks, WakeupPlacement,
 };
 pub use bytes::{B64Bytes, from_json_apart, to_json_apart};
+pub use labels::{LABEL_KEY_LIMIT, LABEL_VALUE_LIMIT, LABELS_LIMIT, Labels, NO_LABELS, check_label_key, check_labels};
 pub use comment::{
     Comment, CommentContent, CommentOn, CommentPart, CommentStage, DocumentBlock, Message, MessageComment, comments_content,
     markdown_quote,

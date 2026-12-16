@@ -431,7 +431,7 @@ impl Core {
     /// `jush schedule create`, and a program's: a new schedule of
     /// `conversation` that wakes its subagent `agent`, or the main agent for
     /// none, from its defaults, with `patch` over them, which the agent's turn
-    /// `by` made, with whom and which assignment it worked for, or a program
+    /// `by` made, with the labels and the assignment of its work, or a program
     /// for none.
     ///
     /// The defaults are *New Schedule*, on, every day with one task at 09:00

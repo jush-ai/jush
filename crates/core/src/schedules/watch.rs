@@ -333,7 +333,7 @@ impl Core {
                     node: node.clone(),
                     tool_use_id: watch_call,
                     turn: None,
-                    sender_id: schedule.created_for.sender_id.clone(),
+                    labels: schedule.created_for.labels.clone(),
                     assignment_id: schedule.created_for.assignment_id.clone(),
                 },
                 commands: Some(selection),

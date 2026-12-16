@@ -31,7 +31,7 @@ use jush_provider_common::{
     AudioLimits, PromptCache, ProviderFailure, RequestLimits, RequestPurpose, testing::TokioClock,
 };
 use jush_shared_types::{
-    BlockId, EditCopies, EditKind, EditSegment, EditedFile, Entry, MediaSource, ModelWire,
+    BlockId, EditCopies, EditKind, EditSegment, EditedFile, Entry, Labels, MediaSource, ModelWire,
     PathChange, QueuedMessage, ThinkingCapability, ThinkingConfig, TokenUsage,
 };
 
@@ -2697,7 +2697,7 @@ async fn input_that_arrives_during_a_pass_waits_outside_the_summary_for_the_firs
             id: turn("t4"),
             content: text(&fourth),
             schedule: None,
-            sender_id: None,
+            labels: Labels::new(),
             assignment_id: Some(turn("t4")),
         }]
     );
@@ -4376,7 +4376,7 @@ async fn audio_recordings_weigh_by_duration_or_codec_class_and_unfixable_audio_r
         preamble: None,
         schedule: None,
         assignment_id: None,
-        sender_id: None,
+        labels: Labels::new(),
         comments: Vec::new(),
         entries: Vec::new(),
     });
@@ -4438,7 +4438,7 @@ async fn audio_recordings_weigh_by_duration_or_codec_class_and_unfixable_audio_r
             preamble: None,
             schedule: None,
             assignment_id: None,
-            sender_id: None,
+            labels: Labels::new(),
             comments: Vec::new(),
             entries: Vec::new(),
         });
@@ -5046,7 +5046,7 @@ fn audio_eviction_preserves_search_opaque_blocks_and_undeclared_tool_audio_weigh
             preamble: None,
             schedule: None,
             assignment_id: None,
-            sender_id: None,
+            labels: Labels::new(),
             comments: Vec::new(),
             entries: Vec::new(),
         })
@@ -5231,7 +5231,7 @@ fn encrypted_reasoning_tokens_weighs_responses_payloads_and_ignores_other_provid
             preamble: None,
             schedule: None,
             assignment_id: None,
-            sender_id: None,
+            labels: Labels::new(),
             comments: Vec::new(),
             entries: Vec::new(),
         })
@@ -5320,7 +5320,7 @@ fn compaction_window_bounds_kept_tail_past_oversized_responses() {
             preamble: None,
             schedule: None,
             assignment_id: None,
-            sender_id: None,
+            labels: Labels::new(),
             comments: Vec::new(),
             entries: Vec::new(),
         })

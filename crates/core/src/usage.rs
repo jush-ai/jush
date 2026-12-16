@@ -1,6 +1,6 @@
 //! What the usage ledger's rows are called.
 //!
-//! A row of the ledger names its entry and account by id; [`Labels`] gives
+//! A row of the ledger names its entry and account by id; [`EntryNames`] gives
 //! the names the user knows them by, for `jush conversation cost` and for
 //! Settings › Usage's report alike. The accounts of an entry another user
 //! configures are that user's, as Settings keeps them: no report names them
@@ -18,18 +18,18 @@ use crate::conversation::product::entries;
 
 /// What the user knows each entry and account by.
 #[derive(Default)]
-pub struct Labels {
+pub struct EntryNames {
     entries: BTreeMap<ProviderId, String>,
     accounts: BTreeMap<(ProviderId, CredentialId), String>,
     /// The entries whose accounts the user sees.
     disclosed: BTreeSet<ProviderId>,
 }
 
-impl Labels {
-    /// The labels of the entries `named` names, each with whether a call
+impl EntryNames {
+    /// The names of the entries `named` names, each with whether a call
     /// of it was answered by a subscription account.
     pub async fn of(core: &Core, named: &BTreeMap<ProviderId, bool>) -> Self {
-        let mut labels = Self::default();
+        let mut names = Self::default();
         // An entry that cannot be read leaves only its id to show.
         let entries = entries(core).await.unwrap_or_default();
         for entry in entries {
@@ -37,21 +37,21 @@ impl Labels {
                 continue;
             };
             if accounts && Vault::manages(core.user(), &entry) {
-                labels.disclosed.insert(entry.id.clone());
+                names.disclosed.insert(entry.id.clone());
                 if let Ok(listed) = vault_accounts::list(&core.services().vault, &entry, true).await {
                     for account in listed.accounts {
                         if let Ok(id) = CredentialId::try_from(account.id.as_str()) {
-                            labels.accounts.insert((entry.id.clone(), id), account.label);
+                            names.accounts.insert((entry.id.clone(), id), account.label);
                         }
                     }
                 }
             }
-            labels.entries.insert(entry.id.clone(), entry.label.clone());
+            names.entries.insert(entry.id.clone(), entry.label.clone());
         }
-        labels
+        names
     }
 
-    /// The labels of the entries and accounts `calls` name.
+    /// The names of the entries and accounts `calls` name.
     pub async fn of_calls(core: &Core, calls: &[LedgerCall]) -> Self {
         let mut named = BTreeMap::new();
         for call in calls {
