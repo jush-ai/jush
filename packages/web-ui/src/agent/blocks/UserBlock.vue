@@ -300,13 +300,18 @@ function measure(): void {
     clip.value = null
     return
   }
+  // A hidden message can wrap at every letter. Keep its fold until it has
+  // a width again, or even a short message reopens with a Show More row.
+  const { width, height: full } = body.getBoundingClientRect()
+  if (width <= 0) {
+    return
+  }
   const line = Number.parseFloat(getComputedStyle(body).lineHeight) || 0
   // A glyph box sits in its line box a little off centre, so a line crosses
   // the mark only with a quarter of it on each side.
   const slack = line / 4
   const top = box.getBoundingClientRect().top
   const limit = props.pending ? firstLineTop(body, top, line) + line * WAITING_LINES : FOLDED_PX
-  const full = body.getBoundingClientRect().height
   if (full <= (props.pending ? limit + slack : FOLD_ABOVE_PX)) {
     clip.value = null
     return

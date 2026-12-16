@@ -1232,6 +1232,11 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       void nextTick(updateAnchor)
   }, { flush: 'post' })
 
+  // The virtualizer reports several resizes against the same row positions
+  // before it lays the rows out again. Compare them all with the view in
+  // that layout. Using the offset that followRowsAbove just updated would
+  // count rows below the reader as soon as the ones above grew enough.
+  const topByLayout = new WeakMap<VirtualItem[], number>()
   watch(
     virtualizer,
     (instance) => {
@@ -1251,7 +1256,12 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         // fold opens: the reveal places the part again instead.
         if (placingPart() && item.key === revealing?.key)
           return false
-        const offset = currentInstance.scrollOffset ?? 0
+        const positions = currentInstance.measurementsCache
+        let offset = topByLayout.get(positions)
+        if (offset === undefined) {
+          offset = currentInstance.scrollOffset ?? 0
+          topByLayout.set(positions, offset)
+        }
         // Following, a row that reaches into the view grows below what the
         // reader sees of it, as streamed text does: the view glides to the
         // end instead (followEnd). What a row across the view's top grew
