@@ -1,4 +1,4 @@
-import { quoteContext } from './match-quote'
+import { QUOTE_CONTEXT, quoteContext } from './match-quote'
 
 /**
  * Where a comment stands in a reply's text block: character offsets into the
@@ -30,46 +30,43 @@ function ownText(node: Node): boolean {
   return parent !== null && parent.closest(`button, [data-no-anchor], ${PICTURE}`) === null
 }
 
-function textNodes(root: HTMLElement): Text[] {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: (node) => (ownText(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
-  })
-  const nodes: Text[] = []
+function* textNodes(root: HTMLElement): Generator<Text> {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node instanceof Text)
-      nodes.push(node)
+    if (node instanceof Text && ownText(node))
+      yield node
   }
-  return nodes
-}
-
-/** The offset in `root`'s own text of a boundary point of a range. */
-function offsetOf(root: HTMLElement, container: Node, offset: number): number {
-  const probe = document.createRange()
-  probe.selectNodeContents(root)
-  probe.setEnd(container, offset)
-  let count = 0
-  // Text nodes come in document order: those before the boundary count whole,
-  // the one it falls in up to it.
-  for (const node of textNodes(root)) {
-    if (node === container)
-      return count + offset
-    if (!probe.intersectsNode(node))
-      break
-    count += node.length
-  }
-  return count
 }
 
 /**
- * The anchor of `range` in `root`; null when it leaves the reply or holds no
- * text.
+ * The anchor of `range` and its surrounding words in `root`; null when it
+ * leaves the reply or holds no text. A reply can keep growing beyond these
+ * words while the field is open. Read only through the end of the context.
  */
-export function anchorOf(root: HTMLElement, range: Range): TextAnchor | null {
+export function anchorOf(root: HTMLElement, range: Range): (TextAnchor & { context: ReturnType<typeof quoteContext> }) | null {
   if (!root.contains(range.startContainer) || !root.contains(range.endContainer))
     return null
-  const start = offsetOf(root, range.startContainer, range.startOffset)
-  const end = offsetOf(root, range.endContainer, range.endOffset)
-  return end > start ? { start, end } : null
+  let start = 0
+  let end = 0
+  let text = ''
+  for (const node of textNodes(root)) {
+    // Each offset counts the preceding nodes whole and the part of its
+    // own node before it. A boundary beside a picture has no text of its own.
+    const side = range.comparePoint(node, 0)
+    if (side > 0) {
+      // One more character lets quoteContext see a split surrogate pair.
+      if (text.length > end + QUOTE_CONTEXT)
+        break
+    } else {
+      if (node === range.startContainer)
+        start += range.startOffset
+      else if (side < 0)
+        start += node.length
+      end += node === range.endContainer ? range.endOffset : node.length
+    }
+    text += node.data
+  }
+  return end > start ? { start, end, context: quoteContext(text, start, end) } : null
 }
 
 /**
@@ -97,7 +94,7 @@ export function rangeOf(root: HTMLElement, anchor: TextAnchor): Range | null {
 
 /** `root`'s own text, whose characters the anchors count. */
 export function ownTextOf(root: HTMLElement): string {
-  return textNodes(root).map((node) => node.data).join('')
+  return Array.from(textNodes(root), (node) => node.data).join('')
 }
 
 /**
@@ -107,11 +104,6 @@ export function ownTextOf(root: HTMLElement): string {
 export function anchorOfText(root: HTMLElement, text: string): TextAnchor | null {
   const start = ownTextOf(root).indexOf(text)
   return start < 0 ? null : { start, end: start + text.length }
-}
-
-/** The text just before and just after `anchor` in `root`'s own text, which a comment keeps. */
-export function contextOf(root: HTMLElement, anchor: TextAnchor): { prefix: string, suffix: string } {
-  return quoteContext(ownTextOf(root), anchor.start, anchor.end)
 }
 
 /**
