@@ -831,6 +831,7 @@ impl Session {
             message_id: message.clone(),
             content,
             comments: Vec::new(),
+            sender_id: None,
         };
         if matches!(self.state, Conversation::Draft(_)) {
             return self.first_prompt(request, send).await;
