@@ -8,7 +8,7 @@
 // ```text
 //   following the end   the end stays in view; no row moves down
 //   reading             the block at the view's top stays where it is,
-//                       and is there again when the reader comes back
+//                       even on return unless the transcript's end changed
 //   scrolling           the rows go the way the reader scrolls, as one:
 //                       no row or block moves against those around it
 //   opened a row        the row's top stays where it was
@@ -22,7 +22,7 @@
 // The one exception is a row the reader opened or folded, after which the
 // list follows its end or not by where that left it, a moment later: there
 // the control tells which, and the rules hold the list to it from then on.
-import { AT_END_PX, BOTTOM_THRESHOLD_PX } from '@jush-ai/web-ui/composables/scroll-bottom'
+import { AT_END_PX, BOTTOM_THRESHOLD_PX, sameEnd } from '@jush-ai/web-ui/composables/scroll-bottom'
 import { FOLD_MS } from '@jush-ai/web-ui/ui/fold'
 import type { Frame, Input, Recording } from './probe'
 
@@ -134,10 +134,9 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
     violations.push(violation)
   }
 
-  // Wheel events can queue for several frames. Judge the turn from the
-  // first frame that can show it, not from its timestamp in the queue:
-  // a turn down must not change the direction of the last step up, or
-  // delay a key that reached the page first.
+  // Events can queue for several frames. A wheel turn must not change
+  // the direction of an earlier step or scroll a list that has since left.
+  // Older recordings give only the event's timestamp.
   const when = (input: Input) => input.frame === undefined ? input.t - FRAME_MS : frames[input.frame]?.t ?? Infinity
   const inputs = [...recording.inputs].sort((a, b) => when(a) - when(b))
   let next = 0
@@ -202,18 +201,60 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
   const scroll: { from: Frame | null } = { from: null }
   let before: Frame | null = null
 
+  const position = (frame: Frame) => {
+    // The lower edge of an older page isn't the end of the transcript.
+    const more = frame.earlier || frame.rows.at(-1)?.[0] === 'history-after'
+    const end = frame.sh - frame.st - frame.ch
+    return { more, end, atEnd: !more && end < spec.atEnd }
+  }
+  // Switching away can end the gesture before the wheel or flick settles.
+  // In either case, judge it by the last view of the list it moved.
+  const afterScroll = (frame: Frame): Mode | null => {
+    const { more, end, atEnd } = position(frame)
+    if (more) {
+      return 'read'
+    }
+    if (reachedEnd) {
+      return 'follow'
+    }
+    const went = way || viewWay
+    if (!went || (followed && up < spec.atEnd)) {
+      // A tap or a small wheel turn didn't take the end out of view.
+      return null
+    }
+    return atEnd || (went > 0 && end <= spec.rejoin && far > spec.rejoin) ? 'follow' : 'read'
+  }
+
   for (const frame of frames) {
     if (frame.list !== undefined && frame.list !== shown) {
       // Another list: what comes next starts anew.
       if (shown !== null && before && mode) {
-        left.set(shown, { mode, frame: before })
+        let leaving: Mode = wasBusy ? afterScroll(before) ?? mode : mode
+        // The list accepts an explicit request for the end immediately,
+        // even if the next paint already shows another list.
+        for (let i = next; i < inputs.length && when(inputs[i]!) <= frame.t; i += 1) {
+          const input = inputs[i]!
+          if (input.list === shown && (input.kind === 'scroll-to-bottom' || input.kind === 'send')) {
+            leaving = 'follow'
+          }
+        }
+        left.set(shown, { mode: leaving, frame: before })
       }
       shown = frame.list
       before = null
       mode = null
       scroll.from = null
+      scrollUntil = -Infinity
+      momentumUntil = -Infinity
+      touching = false
+      holding = false
+      home = null
+      far = 0
+      way = 0
+      reaching = -Infinity
       lagging = 0
       roomFor = 0
+      resizedUntil = -Infinity
       actUntil = -Infinity
       settleUntil = -Infinity
       wasBusy = false
@@ -221,6 +262,15 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       wasSettling = false
     }
     if (shown === null) {
+      // Older recordings estimate the frame from the event's timestamp.
+      // Don't discard a key that may belong to the first visible frame.
+      while (next < inputs.length) {
+        const input = inputs[next]!
+        if ((input.frame === undefined ? input.t : when(input)) > frame.t) {
+          break
+        }
+        next += 1
+      }
       continue
     }
     if (frame.rows.length === 0) {
@@ -231,15 +281,9 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       }
       continue
     }
-    // A loading row at the lower edge says there is more to read. Reaching
-    // it doesn't mean the reader asked to follow the transcript's end.
-    const more = frame.rows.at(-1)?.[0] === 'history-after'
-    const end = frame.sh - frame.st - frame.ch
-    const atEnd = !more && end < spec.atEnd
+    const { more, end, atEnd } = position(frame)
     const setMode = (to: Mode) => {
-      if (to === 'read' && mode !== 'read') {
-        far = end
-      }
+      far = to === 'follow' ? 0 : Math.max(far, end)
       mode = to
       decided = frame.t
     }
@@ -258,6 +302,9 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
     let asked = false
     for (; next < inputs.length && when(inputs[next]!) <= frame.t; next += 1) {
       const input: Input = inputs[next]!
+      if (input.list !== undefined && input.list !== shown) {
+        continue
+      }
       switch (input.kind) {
         case 'wheel':
           begin(frame.t)
@@ -275,6 +322,9 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
           way = 0
           break
         case 'touchend':
+          if (!touching) {
+            break
+          }
           touching = false
           // A finger that did not move the view gives it no momentum; the
           // view of a reader who follows the end moves by itself meanwhile.
@@ -345,7 +395,11 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       grewAt = frame.t
       const was = left.get(shown)
       left.delete(shown)
-      if (was?.mode === 'read') {
+      if (was && !sameEnd(was.frame.transcriptEnd, frame.transcriptEnd)) {
+        if (!atEnd) {
+          breach('end-left', frame, end, `the transcript changed while the reader was away, but reopened ${Math.round(end)} px above the end`)
+        }
+      } else if (was?.mode === 'read') {
         // A reader who read above the end and comes back finds what they read where they left it.
         const shift = anchorShift(was.frame, frame)
         if (shift === null) {
@@ -369,24 +423,19 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       }
       if (atEnd) {
         reachedEnd = true
+        far = 0
       } else if (more || viewWay < 0) {
         reachedEnd = false
       }
+      // A single gesture can leave the end and turn back within reach.
+      if (!reachedEnd && (!followed || up >= spec.atEnd)) {
+        far = Math.max(far, end)
+      }
     }
     if (wasBusy && !busy && !asked) {
-      const went = way !== 0 ? way : viewWay
-      if (more) {
-        setMode('read')
-      } else if (reachedEnd) {
-        setMode('follow')
-      } else if (followed && up < spec.atEnd) {
-        // A reader who followed the end and took the view up by less than
-        // brings the end out of view follows it on: a tap, a held pointer,
-        // a wheel's small turn.
-      } else if (went > 0) {
-        setMode(atEnd || (end <= spec.rejoin && far > spec.rejoin) ? 'follow' : 'read')
-      } else if (went < 0) {
-        setMode(atEnd ? 'follow' : 'read')
+      const result = afterScroll(frame)
+      if (result) {
+        setMode(result)
       }
       if (mode === 'follow') {
         // The list stood still under the reader's hand, and goes to its end from where that left it.
@@ -469,7 +518,7 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
         lagging = 0
         far = Math.max(far, end)
         // A paragraph that wraps anew under the view's top keeps its share above it, not its top.
-        if (shift === null && before.rows.at(-1)?.[0] === 'history-after' && !asked) {
+        if (shift === null && position(before).more && !asked) {
           breach('place-moved', frame, 0, 'the next page displaced everything the reader was reading')
         } else if (shift !== null && Math.abs(shift) > MOVED_PX && frame.cw === before.cw) {
           breach('place-moved', frame, Math.abs(shift), `what the reader read moved ${px(shift)} with no scroll of theirs`)

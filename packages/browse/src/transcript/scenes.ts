@@ -108,6 +108,11 @@ async function switchBack(lab: Lab, from: 'memory' | 'disk' | 'earlier' | 'refre
     // The last view before navigating is the starting place on the new
     // page's clock. Only row keys, not a watch's text IDs, span pages.
     recording.frames.unshift({ ...left, t: 0, list: own, blocks: [] })
+    for (const input of recording.inputs) {
+      if (input.frame !== undefined) {
+        input.frame += 1
+      }
+    }
   }
   return recording
 }

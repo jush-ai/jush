@@ -67,11 +67,17 @@ export interface Frame {
    * the first frame and in each frame it changed in; null while it shows none.
    */
   list?: string | null
+  /** The end of the transcript, when the window includes it. */
+  transcriptEnd?: string
+  /** There is more after this page, even when no loading row is shown. */
+  earlier?: boolean
 }
 
 /** What the reader did, and when the event happened, which is before the page handled it. */
 export interface Input {
   t: number
+  /** The list that received the input, which can leave before the next paint. */
+  list?: string | null
   kind:
     /** A wheel's or a trackpad's turn over the list, `dy` down it; only its sign is relied on. */
     | 'wheel'
@@ -90,7 +96,7 @@ export interface Input {
     /** The page went to the background, or came back. */
     | 'hidden' | 'shown'
   dy?: number
-  /** Index of the first frame that can show this wheel event, after delivery. */
+  /** Index of the first frame that can show the event, after delivery. */
   frame?: number
   /** The key, `Shift+Space` for Space with Shift, which scrolls the other way. */
   key?: string
@@ -143,7 +149,7 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
   const inputs: Input[] = []
   const ids = new Map<string, number>()
   let scroller: HTMLElement | null = null
-  let acted: { element: Element, top: number, row: HTMLElement | null, rowTop: number, rowHeight: number, until: number } | null = null
+  let acted: { list: string | null, element: Element, top: number, row: HTMLElement | null, rowTop: number, rowHeight: number, until: number } | null = null
   /** The list shown in the frame read last; undefined before the first. */
   let shown: string | null | undefined
   let frame = 0
@@ -212,9 +218,14 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
     return id
   }
 
-  const note = (t: number, input: Omit<Input, 't'>) => inputs.push({ t: round1(t), ...input })
-  let touching = false
-  let held = false
+  const recipient = () => list()?.dataset['transcript'] ?? null
+  const note = (t: number, input: Omit<Input, 't'>) => {
+    inputs.push({ t: round1(t), list: recipient(), frame: frames.length, ...input })
+  }
+  // A press can start on the next list before its first paint or end after
+  // the list is gone. Both events belong to the list the reader pressed.
+  let touching: string | null = null
+  let held: string | null = null
   const act = (event: Event) => {
     const target = event.target
     if (!(target instanceof Element)) {
@@ -228,6 +239,7 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
       const top = scroller.getBoundingClientRect().top
       const scale = drawnScale(scroller)
       acted = {
+        list: recipient(),
         element: control,
         top: (control.getBoundingClientRect().top - top) / scale,
         row,
@@ -239,17 +251,17 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
     note(event.timeStamp, { kind: 'act', row: target.closest<HTMLElement>('[data-row-key]')?.dataset['rowKey'] ?? null, discloses })
   }
   const lifted = (event: Event, unheard: boolean) => {
-    if (touching && (event.type === 'touchcancel' || (event as TouchEvent).touches.length === 0)) {
-      touching = false
-      note(event.timeStamp, unheard ? { kind: 'touchend', unheard } : { kind: 'touchend' })
+    if (touching !== null && (event.type === 'touchcancel' || (event as TouchEvent).touches.length === 0)) {
+      note(event.timeStamp, { kind: 'touchend', list: touching, unheard })
+      touching = null
     }
   }
   /** The finger's lift as the element it touched hears it, after the window would have. */
   const liftedThere = (event: Event) => lifted(event, true)
   const released = (event: Event) => {
-    if (held) {
-      held = false
-      note(event.timeStamp, { kind: 'release' })
+    if (held !== null) {
+      note(event.timeStamp, { kind: 'release', list: held })
+      held = null
     }
   }
   /**
@@ -263,36 +275,37 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
       return
     }
     const when = event.timeStamp
+    const sent = { list: recipient(), frame: frames.length }
     setTimeout(() => {
       if (!composer.isConnected || (composer.textContent ?? '').trim() === '') {
-        note(when, { kind: 'send' })
+        note(when, { kind: 'send', ...sent })
       }
     })
   }
   const listeners: [target: EventTarget, type: string, listener: (event: Event) => void][] = [
     [document, 'wheel', (event) => {
       if (inList(event.target)) {
-        note(event.timeStamp, { kind: 'wheel', dy: (event as WheelEvent).deltaY, frame: frames.length })
+        note(event.timeStamp, { kind: 'wheel', dy: (event as WheelEvent).deltaY })
       }
     }],
     [document, 'touchstart', (event) => {
       if (inList(event.target)) {
-        touching = true
+        touching = recipient()
         note(event.timeStamp, { kind: 'touchstart' })
         event.target?.addEventListener('touchend', liftedThere, { once: true })
         event.target?.addEventListener('touchcancel', liftedThere, { once: true })
       }
     }],
     [document, 'touchmove', (event) => {
-      if (touching) {
-        note(event.timeStamp, { kind: 'touchmove' })
+      if (touching !== null) {
+        note(event.timeStamp, { kind: 'touchmove', list: touching })
       }
     }],
     [window, 'touchend', (event) => lifted(event, false)],
     [window, 'touchcancel', (event) => lifted(event, false)],
     [document, 'pointerdown', (event) => {
       if ((event as PointerEvent).pointerType !== 'touch' && inList(event.target)) {
-        held = true
+        held = recipient()
         note(event.timeStamp, { kind: 'hold' })
       }
     }],
@@ -342,6 +355,9 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
     const view = rect?.width && rect.height ? rect : null
     const id = root && view ? root.dataset['transcript'] ?? '' : null
     const changed = id !== shown ? { list: id } : {}
+    if (acted && acted.list !== id) {
+      acted = null
+    }
     shown = id
     if (!root || !scroller || !view) {
       frames.push({ t, st: 0, sh: 0, ch: 0, cw: 0, boxTop: 0, boxBottom: 0, scrollToBottom: false, rows: [], blocks: [], ...changed })
@@ -387,6 +403,8 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
     const dock = surface()
     const reading: Frame = {
       t,
+      transcriptEnd: root.dataset['transcriptEnd'],
+      earlier: root.hasAttribute('data-transcript-earlier'),
       st: round1(scroller.scrollTop),
       sh: scroller.scrollHeight,
       ch: scroller.clientHeight,

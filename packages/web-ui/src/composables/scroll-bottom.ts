@@ -13,3 +13,12 @@ export const AT_END_PX = 16
 export function distanceFromBottom(el: HTMLElement): number {
   return el.scrollHeight - el.scrollTop - el.clientHeight
 }
+
+/**
+ * Whether the transcript ends where it did when the reader left. Unknown on
+ * either side, as for a window of older history, counts as the same, since
+ * nothing says the end moved.
+ */
+export function sameEnd(saved: string | undefined, now: string | undefined): boolean {
+  return saved === undefined || now === undefined || saved === now
+}

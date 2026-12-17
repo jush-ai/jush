@@ -1,7 +1,7 @@
 import { keptComputed } from '../infra/keep-same'
 import { computed, nextTick, onScopeDispose, readonly, ref, type Ref, watch } from 'vue'
 import { elementScroll, measureElement as measureRow, observeElementOffset, useVirtualizer, type Range, type VirtualItem, type Virtualizer } from '@tanstack/vue-virtual'
-import { AT_END_PX, BOTTOM_THRESHOLD_PX, distanceFromBottom } from './scroll-bottom'
+import { AT_END_PX, BOTTOM_THRESHOLD_PX, distanceFromBottom, sameEnd } from './scroll-bottom'
 import { FOLD_MS } from '../ui/fold'
 import { pageLog } from '../infra/log'
 import { deviceSystem } from '../auth/device-unlock'
@@ -131,15 +131,6 @@ export interface PersistedScrollState {
    */
   end?: string
   heightCache: Map<string, number>
-}
-
-/**
- * Whether the transcript ends where it did when the reader left. Unknown on
- * either side, as for a window of older history, counts as the same, since
- * nothing says the end moved.
- */
-export function sameEnd(saved: string | undefined, now: string | undefined): boolean {
-  return saved === undefined || now === undefined || saved === now
 }
 
 /**

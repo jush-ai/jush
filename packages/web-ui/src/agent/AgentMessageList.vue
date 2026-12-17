@@ -7,7 +7,7 @@ import type { ProviderFailureFacts } from '@jush-ai/protocol'
 import { computed, nextTick, onBeforeUnmount, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useDebounceFn, useResizeObserver } from '@vueuse/core'
 import type { QueuedMessage, SessionPhase } from '@jush-ai/protocol'
-import { sameEnd, useBlockVirtualizer, type PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
+import { useBlockVirtualizer, type PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
 import { compactionSummaryTokens } from './visible-blocks'
 import { isTextBlockStreaming, isThinkingBlockStreaming } from './block-streaming'
 import { rowKey } from './row-key'
@@ -34,7 +34,7 @@ import { useFollowSentMessages } from './useFollowSentMessages'
 import { provideCommandRevealer, useCommandRevealer } from './command-reports'
 import { provideOriginRevealer, useOriginRevealer } from './agent-receipts'
 import { storedShellView } from './block-helpers'
-import { distanceFromBottom } from '../composables/scroll-bottom'
+import { distanceFromBottom, sameEnd } from '../composables/scroll-bottom'
 import { highlightFound } from '../ui/found-highlight'
 import { provideTranscript } from './edit-selection'
 import { useOpenRuns } from './open-runs'
@@ -55,6 +55,9 @@ import type { CommentOn } from '@jush-ai/protocol'
 import { replyOf, type ReplyCommenting, type ShownComment } from './comments/comments'
 import type { ReplyAsking } from './comments/asks'
 import { provideReplySelectionTools } from './reply-selection'
+
+// Only the ruler needs a DOM update for every piece of a streaming reply.
+const development = import.meta.env.DEV
 
 const props = withDefaults(defineProps<{
   conversationId: string
@@ -856,6 +859,8 @@ defineExpose({
   <div
     :data-transcript="conversationId"
     :data-transcript-blocks="blocks.length"
+    :data-transcript-end="development ? transcriptEnd : undefined"
+    :data-transcript-earlier="development && !atEnd ? '' : undefined"
     class="relative h-full antialiased"
     :style="{ '--transcript-clearance': `${props.bottomOffset + COMPOSER_CLEARANCE_PX}px` }"
   >

@@ -361,8 +361,9 @@ console.log(jush.transcript.judge(await seen.stop()))
 
 **What a watch reads.** `jush.transcript.watch()` reads the transcript the
 page shows, by the hooks its components carry (`data-transcript`,
-`data-row-key`, `data-session-surface`, `data-scroll-to-bottom`,
-`data-composer-send`), and nothing of the list's own state. So the same watch
+`data-transcript-end`, `data-transcript-earlier`, `data-row-key`,
+`data-session-surface`, `data-scroll-to-bottom`, `data-composer-send`),
+and nothing of the list's own scroll state. So the same watch
 and the same rules judge any list that carries the hooks, however it is
 built. In each frame it reads the following:
 
@@ -371,7 +372,8 @@ built. In each frame it reads the following:
   named the same from frame to frame
 - The scroller's position and size
 - Whether the Scroll to Bottom control is shown
-- Which conversation's list it is
+- Which conversation's list it is and, in a development build, where its
+  transcript ends if the page includes the end
 
 A frame is read as it is painted, by the last script the frame runs: after
 the page's own animation-frame callbacks and resize observers, where the list
@@ -384,10 +386,11 @@ wheel's turn, a touch, a held pointer, a key that scrolls, a row opened or
 folded, a message sent, the Scroll to Bottom control, and the page going to
 the background.
 
-A wheel event can wait in the browser's queue. The watch records which frame
-can first show the turn, so reversing the wheel doesn't change the direction
-expected of a frame the watch already read. It checks the Scroll to Bottom
-control only for a list with its own dock, not for a subagent's list.
+An event can wait in the browser's queue. The watch records which list
+received it and which frame can first show it, so reversing the wheel doesn't
+change the direction expected of a frame the watch already read. It checks
+for the Scroll to Bottom control only on a list with its own dock, not on a
+subagent's list.
 
 A minimized or collapsed window can keep a list on the page without showing
 any of it. The watch records no list until it has a visible area. When the
@@ -408,7 +411,8 @@ whether the list follows its end is one of the things judged.
 | --- | --- | --- |
 | Follows the end | The end is in view, or the list glides to it and reaches it once it stops growing | `end-left` |
 | Follows the end | No row in view moves down, unless the view got taller or the dock shorter by as much | `moved-down` |
-| Reads above the end | The block at the view's top stands where it stood, and stands there again when the reader comes back to the conversation | `place-moved` |
+| Reads above the end | The block at the view's top stays in place, even on return unless the end changed | `place-moved` |
+| Returns to a conversation whose end changed | The first frame shows the new end | `end-left` |
 | Scrolls | The rows go the way the scroll goes | `pulled-back` |
 | Scrolls | The rows and their text move as one: a row moves with the row above it, which takes it along by as much as it grew or shrank, and a block of text moves inside its row by no more than the row grew or shrank | `moved-apart` |
 | Opened a row | The row's top stands where it stood | `control-moved` |
@@ -422,6 +426,16 @@ to it, send a message or use the Scroll to Bottom control. A tap, a click on
 text or a wheel's smallest turn leaves a reader who follows the end following
 it. The distances are the product's own
 (`packages/web-ui/src/composables/scroll-bottom.ts`).
+
+Switching lists ends a scroll at the last frame of the list it moved. A
+wheel turn or flick doesn't carry over to the next list. Sending a message
+or clicking Scroll to Bottom still asks for the end of the original list,
+even if the next frame shows another list.
+
+On return, the watch compares the end in the last frame with the end in the
+first frame back. If either is unknown, it checks that what the reader was
+reading is still in place. The bottom of a page of older history isn't the
+end of the transcript, even if the next page failed to load.
 
 The rules have the following limits:
 

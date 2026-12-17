@@ -1,6 +1,7 @@
 import { computed, shallowRef, watch } from 'vue'
 import { EMPTY_TRANSCRIPT, windowOf } from '@jush-ai/conversation-client'
-import { sameEnd, type PersistedScrollState } from '../composables/useBlockVirtualizer'
+import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
+import { sameEnd } from '../composables/scroll-bottom'
 import { keptComputed } from '../infra/keep-same'
 import { shownWindow, transcriptEnd, windowEdges, type TranscriptReveal } from './history'
 import type { ConversationState } from './types'
