@@ -26,6 +26,7 @@ import type { ReplyCommenting } from './comments/comments'
 import type { ReplyAsking } from './comments/asks'
 import SideQuestionWindow from './comments/SideQuestionWindow.vue'
 import SessionSurface from '@jush-ai/web-ui/agent/SessionSurface.vue'
+import SessionStatus from './SessionStatus.vue'
 import SessionDock from '@jush-ai/web-ui/agent/SessionDock.vue'
 import SessionDockChip from '@jush-ai/web-ui/agent/SessionDockChip.vue'
 import PinnedDocuments, { type PinnedDocumentView } from '@jush-ai/web-ui/agent/PinnedDocuments.vue'
@@ -92,8 +93,8 @@ import { ICON_PX, useIconPx } from '@jush-ai/web-ui/ui/icon-metrics'
 import { provideLabelRoom } from '../ui/label-room'
 import { continueWithOffer, endsWithErrorRecord, openProvidersOffer, sessionFailureNotice, sessionShown, behindSession, CATCH_UP_WAIT_MS, transcriptShown, turnRecovery } from './session-status'
 import { getVisibleBlocks, isCompactionDivider } from './visible-blocks'
-import { latestWindow } from '@jush-ai/conversation-client'
-import { latestBlocks, shownWindow, transcriptEnd, windowEdges, type TranscriptReveal } from './history'
+import { latestBlocks, transcriptEnd, type TranscriptReveal } from './history'
+import { useTranscriptWindow, type PageReader } from './useTranscriptWindow'
 import { provideBlockReader, type BlockReader } from './whole-blocks'
 import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
 import { useHeldFor } from '../composables/useHeldFor'
@@ -216,6 +217,7 @@ const props = withDefaults(defineProps<{
    * light.
    */
   readBlock?: BlockReader
+  readAround?: PageReader
   /**
    * Reads the latest page of a subagent's transcript that the session does not
    * send (`subagentsStreamed`), for its work. The window shows it loading
@@ -228,6 +230,8 @@ const props = withDefaults(defineProps<{
    * none itself.
    */
   subagentsStreamed?: boolean
+  /** Whether the child's copy is still catching up with its session. */
+  subagentCatchingUp?: (id: string) => boolean
   /**
    * The usage limits of the account a provider entry runs on, which a child's
    * context card in the Agents window shows. Absent, it shows none.
@@ -373,11 +377,11 @@ const emit = defineEmits<{
   regenerate: [request: MessageEditRequest]
   /** Show the `to`th version at the place of the block `blockId`. */
   switchVersion: [blockId: string, to: number]
-  saveScroll: [id: string, state: PersistedScrollState | null]
+  saveScroll: [id: string, state: PersistedScrollState]
   answerCredentialRequest: [id: string, answer: CredentialRequestAnswer]
   turnOnNotifications: []
   dismissNotificationsCard: []
-  /** The block `reveal` names is in view. */
+  /** The block `reveal` names is in view or could not be read. */
   revealed: []
   /**
    * Bring this block into view and mark it, as a receipt's name asks. The host
@@ -456,8 +460,15 @@ provideCommandRevealer((commandId) => {
   })
 })
 const terminals = useDockTerminals(() => props.conversation, () => props.endedTerminals ?? [])
-/** The window of the transcript the list shows, and where it stands. */
-const shown = computed(() => shownWindow(props.conversation.history, props.conversation.shownAt))
+const { shown, shownEdges, openingPage, reveal: rootReveal } = useTranscriptWindow(props, {
+  agent: () => props.conversation,
+  node: () => null,
+  ready: () => transcriptShown(props.conversation.load),
+  scroll: () => props.conversation.scroll,
+  show: (block) => emit('shown', null, block, 0),
+  revealed: () => emit('revealed'),
+})
+const shownLatest = computed(() => shownEdges.value.atEnd)
 
 /**
  * The side question whose whole conversation the subagent window shows; ↗ on
@@ -473,8 +484,7 @@ const shownAsking = computed<ReplyAsking | undefined>(() => props.asking && {
 })
 /** What the root does now, as the conversation holds it. */
 const activity = keptComputed(() => rootActivity(props.conversation))
-const shownEdges = keptComputed(() => windowEdges(props.conversation.history, shown.value))
-const shownLatest = computed(() => shown.value === latestWindow(props.conversation.history) || shownEdges.value.atEnd)
+
 /**
  * The blocks at the transcript's end, which a turn, its recovery and the
  * message offered to edit read, as plain data.
@@ -741,11 +751,13 @@ provideEditLastMessage(() => {
   return id === null || props.conversation.phase !== 'idle' ? undefined : () => editUser(id)
 })
 const list = ref<{
+  savePlace: () => void
   isAtBottom: boolean
   scrollToBottom: () => void
   revealComment: (comment: { id: string; blockId: string; block?: { tag: string; id: string } }) => boolean
   waiting: readonly WaitingSend[]
 }>()
+defineExpose({ savePlace: () => list.value?.savePlace() })
 // Return in an empty composer sends the next waiting message, as its Send does.
 provideSendNextWaiting(() => {
   const next = nextWaitingSend(list.value?.waiting ?? [])
@@ -819,12 +831,21 @@ provideCommentRevealer((comment) => {
   }
   void revealOnDocument(comment)
 })
-/**
- * The button's way to the end: to the latest window when another is shown, then
- * to its end.
- */
+// Only the latest window shows a message on its way. From an earlier
+// page the list cannot see the send to follow it, so go there first.
+watch([() => props.conversation.id, () => props.pendingSubmissions], ([id, now], [was, before]) => {
+  if (id !== was || (shownLatest.value && !openingPage.value))
+    return
+  if (now?.some((send) => send.error === null && !send.delivered && !before?.some((old) => old.id === send.id)))
+    scrollToBottom()
+})
+
+/** Goes to the latest window when another is shown, then to its end. */
 function scrollToBottom(): void {
-  if (!shownLatest.value) {
+  if (props.reveal?.node === null)
+    emit('revealed')
+  if (!shownLatest.value || openingPage.value) {
+    openingPage.value = null
     emit('showLatest')
     void nextTick(() => list.value?.scrollToBottom())
     return
@@ -848,7 +869,7 @@ const windowListOpen = ref(false)
 const agentsWindow = useAgentsWindow(() => shownAgents.value, {
   stop: (id) => emit('abortSubagent', id),
   stopAll: () => emit('abortSubagents'),
-})
+}, () => props.conversation, () => props.conversation.load === 'ready' && !props.catchingUp)
 /** The child the Agents window shows; none shows it empty. */
 const activeSubagentId = agentsWindow.activeId
 const commandWindows = useCommandWindows(() => terminals.value, (id) => emit('abortTerminal', id), () => props.work?.devices ?? [])
@@ -859,7 +880,6 @@ provideMessageBoard(() => ({
 }))
 // Another conversation's windows show their own tabs.
 watch(() => props.conversation.id, () => {
-  activeSubagentId.value = null
   commandWindows.active.value = { command: null, service: null }
   fullAsk.value = null
 })
@@ -977,15 +997,15 @@ watch(
   (id) => emit('showSubagent', id),
   { immediate: true },
 )
-// A block in a subagent's transcript shows in the Agents window, on that subagent's
-// tab.
+// A link can change conversations. Show its tab on the destination's
+// stage, not on the one the windows still hold before the render.
 watch(
-  () => props.reveal?.node,
-  (node) => {
-    if (node) {
+  [() => props.reveal?.node, windowsArea, stage],
+  ([node, area]) => {
+    if (node && area)
       showAgent(node)
-    }
   },
+  { flush: 'post' },
 )
 </script>
 
@@ -1178,12 +1198,15 @@ watch(
       >
         <SessionSurface ref="surface">
           <div class="flex h-full min-h-0 flex-col">
+            <SessionStatus v-if="openingPage" kind="loading" />
             <AgentMessageList
+              v-else
               ref="list"
               class="min-h-0 flex-1"
               :key="conversation.id"
               :conversation-id="conversation.id"
               :blocks="shown.blocks"
+              :window-start="shown.start"
               :at-start="shownEdges.atStart"
               :at-end="shownEdges.atEnd"
               :latest="shownLatest"
@@ -1214,9 +1237,9 @@ watch(
               :bottom-offset="surface?.dockHeight ?? 0"
               :persisted-scroll-state="conversation.scroll ?? undefined"
               :transcript-end="shownLatest ? transcriptEnd(conversation.history) : undefined"
-              :reveal-block-id="reveal?.node === null ? reveal.blockId : null"
+              :reveal-block-id="rootReveal?.blockId ?? null"
               @revealed="emit('revealed')"
-              @save-scroll-state="(id, state) => emit('saveScroll', id, state ?? null)"
+              @save-scroll-state="(id, state) => emit('saveScroll', id, state)"
               @recall-queued="(id) => emit('recallQueued', id)"
               @send-queued="(id) => emit('sendQueued', id)"
               @recall-steer="(id) => emit('recallSteer', id)"
@@ -1296,13 +1319,17 @@ watch(
         <template #own="{ id }">
           <SubagentPanel
             v-if="id === 'agents'"
+            :key="conversation.id"
             v-model:active-id="activeSubagentId"
-            :conversation="conversation.id"
+            :conversation="conversation"
+            :on-screen="agentsOpen"
             :agents="shownAgents"
             :terminals="conversation.terminals"
             :reveal="reveal?.node ? reveal : null"
             :read-latest="readSubagentLatest"
+            :read-around="readAround"
             :streamed="subagentsStreamed"
+            :catching-up="subagentCatchingUp"
             :output-speed="outputSpeed"
             @read="(id) => emit('readSubagent', id)"
             @read-after="(id) => emit('readSubagentAfter', id)"

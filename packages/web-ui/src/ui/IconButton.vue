@@ -85,7 +85,9 @@ function onClick(event: MouseEvent): void {
   press(attrs.onClick, event)
 }
 
-/** The tip that says why it cannot act, for a control the user just tried. */
+// Keep the same button and focus as its reason changes. An action with
+// no reason, such as Archive on every sidebar row, needs no tip of its own.
+const wrapper = ref<HTMLElement>()
 const tip = ref<InstanceType<typeof Tooltip> | null>(null)
 defineExpose({
   /** Says why it is disabled, as though its tip were pointed at. */
@@ -113,15 +115,7 @@ const glyphPx = computed(() => {
 </script>
 
 <template>
-  <Tooltip
-    ref="tip"
-    :content="tooltipContent"
-    :disabled="!tooltipContent"
-    tag="span"
-    class="inline-flex"
-    :class="attrs.class"
-    :open-delay-ms="80"
-  >
+  <span ref="wrapper" class="inline-flex" :class="attrs.class">
     <span
       v-bind="restAttrs"
       :data-spinning="rotating || undefined"
@@ -192,5 +186,12 @@ const glyphPx = computed(() => {
         />
       </span>
     </span>
-  </Tooltip>
+    <Tooltip
+      v-if="tooltipContent && wrapper"
+      ref="tip"
+      :trigger="wrapper"
+      :content="tooltipContent"
+      :open-delay-ms="80"
+    />
+  </span>
 </template>

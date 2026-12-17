@@ -5,7 +5,7 @@ import { pageLog } from '../infra/log'
 import { viewReady } from '../infra/view-timing'
 import type { ProviderFailureFacts } from '@jush-ai/protocol'
 import { computed, nextTick, onBeforeUnmount, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { useDebounceFn, useElementSize, useResizeObserver } from '@vueuse/core'
+import { useDebounceFn, useResizeObserver } from '@vueuse/core'
 import type { QueuedMessage, SessionPhase } from '@jush-ai/protocol'
 import { useBlockVirtualizer, type PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
 import { compactionSummaryTokens } from './visible-blocks'
@@ -21,7 +21,6 @@ import AgentMessageVirtualBlock from './blocks/AgentMessageVirtualBlock.vue'
 import SessionStatus from './SessionStatus.vue'
 import ScrollArea from '../ui/ScrollArea.vue'
 import {
-  behindSession,
   sessionPaneStatus,
   type SessionFailureNotice,
   type SessionLoad,
@@ -35,7 +34,7 @@ import { useFollowSentMessages } from './useFollowSentMessages'
 import { provideCommandRevealer, useCommandRevealer } from './command-reports'
 import { provideOriginRevealer, useOriginRevealer } from './agent-receipts'
 import { storedShellView } from './block-helpers'
-import { distanceFromBottom } from '../composables/scroll-bottom'
+import { distanceFromBottom, sameEnd } from '../composables/scroll-bottom'
 import { highlightFound } from '../ui/found-highlight'
 import { provideTranscript } from './edit-selection'
 import { useOpenRuns } from './open-runs'
@@ -49,13 +48,17 @@ import { transcriptPictures } from './transcript-pictures'
 import { useMediaViewer } from '../files/media-viewer'
 import { versionPlaces, type VersionChoice } from './versions'
 import type { HeldBlock } from '@jush-ai/conversation-client'
-import type { StepsNotSharedRow } from './pending-steers'
+import type { MessageListBlock, StepsNotSharedRow } from './pending-steers'
 import CommentLayer from './comments/CommentLayer.vue'
 import DrawnSelection from '../ui/DrawnSelection.vue'
+import { usePhone } from '../ui/phone'
 import type { CommentOn } from '@jush-ai/protocol'
 import { replyOf, type ReplyCommenting, type ShownComment } from './comments/comments'
 import type { ReplyAsking } from './comments/asks'
 import { provideReplySelectionTools } from './reply-selection'
+
+// Only the ruler needs a DOM update for every piece of a streaming reply.
+const development = import.meta.env.DEV
 
 const props = withDefaults(defineProps<{
   conversationId: string
@@ -81,6 +84,8 @@ const props = withDefaults(defineProps<{
    */
   elsewhere?: boolean
   blocks: HeldBlock[]
+  /** The window's first index, for a host that can reopen a saved page. */
+  windowStart?: number
   /**
    * What the agent does now, as its record holds it: the calls its model
    * writes, its wait and the page's own actions on their way. Absent for one
@@ -94,6 +99,8 @@ const props = withDefaults(defineProps<{
   phase: SessionPhase
   bottomOffset: number
   persistedScrollState: PersistedScrollState | undefined
+  /** A minimized window can keep its list mounted without showing it. */
+  onScreen?: boolean
   /** Where the transcript ends (`transcriptEnd`), while the list shows its latest window: a list left while it ended elsewhere reopens at its end. */
   transcriptEnd?: string
   /** Hide editing actions on user bubbles. */
@@ -186,13 +193,11 @@ const props = withDefaults(defineProps<{
   atStart: true,
   atEnd: true,
   latest: true,
+  onScreen: true,
 })
 
 const emit = defineEmits<{
-  saveScrollState: [
-    conversationId: string,
-    state: PersistedScrollState | undefined
-  ]
+  saveScrollState: [conversationId: string, state: PersistedScrollState]
   recallSteer: [id: string]
   interruptPendingSteer: [id: string]
   retryUndelivered: [id: string]
@@ -235,6 +240,7 @@ const emit = defineEmits<{
 
 const { states: forkStates, run: forkMessage } = useMessageForks(() => props.fork, () => props.conversationId)
 
+const phone = usePhone()
 /** Where the rows stand, which the comments' marks are drawn over. */
 const rowsRoot = ref<HTMLElement | null>(null)
 const comments = ref<InstanceType<typeof CommentLayer>>()
@@ -259,22 +265,19 @@ provideReplySelectionTools({
 })
 
 /**
- * Share on the answer the text block `blockId` ends, which its footer's button
- * starts.
- */
-/**
- * What a row does to its block, made once for the block's id: a row given
- * the same values as before is not drawn again when the list is.
+ * What a row does to its block. Keep the handlers stable while the block
+ * stays the same, without retaining a page the reader scrolled past.
  */
 interface RowActions {
   fork: () => Promise<void>
   share: AnswerShare
   'onUpdate:open': (open: boolean) => void
 }
-const rowActions = new Map<string, RowActions>()
-function rowActionsOf(id: string): RowActions {
-  let actions = rowActions.get(id)
+const rowActions = new WeakMap<MessageListBlock, RowActions>()
+function rowActionsOf(block: MessageListBlock): RowActions {
+  let actions = rowActions.get(block)
   if (!actions) {
+    const { id } = block
     actions = {
       fork: () => forkMessage(id),
       share: { start: () => props.share!(id) },
@@ -284,7 +287,7 @@ function rowActionsOf(id: string): RowActions {
           runs.setOpen(row, open)
       },
     }
-    rowActions.set(id, actions)
+    rowActions.set(block, actions)
   }
   return actions
 }
@@ -367,13 +370,12 @@ const summaryTokens = keptComputed(() => new Map([
   ...Object.entries(props.summaries ?? {}),
   ...compactionSummaryTokens(props.blocks),
 ]))
-// A row enters once, as it first appears, under the key the list draws it
-// under. A run's row does not enter again as its first step becomes a block,
-// nor does a row that takes another's place.
-const { isEntering } = useChromeEntrance(
-  () => renderBlocks.value.map(keyOf),
-  () => props.conversationId,
-  () => props.load ?? 'ready',
+// Catching up and paging through history show existing content, not arrivals.
+const live = computed(() => props.onScreen && props.latest && (props.load ?? 'ready') === 'ready' && !props.catchingUp)
+const isEntering = useChromeEntrance(
+  () => renderBlocks.value,
+  keyOf,
+  () => live.value ? props.conversationId : null,
 )
 
 // The tail row alone is no transcript: it waits for one; nor is a failure told
@@ -420,6 +422,7 @@ provideTranscript({
   get node() {
     return props.node ?? null
   },
+  liveStart: () => live.value ? props.blocks[0]?.id ?? null : null,
   requests: () => requests.value,
   directory: (blockId) => directories.value?.get(blockId) ?? props.cwd ?? null,
   pictures: () => pictures.value,
@@ -454,6 +457,30 @@ function isStreamingTextAt(index: number): boolean {
 
 const scrollArea = ref<InstanceType<typeof ScrollArea>>()
 const scrollContainer = computed(() => scrollArea.value?.el)
+const viewportHeight = ref(0)
+
+// A flick can take the browser past the painted rows before the scroll event,
+// even on a reversal into mounted rows. Let the last frame travel at most
+// an eighth of a view, within the painted margin. The sticky box holds the
+// rows and their marks together until the next frame replaces them.
+const paintSpace = ref<HTMLElement>()
+const paintGuard = ref<HTMLElement>()
+
+// Use only the scroller's actual position. The virtual position already
+// includes a resize or page correction when the old rows are measured.
+// Move the guard in half-margin steps, without rendering the rows again.
+function placePaintGuard(top: number): void {
+  const space = paintSpace.value
+  const box = paintGuard.value
+  if (!space || !box || !viewportHeight.value)
+    return
+  const step = Math.max(1, Math.floor(viewportHeight.value / 16))
+  const origin = Math.max(0, Math.floor(top / step) * step)
+  space.style.height = `${origin}px`
+  box.style.translate = `0 ${-origin}px`
+  box.style.top = `${-2 * step}px`
+  box.style.bottom = `calc(100% - ${step}px)`
+}
 
 const {
   virtualItems,
@@ -461,27 +488,52 @@ const {
   measureElement,
   scrollOffset,
   placed,
+  restoreScroll,
   isAtBottom,
   scrollToBottom,
   keepEnd,
   holdForReader,
   reveal,
   rowsNear,
-  onScroll,
   viewTop,
   rowsShift,
   getPersistedState,
   anchorId,
 } =
-  useBlockVirtualizer(scrollContainer, renderBlocks, props.persistedScrollState, {
+  useBlockVirtualizer(scrollContainer, renderBlocks, () => props.persistedScrollState, {
     keyOf,
+    onScrollTop: placePaintGuard,
     log: { conversation: () => logConversation.value, node: () => props.node ?? null },
-    behind: () => behindSession(props.load ?? 'ready', props.catchingUp ?? false),
+    behind: () => !live.value,
+    latest: () => props.latest,
     end: () => props.transcriptEnd,
   })
 
+function savePlace(): void {
+  // A conversation can have many children. Keep only the height needed to
+  // reopen a tall reply, not a window of heights for each child ever read.
+  const state = getPersistedState(props.node ? 'anchor' : 'window')
+  // A list left before it had rows has no new place to save.
+  if (!state)
+    return
+  if (state.anchor && props.windowStart !== undefined) {
+    const source = heldBlockOf(state.anchor.blockId)
+    if (source)
+      state.anchor.source = { block: source.block, index: props.windowStart + source.index }
+  }
+  emit('saveScrollState', props.conversationId, state)
+}
+// A minimized window can keep this same list and its open steps. Compare
+// with the end the reader left, not the one a later unmount would see.
+watch(() => props.onScreen, (shown) => {
+  if (!shown)
+    savePlace()
+  else if (!props.revealBlockId && !sameEnd(props.persistedScrollState?.end, props.transcriptEnd))
+    keepEnd()
+}, { flush: 'post' })
 onBeforeUnmount(() => {
-  emit('saveScrollState', props.conversationId, getPersistedState())
+  if (props.onScreen)
+    savePlace()
 })
 
 // The runs the reader or a reveal opened, which stay open while the list shows
@@ -560,7 +612,9 @@ function revealComment(comment: ReplyComment): boolean {
   return true
 }
 watch(
-  [() => props.revealBlockId, () => renderBlocks.value.length, scrollContainer],
+  // Another page can have exactly as many rows. Watch the rows themselves
+  // only while a block is wanted.
+  [() => props.revealBlockId, () => props.revealBlockId && renderBlocks.value, scrollContainer],
   ([id]) => {
     if (!id)
       return
@@ -604,9 +658,7 @@ provideOriginRevealer((origin) => {
     : openOrigin(origin)
 })
 
-const { height: viewportHeight } = useElementSize(scrollContainer)
-
-useFollowSentMessages(() => renderBlocks.value, rowKey, () => props.latest, scrollToBottom)
+useFollowSentMessages(() => renderBlocks.value, rowKey, () => props.latest, () => live.value, scrollToBottom)
 
 /**
  * How many screens from an edge of the window the next page is read: far
@@ -662,13 +714,13 @@ const hasStale = computed(() => props.blocks.some((block) => block.stale))
 // the transcript the reader is at when the page arrives. The host reads each
 // page once.
 watch(
-  [nearStart, nearEnd, hasStale, () => props.blocks, () => props.revealBlockId, placed],
+  [nearStart, nearEnd, hasStale, () => props.blocks, () => props.revealBlockId, placed, () => props.onScreen],
   () => {
     // A block being brought into view places the list first. Until then, the
     // list's scroll position belongs to the window shown before. A list that
     // has not placed itself yet is at its first layout, whose offset is 0:
     // it is not near the start, it is not anywhere yet.
-    if (paneStatus.value || props.revealBlockId || !placed.value) {
+    if (!props.onScreen || paneStatus.value || props.revealBlockId || !placed.value) {
       return
     }
     const before = nearStart.value || hasStale.value
@@ -697,7 +749,7 @@ const SHOWN_SETTLE_MS = 200
 let toldShown: string | null | undefined
 let toldWithin = 0
 function tellShownNow(): void {
-  if (paneStatus.value || props.revealBlockId) {
+  if (!props.onScreen || paneStatus.value || props.revealBlockId) {
     return
   }
   // At the end of a window that holds the transcript from its start the
@@ -707,7 +759,7 @@ function tellShownNow(): void {
   // else a transcript that folds into few rows lets go of the page it just
   // read before, which the view asks for again, and again.
   const whole = props.atEnd && props.atStart && isAtBottom.value
-  const shown = whole ? null : blockInView()
+  const shown = whole ? null : heldBlockOf(anchorId())?.block
   if (shown === undefined) {
     return
   }
@@ -721,21 +773,23 @@ function tellShownNow(): void {
   emit('shown', shown, within)
 }
 const tellShown = useDebounceFn(tellShownNow, SHOWN_SETTLE_MS)
+onScopeDispose(tellShown.cancel)
 // The reach changes as the reader scrolls, and as blocks arrive while the view
 // stays put: steps that fold into a row already shown move nothing.
 watch([scrollOffset, () => props.blocks.length], () => {
   void tellShown()
 })
 
-function blockInView(): string | undefined {
-  const id = anchorId()
-  const row = id === undefined ? undefined : renderBlocks.value.find((each) => each.id === id)
-  if (!row) {
+/** A run's row is not itself a stored block. A queued message has none. */
+function heldBlockOf(id: string | undefined): { block: string, index: number } | undefined {
+  if (id === undefined)
     return undefined
-  }
-  const held = new Set(props.blocks.map((block) => block.id))
-  const candidates = [row.id, ...('steps' in row ? row.steps.map((step) => step.id) : [])]
-  return candidates.find((id) => held.has(id))
+  const row = renderBlocks.value.find((each) => each.id === id)
+  if (!row)
+    return undefined
+  const block = row.type === 'work_group' ? row.steps[0]!.id : row.id
+  const index = props.blocks.findIndex((each) => each.id === block)
+  return index < 0 ? undefined : { block, index }
 }
 
 /**
@@ -779,14 +833,17 @@ function blocksWithinReach(anchor: string): number {
 // where the reader left it, by the clearance it then has.
 watch(
   () => props.bottomOffset,
-  () => {
+  (height, before) => {
     if (!placed.value)
       return
+    if (height < before)
+      placePaintGuard(scrollContainer.value?.scrollTop ?? 0)
     const wasAtBottom = isAtBottom.value
     nextTick(() => {
-      scrollOffset.value = viewTop()
       if (wasAtBottom)
         keepEnd()
+      else
+        scrollOffset.value = viewTop()
     })
   },
   { flush: 'post' },
@@ -795,16 +852,22 @@ watch(
 // The list's own height changes, as when a phone's on-screen keyboard opens
 // over the page and the app shrinks above it (`phone-page.ts`). A reader at the
 // end stays there, with the latest in view.
-let listHeight: number | null = null
 useResizeObserver(scrollContainer, ([entry]) => {
-  const height = entry?.contentRect.height ?? null
-  const changed = listHeight !== null && height !== listHeight
-  listHeight = height
-  if (changed && isAtBottom.value)
+  const height = entry?.contentRect.height ?? 0
+  if (height === viewportHeight.value)
+    return
+  viewportHeight.value = height
+  if (!height)
+    return
+  placePaintGuard(scrollContainer.value?.scrollTop ?? 0)
+  if (!placed.value)
+    void nextTick(restoreScroll)
+  else if (isAtBottom.value)
     keepEnd()
 })
 
 defineExpose({
+  savePlace,
   isAtBottom,
   scrollToBottom,
   revealComment,
@@ -823,6 +886,9 @@ defineExpose({
   -->
   <div
     :data-transcript="conversationId"
+    :data-transcript-blocks="blocks.length"
+    :data-transcript-end="development ? transcriptEnd : undefined"
+    :data-transcript-earlier="development && !atEnd ? '' : undefined"
     class="relative h-full antialiased"
     :style="{ '--transcript-clearance': `${props.bottomOffset + COMPOSER_CLEARANCE_PX}px` }"
   >
@@ -834,7 +900,6 @@ defineExpose({
       ref="scrollArea"
       class="h-full"
       :viewport-class="paneStatus ? '[overflow-anchor:none] [scroll-padding-bottom:var(--transcript-clearance)] flex flex-col' : '[overflow-anchor:none] [scroll-padding-bottom:var(--transcript-clearance)]'"
-      @scroll="onScroll"
     >
       <SessionStatus
         v-if="paneStatus"
@@ -844,70 +909,87 @@ defineExpose({
       />
       <div
         v-else
-        class="w-full px-[var(--session-gutter,0px)] pt-2"
+        class="w-full px-[var(--session-gutter,0px)]"
         :style="{ paddingBottom: 'var(--transcript-clearance)' }"
       >
-        <div ref="rowsRoot" class="relative w-full" :style="{ height: `${totalSize - rowsShift}px` }">
-          <DrawnSelection :root="rowsRoot" />
-          <CommentLayer
-            v-if="commenting"
-            ref="comments"
-            :root="rowsRoot"
-            :draws="onReplies"
-            :text-of="replyText"
-            :commenting="commenting"
-            :sent="sentComments ?? []"
-            :asking="asking"
-            :hold-for-reader="holdForReader"
-            :revealed-block-comment="revealedBlockComment"
-            @consume-reveal="consumeBlockReveal"
-          />
-          <!--
-            The rows slide to their places (`moveRows`): the clip keeps a sliding
-            row from enlarging the scrollable height, which would scroll the list.
-            The comments layer stands outside it, its cards reach past the last row.
-          -->
-          <div class="absolute inset-0 overflow-y-clip">
+        <!-- Keep the inset above the rows inside the guard, which starts at
+             the top of the scroller. The space it takes stays in the list. -->
+        <div
+          class="box-content overflow-y-clip pb-2"
+          :style="{ height: `${totalSize - rowsShift}px`, '--transcript-clearance': 'initial' }"
+        >
+          <div ref="paintSpace" />
+          <div ref="paintGuard" class="sticky h-0">
+            <!-- Set the selection mode before layout and stop the dock's
+                 clearance above. Changing either restyles every row. -->
             <div
-              v-for="item in virtualItems"
-              :key="String(item.key)"
-              :data-index="item.index"
-              :data-block-id="renderBlocks[item.index]!.id"
-              :data-row-key="String(item.key)"
-              :ref="(el) => measureElement(el as Element)"
-              class="absolute inset-x-0 top-0 [--found-inset-x:max(0px,calc(var(--agent-pad-x,2rem)-0.5rem))]"
-              :style="{ transform: `translateY(${item.start - rowsShift}px)` }"
+              ref="rowsRoot"
+              :data-drawn-selection="phone ? undefined : ''"
+              class="relative top-2 w-full"
+              :style="{ height: `${totalSize - rowsShift}px` }"
             >
-              <MessageEditRegion :muted="mutedIds.has(renderBlocks[item.index]!.id)">
-                <AgentMessageVirtualBlock
-                  :block="renderBlocks[item.index]!"
-                  :open="runs.isOpen(renderBlocks[item.index]!)"
-                  :is-thinking-streaming="isStreamingThinkingAt(item.index)"
-                  :is-text-streaming="isStreamingTextAt(item.index)"
-                  :show-assistant-footer="footerIds.has(renderBlocks[item.index]!.id)"
-                  :fork="fork ? rowActionsOf(renderBlocks[item.index]!.id).fork : undefined"
-                  :fork-state="forkStates.get(renderBlocks[item.index]!.id)"
-                  :share="share ? rowActionsOf(renderBlocks[item.index]!.id).share : undefined"
-                  :hide-fork="hideFork"
-                  :failure="failures?.[renderBlocks[item.index]!.id]"
-                  :summary-tokens="summaryTokens.get(renderBlocks[item.index]!.id)"
-                  :entering="isEntering(String(item.key))"
-                  :editable="renderBlocks[item.index]!.id === editableUserId"
-                  :regenerate="renderBlocks[item.index]!.id === regenerateId ? regenerate : undefined"
-                  :versions="versionChoices.get(renderBlocks[item.index]!.id)"
-                  v-bind="{ 'onUpdate:open': rowActionsOf(renderBlocks[item.index]!.id)['onUpdate:open'] }"
-                  @recall-steer="(id) => emit('recallSteer', id)"
-                  @interrupt-pending-steer="(id) => emit('interruptPendingSteer', id)"
-                  @retry-undelivered="(id) => emit('retryUndelivered', id)"
-                  @recall-queued="(id) => emit('recallQueued', id)"
-                  @send-queued="(id) => emit('sendQueued', id)"
-                  @edit-user="(id) => emit('editUser', id)"
-                  @edit-submission="(id) => emit('editSubmission', id)"
-                  @delete-unsent="(id) => emit('deleteUnsent', id)"
-                  @retry-load="emit('retryLoad')"
+              <DrawnSelection v-if="!phone" :root="rowsRoot" />
+              <CommentLayer
+                v-if="commenting"
+                ref="comments"
+                :root="rowsRoot"
+                :draws="onReplies"
+                :text-of="replyText"
+                :commenting="commenting"
+                :sent="sentComments ?? []"
+                :asking="asking"
+                :hold-for-reader="holdForReader"
+                :revealed-block-comment="revealedBlockComment"
+                @consume-reveal="consumeBlockReveal"
+              />
+              <!--
+                The rows slide to their places (`moveRows`): the clip keeps a sliding
+                row from enlarging the scrollable height, which would scroll the list.
+                Picture outlines share the rows' position but not this clip.
+              -->
+              <div class="absolute inset-0 overflow-y-clip">
+                <div
+                  v-for="item in virtualItems"
+                  :key="String(item.key)"
+                  :data-index="item.index"
+                  :data-block-id="renderBlocks[item.index]!.id"
+                  :data-row-key="String(item.key)"
+                  :ref="(el) => measureElement(el as Element)"
+                  class="absolute inset-x-0 top-0 [--found-inset-x:max(0px,calc(var(--agent-pad-x,2rem)-0.5rem))]"
+                  :style="{ transform: `translateY(${item.start - rowsShift}px)` }"
                 >
-                </AgentMessageVirtualBlock>
-              </MessageEditRegion>
+                  <MessageEditRegion :muted="mutedIds.has(renderBlocks[item.index]!.id)">
+                    <AgentMessageVirtualBlock
+                      :block="renderBlocks[item.index]!"
+                      :open="runs.isOpen(renderBlocks[item.index]!)"
+                      :is-thinking-streaming="isStreamingThinkingAt(item.index)"
+                      :is-text-streaming="isStreamingTextAt(item.index)"
+                      :show-assistant-footer="footerIds.has(renderBlocks[item.index]!.id)"
+                      :fork="fork ? rowActionsOf(renderBlocks[item.index]!).fork : undefined"
+                      :fork-state="forkStates.get(renderBlocks[item.index]!.id)"
+                      :share="share ? rowActionsOf(renderBlocks[item.index]!).share : undefined"
+                      :hide-fork="hideFork"
+                      :failure="failures?.[renderBlocks[item.index]!.id]"
+                      :summary-tokens="summaryTokens.get(renderBlocks[item.index]!.id)"
+                      :entering="isEntering(String(item.key))"
+                      :editable="renderBlocks[item.index]!.id === editableUserId"
+                      :regenerate="renderBlocks[item.index]!.id === regenerateId ? regenerate : undefined"
+                      :versions="versionChoices.get(renderBlocks[item.index]!.id)"
+                      v-bind="{ 'onUpdate:open': rowActionsOf(renderBlocks[item.index]!)['onUpdate:open'] }"
+                      @recall-steer="(id) => emit('recallSteer', id)"
+                      @interrupt-pending-steer="(id) => emit('interruptPendingSteer', id)"
+                      @retry-undelivered="(id) => emit('retryUndelivered', id)"
+                      @recall-queued="(id) => emit('recallQueued', id)"
+                      @send-queued="(id) => emit('sendQueued', id)"
+                      @edit-user="(id) => emit('editUser', id)"
+                      @edit-submission="(id) => emit('editSubmission', id)"
+                      @delete-unsent="(id) => emit('deleteUnsent', id)"
+                      @retry-load="emit('retryLoad')"
+                    >
+                    </AgentMessageVirtualBlock>
+                  </MessageEditRegion>
+                </div>
+              </div>
             </div>
           </div>
         </div>

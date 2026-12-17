@@ -7,7 +7,6 @@ import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
 import Tooltip from '@jush-ai/web-ui/ui/Tooltip.vue'
 import TitleInput from '@jush-ai/web-ui/ui/TitleInput.vue'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
-import { isTextCut } from '@jush-ai/web-ui/ui/truncation'
 import { usePhone } from '@jush-ai/web-ui/ui/phone'
 import { vContextMenu, type ContextMenuDeclaration } from '@jush-ai/web-ui/ui/context-menu'
 import type { SidebarConversation } from './types'
@@ -20,12 +19,9 @@ import { isRunning } from '../agent/conversation-status'
 
 const props = defineProps<{
   conversation: SidebarConversation
-  /** The conversation the session shows. */
-  open: boolean
-  /** Part of the current selection. */
-  selected: boolean
-  /** The keyboard cursor is here. */
-  focused: boolean
+  isOpen: (id: string) => boolean
+  isSelected: (id: string) => boolean
+  isFocused: (id: string) => boolean
   /** The row's menu is showing, so it stays lit and its actions stay out. */
   menuOpen: boolean
   renaming: boolean
@@ -112,16 +108,22 @@ const pinClass = computed(() => {
   return props.menuOpen ? 'opacity-0' : 'group-hover/row:opacity-0'
 })
 
+// Read the selection here, not in every Fold slot. Only rows whose state
+// changed need to render when the selection or the keyboard cursor moves.
+const open = computed(() => props.isOpen(props.conversation.id))
+const selected = computed(() => props.isSelected(props.conversation.id))
+const focused = computed(() => props.isFocused(props.conversation.id))
+
 // Selected rows are lit; the open one is also emphasized, so it stays visible inside a wider selection.
 const rowClass = computed(() => [
-  props.selected
-    ? props.open
+  selected.value
+    ? open.value
       ? 'bg-active text-fg-emphasis'
       : 'bg-active text-fg'
     : props.menuOpen
       ? 'bg-hover text-fg'
       : 'text-fg-body hover:bg-hover hover:text-fg',
-  props.focused ? 'focus-ring-shown' : '',
+  focused.value ? 'focus-ring-shown' : '',
 ])
 </script>
 
@@ -146,15 +148,13 @@ const rowClass = computed(() => [
          in an ellipsis and shows whole in its tooltip, as Finder and Mail show a long name; it
          never moves. It is clipped, not hidden: a hidden overflow still scrolls when focus or a
          scroll-into-view lands inside it, and the row would be left showing the title's tail. -->
-    <Tooltip
+    <span
       v-else
-      :content="shownTitle"
-      :show-if="isTextCut"
-      placement="bottom-start"
+      :data-sidebar-title="conversation.id"
       class="min-w-0 flex-1 overflow-clip text-ellipsis whitespace-nowrap transition-[margin] duration-[80ms] ease-out"
       :class="[conversation.unread && !open ? 'text-fg-emphasis' : '', titleMargin]"
       @dblclick="emit('renameStart', conversation.id)"
-    >{{ shownTitle }}</Tooltip>
+    >{{ shownTitle }}</span>
     <!-- The pin's glyph, the alarm clock, the worktree's mark and the device's mark end the row, in the flow, so the title never
          reaches them. The marks stay on hover; the pin gives its place to Archive. -->
     <span v-if="!renaming && (conversation.pinned || conversation.device || conversation.scheduled || conversation.worktree)" class="flex shrink-0 items-center gap-1.5 phone:gap-0.5">
@@ -198,7 +198,7 @@ const rowClass = computed(() => [
       :style="{ right: `${actionsRight}px` }"
     >
       <!-- A pinned row offers Unpin before Archive; Pin is in the row's menu. -->
-      <Tooltip v-if="conversation.pinned" :content="t('row.unpin')" class="flex items-center">
+      <span v-if="conversation.pinned" data-sidebar-action="unpin" class="flex items-center">
         <IconButton
           :icon="PinOff"
           size="xs"
@@ -207,8 +207,8 @@ const rowClass = computed(() => [
           :aria-label="t('row.unpin')"
           @click.stop="emit('unpin', conversation.id)"
         />
-      </Tooltip>
-      <Tooltip :content="t('row.archive')" class="flex items-center">
+      </span>
+      <span data-sidebar-action="archive" class="flex items-center">
         <IconButton
           :icon="Archive"
           size="xs"
@@ -218,7 +218,7 @@ const rowClass = computed(() => [
           :disabled="isRunning(conversation.status)"
           @click.stop="emit('archive', conversation.id)"
         />
-      </Tooltip>
+      </span>
     </span>
   </div>
 </template>

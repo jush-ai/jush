@@ -1421,7 +1421,7 @@ function endpointDescription(provider: SettingsProviderEntry): string | undefine
                      rows inside it: the same hairline goes between every two accounts here, so each
                      account with its usage bars reads as one group, as a list's rows do in macOS
                      Settings. -->
-                <div ref="accountList" class="contents [&>*+*]:border-t [&>*+*]:border-line-subtle">
+                <div ref="accountList" class="contents [&>:where(:not(:first-child))]:border-t [&>:where(:not(:first-child))]:border-line-subtle">
                 <SettingsRow
                   v-for="account in selected.accounts"
                   :key="account.id"

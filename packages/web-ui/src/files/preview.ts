@@ -67,9 +67,15 @@ export function dropSource(element: HTMLImageElement | HTMLMediaElement): void {
   if (element instanceof HTMLMediaElement)
     element.pause()
   const drop = (): void => {
-    element.removeAttribute('src')
-    if (element instanceof HTMLMediaElement)
+    if (element instanceof HTMLImageElement) {
+      // Removing src after detachment leaves Chromium watching the viewport
+      // for this image, retaining its whole pane. An empty source stops the
+      // fetch, even for a stream that reports complete after its first frame.
+      element.src = ''
+    } else {
+      element.removeAttribute('src')
       element.load()
+    }
   }
   if (!element.isConnected) {
     drop()

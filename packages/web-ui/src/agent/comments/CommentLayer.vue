@@ -12,7 +12,7 @@ import { selectedText, type ContextMenuEntry, type ResolvedSelection, type Selec
 import { chooseWay, openPictureField, reportBlockPress, reportBlockSelection } from './selection-field'
 import { t } from '../locales/text'
 import { reportError } from '../../infra/errors'
-import { anchorOf, contextOf, ownTextOf, pictureAnchor, pictureOf, pictureQuote, rangeOf, type TextAnchor } from './anchors'
+import { anchorOf, ownTextOf, pictureAnchor, pictureOf, pictureQuote, rangeOf, type TextAnchor } from './anchors'
 import { contextHolds, matchQuote } from './match-quote'
 import { pictureSource, useKeepPicture } from './pictures'
 import { documentBlockOf, onDocumentBlock, onReply, onReplyBlock, sameDocument, type CommentedText, type DraftMessage, type MarkedComment, type ReplyCommenting, type ShownComment, type WaitingComment } from './comments'
@@ -428,7 +428,8 @@ function selectionField(text: CommentedText, selected: ResolvedSelection, stream
   const anchor = anchorOf(text.text, selected.range)
   if (!anchor)
     return null
-  return fieldActions(text.on, { ...anchor, at: anchor.start }, selected.text, contextOf(text.text, anchor), streaming)
+  const { start, end, context } = anchor
+  return fieldActions(text.on, { start, end, at: start }, selected.text, context, streaming)
 }
 
 let quotedToCopy: string | undefined

@@ -6,7 +6,6 @@ import { coded } from '@jush-ai/web-ui/infra/errors'
 import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
 import { viewAbandoned, viewOpened } from '@jush-ai/web-ui/infra/view-timing'
 import { loadRegionRenderers } from '@jush-ai/web-ui/infra/region-load'
-import type { PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import { provideCostWatch } from '@jush-ai/web-ui/agent/context-cost'
 import { provideHistoryReading } from '@jush-ai/web-ui/agent/history-reading'
@@ -17,6 +16,7 @@ import { useContextCard } from './context-card'
 import ProjectInfo from '../targets/ProjectInfo.vue'
 import { executionFor, primaryDeviceOf } from '../targets/execution'
 import { useConversations } from './store'
+import { onDraftStorageClosing } from './drafts'
 import { useConversationNavigation } from './navigation'
 import { useResources } from '../state/resources'
 import { targetKindOf, deviceLabel } from '../state/devices'
@@ -247,20 +247,6 @@ watch(
   { immediate: true, flush: 'post' },
 )
 
-// A search result opens at its message, and a report's title at its
-// command's call: the page reads the window around it once the
-// conversation's latest page is there, at the first step of its opening.
-watch(
-  () => [store.reveal, !!conversation.value && transcriptShown(conversation.value.load)] as const,
-  ([reveal, shown]) => {
-    const current = conversation.value
-    if (reveal && current && reveal.conversationId === current.id && shown) {
-      readHistory(store.history.readAround(current, reveal.node, reveal.blockId))
-    }
-  },
-  { immediate: true },
-)
-
 /** Goes to the call that started a command a report names, wherever it lies. */
 function revealCommand(current: Conversation, commandId: string): void {
   readHistory(store.history.findCommand(current, commandId).then((at) => {
@@ -268,12 +254,10 @@ function revealCommand(current: Conversation, commandId: string): void {
   }))
 }
 
-function saveScroll(id: string, state: PersistedScrollState | null): void {
-  const item = store.items.find((item) => item.id === id)
-  if (item) {
-    item.scroll = state
-  }
-}
+// Reloading does not unmount the list. A separate pagehide handler can
+// run after the page closed the connection and too late to reopen it.
+const session = useTemplateRef<InstanceType<typeof ChatSession>>('session')
+onDraftStorageClosing(() => session.value?.savePlace())
 
 /** A tool call's file pill opens its edit through the `edit` intent, while a plugin opens it. */
 const selectEdit = computed<EditSelectionHandler | undefined>(() => {
@@ -381,6 +365,10 @@ const catchingUp = computed(() => conversation.value ? store.catchingUp(conversa
 const pendingSubmissions = keptComputed(() => conversation.value ? store.submissions(conversation.value) : [])
 const editVersion = keptComputed(() => conversation.value ? store.editVersion(conversation.value) : null)
 const subagentsStreamed = computed(() => conversation.value ? store.streamsSubagents(conversation.value) : false)
+function subagentCatchingUp(id: string): boolean {
+  const current = conversation.value
+  return !!current && (current.load !== 'ready' || store.catchingUp(current, id))
+}
 const listed = keptComputed(() => {
   const current = conversation.value
   return current?.persistence === 'synced' && !current.archived ? { pinned: current.pinned } : undefined
@@ -414,6 +402,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
 <template>
   <ChatSession
     v-if="pageKind === 'session' && conversation"
+    ref="session"
     :conversation="conversation"
     :work="sessionWork"
     :catching-up="catchingUp"
@@ -472,18 +461,20 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @update:message-edit="conversation.messageEdit = $event"
     @regenerate="store.regenerate(conversation, $event)"
     @switch-version="(id, to) => store.switchVersion(conversation!, id, to)"
-    @save-scroll="saveScroll"
+    @save-scroll="store.saveScroll"
     :reveal="store.reveal?.conversationId === conversation.id ? store.reveal : null"
     @revealed="store.reveal = null"
     @reveal="(at) => (store.reveal = { conversationId: conversation!.id, ...at })"
     @open-conversation="(at) => navigation.openAt(at.conversationId, at.node, at.blockId)"
     :read-block="readBlock"
+    :read-around="(node, block, options) => store.history.readAround(conversation!, node, block, options)"
     :reveal-command="revealCommandOf"
     @read-before="readHistory(store.history.readBefore(conversation!, null))"
     @read-after="readHistory(store.history.readAfter(conversation!, null))"
     @show-latest="store.history.showAt(conversation!, null, null)"
     :read-subagent-latest="readSubagentLatest"
     :subagents-streamed="subagentsStreamed"
+    :subagent-catching-up="subagentCatchingUp"
     @read-subagent="(id) => readHistory(store.history.readBefore(conversation!, id))"
     @read-subagent-after="(id) => readHistory(store.history.readAfter(conversation!, id))"
     @shown="(node, block, within) => store.history.showAt(conversation!, node, block, within)"

@@ -71,6 +71,7 @@ const props = defineProps<{
   icon: Component
   name: string
   tabs: readonly WindowTab[]
+  stillTabs?: boolean
   current: string | null
   placement: Placement
   focused: boolean
@@ -169,7 +170,7 @@ function doubleClick(event: MouseEvent): void {
         <component :is="tabs[0].mark ?? icon" v-else :size="ICON_PX.markIn28" class="shrink-0" />
         <span class="min-w-0 truncate">{{ tabs[0].title }}</span>
       </div>
-      <TabStrip v-else class="min-w-0 flex-1" :on-reorder="(from, to) => emit('reorder', from, to)">
+      <TabStrip v-else class="min-w-0 flex-1" :still="stillTabs" :on-reorder="(from, to) => emit('reorder', from, to)">
         <TabItem
           v-for="tab in tabs"
           :key="tab.key ?? tab.id"

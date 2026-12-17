@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, reactive } from 'vue'
+import { computed, reactive, shallowRef } from 'vue'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
-import { EMPTY_TRANSCRIPT } from '@jush-ai/web-ui/transport/protocol'
+import { EMPTY_TRANSCRIPT, heldTranscript } from '@jush-ai/web-ui/transport/protocol'
 import { wholeHistory } from '@jush-ai/web-ui/agent/history'
 import type { ChatSessionState } from '@jush-ai/web-ui/agent/types'
-import { shortTranscriptBlocks } from '../fixtures/blocks'
+import { requestPairsBlocks, shortTranscriptBlocks } from '../fixtures/blocks'
 import { gallerySubagents } from '../fixtures/subagents'
 import { runningRunCommand } from '../fixtures/terminals'
 import { PROJECT_ROOT } from '../fixtures/project'
@@ -41,10 +41,49 @@ const session = reactive<ChatSessionState>({
   terminals: [],
 })
 
+// Request 3 is on a page the browser no longer holds. The buttons simulate
+// the two outcomes of reading that page.
+const requests = requestPairsBlocks(30)
+const earlier = shallowRef<((found: boolean) => void) | null>(null)
+function reopen(): void {
+  const index = 4
+  const block = requests[index]!.id
+  session.scroll = {
+    anchor: { blockId: block, source: { block, index }, anchorIndex: index, offsetPx: 0, scrollTop: 0 },
+    heightCache: new Map(),
+  }
+  session.history = heldTranscript(requests.length, [{ start: 30, blocks: requests.slice(30) }])
+  session.load = 'ready'
+}
+function showAt(node: string | null, block: string | null): void {
+  const agent = node === null ? session : session.subagents.find((child) => child.id === node)
+  if (agent)
+    agent.shownAt = block
+}
+function readAround(node: string | null, block: string): Promise<void> {
+  showAt(node, block)
+  if (node !== null)
+    return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    earlier.value = (found) => {
+      earlier.value = null
+      if (!found) {
+        reject(new Error('Could not read the saved page.'))
+        return
+      }
+      session.history = wholeHistory(requests)
+      resolve()
+    }
+  })
+}
+
 /** Back to the moment the user opened it: its reads are on their way. */
 function startOver(): void {
+  earlier.value?.(false)
   Object.assign(session, {
     history: EMPTY_TRANSCRIPT,
+    shownAt: null,
+    scroll: null,
     phase: 'idle',
     load: 'loading',
     subagents: [],
@@ -92,6 +131,10 @@ const step = computed(() => {
     <div class="flex h-[26rem] min-w-0 flex-col overflow-hidden rounded-xl border border-line bg-surface-base">
       <ChatSession @show-subagent="() => {}"
         :conversation="session"
+        :read-around="readAround"
+        @shown="showAt"
+        @show-latest="session.shownAt = null"
+        @read-before="session.history = wholeHistory(requests)"
         has-provider
         @retry="productWould('Resume the Turn')"
         @retry-load="productWould('Load the Conversation Again')"
@@ -128,8 +171,13 @@ const step = computed(() => {
         </template>
       </ChatSession>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       <Button v-if="step" size="sm" @click="step.next">{{ step.label }}</Button>
+      <Button v-if="session.load === 'loading'" size="sm" variant="ghost" @click="reopen">Reopen at Request 3</Button>
+      <template v-if="earlier">
+        <Button size="sm" @click="earlier(true)">Load Saved Page</Button>
+        <Button size="sm" variant="ghost" @click="earlier(false)">Fail to Load</Button>
+      </template>
       <Button v-if="session.load !== 'loading' && session.subagents.length === 0" size="sm" variant="ghost" @click="listAgents">
         List the Agents
       </Button>

@@ -47,9 +47,11 @@ export interface Frame {
   /** The top and the bottom of the box the rows stand in, below the view's top. */
   boxTop: number
   boxBottom: number
-  /** Whether the list's Scroll to Bottom control is shown. */
-  scrollToBottom: boolean
+  /** Whether the list's Scroll to Bottom control is shown. Null for a list without a dock. */
+  scrollToBottom: boolean | null
   rows: RowReading[]
+  /** The list has content to draw even though no row stands in it. */
+  undrawn?: boolean
   /** The blocks in view, from its top down. */
   blocks: BlockReading[]
   /**
@@ -65,11 +67,17 @@ export interface Frame {
    * the first frame and in each frame it changed in; null while it shows none.
    */
   list?: string | null
+  /** The end of the transcript, when the window includes it. */
+  transcriptEnd?: string
+  /** There is more after this page, even when no loading row is shown. */
+  earlier?: boolean
 }
 
 /** What the reader did, and when the event happened, which is before the page handled it. */
 export interface Input {
   t: number
+  /** The list that received the input, which can leave before the next paint. */
+  list?: string | null
   kind:
     /** A wheel's or a trackpad's turn over the list, `dy` down it; only its sign is relied on. */
     | 'wheel'
@@ -88,6 +96,8 @@ export interface Input {
     /** The page went to the background, or came back. */
     | 'hidden' | 'shown'
   dy?: number
+  /** Index of the first frame that can show the event, after delivery. */
+  frame?: number
   /** The key, `Shift+Space` for Space with Shift, which scrolls the other way. */
   key?: string
   /** The key of the row acted on. */
@@ -125,7 +135,7 @@ export const WATCH = '__jushTranscriptWatch'
  * `actedMs` is how long a control the reader opened or folded something with
  * is followed.
  */
-export function probe(which: number, name: string, actedMs: number): void {
+export function probe(which: number, name: string, actedMs: number, drawnScale: (element: HTMLElement) => number): void {
   const TEXT = 'p, li, pre, table, h1, h2, h3, h4, h5, h6, blockquote, img, hr'
   /** The keys a browser scrolls a focused scroller by; Space is handled apart, since it also presses a control. */
   const SCROLL_KEYS = ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']
@@ -139,7 +149,7 @@ export function probe(which: number, name: string, actedMs: number): void {
   const inputs: Input[] = []
   const ids = new Map<string, number>()
   let scroller: HTMLElement | null = null
-  let acted: { element: Element, top: number, row: HTMLElement | null, rowTop: number, rowHeight: number, until: number } | null = null
+  let acted: { list: string | null, element: Element, top: number, row: HTMLElement | null, rowTop: number, rowHeight: number, until: number } | null = null
   /** The list shown in the frame read last; undefined before the first. */
   let shown: string | null | undefined
   let frame = 0
@@ -154,10 +164,15 @@ export function probe(which: number, name: string, actedMs: number): void {
     return root !== null && target instanceof Node && root.contains(target)
   }
   /** What holds the list and its dock, where its Scroll to Bottom control and its composer stand. */
-  const surface = (): ParentNode => list()?.closest('[data-session-surface]') ?? document
+  const surface = () => list()?.closest('[data-session-surface]')
   /** The element of `root` that scrolls its rows, `root` itself where it does. */
   const scrollerOf = (root: HTMLElement): HTMLElement | null => {
+    // ScrollArea hides overflow while the rows fit. Waiting for the first
+    // overflow misses the start of a reply and can pick a row's own scroller.
     for (const element of [root, ...root.querySelectorAll<HTMLElement>('*')]) {
+      if (element.classList.contains('scroll-area-viewport')) {
+        return element
+      }
       const overflow = getComputedStyle(element).overflowY
       if (overflow === 'auto' || overflow === 'scroll') {
         return element
@@ -203,42 +218,54 @@ export function probe(which: number, name: string, actedMs: number): void {
     return id
   }
 
-  const note = (t: number, input: Omit<Input, 't'>) => inputs.push({ t: round1(t), ...input })
-  let touching = false
-  let held = false
+  const recipient = () => list()?.dataset['transcript'] ?? null
+  const note = (t: number, input: Omit<Input, 't'>) => {
+    inputs.push({ t: round1(t), list: recipient(), frame: frames.length, ...input })
+  }
+  // A press can start on the next list before its first paint or end after
+  // the list is gone. Both events belong to the list the reader pressed.
+  let touching: string | null = null
+  let held: string | null = null
   const act = (event: Event) => {
     const target = event.target
     if (!(target instanceof Element)) {
       return
     }
-    const control = target.closest('button, summary, a, [role="button"]') ?? target
+    // Clicking a side question's title folds it with the same control as
+    // its chevron. The other buttons in the header do their own jobs.
+    const control = target.closest('button, summary, a, [role="button"]')
+      ?? target.closest('[data-ask-header]')?.querySelector('[aria-expanded]')
+      ?? target
     const discloses = control.matches('[aria-expanded], summary')
-    if (discloses) {
+    if (discloses && scroller) {
       const row = target.closest<HTMLElement>('[data-row-key]')
       const stands = row?.getBoundingClientRect()
+      const top = scroller.getBoundingClientRect().top
+      const scale = drawnScale(scroller)
       acted = {
+        list: recipient(),
         element: control,
-        top: control.getBoundingClientRect().top,
+        top: (control.getBoundingClientRect().top - top) / scale,
         row,
-        rowTop: stands?.top ?? 0,
-        rowHeight: stands?.height ?? 0,
+        rowTop: stands ? (stands.top - top) / scale : 0,
+        rowHeight: stands ? stands.height / scale : 0,
         until: performance.now() + actedMs,
       }
     }
     note(event.timeStamp, { kind: 'act', row: target.closest<HTMLElement>('[data-row-key]')?.dataset['rowKey'] ?? null, discloses })
   }
   const lifted = (event: Event, unheard: boolean) => {
-    if (touching && (event.type === 'touchcancel' || (event as TouchEvent).touches.length === 0)) {
-      touching = false
-      note(event.timeStamp, unheard ? { kind: 'touchend', unheard } : { kind: 'touchend' })
+    if (touching !== null && (event.type === 'touchcancel' || (event as TouchEvent).touches.length === 0)) {
+      note(event.timeStamp, { kind: 'touchend', list: touching, unheard })
+      touching = null
     }
   }
   /** The finger's lift as the element it touched hears it, after the window would have. */
   const liftedThere = (event: Event) => lifted(event, true)
   const released = (event: Event) => {
-    if (held) {
-      held = false
-      note(event.timeStamp, { kind: 'release' })
+    if (held !== null) {
+      note(event.timeStamp, { kind: 'release', list: held })
+      held = null
     }
   }
   /**
@@ -247,14 +274,15 @@ export function probe(which: number, name: string, actedMs: number): void {
    * an empty composer, or in one whose menu takes it, sends nothing.
    */
   const maySend = (event: Event) => {
-    const composer = surface().querySelector('[data-composer]')
+    const composer = surface()?.querySelector('[data-composer]')
     if (!composer || (composer.textContent ?? '').trim() === '') {
       return
     }
     const when = event.timeStamp
+    const sent = { list: recipient(), frame: frames.length }
     setTimeout(() => {
       if (!composer.isConnected || (composer.textContent ?? '').trim() === '') {
-        note(when, { kind: 'send' })
+        note(when, { kind: 'send', ...sent })
       }
     })
   }
@@ -266,22 +294,22 @@ export function probe(which: number, name: string, actedMs: number): void {
     }],
     [document, 'touchstart', (event) => {
       if (inList(event.target)) {
-        touching = true
+        touching = recipient()
         note(event.timeStamp, { kind: 'touchstart' })
         event.target?.addEventListener('touchend', liftedThere, { once: true })
         event.target?.addEventListener('touchcancel', liftedThere, { once: true })
       }
     }],
     [document, 'touchmove', (event) => {
-      if (touching) {
-        note(event.timeStamp, { kind: 'touchmove' })
+      if (touching !== null) {
+        note(event.timeStamp, { kind: 'touchmove', list: touching })
       }
     }],
     [window, 'touchend', (event) => lifted(event, false)],
     [window, 'touchcancel', (event) => lifted(event, false)],
     [document, 'pointerdown', (event) => {
       if ((event as PointerEvent).pointerType !== 'touch' && inList(event.target)) {
-        held = true
+        held = recipient()
         note(event.timeStamp, { kind: 'hold' })
       }
     }],
@@ -291,9 +319,9 @@ export function probe(which: number, name: string, actedMs: number): void {
     [document, 'click', (event) => {
       const target = event.target instanceof Element ? event.target : null
       const control = target?.closest('[data-scroll-to-bottom]')
-      if (control && surface().contains(control)) {
+      if (control && surface()?.contains(control)) {
         note(event.timeStamp, { kind: 'scroll-to-bottom' })
-      } else if (target?.closest('[data-composer-send]') && surface().contains(target)) {
+      } else if (target?.closest('[data-composer-send]') && surface()?.contains(target)) {
         maySend(event)
       } else if (inList(target)) {
         act(event)
@@ -325,14 +353,24 @@ export function probe(which: number, name: string, actedMs: number): void {
     if (root && (!scroller || !scroller.isConnected || !root.contains(scroller))) {
       scroller = scrollerOf(root)
     }
-    const id = root && scroller ? root.dataset['transcript'] ?? '' : null
+    // A minimized or collapsed window can keep the list mounted without
+    // showing any of it. Its scroll range doesn't tell us where the reader was.
+    const rect = root && scroller?.getClientRects()[0]
+    const view = rect?.width && rect.height ? rect : null
+    const id = root && view ? root.dataset['transcript'] ?? '' : null
     const changed = id !== shown ? { list: id } : {}
+    if (acted && acted.list !== id) {
+      acted = null
+    }
     shown = id
-    if (!root || !scroller) {
+    if (!root || !scroller || !view) {
       frames.push({ t, st: 0, sh: 0, ch: 0, cw: 0, boxTop: 0, boxBottom: 0, scrollToBottom: false, rows: [], blocks: [], ...changed })
       return
     }
-    const view = scroller.getBoundingClientRect()
+    // A window can scale as it opens. Measure positions inside it in the
+    // same units as scrollTop, not the pixels the window covers on screen.
+    const scale = drawnScale(scroller)
+    const distance = (px: number) => round1(px / scale)
     const rows: RowReading[] = []
     const blocks: BlockReading[] = []
     let box: Element | null = null
@@ -342,7 +380,7 @@ export function probe(which: number, name: string, actedMs: number): void {
         continue
       }
       const at = row.getBoundingClientRect()
-      rows.push([row.dataset['rowKey'] ?? '', round1(at.top - view.top), round1(at.height)])
+      rows.push([row.dataset['rowKey'] ?? '', distance(at.top - view.top), distance(at.height)])
       box ??= row.parentElement
       // Every block in view: the reader's place is the first two frames
       // share, and a block anywhere in it may move against its row.
@@ -362,28 +400,34 @@ export function probe(which: number, name: string, actedMs: number): void {
         if (stands.top >= at.bottom || stands.bottom <= at.top || inOwnScroller(row, element)) {
           continue
         }
-        blocks.push([idOf(row, element), round1(stands.top - view.top), round1(stands.height), rows.length - 1])
+        blocks.push([idOf(row, element), distance(stands.top - view.top), distance(stands.height), rows.length - 1])
       }
     }
     const stands = box?.getBoundingClientRect()
+    const dock = surface()
     const reading: Frame = {
       t,
+      transcriptEnd: root.dataset['transcriptEnd'],
+      earlier: root.hasAttribute('data-transcript-earlier'),
       st: round1(scroller.scrollTop),
       sh: scroller.scrollHeight,
       ch: scroller.clientHeight,
       cw: scroller.clientWidth,
-      boxTop: stands ? round1(stands.top - view.top) : 0,
-      boxBottom: stands ? round1(stands.bottom - view.top) : 0,
-      scrollToBottom: surface().querySelector('[data-scroll-to-bottom]') !== null,
+      boxTop: stands ? distance(stands.top - view.top) : 0,
+      boxBottom: stands ? distance(stands.bottom - view.top) : 0,
+      scrollToBottom: dock ? dock.querySelector('[data-scroll-to-bottom]') !== null : null,
       rows,
       blocks,
       ...changed,
     }
+    if (!rows.length && Number(root.dataset['transcriptBlocks']) > 0) {
+      reading.undrawn = true
+    }
     if (acted) {
-      reading.acted = acted.element.isConnected ? round1(acted.element.getBoundingClientRect().top - acted.top) : null
+      reading.acted = acted.element.isConnected ? round1((acted.element.getBoundingClientRect().top - view.top) / scale - acted.top) : null
       if (acted.row?.isConnected) {
         const row = acted.row.getBoundingClientRect()
-        reading.actedRow = [round1(row.top - acted.rowTop), round1(row.height - acted.rowHeight)]
+        reading.actedRow = [round1((row.top - view.top) / scale - acted.rowTop), round1(row.height / scale - acted.rowHeight)]
       }
       if (performance.now() > acted.until) {
         acted = null
@@ -441,7 +485,7 @@ export function probe(which: number, name: string, actedMs: number): void {
   const watching: Watching = {
     frames,
     inputs,
-    scroller: () => scroller,
+    scroller: () => shown == null ? null : scroller,
     stop: () => {
       cancelAnimationFrame(frame)
       rounds.disconnect()

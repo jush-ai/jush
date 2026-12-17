@@ -6,7 +6,7 @@ import type { Page } from 'playwright'
 import type { Lab, Scene } from '../jush/transcript'
 import { WATCH, type Watching } from './probe'
 import type { Rule } from './rules'
-import { answered, wheel } from './scenes'
+import { answered, toggleCommand, wheel } from './scenes'
 
 /** A scene with a planted defect, and the rule that reports it; null for a scene with none, which no rule may report. */
 export type Planted = Scene & { expects: Rule | null }
@@ -196,7 +196,7 @@ export const PLANTED: Planted[] = [
       // A short answer after the command, so the opened row stands in view at the end.
       await lab.jush.model.answers([[{ run: 'seq 1 200' }], [{ say: lab.text.sentence() }]])
       await lab.jush.message(lab.text.sentence())
-      await lab.page.locator('[data-transcript] [data-row-key] button[aria-expanded]').last().click()
+      await toggleCommand(lab)
       const output = lab.page.locator('[data-transcript] [data-row-key] pre').last()
       // The list goes to its end once the row has opened, before the reader's wheel.
       const opening = await lab.watch()
@@ -229,7 +229,7 @@ export const PLANTED: Planted[] = [
       const seen = await lab.watch()
       await wheel(lab, -200)
       await seen.still(400)
-      await lab.page.locator('[data-transcript] [data-row-key] button[aria-expanded]').last().click()
+      await toggleCommand(lab)
       await push(lab.page, -25)
       await seen.still(800)
       return seen.stop()

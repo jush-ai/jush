@@ -162,7 +162,6 @@ followPointer()
 /** The wrapper this component renders around its slot; none while `trigger` or `delegate` stands in for it. */
 const wrapperRef = ref<HTMLElement | null>(null)
 const delegatedTrigger = ref<HTMLElement | null>(null)
-const delegatedContent = ref<SentenceText | undefined>(undefined)
 /**
  * What the tip describes: the active delegated item, the `trigger` element, or
  * the wrapper. A computed rather than one ref both fill, since the wrapper
@@ -170,7 +169,14 @@ const delegatedContent = ref<SentenceText | undefined>(undefined)
  * ref as it unmounts.
  */
 const triggerRef = computed(() => props.delegate ? delegatedTrigger.value : (props.trigger ?? wrapperRef.value))
-const tipContent = computed(() => props.delegate ? delegatedContent.value : props.content)
+// A title can change while the pointer rests on it. Follow the item the
+// trigger identifies, not a copy of its text from when the pointer arrived.
+const tipContent = computed(() => {
+  if (!props.delegate)
+    return props.content
+  const trigger = delegatedTrigger.value
+  return trigger ? props.delegate.resolve(trigger)?.content : undefined
+})
 const floatingRef = ref<HTMLElement | null>(null)
 const isOpen = ref(false)
 const hiddenByScroll = ref(false)
@@ -261,7 +267,6 @@ let closeTimer: ReturnType<typeof setTimeout> | null = null
 let askedTimer: ReturnType<typeof setTimeout> | null = null
 let scrollTargets: EventTarget[] = []
 let stopClickOutside: (() => void) | undefined
-let triggerObserver: MutationObserver | undefined
 
 function onAnchorScroll() {
   hiddenByScroll.value = true
@@ -288,8 +293,6 @@ function unbindDismiss() {
   scrollTargets = []
   stopClickOutside?.()
   stopClickOutside = undefined
-  triggerObserver?.disconnect()
-  triggerObserver = undefined
 }
 
 // Listeners exist only while the tip is showing: dozens of tooltips sit idle on a screen.
@@ -307,15 +310,6 @@ function bindDismiss() {
     clearTimers()
     closeNow()
   })
-  // Dismiss if a delegated trigger unmounts while its tip is visible.
-  const host = props.delegate?.container
-  if (host) {
-    triggerObserver = new MutationObserver(() => {
-      if (delegatedTrigger.value && !delegatedTrigger.value.isConnected)
-        clearDelegated()
-    })
-    triggerObserver.observe(host, { childList: true, subtree: true })
-  }
 }
 
 function clearOpenTimer() {
@@ -502,7 +496,6 @@ function clearDelegated(): void {
   pressedTrigger = null
   dismissed = false
   delegatedTrigger.value = null
-  delegatedContent.value = undefined
 }
 
 function resolveDelegated(target: EventTarget | null) {
@@ -516,15 +509,12 @@ function onDelegatedPointerover(event: PointerEvent) {
   // Ignore moves between descendants of the same trigger, matching `pointerenter`.
   if (resolveDelegated(event.relatedTarget)?.trigger === resolved.trigger)
     return
-  if (resolved.trigger === delegatedTrigger.value) {
-    delegatedContent.value = resolved.content
-    return
-  }
-  if (delegatedTrigger.value)
+  // Focus can still be here after another tip displaced this one. Let a
+  // fresh pointer entry show it again, as a wrapper's pointerenter does.
+  if (delegatedTrigger.value && resolved.trigger !== delegatedTrigger.value)
     onPointerleave()
   pressed = resolved.trigger === pressedTrigger
   delegatedTrigger.value = resolved.trigger
-  delegatedContent.value = resolved.content
   onPointerenter(event)
 }
 
@@ -544,7 +534,6 @@ function onDelegatedPointerout(event: PointerEvent) {
     return
   onPointerleave()
   delegatedTrigger.value = null
-  delegatedContent.value = undefined
 }
 
 function onDelegatedPointermove(event: PointerEvent) {
@@ -559,10 +548,7 @@ function onDelegatedPointerdown(event: PointerEvent) {
   if (!resolved)
     return
   pressedTrigger = resolved.trigger
-  if (resolved.trigger !== delegatedTrigger.value) {
-    delegatedTrigger.value = resolved.trigger
-    delegatedContent.value = resolved.content
-  }
+  delegatedTrigger.value = resolved.trigger
   onPointerdown()
 }
 
@@ -577,7 +563,6 @@ function onDelegatedFocusin(event: FocusEvent) {
     enteredAtRest = null
     delegatedTrigger.value = resolved.trigger
   }
-  delegatedContent.value = resolved.content
   pressed = resolved.trigger === pressedTrigger
   onFocusin(event)
 }
@@ -591,7 +576,6 @@ function onDelegatedFocusout(event: FocusEvent) {
     return
   scheduleClose()
   delegatedTrigger.value = null
-  delegatedContent.value = undefined
 }
 
 /** Gives a `trigger` element the listeners the slot's wrapper has in the template, or takes them away. */
@@ -639,13 +623,24 @@ watch(() => props.trigger, (element, before) => {
     listen(element, true)
 }, { immediate: true })
 
-watch(() => props.delegate?.container, (element, before) => {
-  if (before) {
-    listenDelegated(before, false)
+watch(() => props.delegate?.container, (host, _before, onCleanup) => {
+  if (!host)
+    return
+  listenDelegated(host, true)
+  // Removing a row need not send pointerout. Even a press or a short title
+  // that never showed a tip could keep the entire old list alive.
+  const observer = new MutationObserver(() => {
+    if (pressedTrigger && !host.contains(pressedTrigger))
+      pressedTrigger = null
+    if (delegatedTrigger.value && !host.contains(delegatedTrigger.value))
+      clearDelegated()
+  })
+  observer.observe(host, { childList: true, subtree: true })
+  onCleanup(() => {
+    observer.disconnect()
+    listenDelegated(host, false)
     clearDelegated()
-  }
-  if (element)
-    listenDelegated(element, true)
+  })
 }, { immediate: true })
 
 onBeforeUnmount(() => {
@@ -658,8 +653,6 @@ onBeforeUnmount(() => {
   }
   if (props.trigger)
     listen(props.trigger, false)
-  if (props.delegate?.container)
-    listenDelegated(props.delegate.container, false)
 })
 </script>
 

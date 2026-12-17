@@ -3,6 +3,8 @@ import { onBeforeUnmount, reactive, ref } from 'vue'
 import { delay } from '@jush-ai/utils'
 import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
 import { EMPTY_TRANSCRIPT } from '@jush-ai/web-ui/transport/protocol'
+import { latestBlocks, wholeHistory } from '@jush-ai/web-ui/agent/history'
+import { shellTool } from '../fixtures/blocks'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
 import { briefSubagent } from '../fixtures/subagents'
 import GalleryOwnWindows from './GalleryOwnWindows.vue'
@@ -39,8 +41,17 @@ const loadingAgents = reactive([unread()])
 const loadingOpen = ref(true)
 const loadingId = ref<string | null>(loadingAgents[0]!.id)
 const loadingKey = ref(0)
+const copy = briefSubagent().history
+const current = wholeHistory([...latestBlocks(copy), { ...shellTool, run: shellTool.id }])
+function catchingUp(): boolean {
+  return loadingAgents[0]!.history.length < current.length
+}
+function showCopy(): void {
+  loadAgain()
+  loadingAgents[0]!.history = copy
+}
 function finishLoading(): void {
-  arrive(loadingAgents[0]!)
+  loadingAgents[0]!.history = current
 }
 function loadAgain(): void {
   loadingAgents.splice(0, 1, unread())
@@ -85,7 +96,8 @@ function stop(agents: SubagentRecord[]): void {
   <div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
     <GallerySpecimen variant="Loading" wide>
       <div class="mb-3 flex flex-wrap gap-2">
-        <Button variant="ghost" size="sm" @click="finishLoading">Finish Loading</Button>
+        <Button variant="ghost" size="sm" @click="showCopy">Show Saved Copy</Button>
+        <Button variant="ghost" size="sm" :disabled="!catchingUp()" @click="finishLoading">Finish Loading</Button>
         <Button variant="ghost" size="sm" @click="loadAgain">Load Again</Button>
       </div>
       <div class="gallery-frame h-[24rem] overflow-hidden">
@@ -94,6 +106,7 @@ function stop(agents: SubagentRecord[]): void {
           v-model:open="loadingOpen"
           v-model:active-id="loadingId"
           :agents="loadingAgents"
+          :catching-up="catchingUp"
           streamed
           fill
           @abort="stop(loadingAgents)"

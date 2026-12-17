@@ -269,12 +269,15 @@ export function moveRows(scroller: HTMLElement, before: RowsBefore, heights: Map
       break
     }
   }
+  // Read every box before starting any move. Starting a move invalidates
+  // styles, so interleaving the two forces a layout for each following row.
+  const boxes = rows.map((row) => row.getBoundingClientRect())
   // Where the row above starts, relative to its place, and where it ends.
   let aboveOffset = 0
   let aboveBottom = Number.NEGATIVE_INFINITY
   for (const [index, row] of rows.entries()) {
     const key = row.dataset['rowKey']!
-    const box = row.getBoundingClientRect()
+    const box = boxes[index]!
     const now = box.top - top
     const was = before.tops.get(key)
     let from = 0

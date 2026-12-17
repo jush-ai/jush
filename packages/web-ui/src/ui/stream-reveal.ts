@@ -465,15 +465,16 @@ export function fadesIn(element: Element): boolean {
 
 /**
  * Fades `element` in from `at`, the time its step was shown, and calls
- * `done` once it has: a render can stay in the page after its fades end
- * (`useMarkdownBlocks`), and `done` leaves it as it was rendered.
+ * `done` when it finishes in the page. Leave a render that stayed in the
+ * page as it was rendered, but don't rewrite text a later render discarded.
  */
 function fade(element: Element, at: number, done: () => void): void {
   // The class marks what is still fading in, for whoever looks at the page.
   element.classList.add(FADING)
   const animation = element.animate(FADE_IN, { duration: STREAM_PACE.fadeMs, fill: 'backwards' })
   animation.startTime = at
-  // Only a cancel rejects it, which nothing here calls; a fade whose element
-  // left the page runs out all the same.
-  animation.finished.then(done, () => {})
+  animation.finished.then(() => {
+    if (element.isConnected)
+      done()
+  }, () => {})
 }

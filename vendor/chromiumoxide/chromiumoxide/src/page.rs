@@ -320,7 +320,29 @@ impl Page {
         &self,
         capacity: usize,
     ) -> Result<EventStream<T>> {
-        let (request, stream) = EventStream::channel(capacity)?;
+        self.subscribe(capacity, None).await
+    }
+
+    /// Subscribe to matching events only. The predicate runs on the CDP
+    /// handler before enqueueing and must not block. Only matching events
+    /// count toward the capacity and a lag error.
+    pub async fn event_listener_where<T: IntoEventKind>(
+        &self,
+        capacity: usize,
+        accept: fn(&T) -> bool,
+    ) -> Result<EventStream<T>> {
+        self.subscribe(capacity, Some(accept)).await
+    }
+
+    async fn subscribe<T: IntoEventKind>(
+        &self,
+        capacity: usize,
+        accept: Option<fn(&T) -> bool>,
+    ) -> Result<EventStream<T>> {
+        let (mut request, stream) = EventStream::channel(capacity)?;
+        if let Some(accept) = accept {
+            request.filter(accept);
+        }
         self.inner
             .sender()
             .clone()

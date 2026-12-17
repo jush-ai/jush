@@ -410,7 +410,7 @@ async function confirmRemove(): Promise<void> {
   border-top: 1px solid var(--line-subtle);
 }
 
-.skill-list-rows > * + * {
+.skill-list-rows > :where(:not(:first-child)) {
   border-top: 1px solid var(--line-subtle);
 }
 

@@ -103,6 +103,8 @@ export interface StageWindowView {
   icon: Component
   name: string
   tabs: readonly WindowTab[]
+  /** The window is replacing its tabs, not opening or closing any. */
+  stillTabs?: boolean
   current: string | null
   opensTabs?: boolean
   /** It only ever shows its one tab, which its title bar names in place of a tab. */
@@ -875,6 +877,7 @@ function maximizePressed(window: StageWindow): void {
           :icon="view.icon"
           :name="view.name"
           :tabs="view.tabs"
+          :still-tabs="!animated || view.stillTabs"
           :current="view.current"
           :opens-tabs="view.opensTabs"
           :single="view.single"

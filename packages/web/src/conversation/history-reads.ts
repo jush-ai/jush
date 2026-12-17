@@ -53,7 +53,7 @@ const RELEASE_DELAY_MS = 500
 type PageAt =
   | { kind: 'latest' }
   | { kind: 'before' | 'after'; index: number; edge: string }
-  | { kind: 'around'; block: string }
+  | { kind: 'around'; block: string; restore?: boolean }
 
 /** A subagent or a side question whose transcript a holder keeps, by its node. */
 export interface HistoryAgent {
@@ -193,7 +193,12 @@ export function createHistoryReads<T extends HistoryHolder>(
     const began = performance.now()
     const fields = { read: 'page', at: at.kind, node: node ?? holder.id }
     try {
-      const response = await apiRequest(`${path(holder, node)}/transcript?${query}`, { signal: AbortSignal.any([signal(), stop]) })
+      const response = await apiRequest(`${path(holder, node)}/transcript?${query}`, {
+        signal: AbortSignal.any([signal(), stop]),
+        // A saved place is best effort. Offline, the reader can still use
+        // the latest page on disk instead of waiting for a connection.
+        waits: at.kind !== 'around' || !at.restore,
+      })
       const { value: page, bytes } = await readSizedResponse(response, transcriptPageSchema)
       viewRead(holder.id, node)
       logReadAnswered(response, began, { ...fields, blocks: page.blocks.length, bytes }, holder.id)
@@ -300,7 +305,11 @@ export function createHistoryReads<T extends HistoryHolder>(
    * what the page holds out of it, and the reader's scroll reads again.
    */
   async function readInto(holder: T, node: string | null, at: PageAt, stop: AbortSignal): Promise<void> {
-    const joins = () => (at.kind !== 'before' && at.kind !== 'after') || holdsAt(historyOf(holder, node), at.index, at.edge)
+    const joins = () => {
+      if (at.kind === 'around' && at.restore)
+        return shownAtOf(holder, node) === at.block
+      return (at.kind !== 'before' && at.kind !== 'after') || holdsAt(historyOf(holder, node), at.index, at.edge)
+    }
     const disk = at.kind === 'before' ? await kept?.(holder, node, at.index, at.edge) : null
     stop.throwIfAborted()
     if (!joins()) {
@@ -409,11 +418,11 @@ export function createHistoryReads<T extends HistoryHolder>(
    * first, so what the page holds follows it, then the page around it comes
    * and joins the other parts it meets.
    */
-  async function readAround(holder: T, node: string | null, block: string): Promise<void> {
+  async function readAround(holder: T, node: string | null, block: string, options?: { restore: boolean }): Promise<void> {
     const held = () => historyOf(holder, node).windows.some((window) => window.blocks.some((candidate) => candidate.id === block && !candidate.stale))
     showAt(holder, node, block)
     if (!held()) {
-      await read(holder, node, { kind: 'around', block })
+      await read(holder, node, { kind: 'around', block, ...options })
     }
   }
 

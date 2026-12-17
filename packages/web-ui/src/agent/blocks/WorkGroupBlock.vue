@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed } from 'vue'
 import { Layers } from '@lucide/vue'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import Fold from '@jush-ai/web-ui/ui/Fold.vue'
-import { CHROME_ENTER_MS, chromeEntrance } from '@jush-ai/web-ui/ui/chrome-enter'
+import { chromeEntrance } from '@jush-ai/web-ui/ui/chrome-enter'
+import { useChromeEntrance } from '../useChromeEntrance'
 import FunctionalBlock from './FunctionalBlock.vue'
 import StepRow from './StepRow.vue'
 import CommandTimeTag from './CommandTimeTag.vue'
@@ -74,28 +75,14 @@ const request = computed(() => {
   return transcript && call ? transcript.requests().requestOf.get(call.id) ?? null : null
 })
 
-// A step enters once, as it joins, the way a row joining the transcript does:
-// one that joins while the row is open slides in. Opening the row shows the
-// steps that were there, still.
-const entering = ref(new Set<string>())
-const timers = new Set<ReturnType<typeof setTimeout>>()
-const keys = computed(() => props.group.steps.map(stepKey))
-watch(keys, (now, before) => {
-  const joined = now.filter((key) => !before.includes(key))
-  if (joined.length === 0)
-    return
-  entering.value = new Set([...entering.value, ...joined])
-  const timer = setTimeout(() => {
-    timers.delete(timer)
-    entering.value = new Set([...entering.value].filter((key) => !joined.includes(key)))
-  }, CHROME_ENTER_MS)
-  timers.add(timer)
-})
-onBeforeUnmount(() => {
-  for (const timer of timers)
-    clearTimeout(timer)
-  timers.clear()
-})
+// A page can begin midway through a run. Reading its earlier steps changes
+// the window's first block. A parallel call finishing out of order doesn't.
+const isEntering = useChromeEntrance(
+  () => props.group.steps,
+  stepKey,
+  () => isOpen.value ? (transcript ? transcript.liveStart() : props.group.id) : null,
+  'steps',
+)
 
 /**
  * A summed pill opens its file at the first of the run's calls that
@@ -157,7 +144,7 @@ function pick(path: string): void {
             :key="stepKey(step)"
             class="[--found-inset-x:0px]"
             :data-step-id="isOpen ? step.id : undefined"
-            v-bind="chromeEntrance(entering.has(stepKey(step)))"
+            v-bind="chromeEntrance(isEntering(stepKey(step)))"
           >
             <StepRow :step="step" />
           </div>

@@ -147,8 +147,8 @@ function open(): void {
 /** Reads the page's selection, which the field follows. */
 function read(): void {
   // A phone's selection is the system's alone.
-  const now = phone.value ? null : selectionFieldOffer()
   const held = selection.value
+  const now = phone.value ? null : selectionFieldOffer(held?.range)
   if (!now) {
     if (held)
       closeAll()
@@ -337,11 +337,11 @@ watch(pictureField, (picture) => {
 // A reply that renders its text again collapses the selection in Chrome without a
 // `selectionchange`: the change of the text is read as the selection's, so the
 // field never stands for text that went.
-watch(selection, (now, _before, onCleanup) => {
-  if (!now)
+watch(() => selection.value?.object, (object, _before, onCleanup) => {
+  if (!object)
     return
   const observer = new MutationObserver(() => read())
-  observer.observe(now.object, { childList: true, subtree: true, characterData: true })
+  observer.observe(object, { childList: true, subtree: true, characterData: true })
   onCleanup(() => observer.disconnect())
 })
 

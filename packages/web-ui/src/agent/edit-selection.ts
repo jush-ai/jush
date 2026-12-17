@@ -74,6 +74,8 @@ export function useFilePills(): () => boolean {
 export interface TranscriptContext {
   /** The agent: null for the conversation's own, a subagent's id otherwise. */
   node: string | null
+  /** The first block in the live window, or null while reading history. */
+  liveStart(): string | null
   requests(): TranscriptRequests
   /**
    * The directory the agent wrote the block `blockId` in, which its relative

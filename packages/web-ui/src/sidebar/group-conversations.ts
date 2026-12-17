@@ -85,11 +85,20 @@ export function projectGroups(
   conversations: readonly SidebarConversation[],
   sort: SidebarSort,
 ): ProjectGroup[] {
+  // A read receipt can refresh the list. Scan it once, not once per project.
+  const byProject = new Map<string, SidebarConversation[]>()
+  for (const conversation of conversations) {
+    const { projectId } = conversation
+    if (projectId === null)
+      continue
+    const items = byProject.get(projectId)
+    if (items)
+      items.push(conversation)
+    else
+      byProject.set(projectId, [conversation])
+  }
   return projects.flatMap((project) => {
-    const items = sortConversations(
-      conversations.filter((conversation) => conversation.projectId === project.id),
-      sort,
-    )
-    return items.length > 0 ? [{ project, items }] : []
+    const items = byProject.get(project.id)
+    return items ? [{ project, items: sortConversations(items, sort) }] : []
   })
 }

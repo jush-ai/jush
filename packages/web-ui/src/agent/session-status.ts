@@ -73,14 +73,6 @@ export function laneWaiting(load: SessionLoad): boolean {
 }
 
 /**
- * Whether the conversation is still opening for the first time: what joins it
- * now is not new.
- */
-export function isOpening(load: SessionLoad): boolean {
-  return load === 'reading' || load === 'loading' || load === 'opening' || load === 'connecting'
-}
-
-/**
  * What the session pane shows instead of the transcript:
  *
  * - `empty` is an open conversation with no messages yet: the composer under it

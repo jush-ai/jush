@@ -138,27 +138,17 @@ const iconPx = useIconPx()
       class="pointer-events-none absolute z-20 inline-flex w-chip min-h-chip -translate-x-1/2 items-center"
       :style="scrollPlace"
     >
-      <Transition
-        appear
-        :duration="200"
-        enter-active-class="transition-opacity duration-200 ease-out"
-        leave-active-class="transition-opacity duration-200 ease-out"
-        enter-from-class="opacity-0"
-        leave-to-class="opacity-0"
-      >
-        <IconButton
-          v-if="showScrollToBottom"
-          class="pointer-events-auto"
-          :icon="ChevronDown"
-          variant="solid"
-          size="chip"
-          circle
-          :aria-label="t('dock.scrollToBottom')"
-          data-scroll-to-bottom
-          @click="emit('scrollToBottom')"
-          @transitionend.stop
-        />
-      </Transition>
+      <IconButton
+        v-if="showScrollToBottom"
+        class="pointer-events-auto"
+        :icon="ChevronDown"
+        variant="solid"
+        size="chip"
+        circle
+        :aria-label="t('dock.scrollToBottom')"
+        data-scroll-to-bottom
+        @click="emit('scrollToBottom')"
+      />
     </span>
     <!--
       Catching up is said over the transcript's end, centred over the column,

@@ -238,7 +238,9 @@ onBeforeUnmount(() => {
 // A render's images and videos take their tile before they paint; one still
 // loading takes it again when its size arrives, and every one again when the
 // message's width changes.
-const { width } = useElementSize(root)
+// Most messages have no tiles. Measuring them on mount forces a layout on
+// each scroll that draws another row.
+const { width } = useElementSize(computed(() => pictures.value.length ? root.value : null))
 watch(width, () => {
   if (root.value)
     fitMessageMedia(root.value)

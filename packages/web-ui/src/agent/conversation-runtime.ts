@@ -244,12 +244,12 @@ export class ConversationRuntime {
   }
 
   /**
-   * Whether the page holds what the session says now: connected, with the
-   * root's transcript current. Every event the client brings is seen here,
-   * so a caller that watches it sees the moment a read again ends.
+   * Whether the page holds the current transcript of `node`, the root by
+   * default. Each child catches up separately after its disk copy shows.
+   * Each event the client brings notifies watchers when a read ends.
    */
-  get caughtUp(): boolean {
-    return this.client.value?.holdsCurrent(this.options.state.id) ?? false
+  caughtUp(node = this.options.state.id): boolean {
+    return this.client.value?.holdsCurrent(node) ?? false
   }
 
   /**

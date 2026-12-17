@@ -1,5 +1,5 @@
 import { shallowRef } from 'vue'
-import { isPicture, PICTURE } from './context-menu'
+import { isPicture, PICTURE, selectionRects } from './context-menu'
 
 /**
  * A selection a list draws itself in place of the browser's, so that it
@@ -123,14 +123,13 @@ export function selectionShapes(range: Range, root: HTMLElement): DrawnShapes {
     const parent = node.parentElement
     if (!(node instanceof Text) || !parent || parent.closest(`${PICTURE}, ${CARD}`) || selectsNone(parent))
       return
-    const part = document.createRange()
-    part.setStart(node, node === range.startContainer ? range.startOffset : 0)
-    part.setEnd(node, node === range.endContainer ? range.endOffset : node.length)
+    const start = node === range.startContainer ? range.startOffset : 0
+    const end = node === range.endContainer ? range.endOffset : node.length
     const block = blockOf(parent)
     const blockStyle = style(block)
     const height = Number.parseFloat(blockStyle.lineHeight) || Number.parseFloat(blockStyle.fontSize) * 1.2
     const font = style(parent).font
-    for (const rect of part.getClientRects()) {
+    for (const rect of selectionRects({ node, start, end })) {
       if (rect.width < 1)
         continue
       const mid = rect.top + rect.height / 2
@@ -214,10 +213,7 @@ function lastLine(range: Range, lines: Line[]): Line | null {
   const { endContainer, endOffset } = range
   if (!(endContainer instanceof Text) || endOffset === 0)
     return null
-  const letter = document.createRange()
-  letter.setStart(endContainer, endOffset - 1)
-  letter.setEnd(endContainer, endOffset)
-  const box = [...letter.getClientRects()].at(-1)
+  const box = [...selectionRects({ node: endContainer, start: endOffset - 1, end: endOffset })].at(-1)
   if (!box)
     return null
   const mid = box.top + box.height / 2

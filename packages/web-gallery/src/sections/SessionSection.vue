@@ -532,17 +532,6 @@ function toggleReturnedCommand(command: TerminalRecord | undefined, end: Pick<Te
 const fillPane = computed(() => view.value === 'session')
 const editVersion = computed(() => ({ epoch: 'gallery-session', revision: editRevision.value }))
 
-watch(
-  view,
-  (next) => {
-    if (next !== 'windows') {
-      return
-    }
-    exhibitOpen.value = true
-    exhibitAgentId.value = firstRunningSubagentId(agents)
-  },
-  { immediate: true },
-)
 // The Frame view: the whole app frame, with the conversation's work in windows over it.
 const frameSidebarWidth = ref<number>(SIDEBAR_WIDTH.default)
 const frameProjects = ref(demoProjects())
@@ -3682,7 +3671,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="Loading an Agent"
-        note="A conversation opens without its agents' transcripts, so the Agents window may show a child the page holds none of: a live child's transcript comes from its session once the window shows it, and a finished child's latest page is read. Until it is there the window says Loading agent… in place of the transcript, never an empty one; Finish Loading here brings the live child's transcript. A read that fails says the agent couldn’t load, with the reason under it and Retry, which loads again: here Retry's read brings the transcript a moment later, and Fail Again shows the failure anew. The status bar stays under either, since it reads the child's record, not its transcript."
+        note="The Agents window shows the saved copy of a transcript if it has one. Otherwise, it says Loading agent… until the transcript arrives. Choose Show Saved Copy, then Finish Loading: the steps that happened while the window was closed appear in place. If a read fails, Retry loads the transcript again. The status bar stays visible throughout."
       >
         <GalleryAgentLoading />
       </GallerySection>
@@ -3856,7 +3845,7 @@ onBeforeUnmount(() => {
       <GallerySection title="Catching Up" note="While the page is behind the conversation’s session, a spinner stands centred over the transcript’s end, a step above the dock’s top part, where what it waits for will appear: the lane is not open, or it is and the transcript is read again. It takes no room, so nothing in the transcript moves; it shows only past half a second. Switch Back opens the conversation again from its copy: the spinner turns until the reply written meanwhile joins. Lose the Connection drops the lane for four seconds.">
         <GalleryCatchingUp />
       </GallerySection>
-      <GallerySection title="Transcript Entrance" note="Restored history appears without motion. Only blocks appended after restoration enter; switching or scrolling back to existing blocks does not replay their entrance.">
+      <GallerySection title="Transcript Entrance" note="Restore the list or load an earlier page. Existing rows appear in place. Append a live block and only the new row slides in. Start parallel calls, expand the group, then finish the first call. Its step slides in above the others.">
         <GalleryTranscriptEntrance />
       </GallerySection>
       <GallerySection title="Edit and Resend" note="Shared editor, durable confirmation and recovery states. Regenerate in the last answer’s footer sends the last message again unchanged, without opening the editor: its answer dims until the outcome, which the buttons choose as for a save; a lost confirmation opens the editor with Retry, a conflict opens it with the message. Up Arrow in the empty composer opens the editor on the last message, whose first line says Editing message, right above the message. An edited message shows its versions under it, and a regenerated answer in its footer: the arrows show the version before and after, and wait while an edit is sent. The last message carries two comments: its editor counts them in the pill at the start of the message's line, whose click steps through their boxes in the reply, marked Sent, each with Delete while the edit is open, and the new version holds the ones left when it is sent.">
@@ -4010,7 +3999,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="Scroll Control Without Task Chips"
-        note="Scroll up, then return to the bottom. The left-aligned arrow fades inside a permanent control row. Transcript padding includes that row even when the arrow is hidden."
+        note="Scroll up, then click the arrow above the composer to return to the bottom. The arrow takes no room in the transcript. A conversation that reopens above the end shows the arrow in place, without an entrance."
       >
         <GalleryConnectedSession :show-activity="false" />
       </GallerySection>

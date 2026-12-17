@@ -208,7 +208,7 @@ function finishFollow(strip: HTMLElement): void {
 // would run ahead of it or behind, and the tabs on one side would move first.
 function scrollStripTo(strip: HTMLElement, target: number): void {
   cancelScroll()
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  if (props.still || matchMedia('(prefers-reduced-motion: reduce)').matches) {
     strip.scrollLeft = target
     return
   }
@@ -959,6 +959,13 @@ watch(leading, (now, before) => {
     resizeObserver?.observe(now)
   }
 }, { flush: 'post' })
+
+// The previous tab can still be scrolling into view when the strip is
+// replaced. Its target belongs to that strip, not the new one.
+watch(() => props.still, (still) => {
+  if (still)
+    cancelScroll()
+})
 
 // Crossing the phone's width changes what scrolls and the room a tab has.
 watch(phone, () => {

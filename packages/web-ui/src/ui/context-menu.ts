@@ -676,6 +676,30 @@ function visible(item: SelectedItem): boolean {
   return !('start' in item) || /\S/.test(item.node.data.slice(item.start, item.end))
 }
 
+// Every live range costs the browser work on each change of the text, even
+// after the last read and until collection. A long selection is measured
+// every frame. Share one measuring range, never the selection itself.
+let measuring: Range | undefined
+
+/** The range to measure now. The next measurement moves it. */
+function measureSelection(head: SelectedItem, tail: SelectedItem): Range {
+  const part = measuring ??= document.createRange()
+  if ('start' in head)
+    part.setStart(head.node, head.start)
+  else
+    part.setStartBefore(head.node)
+  if ('start' in tail)
+    part.setEnd(tail.node, tail.end)
+  else
+    part.setEndAfter(tail.node)
+  return part
+}
+
+/** The boxes of the selected part of a text node or of a selected picture. */
+export function selectionRects(item: SelectedItem): DOMRectList {
+  return measureSelection(item, item).getClientRects()
+}
+
 /** Whether the whitespace `item` selects is drawn: kept by its style, or given a width. */
 function drawn(item: SelectedItem): boolean {
   if (!('start' in item))
@@ -683,10 +707,7 @@ function drawn(item: SelectedItem): boolean {
   const space = item.node.parentElement ? getComputedStyle(item.node.parentElement).whiteSpace : ''
   if (space.startsWith('pre') || space === 'break-spaces')
     return true
-  const part = document.createRange()
-  part.setStart(item.node, item.start)
-  part.setEnd(item.node, item.end)
-  return [...part.getClientRects()].some((rect) => rect.width > 0)
+  return [...selectionRects(item)].some((rect) => rect.width > 0)
 }
 
 /** The object `node` belongs to: the nearest element around it that declares its menu. */
@@ -724,8 +745,9 @@ function ownedBy(item: SelectedItem, object: Element): boolean {
  * takes a picture of the reply still is.
  *
  * Null when it selects no character but whitespace, or starts in a text field.
+ * A field reading the same selection as the reply grows keeps its range.
  */
-export function readSelection(): SelectionReading | null {
+export function readSelection(held?: Range): SelectionReading | null {
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || selection.rangeCount === 0)
     return null
@@ -743,17 +765,12 @@ export function readSelection(): SelectionReading | null {
   // its content, as the space after a bold word; the line break between two
   // blocks, or one in a footer, selects nothing.
   const counts = (item: SelectedItem) => visible(item) || (drawn(item) && (!candidate || ownedBy(item, candidate)))
-  const head = items.find(counts)!
-  const tail = items.findLast(counts)!
-  const range = document.createRange()
-  if ('start' in head)
-    range.setStart(head.node, head.start)
-  else
-    range.setStartBefore(head.node)
-  if ('start' in tail)
-    range.setEnd(tail.node, tail.end)
-  else
-    range.setEndAfter(tail.node)
+  const part = measureSelection(items.find(counts)!, items.findLast(counts)!)
+  // The field compares both readings to decide whether to keep its draft.
+  // Never move the range it already holds.
+  const range = held && held.startContainer === part.startContainer && held.startOffset === part.startOffset &&
+    held.endContainer === part.endContainer && held.endOffset === part.endOffset
+    ? held : part.cloneRange()
   return { text: selectedText(range), range, object }
 }
 
@@ -848,15 +865,8 @@ export function selectedLinesBounds(range: Range): DOMRect | null {
   let top = Infinity
   let right = -Infinity
   let bottom = -Infinity
-  const part = document.createRange()
   for (const item of selectedItems(range)) {
-    if ('start' in item) {
-      part.setStart(item.node, item.start)
-      part.setEnd(item.node, item.end)
-    } else {
-      part.selectNode(item.node)
-    }
-    for (const rect of part.getClientRects()) {
+    for (const rect of selectionRects(item)) {
       if (rect.width === 0)
         continue
       left = Math.min(left, rect.left)
@@ -913,8 +923,8 @@ export interface SelectionFieldOffer extends ResolvedSelection {
  * (`readSelection`, `selectionField`). Null for any other selection, one across
  * two messages or in a text field included.
  */
-export function selectionFieldOffer(): SelectionFieldOffer | null {
-  const reading = readSelection()
+export function selectionFieldOffer(held?: Range): SelectionFieldOffer | null {
+  const reading = readSelection(held)
   const object = reading?.object
   const offer = object ? declarations.get(object)?.selectionField : undefined
   if (!reading || !object || !offer)
