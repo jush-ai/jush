@@ -5,9 +5,9 @@ import { pageLog } from '../infra/log'
 import { viewReady } from '../infra/view-timing'
 import type { ProviderFailureFacts } from '@jush-ai/protocol'
 import { computed, nextTick, onBeforeUnmount, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { useDebounceFn, useElementSize, useResizeObserver } from '@vueuse/core'
+import { useDebounceFn, useResizeObserver } from '@vueuse/core'
 import type { QueuedMessage, SessionPhase } from '@jush-ai/protocol'
-import { useBlockVirtualizer, type PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
+import { sameEnd, useBlockVirtualizer, type PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
 import { compactionSummaryTokens } from './visible-blocks'
 import { isTextBlockStreaming, isThinkingBlockStreaming } from './block-streaming'
 import { rowKey } from './row-key'
@@ -95,6 +95,8 @@ const props = withDefaults(defineProps<{
   phase: SessionPhase
   bottomOffset: number
   persistedScrollState: PersistedScrollState | undefined
+  /** A minimized window can keep its list mounted without showing it. */
+  onScreen?: boolean
   /** Where the transcript ends (`transcriptEnd`), while the list shows its latest window: a list left while it ended elsewhere reopens at its end. */
   transcriptEnd?: string
   /** Hide editing actions on user bubbles. */
@@ -187,6 +189,7 @@ const props = withDefaults(defineProps<{
   atStart: true,
   atEnd: true,
   latest: true,
+  onScreen: true,
 })
 
 const emit = defineEmits<{
@@ -363,7 +366,7 @@ const summaryTokens = keptComputed(() => new Map([
   ...compactionSummaryTokens(props.blocks),
 ]))
 // Catching up and paging through history show existing content, not arrivals.
-const live = computed(() => props.latest && (props.load ?? 'ready') === 'ready' && !props.catchingUp)
+const live = computed(() => props.onScreen && props.latest && (props.load ?? 'ready') === 'ready' && !props.catchingUp)
 const isEntering = useChromeEntrance(
   () => renderBlocks.value,
   keyOf,
@@ -456,6 +459,7 @@ const {
   measureElement,
   scrollOffset,
   placed,
+  restoreScroll,
   isAtBottom,
   scrollToBottom,
   keepEnd,
@@ -476,7 +480,9 @@ const {
   })
 
 function savePlace(): void {
-  const state = getPersistedState()
+  // A conversation can have many children. Keep only the height needed to
+  // reopen a tall reply, not a window of heights for each child ever read.
+  const state = getPersistedState(props.node ? 'anchor' : 'window')
   // A list left before it had rows has no new place to save.
   if (!state)
     return
@@ -487,7 +493,18 @@ function savePlace(): void {
   }
   emit('saveScrollState', props.conversationId, state)
 }
-onBeforeUnmount(savePlace)
+// A minimized window can keep this same list and its open steps. Compare
+// with the end the reader left, not the one a later unmount would see.
+watch(() => props.onScreen, (shown) => {
+  if (!shown)
+    savePlace()
+  else if (!props.revealBlockId && !sameEnd(props.persistedScrollState?.end, props.transcriptEnd))
+    keepEnd()
+}, { flush: 'post' })
+onBeforeUnmount(() => {
+  if (props.onScreen)
+    savePlace()
+})
 
 // The runs the reader or a reveal opened, which stay open while the list shows
 // this transcript.
@@ -611,7 +628,7 @@ provideOriginRevealer((origin) => {
     : openOrigin(origin)
 })
 
-const { height: viewportHeight } = useElementSize(scrollContainer)
+const viewportHeight = ref(0)
 
 useFollowSentMessages(() => renderBlocks.value, rowKey, () => props.latest, () => live.value, scrollToBottom)
 
@@ -669,13 +686,13 @@ const hasStale = computed(() => props.blocks.some((block) => block.stale))
 // the transcript the reader is at when the page arrives. The host reads each
 // page once.
 watch(
-  [nearStart, nearEnd, hasStale, () => props.blocks, () => props.revealBlockId, placed],
+  [nearStart, nearEnd, hasStale, () => props.blocks, () => props.revealBlockId, placed, () => props.onScreen],
   () => {
     // A block being brought into view places the list first. Until then, the
     // list's scroll position belongs to the window shown before. A list that
     // has not placed itself yet is at its first layout, whose offset is 0:
     // it is not near the start, it is not anywhere yet.
-    if (paneStatus.value || props.revealBlockId || !placed.value) {
+    if (!props.onScreen || paneStatus.value || props.revealBlockId || !placed.value) {
       return
     }
     const before = nearStart.value || hasStale.value
@@ -704,7 +721,7 @@ const SHOWN_SETTLE_MS = 200
 let toldShown: string | null | undefined
 let toldWithin = 0
 function tellShownNow(): void {
-  if (paneStatus.value || props.revealBlockId) {
+  if (!props.onScreen || paneStatus.value || props.revealBlockId) {
     return
   }
   // At the end of a window that holds the transcript from its start the
@@ -805,12 +822,16 @@ watch(
 // The list's own height changes, as when a phone's on-screen keyboard opens
 // over the page and the app shrinks above it (`phone-page.ts`). A reader at the
 // end stays there, with the latest in view.
-let listHeight: number | null = null
 useResizeObserver(scrollContainer, ([entry]) => {
-  const height = entry?.contentRect.height ?? null
-  const changed = listHeight !== null && height !== listHeight
-  listHeight = height
-  if (changed && isAtBottom.value)
+  const height = entry?.contentRect.height ?? 0
+  if (height === viewportHeight.value)
+    return
+  viewportHeight.value = height
+  if (!height)
+    return
+  if (!placed.value)
+    void nextTick(restoreScroll)
+  else if (isAtBottom.value)
     keepEnd()
 })
 

@@ -1,6 +1,12 @@
+<script lang="ts">
+// The page can discard the children of an idle conversation and read them
+// again as new records. Only their IDs and reading places survive that.
+const places = new WeakMap<ChatSessionState | readonly SubagentRecord[], Map<string, PersistedScrollState>>()
+</script>
+
 <script setup lang="ts">
 import { t } from './locales/text'
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { Bot } from '@lucide/vue'
 import type { InstructionEntry } from '@jush-ai/protocol'
 import type { RequestOutputReading } from '@jush-ai/conversation-client'
@@ -12,8 +18,10 @@ import RequestOutputMeter from './RequestOutputMeter.vue'
 import { provideLiveCalls } from './live-calls'
 import { agentCompaction, subagentActivity, subagentTabs, type SubagentRecord } from './subagents'
 import { useCallTerminals, type TerminalRecord } from './terminals'
-import { latestBlocks, shownWindow, transcriptEnd, windowEdges, type TranscriptReveal } from './history'
+import { latestBlocks, transcriptEnd, type TranscriptReveal } from './history'
+import { useTranscriptWindow, type PageReader } from './useTranscriptWindow'
 import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
+import type { ChatSessionState } from './types'
 import type { UsageLimits } from './context-usage'
 import type { CostShown } from './context-cost'
 import { loadedInstructions } from './instructions'
@@ -28,8 +36,9 @@ import { shownError, type ShownError } from '../infra/errors'
 
 const props = withDefaults(
   defineProps<{
-    /** The conversation the agents belong to, which their lists' lines in the log are written under. */
-    conversation?: string
+    /** The conversation the agents belong to. A standalone window has only its list of agents. */
+    conversation?: ChatSessionState
+    onScreen: boolean
     agents: readonly SubagentRecord[]
     /** The conversation's commands: a child's running calls show theirs. */
     terminals?: readonly TerminalRecord[]
@@ -61,6 +70,7 @@ const props = withDefaults(
      * reads nothing and shows what it is given.
      */
     readLatest?: (id: string) => Promise<void>
+    readAround?: PageReader
     /**
      * Whether the page has, or is opening, a session whose lane follows the
      * child the panel shows and those read ahead, live or finished. Without
@@ -112,19 +122,37 @@ const active = computed(() => tabs.value.find((agent) => agent.id === activeId.v
 const catchingUp = computed(() => !!active.value && !!props.catchingUp?.(active.value.id))
 const commandOf = useCallTerminals(() => props.terminals)
 provideLiveCalls((toolUseId) => active.value ? commandOf(active.value.id, toolUseId) : undefined)
-// A child's transcript shows the window around the block in view, its latest
-// at first, and the pages beside it as the reader scrolls.
-const shown = computed(() => active.value ? shownWindow(active.value.history, active.value.shownAt) : null)
-const shownEdges = computed(() => active.value && shown.value ? windowEdges(active.value.history, shown.value) : null)
-// The panel outlives a tab switch. Keep the place, not a mounted list or an
-// agent the conversation no longer holds. The active tab is already the new
-// one when the old list unmounts.
-const places = new WeakMap<SubagentRecord, PersistedScrollState>()
-function savePlace(id: string, state: PersistedScrollState): void {
-  const agent = props.agents.find((each) => each.id === id)
-  if (agent)
-    places.set(agent, state)
+// The outgoing list knows its ID even after the next tab is selected.
+const owner = computed(() => props.conversation ?? props.agents)
+// Minimizing can release the transcript without changing the selected ID.
+// Read the place again when the next list mounts, even for the same ID.
+function place(): PersistedScrollState | undefined {
+  return active.value ? places.get(owner.value)?.get(active.value.id) : undefined
 }
+function savePlace(id: string, state: PersistedScrollState): void {
+  let saved = places.get(owner.value)
+  if (!state.anchor) {
+    saved?.delete(id)
+    return
+  }
+  if (!saved) {
+    saved = new Map()
+    places.set(owner.value, saved)
+  }
+  saved.set(id, state)
+}
+// A minimized window keeps the list it was showing, including open steps,
+// but never opens a new one or fetches a missing page in the background.
+const list = ref<InstanceType<typeof AgentMessageList>>()
+const showing = computed(() => props.onScreen || !!list.value)
+const { shown, shownEdges, openingPage, reveal } = useTranscriptWindow(props, {
+  agent: () => active.value,
+  node: () => active.value?.id ?? null,
+  ready: () => showing.value && !!active.value?.history.windows.length,
+  scroll: place,
+  show: (block) => emit('shown', active.value!.id, block, 0),
+  revealed: () => emit('revealed'),
+})
 /**
  * Each child's read of its latest page while it runs, or once it failed, by the
  * child's id. A child the map does not name was read, or never needed to be.
@@ -161,10 +189,12 @@ function readLatest(id: string): Promise<void> | undefined {
 watch(
   () => {
     const agent = active.value
-    return agent && agent.history.windows.length === 0 && !props.streamed ? agent.id : null
+    return props.onScreen && agent && agent.history.windows.length === 0 && !props.streamed ? agent.id : null
   },
   (id) => {
-    if (id !== null && !reads.has(id)) {
+    // Asking again reclaims a pending read before the history reader
+    // cancels it. Only a failed read waits for an explicit retry.
+    if (id !== null && reads.get(id)?.phase !== 'failed') {
       void readLatest(id)
     }
   },
@@ -177,6 +207,8 @@ watch(
  * arrives shows at once.
  */
 const load = computed(() => {
+  if (!showing.value || openingPage.value)
+    return { phase: 'loading' as const }
   const agent = active.value
   if (!agent || agent.history.windows.length > 0) {
     return null
@@ -218,29 +250,32 @@ const context = computed(() => {
       />
       <AgentMessageList
         v-else
+        ref="list"
         :key="active.id"
         class="min-h-0 flex-1"
         :conversation-id="active.id"
-        :conversation="props.conversation"
+        :on-screen="onScreen"
+        :conversation="conversation?.id"
         :node="active.id"
         :cwd="active.cwd"
         :elsewhere="active.device !== null"
-        :blocks="shown?.blocks ?? []"
-        :at-start="shownEdges?.atStart ?? true"
-        :at-end="shownEdges?.atEnd ?? true"
+        :blocks="shown.blocks"
+        :window-start="shown.start"
+        :at-start="shownEdges.atStart"
+        :at-end="shownEdges.atEnd"
         :activity="subagentActivity(active)"
         :failures="active.failures"
         :pending-steers="[]"
         :queue="[]"
         :phase="active.phase === 'running' ? active.sessionPhase : 'idle'"
         :bottom-offset="16"
-        :latest="shownEdges?.atEnd ?? true"
+        :latest="shownEdges.atEnd"
         :catching-up="catchingUp"
-        :transcript-end="shownEdges?.atEnd ? transcriptEnd(active.history) : undefined"
-        :persisted-scroll-state="places.get(active)"
+        :transcript-end="shownEdges.atEnd ? transcriptEnd(active.history) : undefined"
+        :persisted-scroll-state="place()"
         read-only
         @save-scroll-state="savePlace"
-        :reveal-block-id="reveal?.node === active.id ? reveal.blockId : null"
+        :reveal-block-id="reveal?.blockId ?? null"
         @revealed="emit('revealed')"
         @read-before="emit('read', active.id)"
         @read-after="emit('readAfter', active.id)"

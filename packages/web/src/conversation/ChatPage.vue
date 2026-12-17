@@ -247,21 +247,6 @@ watch(
   { immediate: true, flush: 'post' },
 )
 
-// A subagent's window reads independently of the root's opening place.
-watch(
-  [() => store.reveal, () => conversation.value && transcriptShown(conversation.value.load) ? conversation.value.id : null],
-  ([reveal, id]) => {
-    const current = conversation.value
-    if (reveal?.node && current && reveal.conversationId === id) {
-      void store.history.readAround(current, reveal.node, reveal.blockId).catch(() => {
-        if (store.reveal === reveal)
-          store.reveal = null
-      })
-    }
-  },
-  { immediate: true },
-)
-
 /** Goes to the call that started a command a report names, wherever it lies. */
 function revealCommand(current: Conversation, commandId: string): void {
   readHistory(store.history.findCommand(current, commandId).then((at) => {
@@ -482,7 +467,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @reveal="(at) => (store.reveal = { conversationId: conversation!.id, ...at })"
     @open-conversation="(at) => navigation.openAt(at.conversationId, at.node, at.blockId)"
     :read-block="readBlock"
-    :read-around="(block, options) => store.history.readAround(conversation!, null, block, options)"
+    :read-around="(node, block, options) => store.history.readAround(conversation!, node, block, options)"
     :reveal-command="revealCommandOf"
     @read-before="readHistory(store.history.readBefore(conversation!, null))"
     @read-after="readHistory(store.history.readAfter(conversation!, null))"

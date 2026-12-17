@@ -5,7 +5,7 @@ import { AT_END_PX, BOTTOM_THRESHOLD_PX, distanceFromBottom } from './scroll-bot
 import { FOLD_MS } from '../ui/fold'
 import { pageLog } from '../infra/log'
 import { deviceSystem } from '../auth/device-unlock'
-import { revealOffset } from '../ui/reveal'
+import { drawnScale, revealOffset } from '../ui/reveal'
 import { windowHeight } from '../ui/window-height'
 import { prefersReducedMotion } from '../ui/stream-reveal'
 import { keptStill, moveRows, rowsBefore, rowTails, scrolledRows, stopRowMoves, tailDisplaced, type KeptRow, type RowsBefore, type RowTail } from './row-motion'
@@ -390,6 +390,12 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       // virtualizer also reports, once a scroll ends, the one it read last.
       observeElementOffset: (instance, report) =>
         observeElementOffset(instance, (offset, isScrolling) => {
+          // A scroll can settle after the window disappears. A hidden
+          // scroller reads as zero, but keeps its offset when it returns.
+          if (instance.scrollRect?.height === 0) {
+            report(instance.scrollOffset ?? offset, false)
+            return
+          }
           report(scrollContainer.value ? viewTop(scrollContainer.value) : offset + rowsShift.value, isScrolling)
           // Read the anchor after the virtualizer has the same offset.
           if (isScrolling)
@@ -426,7 +432,9 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         const known = instance.itemSizeCache.get(key)
         // A hidden list can report a line for every letter. Keep its last
         // measurements until the rows have a width to wrap at again.
-        const width = entry?.borderBoxSize?.[0]?.inlineSize ?? element.getBoundingClientRect().width
+        // Both widths are layout pixels. A window scaling into place does
+        // not rewrap the text, even though its drawn width changes.
+        const width = entry?.borderBoxSize?.[0]?.inlineSize ?? element.offsetWidth
         if (width <= 0)
           return known ?? estimateSize(index)
         noteRowWidth(element, width)
@@ -661,7 +669,9 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
           || [...was.controls].some((control) => !control.isConnected)))
       readerRows.clear()
       readerControl = null
-      if (!el)
+      // A fold can finish after the reader minimized the window. Its
+      // hidden scroll range is zero, not a return to the end.
+      if (!el?.clientHeight)
         return
       const dist = distanceFromBottom(el)
       endDistance.value = dist
@@ -774,13 +784,14 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * Where the element `part` names stands inside the row at `index` as drawn;
    * null while the row does not draw it.
    */
-  function partBox(index: number, part: string): { top: number, height: number } | null {
-    const row = scrollContainer.value?.querySelector(`[data-index="${index}"]`)
+  function partBox(el: HTMLElement, index: number, part: string): { top: number, height: number } | null {
+    const row = el.querySelector(`[data-index="${index}"]`)
     const found = row?.querySelector(part)
     if (!row || !found)
       return null
     const box = found.getBoundingClientRect()
-    return { top: box.top - row.getBoundingClientRect().top, height: box.height }
+    const scale = drawnScale(el)
+    return { top: (box.top - row.getBoundingClientRect().top) / scale, height: box.height / scale }
   }
 
   function placeRevealed(index: number, size: number, coveredBottom: number, part?: string): void {
@@ -788,7 +799,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     if (!el)
       return
     const view = el.clientHeight - coveredBottom
-    const box = part === undefined ? null : partBox(index, part)
+    const box = part === undefined ? null : partBox(el, index, part)
     // A part stands where the rule places it, its row starting above it by as
     // much.
     revealRoom = box ? revealOffset(box.height, view) - box.top : revealOffset(size, view)
@@ -1032,6 +1043,10 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * before paint.
    */
   function followEnd(): void {
+    // When the list has no layout, keep the last visible distance. The
+    // viewport's resize observer places a following list when it returns.
+    if (virtualizer.value.scrollRect?.height === 0)
+      return
     if (!isRestored.value || !shouldAutoScroll.value || holdsView()) {
       // The list grew or shrank without following: its end moved off or
       // into the view with no scroll to say so.
@@ -1376,9 +1391,10 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const at = readAt
     const row = at && at.key === String(key) ? instance.elementsCache.get(key) : undefined
     const read = at && row ? readBlock(row, at) : null
-    if (!at || !row || !read)
+    const el = scrollContainer.value
+    if (!at || !row || !read || !el?.clientHeight)
       return null
-    const inRow = read.element.getBoundingClientRect().top - row.getBoundingClientRect().top
+    const inRow = (read.element.getBoundingClientRect().top - row.getBoundingClientRect().top) / drawnScale(el)
     readAt = { ...at, ...read, inRow }
     return inRow - at.inRow
   }
@@ -1390,7 +1406,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
   function noteRowWidth(row: Element, width: number): void {
     const was = rowWidths.get(row)
     rowWidths.set(row, width)
-    if (was === undefined || Math.abs(width - was) < 0.5 || !isRestored.value || reflowing)
+    if (was === undefined || Math.abs(width - was) <= 0.5 || !isRestored.value || reflowing)
       return
     reflowing = true
     keepsEnd = shouldAutoScroll.value && !holdsView()
@@ -1405,19 +1421,20 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const el = scrollContainer.value
     const at = readAt
     const row = el && at ? el.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(at.key)}"]`) : null
-    if (!row || !at)
+    if (!row || !at || !el?.clientHeight)
       return null
-    const { top, offset } = paragraphPlace(row, at)
+    const scale = drawnScale(el)
+    const { top, offset } = paragraphPlace(row, at, scale)
     // The rows stand in a box that may start below the scrolled content's top.
-    const rowsTop = (row.offsetParent ?? el!).getBoundingClientRect().top - el!.getBoundingClientRect().top + el!.scrollTop
-    return { key: at.key, inRow: rowsTop + top - row.getBoundingClientRect().top, offset }
+    const rowsTop = (row.offsetParent ?? el).getBoundingClientRect().top - el.getBoundingClientRect().top
+    return { key: at.key, inRow: (rowsTop + top - row.getBoundingClientRect().top) / scale + el.scrollTop, offset }
   }
   /** Where the paragraph stands now and where to keep it in the view. */
-  function paragraphPlace(row: HTMLElement, at: ParagraphPlace): { top: number, offset: number } {
+  function paragraphPlace(row: HTMLElement, at: ParagraphPlace, scale: number): { top: number, offset: number } {
     const { block, reached } = blockOf(row, at.path)
     const { top, height } = block.getBoundingClientRect()
     // A paragraph that is gone leaves its nearest block in its place.
-    return { top, offset: reached && at.above > 0 ? -at.above * height : at.offset }
+    return { top, offset: reached && at.above > 0 ? -at.above * height / scale : at.offset }
   }
   /** Keeps the reader's paragraph in view before the update draws the rows. */
   function placeAcrossReflow(): void {
@@ -1504,11 +1521,19 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const at = readAt
     const row = el && at ? el.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(at.key)}"]`) : null
     const read = row && at ? readBlock(row, at) : null
-    if (!el || !at || !row || !read)
+    if (!el?.clientHeight || !at || !row || !read)
       return
-    const box = read.element.getBoundingClientRect()
-    const offset = box.top - el.getBoundingClientRect().top
-    readAt = { ...at, ...read, offset, above: offset < 0 && box.height > 0 ? -offset / box.height : 0, inRow: box.top - row.getBoundingClientRect().top }
+    readAt = { ...at, ...read, ...paragraphOffsets(row, read.element, el.getBoundingClientRect().top, drawnScale(el)) }
+  }
+  /** Keep both offsets in scroll coordinates, even while the window scales. */
+  function paragraphOffsets(row: Element, element: Element, viewTop: number, scale: number) {
+    const box = element.getBoundingClientRect()
+    const offset = box.top - viewTop
+    return {
+      offset: offset / scale,
+      above: offset < 0 && box.height > 0 ? -offset / box.height : 0,
+      inRow: (box.top - row.getBoundingClientRect().top) / scale,
+    }
   }
   /** The first of `children` from `from` on that stands in the flow and has a height. */
   function inFlow(children: HTMLCollection, from: number): number {
@@ -1529,7 +1554,11 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     if (!el || blocks.value.length === 0)
       return
     const st = viewTop(el)
-    const containerTop = el.getBoundingClientRect().top
+    const view = el.getBoundingClientRect()
+    if (!view.height)
+      return
+    const scale = drawnScale(el)
+    const containerTop = view.top
     for (const item of virtualItems.value) {
       // The loading row at an edge is no content: a page that arrives above
       // it moves what the reader reads, and an anchor on the row would leave
@@ -1545,13 +1574,13 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         lastAnchor = {
           blockId: block.id,
           anchorIndex: item.index,
-          offsetPx: anchorEl.getBoundingClientRect().top - containerTop,
+          offsetPx: (anchorEl.getBoundingClientRect().top - containerTop) / scale,
           scrollTop: st,
           start: item.start,
           key: keyOf(block),
           type: block.type,
         }
-        const bottom = containerTop + el.clientHeight
+        const bottom = view.bottom
         let read = anchorEl
         let found = blockAt(read, containerTop, bottom)
         const next = found.last ? el.querySelector<HTMLElement>(`[data-index="${item.index + 1}"]`) : null
@@ -1561,15 +1590,11 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         }
         const path = found.path
         const element = blockOf(read, path).block
-        const box = element.getBoundingClientRect()
-        const offset = box.top - containerTop
         readAt = {
           key: read.dataset['rowKey']!,
           path,
           element,
-          offset,
-          above: offset < 0 && box.height > 0 ? -offset / box.height : 0,
-          inRow: box.top - read.getBoundingClientRect().top,
+          ...paragraphOffsets(read, element, containerTop, scale),
         }
         return
       }
@@ -1695,7 +1720,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
 
   function restoreScroll() {
     const el = scrollContainer.value
-    if (!el || blocks.value.length === 0 || isRestored.value)
+    if (!el || blocks.value.length === 0 || isRestored.value || !el.clientHeight)
       return
     isRestored.value = true
 
@@ -1708,10 +1733,12 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
       const row = el.querySelector<HTMLElement>(`[data-index="${index}"]`)
       if (row) {
         const box = row.getBoundingClientRect()
-        const { top, offset } = anchor.paragraph && Math.abs(anchor.paragraph.width - box.width) >= 0.5
-          ? paragraphPlace(row, anchor.paragraph)
+        const view = el.getBoundingClientRect()
+        const scale = drawnScale(el)
+        const { top, offset } = anchor.paragraph && Math.abs(anchor.paragraph.width - box.width / scale) > 0.5
+          ? paragraphPlace(row, anchor.paragraph, scale)
           : { top: box.top, offset: anchor.offsetPx }
-        placeView(el, top - el.getBoundingClientRect().top + el.scrollTop - offset)
+        placeView(el, (top - view.top) / scale + el.scrollTop - offset)
       } else {
         placeView(el, placement())
       }
@@ -1821,7 +1848,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     return width ? { width, path: at.path, offset: at.offset, above: at.above } : undefined
   }
 
-  function getPersistedState(): PersistedScrollState | undefined {
+  function getPersistedState(heights: 'window' | 'anchor' = 'window'): PersistedScrollState | undefined {
     const following = isRestored.value && shouldAutoScroll.value
     if (!lastAnchor && !following)
       return undefined
@@ -1830,7 +1857,8 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const previous = persistedState()?.heightCache
     const measured = virtualizer.value.itemSizeCache
     const heightCache = new Map<string, number>()
-    for (const key of rowKeys.value) {
+    const keys = heights === 'window' ? rowKeys.value : lastAnchor && !following ? [lastAnchor.key] : []
+    for (const key of keys) {
       const size = measured.get(key) ?? previous?.get(key)
       if (size !== undefined)
         heightCache.set(key, size)
@@ -1856,6 +1884,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     scrollOffset,
     /** Whether the list placed itself, at the end or where it was left or a reveal put it: before, `scrollOffset` is its first layout's, not the reader's. */
     placed: isRestored,
+    restoreScroll,
     isAtBottom,
     scrollToBottom: scrollToBottomExplicit,
     keepEnd,

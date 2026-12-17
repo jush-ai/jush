@@ -55,8 +55,15 @@ function reopen(): void {
   session.history = heldTranscript(requests.length, [{ start: 30, blocks: requests.slice(30) }])
   session.load = 'ready'
 }
-function readAround(block: string): Promise<void> {
-  session.shownAt = block
+function showAt(node: string | null, block: string | null): void {
+  const agent = node === null ? session : session.subagents.find((child) => child.id === node)
+  if (agent)
+    agent.shownAt = block
+}
+function readAround(node: string | null, block: string): Promise<void> {
+  showAt(node, block)
+  if (node !== null)
+    return Promise.resolve()
   return new Promise((resolve, reject) => {
     earlier.value = (found) => {
       earlier.value = null
@@ -125,7 +132,7 @@ const step = computed(() => {
       <ChatSession @show-subagent="() => {}"
         :conversation="session"
         :read-around="readAround"
-        @shown="(_node, block) => session.shownAt = block"
+        @shown="showAt"
         @show-latest="session.shownAt = null"
         @read-before="session.history = wholeHistory(requests)"
         has-provider

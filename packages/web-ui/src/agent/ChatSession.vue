@@ -93,10 +93,10 @@ import { ICON_PX, useIconPx } from '@jush-ai/web-ui/ui/icon-metrics'
 import { provideLabelRoom } from '../ui/label-room'
 import { continueWithOffer, endsWithErrorRecord, openProvidersOffer, sessionFailureNotice, sessionShown, behindSession, CATCH_UP_WAIT_MS, transcriptShown, turnRecovery } from './session-status'
 import { getVisibleBlocks, isCompactionDivider } from './visible-blocks'
-import { latestWindow, windowOf } from '@jush-ai/conversation-client'
-import { latestBlocks, shownWindow, transcriptEnd, windowEdges, type TranscriptReveal } from './history'
+import { latestBlocks, transcriptEnd, type TranscriptReveal } from './history'
+import { useTranscriptWindow, type PageReader } from './useTranscriptWindow'
 import { provideBlockReader, type BlockReader } from './whole-blocks'
-import { sameEnd, type PersistedScrollState } from '../composables/useBlockVirtualizer'
+import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
 import { useHeldFor } from '../composables/useHeldFor'
 import CredentialRequestCard from '../requests/CredentialRequestCard.vue'
 import NotificationsCard, { type NotificationsCardView } from '../requests/NotificationsCard.vue'
@@ -217,8 +217,7 @@ const props = withDefaults(defineProps<{
    * light.
    */
   readBlock?: BlockReader
-  /** Shows the root's page around a search result or a saved place. */
-  readAround?: (block: string, options: { restore: boolean }) => Promise<void>
+  readAround?: PageReader
   /**
    * Reads the latest page of a subagent's transcript that the session does not
    * send (`subagentsStreamed`), for its work. The window shows it loading
@@ -461,8 +460,15 @@ provideCommandRevealer((commandId) => {
   })
 })
 const terminals = useDockTerminals(() => props.conversation, () => props.endedTerminals ?? [])
-/** The window of the transcript the list shows, and where it stands. */
-const shown = computed(() => shownWindow(props.conversation.history, props.conversation.shownAt))
+const { shown, shownEdges, openingPage, reveal: rootReveal } = useTranscriptWindow(props, {
+  agent: () => props.conversation,
+  node: () => null,
+  ready: () => transcriptShown(props.conversation.load),
+  scroll: () => props.conversation.scroll,
+  show: (block) => emit('shown', null, block, 0),
+  revealed: () => emit('revealed'),
+})
+const shownLatest = computed(() => shownEdges.value.atEnd)
 
 /**
  * The side question whose whole conversation the subagent window shows; ↗ on
@@ -478,64 +484,6 @@ const shownAsking = computed<ReplyAsking | undefined>(() => props.asking && {
 })
 /** What the root does now, as the conversation holds it. */
 const activity = keptComputed(() => rootActivity(props.conversation))
-const shownEdges = keptComputed(() => windowEdges(props.conversation.history, shown.value))
-const shownLatest = computed(() => shown.value === latestWindow(props.conversation.history) || shownEdges.value.atEnd)
-
-// Choose the window once, before the list places its rows. A search can
-// replace that choice while the page is on its way. Never show the end
-// between the two or start a restore when the search clears.
-const openingPage = shallowRef<Promise<void> | null>(null)
-watch(
-  [() => transcriptShown(props.conversation.load) ? props.conversation.id : null,
-    () => props.reveal?.node === null ? props.reveal : null],
-  ([id, reveal], [previous], onCleanup) => {
-    const opening = id !== previous || openingPage.value !== null
-    openingPage.value = null
-    if (!id || !props.readAround || (!reveal && id === previous))
-      return
-    const { history, scroll } = props.conversation
-    const block = reveal?.blockId ?? scroll?.anchor?.source?.block
-    if (!block)
-      return
-    const held = windowOf(history, block)
-    if (!reveal) {
-      if (!sameEnd(scroll?.end, transcriptEnd(history))) {
-        if (!shownLatest.value)
-          emit('showLatest')
-        return
-      }
-      if (held) {
-        // Even a complete copy can split when a reset bounds the history.
-        if (props.conversation.shownAt !== block)
-          emit('shown', null, block, 0)
-        return
-      }
-      if (shownEdges.value.atStart && shownLatest.value)
-        return
-    }
-    const read = props.readAround(block, { restore: !reveal })
-    // A list already in view stays mounted: it may be waiting to mark a
-    // comment inside the block, not the block itself.
-    if (opening && !held)
-      openingPage.value = read
-    let current = true
-    onCleanup(() => { current = false })
-    void read.catch(() => {
-      if (!current)
-        return
-      // A rewrite may have removed the block. Release the search so that
-      // the list can page again, and let an opening use the latest page.
-      if (reveal)
-        emit('revealed')
-      if (openingPage.value === read)
-        emit('showLatest')
-    }).finally(() => {
-      if (openingPage.value === read)
-        openingPage.value = null
-    })
-  },
-  { immediate: true },
-)
 
 /**
  * The blocks at the transcript's end, which a turn, its recovery and the
@@ -921,7 +869,7 @@ const windowListOpen = ref(false)
 const agentsWindow = useAgentsWindow(() => shownAgents.value, {
   stop: (id) => emit('abortSubagent', id),
   stopAll: () => emit('abortSubagents'),
-})
+}, () => props.conversation, () => props.conversation.load === 'ready' && !props.catchingUp)
 /** The child the Agents window shows; none shows it empty. */
 const activeSubagentId = agentsWindow.activeId
 const commandWindows = useCommandWindows(() => terminals.value, (id) => emit('abortTerminal', id), () => props.work?.devices ?? [])
@@ -932,7 +880,6 @@ provideMessageBoard(() => ({
 }))
 // Another conversation's windows show their own tabs.
 watch(() => props.conversation.id, () => {
-  activeSubagentId.value = null
   commandWindows.active.value = { command: null, service: null }
   fullAsk.value = null
 })
@@ -1050,15 +997,15 @@ watch(
   (id) => emit('showSubagent', id),
   { immediate: true },
 )
-// A block in a subagent's transcript shows in the Agents window, on that subagent's
-// tab.
+// A link can change conversations. Show its tab on the destination's
+// stage, not on the one the windows still hold before the render.
 watch(
-  () => props.reveal?.node,
-  (node) => {
-    if (node) {
+  [() => props.reveal?.node, windowsArea, stage],
+  ([node, area]) => {
+    if (node && area)
       showAgent(node)
-    }
   },
+  { flush: 'post' },
 )
 </script>
 
@@ -1290,7 +1237,7 @@ watch(
               :bottom-offset="surface?.dockHeight ?? 0"
               :persisted-scroll-state="conversation.scroll ?? undefined"
               :transcript-end="shownLatest ? transcriptEnd(conversation.history) : undefined"
-              :reveal-block-id="reveal?.node === null ? reveal.blockId : null"
+              :reveal-block-id="rootReveal?.blockId ?? null"
               @revealed="emit('revealed')"
               @save-scroll-state="(id, state) => emit('saveScroll', id, state)"
               @recall-queued="(id) => emit('recallQueued', id)"
@@ -1372,12 +1319,15 @@ watch(
         <template #own="{ id }">
           <SubagentPanel
             v-if="id === 'agents'"
+            :key="conversation.id"
             v-model:active-id="activeSubagentId"
-            :conversation="conversation.id"
+            :conversation="conversation"
+            :on-screen="agentsOpen"
             :agents="shownAgents"
             :terminals="conversation.terminals"
             :reveal="reveal?.node ? reveal : null"
             :read-latest="readSubagentLatest"
+            :read-around="readAround"
             :streamed="subagentsStreamed"
             :catching-up="subagentCatchingUp"
             :output-speed="outputSpeed"

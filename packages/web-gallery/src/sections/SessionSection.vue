@@ -532,17 +532,6 @@ function toggleReturnedCommand(command: TerminalRecord | undefined, end: Pick<Te
 const fillPane = computed(() => view.value === 'session')
 const editVersion = computed(() => ({ epoch: 'gallery-session', revision: editRevision.value }))
 
-watch(
-  view,
-  (next) => {
-    if (next !== 'windows') {
-      return
-    }
-    exhibitOpen.value = true
-    exhibitAgentId.value = firstRunningSubagentId(agents)
-  },
-  { immediate: true },
-)
 // The Frame view: the whole app frame, with the conversation's work in windows over it.
 const frameSidebarWidth = ref<number>(SIDEBAR_WIDTH.default)
 const frameProjects = ref(demoProjects())

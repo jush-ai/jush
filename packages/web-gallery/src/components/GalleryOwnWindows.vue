@@ -111,8 +111,8 @@ watch(() => stage.state.windows.map((window) => window.id), (ids) => {
 function follow(shown: boolean): void {
   if (shown && !showing('agents')) {
     show('agents')
-  } else if (!shown && stage.find('agents')) {
-    stage.remove('agents')
+  } else if (!shown) {
+    stage.minimize('agents')
   }
 }
 onMounted(() => {
@@ -178,6 +178,7 @@ provideMessageAgents(() => ({
       <SubagentPanel
         v-if="id === 'agents'"
         v-model:active-id="agentsWindow.activeId.value"
+        :on-screen="showing('agents')"
         :agents="agents"
         :terminals="terminals"
         :reveal="reveal"
