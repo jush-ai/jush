@@ -16,6 +16,7 @@ import {
   LayoutGrid,
   Monitor,
   Network,
+  Plug,
   ScrollText,
   Settings2,
   Sparkles,
@@ -186,7 +187,7 @@ export function settingsSections(): SettingsNavGroup[] {
         {
           id: 'portForwards',
           label: t('portForwards.title'),
-          icon: Network,
+          icon: Plug,
           keywords: words(t('sections.portForwards.keywords')),
         },
         {
