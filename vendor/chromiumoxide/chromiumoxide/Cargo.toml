@@ -225,6 +225,7 @@ version = "0.6"
 maintainer = "jush-command-package-browser-chrome"
 patches = [
     "Bounded event subscriptions whose loss is an explicit lag error, in place of unbounded channels",
+    "Filter page events before enqueueing so requests for scripts and other resources cannot displace document requests in a navigation subscription",
     "Bounded CDP websocket messages (64 MiB): an oversized message is read off the socket and discarded, and fails only the request it answers (error code MESSAGE_TOO_LARGE), or the connection when it is an event",
     "Evaluation keeps an explicit execution context or scope",
     "Chrome starts through a caller's spawn hook (launch_with), so the service puts it in its own process group with its profile marker",

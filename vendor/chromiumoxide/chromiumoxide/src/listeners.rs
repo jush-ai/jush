@@ -18,26 +18,22 @@ const MAX_EVENT_CAPACITY: usize = 256;
 /// Bounded event fan-out. Slow listeners never block the CDP handler.
 #[derive(Debug, Default)]
 pub struct EventListeners {
-    listeners: HashMap<MethodId, Vec<EventListener>>,
+    listeners: HashMap<MethodId, Vec<EventListenerRequest>>,
 }
 
 impl EventListeners {
     pub fn add_listener(&mut self, request: EventListenerRequest) {
         self.listeners
-            .entry(request.method)
+            .entry(request.method.clone())
             .or_default()
-            .push(EventListener {
-                sender: request.sender,
-                kind: request.kind,
-            });
+            .push(request);
     }
 
     pub fn start_send<T: Event>(&mut self, event: T) {
         if let Some(listeners) = self.listeners.get_mut(&T::method_id()) {
             let event: Arc<dyn Event> = Arc::new(event);
             for listener in listeners {
-                // A closed receiver has no consumer; poll removes its registration.
-                let _ = listener.sender.send(Arc::clone(&event));
+                listener.send(&event);
             }
         }
     }
@@ -58,8 +54,7 @@ impl EventListeners {
                     .iter()
                     .filter(|listener| listener.kind.is_custom())
                 {
-                    // Sending cannot fail for lag; it fails only after receiver disposal.
-                    let _ = listener.sender.send(Arc::clone(&event));
+                    listener.send(&event);
                 }
             }
         }
@@ -74,10 +69,29 @@ impl EventListeners {
     }
 }
 
+type EventFilter = Box<dyn Fn(&dyn Event) -> bool + Send>;
+
 pub struct EventListenerRequest {
     sender: broadcast::Sender<Arc<dyn Event>>,
     method: MethodId,
     kind: EventKind,
+    filter: Option<EventFilter>,
+}
+
+impl EventListenerRequest {
+    pub(crate) fn filter<T: IntoEventKind>(&mut self, accept: fn(&T) -> bool) {
+        // Forward a mismatched type so the stream still reports InvalidType.
+        self.filter = Some(Box::new(move |event| {
+            event.as_any().downcast_ref::<T>().is_none_or(accept)
+        }));
+    }
+
+    fn send(&self, event: &Arc<dyn Event>) {
+        if self.filter.as_ref().is_none_or(|accept| accept(event.as_ref())) {
+            // A closed receiver has no consumer; poll removes its registration.
+            let _ = self.sender.send(Arc::clone(event));
+        }
+    }
 }
 
 impl fmt::Debug for EventListenerRequest {
@@ -87,12 +101,6 @@ impl fmt::Debug for EventListenerRequest {
             .field("kind", &self.kind)
             .finish()
     }
-}
-
-#[derive(Debug)]
-struct EventListener {
-    sender: broadcast::Sender<Arc<dyn Event>>,
-    kind: EventKind,
 }
 
 /// A gap must be handled explicitly; subsequent events are still available.
@@ -129,6 +137,7 @@ impl<T: IntoEventKind> EventStream<T> {
                 sender,
                 method: T::method_id(),
                 kind: T::event_kind(),
+                filter: None,
             },
             Self {
                 events: BroadcastStream::new(receiver),

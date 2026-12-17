@@ -125,11 +125,18 @@ impl NavigationObservation {
     }
 
     pub async fn subscribe(page: &Page) -> Result<Self> {
+        // Hundreds of scripts can load while the action locates its target.
+        // Keep only document traffic in these queues, including child frames
+        // whose redirects can open an app.
         let requests = page
-            .event_listener_with_capacity(NAVIGATION_EVENT_CAPACITY)
+            .event_listener_where(NAVIGATION_EVENT_CAPACITY, |event: &EventRequestWillBeSent| {
+                event.r#type == Some(ResourceType::Document)
+            })
             .await?;
         let failures = page
-            .event_listener_with_capacity(NAVIGATION_EVENT_CAPACITY)
+            .event_listener_where(NAVIGATION_EVENT_CAPACITY, |event: &EventLoadingFailed| {
+                event.r#type == ResourceType::Document
+            })
             .await?;
         let frames = page
             .event_listener_with_capacity(NAVIGATION_EVENT_CAPACITY)
@@ -198,13 +205,11 @@ impl NavigationObservation {
                 let event = event.ok_or(BrowserError::TabNotFound)??;
                 // Chrome aborts the request for a link to an app, a frame's
                 // or a redirect's alike, which leaves the page as it was.
-                if event.r#type == Some(ResourceType::Document)
-                    && crate::driver::apps::is_app_link(&event.request.url)
-                {
+                if crate::driver::apps::is_app_link(&event.request.url) {
                     self.app = Some(event.request.url.clone());
                     return Ok(Observed::Other);
                 }
-                if event.frame_id.as_ref() == Some(&self.frame) && event.r#type == Some(ResourceType::Document) {
+                if event.frame_id.as_ref() == Some(&self.frame) {
                     self.documents.insert(event.request_id.clone(), event.loader_id.clone());
                     if event.loader_id != self.previous_loader {
                         self.expected_loader.get_or_insert_with(|| event.loader_id.clone());
