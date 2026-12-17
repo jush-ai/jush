@@ -4,6 +4,7 @@ import {
   Blocks,
   Bot,
   BrainCircuit,
+  ChartColumn,
   CircleArrowUp,
   CircleUser,
   CloudCog,
@@ -183,6 +184,12 @@ export function settingsSections(): SettingsNavGroup[] {
           label: t('storage.title'),
           icon: HardDrive,
           keywords: words(t('sections.storage.keywords')),
+        },
+        {
+          id: 'usage',
+          label: t('usage.title'),
+          icon: ChartColumn,
+          keywords: words(t('sections.usage.keywords')),
         },
         {
           id: 'portForwards',

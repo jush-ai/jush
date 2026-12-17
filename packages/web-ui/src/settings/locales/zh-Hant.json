@@ -206,6 +206,46 @@
     "emptyAction": "清空",
     "noFiles": "這台裝置上沒有對話留下的檔案。"
   },
+  "usage": {
+    "title": "用量",
+    "description": "你的請求用了多少，依各供應商的 API 價格計價。",
+    "loading": "正在載入用量⋯",
+    "today": "今天",
+    "previous": "上一時段",
+    "next": "下一時段",
+    "span": {
+      "day": "日",
+      "week": "週",
+      "month": "月",
+      "year": "年"
+    },
+    "tokens": "Token",
+    "requestsTitle": "請求",
+    "requests": "{count} 次請求",
+    "split": {
+      "account": "帳號",
+      "model": "模型",
+      "user": "使用者"
+    },
+    "by": {
+      "account": "帳號",
+      "model": "模型",
+      "user": "使用者"
+    },
+    "measure": {
+      "price": "價格",
+      "tokens": "Token"
+    },
+    "subscription": "訂閱",
+    "apiKey": "API 金鑰",
+    "removedAccount": "已移除的帳號",
+    "removedProvider": "已移除的供應商",
+    "removedUser": "已移除的使用者",
+    "other": "其他",
+    "empty": "這段時間沒有請求。",
+    "unpriced": "有 {count} 次請求的模型沒有價格，未計入價格。",
+    "otherCurrency": "未計入價格：以其他貨幣計價的媒體 {amount}。"
+  },
   "portForwards": {
     "title": "連接埠轉送",
     "description": "讓一台裝置上的程式連到另一台裝置的連接埠，就像 ssh -L。",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "儲存空間,磁碟,空間,清理,快取,暫存檔案,日誌"
+    },
+    "usage": {
+      "keywords": "用量,token,費用,價格,花費,帳單,請求,API"
     },
     "archived": {
       "keywords": "封存,取消封存,對話"

@@ -38,6 +38,7 @@ import { createUsersState } from '../fixtures/users'
 import GallerySubagents from '../components/GallerySubagents.vue'
 import GalleryAgent from '../components/GalleryAgent.vue'
 import GalleryStorage from '../components/GalleryStorage.vue'
+import GalleryUsage from '../components/GalleryUsage.vue'
 import { createSmallModelState } from '../fixtures/small-model'
 import { createCredentialState } from '../fixtures/credentials'
 import { createSubagentState } from '../fixtures/subagent-profiles'
@@ -387,6 +388,37 @@ const noCredentials = createCredentialState([])
             <GalleryStorage :viewer="storageViewer" />
           </div>
         </div>
+      </GallerySection>
+
+      <GallerySection
+        title="Usage"
+        note="What the user’s requests used over a period of the calendar, in the page’s time zone, opening on the current month: ‹ and › step a period back and forth, › no further than the current one, and D, W, M and Y choose a day of hours, a week or a month of days, or a year of months. Three figures, the equivalent API price, the tokens and the requests, then a chart of the period stacked by the five rows of the largest price and one Other, measured in price or in tokens; resting the pointer on a bar, or a tap, shows its stacks. The rows are the accounts, each subscription by its email and a tag, an API key by its provider, a removed account as such; or the models; or, for an administrator of a shared instance, the users. Each row has its requests, its tokens, kind by kind on hover, its price and its share of the largest. Notes under the rows say what the price leaves out: requests to a model without a price, and media priced in another currency. Every change reads the report again a beat later and keeps the last one in place meanwhile; a period before last year has no requests."
+      >
+        <GallerySpecimen variant="Member" wide>
+          <div class="@container w-full max-w-2xl rounded-xl border border-line bg-surface-dialog p-6">
+            <GalleryUsage viewer="member" />
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="Administrator · a bar’s tip" wide>
+          <div class="@container w-full max-w-2xl rounded-xl border border-line bg-surface-dialog p-6">
+            <GalleryUsage viewer="administrator" :pinned-tip="3" />
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="Phone · 390px">
+          <div class="@container w-[390px] rounded-xl border border-line bg-surface-dialog p-4">
+            <GalleryUsage viewer="member" />
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="First read">
+          <div class="@container w-[390px] rounded-xl border border-line bg-surface-dialog p-4">
+            <GalleryUsage state="loading" />
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="Failed read">
+          <div class="@container w-[390px] rounded-xl border border-line bg-surface-dialog p-4">
+            <GalleryUsage state="failed" />
+          </div>
+        </GallerySpecimen>
       </GallerySection>
 
       <GallerySection

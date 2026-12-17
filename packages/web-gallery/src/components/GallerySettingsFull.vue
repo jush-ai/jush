@@ -42,6 +42,7 @@ import GalleryCloud from './GalleryCloud.vue'
 import GalleryProxies from './GalleryProxies.vue'
 import GalleryPortForwards from './GalleryPortForwards.vue'
 import GalleryStorage from './GalleryStorage.vue'
+import GalleryUsage from './GalleryUsage.vue'
 import { slow } from '../fixtures/slow'
 import { formatDay } from '@jush-ai/web-ui/ui/dates'
 import { APP_ICON } from '@jush-ai/web-ui/assets/app-icon'
@@ -406,6 +407,7 @@ function resetShortcuts() {
   />
 
   <GalleryStorage v-else-if="tab === 'storage'" />
+  <GalleryUsage v-else-if="tab === 'usage'" />
   <GalleryPortForwards v-else-if="tab === 'portForwards'" />
 
   <SettingsKeyboard

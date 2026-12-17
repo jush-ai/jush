@@ -206,6 +206,46 @@
     "emptyAction": "Vider",
     "noFiles": "Aucune conversation ne garde de fichiers sur cet appareil."
   },
+  "usage": {
+    "title": "Utilisation",
+    "description": "Ce que vos requêtes ont utilisé, au tarif API des fournisseurs.",
+    "loading": "Chargement de l’utilisation…",
+    "today": "Aujourd’hui",
+    "previous": "Période précédente",
+    "next": "Période suivante",
+    "span": {
+      "day": "J",
+      "week": "S",
+      "month": "M",
+      "year": "A"
+    },
+    "tokens": "Jetons",
+    "requestsTitle": "Requêtes",
+    "requests": "{count} requête | {count} requêtes",
+    "split": {
+      "account": "Compte",
+      "model": "Modèle",
+      "user": "Utilisateur"
+    },
+    "by": {
+      "account": "Comptes",
+      "model": "Modèles",
+      "user": "Utilisateurs"
+    },
+    "measure": {
+      "price": "Prix",
+      "tokens": "Jetons"
+    },
+    "subscription": "Abonnement",
+    "apiKey": "Clé API",
+    "removedAccount": "Compte supprimé",
+    "removedProvider": "Fournisseur supprimé",
+    "removedUser": "Utilisateur supprimé",
+    "other": "Autres",
+    "empty": "Aucune requête sur cette période.",
+    "unpriced": "{count} requête vers un modèle sans prix n’est pas comptée dans le prix. | {count} requêtes vers des modèles sans prix ne sont pas comptées dans le prix.",
+    "otherCurrency": "Non compris dans le prix : {amount} de médias facturés dans une autre devise."
+  },
   "portForwards": {
     "title": "Redirection de port",
     "description": "Les programmes d’un de vos appareils atteignent un port d’un autre, comme avec ssh -L.",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "stockage,disque,espace,nettoyer,cache,fichiers temporaires,journal"
+    },
+    "usage": {
+      "keywords": "utilisation,jetons,coût,prix,dépenses,facturation,requêtes,API"
     },
     "archived": {
       "keywords": "archiver,restaurer,conversation"

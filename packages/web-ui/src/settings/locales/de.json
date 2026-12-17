@@ -206,6 +206,46 @@
     "emptyAction": "Leeren",
     "noFiles": "Kein Chat hat Dateien auf diesem Gerät."
   },
+  "usage": {
+    "title": "Nutzung",
+    "description": "Was deine Anfragen verbraucht haben, zu den API-Preisen der Anbieter.",
+    "loading": "Nutzung wird geladen …",
+    "today": "Heute",
+    "previous": "Vorheriger Zeitraum",
+    "next": "Nächster Zeitraum",
+    "span": {
+      "day": "T",
+      "week": "W",
+      "month": "M",
+      "year": "J"
+    },
+    "tokens": "Tokens",
+    "requestsTitle": "Anfragen",
+    "requests": "{count} Anfrage | {count} Anfragen",
+    "split": {
+      "account": "Account",
+      "model": "Modell",
+      "user": "Benutzer"
+    },
+    "by": {
+      "account": "Accounts",
+      "model": "Modelle",
+      "user": "Benutzer"
+    },
+    "measure": {
+      "price": "Preis",
+      "tokens": "Tokens"
+    },
+    "subscription": "Abo",
+    "apiKey": "API-Schlüssel",
+    "removedAccount": "Entfernter Account",
+    "removedProvider": "Entfernter Anbieter",
+    "removedUser": "Entfernter Benutzer",
+    "other": "Andere",
+    "empty": "Keine Anfragen in diesem Zeitraum.",
+    "unpriced": "{count} Anfrage an ein Modell ohne Preis ist nicht im Preis enthalten. | {count} Anfragen an Modelle ohne Preis sind nicht im Preis enthalten.",
+    "otherCurrency": "Nicht im Preis enthalten: {amount} für Medien in einer anderen Währung."
+  },
   "portForwards": {
     "title": "Portweiterleitung",
     "description": "Programme auf einem deiner Geräte erreichen einen Port auf einem anderen, wie mit ssh -L.",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "Speicher,Festplatte,Platz,aufräumen,Cache,temporäre Dateien,Protokoll,disk,storage"
+    },
+    "usage": {
+      "keywords": "Nutzung,Tokens,Kosten,Preis,Ausgaben,Abrechnung,Anfragen,API"
     },
     "archived": {
       "keywords": "Archiv,wiederherstellen,Chat,archive"

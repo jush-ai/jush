@@ -547,8 +547,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/users/{id}/sign-out", post(users::sign_out))
         .route("/users/{id}/sign-in-code", post(users::sign_in_code))
         .route("/search", get(search::search))
-        .route("/usage", get(usage::totals))
-        .route("/usage/instance", get(usage::instance))
+        .route("/usage", get(usage::usage))
         .route("/log", post(diagnostics::log))
         .route(
             "/conversations",

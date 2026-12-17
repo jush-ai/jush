@@ -206,6 +206,46 @@
     "emptyAction": "Empty",
     "noFiles": "No conversation keeps files on this device."
   },
+  "usage": {
+    "title": "Usage",
+    "description": "What your requests used, priced at the providers’ API rates.",
+    "loading": "Loading usage…",
+    "today": "Today",
+    "previous": "Previous Period",
+    "next": "Next Period",
+    "span": {
+      "day": "D",
+      "week": "W",
+      "month": "M",
+      "year": "Y"
+    },
+    "tokens": "Tokens",
+    "requestsTitle": "Requests",
+    "requests": "{count} request | {count} requests",
+    "split": {
+      "account": "Account",
+      "model": "Model",
+      "user": "User"
+    },
+    "by": {
+      "account": "Accounts",
+      "model": "Models",
+      "user": "Users"
+    },
+    "measure": {
+      "price": "Price",
+      "tokens": "Tokens"
+    },
+    "subscription": "Subscription",
+    "apiKey": "API key",
+    "removedAccount": "Removed account",
+    "removedProvider": "Removed provider",
+    "removedUser": "Removed user",
+    "other": "Other",
+    "empty": "No requests in this period.",
+    "unpriced": "{count} request to a model without a price isn’t in the price. | {count} requests to models without a price aren’t in the price.",
+    "otherCurrency": "Not in the price: {amount} of media priced in another currency."
+  },
   "portForwards": {
     "title": "Port Forwarding",
     "description": "Programs on one of your devices reach a port on another, as through ssh -L.",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "disk,space,clean up,cache,temporary files,log"
+    },
+    "usage": {
+      "keywords": "tokens,cost,price,spending,billing,requests,API"
     },
     "archived": {
       "keywords": "archive,restore,conversation"

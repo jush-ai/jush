@@ -206,6 +206,46 @@
     "emptyAction": "Vaciar",
     "noFiles": "Ningún chat guarda archivos en este dispositivo."
   },
+  "usage": {
+    "title": "Uso",
+    "description": "Lo que usaron tus solicitudes, al precio de la API de cada proveedor.",
+    "loading": "Cargando el uso…",
+    "today": "Hoy",
+    "previous": "Período anterior",
+    "next": "Período siguiente",
+    "span": {
+      "day": "D",
+      "week": "S",
+      "month": "M",
+      "year": "A"
+    },
+    "tokens": "Tokens",
+    "requestsTitle": "Solicitudes",
+    "requests": "{count} solicitud | {count} solicitudes",
+    "split": {
+      "account": "Cuenta",
+      "model": "Modelo",
+      "user": "Usuario"
+    },
+    "by": {
+      "account": "Cuentas",
+      "model": "Modelos",
+      "user": "Usuarios"
+    },
+    "measure": {
+      "price": "Precio",
+      "tokens": "Tokens"
+    },
+    "subscription": "Suscripción",
+    "apiKey": "Clave de API",
+    "removedAccount": "Cuenta eliminada",
+    "removedProvider": "Proveedor eliminado",
+    "removedUser": "Usuario eliminado",
+    "other": "Otros",
+    "empty": "No hay solicitudes en este período.",
+    "unpriced": "{count} solicitud a un modelo sin precio no está incluida en el precio. | {count} solicitudes a modelos sin precio no están incluidas en el precio.",
+    "otherCurrency": "No incluido en el precio: {amount} de contenido multimedia cobrado en otra moneda."
+  },
   "portForwards": {
     "title": "Reenvío de puertos",
     "description": "Los programas de uno de tus dispositivos llegan a un puerto de otro, como con ssh -L.",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "almacenamiento,disco,espacio,limpiar,caché,archivos temporales,registro"
+    },
+    "usage": {
+      "keywords": "uso,tokens,costo,precio,gasto,facturación,solicitudes,API"
     },
     "archived": {
       "keywords": "archivar,restaurar,chat"
