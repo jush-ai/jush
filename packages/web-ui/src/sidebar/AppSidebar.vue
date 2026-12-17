@@ -10,6 +10,7 @@ import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
 import IndeterminateSpinner from '@jush-ai/web-ui/ui/IndeterminateSpinner.vue'
 import type { Action } from '@jush-ai/web-ui/ui/operations'
 import Tooltip from '@jush-ai/web-ui/ui/Tooltip.vue'
+import { isTextCut } from '@jush-ai/web-ui/ui/truncation'
 import RegionStatus from '@jush-ai/web-ui/ui/RegionStatus.vue'
 import ScrollArea from '@jush-ai/web-ui/ui/ScrollArea.vue'
 import Fold from '@jush-ai/web-ui/ui/Fold.vue'
@@ -255,6 +256,28 @@ const byId = keptComputed(
     props.conversations.map((conversation) => [conversation.id, conversation])
   )
 )
+// A list can hold thousands of rows. The two placements share one tip
+// each, not a floating layer and its listeners on every title and action.
+const titleTip = computed(() => ({
+  container: listRef.value,
+  resolve(target: Element) {
+    const trigger = target.closest<HTMLElement>('[data-sidebar-title]')
+    if (!trigger || !listRef.value?.contains(trigger))
+      return null
+    const row = byId.value.get(trigger.dataset.sidebarTitle!)
+    return row ? { trigger, content: conversationTitle(row.title) } : null
+  },
+}))
+const actionTip = computed(() => ({
+  container: listRef.value,
+  resolve(target: Element) {
+    const trigger = target.closest<HTMLElement>('[data-sidebar-action]')
+    if (!trigger || !listRef.value?.contains(trigger))
+      return null
+    return { trigger, content: trigger.dataset.sidebarAction === 'unpin' ? t('row.unpin') : t('row.archive') }
+  },
+}))
+
 // An archived conversation can be open without a row to select.
 const openRow = computed(() => props.activeId ? byId.value.get(props.activeId) : undefined)
 // Only the row a fold or a day's cut would hide changes the list's shape.
@@ -1094,6 +1117,8 @@ function selectProjectConversations(project: SidebarProject): void {
         </ListTransition>
       </div>
     </ScrollArea>
+    <Tooltip :delegate="titleTip" :show-if="isTextCut" placement="bottom-start" />
+    <Tooltip :delegate="actionTip" />
     <Teleport to="body">
       <div
         v-if="drag.source.value"

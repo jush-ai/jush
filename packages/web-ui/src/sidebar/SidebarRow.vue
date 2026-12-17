@@ -7,7 +7,6 @@ import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
 import Tooltip from '@jush-ai/web-ui/ui/Tooltip.vue'
 import TitleInput from '@jush-ai/web-ui/ui/TitleInput.vue'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
-import { isTextCut } from '@jush-ai/web-ui/ui/truncation'
 import { usePhone } from '@jush-ai/web-ui/ui/phone'
 import { vContextMenu, type ContextMenuDeclaration } from '@jush-ai/web-ui/ui/context-menu'
 import type { SidebarConversation } from './types'
@@ -149,15 +148,13 @@ const rowClass = computed(() => [
          in an ellipsis and shows whole in its tooltip, as Finder and Mail show a long name; it
          never moves. It is clipped, not hidden: a hidden overflow still scrolls when focus or a
          scroll-into-view lands inside it, and the row would be left showing the title's tail. -->
-    <Tooltip
+    <span
       v-else
-      :content="shownTitle"
-      :show-if="isTextCut"
-      placement="bottom-start"
+      :data-sidebar-title="conversation.id"
       class="min-w-0 flex-1 overflow-clip text-ellipsis whitespace-nowrap transition-[margin] duration-[80ms] ease-out"
       :class="[conversation.unread && !open ? 'text-fg-emphasis' : '', titleMargin]"
       @dblclick="emit('renameStart', conversation.id)"
-    >{{ shownTitle }}</Tooltip>
+    >{{ shownTitle }}</span>
     <!-- The pin's glyph, the alarm clock, the worktree's mark and the device's mark end the row, in the flow, so the title never
          reaches them. The marks stay on hover; the pin gives its place to Archive. -->
     <span v-if="!renaming && (conversation.pinned || conversation.device || conversation.scheduled || conversation.worktree)" class="flex shrink-0 items-center gap-1.5 phone:gap-0.5">
@@ -201,7 +198,7 @@ const rowClass = computed(() => [
       :style="{ right: `${actionsRight}px` }"
     >
       <!-- A pinned row offers Unpin before Archive; Pin is in the row's menu. -->
-      <Tooltip v-if="conversation.pinned" :content="t('row.unpin')" class="flex items-center">
+      <span v-if="conversation.pinned" data-sidebar-action="unpin" class="flex items-center">
         <IconButton
           :icon="PinOff"
           size="xs"
@@ -210,8 +207,8 @@ const rowClass = computed(() => [
           :aria-label="t('row.unpin')"
           @click.stop="emit('unpin', conversation.id)"
         />
-      </Tooltip>
-      <Tooltip :content="t('row.archive')" class="flex items-center">
+      </span>
+      <span data-sidebar-action="archive" class="flex items-center">
         <IconButton
           :icon="Archive"
           size="xs"
@@ -221,7 +218,7 @@ const rowClass = computed(() => [
           :disabled="isRunning(conversation.status)"
           @click.stop="emit('archive', conversation.id)"
         />
-      </Tooltip>
+      </span>
     </span>
   </div>
 </template>
