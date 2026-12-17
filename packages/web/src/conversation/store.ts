@@ -186,12 +186,12 @@ async function waitForCopy(read: Promise<void>, signal: AbortSignal): Promise<vo
   }
 }
 
-/**
- * A new conversation whose draft holds nothing yet, no character and no
- * file: the sidebar lists it only while it is open, and leaving it drops it.
- */
-function isEmptyDraft(conversation: Conversation): boolean {
-  return conversation.persistence === 'draft' && isEmptyMessage(conversation.draft, conversation.attachmentIds.length)
+/** Save for Later empties the composer before the new conversation has a record. */
+function isEmptyDraft(draft: Conversation | SavedDraft): boolean {
+  const stored = 'local' in draft
+  return (stored ? draft.local?.phase : draft.persistence) === 'draft' &&
+    !draft.pendingSends.length && !draft.savedWrites.length &&
+    (stored ? isEmptyMessage(draft.text, draft.files.length) : isEmptyMessage(draft.draft, draft.attachmentIds.length))
 }
 
 /**
@@ -671,14 +671,22 @@ export const useConversations = defineStore('conversations', () => {
     })
   }
 
-  // Each part the channel or a write's answer changes reaches the list at
-  // once, in the same step, so what follows a write sees it. It runs at every
-  // change of the state, a version alone included, so it costs one pass over
-  // the list: every conversation of every workspace.
+  /** A connected session knows its status better than the sidebar does. */
+  function takeSummary(current: Conversation, record: ConversationSummary): void {
+    const archiveChanged = current.archived !== record.archived
+    Object.assign(current, listEntry(record))
+    if (!cache.get(current.id)?.runtime?.connected) {
+      current.status = summaryStatus(record.status)
+    }
+    if (archiveChanged) {
+      followArchive(current)
+    }
+  }
+
+  // Apply list changes in the same step so what follows a write sees them.
   watch(
-    () => product.snapshot,
-    (snapshot) => {
-      const conversations = snapshot?.conversations
+    () => product.conversationSummaries,
+    (conversations) => {
       if (!conversations) {
         return
       }
@@ -703,17 +711,8 @@ export const useConversations = defineStore('conversations', () => {
         if (!current) {
           return newConversation(record)
         }
-        if (current.persistence !== 'synced') {
-          return current
-        }
-        const archiveChanged = current.archived !== record.archived
-        Object.assign(current, listEntry(record))
-        const cached = cache.get(current.id)
-        if (!cached?.runtime?.connected) {
-          current.status = summaryStatus(record.status)
-        }
-        if (archiveChanged) {
-          followArchive(current)
+        if (current.persistence === 'synced') {
+          takeSummary(current, record)
         }
         return current
       })
@@ -845,13 +844,9 @@ export const useConversations = defineStore('conversations', () => {
       const written = changedDraft(item.id, draft)
       if (written === null)
         continue
-      const operation =
-        draft.local?.phase === 'draft' &&
-        !draft.pendingSends.length &&
-        !draft.text.trim() &&
-        !draft.files.length
-          ? deleteDraft(userId, item.id)
-          : writeDraft(userId, item.id, plainCopy(draft))
+      const operation = isEmptyDraft(draft)
+        ? deleteDraft(userId, item.id)
+        : writeDraft(userId, item.id, plainCopy(draft))
       void operation.catch((error) => {
         if (current === lifetime && draftWatches.has(item) && savedDrafts.get(item.id) === written) {
           savedDrafts.delete(item.id)
@@ -934,15 +929,8 @@ export const useConversations = defineStore('conversations', () => {
       signal.throwIfAborted()
       for (const draft of drafts) {
         if (
-          !draft.local ||
+          !draft.local || isEmptyDraft(draft) ||
           items.value.some((item) => item.id === draft.local?.conversation.id)
-        ) {
-          continue
-        }
-        if (
-          draft.local.phase === 'draft' &&
-          !draft.text.trim() &&
-          !draft.files.length
         ) {
           continue
         }
@@ -1988,7 +1976,7 @@ export const useConversations = defineStore('conversations', () => {
     reconcileSubmission(conversation)
     // No session runs: the status stays the sidebar's, which the transcript
     // alone would not tell, such as a turn the process died under.
-    const summary = product.snapshot?.conversations?.find((item) => item.id === conversation.id)
+    const summary = product.conversationSummaries?.find((item) => item.id === conversation.id)
     if (summary) {
       conversation.status = summaryStatus(summary.status)
     }
@@ -2340,7 +2328,7 @@ export const useConversations = defineStore('conversations', () => {
 
   /** The conversations whose turn runs, as the list says it. */
   const listedRunning = computed(() => new Set(
-    (product.snapshot?.conversations ?? [])
+    (product.conversationSummaries ?? [])
       .filter((record) => isRunning(summaryStatus(record.status)))
       .map((record) => record.id),
   ))
@@ -2400,7 +2388,7 @@ export const useConversations = defineStore('conversations', () => {
       // Not open now: the next showing opens it.
       conversation.load = 'loading'
       // Its status is the list's again, as for any conversation not open.
-      const record = product.snapshot?.conversations?.find((item) => item.id === conversation.id)
+      const record = product.conversationSummaries?.find((item) => item.id === conversation.id)
       if (record) {
         conversation.status = summaryStatus(record.status)
       }
@@ -2988,15 +2976,13 @@ export const useConversations = defineStore('conversations', () => {
     signal.throwIfAborted()
     product.answered(sentAt, { type: 'conversation', conversation: result.conversation })
     conversation.persistence = 'synced'
-    // A title the page shows stays shown: the answer is the record as the
-    // creation left it, which a title the channel brought since may be newer
-    // than.
-    const shownTitle = conversation.title
-    Object.assign(conversation, listEntry(result.conversation))
-    if (result.conversation.title === null) {
-      conversation.title = shownTitle
-    }
     cache.delete(conversation.id)
+    // The list skipped this draft until now. The channel may already have
+    // brought a newer entry than the creation's answer.
+    const summary = product.conversationSummaries?.find((item) => item.id === conversation.id) ?? result.conversation
+    const shownTitle = conversation.title
+    takeSummary(conversation, summary)
+    conversation.title ??= shownTitle
     if (response.status === 201) {
       madeHere.add(conversation.id)
       // A repeated creation can submit a later message to the queue.
@@ -3009,6 +2995,13 @@ export const useConversations = defineStore('conversations', () => {
       }
     }
     takeMetadata(conversation, result.metadata)
+    // Save for Later creates a record too. Replace the open draft's cache
+    // entry with a live session even if no more list changes follow.
+    if (conversation.id === product.activeConversationId) {
+      openListed()
+    } else if (result.firstMessage?.type === 'taken') {
+      openInBackground(conversation)
+    }
     if (result.firstMessage?.type === 'refused') {
       const { refusal } = result.firstMessage
       // A refusal's parameters are the strings and numbers its message names.
@@ -3963,7 +3956,6 @@ export const useConversations = defineStore('conversations', () => {
         } finally {
           unsent.stop()
         }
-        void runtimeFor(conversation).catch(() => {})
         moved('delivered', 'created_with_conversation')
         return
       }

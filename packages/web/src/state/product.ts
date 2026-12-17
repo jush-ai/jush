@@ -440,6 +440,9 @@ export const useProduct = defineStore('product', () => {
   const firstUser = ref<ProductState['user'] | null>(null)
   /** What the page shows: the state it last read with its own changes not landed yet applied on top. */
   const snapshot = slot.shown
+  // A list update replaces the array. Other parts and the channel's version
+  // can change on their own without making readers traverse the list again.
+  const conversationSummaries = computed(() => snapshot.value?.conversations)
   /**
    * Where the state's read stands: a view of the whole state waits for it,
    * and a view of one part for that part (`partLoad`).
@@ -1327,6 +1330,7 @@ export const useProduct = defineStore('product', () => {
 
   return {
     snapshot,
+    conversationSummaries,
     account,
     read,
     load,

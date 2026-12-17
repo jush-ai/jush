@@ -566,9 +566,9 @@ export const useWork = defineStore('work', () => {
   // its revision, whatever the page shows: the work draws as soon as the
   // conversation is listed.
   watch(
-    () => (product.snapshot?.conversations ?? []).map((entry) => [entry.id, entry.work] as const),
+    () => product.conversationSummaries,
     (followed) => {
-      for (const [id, work] of followed) {
+      for (const { id, work } of followed ?? []) {
         tabsOf(id).receive(work)
       }
     },
