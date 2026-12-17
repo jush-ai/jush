@@ -2,7 +2,6 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { inTextField } from './context-menu'
 import { heldSelection, NO_SHAPES, selectionShapes, type DrawnShapes } from './drawn-selection'
-import { usePhone } from './phone'
 
 /**
  * Draws the page's selection in `root`, where the browser paints none
@@ -21,7 +20,6 @@ const props = defineProps<{
   root: HTMLElement | null
 }>()
 
-const phone = usePhone()
 const layer = ref<HTMLElement>()
 const shapes = shallowRef<DrawnShapes>(NO_SHAPES)
 const active = ref(true)
@@ -50,7 +48,7 @@ function browserSelection(): Range | null {
 
 function measure(): void {
   const root = props.root
-  const range = root && !phone.value ? browserSelection() ?? heldSelection.value : null
+  const range = root ? browserSelection() ?? heldSelection.value : null
   const next = root && range ? selectionShapes(range, root) : NO_SHAPES
   const none = next.strips.length === 0 && next.pictures.length === 0
   if (!none || shapes.value !== NO_SHAPES)
@@ -73,12 +71,11 @@ function schedule(): void {
 }
 
 // The root comes and goes with the list: everything that follows it is released with it.
-watch([() => props.root, phone], ([root, onPhone], _before, onCleanup) => {
-  if (!root || onPhone) {
+watch(() => props.root, (root, _before, onCleanup) => {
+  if (!root) {
     shapes.value = NO_SHAPES
     return
   }
-  root.setAttribute('data-drawn-selection', '')
   const listeners = new AbortController()
   document.addEventListener('selectionchange', schedule, { signal: listeners.signal })
   // A box that scrolls inside a row, as a wide code block, moves its words; the list's own scroll moves this layer with them.
@@ -93,7 +90,6 @@ watch([() => props.root, phone], ([root, onPhone], _before, onCleanup) => {
   sizes.observe(root)
   schedule()
   onCleanup(() => {
-    root.removeAttribute('data-drawn-selection')
     listeners.abort()
     mutations.disconnect()
     sizes.disconnect()

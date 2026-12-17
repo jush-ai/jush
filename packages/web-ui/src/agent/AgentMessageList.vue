@@ -51,6 +51,7 @@ import type { HeldBlock } from '@jush-ai/conversation-client'
 import type { MessageListBlock, StepsNotSharedRow } from './pending-steers'
 import CommentLayer from './comments/CommentLayer.vue'
 import DrawnSelection from '../ui/DrawnSelection.vue'
+import { usePhone } from '../ui/phone'
 import type { CommentOn } from '@jush-ai/protocol'
 import { replyOf, type ReplyCommenting, type ShownComment } from './comments/comments'
 import type { ReplyAsking } from './comments/asks'
@@ -239,6 +240,7 @@ const emit = defineEmits<{
 
 const { states: forkStates, run: forkMessage } = useMessageForks(() => props.fork, () => props.conversationId)
 
+const phone = usePhone()
 /** Where the rows stand, which the comments' marks are drawn over. */
 const rowsRoot = ref<HTMLElement | null>(null)
 const comments = ref<InstanceType<typeof CommentLayer>>()
@@ -884,8 +886,15 @@ defineExpose({
         class="w-full px-[var(--session-gutter,0px)] pt-2"
         :style="{ paddingBottom: 'var(--transcript-clearance)' }"
       >
-        <div ref="rowsRoot" class="relative w-full" :style="{ height: `${totalSize - rowsShift}px` }">
-          <DrawnSelection :root="rowsRoot" />
+        <!-- Set the selection mode before layout and stop the dock's clearance
+             here. Changing either on a laid-out list restyles every row. -->
+        <div
+          ref="rowsRoot"
+          :data-drawn-selection="phone ? undefined : ''"
+          class="relative w-full"
+          :style="{ height: `${totalSize - rowsShift}px`, '--transcript-clearance': 'initial' }"
+        >
+          <DrawnSelection v-if="!phone" :root="rowsRoot" />
           <CommentLayer
             v-if="commenting"
             ref="comments"
