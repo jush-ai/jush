@@ -416,7 +416,7 @@ whether the list follows its end is one of the things judged.
 | Scrolls | The rows go the way the scroll goes | `pulled-back` |
 | Scrolls | The rows and their text move as one: a row moves with the row above it, which takes it along by as much as it grew or shrank, and a block of text moves inside its row by no more than the row grew or shrank | `moved-apart` |
 | Opened a row | The row's top stands where it stood | `control-moved` |
-| Folded a row | The control they folded it with stands where it stood | `control-moved` |
+| Folded a row | The control stays in place unless the fold takes the end above the old scroll position. Then the header can move down only by that difference. | `control-moved` |
 | Any | No part of the view taller than a line shows no row | `blank` |
 | Any | The Scroll to Bottom control shows while the reader reads above the end, and only then | `scroll-to-bottom` |
 

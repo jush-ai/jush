@@ -180,6 +180,8 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
   let holding = false
   let momentumUntil = -Infinity
   let actUntil = -Infinity
+  /** The scroll position at the click and how far the fold forced it back. */
+  let control: { top: number; clamped: number } | null = null
   /** Whether the row the reader acted on changed its height since. */
   let actChanged = false
   /** Until when the list decides whether it follows its end, after a row the reader opened or folded. */
@@ -342,6 +344,7 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
           // A click that opens or folds nothing leaves the list as it was.
           if (input.discloses) {
             actUntil = input.t + ACTED_MS
+            control = { top: before?.st ?? frame.st, clamped: 0 }
             actChanged = false
           }
           break
@@ -426,6 +429,8 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       up = Math.max(up, (home ?? scroll.from.st) - frame.st)
       if (before && Math.abs(frame.st - before.st) >= 0.5) {
         viewWay = Math.sign(frame.st - before.st)
+        // Once the reader scrolls, the click no longer anchors the view.
+        control = null
       }
       if (atEnd) {
         reachedEnd = true
@@ -463,7 +468,6 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
     if (before) {
       const shift = anchorShift(before, frame)
       if (busy) {
-        lagging = 0
         // The rows go the way the reader scrolls: a wheel's turn up the list
         // brings the rows down. A reader who follows the end and turns the
         // wheel up by less than leaves it is followed on.
@@ -475,13 +479,23 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
         if (torn) {
           breach('moved-apart', frame, torn.by, torn.what)
         }
-      } else if (acting) {
-        lagging = 0
+      }
+      if (acting && control) {
         const row = frame.actedRow
-        if (row && row[1] < -MOVED_PX) {
-          // A row folded from a control at its end gets shorter above the control, which stays under the pointer.
-          if (typeof frame.acted === 'number' && Math.abs(frame.acted) > MOVED_PX) {
-            breach('control-moved', frame, Math.abs(frame.acted), `the control the reader folded a row with moved ${px(frame.acted)}`)
+        if (row && (row[1] < -MOVED_PX || control.clamped > 0)) {
+          // Folding from the bottom keeps the control under the pointer.
+          // A header can come down with its row if the fold forces the view
+          // back to the end. Text arriving below it later can't undo that.
+          if (typeof frame.acted === 'number') {
+            const back = control.top - frame.st
+            if (Math.abs(end) <= MOVED_PX && back > control.clamped && back <= -row[1] + MOVED_PX
+                && Math.abs(row[0] - back) <= MOVED_PX && Math.abs(frame.acted - back) <= MOVED_PX) {
+              control.clamped = back
+            }
+            const by = frame.acted - control.clamped
+            if (Math.abs(by) > MOVED_PX) {
+              breach('control-moved', frame, Math.abs(by), `the control the reader folded a row with moved ${px(by)}`)
+            }
           }
         } else if (row) {
           // A row that opens grows below its top: its control may go down with what it opened.
@@ -491,7 +505,8 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
         } else if (typeof frame.acted === 'number' && Math.abs(frame.acted) > MOVED_PX) {
           breach('control-moved', frame, Math.abs(frame.acted), `the control the reader clicked moved ${px(frame.acted)}`)
         }
-      } else if (settling) {
+      }
+      if (busy || acting || settling) {
         lagging = 0
       } else if (mode === 'follow') {
         if (frame.t > reaching) {

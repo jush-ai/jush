@@ -231,7 +231,11 @@ export function probe(which: number, name: string, actedMs: number, drawnScale: 
     if (!(target instanceof Element)) {
       return
     }
-    const control = target.closest('button, summary, a, [role="button"]') ?? target
+    // Clicking a side question's title folds it with the same control as
+    // its chevron. The other buttons in the header do their own jobs.
+    const control = target.closest('button, summary, a, [role="button"]')
+      ?? target.closest('[data-ask-header]')?.querySelector('[aria-expanded]')
+      ?? target
     const discloses = control.matches('[aria-expanded], summary')
     if (discloses && scroller) {
       const row = target.closest<HTMLElement>('[data-row-key]')
