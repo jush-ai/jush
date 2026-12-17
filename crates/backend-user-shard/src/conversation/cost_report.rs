@@ -15,29 +15,24 @@
 //!                          turns, by turn or by call
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use jush_backend_database::tree;
 use jush_backend_database::usage::{LedgerCall, add_call, turn_hit_rate, window_ms};
 use jush_backend_device_access::device_commands::conversation_of;
-use jush_backend_providers::vault::accounts as vault_accounts;
-use jush_backend_providers::vault::entries::Vault;
 use jush_conversation_lane_protocol::{AgentCost, CacheMiss};
 use jush_device_interface::{Call, RpcError, RpcPort};
 use jush_shared_types::output::{self, Cell, Fields, Table};
 use jush_shared_types::{Currency, Timestamp};
 use jush_web_api_protocol::conversations::CostWindow;
-use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId};
+use jush_web_api_protocol::ids::{ConversationId, CredentialId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
 use super::organize::failed;
-use super::product::entries;
+use crate::usage::Labels;
 use crate::shard::Shard;
-
-/// The media purposes, whose calls make a file.
-const MEDIA: [&str; 3] = ["image", "video", "audio"];
 
 /// The windows a conversation's cost is summed over besides all of it, as
 /// the context card offers them.
@@ -225,80 +220,6 @@ struct OutcomeRow {
     sum: Sum,
 }
 
-/// What the user knows each entry and account by.
-///
-/// The accounts of an entry another user configures are that user's, as
-/// Settings keeps them: a report names none of them and does not tell them
-/// apart.
-#[derive(Default)]
-pub(super) struct Labels {
-    entries: BTreeMap<ProviderId, String>,
-    accounts: BTreeMap<(ProviderId, CredentialId), String>,
-    /// The entries whose accounts the user sees.
-    disclosed: BTreeSet<ProviderId>,
-}
-
-impl Labels {
-    /// The labels of the entries and accounts `calls` name.
-    pub(super) async fn of(shard: &Shard, calls: &[LedgerCall]) -> Self {
-        let mut labels = Self::default();
-        // An entry that cannot be read leaves only its id to show.
-        let entries = entries(shard).await.unwrap_or_default();
-        for entry in entries {
-            let named = calls.iter().any(|call| call.provider == entry.id);
-            if !named {
-                continue;
-            }
-            if calls.iter().any(|call| call.provider == entry.id && call.account.is_some())
-                && Vault::manages(shard.user(), &entry)
-            {
-                labels.disclosed.insert(entry.id.clone());
-                if let Ok(listed) = vault_accounts::list(&shard.services().vault, &entry, true).await {
-                    for account in listed.accounts {
-                        if let Ok(id) = CredentialId::try_from(account.id.as_str()) {
-                            labels.accounts.insert((entry.id.clone(), id), account.label);
-                        }
-                    }
-                }
-            }
-            labels.entries.insert(entry.id.clone(), entry.label.clone());
-        }
-        labels
-    }
-
-    fn entry(&self, provider: &ProviderId) -> String {
-        self.entries.get(provider).cloned().unwrap_or_else(|| provider.to_string())
-    }
-
-    /// The account that answered `call` as the user may tell it apart:
-    /// none for an API key's, and the entry with no account for an entry
-    /// whose accounts the user does not see.
-    fn shown(&self, call: &LedgerCall) -> Option<(ProviderId, Option<CredentialId>)> {
-        let account = call.account.as_ref()?;
-        let seen = self.disclosed.contains(&call.provider).then(|| account.clone());
-        Some((call.provider.clone(), seen))
-    }
-
-    fn account(&self, provider: &ProviderId, account: Option<&CredentialId>) -> Option<String> {
-        account.map(|account| {
-            self.accounts
-                .get(&(provider.clone(), account.clone()))
-                .cloned()
-                .unwrap_or_else(|| account.to_string())
-        })
-    }
-
-    /// The account that answered `call`, `entry · account`, or the entry
-    /// alone when its accounts are not the user's to see; none for an API
-    /// key's.
-    pub(super) fn account_of(&self, call: &LedgerCall) -> Option<String> {
-        self.shown(call).map(|(provider, account)| match self.account(&provider, account.as_ref()) {
-            Some(account) => format!("{} · {account}", self.entry(&provider)),
-            None => self.entry(&provider),
-        })
-    }
-}
-
 /// `jush conversation cost`.
 pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let services = shard.services();
@@ -322,18 +243,14 @@ pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) 
         .into_iter()
         .map(|subagent| (subagent.record.number, subagent.record.profile))
         .collect();
-    let labels = Labels::of(&shard, &calls).await;
+    let labels = Labels::of_calls(services, shard.user(), &calls).await;
     let report = report(conversation, title, &calls, now, &profiles, &labels);
     if call.invocation.json {
         let text = serde_json::to_string(&report).map_err(failed)?;
         port.stdout(text + "\n").await?;
         return Ok(0);
     }
-    // A call the vendor reported counts for, of a model whose catalog has
-    // no price for them: a call with no counts costs nothing to leave out,
-    // and a medium's is the vendor's own cost.
-    let unpriced = |call: &LedgerCall| call.usage.is_some() && call.price.is_none() && !MEDIA.contains(&call.purpose.as_str());
-    if report.sum.tokens.price.is_some() && calls.iter().any(unpriced) {
+    if report.sum.tokens.price.is_some() && calls.iter().any(LedgerCall::unpriced) {
         let note = "the price leaves out the calls of a model with no catalog price";
         port.stderr(output::note("jush conversation cost", note)).await?;
     }
@@ -473,7 +390,7 @@ fn grouped<K: PartialEq>(calls: &[LedgerCall], key: impl Fn(&LedgerCall) -> Opti
 /// The media calls, by kind and by the currency the vendor named.
 fn media(calls: &[LedgerCall]) -> Vec<MediaRow> {
     let mut rows: Vec<MediaRow> = Vec::new();
-    for call in calls.iter().filter(|call| MEDIA.contains(&call.purpose.as_str())) {
+    for call in calls.iter().filter(|call| call.is_media()) {
         let currency = call.cost.map(|cost| cost.currency);
         let row = match rows.iter_mut().position(|row| row.kind == call.purpose && row.currency == currency) {
             Some(at) => &mut rows[at],
@@ -691,7 +608,7 @@ pub(super) fn turn_costs(turns: &[(String, usize, Timestamp)], calls: &[LedgerCa
                     .collect(),
                 media: own
                     .iter()
-                    .filter(|call| MEDIA.contains(&call.purpose.as_str()))
+                    .filter(|call| call.is_media())
                     .map(|call| call.purpose.clone())
                     .collect(),
             }

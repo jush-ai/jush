@@ -1,5 +1,5 @@
 //! The usage ledger of the control store: one row per vendor call, kept as written
-//! and announced as it is, the user's totals computed when they are read, and each
+//! and announced as it is, a period's usage summed when it is read, and each
 //! conversation's cost kept as its rows are written.
 //!
 //! # A conversation's cost
@@ -42,6 +42,16 @@
 //! conversation's rows are found by `usage_ledger_conversation`, a page of
 //! turns' by `usage_ledger_turn`.
 //!
+//! # A period's usage
+//!
+//! Settings › Usage reads a period's calls, of one user or of every user, a
+//! row per account, model or user with a bar per span between the edges the
+//! page gives. Each user's rows of the period are found by
+//! `usage_ledger_user` and summed as they are read, with the sum that keeps a
+//! conversation's cost, so a year holds no more than its rows' sums. A row
+//! reads only the columns a report needs, and finds its report row by text
+//! it borrows from the read. Nothing of a period is kept.
+//!
 //! The counts are the vendor's, so the ledger is a record for reconciliation and
 //! not a bill. Prices tiered by a request's length, as some models charge more
 //! past 200K tokens, are not modelled: a call is priced at the model's base rates.
@@ -50,8 +60,7 @@ use jush_conversation_lane_protocol::{AgentCost, CacheChart, CacheMiss, ChartPoi
 use jush_shared_types::{Cost, Currency, ModelCost, QuotaKind, QuotaScope, QuotaWindow, Timestamp, TokenUsage};
 use jush_web_api_protocol::conversations::{CostWindow, RecentAgent};
 use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId, UserId};
-use jush_web_api_protocol::text::EmailAddress;
-use jush_web_api_protocol::usage::{UsageGroup, UserUsage};
+use jush_web_api_protocol::usage::UsageSplit;
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -249,17 +258,6 @@ pub fn merge_windows(kept: &mut Vec<ObservedWindow>, windows: &[QuotaWindow]) {
         }
     }
 }
-
-/// One user's totals: a group per entry and model, in the order each pair
-/// was first used.
-/// A count the vendor did not report adds nothing.
-const TOTALS: &str = "SELECT provider_id, model_id, COUNT(*) AS requests,
-       COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens,
-       COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
-     FROM usage_ledger WHERE user_id = ?1
-     GROUP BY provider_id, model_id
-     ORDER BY MIN(ended_at), MIN(rowid)";
 
 /// A count as the column keeps it: a count beyond i64 is no count a vendor
 /// reports, and the column keeps it as the largest it holds rather than
@@ -469,78 +467,243 @@ impl ControlService {
         })
         .await
     }
+}
 
-    /// The user's totals.
-    pub async fn usage_totals(&self, user: UserId) -> Result<Vec<UsageGroup>, StorageError> {
-        self.call(move |connection, _| totals(connection, &user))
-            .await
+/// Whose calls a period's report counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeriodUsers {
+    One(UserId),
+    /// Every user of the instance.
+    All,
+}
+
+/// What a period's report splits its calls by, as the ledger keeps them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PeriodKey {
+    /// An entry's subscription account, or its API key with none.
+    Account { provider: ProviderId, account: Option<CredentialId> },
+    Model { provider: ProviderId, model: String },
+    User(UserId),
+}
+
+impl PeriodKey {
+    /// Whether `call` of `user` belongs to this row.
+    fn holds(&self, user: &UserId, call: &PeriodCall) -> bool {
+        match self {
+            Self::Account { provider, account } => {
+                provider.as_str() == call.provider && account.as_ref().map(CredentialId::as_str) == call.account
+            }
+            Self::Model { provider, model } => provider.as_str() == call.provider && model == call.model,
+            Self::User(kept) => kept == user,
+        }
     }
 
-    /// Every account's totals, the accounts in the order they were created,
-    /// read in one transaction.
-    pub async fn instance_usage(&self) -> Result<Vec<UserUsage>, StorageError> {
-        self.call(|connection, _| {
-            let transaction = connection.transaction()?;
-            let users = {
-                let mut statement = transaction
-                    .prepare_cached("SELECT id, email FROM users ORDER BY created_at, rowid")?;
-                let mut rows = statement.query([])?;
-                let mut users = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let id = decode("users", "id", UserId::try_from(row.get::<_, String>("id")?))?;
-                    let email = decode(
-                        "users",
-                        "email",
-                        EmailAddress::try_from(row.get::<_, String>("email")?),
-                    )?;
-                    users.push((id, email));
-                }
-                users
+    fn of(split: UsageSplit, user: &UserId, call: &PeriodCall) -> Result<Self, StorageError> {
+        let provider = || decode("usage_ledger", "provider_id", ProviderId::try_from(call.provider));
+        Ok(match split {
+            UsageSplit::Account => Self::Account {
+                provider: provider()?,
+                account: call
+                    .account
+                    .map(|account| decode("usage_ledger", "account_id", CredentialId::try_from(account)))
+                    .transpose()?,
+            },
+            UsageSplit::Model => Self::Model {
+                provider: provider()?,
+                model: call.model.to_owned(),
+            },
+            UsageSplit::User => Self::User(user.clone()),
+        })
+    }
+}
+
+/// One row of the ledger as a period's report reads it: what it is told
+/// by, borrowed from the read, and what it costs.
+struct PeriodCall<'a> {
+    provider: &'a str,
+    account: Option<&'a str>,
+    model: &'a str,
+    ended_at: i64,
+    row: RowCost,
+    cost: Option<Cost>,
+    unpriced: bool,
+}
+
+/// The columns [`period_call`] reads.
+const PERIOD_CALL: &str = "purpose, provider_id, account_id, model_id, input_tokens, output_tokens,
+       cache_read_tokens, cache_write_tokens, ended_at, cost, cost_currency, api_price_input,
+       api_price_cache_write, api_price_cache_read, api_price_output";
+
+fn period_call<'a>(row: &'a Row<'_>) -> Result<PeriodCall<'a>, StorageError> {
+    let text = |column: &'static str| -> Result<&'a str, StorageError> {
+        borrowed(row, column)?.ok_or_else(|| corrupt(column, "no text"))
+    };
+    let usage = row_usage(row)?;
+    let (parts, _) = row_prices(row)?;
+    let cost = row_cost(row)?;
+    Ok(PeriodCall {
+        provider: text("provider_id")?,
+        account: borrowed(row, "account_id")?,
+        model: text("model_id")?,
+        ended_at: row.get("ended_at")?,
+        unpriced: unpriced(usage.is_some(), parts.is_some(), borrowed(row, "purpose")?.unwrap_or_default()),
+        row: RowCost {
+            usage,
+            parts,
+            usd: cost.filter(|cost| cost.currency == Currency::Usd).map(|cost| cost.amount),
+        },
+        cost,
+    })
+}
+
+/// What some of a period's calls add up to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeriodSum {
+    pub requests: u64,
+    /// Their tokens and price, as a conversation's are summed.
+    pub cost: AgentCost,
+    /// The calls [`LedgerCall::unpriced`] says a price leaves out.
+    pub unpriced: u64,
+    /// The cost of media in a currency other than dollars, per currency.
+    pub other_currencies: Vec<Cost>,
+}
+
+impl PeriodSum {
+    fn add(&mut self, call: &PeriodCall) {
+        self.requests += 1;
+        add_row(&mut self.cost, &call.row, false);
+        self.unpriced += u64::from(call.unpriced);
+        if let Some(cost) = call.cost.filter(|cost| cost.currency != Currency::Usd) {
+            add_currency(&mut self.other_currencies, cost);
+        }
+    }
+
+    /// Adds `other`'s calls to these.
+    pub fn merge(&mut self, other: &PeriodSum) {
+        self.requests += other.requests;
+        add_totals(&mut self.cost.totals, &other.cost.totals);
+        self.cost.calls += other.cost.calls;
+        self.unpriced += other.unpriced;
+        for cost in &other.other_currencies {
+            add_currency(&mut self.other_currencies, *cost);
+        }
+    }
+}
+
+/// One row of a period's report: its calls, and those of each bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeriodRow {
+    pub key: PeriodKey,
+    pub sum: PeriodSum,
+    /// One per bar, in order: each bar's tokens and price.
+    pub bars: Vec<AgentCost>,
+}
+
+impl PeriodRow {
+    /// Adds `other`'s calls to these, bar by bar.
+    pub fn merge(&mut self, other: &PeriodRow) {
+        self.sum.merge(&other.sum);
+        for (bar, added) in self.bars.iter_mut().zip(&other.bars) {
+            add_totals(&mut bar.totals, &added.totals);
+        }
+    }
+}
+
+/// Adds `other` to `sum`: a price null in one adds to the other, as
+/// [`add_row`] adds a row's.
+fn add_totals(sum: &mut CostTotals, other: &CostTotals) {
+    sum.input_tokens += other.input_tokens;
+    sum.cache_write_tokens += other.cache_write_tokens;
+    sum.cache_read_tokens += other.cache_read_tokens;
+    sum.output_tokens += other.output_tokens;
+    let add = |sum: &mut Option<f64>, part: Option<f64>| {
+        if let Some(part) = part {
+            *sum = Some(sum.unwrap_or(0.0) + part);
+        }
+    };
+    add(&mut sum.price.total, other.price.total);
+    add(&mut sum.price.input, other.price.input);
+    add(&mut sum.price.cache_write, other.price.cache_write);
+    add(&mut sum.price.cache_read, other.price.cache_read);
+    add(&mut sum.price.output, other.price.output);
+}
+
+fn add_currency(costs: &mut Vec<Cost>, cost: Cost) {
+    match costs.iter_mut().find(|kept| kept.currency == cost.currency) {
+        Some(kept) => kept.amount += cost.amount,
+        None => costs.push(cost),
+    }
+}
+
+impl ControlService {
+    /// The calls of `users` that ended between the first and the last of
+    /// `edges`, a row per key of `split`, each with a bar per pair of
+    /// consecutive edges, in no order.
+    ///
+    /// Each user's rows are read by `usage_ledger_user` and summed as they
+    /// are read, so a long period holds one row of the ledger at a time.
+    pub async fn usage_period(
+        &self,
+        users: PeriodUsers,
+        edges: Vec<Timestamp>,
+        split: UsageSplit,
+    ) -> Result<Vec<PeriodRow>, StorageError> {
+        self.call(move |connection, _| {
+            let edges: Vec<i64> = edges.iter().map(|edge| edge.as_millisecond()).collect();
+            let (Some(&from), Some(&to)) = (edges.first(), edges.last()) else {
+                return Ok(Vec::new());
             };
-            let mut usage = Vec::with_capacity(users.len());
-            for (user_id, email) in users {
-                let totals = totals(&transaction, &user_id)?;
-                usage.push(UserUsage {
-                    user_id,
-                    email,
-                    totals,
-                });
+            let transaction = connection.transaction()?;
+            let users = match users {
+                PeriodUsers::One(user) => vec![user],
+                PeriodUsers::All => {
+                    let mut statement = transaction.prepare_cached("SELECT id FROM users ORDER BY created_at, rowid")?;
+                    let mut rows = statement.query([])?;
+                    let mut users = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        users.push(decode("users", "id", UserId::try_from(row.get::<_, String>("id")?))?);
+                    }
+                    users
+                }
+            };
+            let mut report: Vec<PeriodRow> = Vec::new();
+            {
+                let mut statement = transaction.prepare_cached(&format!(
+                    "SELECT {PERIOD_CALL} FROM usage_ledger INDEXED BY usage_ledger_user
+                     WHERE user_id = ?1 AND ended_at >= ?2 AND ended_at < ?3"
+                ))?;
+                for user in &users {
+                    let mut rows = statement.query(params![user.as_str(), from, to])?;
+                    while let Some(row) = rows.next()? {
+                        let call = period_call(row)?;
+                        // The edges ascend and the read keeps from <= ended < to.
+                        let bar = edges.partition_point(|edge| *edge <= call.ended_at) - 1;
+                        // A report has a few rows, so finding one by its key
+                        // borrows the read's text rather than copying it.
+                        let at = match report.iter().position(|kept| kept.key.holds(user, &call)) {
+                            Some(at) => at,
+                            None => {
+                                report.push(PeriodRow {
+                                    key: PeriodKey::of(split, user, &call)?,
+                                    sum: PeriodSum::default(),
+                                    bars: vec![AgentCost::default(); edges.len() - 1],
+                                });
+                                report.len() - 1
+                            }
+                        };
+                        let kept = &mut report[at];
+                        kept.sum.add(&call);
+                        add_row(&mut kept.bars[bar], &call.row, false);
+                    }
+                }
             }
             transaction.commit()?;
-            Ok(usage)
+            Ok(report)
         })
         .await
     }
 }
 
-fn totals(connection: &Connection, user: &UserId) -> Result<Vec<UsageGroup>, StorageError> {
-    let mut statement = connection.prepare_cached(TOTALS)?;
-    let mut rows = statement.query([user.as_str()])?;
-    let mut groups = Vec::new();
-    while let Some(row) = rows.next()? {
-        groups.push(group(row)?);
-    }
-    Ok(groups)
-}
-
-fn group(row: &Row<'_>) -> Result<UsageGroup, StorageError> {
-    let count = |column: &'static str| -> Result<u64, StorageError> {
-        decode(
-            "usage_ledger",
-            column,
-            u64::try_from(row.get::<_, i64>(column)?),
-        )
-    };
-    Ok(UsageGroup {
-        provider_id: row.get("provider_id")?,
-        model_id: row.get("model_id")?,
-        requests: count("requests")?,
-        input_tokens: count("input_tokens")?,
-        output_tokens: count("output_tokens")?,
-        cache_read_tokens: count("cache_read_tokens")?,
-        cache_write_tokens: count("cache_write_tokens")?,
-    })
-}
 
 /// A cache miss reads less of the cache than its agent's previous call held,
 /// by more than this share of that baseline and by at least [`MISS_TOKENS`],
@@ -605,9 +768,34 @@ impl LedgerCall {
         self.usage.as_ref().map(prompt_tokens)
     }
 
+    /// The call made an image, a video or audio.
+    pub fn is_media(&self) -> bool {
+        is_media(&self.purpose)
+    }
+
+    /// The vendor counted the call's tokens and no catalog price covers
+    /// them, so a price leaves the call out.
+    pub fn unpriced(&self) -> bool {
+        unpriced(self.usage.is_some(), self.price.is_some(), &self.purpose)
+    }
+
     fn usd(&self) -> Option<f64> {
         self.cost.filter(|cost| cost.currency == Currency::Usd).map(|cost| cost.amount)
     }
+}
+
+/// The media purposes, whose calls make a file.
+const MEDIA: [&str; 3] = ["image", "video", "audio"];
+
+fn is_media(purpose: &str) -> bool {
+    MEDIA.contains(&purpose)
+}
+
+/// Whether a price leaves out a call of `purpose`: one the vendor counted
+/// tokens for, `counted`, that no catalog price covers. A call with no counts
+/// costs nothing to leave out, and a medium's is the vendor's own cost.
+fn unpriced(counted: bool, priced: bool, purpose: &str) -> bool {
+    counted && !priced && !is_media(purpose)
 }
 
 /// Adds `call` to `cost`, as its row added to its conversation's kept cost.
@@ -648,13 +836,7 @@ fn ledger_call(row: &Row<'_>) -> Result<LedgerCall, StorageError> {
         Some(_) => Some(instant(row, "usage_ledger", "started_at")?),
         None => None,
     };
-    let cost = match (row.get::<_, Option<f64>>("cost")?, row.get::<_, Option<String>>("cost_currency")?) {
-        (Some(amount), Some(currency)) => Some(Cost {
-            amount,
-            currency: decode("usage_ledger", "cost_currency", currency.parse::<Currency>())?,
-        }),
-        _ => None,
-    };
+    let cost = row_cost(row)?;
     let (price, _) = row_prices(row)?;
     Ok(LedgerCall {
         agent: count("agent")?,
@@ -1027,6 +1209,22 @@ fn recent(connection: &Connection, conversation: &str, since: i64) -> Result<Vec
 }
 
 /// The counts of a row of the ledger: none when the vendor reported none.
+/// A text column of `row` as the read holds it, without copying it.
+fn borrowed<'a>(row: &'a Row<'_>, column: &'static str) -> Result<Option<&'a str>, StorageError> {
+    decode("usage_ledger", column, row.get_ref(column)?.as_str_or_null())
+}
+
+/// What the vendor said a row's call cost.
+fn row_cost(row: &Row<'_>) -> Result<Option<Cost>, StorageError> {
+    Ok(match (row.get::<_, Option<f64>>("cost")?, borrowed(row, "cost_currency")?) {
+        (Some(amount), Some(currency)) => Some(Cost {
+            amount,
+            currency: decode("usage_ledger", "cost_currency", currency.parse::<Currency>())?,
+        }),
+        _ => None,
+    })
+}
+
 fn row_usage(row: &Row<'_>) -> Result<Option<TokenUsage>, StorageError> {
     let count = |column: &'static str| -> Result<Option<u64>, StorageError> {
         row.get::<_, Option<i64>>(column)?

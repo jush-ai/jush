@@ -206,6 +206,46 @@
     "emptyAction": "空にする",
     "noFiles": "このデバイスにはチャットのファイルがありません。"
   },
+  "usage": {
+    "title": "使用量",
+    "description": "リクエストの使用量を、各プロバイダーの API 価格で換算します。",
+    "loading": "使用量を読み込み中…",
+    "today": "今日",
+    "previous": "前の期間",
+    "next": "次の期間",
+    "span": {
+      "day": "日",
+      "week": "週",
+      "month": "月",
+      "year": "年"
+    },
+    "tokens": "トークン",
+    "requestsTitle": "リクエスト",
+    "requests": "{count} 件のリクエスト",
+    "split": {
+      "account": "アカウント",
+      "model": "モデル",
+      "user": "ユーザー"
+    },
+    "by": {
+      "account": "アカウント",
+      "model": "モデル",
+      "user": "ユーザー"
+    },
+    "measure": {
+      "price": "価格",
+      "tokens": "トークン"
+    },
+    "subscription": "サブスクリプション",
+    "apiKey": "API キー",
+    "removedAccount": "削除済みのアカウント",
+    "removedProvider": "削除済みのプロバイダー",
+    "removedUser": "削除済みのユーザー",
+    "other": "その他",
+    "empty": "この期間のリクエストはありません。",
+    "unpriced": "価格のないモデルへの {count} 件のリクエストは価格に含まれていません。",
+    "otherCurrency": "価格に含まれていないもの：他の通貨で請求されたメディア {amount}。"
+  },
   "portForwards": {
     "title": "ポート転送",
     "description": "あるデバイスのプログラムから別のデバイスのポートに、ssh -L のように接続できます。",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "ストレージ,ディスク,容量,整理,キャッシュ,一時ファイル,ログ"
+    },
+    "usage": {
+      "keywords": "使用量,トークン,コスト,価格,料金,請求,リクエスト,API"
     },
     "archived": {
       "keywords": "アーカイブ,復元,チャット"

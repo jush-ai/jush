@@ -206,6 +206,46 @@
     "emptyAction": "비우기",
     "noFiles": "이 기기에는 대화가 남긴 파일이 없습니다."
   },
+  "usage": {
+    "title": "사용량",
+    "description": "요청에 쓰인 양을 각 공급자의 API 가격으로 환산합니다.",
+    "loading": "사용량 불러오는 중…",
+    "today": "오늘",
+    "previous": "이전 기간",
+    "next": "다음 기간",
+    "span": {
+      "day": "일",
+      "week": "주",
+      "month": "월",
+      "year": "년"
+    },
+    "tokens": "토큰",
+    "requestsTitle": "요청",
+    "requests": "요청 {count}건",
+    "split": {
+      "account": "계정",
+      "model": "모델",
+      "user": "사용자"
+    },
+    "by": {
+      "account": "계정",
+      "model": "모델",
+      "user": "사용자"
+    },
+    "measure": {
+      "price": "가격",
+      "tokens": "토큰"
+    },
+    "subscription": "구독",
+    "apiKey": "API 키",
+    "removedAccount": "삭제된 계정",
+    "removedProvider": "삭제된 공급자",
+    "removedUser": "삭제된 사용자",
+    "other": "기타",
+    "empty": "이 기간에는 요청이 없습니다.",
+    "unpriced": "가격이 없는 모델에 보낸 요청 {count}건은 가격에 포함되지 않았습니다.",
+    "otherCurrency": "가격에 포함되지 않음: 다른 통화로 청구된 미디어 {amount}."
+  },
   "portForwards": {
     "title": "포트 전달",
     "description": "한 기기의 프로그램이 ssh -L처럼 다른 기기의 포트에 연결합니다.",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "저장 공간,디스크,용량,정리,캐시,임시 파일,로그"
+    },
+    "usage": {
+      "keywords": "사용량,토큰,비용,가격,지출,청구,요청,API"
     },
     "archived": {
       "keywords": "보관,보관 해제,대화"

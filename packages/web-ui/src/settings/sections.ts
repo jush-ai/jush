@@ -4,6 +4,7 @@ import {
   Blocks,
   Bot,
   BrainCircuit,
+  ChartColumn,
   CircleArrowUp,
   CircleUser,
   CloudCog,
@@ -16,6 +17,7 @@ import {
   LayoutGrid,
   Monitor,
   Network,
+  Plug,
   ScrollText,
   Settings2,
   Sparkles,
@@ -184,9 +186,15 @@ export function settingsSections(): SettingsNavGroup[] {
           keywords: words(t('sections.storage.keywords')),
         },
         {
+          id: 'usage',
+          label: t('usage.title'),
+          icon: ChartColumn,
+          keywords: words(t('sections.usage.keywords')),
+        },
+        {
           id: 'portForwards',
           label: t('portForwards.title'),
-          icon: Network,
+          icon: Plug,
           keywords: words(t('sections.portForwards.keywords')),
         },
         {

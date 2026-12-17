@@ -49,7 +49,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::organize::{failed, refused, verb};
-use super::cost_report::{CostRows, Labels, call_costs, render_calls, render_turns, turn_costs};
+use crate::usage::Labels;
+use super::cost_report::{CostRows, call_costs, render_calls, render_turns, turn_costs};
 use super::turn_timing::{Turn, TurnTiming, Turns, turn_of};
 use crate::shard::Shard;
 
@@ -917,7 +918,7 @@ async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) -> Result<u
         port.stderr(output::note(command, &notes.join("; "))).await?;
     }
     let rows = if by_call {
-        CostRows::Calls(call_costs(&turns, &calls, &Labels::of(&shard, &calls).await))
+        CostRows::Calls(call_costs(&turns, &calls, &Labels::of_calls(shard.services(), shard.user(), &calls).await))
     } else {
         CostRows::Turns(turn_costs(&turns, &calls))
     };

@@ -206,6 +206,46 @@
     "emptyAction": "Esvaziar",
     "noFiles": "Nenhuma conversa guarda arquivos neste dispositivo."
   },
+  "usage": {
+    "title": "Uso",
+    "description": "O que suas solicitações usaram, pelo preço da API de cada provedor.",
+    "loading": "Carregando o uso…",
+    "today": "Hoje",
+    "previous": "Período anterior",
+    "next": "Próximo período",
+    "span": {
+      "day": "D",
+      "week": "S",
+      "month": "M",
+      "year": "A"
+    },
+    "tokens": "Tokens",
+    "requestsTitle": "Solicitações",
+    "requests": "{count} solicitação | {count} solicitações",
+    "split": {
+      "account": "Conta",
+      "model": "Modelo",
+      "user": "Usuário"
+    },
+    "by": {
+      "account": "Contas",
+      "model": "Modelos",
+      "user": "Usuários"
+    },
+    "measure": {
+      "price": "Preço",
+      "tokens": "Tokens"
+    },
+    "subscription": "Assinatura",
+    "apiKey": "Chave de API",
+    "removedAccount": "Conta removida",
+    "removedProvider": "Provedor removido",
+    "removedUser": "Usuário removido",
+    "other": "Outros",
+    "empty": "Nenhuma solicitação neste período.",
+    "unpriced": "{count} solicitação a um modelo sem preço não está incluída no preço. | {count} solicitações a modelos sem preço não estão incluídas no preço.",
+    "otherCurrency": "Não incluído no preço: {amount} de mídia cobrada em outra moeda."
+  },
   "portForwards": {
     "title": "Encaminhamento de portas",
     "description": "Programas em um dos seus dispositivos acessam uma porta em outro, como com ssh -L.",
@@ -471,6 +511,9 @@
     },
     "storage": {
       "keywords": "armazenamento,disco,espaço,limpar,cache,arquivos temporários,log"
+    },
+    "usage": {
+      "keywords": "uso,tokens,custo,preço,gastos,cobrança,solicitações,API"
     },
     "archived": {
       "keywords": "arquivar,restaurar,conversa"
