@@ -330,6 +330,12 @@ pub struct ConversationMetadata {
     /// The conversation's schedules, which wake it, newest first.
     #[garde(skip)]
     pub schedules: Vec<crate::schedules::ConversationSchedule>,
+    /// The conversation's workflow-defined task board when enabled or holding
+    /// historical rows; null otherwise.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<jush_shared_types::ConversationBoard>")]
+    #[garde(dive)]
+    pub board: Option<jush_shared_types::ConversationBoard>,
     /// The commands the calls on the conversation's current path left
     /// running that ended, its root's and those of the subagents on that
     /// path, newest first. A command that runs is the live frames'.

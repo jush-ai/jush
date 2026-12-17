@@ -478,6 +478,7 @@
       "suggestedRepliesKeywords": "suggestions,replies,quick reply",
       "outputSpeedKeywords": "tokens,speed,tokens per second",
       "sendKeywords": "steer,queue,enter",
+      "enterOnPhoneKeywords": "enter,return,new line,line break,keyboard,phone,mobile",
       "restartKeywords": "restart,update,continue",
       "retryKeywords": "usage limit,quota,reset",
       "compactIdleKeywords": "compaction,compact,prompt cache,idle,summary",

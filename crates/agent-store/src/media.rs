@@ -24,6 +24,17 @@ use crate::pixels::pixel_size;
 /// for each.
 pub const READS_AT_ONCE: usize = 8;
 
+/// How a bounded read of a blob into session memory ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobRead {
+    /// The blob fit within the requested limit and was loaded.
+    Bytes(B64Bytes),
+    /// The blob exceeded the requested limit and was not loaded into memory.
+    TooLarge,
+    /// The namespace does not hold the blob.
+    Missing,
+}
+
 /// The conversation owner's blob namespace, as a session reaches it through
 /// its store.
 pub trait BlobStore {
@@ -36,12 +47,30 @@ pub trait BlobStore {
         &'a self,
         blob: &'a BlobRef,
     ) -> LocalBoxFuture<'a, Result<Option<B64Bytes>, StoreError>>;
+
+    /// Reads `blob` only if its size is at most `limit` bytes, returning
+    /// [`BlobRead::TooLarge`] without buffering its body when larger.
+    fn get_within<'a>(
+        &'a self,
+        blob: &'a BlobRef,
+        limit: u64,
+    ) -> LocalBoxFuture<'a, Result<BlobRead, StoreError>> {
+        Box::pin(async move {
+            match self.get(blob).await? {
+                Some(bytes) if bytes.len() as u64 > limit => Ok(BlobRead::TooLarge),
+                Some(bytes) => Ok(BlobRead::Bytes(bytes)),
+                None => Ok(BlobRead::Missing),
+            }
+        })
+    }
 }
 
 /// What a session holds for one medium.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Held {
     Bytes(B64Bytes),
+    /// The blob exceeds the inline model media limit and was not loaded.
+    TooLarge,
     /// The namespace does not hold the medium's blob.
     Missing,
 }
@@ -318,20 +347,31 @@ pub async fn store_result(
     (stored, held)
 }
 
-/// Reads `blobs` from `store`, a few at a time: each one's bytes, or that it
-/// is missing.
+/// Reads `blobs` from `store`, a few at a time, enforcing
+/// [`crate::attachments::MODEL_MEDIA_MAX_BYTES`] before buffering any blob into
+/// session memory so quoting or commenting on an oversized attachment cannot
+/// exhaust memory.
 pub async fn read(store: &dyn BlobStore, blobs: Vec<BlobRef>) -> Result<HeldMedia, StoreError> {
-    let found: Vec<(BlobRef, Option<B64Bytes>)> = stream::iter(blobs)
+    let found: Vec<(BlobRef, BlobRead)> = stream::iter(blobs)
         .map(|blob| async move {
-            let bytes = store.get(&blob).await?;
-            Ok::<_, StoreError>((blob, bytes))
+            let read = store
+                .get_within(&blob, crate::attachments::MODEL_MEDIA_MAX_BYTES)
+                .await?;
+            Ok::<_, StoreError>((blob, read))
         })
         .buffer_unordered(READS_AT_ONCE)
         .try_collect()
         .await?;
     let held = found
         .into_iter()
-        .map(|(blob, bytes)| (blob, bytes.map_or(Held::Missing, Held::Bytes)))
+        .map(|(blob, read)| {
+            let entry = match read {
+                BlobRead::Bytes(bytes) => Held::Bytes(bytes),
+                BlobRead::TooLarge => Held::TooLarge,
+                BlobRead::Missing => Held::Missing,
+            };
+            (blob, entry)
+        })
         .collect();
     Ok(HeldMedia(held))
 }

@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "Chats werden geladen …",
-    "failed": "Chats konnten nicht geladen werden."
+    "failed": "Chats konnten nicht geladen werden.",
+    "showMore": "{count} weitere anzeigen"
   },
   "foot": {
     "handOff": "An ein anderes Gerät übergeben",
@@ -76,6 +77,11 @@
     "archiveMany": "{count} Chats archivieren",
     "delete": "Löschen …",
     "deleteMany": "{count} Chats löschen …"
+  },
+  "groupMenu": {
+    "sortBy": "Sortieren nach",
+    "sortManual": "Manuell",
+    "sortRecent": "Letzte Aktivität"
   },
   "projectMenu": {
     "newHere": "Neuer Chat hier",

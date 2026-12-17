@@ -53,6 +53,8 @@ import { useSession } from './auth/session'
 import { claimDevice, useInstallCommands } from './devices/pairing'
 import { blobUrl, keepPicture } from './api/uploads'
 import { providePageHost } from '@jush-ai/web-ui/plugins/page'
+import { provideEnterOnPhone } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
+import { usePreferences } from './state/preferences'
 import { productPageHost } from './plugins/host'
 import { useProduct } from './state/product'
 import { usePasskeySignals } from './auth/passkeys'
@@ -69,6 +71,8 @@ const product = useProduct()
 // The password manager follows the account's email and passkeys.
 usePasskeySignals()
 providePageHost(productPageHost())
+const preferences = usePreferences()
+provideEnterOnPhone(() => preferences.enterOnPhone)
 keepFileTree()
 // A page of another build than the backend serves loads itself again, once
 // per build; one that still gets another says so. While the update screen
@@ -231,6 +235,12 @@ const foldedGroups = computed({
   get: () => resources.local.foldedGroups ?? [],
   set: (value) => {
     resources.local.foldedGroups = value
+  },
+})
+const sidebarSorts = computed({
+  get: () => resources.local.sidebarSorts ?? {},
+  set: (value) => {
+    resources.local.sidebarSorts = value
   },
 })
 // Add Device, from the device menu or elsewhere, pairs right here rather than in settings;
@@ -519,6 +529,7 @@ useAppShortcuts(
         <AppSidebar
           v-model:collapsed-projects="folded"
           v-model:folded-groups="foldedGroups"
+          v-model:sorts="sidebarSorts"
           :account="account"
           :projects="workspaceProjects"
           :conversations="sidebarConversations"

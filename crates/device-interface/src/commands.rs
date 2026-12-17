@@ -177,12 +177,12 @@ impl CommandSet {
             .roots
             .iter()
             .flat_map(top_level_groups)
-            .map(|(path, group)| {
+            .filter_map(|(path, group)| {
                 let entry = group
                     .index_entry
                     .as_deref()
                     .expect("registration refuses a top-level group without an index entry");
-                (path, entry, group)
+                (!entry.is_empty()).then_some((path, entry, group))
             });
         render_index(groups)
     }

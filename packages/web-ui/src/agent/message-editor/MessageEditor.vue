@@ -7,9 +7,11 @@ import { useMarkdownRenderVersion } from '../../markdown/render-version'
 import { useMessageFiles } from '../../markdown/message-files'
 import { ATTACHMENT_MARK, parseTypedMarkdown, serializeTypedMarkdown } from '../../markdown/user-markdown'
 import { useAutofocus } from '../../ui/autofocus'
+import { usePhone } from '../../ui/phone'
 import { copiedMessageHtml, messageClipboard, type CopiedMessage } from '../message-input/copied-message'
 import { capsuleOf, useTransfers, type MessageCapsule } from './capsules'
 import { composerExtensions, inCode, redrawDecorations } from './extensions'
+import { enterSends, useEnterOnPhone } from './enter-on-phone'
 import { fragmentDocument, markdownSlice } from './clipboard-slices'
 import { useMessageClipboard } from './message-clipboard'
 import { followMessageLink } from './message-links'
@@ -114,6 +116,8 @@ const multiline = defineModel<boolean>('multiline', { default: false })
 
 const files = useMessageFiles()
 const autofocus = useAutofocus({ asked: () => props.asked })
+const enterOnPhone = useEnterOnPhone()
+const phone = usePhone()
 const editable = computed(() => !props.disabled)
 const transfers = useTransfers()
 const clipboard = useMessageClipboard()
@@ -136,6 +140,7 @@ const editor = new Editor({
   extensions: composerExtensions({
     placeholder: () => props.placeholder,
     submit: (otherWay) => emit('submit', otherWay),
+    enterSends: () => enterSends(enterOnPhone()),
     cancel: () => {
       if (props.cancelable) {
         emit('cancel')
@@ -228,6 +233,9 @@ watch(editable, (value) => editor.setEditable(value, false))
 // which a change of the page's language is not: an empty one shows the new
 // words at once.
 watch(() => [props.placeholder, props.label], () => editor.view.dispatch(editor.state.tr))
+// So is the keyboard's return key, which a change of the preference or of
+// the layout says anew.
+watch(() => [enterOnPhone(), phone.value], () => editor.view.dispatch(editor.state.tr))
 // A composer that changes shape, as a paste of many lines opens it, keeps
 // the caret in view: the text scrolled while the composer was one line high,
 // which leaves its box at the top once it holds six.
@@ -260,8 +268,9 @@ function fieldAttributes(state: EditorState): Record<string, string> {
     'role': 'textbox',
     'aria-multiline': 'true',
     // A touch keyboard's return key says what Enter does here: it sends,
-    // and in code between fences it starts a line.
-    'enterkeyhint': inCode(state) ? 'enter' : 'send',
+    // unless the user chose New line on a phone, and in code between fences
+    // it starts a line.
+    'enterkeyhint': inCode(state) || !enterSends(enterOnPhone()) ? 'enter' : 'send',
   }
   if (props.label) {
     attributes['aria-label'] = props.label

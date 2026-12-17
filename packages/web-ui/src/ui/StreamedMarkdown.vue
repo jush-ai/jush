@@ -19,8 +19,9 @@ import { GitCommitHorizontal, Link, MessagesSquare } from '@lucide/vue'
 import FileIcon from '@jush-ai/web-ui/files/FileIcon.vue'
 import AudioPlayer from '@jush-ai/web-ui/files/AudioPlayer.vue'
 import AttachmentCard from '@jush-ai/web-ui/files/AttachmentCard.vue'
+import BoardCard from '@jush-ai/web-ui/board/BoardCard.vue'
 import CredentialCard from '@jush-ai/web-ui/markdown/CredentialCard.vue'
-import { ATTACHMENT_AUDIO_ATTRIBUTE, ATTACHMENT_CARD_ATTRIBUTE, CREDENTIAL_CARD_ATTRIBUTE, CREDENTIAL_FIELD_ATTRIBUTE, messageAttachment } from '@jush-ai/web-ui/markdown/render'
+import { ATTACHMENT_AUDIO_ATTRIBUTE, ATTACHMENT_CARD_ATTRIBUTE, BOARD_CARD_ATTRIBUTE, CREDENTIAL_CARD_ATTRIBUTE, CREDENTIAL_FIELD_ATTRIBUTE, messageAttachment } from '@jush-ai/web-ui/markdown/render'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE } from '@jush-ai/web-ui/markdown/reply-block'
 import { PageScope, useReplyBlocks, type ReplyBlockCommenting } from '@jush-ai/web-ui/plugins/page'
@@ -159,6 +160,8 @@ interface Places {
   cards: HTMLElement[]
   /** The places of credential blocks' cards. */
   credentials: HTMLElement[]
+  /** The places of task board blocks' cards. */
+  boards: HTMLElement[]
   /** The places of plugins' reply blocks. */
   blocks: HTMLElement[]
   media: (HTMLImageElement | HTMLVideoElement)[]
@@ -169,6 +172,7 @@ const agentLinks = shallowRef<HTMLElement[]>([])
 const audios = shallowRef<HTMLElement[]>([])
 const cards = shallowRef<HTMLElement[]>([])
 const credentialCards = shallowRef<HTMLElement[]>([])
+const boardCards = shallowRef<HTMLElement[]>([])
 const blocks = shallowRef<HTMLElement[]>([])
 /** The message's pictures, each a tile with its preview on hover. */
 const pictures = shallowRef<MessagePicture[]>([])
@@ -193,6 +197,7 @@ function placesIn(nodes: readonly ChildNode[], fresh: readonly ChildNode[]): Pla
     audios: within(`[${ATTACHMENT_AUDIO_ATTRIBUTE}]`),
     cards: within(`[${ATTACHMENT_CARD_ATTRIBUTE}]`),
     credentials: within(`[${CREDENTIAL_CARD_ATTRIBUTE}]`),
+    boards: within(`[${BOARD_CARD_ATTRIBUTE}]`),
     blocks: within(`[${REPLY_BLOCK_ATTRIBUTE}]`),
     media: elements.flatMap((element) => messagePictures(element).map((picture) => picture.element)),
   }
@@ -215,6 +220,7 @@ useMarkdownBlocks({
     audios.value = found.flatMap((places) => places.audios)
     cards.value = found.flatMap((places) => places.cards)
     credentialCards.value = found.flatMap((places) => places.credentials)
+    boardCards.value = found.flatMap((places) => places.boards)
     blocks.value = found.flatMap((places) => places.blocks)
     pictures.value = found.flatMap((places) => places.media).map((medium) => {
       const picture = pictureOf.get(medium) ?? messagePicture(medium)
@@ -365,6 +371,9 @@ function onMediumLoad(event: Event): void {
       :field="place.getAttribute(CREDENTIAL_FIELD_ATTRIBUTE)"
       :credentials="files()?.credentials"
     />
+  </Teleport>
+  <Teleport v-for="(place, index) in boardCards" :key="index" :to="place">
+    <BoardCard />
   </Teleport>
   <AgentLinkMark
     v-for="(link, index) in agentLinks"

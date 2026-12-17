@@ -69,6 +69,7 @@ mod account;
 mod agent_message;
 pub mod audio;
 mod block;
+mod board;
 pub mod buffer;
 mod comment;
 mod bytes;
@@ -106,6 +107,10 @@ pub use agent_message::{
     AgentMessage, AgentMessageEvent, CompletionId, CompletionOutcome, NotCompletionId,
     PermissionOutcome, Sender, SenderConversation, done_id,
 };
+pub use board::{
+    BoardAutoStamp, BoardCellValue, BoardColumn, BoardColumnType, BoardDatetimeDisplay,
+    BoardEnumOption, BoardRow, BoardSchema, BoardTone, ConversationBoard,
+};
 pub use block::{
     AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, ScheduleMark, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,
     ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, SKILLS_SOURCE, INSTRUCTIONS_SOURCE, InstructionEntry, PERSISTENT_MODE_SOURCE, PINNED_DOCUMENTS_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
@@ -121,9 +126,9 @@ pub use comment::{
 pub use cost::{Cost, Currency};
 pub use catalog::{CatalogRecord, ModelCost, ProviderModel, ProviderModelList, ServiceTier, UnavailableSetting};
 pub use content::{
-    Attachment, BlobRef, DocumentSource, GoneCause, MediaSource, PixelSize, ToolMediaSource,
-    ToolResultContentBlock, UserContentBlock, attachment_tag, char_offset, is_blank, push_escaped, thousands, trim,
-    xml_escaped,
+    Attachment, BlobHasher, BlobRef, DocumentSource, GoneCause, MODEL_MEDIA_MAX_BYTES, MediaSource,
+    PixelSize, ToolMediaSource, ToolResultContentBlock, UserContentBlock, attachment_tag,
+    char_offset, is_blank, push_escaped, thousands, trim, xml_escaped,
 };
 pub use failure::{
     ContinueWith, FailureSource, OfflineDevice, ProviderErrorDiagnostics, ProviderFailureFacts, SignedOutAccount,
@@ -148,7 +153,7 @@ pub use ids::{
 pub use log::{DeviceLogLine, LogLevel, LogLine, LogOrigin, is_event_name};
 pub use media::{
     MODEL_MEDIA_TYPES, ModelMediaKind, ModelMediaType, model_accepts_media_type,
-    model_media_type_for, model_reads_images,
+    model_media_type_for, model_reads_images, parse_aspect_ratio,
 };
 pub use model::{
     ATTACHMENT_FILE_EXTENSIONS, AUDIO_FILE_EXTENSIONS, FileExtension, IMAGE_FILE_EXTENSIONS, modality_extensions, Model, ModelSelection, PERSISTENT_EFFORT, THINKING_OFF,

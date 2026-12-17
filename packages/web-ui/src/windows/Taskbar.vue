@@ -76,6 +76,8 @@ export interface TaskbarItem {
   count?: number
   /** The accent's dot on a system button's icon: steady, or breathing while a model works. */
   dot?: 'steady' | 'breathing'
+  /** Single-view window with no tab list: hovering shows a tooltip instead of a tab menu. */
+  single?: boolean
 }
 
 export interface TaskbarOpen {
@@ -96,6 +98,8 @@ export interface TaskbarOpen {
 const props = defineProps<{
   items: readonly TaskbarItem[]
   system: readonly TaskbarItem[]
+  /** System buttons placed after the `system` slot menus (such as Schedules), rightmost in the system area. */
+  systemAfter?: readonly TaskbarItem[]
   opens: readonly TaskbarOpen[]
 }>()
 
@@ -171,7 +175,7 @@ function menu(item: TaskbarItem, system: boolean): () => ContextMenuGroup[] {
 
 /** The button whose tabs the menu over it lists. */
 const listed = shallowRef<{ id: string; anchor: HTMLElement } | null>(null)
-const listedItem = computed(() => [...props.items, ...props.system].find((item) => item.id === listed.value?.id) ?? null)
+const listedItem = computed(() => [...props.items, ...props.system, ...(props.systemAfter ?? [])].find((item) => item.id === listed.value?.id) ?? null)
 const menuOwner = ref<string | null>(null)
 provide(taskbarMenuKey, menuOwner)
 watch(listed, (now) => {
@@ -259,8 +263,14 @@ onBeforeUnmount(() => {
   }
 })
 
+function hoverSingle(): void {
+  dismiss()
+  menuOwner.value = null
+}
+
 function press(item: TaskbarItem): void {
   dismiss()
+  menuOwner.value = null
   emit('press', item.id)
 }
 </script>
@@ -325,6 +335,38 @@ function press(item: TaskbarItem): void {
         />
       </ListTransition>
       <slot name="system" />
+      <ListTransition :css="false" @enter="grow" @leave="shrink">
+        <span v-for="item in systemAfter ?? []" :key="item.id" class="inline-flex shrink-0">
+          <Tooltip v-if="item.single" :content="item.name">
+            <TaskbarButton
+              :icon="item.icon"
+              :count="item.count || undefined"
+              :dot="item.dot"
+              :state="item.state"
+              :aria-label="item.name"
+              fixed
+              v-context-menu="menu(item, true)"
+              @contextmenu="hoverSingle"
+              @click="press(item)"
+              @pointerenter="hoverSingle"
+            />
+          </Tooltip>
+          <TaskbarButton
+            v-else
+            :icon="item.icon"
+            :count="item.count || undefined"
+            :dot="item.dot"
+            :state="item.state"
+            :aria-label="item.name"
+            fixed
+            v-context-menu="menu(item, true)"
+            @contextmenu="dismiss"
+            @click="press(item)"
+            @pointerenter="rest(item, $event, true)"
+            @pointerleave="leave"
+          />
+        </span>
+      </ListTransition>
     </div>
     <div ref="pinnedList" class="contents">
       <ListTransition :css="false" @enter="grow" @leave="shrink">

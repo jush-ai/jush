@@ -349,7 +349,7 @@
     "uploading": "アップロード中 {percent}% · {name}",
     "attaching": "添付中 · {name}",
     "failed": "{name} をアップロードできませんでした。再試行するか削除してください。",
-    "refused": "{name} は空か、{limit} を超えています。",
+    "refused": "{name} は空です。",
     "retryOrRemove": "アップロードできなかった添付ファイルを再試行するか削除してください",
     "waitForUpload": "添付ファイルのアップロードが完了するまでお待ちください",
     "pastedNames": "{list}: 代わりに名前を貼り付けました。",

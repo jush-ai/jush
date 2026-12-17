@@ -14,9 +14,11 @@
 //! upload that is gone, another user's, or whose bytes are missing becomes the
 //! text that says it is not available.
 
-use jush_agent_store::attachments::{Upload, unavailable, upload_blocks};
+use jush_agent_store::attachments::{
+    MODEL_MEDIA_MAX_BYTES, Upload, UploadContent, is_model_media, unavailable, upload_blocks,
+};
 use jush_agent_store::media::HeldMedia;
-use jush_agent_store::pixels::pixel_size;
+use jush_agent_store::pixels::{has_pixel_size, pixel_size};
 use jush_shared_types::{B64Bytes, UserContentBlock};
 use jush_web_api_protocol::ids::{AttachmentId, ConversationId};
 
@@ -54,14 +56,34 @@ impl dyn DeviceShard + '_ {
         };
         resolved("found");
         let blobs = self.blobs();
-        let Some(bytes) = blobs.get(&record.sha256).await.map_err(|error| error.to_string())? else {
+        let Some(opening) = blobs
+            .opening(&record.sha256)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
             return not_available();
         };
+        // Only media within the model inline ceiling is read whole into memory;
+        // larger media and non-media files stay on storage and enter the
+        // message as an `<attachment />` record using the 64 KiB opening alone.
+        let need_whole = opening.size <= MODEL_MEDIA_MAX_BYTES
+            && (is_model_media(&record.media_type) || has_pixel_size(&record.media_type));
+        let whole = if need_whole {
+            let Some(bytes) = blobs.get(&record.sha256).await.map_err(|error| error.to_string())? else {
+                return not_available();
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+        let pixels = whole
+            .as_ref()
+            .and_then(|bytes| pixel_size(bytes.clone(), &record.media_type));
         let numbered = Unnumbered {
             name: file_name.to_owned(),
             media_type: record.media_type.clone(),
-            size: bytes.len() as u64,
-            pixels: pixel_size(bytes.clone(), &record.media_type),
+            size: opening.size,
+            pixels,
             blob: record.sha256.clone(),
             // The user's file is no agent's upload.
             node: None,
@@ -77,12 +99,20 @@ impl dyn DeviceShard + '_ {
             by = "page",
             "an upload was numbered in a conversation"
         );
+        let whole_b64 = whole.map(B64Bytes::from);
+        let content = match whole_b64.as_ref() {
+            Some(bytes) => UploadContent::Whole(bytes),
+            None => UploadContent::Opening {
+                size: opening.size,
+                bytes: &opening.bytes,
+            },
+        };
         let upload = Upload {
             name: file_name,
             id: &number,
             media_type: &record.media_type,
             sha256: &record.sha256,
-            bytes: &B64Bytes::from(bytes),
+            content,
         };
         upload_blocks(upload, &blobs).await.map_err(|error| error.to_string())
     }

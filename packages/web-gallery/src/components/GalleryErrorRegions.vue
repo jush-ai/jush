@@ -21,8 +21,8 @@ import { ref } from 'vue'
 
 /** A refused request, as the product shows one: the catalogue's words for its code and the ID the backend answered with. */
 const refused = refusalFailure('provider_busy')
-/** A refusal that carries a value its words need: an upload over the size an attachment may have. */
-const tooLarge = refusalFailure('too_large', { limitBytes: 26_214_400 })
+/** A refusal that carries a value its words need: a chunk over the per-request upload limit. */
+const tooLarge = refusalFailure('too_large', { limitBytes: 8_388_608 })
 /** The transcript read the server could not do, in the page's words. */
 const unreadable = refusalFailure('conversation_unreadable')
 /** The moment the specimens' failures are read at, and the one a usage limit lifts at. */

@@ -27,6 +27,7 @@ defineProps<{
     v-model:suggested-replies="state.suggestedReplies"
     v-model:output-speed="state.outputSpeed"
     v-model:send-while-running="galleryMessages.sendWhileRunning"
+    v-model:enter-on-phone="galleryMessages.enterOnPhone"
     v-model:resume-after-restart="galleryMessages.resumeAfterRestart"
     v-model:resume-at-retry="galleryMessages.resumeAtRetry"
     v-model:compact-idle="galleryMessages.compactIdle"

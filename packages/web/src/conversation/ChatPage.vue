@@ -116,6 +116,11 @@ provideHistoryReading((node) => {
 })
 /** The schedules that wake the conversation, which the taskbar's Schedules button lists. */
 const schedules = computed(() => conversation.value?.metadata.shown.value?.schedules ?? [])
+/** The conversation's workflow-defined task board; `undefined` until metadata loads, `null` when absent. */
+const board = computed(() => {
+  const shown = conversation.value?.metadata.shown.value
+  return shown == null ? undefined : (shown.board ?? null)
+})
 /** The commands the conversation's calls left running that ended, with their output once read. */
 const endedTerminals = computed(() => {
   const current = conversation.value
@@ -489,6 +494,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @refresh-limits="card.refreshLimits"
     @open-instruction="card.openInstruction"
     :schedules="schedules"
+    :board="board"
     :ended-terminals="endedTerminals"
     @pause-schedule="(schedule, paused) => store.pauseSchedule(conversation!.id, schedule, paused)"
     @delete-schedule="(schedule) => store.deleteSchedule(conversation!.id, schedule)"

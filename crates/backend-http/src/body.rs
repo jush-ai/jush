@@ -148,7 +148,7 @@ pub(super) async fn read_within<S: Send + Sync>(
 /// `stalled` then says. The flag tells the stall from the other failures of
 /// the body, which axum's rejection reports all alike. The route's body
 /// limit still applies, since axum wraps this body in it as it reads.
-fn stall_bounded(body: Body, stalled: Arc<AtomicBool>) -> Body {
+pub(super) fn stall_bounded(body: Body, stalled: Arc<AtomicBool>) -> Body {
     let chunks = futures_util::stream::unfold(
         Some((body.into_data_stream(), stalled)),
         |state| async move {

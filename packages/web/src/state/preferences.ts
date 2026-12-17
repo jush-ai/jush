@@ -19,6 +19,7 @@ import { shortcutSet } from '@jush-ai/web-ui/ui/shortcut'
 import { appThemeStore } from '@jush-ai/web-ui/theme/appTheme'
 import { resolveLanguage } from '@jush-ai/web-ui/i18n/languages'
 import { DEFAULT_SEND_WHILE_RUNNING } from '@jush-ai/web-ui/agent/send-way'
+import { DEFAULT_ENTER_ON_PHONE } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
 import { DEFAULT_ACCENT, DEFAULT_TRANSCRIPT_TEXT_SIZE } from '@jush-ai/web-ui/theme/productAppearance'
 
 /**
@@ -102,6 +103,10 @@ export const usePreferences = defineStore('preferences', () => {
   /** What Enter does with a message while the agent works. */
   const sendWhileRunning = computed(() =>
     product.snapshot?.preferences?.sendWhileRunning ?? DEFAULT_SEND_WHILE_RUNNING,
+  )
+  /** What Enter does in a message field on a phone. */
+  const enterOnPhone = computed(() =>
+    product.snapshot?.preferences?.enterOnPhone ?? DEFAULT_ENTER_ON_PHONE,
   )
   /**
    * Whether a turn that failed with a known time to try again resumes by
@@ -389,6 +394,7 @@ export const usePreferences = defineStore('preferences', () => {
     language,
     lastProjectDevice,
     sendWhileRunning,
+    enterOnPhone,
     resumeAtRetry,
     resumeAfterRestart,
     compactIdle,

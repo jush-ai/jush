@@ -22,12 +22,15 @@ import { createGalleryProject } from './fixtures/project'
 import { productWould } from './product-would'
 import { provideSendTargets, type SendTargetLook } from '@jush-ai/web-ui/agent/send-to-conversation'
 import { provideKeepPicture } from '@jush-ai/web-ui/agent/comments/pictures'
+import { provideEnterOnPhone } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
+import { galleryMessages } from './fixtures/send-while-running'
 import { conversationTitle } from '@jush-ai/web-ui/agent/conversation-title'
 import { fixtureSearch, searchConversations } from './fixtures/search'
 import { galleryNav } from './router'
 
 provideBlobUrl(galleryBlobUrl)
 provideKeepPicture(keepGalleryPicture)
+provideEnterOnPhone(() => galleryMessages.enterOnPhone)
 // A transcript shown outside a session still names the gallery project's
 // files, as a conversation's does; a file a click opens says what the product would do.
 const project = createGalleryProject()

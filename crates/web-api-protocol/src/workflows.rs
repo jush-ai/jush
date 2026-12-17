@@ -12,7 +12,7 @@ use jush_runner_protocol::files::SubscriptionKind;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use jush_shared_types::{MAX_SAFE_INTEGER, Nullable, Timestamp, WorkflowChoice};
+use jush_shared_types::{BoardSchema, MAX_SAFE_INTEGER, Nullable, Timestamp, WorkflowChoice};
 
 use crate::error::ErrorCode;
 use crate::files::AbsolutePath;
@@ -115,6 +115,14 @@ pub struct MenuWorkflow {
     /// these, which the cost part follows too; false for a file that does
     /// not read.
     pub user_profiles: bool,
+    /// The workflow's enabled task board schema, if any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::unwrap_or_skip"
+    )]
+    #[schemars(with = "BoardSchema")]
+    pub board: Option<BoardSchema>,
 }
 
 /// A subject a project search watches on the device's file watch: what makes

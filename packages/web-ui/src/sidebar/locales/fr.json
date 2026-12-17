@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "Chargement des conversations…",
-    "failed": "Impossible de charger les conversations."
+    "failed": "Impossible de charger les conversations.",
+    "showMore": "Afficher {count} de plus"
   },
   "foot": {
     "handOff": "Passer sur un autre appareil",
@@ -76,6 +77,11 @@
     "archiveMany": "Archiver {count} conversations",
     "delete": "Supprimer…",
     "deleteMany": "Supprimer {count} conversations…"
+  },
+  "groupMenu": {
+    "sortBy": "Trier par",
+    "sortManual": "Manuel",
+    "sortRecent": "Activité récente"
   },
   "projectMenu": {
     "newHere": "Nouvelle conversation ici",

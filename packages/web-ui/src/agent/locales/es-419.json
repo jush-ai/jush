@@ -349,7 +349,7 @@
     "uploading": "Cargando {percent} % · {name}",
     "attaching": "Adjuntando · {name}",
     "failed": "{name} no se cargó. Reintenta o elimínalo.",
-    "refused": "{name} está vacío o supera {limit}.",
+    "refused": "{name} está vacío.",
     "retryOrRemove": "Reintenta o quita los archivos adjuntos que no se cargaron",
     "waitForUpload": "Espera a que terminen de cargarse los archivos adjuntos",
     "pastedNames": "{list}: se pegó el nombre en su lugar. | {list}: se pegaron los nombres en su lugar.",

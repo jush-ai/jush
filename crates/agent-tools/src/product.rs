@@ -15,8 +15,8 @@ use jush_conversation_lane_protocol::JobModel;
 use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
-    ContextChoice, InstructionEntry, ModelSelection, NodeId, ProviderModel, THINKING_OFF, TurnId,
-    WorkflowChoice,
+    BoardSchema, ContextChoice, InstructionEntry, ModelSelection, NodeId, ProviderModel,
+    THINKING_OFF, TurnId, WorkflowChoice,
 };
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
@@ -177,19 +177,27 @@ pub struct ChosenWorkflow {
     /// What every child of the conversation is told before its profile's
     /// own instructions; none when the file says nothing.
     pub subagent_instructions: Option<String>,
+    /// The task board schema enabled by this workflow, if any.
+    pub board: Option<BoardSchema>,
 }
 
 impl ChosenWorkflow {
     /// The instructions a child of a profile whose own are `own` hears, the
-    /// workflow's or the user's: the workflow's shared ones, then its
-    /// profile's, a blank line between; none when neither says anything.
+    /// workflow's or the user's: the workflow's shared ones, the enabled task
+    /// board's column schema, then its profile's, blank lines between; none
+    /// when none say anything.
     pub fn child_instructions(&self, own: Option<&str>) -> Option<String> {
-        let parts: Vec<&str> = [self.subagent_instructions.as_deref(), own]
-            .into_iter()
-            .flatten()
-            .map(str::trim_end)
-            .filter(|text| !text.is_empty())
-            .collect();
+        let board = self.board.as_ref().map(BoardSchema::instructions_text);
+        let parts: Vec<&str> = [
+            self.subagent_instructions.as_deref(),
+            board.as_deref(),
+            own,
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim_end)
+        .filter(|text| !text.is_empty())
+        .collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 }

@@ -17,7 +17,8 @@
     "markdown": "Markdown",
     "phone": "Telefon",
     "roadmap": "Roadmap",
-    "schedules": "Zeitpläne"
+    "schedules": "Zeitpläne",
+    "board": "Aufgabenboard"
   },
   "views": {
     "errors": {

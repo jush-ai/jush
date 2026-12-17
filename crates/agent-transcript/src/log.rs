@@ -36,11 +36,15 @@ pub struct PendingCall {
     pub input: String,
 }
 
-/// The end of a turn the user asked for, as it ended: the block that ended
-/// it, whether it failed, and the Markdown of its last text that is not
-/// blank.
+/// The end of a turn the user asked for, as it ended: the request it
+/// answers, the block that ended it, whether it failed, and the Markdown of
+/// its last text that is not blank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskedEnd {
+    /// The turn of the latest `user` block before the end, which a turn that
+    /// continues the user's work after it, as a subagent's report wakes,
+    /// answers too.
+    pub request: Option<TurnId>,
     pub id: BlockId,
     pub at: Timestamp,
     pub failed: bool,
@@ -66,11 +70,11 @@ pub struct TranscriptLog {
     ids: Rc<dyn IdSource>,
     clock: Arc<dyn Clock>,
     /// The turn the latest input opened or joined, and whether the user
-    /// asked for it ([`TranscriptLog::take_asked_end`]), decided as its
+    /// asked for it ([`TranscriptLog::take_asked_ends`]), decided as its
     /// inputs arrive; none before an input arrived in this log.
     asking: Option<(TurnId, bool)>,
-    /// The latest end of a turn the user asked for, until it is taken.
-    asked_end: Option<AskedEnd>,
+    /// The ends of turns the user asked for since the last take, in order.
+    asked_ends: Vec<AskedEnd>,
 }
 
 /// When a request left Jush and its first output came, which its response
@@ -98,7 +102,7 @@ impl TranscriptLog {
             ids,
             clock,
             asking: None,
-            asked_end: None,
+            asked_ends: Vec::new(),
         }
     }
 
@@ -461,14 +465,11 @@ impl TranscriptLog {
             }
         }))
         .collect();
-        let cut = self.cuts_asked_end(&self.blocks, &blocks);
+        cut_asked_ends(&mut self.asked_ends, &self.blocks, &blocks);
         self.blocks = blocks;
         // A rewritten path, as an edit or a switch of versions makes, says
         // anew whose its last turn is.
         self.asking = self.held_turn();
-        if cut {
-            self.asked_end = None;
-        }
         PatchBatch {
             revision: self.revision,
             patches,
@@ -551,25 +552,11 @@ impl TranscriptLog {
         if position < self.start || position >= self.len() {
             return;
         }
-        let cut = self.cuts_asked_end(&self.blocks[position - self.start..], &[]);
+        cut_asked_ends(&mut self.asked_ends, &self.blocks[position - self.start..], &[]);
         self.blocks.truncate(position - self.start);
         self.versions.split_off(&(position + 1));
         self.journal.truncate(position);
         self.asking = self.held_turn();
-        if cut {
-            self.asked_end = None;
-        }
-    }
-
-    /// Whether putting `next` in place of `gone` takes away the kept end of a
-    /// turn the user asked for, as an edit before it does; a rewrite after
-    /// it, as a later turn's retry makes, keeps it, and so does one of a
-    /// window that no longer holds it.
-    fn cuts_asked_end(&self, gone: &[Block], next: &[Block]) -> bool {
-        self.asked_end.as_ref().is_some_and(|end| {
-            let held = |blocks: &[Block]| blocks.iter().any(|block| block.id() == &end.id);
-            held(gone) && !held(next)
-        })
     }
 
     /// The user's clear of the model's context.
@@ -1141,22 +1128,37 @@ impl TranscriptLog {
         if self.asking.is_none() {
             self.asking = self.held_turn();
         }
-        let asked = self.asking.as_ref().is_some_and(|(_, asked)| *asked);
-        if asked {
-            let answer = ended_turn_answer(&self.blocks).and_then(|(_, text)| text).map(|text| text.text.clone());
-            self.asked_end = Some(AskedEnd { id: end.id().clone(), at: end.created_at(), failed, answer });
+        if !self.asking.as_ref().is_some_and(|(_, asked)| *asked) {
+            return;
         }
+        let answer = ended_turn_answer(&self.blocks).and_then(|(_, text)| text).map(|text| text.text.clone());
+        let request = crate::earlier::last_request(&self.blocks).or(self.earlier.last_request()).cloned();
+        self.asked_ends.push(AskedEnd {
+            request,
+            id: end.id().clone(),
+            at: end.created_at(),
+            failed,
+            answer,
+        });
     }
 
-    /// Takes the latest end of a turn the user asked for since the last
-    /// take; none when no such turn ended.
-    pub fn take_asked_end(&mut self) -> Option<AskedEnd> {
-        self.asked_end.take()
+    /// Takes the ends of turns the user asked for since the last take, in
+    /// order; none when no such turn ended.
+    pub fn take_asked_ends(&mut self) -> Vec<AskedEnd> {
+        std::mem::take(&mut self.asked_ends)
     }
 
     fn record_replace(&mut self, index: usize) {
         self.journal.replace_block(index, &self.blocks[index - self.start]);
     }
+}
+
+/// Drops the kept ends that putting `next` in place of `gone` takes away, as
+/// an edit before them does; a rewrite after one, as a later turn's retry
+/// makes, keeps it, and so does one of a window that no longer holds it.
+fn cut_asked_ends(ends: &mut Vec<AskedEnd>, gone: &[Block], next: &[Block]) {
+    let held = |blocks: &[Block], end: &AskedEnd| blocks.iter().any(|block| block.id() == &end.id);
+    ends.retain(|end| !held(gone, end) || held(next, end));
 }
 
 /// How many blocks `old` and `new` share from the start: the first

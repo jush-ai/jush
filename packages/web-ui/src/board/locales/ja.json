@@ -1,0 +1,30 @@
+{
+  "name": "タスクボード",
+  "empty": "タスクはありません",
+  "unavailable": "タスクボードなし",
+  "openWindow": "ウィンドウで開く",
+  "paused": "更新は一時停止中です — 現在のワークフローではタスクボードが無効です。",
+  "startedAt": "{when} に開始",
+  "copyValue": "値をコピー",
+  "copyRowId": "行 ID をコピー",
+  "unknownAgent": "エージェント {number}",
+  "yes": "はい",
+  "no": "いいえ",
+  "rowsCount": "{count} 件",
+  "milliseconds": "{ms} ms",
+  "fractionalSeconds": "{seconds} 秒",
+  "defaultColumns": {
+    "agent": "エージェント",
+    "task": "タスク",
+    "status": "ステータス",
+    "elapsed": "経過時間",
+    "updated": "更新"
+  },
+  "defaultStatuses": {
+    "queued": "待機中",
+    "running": "実行中",
+    "blocked": "ブロック",
+    "done": "完了",
+    "failed": "失敗"
+  }
+}

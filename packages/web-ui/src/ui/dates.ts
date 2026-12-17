@@ -204,6 +204,24 @@ export function formatDay(timestamp: string): string {
   return intl(new Date(timestamp), { month: 'long', day: 'numeric', year: 'numeric' })
 }
 
+/**
+ * A compact timestamp for a table cell: the clock time on `now`'s day ("3:01 PM",
+ * "15:01"), or the day and clock time on another day ("Sep 2, 6:12 PM", with the
+ * year when it is not `now`'s). Empty for an invalid timestamp.
+ */
+export function formatShortClock(timestamp: string, now: Date | number): string {
+  const moment = new Date(timestamp)
+  if (Number.isNaN(moment.getTime())) {
+    return ''
+  }
+  const at = new Date(now)
+  if (sameDay(moment, at)) {
+    return clock(moment)
+  }
+  const year = moment.getFullYear() === at.getFullYear() ? undefined : 'numeric'
+  return intl(moment, { month: 'short', day: 'numeric', year, hour: 'numeric', minute: '2-digit' })
+}
+
 /** The Modified column and a file's card, one shape for every row: "Sep 2, 2026, 6:12 PM"; empty for an unknown time. */
 export function formatModified(iso: string | undefined): string {
   if (!iso) {

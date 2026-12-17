@@ -319,10 +319,11 @@ impl Shard {
                 video.cost = done.cost;
                 (bytes, Made::Video { video })
             }
-            (Finished::Image(image), Made::Image { image: answer }) => {
+            (Finished::Image(image), Made::Image { image: mut answer }) => {
                 row.cost = image.cost;
                 row.usage = image.usage;
                 row.vendor_id = image.vendor_id.or(row.vendor_id.take());
+                answer.compressed = image.compressed;
                 (image.bytes, Made::Image { image: answer })
             }
             (Finished::Audio(audio), Made::Audio { audio: mut answer, of }) => {

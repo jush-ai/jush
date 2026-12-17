@@ -9,6 +9,7 @@ import type { SidebarConversation, SidebarProject, SidebarProjectDevice, Sidebar
 import { isRunning } from '@jush-ai/web-ui/agent/conversation-status'
 import { conversationTitle } from '@jush-ai/web-ui/agent/conversation-title'
 import type { SidebarGroup } from '@jush-ai/web-ui/sidebar/list-model'
+import type { SidebarSorts } from '@jush-ai/web-ui/sidebar/group-conversations'
 import { RestoreSweep } from '../fixtures/restore-sweep'
 import type { ListLoad } from '@jush-ai/web-ui/agent/session-status'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
@@ -152,6 +153,8 @@ function moveToWorkspace(id: string, moved: string[], movedProjects: string[]): 
 const collapsedProjects = ref<string[]>(['p-dotfiles'])
 /** The groups folded under their label, which the product keeps per browser. */
 const foldedGroups = ref<SidebarGroup[]>([])
+/** How each group sorts, which the product keeps per browser. */
+const sorts = ref<SidebarSorts>({})
 const sidebarWidth = ref<number>(SIDEBAR_WIDTH.default)
 const sidebarCollapsed = ref(false)
 let nextId = 1
@@ -223,11 +226,11 @@ const anatomy: [string, string][] = [
   ],
   [
     'Conversations',
-    'Conversations outside projects: those that run in their device’s home, or on the Cloud in a directory of their own. Manual order, pinned on top. The group folds under its label, as Projects does (Folded Groups). One on a paired device ends in that device’s mark (Device Marks): its system’s logo with a dot for its state, or the plain computer without a dot once the device is removed, right of the pin when the row is pinned; a row on the Cloud shows none. On hover Archive appears to the left of the mark, over the pin’s place on a pinned row, and a pinned row shows Unpin before it; a row that is not pinned offers Pin in its menu. New opens an empty draft, listed first as New conversation while it is open; one left empty leaves the list, so opening it and leaving leaves nothing behind. The Conversations and Projects headings stick to the top of the list as it scrolls.'
+    'Conversations outside projects: those that run in their device’s home, or on the Cloud in a directory of their own. Manual order, pinned on top, or by Recent Activity (Sort By). The group folds under its label, as Projects does (Folded Groups). One on a paired device ends in that device’s mark (Device Marks): its system’s logo with a dot for its state, or the plain computer without a dot once the device is removed, right of the pin when the row is pinned; a row on the Cloud shows none. On hover Archive appears to the left of the mark, over the pin’s place on a pinned row, and a pinned row shows Unpin before it; a row that is not pinned offers Pin in its menu. New opens an empty draft, listed first as New conversation while it is open; one left empty leaves the list, so opening it and leaving leaves nothing behind. The Conversations and Projects headings stick to the top of the list as it scrolls.'
   ],
   [
     'Projects',
-    'Every directory a conversation runs in but a home, in manual order: moving a conversation to a directory makes its project, and moving it to the home takes it out; the whole group folds under its label (Folded Groups), each ending in the host it lives on as the same mark a conversation’s row ends in (Device Marks): the Cloud icon, or the device’s mark, its system’s logo with a dot, green while the device is online, amber while its runner updates itself, and faint while it is offline. A project shows its device’s name in words only beside another project of the same name on another device: the name stands before the mark, takes its own width, at most half of the text’s, and is cut at its end beyond that; the project’s name takes the rest and is cut only when it does not fit there; each cut name shows whole on hover. On hover the device’s name gives way and New conversation appears to the left of the mark; on a phone, where that button always shows, the name does not show. A project folds, and while a conversation its fold hides has news its row carries that dot after its name, as a folded group’s label does; its header reads as the group: bold, in the emphasis colour, and it sticks under the Projects heading while its rows scroll, which step in under it. A folded project keeps the open conversation under its header, as Slack’s folded sections keep the channel shown, so its place still shows; the fold stays as the user left it. A project shows only while it holds a conversation, the open one included: one whose last conversation is archived or deleted leaves the list (scratch here holds none), and Add project on its folder brings it back with a new conversation.'
+    'Every directory a conversation runs in but a home, in manual order under every sort, its conversations in manual order or by Recent Activity (Sort By): moving a conversation to a directory makes its project, and moving it to the home takes it out; the whole group folds under its label (Folded Groups), each ending in the host it lives on as the same mark a conversation’s row ends in (Device Marks): the Cloud icon, or the device’s mark, its system’s logo with a dot, green while the device is online, amber while its runner updates itself, and faint while it is offline. A project shows its device’s name in words only beside another project of the same name on another device: the name stands before the mark, takes its own width, at most half of the text’s, and is cut at its end beyond that; the project’s name takes the rest and is cut only when it does not fit there; each cut name shows whole on hover. On hover the device’s name gives way and New conversation appears to the left of the mark; on a phone, where that button always shows, the name does not show. A project folds, and while a conversation its fold hides has news its row carries that dot after its name, as a folded group’s label does; its header reads as the group: bold, in the emphasis colour, and it sticks under the Projects heading while its rows scroll, which step in under it. A folded project keeps the open conversation under its header, as Slack’s folded sections keep the channel shown, so its place still shows; the fold stays as the user left it. A project shows only while it holds a conversation, the open one included: one whose last conversation is archived or deleted leaves the list (scratch here holds none), and Add project on its folder brings it back with a new conversation.'
   ],
   [
     'Row',
@@ -235,7 +238,15 @@ const anatomy: [string, string][] = [
   ],
   [
     'Selection',
-    'One selection across plain rows and projects. Click selects and opens; ⌘-click toggles; Shift-click ranges. Drag rows to reorder within a group and pin partition. Project dragging temporarily folds all projects, restores their expansion on release, and smoothly centers the moved header. Right-click acts on the selection: open, rename and copy conversation ID for one row; pin, archive and delete for any count; a conversation moves into a project from its header, where it runs. Delete asks first in a dialog that names the one conversation or counts several, and its Delete button removes the rows for good. Copy ID writes the identifier to the clipboard and confirms with a toast. Project headers have their own menu: New Conversation Here, Fold, Select Conversations, and Delete Project…, which asks first, naming how many conversations it archives and that the files on the host stay; Delete archives them and the project goes, and a running conversation refuses it with a toast.'
+    'One selection across plain rows and projects. Click selects and opens; ⌘-click toggles; Shift-click ranges. Drag rows to reorder within a group and pin partition, where the group sorts manually; in a group sorted by Recent Activity only pinned rows and projects move. Project dragging temporarily folds all projects, restores their expansion on release, and smoothly centers the moved header. Right-click acts on the selection: open, rename and copy conversation ID for one row; pin, archive and delete for any count; a conversation moves into a project from its header, where it runs. Delete asks first in a dialog that names the one conversation or counts several, and its Delete button removes the rows for good. Copy ID writes the identifier to the clipboard and confirms with a toast. Project headers have their own menu: New Conversation Here, Fold, Select Conversations, and Delete Project…, which asks first, naming how many conversations it archives and that the files on the host stay; Delete archives them and the project goes, and a running conversation refuses it with a toast.'
+  ],
+  [
+    'Sort By',
+    'Right-click the Conversations or Projects label, or long-press it on a phone: its menu folds the group and holds Sort By, Manual or Recent Activity, with a check on the group’s own, as Reminders’ Sort By offers Manual beside its orders. It sorts conversations; projects keep the user’s order under either, so a project is found where it was put. Manual is the user’s order, which a drag or Alt+↑↓ changes, a new conversation first. Recent Activity puts the conversation last sent to first in each list, the plain conversations or one project’s; an answer, a schedule or a subagent never moves a row, so the list holds still while agents work. Pinned rows keep the user’s order above the others either way, and still drag. Each group sorts on its own, and the product keeps the choice per browser. Send a message in the live specimen with Recent Activity on to see its row rise.'
+  ],
+  [
+    'Show More',
+    'Under Recent Activity each list shows its latest day first: the conversations within 24 hours of its own latest one, so a project unused for a week still shows the day it was last used. Pinned rows and the open conversation always show. The rest wait behind Show N More, a faint row with a chevron down where a dot stands, as T3 Code’s Show more is: N counts the next day’s conversations, which a click, or Enter on the row, adds, the keyboard’s cursor on the first of them. While a hidden conversation has news the row carries its dot after its words, as a folded project’s row does. The row leaves once nothing is hidden; there is no Show Less. Folding the project or the group, changing the sort, or reloading the page shows the first day again. In the live specimen, Sort By › Recent Activity on Conversations hides Regex for fenced code lines behind Show 1 More, and on Projects jush shows a day from Cookie helper refactor, with Fix the flaky login test and then Summarize the customer interviews behind Show More.'
   ],
   [
     'Keys',
@@ -320,6 +331,14 @@ onBeforeUnmount(() => window.removeEventListener(FRAME_INPUT, frameInput))
 function keepDraft(): void {
   if (activeId.value)
     emptyDrafts.delete(activeId.value)
+}
+
+/** A send is the conversation's activity, as the backend records it, which Recent Activity sorts by. */
+function touchActive(): void {
+  const id = activeId.value
+  conversations.value = conversations.value.map((conversation) =>
+    conversation.id === id ? { ...conversation, updatedAt: new Date().toISOString() } : conversation,
+  )
 }
 
 /**
@@ -812,6 +831,7 @@ onBeforeUnmount(() => {
           <AppSidebar
             v-model:collapsed-projects="collapsedProjects"
             v-model:folded-groups="foldedGroups"
+            v-model:sorts="sorts"
             :account="demoAccount"
             :projects="shownProjects"
             :conversations="shownConversations"
@@ -878,7 +898,7 @@ onBeforeUnmount(() => {
                 :compacting="session.phase === 'compacting'"
                 :usage="session.contextUsage ?? undefined"
                 :flow="sessionFlow"
-                @send="(...message) => { keepDraft(); sessionFlow.turn(...message) }"
+                @send="(...message) => { keepDraft(); touchActive(); sessionFlow.turn(...message) }"
                 @steer="sessionFlow.steer"
                 @queue="sessionFlow.queue"
                 @stop="sessionFlow.stop"

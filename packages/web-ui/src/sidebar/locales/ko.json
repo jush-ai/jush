@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "대화를 불러오는 중…",
-    "failed": "대화를 불러올 수 없습니다."
+    "failed": "대화를 불러올 수 없습니다.",
+    "showMore": "{count}개 더 보기"
   },
   "foot": {
     "handOff": "다른 기기로 핸드오프",
@@ -76,6 +77,11 @@
     "archiveMany": "대화 {count}개 보관",
     "delete": "삭제…",
     "deleteMany": "대화 {count}개 삭제…"
+  },
+  "groupMenu": {
+    "sortBy": "정렬 기준",
+    "sortManual": "수동",
+    "sortRecent": "최근 활동"
   },
   "projectMenu": {
     "newHere": "여기에 새 대화",

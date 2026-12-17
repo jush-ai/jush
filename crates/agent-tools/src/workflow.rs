@@ -10,7 +10,10 @@
 //! names the way of working and never the task at hand. `check` warns of one
 //! that is not, and the workflow works whatever its name.
 
-use jush_shared_types::ContextChoice;
+use jush_shared_types::{
+    BoardAutoStamp, BoardColumn, BoardColumnType, BoardDatetimeDisplay, BoardEnumOption,
+    BoardSchema, BoardTone, ContextChoice,
+};
 use garde::Validate;
 use serde::Deserialize;
 
@@ -45,6 +48,17 @@ Fields:
   instructions  For the agent leading the conversation: when to use which profile and how to split the work. Optional.
   subagent_instructions  For every subagent of the conversation, the user's profiles' included, added to its system prompt after Jush's own and before its profile's instructions: what all of them share, such as when to message the lead. Optional.
   user_profiles  false keeps the user's own profiles out, so the conversation spawns only the workflow's. Optional, true by default; a profile of the workflow's takes the place of a user's of the same id.
+  board         Optional read-only task board for this conversation, updated by lead and subagents via `jush board`: false (off, default), true (built-in 5-column board: agent, task, status, elapsed, updated), or an object with:
+    enabled       true by default; false turns the board off while keeping its schema checked.
+    title         Optional single-line window title (max 64 chars); defaults to Task Board.
+    columns       Required list of columns when enabled. Each has:
+      id            1 to 32 lowercase letters, digits, hyphens and underscores starting with a letter; unique. Required.
+      label         Single-line header (1 to 64 chars). Required.
+      type          One of: subagent, string, number, boolean, enum, datetime, duration, elapsed. Required.
+      options       Required for enum: list of strings or { value, label?, tone? } where tone is neutral, accent, success, warning or danger.
+      unit          Optional suffix (max 16 chars) for number, such as "%".
+      display       Optional for datetime: absolute (default) or relative.
+      auto          Optional auto-stamp: created or updated for datetime; created for elapsed.
   profiles      The workflow's profiles, a list. Required. Each has:
     id            The --profile value of jush agent spawn: 1 to 40 lowercase letters, digits and hyphens, starting with a letter; not default; unique in the list. Required.
     description   When an agent should use it: one line, which jush agent profiles list shows. Required.
@@ -99,8 +113,103 @@ pub struct Workflow {
     #[serde(default = "user_profiles_default")]
     #[garde(skip)]
     pub user_profiles: bool,
+    /// Optional task board enabled by this workflow.
+    #[serde(default)]
+    #[garde(dive)]
+    pub board: Option<WorkflowBoard>,
     #[garde(dive, custom(unique_ids))]
     pub profiles: Vec<WorkflowProfile>,
+}
+
+/// The `board` field of a workflow file: a boolean toggle or a full config.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Validate)]
+#[serde(untagged)]
+pub enum WorkflowBoard {
+    Toggle(#[garde(skip)] bool),
+    Config(#[garde(dive)] WorkflowBoardConfig),
+}
+
+/// Custom task board configuration in a workflow file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowBoardConfig {
+    #[serde(default = "board_enabled_default")]
+    #[garde(skip)]
+    pub enabled: bool,
+    #[serde(default)]
+    #[garde(inner(length(chars, min = 1, max = 64), custom(one_line)))]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[garde(dive, custom(board_columns_valid(self.enabled)))]
+    pub columns: Vec<WorkflowBoardColumn>,
+}
+
+/// One column declared in a workflow's `board.columns`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowBoardColumn {
+    #[garde(custom(column_id))]
+    pub id: String,
+    #[garde(length(chars, min = 1, max = 64), custom(one_line))]
+    pub label: String,
+    #[serde(rename = "type")]
+    #[garde(skip)]
+    pub kind: BoardColumnType,
+    #[serde(default)]
+    #[garde(custom(column_options(self.kind)))]
+    pub options: Option<Vec<WorkflowBoardOption>>,
+    #[serde(default)]
+    #[garde(inner(length(chars, min = 1, max = 16), custom(one_line)), custom(column_unit(self.kind)))]
+    pub unit: Option<String>,
+    #[serde(default)]
+    #[garde(custom(column_display(self.kind)))]
+    pub display: Option<BoardDatetimeDisplay>,
+    #[serde(default)]
+    #[garde(custom(column_auto(self.kind)))]
+    pub auto: Option<BoardAutoStamp>,
+}
+
+/// One option of an `enum` column in YAML: a string shorthand or an object.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum WorkflowBoardOption {
+    Shorthand(String),
+    Full(WorkflowBoardOptionFull),
+}
+
+/// Full object form of an `enum` option in YAML.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowBoardOptionFull {
+    pub value: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub tone: BoardTone,
+}
+
+impl WorkflowBoardOption {
+    fn value(&self) -> &str {
+        match self {
+            Self::Shorthand(value) => value,
+            Self::Full(full) => &full.value,
+        }
+    }
+
+    fn into_protocol(&self) -> BoardEnumOption {
+        match self {
+            Self::Shorthand(value) => BoardEnumOption {
+                value: value.clone(),
+                label: value.clone(),
+                tone: BoardTone::Neutral,
+            },
+            Self::Full(full) => BoardEnumOption {
+                value: full.value.clone(),
+                label: full.label.clone().unwrap_or_else(|| full.value.clone()),
+                tone: full.tone,
+            },
+        }
+    }
 }
 
 /// One profile of a workflow: the fields of a user's profile, its model by
@@ -152,6 +261,36 @@ pub struct WorkflowProfile {
 }
 
 impl Workflow {
+    /// The resolved board schema when this workflow enables a task board; none
+    /// when `board` is omitted or disabled.
+    pub fn board_schema(&self) -> Option<BoardSchema> {
+        match self.board.as_ref()? {
+            WorkflowBoard::Toggle(false) => None,
+            WorkflowBoard::Toggle(true) => Some(BoardSchema::default_parallel()),
+            WorkflowBoard::Config(config) if !config.enabled => None,
+            WorkflowBoard::Config(config) => Some(BoardSchema {
+                title: config.title.clone(),
+                built_in: false,
+                columns: config
+                    .columns
+                    .iter()
+                    .map(|column| BoardColumn {
+                        id: column.id.clone(),
+                        label: column.label.clone(),
+                        kind: column.kind,
+                        options: column
+                            .options
+                            .as_ref()
+                            .map(|opts| opts.iter().map(WorkflowBoardOption::into_protocol).collect()),
+                        unit: column.unit.clone(),
+                        display: column.display,
+                        auto: column.auto,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
     /// Why the name does not read as a menu item, for `check` to warn of:
     /// holding a colon, a plus sign or a bracket. The workflow works whatever
     /// its name.
@@ -203,6 +342,11 @@ fn user_profiles_default() -> bool {
 
 /// A workflow profile allows vendor web search unless its file says otherwise.
 fn web_search_default() -> bool {
+    true
+}
+
+/// An object `board:` declaration enables the board unless `enabled: false`.
+fn board_enabled_default() -> bool {
     true
 }
 
@@ -269,5 +413,117 @@ fn context_needs_model(
     move |value, context| {
         let own = value.filter(|choice| *choice != ContextChoice::Default);
         needs_model(model)(&own, context)
+    }
+}
+
+fn column_id(value: &str, _: &()) -> garde::Result {
+    let mut chars = value.chars();
+    let valid = chars.next().is_some_and(|first| first.is_ascii_lowercase())
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+        && value.len() <= 32;
+    if !valid {
+        return Err(garde::Error::new(
+            "is not 1 to 32 lowercase letters, digits, hyphens and underscores starting with a letter",
+        ));
+    }
+    Ok(())
+}
+
+fn board_columns_valid(enabled: bool) -> impl FnOnce(&[WorkflowBoardColumn], &()) -> garde::Result {
+    move |columns, _| {
+        if enabled && columns.is_empty() {
+            return Err(garde::Error::new(
+                "needs at least one column (or use `board: true` for the built-in columns)",
+            ));
+        }
+        for (index, column) in columns.iter().enumerate() {
+            if columns[..index].iter().any(|earlier| earlier.id == column.id) {
+                return Err(garde::Error::new(format!("has the column id {} twice", column.id)));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn column_options(
+    kind: BoardColumnType,
+) -> impl FnOnce(&Option<Vec<WorkflowBoardOption>>, &()) -> garde::Result {
+    move |options, _| {
+        if kind != BoardColumnType::Enum {
+            if options.is_some() {
+                return Err(garde::Error::new("is only allowed on enum columns"));
+            }
+            return Ok(());
+        }
+        let Some(options) = options.as_deref() else {
+            return Err(garde::Error::new("is required for enum columns"));
+        };
+        if options.is_empty() {
+            return Err(garde::Error::new("must list at least one option"));
+        }
+        for (index, option) in options.iter().enumerate() {
+            let value = option.value();
+            if value.is_empty()
+                || value.chars().count() > 64
+                || value.trim() != value
+                || value.contains(['\n', '\r'])
+            {
+                return Err(garde::Error::new(format!(
+                    "option value {value:?} must be 1 to 64 single-line trimmed characters"
+                )));
+            }
+            if let WorkflowBoardOption::Full(full) = option
+                && let Some(label) = &full.label
+                && (label.is_empty() || label.chars().count() > 64 || label.contains(['\n', '\r']))
+            {
+                return Err(garde::Error::new(format!(
+                    "option label {label:?} must be 1 to 64 single-line characters"
+                )));
+            }
+            if options[..index].iter().any(|earlier| earlier.value() == value) {
+                return Err(garde::Error::new(format!("has the option value {value:?} twice")));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn column_unit(kind: BoardColumnType) -> impl FnOnce(&Option<String>, &()) -> garde::Result {
+    move |unit, _| {
+        if unit.is_some() && kind != BoardColumnType::Number {
+            return Err(garde::Error::new("is only allowed on number columns"));
+        }
+        Ok(())
+    }
+}
+
+fn column_display(
+    kind: BoardColumnType,
+) -> impl FnOnce(&Option<BoardDatetimeDisplay>, &()) -> garde::Result {
+    move |display, _| {
+        if display.is_some() && kind != BoardColumnType::Datetime {
+            return Err(garde::Error::new("is only allowed on datetime columns"));
+        }
+        Ok(())
+    }
+}
+
+fn column_auto(
+    kind: BoardColumnType,
+) -> impl FnOnce(&Option<BoardAutoStamp>, &()) -> garde::Result {
+    move |auto, _| {
+        let Some(auto) = *auto else {
+            return Ok(());
+        };
+        match (kind, auto) {
+            (BoardColumnType::Datetime, BoardAutoStamp::Created | BoardAutoStamp::Updated) => Ok(()),
+            (BoardColumnType::Elapsed, BoardAutoStamp::Created) => Ok(()),
+            (BoardColumnType::Elapsed, BoardAutoStamp::Updated) => {
+                Err(garde::Error::new("elapsed columns only allow auto: created"))
+            }
+            _ => Err(garde::Error::new(
+                "is only allowed on datetime (created, updated) and elapsed (created) columns",
+            )),
+        }
     }
 }

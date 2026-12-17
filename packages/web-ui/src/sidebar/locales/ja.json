@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "チャットを読み込んでいます…",
-    "failed": "チャットを読み込めませんでした。"
+    "failed": "チャットを読み込めませんでした。",
+    "showMore": "さらに {count} 件表示"
   },
   "foot": {
     "handOff": "ほかのデバイスにハンドオフ",
@@ -76,6 +77,11 @@
     "archiveMany": "{count} 件のチャットをアーカイブ",
     "delete": "削除…",
     "deleteMany": "{count} 件のチャットを削除…"
+  },
+  "groupMenu": {
+    "sortBy": "並べ替え",
+    "sortManual": "手動",
+    "sortRecent": "最近のアクティビティ"
   },
   "projectMenu": {
     "newHere": "ここで新しいチャット",

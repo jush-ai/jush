@@ -316,10 +316,8 @@ impl ShellEnvironmentFactory<RemoteDevice> for ShardShellEnvironments {
                 conversation: conversation.clone(),
                 agent: if scope.follows {
                     JobAgent::Following
-                } else if scope.named.is_some() {
-                    JobAgent::Named
                 } else {
-                    JobAgent::OwnDevice(scope.node.clone())
+                    JobAgent::Subagent(scope.node.clone())
                 },
             }));
             let device = device_of(&remote.key())
@@ -348,8 +346,11 @@ impl ShellEnvironmentFactory<RemoteDevice> for ShardShellEnvironments {
                 scope.node.as_str(),
                 &conversation,
                 scope.commands.clone(),
-                selection,
+                selection.clone(),
             );
+            // A temporary registration held by a watch on an idle node may
+            // predate a plugin toggle; a real shell always installs its own.
+            registration.replace(scope.commands.clone(), selection);
             Ok(Rc::new(Registered {
                 environment,
                 registration,

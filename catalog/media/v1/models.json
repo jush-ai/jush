@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-04T12:00:00Z",
+  "updated": "2026-12-16T18:00:00Z",
   "vendors": [
     {
       "id": "elevenlabs",
@@ -54,6 +54,180 @@
   "models": [
     {
       "vendor": "openai",
+      "id": "gpt-image-2.6-sunburst",
+      "kind": "image",
+      "name": "GPT-Image-2.6 Sunburst",
+      "description": "Image generation and editing for detailed visual work",
+      "released": "2026-11-04",
+      "image": {
+        "customSize": {
+          "multipleOf": 16,
+          "maxEdge": 3840,
+          "maxRatio": 3,
+          "minPixels": 655360,
+          "maxPixels": 8294400
+        },
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "auto"
+        ],
+        "thinking": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "edits": true,
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": true,
+        "gif": true
+      },
+      "subscriptions": [
+        "chatgpt"
+      ],
+      "price": {
+        "rates": [
+          {
+            "unit": "millionInputTokens",
+            "modality": "image",
+            "amount": 8.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionCachedInputTokens",
+            "modality": "image",
+            "amount": 2.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionOutputTokens",
+            "modality": "image",
+            "amount": 30.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionInputTokens",
+            "modality": "text",
+            "amount": 5.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionCachedInputTokens",
+            "modality": "text",
+            "amount": 1.25,
+            "currency": "usd"
+          }
+        ],
+        "page": "https://developers.openai.com/api/docs/pricing"
+      },
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst",
+        "https://developers.openai.com/api/docs/changelog",
+        "https://developers.openai.com/api/docs/guides/image-generation",
+        "https://developers.openai.com/api/docs/pricing"
+      ]
+    },
+    {
+      "vendor": "openai",
+      "id": "gpt-image-2.6-flare",
+      "kind": "image",
+      "name": "GPT-Image-2.6 Flare",
+      "description": "Image generation and editing for fast iteration",
+      "released": "2026-11-04",
+      "image": {
+        "customSize": {
+          "multipleOf": 16,
+          "maxEdge": 3840,
+          "maxRatio": 3,
+          "minPixels": 655360,
+          "maxPixels": 8294400
+        },
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "auto"
+        ],
+        "thinking": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "edits": true,
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": true,
+        "gif": true
+      },
+      "subscriptions": [
+        "chatgpt"
+      ],
+      "price": {
+        "rates": [
+          {
+            "unit": "millionInputTokens",
+            "modality": "image",
+            "amount": 8.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionCachedInputTokens",
+            "modality": "image",
+            "amount": 2.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionOutputTokens",
+            "modality": "image",
+            "amount": 30.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionInputTokens",
+            "modality": "text",
+            "amount": 5.0,
+            "currency": "usd"
+          },
+          {
+            "unit": "millionCachedInputTokens",
+            "modality": "text",
+            "amount": 1.25,
+            "currency": "usd"
+          }
+        ],
+        "page": "https://developers.openai.com/api/docs/pricing"
+      },
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-image-2.6-flare",
+        "https://developers.openai.com/api/docs/changelog",
+        "https://developers.openai.com/api/docs/guides/image-generation",
+        "https://developers.openai.com/api/docs/pricing"
+      ]
+    },
+    {
+      "vendor": "openai",
       "id": "gpt-image-2.5-sunburst",
       "kind": "image",
       "name": "GPT-Image-2.5 Sunburst",
@@ -81,8 +255,28 @@
           "minPixels": 655360,
           "maxPixels": 8294400
         },
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "auto"
+        ],
+        "thinking": [],
         "edits": true,
-        "transparent": true
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "subscriptions": [
         "chatgpt"
@@ -158,8 +352,28 @@
           "minPixels": 655360,
           "maxPixels": 8294400
         },
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "auto"
+        ],
+        "thinking": [],
         "edits": true,
-        "transparent": true
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "subscriptions": [
         "chatgpt"
@@ -235,8 +449,26 @@
           "minPixels": 655360,
           "maxPixels": 8294400
         },
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "auto"
+        ],
+        "thinking": [],
         "edits": true,
-        "transparent": true
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "subscriptions": [
         "chatgpt"
@@ -310,7 +542,29 @@
           "1536x1024",
           "1024x1536"
         ],
-        "edits": true
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "auto"
+        ],
+        "thinking": [],
+        "edits": true,
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [
+          "low",
+          "high"
+        ],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -402,7 +656,29 @@
           "1536x1024",
           "1024x1536"
         ],
-        "edits": true
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "auto"
+        ],
+        "thinking": [],
+        "edits": true,
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [
+          "low",
+          "high"
+        ],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -493,7 +769,28 @@
           "1536x1024",
           "1024x1536"
         ],
-        "edits": true
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "auto"
+        ],
+        "thinking": [],
+        "edits": true,
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [
+          "low"
+        ],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -584,7 +881,29 @@
           "1536x1024",
           "1024x1536"
         ],
-        "edits": true
+        "qualities": [
+          "low",
+          "medium",
+          "high",
+          "auto"
+        ],
+        "thinking": [],
+        "edits": true,
+        "maxInputImages": 16,
+        "mask": true,
+        "inputFidelity": [
+          "low",
+          "high"
+        ],
+        "moderation": [
+          "auto",
+          "low"
+        ],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -654,12 +973,91 @@
         ],
         "page": "https://developers.openai.com/api/docs/models/gpt-image-1"
       },
-      "subscriptions": [
-        "chatgpt"
-      ],
       "sources": [
         "https://developers.openai.com/api/docs/models/gpt-image-1",
         "https://developers.openai.com/api/docs/changelog"
+      ]
+    },
+    {
+      "vendor": "google",
+      "id": "gemini-nano-banana-3",
+      "kind": "image",
+      "name": "Gemini Nano Banana 3",
+      "description": "Nano Banana 3: native alpha transparency, 8K output, hard masks, and editable layered SVG",
+      "released": "2026-12-08",
+      "image": {
+        "aspectRatios": [
+          "1:1",
+          "1:4",
+          "1:8",
+          "2:3",
+          "3:2",
+          "3:4",
+          "4:1",
+          "4:3",
+          "4:5",
+          "5:4",
+          "8:1",
+          "9:16",
+          "16:9",
+          "21:9"
+        ],
+        "resolutions": [
+          "1K",
+          "2K",
+          "4K",
+          "8K"
+        ],
+        "qualities": [],
+        "thinking": [
+          "minimal",
+          "medium",
+          "high"
+        ],
+        "edits": true,
+        "maxInputImages": 14,
+        "mask": true,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": true,
+        "seed": false,
+        "search": true,
+        "svg": true,
+        "gif": false
+      },
+      "price": {
+        "rates": [
+          {
+            "unit": "image",
+            "amount": 0.0336,
+            "currency": "usd",
+            "resolution": "1K"
+          },
+          {
+            "unit": "image",
+            "amount": 0.0504,
+            "currency": "usd",
+            "resolution": "2K"
+          },
+          {
+            "unit": "image",
+            "amount": 0.113,
+            "currency": "usd",
+            "resolution": "4K"
+          },
+          {
+            "unit": "image",
+            "amount": 0.3402,
+            "currency": "usd",
+            "resolution": "8K"
+          }
+        ],
+        "page": "https://ai.google.dev/gemini-api/docs/pricing"
+      },
+      "sources": [
+        "https://aistudio.google.com/docs/models/gemini-nano-banana-3",
+        "https://ai.google.dev/gemini-api/docs/image-generation",
+        "https://ai.google.dev/gemini-api/docs/pricing"
       ]
     },
     {
@@ -691,8 +1089,22 @@
           "2K",
           "4K"
         ],
+        "qualities": [],
+        "thinking": [
+          "minimal",
+          "medium",
+          "high"
+        ],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": true,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -747,8 +1159,21 @@
         "resolutions": [
           "1K"
         ],
+        "qualities": [],
+        "thinking": [
+          "minimal",
+          "high"
+        ],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -798,8 +1223,21 @@
           "2K",
           "4K"
         ],
+        "qualities": [],
+        "thinking": [
+          "minimal",
+          "high"
+        ],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": true,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -862,8 +1300,18 @@
           "2K",
           "4K"
         ],
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": true,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -915,7 +1363,18 @@
           "16:9",
           "21:9"
         ],
-        "edits": true
+        "resolutions": [],
+        "qualities": [],
+        "thinking": [],
+        "edits": true,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -961,10 +1420,25 @@
         ],
         "resolutions": [
           "1k",
+          "1.5k",
           "2k"
         ],
+        "qualities": [
+          "low",
+          "medium",
+          "auto"
+        ],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 5
+        "maxInputImages": 5,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -1016,8 +1490,18 @@
           "1k",
           "2k"
         ],
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 5
+        "maxInputImages": 5,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -1108,8 +1592,18 @@
           "1k",
           "2k"
         ],
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 5
+        "maxInputImages": 5,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -2486,8 +2980,18 @@
           "minPixels": 921600,
           "maxPixels": 4624220
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 10
+        "maxInputImages": 10,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -2532,8 +3036,18 @@
           "minPixels": 921600,
           "maxPixels": 4624220
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 10
+        "maxInputImages": 10,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -2585,8 +3099,18 @@
           "minPixels": 3686400,
           "maxPixels": 16777216
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": true,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -2642,8 +3166,18 @@
           "minPixels": 3686400,
           "maxPixels": 16777216
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -2688,8 +3222,18 @@
           "minPixels": 921600,
           "maxPixels": 16777216
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -3379,10 +3923,21 @@
         ],
         "customSize": {
           "multipleOf": 8,
+          "minEdge": 512,
           "maxEdge": 2048
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 1
+        "maxInputImages": 1,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": true,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -3415,11 +3970,21 @@
           "3:2",
           "2:3",
           "3:4",
-          "9:16",
-          "21:9"
+          "9:16"
         ],
+        "resolutions": [],
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 1
+        "maxInputImages": 1,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": true,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "sources": [
         "https://platform.minimax.io/docs/faq/models",
@@ -4223,10 +4788,21 @@
         ],
         "customSize": {
           "multipleOf": 8,
+          "minEdge": 512,
           "maxEdge": 2048
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 1
+        "maxInputImages": 1,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": true,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -4261,11 +4837,21 @@
           "3:2",
           "2:3",
           "3:4",
-          "9:16",
-          "21:9"
+          "9:16"
         ],
+        "resolutions": [],
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 1
+        "maxInputImages": 1,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": true,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -5831,8 +6417,18 @@
           "minPixels": 921600,
           "maxPixels": 4624220
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 10
+        "maxInputImages": 10,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -5877,8 +6473,18 @@
           "minPixels": 921600,
           "maxPixels": 4624220
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 10
+        "maxInputImages": 10,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": true,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -5930,8 +6536,18 @@
           "minPixels": 3686400,
           "maxPixels": 16777216
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": true,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -5986,8 +6602,18 @@
           "minPixels": 3686400,
           "maxPixels": 16777216
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [
@@ -6032,8 +6658,18 @@
           "minPixels": 921600,
           "maxPixels": 16777216
         },
+        "qualities": [],
+        "thinking": [],
         "edits": true,
-        "maxInputImages": 14
+        "maxInputImages": 14,
+        "mask": false,
+        "inputFidelity": [],
+        "moderation": [],
+        "transparent": false,
+        "seed": false,
+        "search": false,
+        "svg": false,
+        "gif": false
       },
       "price": {
         "rates": [

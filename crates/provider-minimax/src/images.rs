@@ -15,9 +15,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_provider_common::{
     Secret, endpoint_url,
-    images::{ImageMaker, ImageRequest, MadeImage},
+    images::{ImageMaker, ImageRequest, MadeImage, OutputFormat, aspect_token},
     json_body,
-    media::{Ask, MediaAnswer, MediaFailure, MediaMaker, MediaModelInfo, MediaVendor, catalog_models, unreadable},
+    media::{
+        Ask, IMAGE_REQUEST_TIMEOUT, MediaAnswer, MediaFailure, MediaMaker, MediaModelInfo, MediaVendor,
+        catalog_models, unreadable,
+    },
     media_catalog::{Catalog, MediaKind},
 };
 use jush_shared_types::{B64Bytes, Clock};
@@ -63,14 +66,29 @@ impl ImageMaker for MinimaxImages {
     fn make<'a>(
         &'a self,
         http: &'a jush_provider_common::ProviderHttp,
-        _: &'a Catalog,
+        catalog: &'a Catalog,
         request: ImageRequest,
     ) -> BoxFuture<'a, MediaAnswer<MadeImage>> {
         Box::pin(async move {
+            // MiniMax ignores `width`/`height` if `aspect_ratio` is present,
+            // so omit `aspect_ratio` whenever an explicit size is asked.
+            let (aspect_ratio, width, height) = match request.size {
+                Some(size) => (None, Some(size.width), Some(size.height)),
+                None => (
+                    request
+                        .aspect
+                        .map(|aspect| aspect_token(catalog, self.vendor.id(), &request.model, aspect)),
+                    None,
+                    None,
+                ),
+            };
             let body = json_body(&Body {
                 model: &request.model,
                 prompt: &request.prompt,
-                aspect_ratio: request.aspect.map(|aspect| aspect.to_string()),
+                aspect_ratio,
+                width,
+                height,
+                seed: request.seed,
                 subject_reference: request
                     .images
                     .iter()
@@ -79,10 +97,50 @@ impl ImageMaker for MinimaxImages {
                 response_format: "base64",
                 n: 1,
             });
-            minimax::send_checked(&*self.clock, http, &self.key, Ask::post_json(&self.generation, Bytes::from(body)))
-                .await
-                .and_then(|body| read_answer(&body))
+            minimax::send_checked_within(
+                &*self.clock,
+                http,
+                &self.key,
+                Ask::post_json(&self.generation, Bytes::from(body)),
+                IMAGE_REQUEST_TIMEOUT,
+            )
+            .await
+            .and_then(|body| read_answer(&body))
         })
+    }
+
+    fn unsupported(&self, request: &ImageRequest) -> Option<String> {
+        if request.resolution.is_some() {
+            return Some("takes no --resolution (use --size WxH)".to_owned());
+        }
+        if request.quality.is_some() {
+            return Some("takes no --quality".to_owned());
+        }
+        if request.thinking.is_some() {
+            return Some("takes no --thinking".to_owned());
+        }
+        if request.transparent {
+            return Some("takes no --transparent".to_owned());
+        }
+        if request.mask.is_some() {
+            return Some("takes no --mask".to_owned());
+        }
+        if request.input_fidelity.is_some() {
+            return Some("takes no --input-fidelity".to_owned());
+        }
+        if request.moderation.is_some() {
+            return Some("takes no --moderation".to_owned());
+        }
+        if request.search {
+            return Some("takes no --search".to_owned());
+        }
+        if request.format == OutputFormat::Svg {
+            return Some("takes no --format svg".to_owned());
+        }
+        if request.format == OutputFormat::Gif {
+            return Some("takes no --format gif".to_owned());
+        }
+        None
     }
 }
 
@@ -92,6 +150,12 @@ struct Body<'a> {
     prompt: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     subject_reference: Vec<Reference>,
     response_format: &'static str,
@@ -126,7 +190,13 @@ fn read_answer(body: &[u8]) -> Result<MadeImage, MediaFailure> {
         serde_json::from_slice(body).map_err(|error| unreadable(format!("its answer could not be read: {error}")))?;
     let image = answer.data.and_then(|data| data.image_base64.into_iter().next());
     match image {
-        Some(image) => Ok(MadeImage { bytes: image.into_bytes(), usage: None, cost: None, vendor_id: answer.id }),
+        Some(image) => Ok(MadeImage {
+            bytes: image.into_bytes(),
+            usage: None,
+            cost: None,
+            vendor_id: answer.id,
+            compressed: false,
+        }),
         None => Err(MediaFailure::Refused { reason: Some("it blocked the image for its content".to_owned()), code: None, trace: Default::default() }),
     }
 }

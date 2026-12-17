@@ -7,6 +7,7 @@ import { t } from '../locales/text'
 import ModelMenu from '../agent/ModelMenu.vue'
 import { applyModelChange, initialModelSettings, type ModelSettings, type ModelSettingsChange } from '../agent/model-selection'
 import { otherWayKeys, sendWayLabel, type SendWhileRunning } from '../agent/send-way'
+import type { EnterOnPhone } from '../agent/message-editor/enter-on-phone'
 import Dropdown from '../ui/Dropdown.vue'
 import Segmented, { type SegmentedOption } from '../ui/Segmented.vue'
 import { IDLE_COMPACTION_CONTEXT_FLOOR } from '@jush-ai/protocol'
@@ -61,6 +62,7 @@ const sameProvider = defineModel<boolean>('sameProvider', { required: true })
 const suggestedReplies = defineModel<boolean>('suggestedReplies', { required: true })
 const outputSpeed = defineModel<boolean>('outputSpeed', { required: true })
 const sendWhileRunning = defineModel<SendWhileRunning>('sendWhileRunning', { required: true })
+const enterOnPhone = defineModel<EnterOnPhone>('enterOnPhone', { required: true })
 const resumeAfterRestart = defineModel<boolean>('resumeAfterRestart', { required: true })
 const resumeAtRetry = defineModel<boolean>('resumeAtRetry', { required: true })
 const compactIdle = defineModel<boolean>('compactIdle', { required: true })
@@ -157,6 +159,11 @@ const sendOptions = computed<readonly SegmentedOption<SendWhileRunning>[]>(() =>
   { value: 'steer', label: sendWayLabel('steer') },
   { value: 'queue', label: sendWayLabel('queue') },
 ])
+
+const enterOnPhoneOptions = computed<readonly SegmentedOption<EnterOnPhone>[]>(() => [
+  { value: 'new_line', label: t('settings.agent.newLine') },
+  { value: 'send', label: t('settings.agent.send') },
+])
 </script>
 
 <template>
@@ -205,6 +212,16 @@ const sendOptions = computed<readonly SegmentedOption<SendWhileRunning>[]>(() =>
           v-model="sendWhileRunning"
           size="sm"
           :options="sendOptions"
+        />
+      </SettingsRow>
+      <SettingsRow
+        :label="t('settings.agent.enterOnPhone')"
+        :description="t('settings.agent.enterOnPhoneDescription')"
+      >
+        <Segmented
+          v-model="enterOnPhone"
+          size="sm"
+          :options="enterOnPhoneOptions"
         />
       </SettingsRow>
       <SettingsRow

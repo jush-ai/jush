@@ -27,6 +27,8 @@ pub struct Earlier {
     /// left it unfinished, or none for any other record.
     record: Option<Option<ErrorBlock>>,
     user_input: Option<UserInput>,
+    /// The turn of the last `user` block there.
+    last_request: Option<TurnId>,
 }
 
 impl Earlier {
@@ -55,6 +57,9 @@ impl Earlier {
         if let Some(input) = blocks.iter().rev().find_map(user_input) {
             self.user_input = Some(input);
         }
+        if let Some(request) = last_request(blocks) {
+            self.last_request = Some(request.clone());
+        }
     }
 
     /// What the path's blocks before `end` tell, read from `store` in one
@@ -67,6 +72,7 @@ impl Earlier {
     /// tell.
     pub fn of(rows: EarlierRows) -> Self {
         Self {
+            last_request: rows.user_turns.last().cloned(),
             user_turns: rows.user_turns.into_iter().collect(),
             calls: rows.calls.into_iter().collect(),
             steers: rows.steers.into_iter().collect(),
@@ -104,6 +110,19 @@ impl Earlier {
     pub fn user_input(&self) -> Option<&UserInput> {
         self.user_input.as_ref()
     }
+
+    /// The turn of the last `user` block.
+    pub fn last_request(&self) -> Option<&TurnId> {
+        self.last_request.as_ref()
+    }
+}
+
+/// The turn of the last `user` block of `blocks`.
+pub fn last_request(blocks: &[Block]) -> Option<&TurnId> {
+    blocks.iter().rev().find_map(|block| match block {
+        Block::User(user) => Some(&user.turn_id),
+        _ => None,
+    })
 }
 
 /// The failure a turn's record is, when it is an `error` block.

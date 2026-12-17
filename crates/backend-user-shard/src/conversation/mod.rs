@@ -33,6 +33,7 @@ pub(crate) mod notifications;
 pub(crate) mod project_files;
 pub(crate) mod organize;
 mod persistent_mode;
+pub(crate) mod board;
 pub(crate) mod pins;
 pub(crate) mod product;
 mod providers;
@@ -70,6 +71,7 @@ use jush_backend_database::tree::SqliteTreeStore;
 use jush_backend_device_access::shells::ShardShellEnvironments;
 use jush_backend_device_access::{DeviceShard, conversation_of};
 use jush_backend_page_sync::Part;
+use jush_runner_client::CommandCatalog;
 use jush_shared_types::NodeId;
 use jush_web_api_protocol::ids::UserId;
 
@@ -112,6 +114,7 @@ pub(crate) fn conversation_parts(
     shard: Weak<Shard>,
     user: UserId,
     services: Arc<Services>,
+    catalog: CommandCatalog,
     http: reqwest::Client,
 ) -> ConversationParts {
     let marks = services.sync.of(&user);
@@ -181,10 +184,7 @@ pub(crate) fn conversation_parts(
         }),
         context: context_sources(&shard, &services),
         providers,
-        shells: Rc::new(ShardShellEnvironments::new(
-            devices,
-            services.native.catalog(&services.public_url),
-        )),
+        shells: Rc::new(ShardShellEnvironments::new(devices, catalog)),
         stores,
         clock: services.clock.clone(),
         ids: Rc::new(RandomIds),
@@ -215,6 +215,15 @@ pub(crate) fn conversation_parts(
                     });
                 }
                 marks.mark(Part::Conversation(conversation));
+            })
+        },
+        subagent_phase_changed: {
+            let shard = shard.clone();
+            // A schedule's run that woke a subagent ends with its turn.
+            Rc::new(move |root: &NodeId| {
+                if let Some(shard) = shard.upgrade() {
+                    shard.follow_runs(&conversation_of(root));
+                }
             })
         },
         agents: Rc::new(ShardAgents { shard: shard.clone() }),

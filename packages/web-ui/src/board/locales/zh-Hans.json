@@ -1,0 +1,30 @@
+{
+  "name": "任务看板",
+  "empty": "暂无任务",
+  "unavailable": "无任务看板",
+  "openWindow": "在窗口中打开",
+  "paused": "已暂停更新——当前工作流未启用任务看板。",
+  "startedAt": "开始于 {when}",
+  "copyValue": "复制值",
+  "copyRowId": "复制行 ID",
+  "unknownAgent": "智能体 {number}",
+  "yes": "是",
+  "no": "否",
+  "rowsCount": "{count} 行",
+  "milliseconds": "{ms} 毫秒",
+  "fractionalSeconds": "{seconds} 秒",
+  "defaultColumns": {
+    "agent": "智能体",
+    "task": "任务",
+    "status": "状态",
+    "elapsed": "耗时",
+    "updated": "更新"
+  },
+  "defaultStatuses": {
+    "queued": "排队中",
+    "running": "运行中",
+    "blocked": "已阻塞",
+    "done": "已完成",
+    "failed": "失败"
+  }
+}

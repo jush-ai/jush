@@ -28,10 +28,11 @@ import type {
   SidebarReorder,
   SidebarUpdate
 } from './types'
-import { plainConversations, projectGroups } from './group-conversations'
+import { plainConversations, projectGroups, recentShown, type SidebarSort, type SidebarSorts } from './group-conversations'
 import { useSidebarDrag } from './useSidebarDrag'
 import { reorderPeers } from './reorder'
 import { listLines, type SidebarGroup } from './list-model'
+import SidebarMoreRow from './SidebarMoreRow.vue'
 import { groupDot, type DotSource } from './conversation-dot'
 import { useSidebarList } from './useSidebarList'
 import SidebarAccountRow from './SidebarAccount.vue'
@@ -42,7 +43,7 @@ import SidebarUnreadEntry from './SidebarUnreadEntry.vue'
 import { nextOf, unreadEntry, type EntryPlace, type UnreadEntry } from './unread-entry'
 import SidebarProjectHeader from './SidebarProjectHeader.vue'
 import { projectDeviceName, projectQualifiers } from './project-devices'
-import { projectEntries, selectionEntries } from './selection-menu'
+import { groupEntries, projectEntries, selectionEntries } from './selection-menu'
 import SidebarRow from './SidebarRow.vue'
 import ConversationDeleteDialog from './ConversationDeleteDialog.vue'
 import ProjectDeleteDialog from './ProjectDeleteDialog.vue'
@@ -61,7 +62,8 @@ import type { WorkspaceView } from '../workspaces/workspaces'
  *   workspace's.
  * - Middle: plain conversations, then each project that holds one as a collapsible
  *   group of its conversations, with one selection across all of them. The Conversations and
- *   Projects groups each fold under their label.
+ *   Projects groups each fold under their label, and each sorts its conversations as its
+ *   label's menu sets; under Recent Activity each list shows its latest day, then Show More.
  * - Bottom: the account and settings, and, for an administrator, the
  *   server's update while one is offered or runs: green, as Chrome's Update
  *   button, opening Settings › Updates.
@@ -154,19 +156,23 @@ const phone = usePhone()
 const collapsedProjects = defineModel<string[]>('collapsedProjects', { default: () => [] })
 /** The groups folded under their label; the host keeps them per browser. */
 const foldedGroups = defineModel<SidebarGroup[]>('foldedGroups', { default: () => [] })
+/** How each group sorts; the host keeps it per browser. */
+const sorts = defineModel<SidebarSorts>('sorts', { default: () => ({}) })
+const sortOf = (group: SidebarGroup): SidebarSort => sorts.value[group] ?? 'manual'
 const renamingId = ref<string | null>(null)
 const listRef = ref<HTMLElement>()
 const scrollArea = ref<InstanceType<typeof ScrollArea>>()
 /** The element the list scrolls in. */
 const scroller = computed(() => scrollArea.value?.el)
-const plain = computed(() => plainConversations(props.conversations))
-const groups = computed(() => projectGroups(props.projects, props.conversations))
+const plain = computed(() => plainConversations(props.conversations, sortOf('conversations')))
+const groups = computed(() => projectGroups(props.projects, props.conversations, sortOf('projects')))
 /** The projects the list shows: those that hold a listed conversation. */
 const shownProjects = computed(() => groups.value.map((group) => group.project))
 const drag = useSidebarDrag(
   scroller,
   () => shownProjects.value,
   () => props.conversations,
+  () => sorts.value,
   request => emit('reorder', request),
 )
 const foldedSet = computed(() => {
@@ -176,12 +182,62 @@ const foldedSet = computed(() => {
   }
   return new Set(collapsedProjects.value)
 })
+/**
+ * How many days of each list Recent Activity shows, by project id, null for the plain
+ * conversations; one until Show More. The page's alone: a reload, a fold of the list or
+ * its group, and a change of sort show the first day again.
+ */
+const shownDays = ref(new Map<string | null, number>())
+const daysOf = (list: string | null): number => shownDays.value.get(list) ?? 1
+
+function forgetDays(lists: (list: string | null) => boolean): void {
+  shownDays.value = new Map([...shownDays.value].filter(([list]) => !lists(list)))
+}
+
+/** Each list Recent Activity sorts, with its conversations in order. */
+const recentLists = computed(() => {
+  const found = new Map<string | null, readonly SidebarConversation[]>()
+  if (sortOf('conversations') === 'recent')
+    found.set(null, plain.value)
+  if (sortOf('projects') === 'recent') {
+    for (const group of groups.value)
+      found.set(group.project.id, group.items)
+  }
+  return found
+})
+/** How many rows of each list Recent Activity sorts the list shows. */
+const shownCounts = computed(() => new Map(
+  [...recentLists.value].map(([list, items]) => [list, recentShown(items, daysOf(list))] as const),
+))
+/** What each list's Show More says: how many its click adds, and the dot of the news it hides. */
+const moreRows = computed(() => new Map([...recentLists.value].map(([list, items]) => {
+  const shown = shownCounts.value.get(list) ?? items.length
+  const next = items.slice(shown, recentShown(items, daysOf(list) + 1))
+  const hidden = items.slice(shown)
+  return [list, {
+    count: next.filter((conversation) => conversation.id !== props.activeId).length,
+    dot: groupDot(hidden, props.activeId),
+  }] as const
+})))
+
+/** Show More: the list's next day, the keyboard's cursor on its first row. */
+function showMore(key: string | null): void {
+  const items = recentLists.value.get(key)
+  if (!items)
+    return
+  const first = items[shownCounts.value.get(key) ?? items.length]
+  shownDays.value = new Map(shownDays.value).set(key, daysOf(key) + 1)
+  if (first)
+    list.focusedId.value = first.id
+}
+
 const lines = computed(() => listLines(
   plain.value,
   groups.value,
   foldedSet.value,
   new Set(foldedGroups.value),
   props.activeId,
+  shownCounts.value,
 ))
 /** The lines the keyboard reaches: those no folded group hides. */
 const entries = computed(() => lines.value.filter((line) => !line.hidden))
@@ -223,7 +279,7 @@ const groupLabels = computed(() => {
 const displayEntries = keptComputed(() => [
   groupLabels.value.conversations,
   ...lines.value.filter(
-    (line) => line.kind === 'conversation' && line.projectId === null
+    (line) => line.kind !== 'project' && line.projectId === null
   ),
   groupLabels.value.projects,
   ...lines.value.filter(
@@ -234,10 +290,29 @@ const displayEntries = keptComputed(() => [
 /** The first project header shown, which sits right under the Projects label without a gap. */
 const firstShownProject = computed(() => lines.value.find((line) => line.kind === 'project' && !line.hidden)?.id)
 
+/** The lists in `group`: the plain conversations', or each project's. */
+const inGroup = (group: SidebarGroup) => (list: string | null): boolean =>
+  group === 'conversations' ? list === null : list !== null
+
 function toggleGroup(group: SidebarGroup): void {
-  foldedGroups.value = foldedGroups.value.includes(group)
-    ? foldedGroups.value.filter((each) => each !== group)
-    : [...foldedGroups.value, group]
+  if (foldedGroups.value.includes(group)) {
+    foldedGroups.value = foldedGroups.value.filter((each) => each !== group)
+    return
+  }
+  foldedGroups.value = [...foldedGroups.value, group]
+  forgetDays(inGroup(group))
+}
+
+function groupMenu(group: SidebarGroup): ContextMenuDeclaration {
+  return {
+    entries: () => groupEntries({ folded: foldedGroups.value.includes(group), sort: sortOf(group) }, {
+      toggleFold: () => toggleGroup(group),
+      sort: (sort) => {
+        sorts.value = { ...sorts.value, [group]: sort }
+        forgetDays(inGroup(group))
+      },
+    }),
+  }
 }
 
 // Folding is transient; reveal the source again after layout has settled on drop or cancellation.
@@ -303,6 +378,8 @@ function setFolded(projectId: string, folded: boolean): void {
   collapsedProjects.value = folded
     ? [...collapsedProjects.value, projectId]
     : collapsedProjects.value.filter((id) => id !== projectId)
+  if (folded)
+    forgetDays((list) => list === projectId)
 }
 
 function conversationsOf(ids: readonly string[]): SidebarConversation[] {
@@ -325,6 +402,7 @@ const list = useSidebarList(entries, computed(() => props.activeId), {
     renamingId.value = id
   },
   togglePin,
+  showMore,
 })
 
 /**
@@ -482,10 +560,10 @@ function onListKeydown(event: KeyboardEvent): void {
   }
   if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
     const entry = entries.value.find((item) => item.id === list.focusedId.value)
-    if (!entry)
+    if (!entry || entry.kind === 'more')
       return
     event.preventDefault()
-    const peers = reorderPeers(entry, shownProjects.value, props.conversations)
+    const peers = reorderPeers(entry, shownProjects.value, props.conversations, sorts.value)
     const index = peers.indexOf(entry.id)
     if (event.key === 'ArrowUp' && index > 0) {
       emit('reorder', {
@@ -671,6 +749,8 @@ function selectProjectConversations(project: SidebarProject): void {
   if (!group || group.items.length === 0)
     return
   setFolded(project.id, false)
+  // The selection holds only listed rows (`prune`): the project shows them all first.
+  shownDays.value = new Map(shownDays.value).set(project.id, Number.POSITIVE_INFINITY)
   list.selected.value = new Set(group.items.map((item) => item.id))
   list.focusedId.value = group.items[0]!.id
 }
@@ -810,13 +890,14 @@ function selectProjectConversations(project: SidebarProject): void {
             ]"
             :data-sidebar-id="entry.id"
             :data-sidebar-kind="entry.kind"
-            @pointerdown="entry.kind !== 'heading' && renamingId !== entry.id && drag.start($event, entry)"
+            @pointerdown="entry.kind !== 'heading' && entry.kind !== 'more' && renamingId !== entry.id && drag.start($event, entry)"
           >
             <SidebarGroupLabel
               v-if="entry.kind === 'heading'"
               :label="entry.text"
               :folded="entry.folded"
               :dot="entry.dot"
+              :menu="groupMenu(entry.group)"
               @toggle="toggleGroup(entry.group)"
             >
               <template #action>
@@ -862,6 +943,14 @@ function selectProjectConversations(project: SidebarProject): void {
                 :menu="projectMenu"
                 @toggle="list.onProjectClick"
                 @create="createIn"
+              />
+              <SidebarMoreRow
+                v-else-if="entry.kind === 'more'"
+                :id="rowId(entry.id)"
+                :count="moreRows.get(entry.projectId)?.count ?? 0"
+                :dot="moreRows.get(entry.projectId)?.dot ?? null"
+                :focused="list.keyboardNav.value && list.focusedId.value === entry.id"
+                @click="list.keyboardNav.value = false; showMore(entry.projectId)"
               />
               <SidebarRow
                 v-else

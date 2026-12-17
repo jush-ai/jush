@@ -43,7 +43,7 @@ impl Shard {
     ) -> Result<Vec<ConversationSummary>, StorageError> {
         let control = &self.services().control;
         let (records, mut works) = futures_util::future::try_join(
-            control.conversations(self.user().clone(), archived),
+            control.conversations(self.user().clone(), Some(archived)),
             control.works(self.user().clone(), archived),
         )
         .await?;
@@ -166,6 +166,7 @@ impl Shard {
         let ended_commands = self.ended_commands(&record.id).await;
         let notifications_card = services.control.notifications_card(record.id.clone()).await?;
         let pins = self.conversation_pins(&record.id).await?;
+        let board = self.conversation_board(&record.id, &record.workflow).await?;
         Ok(ConversationMetadata {
             model: record.model.as_ref().map(settings).transpose()?,
             workflow: record.workflow,
@@ -187,6 +188,7 @@ impl Shard {
             plugin_revisions: self.plugins().plugin_revisions(&record.id),
             credential_requests,
             schedules,
+            board,
             ended_commands,
             id: record.id,
         })

@@ -90,7 +90,15 @@ pub fn refusal_words(kind: MediaKind, refusal: &MediaRefusal, aspect: Option<Ima
             format!("{model} {verb} no video; jush video models shows the models that do")
         }
         MediaRefusal::Untaken { model, takes } => {
-            format!("{model} {takes}; nothing was sent, and jush video models {model} shows what it takes")
+            format!("{model} {takes}; nothing was sent, and jush {kind} models {model} shows what it takes")
+        }
+        MediaRefusal::EntryUntaken { provider, model, takes, can } => {
+            let next = match can.as_slice() {
+                [] => format!("and jush {kind} models {model} shows what each entry takes"),
+                [one] => format!("{one} takes it — pass --provider {}", shell_arg(one)),
+                several => format!("{} take it — pass --provider", listed(several)),
+            };
+            format!("{provider} {takes} for {model}; nothing was sent; {next}")
         }
         MediaRefusal::StillRunning { vendor, job, seconds } => {
             let minutes = seconds.div_ceil(60);
@@ -116,6 +124,12 @@ pub fn refusal_words(kind: MediaKind, refusal: &MediaRefusal, aspect: Option<Ima
         }
         MediaRefusal::Failed { message } => message.clone(),
     }
+}
+
+/// Quotes `value` for a POSIX shell when it contains whitespace or shell
+/// metacharacters.
+fn shell_arg(value: &str) -> String {
+    shlex::try_quote(value).map_or_else(|_| format!("{value:?}"), |quoted| quoted.into_owned())
 }
 
 /// `names` as a sentence lists them: `ChatGPT`, `ChatGPT and Grok`,

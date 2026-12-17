@@ -1708,7 +1708,7 @@ html[data-theme="light"] .file-pill {
 /* Each block keeps the space above it; none below, so two spaces never meet.
    The rule weighs no more than one class, so a block's place (first in a list
    item, nested in one, after a heading or a list) sets its space instead. */
-.markdown-body :where(p, pre, .code-block, ul, ol, blockquote, .table-scroll) {
+.markdown-body :where(:is(p, pre, .code-block, ul, ol, blockquote, .table-scroll):not(.reply-block *)) {
   margin: var(--markdown-block-gap) 0 0;
 }
 
@@ -2221,7 +2221,7 @@ html[data-theme="light"] .file-pill {
    asks, and a long cell wraps, so every column shows without scrolling, as
    its rows stream in too. A column is at least 6rem, so a table of many
    columns on a phone scrolls rather than squeezing each to a word. */
-.markdown-body table {
+.markdown-body table:not(.reply-block *) {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -2280,19 +2280,18 @@ html[data-theme="light"] .file-pill {
   display: none;
 }
 
-.markdown-body th,
-.markdown-body td {
+.markdown-body :is(th, td):not(.reply-block *) {
   min-width: 6rem;
   padding: 0.4375em 0.75em;
   vertical-align: top;
 }
 
-.markdown-body tr + tr > :is(th, td),
-.markdown-body thead + tbody > tr:first-child > :is(th, td) {
+.markdown-body tr + tr > :is(th, td):not(.reply-block *),
+.markdown-body thead + tbody > tr:first-child > :is(th, td):not(.reply-block *) {
   border-top: 1px solid color-mix(in srgb, var(--color-overlay) 10%, transparent);
 }
 
-.markdown-body th {
+.markdown-body th:not(.reply-block *) {
   font-weight: 500;
   background-color: color-mix(in srgb, var(--surface-current), var(--well-mix));
 }
@@ -2300,7 +2299,7 @@ html[data-theme="light"] .file-pill {
 /* A header cell starts where its column's text starts, as a body cell does, so
    a header over a wide column is not centered out of view; the alignment a
    table's delimiter row asks for (`:-:`, `--:`) still applies. */
-.markdown-body th:not([align]) {
+.markdown-body th:not([align]):not(.reply-block *) {
   text-align: start;
 }
 

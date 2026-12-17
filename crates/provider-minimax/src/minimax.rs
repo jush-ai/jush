@@ -47,9 +47,20 @@ pub(crate) fn headers(key: &Secret) -> HeaderMap {
 /// Sends `ask` with `key` to an endpoint that refuses on HTTP 200, and
 /// answers the body of its success, or the failure its `base_resp` states.
 pub(crate) async fn send_checked(clock: &dyn Clock, http: &ProviderHttp, key: &Secret, ask: Ask) -> MediaAnswer<Bytes> {
+    send_checked_within(clock, http, key, ask, jush_provider_common::media::REQUEST_TIMEOUT).await
+}
+
+/// As [`send_checked`], bounded by `timeout`.
+pub(crate) async fn send_checked_within(
+    clock: &dyn Clock,
+    http: &ProviderHttp,
+    key: &Secret,
+    ask: Ask,
+    timeout: std::time::Duration,
+) -> MediaAnswer<Bytes> {
     let headers = headers(key);
     call(clock)
-        .send(http, ask, Holding::Json, |_| std::future::ready(Ok((headers.clone(), None))))
+        .send_within(http, ask, Holding::Json, timeout, |_| std::future::ready(Ok((headers.clone(), None))))
         .await
         .and_then(|answered| base_resp(&answered.body, answered.trace_id).map(|()| answered.body))
 }

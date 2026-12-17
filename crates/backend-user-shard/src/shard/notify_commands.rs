@@ -12,6 +12,7 @@
 use std::rc::{Rc, Weak};
 
 use jush_backend_device_access::device_commands::conversation_of;
+use jush_backend_device_access::root_of;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{Fields, warning};
 use jush_web_api_protocol::ids::ConversationId;
@@ -102,7 +103,8 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
         body: body.map(|body| body.trim().to_owned()).unwrap_or_default(),
     };
     // The run whose message this turn works for notified: it ends Notified.
-    if let Some((mark, _)) = shard.schedule_input(&conversation)
+    let node = call.invocation.caller.as_ref().map_or_else(|| root_of(&conversation), |caller| caller.node.clone());
+    if let Some((mark, _)) = shard.schedule_input(&conversation, &node)
         && shard.services().control.notify_run(mark.run_id).await.map_err(failed)?
     {
         shard.mark(jush_backend_page_sync::Part::Metadata(conversation.clone()));

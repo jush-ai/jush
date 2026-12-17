@@ -349,7 +349,7 @@
     "uploading": "正在上传 {percent}% · {name}",
     "attaching": "正在附加 · {name}",
     "failed": "{name} 未能上传。请重试或删除。",
-    "refused": "{name} 为空或超过 {limit}。",
+    "refused": "{name} 为空。",
     "retryOrRemove": "请重试或移除未能上传的附件",
     "waitForUpload": "请等待附件上传完成",
     "pastedNames": "{list}：已改为粘贴名称。",

@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "正在載入對話…",
-    "failed": "無法載入對話。"
+    "failed": "無法載入對話。",
+    "showMore": "再顯示 {count} 個"
   },
   "foot": {
     "handOff": "接力到其他裝置",
@@ -76,6 +77,11 @@
     "archiveMany": "封存 {count} 個對話",
     "delete": "刪除…",
     "deleteMany": "刪除 {count} 個對話…"
+  },
+  "groupMenu": {
+    "sortBy": "排序方式",
+    "sortManual": "手動",
+    "sortRecent": "最近活動"
   },
   "projectMenu": {
     "newHere": "在此新增對話",

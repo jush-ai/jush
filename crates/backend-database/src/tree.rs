@@ -1424,6 +1424,36 @@ pub(crate) fn path_blocks(
     Ok(blocks)
 }
 
+/// The `text`, `error`, `response` and `user` blocks of `node`'s path after
+/// the message that opened `turn`, through the next message or to the path's
+/// end, which tell how the turn ended; none when the path holds no message of
+/// `turn`.
+///
+/// It reads an agent that has ended, which no session holds
+/// (`AgentSession::turn_blocks` reads a live one).
+pub fn turn_blocks(connection: &Connection, node: &NodeId, turn: &TurnId) -> Result<Option<Vec<Block>>, StorageError> {
+    let Some(at) = turn_position(connection, node, turn)? else {
+        return Ok(None);
+    };
+    let path = Path::read(connection, node.as_str())?;
+    let from = count(at + 1);
+    let end = match next_of(connection, node, &path, Kind::User, from)? {
+        Some(next) => count(next + 1),
+        None => path.len(),
+    };
+    let kinds = [Kind::Text, Kind::Error, Kind::Response, Kind::User];
+    Ok(Some(blocks_of(connection, node, &path, &kinds, from..end)?.into_iter().map(|(_, block)| block).collect()))
+}
+
+/// Whether `node`'s current path holds the block `id`, read from the store,
+/// as an agent that has ended has it (`SessionStore::position` reads a live
+/// one's).
+pub fn holds_block(connection: &Connection, node: &NodeId, id: &BlockId) -> Result<bool, StorageError> {
+    let path = Path::read(connection, node.as_str())?;
+    let length = decode("path_runs", "length", usize::try_from(path.len()))?;
+    Ok(Transcript::Agent(node.clone()).block_index(connection, id, length)?.is_some())
+}
+
 /// The blocks at the positions `range` of `node`'s current path, all of
 /// which it holds.
 pub fn agent_blocks(connection: &Connection, node: &NodeId, range: Range<usize>) -> Result<Vec<Block>, StorageError> {
@@ -2088,6 +2118,14 @@ pub fn agent_number(connection: &Connection, node: &NodeId) -> Result<Option<u64
         .query_row("SELECT number FROM nodes WHERE id = ?1 AND number IS NOT NULL", [node.as_str()], |row| row.get(0))
         .optional()?;
     number.map(|number| decode("nodes", "number", u64::try_from(number))).transpose()
+}
+
+/// The record of the node `node`, live or ended; none when the tree has no
+/// such node.
+pub fn node_record(connection: &Connection, node: &NodeId) -> Result<Option<NodeRecord>, StorageError> {
+    let mut statement = connection.prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM {NODES} WHERE id = ?1"))?;
+    let mut rows = statement.query([node.as_str()])?;
+    rows.next()?.map(node_row).transpose()
 }
 
 /// The agent numbered `number`, 0 for the root; none when the tree has no

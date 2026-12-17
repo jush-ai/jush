@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "Loading conversations…",
-    "failed": "Couldn’t load conversations."
+    "failed": "Couldn’t load conversations.",
+    "showMore": "Show {count} More"
   },
   "foot": {
     "handOff": "Hand Off to Another Device",
@@ -76,6 +77,11 @@
     "archiveMany": "Archive {count} Conversations",
     "delete": "Delete…",
     "deleteMany": "Delete {count} Conversations…"
+  },
+  "groupMenu": {
+    "sortBy": "Sort By",
+    "sortManual": "Manual",
+    "sortRecent": "Recent Activity"
   },
   "projectMenu": {
     "newHere": "New Conversation Here",

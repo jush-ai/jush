@@ -189,6 +189,16 @@ pub fn module(header: &str) -> String {
             count(jush_command_protocol::EDIT_FILE_BYTES),
         ),
         (
+            "UPLOAD_CHUNK_BYTES",
+            "The most bytes of one chunked upload request (`crates/runner-protocol/src/wire/pipe_frames.rs`).",
+            jush_web_api_protocol::attachments::UPLOAD_CHUNK_BYTES,
+        ),
+        (
+            "MODEL_MEDIA_MAX_BYTES",
+            "The most bytes of an attachment sent inline to a model provider; larger attachments stay `<attachment />` records.",
+            jush_shared_types::MODEL_MEDIA_MAX_BYTES,
+        ),
+        (
             "DIRECT_MESSAGE_BYTES",
             "The most bytes of one binary message on a direct channel (`crates/runner-direct/src/lib.rs`).",
             count(direct::MESSAGE_BYTES),
@@ -325,6 +335,30 @@ pub fn module(header: &str) -> String {
     );
     writeln!(source, "export const DEBUG_VALUE_DEPTH = {}", jush_web_api_protocol::debug::DEBUG_VALUE_DEPTH)
         .expect("writing to a string");
+
+    source.push('\n');
+    push_doc(
+        &mut source,
+        Some("The header naming a chunked upload's byte offset."),
+        0,
+    );
+    writeln!(
+        source,
+        "export const UPLOAD_OFFSET_HEADER = {:?}",
+        jush_web_api_protocol::attachments::UPLOAD_OFFSET
+    )
+    .expect("writing to a string");
+    push_doc(
+        &mut source,
+        Some("The header marking the final chunk of a chunked upload (`?1` or `?0`)."),
+        0,
+    );
+    writeln!(
+        source,
+        "export const UPLOAD_COMPLETE_HEADER = {:?}",
+        jush_web_api_protocol::attachments::UPLOAD_COMPLETE
+    )
+    .expect("writing to a string");
 
     source
 }

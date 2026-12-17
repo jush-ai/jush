@@ -10,8 +10,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bytes::Bytes;
-use jush_backend_blobs::ObjectError;
 use jush_backend_database::StorageError;
 use jush_backend_database::conversation_attachments::{AttachmentNumber, AttachmentRow};
 use jush_backend_database::shares::{self, Added, ShareCounts, ShareRecord};
@@ -337,29 +335,18 @@ impl Shard {
     }
 
     /// The bytes of `blob` when the share shows it.
-    pub async fn share_blob(&self, share: &ShareRecord, blob: BlobRef) -> Result<Option<Bytes>, ShareBlobError> {
+    /// Whether `share` exposes `blob`, so the edge may stream its bytes from
+    /// the share owner's blob store.
+    pub async fn share_shows_blob(&self, share: &ShareRecord, blob: BlobRef) -> Result<bool, StorageError> {
         let token = share.token.clone();
-        let wanted = blob.clone();
         let shown = self
             .services()
             .conversations
             .read(&share.conversation, move |connection| {
-                shares::shows_blob(connection, &token, &wanted)
+                shares::shows_blob(connection, &token, &blob)
             })
             .await?
             .unwrap_or(false);
-        if !shown {
-            return Ok(None);
-        }
-        Ok(self.services().blobs.for_user(&share.owner).get(&blob).await?)
+        Ok(shown)
     }
-}
-
-/// Why a share's blob could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum ShareBlobError {
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    #[error(transparent)]
-    Objects(#[from] ObjectError),
 }

@@ -11,10 +11,17 @@
 //!
 //! ```text
 //!   admit ─► keep ─► check ──┐
-//!                            ├─► settle: notice kept ─► admit to the
-//!   rest after the message ──┘   sender, or the nearest agent above
-//!                                it ─► forget
+//!                            ├─► settle: notice kept ─► wake the agent
+//!   rest after the message ──┘   that sent it, which goes on when it
+//!                                has ended (`AgentServer::wake`)
+//!                                ─► forget
 //! ```
+//!
+//! A message `--agent` sent to a subagent of the recipient, or that went on
+//! to an agent above it, waits in that agent's transcript: the work ends at
+//! the first rest of the recipient once the wake is kept, the agent's turn
+//! that took it done, and the notice tells the main agent's last turn, as
+//! for any message.
 //!
 //! The notice is kept before it goes, its id naming the end and the agent it
 //! wakes and its time the end's, so a delivery that failed is tried again
@@ -28,6 +35,7 @@
 //! - A sender archived or deleted wakes for nothing: its wake goes.
 
 use jush_agent_session::{AgentSession, EndedTurn, TurnOutcome};
+use jush_backend_database::tree;
 use jush_backend_database::wakes::PendingWake;
 use jush_backend_device_access::root_of;
 use jush_shared_types::{
@@ -64,6 +72,11 @@ impl Shard {
     /// The wake of `wake`'s message was just kept: settles it when the
     /// recipient already rests after the message.
     pub(crate) async fn check_kept_wake(&self, wake: &PendingWake) {
+        // A subagent's message has no place in the main agent's turns to
+        // compare a rest with: the rest after the turn it starts settles it.
+        if wake.recipient_node.is_some() {
+            return;
+        }
         let Some(tree) = self.agent().tree(&root_of(&wake.recipient)) else {
             return;
         };
@@ -119,7 +132,11 @@ impl Shard {
         let finished = Finished { conversation: conversation.clone(), title, end: end.clone(), error };
         let now = control.now();
         for wake in open {
-            let told = match told_at_rest(&session, &wake, &finished).await {
+            let told = match &wake.recipient_node {
+                None => told_at_rest(&session, &wake, &finished).await.map_err(|error| error.to_string()),
+                Some(node) => self.told_by_agent(conversation, node, &wake, &finished).await,
+            };
+            let told = match told {
                 Ok(Some(told)) => told,
                 Ok(None) => continue,
                 Err(error) => {
@@ -168,12 +185,16 @@ impl Shard {
                 notices.push((wake, notice));
                 continue;
             }
-            let told = match &rest {
-                Some((session, finished)) => match told_at_rest(session, &wake, finished).await {
+            let told = match (&rest, &wake.recipient_node) {
+                (Some((session, finished)), None) => match told_at_rest(session, &wake, finished).await {
                     Ok(Some(Told::Ended(finished))) => Told::Ended(finished),
                     _ => Told::Deleted,
                 },
-                None => Told::Deleted,
+                (Some((_, finished)), Some(node)) => match self.told_by_agent(conversation, node, &wake, finished).await {
+                    Ok(Some(Told::Ended(finished))) => Told::Ended(finished),
+                    _ => Told::Deleted,
+                },
+                (None, _) => Told::Deleted,
             };
             let notice = notice(&wake, title.as_deref(), round, &told, now);
             notices.push((wake, notice));
@@ -196,7 +217,7 @@ impl Shard {
         let waiting = sender.is_some_and(|record| record.owner == *self.user() && !record.archived());
         if waiting {
             let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
-            if let Err(error) = self.admit_agent_message(&wake.sender, &wake.sender_node, &message).await {
+            if let Err(error) = self.wake_agent(&wake.sender, &wake.sender_node, &message).await {
                 // The notice stays; the next try delivers it.
                 tracing::warn!(event = "wake.undelivered", conversation = %wake.recipient, to_conversation = %wake.sender, %error, "a wake's notice was not delivered");
                 return;
@@ -206,6 +227,47 @@ impl Shard {
         if let Err(error) = control.forget_wake(wake.recipient.clone(), wake.message.clone()).await {
             tracing::warn!(event = "wake.not_forgotten", conversation = %wake.recipient, message = %wake.message, %error, "a settled wake stays, and its sender takes the same notice again, once");
         }
+    }
+}
+
+impl Shard {
+    /// What `wake`'s notice tells while `conversation` rests after
+    /// `finished`'s turn, its message having reached the agent `node`: the
+    /// work ended when that agent's path holds the message, which it took
+    /// before the rest; none while the tree runs, as the turn the message
+    /// started does.
+    async fn told_by_agent(
+        &self,
+        conversation: &ConversationId,
+        node: &NodeId,
+        wake: &PendingWake,
+        finished: &Finished,
+    ) -> Result<Option<Told>, String> {
+        let Some(tree) = self.agent().tree(&root_of(conversation)) else {
+            return Ok(None);
+        };
+        if tree.is_running() {
+            return Ok(None);
+        }
+        let held = match tree.node(node) {
+            Some(live) => {
+                let session = live.session();
+                if session.waits(&wake.message) {
+                    return Ok(None);
+                }
+                session.position(&wake.message).await.map_err(|error| error.to_string())?.is_some()
+            }
+            None => {
+                let (node, message) = (node.clone(), wake.message.clone());
+                self.services()
+                    .conversations
+                    .read(conversation, move |connection| tree::holds_block(connection, &node, &message))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or(false)
+            }
+        };
+        Ok(Some(if held { Told::Ended(finished.clone()) } else { Told::Removed }))
     }
 }
 

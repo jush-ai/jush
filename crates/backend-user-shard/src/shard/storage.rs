@@ -101,8 +101,7 @@ impl Shard {
         let services = self.services();
         let rules = self.storage_rules().await?;
         let reports = services.control.device_storage(self.user().clone()).await?;
-        let mut records = services.control.conversations(self.user().clone(), false).await?;
-        records.extend(services.control.conversations(self.user().clone(), true).await?);
+        let records = services.control.conversations(self.user().clone(), None).await?;
         let named: HashSet<&str> = reports
             .iter()
             .flat_map(|(_, report)| report.conversations.iter().map(|files| files.name.as_str()))

@@ -32,6 +32,38 @@ impl BlobRef {
     }
 }
 
+/// The most bytes of an attachment passed directly to a model provider as an
+/// inline image, video, audio, or PDF block.
+///
+/// Bounded by model providers' inline media payload limits and bounded in-memory
+/// image decoding; attachments larger than this enter the message as an
+/// `<attachment />` record that the agent fetches with `jush attachment download`.
+pub const MODEL_MEDIA_MAX_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Computes a [`BlobRef`] incrementally over streamed chunks without holding
+/// the whole payload in memory.
+pub struct BlobHasher(Sha256);
+
+impl BlobHasher {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> BlobRef {
+        BlobRef(format!("{:x}", self.0.finalize()))
+    }
+}
+
+impl Default for BlobHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TryFrom<String> for BlobRef {
     type Error = String;
 

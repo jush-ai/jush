@@ -1,0 +1,30 @@
+{
+  "name": "Task Board",
+  "empty": "No tasks",
+  "unavailable": "No task board",
+  "openWindow": "Open in window",
+  "paused": "Updates are paused — the current workflow does not enable a task board.",
+  "startedAt": "Started {when}",
+  "copyValue": "Copy Value",
+  "copyRowId": "Copy Row ID",
+  "unknownAgent": "Agent {number}",
+  "yes": "Yes",
+  "no": "No",
+  "rowsCount": "{count} row | {count} rows",
+  "milliseconds": "{ms}ms",
+  "fractionalSeconds": "{seconds}s",
+  "defaultColumns": {
+    "agent": "Agent",
+    "task": "Task",
+    "status": "Status",
+    "elapsed": "Elapsed",
+    "updated": "Updated"
+  },
+  "defaultStatuses": {
+    "queued": "Queued",
+    "running": "Running",
+    "blocked": "Blocked",
+    "done": "Done",
+    "failed": "Failed"
+  }
+}

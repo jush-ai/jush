@@ -19,6 +19,7 @@ import RoadmapSection from './sections/RoadmapSection.vue'
 import PhoneSection from './sections/PhoneSection.vue'
 import PhoneFrameView from './phone/PhoneFrameView.vue'
 import AsksFrameView from './phone/AsksFrameView.vue'
+import BoardSection from './sections/BoardSection.vue'
 import SchedulesSection from './sections/SchedulesSection.vue'
 import SchedulesFrameView from './phone/SchedulesFrameView.vue'
 import WorkspaceFrameView from './workspace/WorkspaceFrameView.vue'
@@ -44,6 +45,7 @@ export function galleryNav(): { path: string; label: TitleText }[] {
     { path: '/session', label: t('nav.session') },
     { path: '/sidebar', label: t('nav.sidebar') },
     { path: '/schedules', label: t('nav.schedules') },
+    { path: '/board', label: t('nav.board') },
     { path: '/settings', label: t('nav.settings') },
     { path: '/markdown', label: t('nav.markdown') },
     { path: '/phone', label: t('nav.phone') },
@@ -85,6 +87,7 @@ export const router = createRouter({
     { path: '/session', component: SessionSection, meta: { layout: 'session' } },
     { path: '/sidebar', component: SidebarSection, meta: { layout: 'catalog' } },
     { path: '/schedules', component: SchedulesSection, meta: { layout: 'catalog' } },
+    { path: '/board', component: BoardSection, meta: { layout: 'catalog' } },
     {
       path: '/settings',
       component: SettingsSection,

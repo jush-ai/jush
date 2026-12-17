@@ -1,0 +1,30 @@
+{
+  "name": "Tableau des tâches",
+  "empty": "Aucune tâche",
+  "unavailable": "Aucun tableau des tâches",
+  "openWindow": "Ouvrir dans une fenêtre",
+  "paused": "Mises à jour en pause — le workflow actuel n’active pas de tableau des tâches.",
+  "startedAt": "Démarré {when}",
+  "copyValue": "Copier la valeur",
+  "copyRowId": "Copier l’ID de ligne",
+  "unknownAgent": "Agent {number}",
+  "yes": "Oui",
+  "no": "Non",
+  "rowsCount": "{count} ligne | {count} lignes",
+  "milliseconds": "{ms} ms",
+  "fractionalSeconds": "{seconds} s",
+  "defaultColumns": {
+    "agent": "Agent",
+    "task": "Tâche",
+    "status": "Statut",
+    "elapsed": "Durée",
+    "updated": "Mis à jour"
+  },
+  "defaultStatuses": {
+    "queued": "En attente",
+    "running": "En cours",
+    "blocked": "Bloqué",
+    "done": "Terminé",
+    "failed": "Échec"
+  }
+}

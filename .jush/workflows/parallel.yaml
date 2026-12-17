@@ -21,6 +21,40 @@ instructions: |
   - Branches start from `origin/main` after a `git fetch`. A decision record takes the next number there; a number another session took meanwhile is changed at the merge.
   - The worker merges, in its slot, only when you tell it to.
   - A worker is resumed only within its own work package; a new work package starts a new worker in the slot.
+board:
+  title: Parallel Development
+  columns:
+    - id: agent
+      label: Agent
+      type: subagent
+    - id: item
+      label: Item
+      type: string
+    - id: slot
+      label: Slot
+      type: number
+    - id: phase
+      label: Phase
+      type: enum
+      options:
+        - { value: design, label: Design, tone: neutral }
+        - { value: prototype, label: Prototype, tone: accent }
+        - { value: build, label: Build, tone: accent }
+        - { value: review, label: Review, tone: warning }
+        - { value: approval, label: Approval, tone: warning }
+        - { value: merge, label: Merge, tone: success }
+        - { value: done, label: Done, tone: success }
+    - id: elapsed
+      label: Elapsed
+      type: elapsed
+      auto: created
+    - id: waiting
+      label: Waiting
+      type: string
+    - id: updated
+      label: Updated
+      type: datetime
+      auto: updated
 subagent_instructions: |
   Message the lead only with what needs its answer.
 profiles:

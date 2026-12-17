@@ -1,7 +1,10 @@
 import type { ProjectGroup } from './group-conversations'
 import type { SidebarConversation } from './types'
 
-/** One navigable line of the list, in display order: a conversation row or a project header. */
+/**
+ * One navigable line of the list, in display order: a conversation row, a project
+ * header, or the Show More that ends a list Recent Activity cut (`recentShown`).
+ */
 export type ListEntry =
   | {
     kind: 'conversation';
@@ -12,6 +15,17 @@ export type ListEntry =
     kind: 'project';
     id: string
   }
+  | {
+    kind: 'more';
+    id: string;
+    /** The list it ends: the project's, or the plain conversations' (null). */
+    projectId: string | null
+  }
+
+/** The id of the Show More that ends the list of `projectId`, or of the plain conversations. */
+export function moreLineId(projectId: string | null): string {
+  return `more:${projectId ?? ''}`
+}
 
 /** The sidebar's two groups, each folding under its label. */
 export const SIDEBAR_GROUPS = ['conversations', 'projects'] as const
@@ -29,6 +43,10 @@ export type ListLine = ListEntry & { hidden: boolean }
  * header, and a folded group shows it under the label, in Projects with its
  * project's header above it. A folded group's hidden lines stay listed so their fold
  * can animate. The keyboard reaches the lines that are not hidden.
+ *
+ * `shown` cuts a list, by project id or null for the plain conversations, to its
+ * first rows: the rest are listed only as the Show More after them, but the open
+ * conversation, which the cut keeps in sight as a fold does.
  */
 export function listLines(
   plain: readonly SidebarConversation[],
@@ -36,34 +54,32 @@ export function listLines(
   foldedProjects: ReadonlySet<string>,
   foldedGroups: ReadonlySet<SidebarGroup>,
   openId: string | null,
+  shown: ReadonlyMap<string | null, number>,
 ): ListLine[] {
   const conversationsFolded = foldedGroups.has('conversations')
   const projectsFolded = foldedGroups.has('projects')
-  const lines: ListLine[] = plain.map(
-    (conversation) => ({
-      kind: 'conversation',
-      id: conversation.id,
-      projectId: null,
-      hidden: conversationsFolded && conversation.id !== openId,
+  const lines: ListLine[] = []
+  /** The rows of one list the cut leaves, then its Show More while it hides any. */
+  const list = (items: readonly SidebarConversation[], projectId: string | null, hidden: (open: boolean) => boolean) => {
+    const count = shown.get(projectId) ?? items.length
+    items.forEach((conversation, index) => {
+      const open = conversation.id === openId
+      if (index < count || open)
+        lines.push({ kind: 'conversation', id: conversation.id, projectId, hidden: hidden(open) })
     })
-  )
+    if (items.slice(count).some((conversation) => conversation.id !== openId))
+      lines.push({ kind: 'more', id: moreLineId(projectId), projectId, hidden: hidden(false) })
+  }
+  list(plain, null, (open) => conversationsFolded && !open)
   for (const group of groups) {
     const holdsOpen = group.items.some((conversation) => conversation.id === openId)
     lines.push({ kind: 'project', id: group.project.id, hidden: projectsFolded && !holdsOpen })
-    const projectFolded = foldedProjects.has(group.project.id)
-    for (const conversation of group.items) {
-      const open = conversation.id === openId
-      if (projectFolded && !open)
-        continue
-      lines.push(
-        {
-          kind: 'conversation',
-          id: conversation.id,
-          projectId: group.project.id,
-          hidden: projectsFolded && !open,
-        }
-      )
+    if (foldedProjects.has(group.project.id)) {
+      if (holdsOpen)
+        lines.push({ kind: 'conversation', id: openId!, projectId: group.project.id, hidden: false })
+      continue
     }
+    list(group.items, group.project.id, (open) => projectsFolded && !open)
   }
   return lines
 }

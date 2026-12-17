@@ -9,11 +9,16 @@ use serde_with::rust::unwrap_or_skip;
 
 use crate::ids::AttachmentId;
 
-/// The most bytes an upload holds.
+/// The chunk size and resumable-upload headers shared with runner pipes
+/// (`crates/runner-protocol/src/wire/pipe_frames.rs`).
+pub use jush_runner_protocol::wire::{UPLOAD_CHUNK_BYTES, UPLOAD_COMPLETE, UPLOAD_OFFSET};
+
+/// The most bytes a single-request `POST /attachments` body accepts.
 ///
-/// Bounded because an upload is held in memory until the device has written it,
-/// and the vendors limit the size of a file they take.
-pub const ATTACHMENT_MAX_BYTES: usize = 25 * 1024 * 1024;
+/// Kept only so older pages loaded before chunked uploads can finish single-shot
+/// uploads up to 25 MiB; chunked uploads through `/attachments/uploads` have no
+/// size cap.
+pub const LEGACY_SINGLE_UPLOAD_MAX_BYTES: usize = 25 * 1024 * 1024;
 
 /// `POST /attachments?name=&sha256=`: the file's name, which decides
 /// whether the answer carries a text file's opening, as a message with the
@@ -33,6 +38,40 @@ pub struct UploadQuery {
     #[schemars(with = "BlobRef")]
     #[garde(skip)]
     pub sha256: Option<BlobRef>,
+}
+
+/// `POST /attachments/uploads?name=&sha256=&size=`: starts a chunked resumable
+/// upload of a file whose SHA-256 the page already hashed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentUploadQuery {
+    #[garde(length(chars, min = 1, max = 255))]
+    pub name: String,
+    #[schemars(with = "BlobRef")]
+    #[garde(skip)]
+    pub sha256: BlobRef,
+    /// Optional total byte length of the file, used to choose a storage
+    /// multipart part size that stays within S3/R2's 10,000-part limit for
+    /// multi-hundred-GiB uploads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(inner(range(min = 1, max = MAX_SAFE_INTEGER)))]
+    pub size: Option<u64>,
+}
+
+/// The answer of `POST /attachments/uploads`: either the blob was already held
+/// and recorded, or an upload session is open for `chunkBytes`-sized `PUT`
+/// chunks to `/attachments/uploads/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum AttachmentUploadAnswer {
+    Done {
+        attachment: AttachmentDto,
+    },
+    Pending {
+        id: String,
+        #[garde(range(max = MAX_SAFE_INTEGER))]
+        chunk_bytes: u64,
+    },
 }
 
 /// The answer of an upload that sent the file's bytes.

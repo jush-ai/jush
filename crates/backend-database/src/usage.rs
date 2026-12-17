@@ -546,7 +546,7 @@ fn period_call<'a>(row: &'a Row<'_>) -> Result<PeriodCall<'a>, StorageError> {
         account: borrowed(row, "account_id")?,
         model: text("model_id")?,
         ended_at: row.get("ended_at")?,
-        unpriced: unpriced(usage.is_some(), parts.is_some(), borrowed(row, "purpose")?.unwrap_or_default()),
+        unpriced: unpriced(usage.is_some(), parts.is_some(), borrowed(row, "purpose")?),
         row: RowCost {
             usage,
             parts,
@@ -728,8 +728,8 @@ pub struct LedgerCall {
     /// None outside a turn.
     pub turn: Option<String>,
     /// `turn`, `compaction`, `title`, `suggested_replies`, `image`, `video`
-    /// or `audio`.
-    pub purpose: String,
+    /// or `audio`; none for a row written before the ledger kept purposes.
+    pub purpose: Option<String>,
     pub provider: ProviderId,
     /// The subscription account; none for an API key.
     pub account: Option<CredentialId>,
@@ -768,15 +768,16 @@ impl LedgerCall {
         self.usage.as_ref().map(prompt_tokens)
     }
 
-    /// The call made an image, a video or audio.
-    pub fn is_media(&self) -> bool {
-        is_media(&self.purpose)
+    /// What the call made, `image`, `video` or `audio`; none for any other
+    /// call.
+    pub fn media_kind(&self) -> Option<&str> {
+        self.purpose.as_deref().filter(|purpose| is_media(purpose))
     }
 
-    /// The vendor counted the call's tokens and no catalog price covers
+    /// The vendor counted the call's tokens and its row keeps no price for
     /// them, so a price leaves the call out.
     pub fn unpriced(&self) -> bool {
-        unpriced(self.usage.is_some(), self.price.is_some(), &self.purpose)
+        unpriced(self.usage.is_some(), self.price.is_some(), self.purpose.as_deref())
     }
 
     fn usd(&self) -> Option<f64> {
@@ -792,10 +793,12 @@ fn is_media(purpose: &str) -> bool {
 }
 
 /// Whether a price leaves out a call of `purpose`: one the vendor counted
-/// tokens for, `counted`, that no catalog price covers. A call with no counts
-/// costs nothing to leave out, and a medium's is the vendor's own cost.
-fn unpriced(counted: bool, priced: bool, purpose: &str) -> bool {
-    counted && !priced && !is_media(purpose)
+/// tokens for, `counted`, with no recorded price, either written before
+/// prices were kept or of a model with no catalog price. A call with no
+/// counts costs nothing to leave out, and a medium's is the vendor's own
+/// cost.
+fn unpriced(counted: bool, priced: bool, purpose: Option<&str>) -> bool {
+    counted && !priced && !purpose.is_some_and(is_media)
 }
 
 /// Adds `call` to `cost`, as its row added to its conversation's kept cost.

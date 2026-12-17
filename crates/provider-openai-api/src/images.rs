@@ -16,10 +16,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_provider_common::{
     ErrorCode, ProviderFailure, Secret, endpoint_url,
-    images::{ImageMaker, ImageRequest, MadeImage, openai, read_data_answer, xai},
+    images::{ImageMaker, ImageRequest, MadeImage, OutputFormat, aspect_token, openai, read_data_answer, xai},
     media::{
-        MediaAnswer, MediaCall, MediaCredential, MediaFailure, MediaMaker, MediaModelInfo, MediaVendor, created_date,
-        unreadable, vendor_message, within_limit,
+        IMAGE_REQUEST_TIMEOUT, MediaAnswer, MediaCall, MediaCredential, MediaFailure, MediaMaker, MediaModelInfo,
+        MediaVendor, created_date, unreadable, vendor_message, within_limit,
         jobs::{self, JobRef, JobState, Jobs},
     },
     media_catalog::Catalog,
@@ -116,21 +116,39 @@ impl KeyImages {
                 json_body(&XaiBody {
                     prompt: &request.prompt,
                     model: &request.model,
-                    aspect_ratio: request.aspect.map(|aspect| aspect.to_string()),
+                    aspect_ratio: request
+                        .aspect
+                        .map(|aspect| aspect_token(catalog, MediaVendor::Xai.id(), &request.model, aspect)),
+                    resolution: request.resolution.as_deref(),
+                    quality: request.quality.as_deref(),
                     deferred: true,
                     image,
                     images,
                 })
             }
             Flavor::OpenAi => {
-                let size = openai::size(catalog, &request.model, request.aspect);
+                let size = openai::size(catalog, &request.model, request.size, request.aspect);
+                let background = if request.transparent {
+                    Some("transparent")
+                } else if request.format == OutputFormat::Gif {
+                    None
+                } else {
+                    Some("opaque")
+                };
                 json_body(&OpenAiBody {
                     prompt: &request.prompt,
                     model: &request.model,
                     size,
-                    background: if request.transparent { "transparent" } else { "opaque" },
-                    output_format: "png",
-                    quality: "auto",
+                    background,
+                    output_format: request.format.as_str(),
+                    quality: request.quality.as_deref().unwrap_or("auto"),
+                    complexity: request.thinking.as_deref(),
+                    moderation: request.moderation.as_deref(),
+                    output_compression: request.compression,
+                    frame_count: request.gif.and_then(|gif| gif.frame_count),
+                    frame_duration_ms: request.gif.and_then(|gif| gif.frame_duration_ms),
+                    input_fidelity: request.input_fidelity.as_deref(),
+                    mask: request.mask.as_ref().map(|mask| OpenAiImage { image_url: mask.data_url() }),
                     images: request
                         .images
                         .iter()
@@ -180,15 +198,74 @@ impl ImageMaker for KeyImages {
             }
             let url = if request.images.is_empty() { &self.generations } else { &self.edits };
             let headers = self.headers();
+            let compressed = matches!(self.flavor, Flavor::OpenAi)
+                && request.compression.is_some()
+                && matches!(request.format, OutputFormat::Jpeg | OutputFormat::Webp);
             self.call()
-                .post_json(http, url, self.encode(catalog, &request), |_| std::future::ready(Ok((headers.clone(), None))))
+                .post_json_within(
+                    http,
+                    url,
+                    self.encode(catalog, &request),
+                    IMAGE_REQUEST_TIMEOUT,
+                    |_| std::future::ready(Ok((headers.clone(), None))),
+                )
                 .await
-                .and_then(|body| read_data_answer(&body))
+                .and_then(|body| read_data_answer(&body).map(|made| MadeImage { compressed, ..made }))
         })
     }
 
     fn jobs(&self) -> Option<&dyn Jobs<ImageRequest, MadeImage>> {
         matches!(self.flavor, Flavor::Xai).then_some(self)
+    }
+
+    fn unsupported(&self, request: &ImageRequest) -> Option<String> {
+        match self.flavor {
+            Flavor::OpenAi => {
+                if request.resolution.is_some() {
+                    return Some("takes no --resolution (use --size WxH)".to_owned());
+                }
+                if request.seed.is_some() {
+                    return Some("takes no --seed".to_owned());
+                }
+                if request.search {
+                    return Some("takes no --search".to_owned());
+                }
+                None
+            }
+            Flavor::Xai => {
+                if request.size.is_some() {
+                    return Some("takes no --size (use --aspect and --resolution)".to_owned());
+                }
+                if request.thinking.is_some() {
+                    return Some("takes no --thinking".to_owned());
+                }
+                if request.transparent {
+                    return Some("takes no --transparent".to_owned());
+                }
+                if request.mask.is_some() {
+                    return Some("takes no --mask".to_owned());
+                }
+                if request.input_fidelity.is_some() {
+                    return Some("takes no --input-fidelity".to_owned());
+                }
+                if request.moderation.is_some() {
+                    return Some("takes no --moderation".to_owned());
+                }
+                if request.seed.is_some() {
+                    return Some("takes no --seed".to_owned());
+                }
+                if request.search {
+                    return Some("takes no --search".to_owned());
+                }
+                if request.format == OutputFormat::Svg {
+                    return Some("takes no --format svg".to_owned());
+                }
+                if request.format == OutputFormat::Gif {
+                    return Some("takes no --format gif".to_owned());
+                }
+                None
+            }
+        }
     }
 }
 
@@ -219,7 +296,13 @@ impl Jobs<ImageRequest, MadeImage> for KeyImages {
                     let downloaded = videos::download(label, &*self.clock, http, &image.url, &self.base, self.headers()).await;
                     observed.extend(downloaded.observed);
                     downloaded.result.and_then(|bytes| within_limit(bytes, "image")).map(|bytes| {
-                        JobState::Done(MadeImage { bytes, usage: None, vendor_id: Some(job.id.to_owned()), cost: image.cost })
+                        JobState::Done(MadeImage {
+                            bytes,
+                            usage: None,
+                            vendor_id: Some(job.id.to_owned()),
+                            cost: image.cost,
+                            compressed: false,
+                        })
                     })
                 }
                 Ok(JobState::Queued) => Ok(JobState::Queued),
@@ -296,9 +379,24 @@ struct OpenAiBody<'a> {
     prompt: &'a str,
     model: &'a str,
     size: String,
-    background: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<&'static str>,
     output_format: &'static str,
-    quality: &'static str,
+    quality: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complexity: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moderation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_compression: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_duration_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_fidelity: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask: Option<OpenAiImage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<OpenAiImage>,
 }
@@ -315,6 +413,10 @@ struct XaiBody<'a> {
     model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<&'a str>,
     deferred: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     image: Option<XaiImage>,

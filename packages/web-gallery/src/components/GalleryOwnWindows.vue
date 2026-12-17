@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { WINDOW_SCOPE } from '@jush-ai/web-ui/ui/window-stack'
+import { agentLinkWindow, findAgent, provideMessageAgents } from '@jush-ai/web-ui/agent/agent-links'
 import SubagentHistoryMenu from '@jush-ai/web-ui/agent/SubagentHistoryMenu.vue'
 import CommandHistoryMenu from '@jush-ai/web-ui/agent/CommandHistoryMenu.vue'
 import SubagentPanel from '@jush-ai/web-ui/agent/SubagentPanel.vue'
 import TerminalPanel from '@jush-ai/web-ui/agent/TerminalPanel.vue'
 import { useAgentsWindow } from '@jush-ai/web-ui/agent/agents-window'
 import { useCommandWindows } from '@jush-ai/web-ui/agent/command-windows'
+import BoardPanel from '@jush-ai/web-ui/board/BoardPanel.vue'
+import { provideMessageBoard } from '@jush-ai/web-ui/board/board-context'
+import { useBoardWindow } from '@jush-ai/web-ui/board/board-window'
+import type { ConversationBoard } from '@jush-ai/web-ui/board/types'
 import type { TranscriptReveal } from '@jush-ai/web-ui/agent/history'
 import type { RequestOutputReading } from '@jush-ai/conversation-client'
 import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
@@ -38,12 +43,13 @@ const DEVICES: readonly SessionDevice[] = [{ id: GALLERY_DEVICE, name: 'alex-mbp
 const props = withDefaults(defineProps<{
   agents?: readonly SubagentRecord[]
   terminals?: readonly TerminalRecord[]
+  board?: ConversationBoard | null
   reveal?: TranscriptReveal | null
   streamed?: boolean
   readLatest?: (id: string) => Promise<void>
   agentCost?: (id: string) => CostShown | null
   output?: (id: string) => RequestOutputReading | null
-  shows?: 'running' | 'services'
+  shows?: 'running' | 'services' | 'board'
   fill?: boolean
 }>(), { agents: () => [], terminals: () => [] })
 const emit = defineEmits<{
@@ -68,6 +74,12 @@ const agentsWindow = useAgentsWindow(() => props.agents, {
   stopAll: () => emit('abort'),
 })
 const commandWindows = useCommandWindows(() => props.terminals, (id) => emit('abortTerminal', id), () => DEVICES)
+const boardWindow = useBoardWindow(() => props.board)
+const ownWindows = computed(() => [
+  agentsWindow.window.value,
+  ...commandWindows.windows.value,
+  ...(boardWindow.value ? [boardWindow.value] : []),
+])
 watch(activeId, (id) => {
   agentsWindow.activeId.value = id
 }, { immediate: true })
@@ -84,6 +96,7 @@ function showing(id: string): boolean {
 function show(id: string): void {
   area.value?.show(id)
 }
+defineExpose({ show })
 // With `fill`, a window fills the area the first time it opens.
 const seen = new Set<string>()
 watch(() => stage.state.windows.map((window) => window.id), (ids) => {
@@ -111,13 +124,51 @@ watch(open, follow)
 watch(() => showing('agents'), (shown) => {
   open.value = shown
 })
+watch(
+  () => props.board,
+  (board) => {
+    if (!board && stage.find('board')) {
+      stage.remove('board')
+    }
+  },
+  { immediate: true },
+)
+provideMessageBoard(() => ({
+  board: props.board ?? null,
+  open: props.board ? () => show('board') : undefined,
+}))
+provideMessageAgents(() => ({
+  find: (number) => findAgent(props.agents, number),
+  open: (number) => {
+    const next = agentLinkWindow(
+      { open: showing('agents'), activeId: agentsWindow.activeId.value },
+      props.agents,
+      number,
+    )
+    if (!next) {
+      return
+    }
+    if (next.open) {
+      agentsWindow.activeId.value = next.activeId
+      show('agents')
+    } else if (stage.find('agents')) {
+      stage.minimize('agents')
+    }
+  },
+  stop: (number) => {
+    const agent = props.agents.find((candidate) => candidate.number === number)
+    if (agent) {
+      emit('abortAgent', agent.id)
+    }
+  },
+}))
 </script>
 
 <template>
   <SessionWindows
     ref="area"
     :stage="stage"
-    :own="[agentsWindow.window.value, ...commandWindows.windows.value]"
+    :own="ownWindows"
     :bottom="0"
     v-bind="{ [WINDOW_SCOPE]: '' }"
   >
@@ -135,6 +186,10 @@ watch(() => showing('agents'), (shown) => {
         :output="output"
         @revealed="emit('revealed')"
         v-bind="agentContext.panel"
+      />
+      <BoardPanel
+        v-else-if="id === 'board' && board"
+        :board="board"
       />
       <TerminalPanel
         v-else

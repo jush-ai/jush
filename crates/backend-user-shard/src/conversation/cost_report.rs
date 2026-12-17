@@ -251,7 +251,7 @@ pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) 
         return Ok(0);
     }
     if report.sum.tokens.price.is_some() && calls.iter().any(LedgerCall::unpriced) {
-        let note = "the price leaves out the calls of a model with no catalog price";
+        let note = "the price leaves out calls with no recorded price";
         port.stderr(output::note("jush conversation cost", note)).await?;
     }
     port.stdout(render(&report)).await?;
@@ -307,7 +307,7 @@ fn report(
             sum,
         })
         .collect();
-    let purposes = grouped(calls, |call| Some(call.purpose.clone()))
+    let purposes = grouped(calls, |call| call.purpose.clone())
         .into_iter()
         .map(|(purpose, sum)| PurposeRow { purpose, sum })
         .collect();
@@ -390,13 +390,16 @@ fn grouped<K: PartialEq>(calls: &[LedgerCall], key: impl Fn(&LedgerCall) -> Opti
 /// The media calls, by kind and by the currency the vendor named.
 fn media(calls: &[LedgerCall]) -> Vec<MediaRow> {
     let mut rows: Vec<MediaRow> = Vec::new();
-    for call in calls.iter().filter(|call| call.is_media()) {
+    for call in calls {
+        let Some(kind) = call.media_kind() else {
+            continue;
+        };
         let currency = call.cost.map(|cost| cost.currency);
-        let row = match rows.iter_mut().position(|row| row.kind == call.purpose && row.currency == currency) {
+        let row = match rows.iter_mut().position(|row| row.kind == kind && row.currency == currency) {
             Some(at) => &mut rows[at],
             None => {
                 rows.push(MediaRow {
-                    kind: call.purpose.clone(),
+                    kind: kind.to_owned(),
                     requests: 0,
                     answered: 0,
                     seconds: None,
@@ -566,7 +569,8 @@ pub(super) struct CallCost {
     turn: usize,
     /// Its number among its agent's turn calls; null for every other call.
     number: Option<u64>,
-    purpose: String,
+    /// Null for a row written before the ledger kept purposes.
+    purpose: Option<String>,
     model: String,
     /// `entry · account` of a subscription's call; null for an API key's.
     account: Option<String>,
@@ -600,17 +604,13 @@ pub(super) fn turn_costs(turns: &[(String, usize, Timestamp)], calls: &[LedgerCa
                 context_last: prompts.last().copied(),
                 hit_rate: turn_hit_rate(own.iter().copied()),
                 misses: own.iter().filter_map(|call| call.miss).collect(),
-                compacted: own.iter().any(|call| call.purpose == "compaction"),
+                compacted: own.iter().any(|call| call.purpose.as_deref() == Some("compaction")),
                 not_answered: own
                     .iter()
                     .filter(|call| call.outcome != "answered")
                     .map(|call| call.outcome.clone())
                     .collect(),
-                media: own
-                    .iter()
-                    .filter(|call| call.is_media())
-                    .map(|call| call.purpose.clone())
-                    .collect(),
+                media: own.iter().filter_map(|call| call.media_kind().map(str::to_owned)).collect(),
             }
         })
         .collect()
@@ -724,7 +724,7 @@ pub(super) fn render_calls(calls: &[CallCost]) -> String {
         table.row::<Cell>([
             call.turn.into(),
             call.number.into(),
-            (&call.purpose).into(),
+            call.purpose.as_deref().into(),
             (&call.model).into(),
             call.account.as_deref().into(),
             call.prompt_tokens.into(),

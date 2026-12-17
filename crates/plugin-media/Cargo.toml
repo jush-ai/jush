@@ -22,3 +22,4 @@ jiff = { workspace = true, features = ["tz-system", "tzdb-bundle-platform"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex = "2"

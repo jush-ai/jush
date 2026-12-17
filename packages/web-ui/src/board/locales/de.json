@@ -1,0 +1,30 @@
+{
+  "name": "Aufgabenboard",
+  "empty": "Keine Aufgaben",
+  "unavailable": "Kein Aufgabenboard",
+  "openWindow": "Im Fenster öffnen",
+  "paused": "Aktualisierungen sind pausiert — der aktuelle Workflow aktiviert kein Aufgabenboard.",
+  "startedAt": "Gestartet {when}",
+  "copyValue": "Wert kopieren",
+  "copyRowId": "Zeilen-ID kopieren",
+  "unknownAgent": "Agent {number}",
+  "yes": "Ja",
+  "no": "Nein",
+  "rowsCount": "{count} Zeile | {count} Zeilen",
+  "milliseconds": "{ms} ms",
+  "fractionalSeconds": "{seconds} s",
+  "defaultColumns": {
+    "agent": "Agent",
+    "task": "Aufgabe",
+    "status": "Status",
+    "elapsed": "Laufzeit",
+    "updated": "Aktualisiert"
+  },
+  "defaultStatuses": {
+    "queued": "Warteschlange",
+    "running": "Läuft",
+    "blocked": "Blockiert",
+    "done": "Fertig",
+    "failed": "Fehlgeschlagen"
+  }
+}

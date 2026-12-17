@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "正在加载对话…",
-    "failed": "无法加载对话。"
+    "failed": "无法加载对话。",
+    "showMore": "再显示 {count} 个"
   },
   "foot": {
     "handOff": "接力到其他设备",
@@ -76,6 +77,11 @@
     "archiveMany": "归档 {count} 个对话",
     "delete": "删除…",
     "deleteMany": "删除 {count} 个对话…"
+  },
+  "groupMenu": {
+    "sortBy": "排序方式",
+    "sortManual": "手动",
+    "sortRecent": "最近活动"
   },
   "projectMenu": {
     "newHere": "在此新建对话",

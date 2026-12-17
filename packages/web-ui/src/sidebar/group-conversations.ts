@@ -1,3 +1,4 @@
+import type { SidebarGroup } from './list-model'
 import type { SidebarConversation, SidebarProject } from './types'
 
 export interface ProjectGroup {
@@ -5,39 +6,89 @@ export interface ProjectGroup {
   items: SidebarConversation[]
 }
 
-/** Pinned first, preserving the supplied manual order within each partition. */
+/**
+ * How a group of the sidebar orders its conversations, which its label's Sort By
+ * sets; projects keep the user's order under either:
+ *
+ * - `manual`: the user's order, which a drag or Option+arrow changes.
+ * - `recent`: the conversation the user last sent to first, the latest day of
+ *   each list shown first (`recentShown`). Pinned conversations keep the user's
+ *   order above the others, so a drag still places them.
+ */
+export const SIDEBAR_SORTS = ['manual', 'recent'] as const
+export type SidebarSort = (typeof SIDEBAR_SORTS)[number]
+
+/** Each group's sort; a group absent is `manual`. */
+export type SidebarSorts = Partial<Record<SidebarGroup, SidebarSort>>
+
+/** When the user last acted in the conversation: sent to it or switched where it runs, never the agent's work. */
+function activity(conversation: SidebarConversation): number {
+  return Date.parse(conversation.updatedAt) || 0
+}
+
+/** Pinned first in the supplied order; the others in the supplied order, or by activity when `sort` is `recent`. */
 export function sortConversations(
   conversations: readonly SidebarConversation[],
+  sort: SidebarSort,
 ): SidebarConversation[] {
+  // The sort is stable: rows that tie keep the supplied order.
   return [...conversations].sort((a, b) => {
     if (a.pinned !== b.pinned)
       return a.pinned ? -1 : 1
+    if (sort === 'recent' && !a.pinned)
+      return activity(b) - activity(a)
     return 0
   })
+}
+
+/** The span of activity Recent Activity shows of a list at a time. */
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/**
+ * How many of `items`, a list in Recent Activity's order, the first `days` days
+ * show: the pinned rows, then each day the unpinned rows within 24 hours of the
+ * latest one the days before left hidden. A list's day is measured from its own
+ * latest row, so a list unused for a week shows the last day it was used.
+ */
+export function recentShown(items: readonly SidebarConversation[], days: number): number {
+  let shown = items.findIndex((conversation) => !conversation.pinned)
+  if (shown < 0)
+    return items.length
+  for (let day = 0; day < days && shown < items.length; day++) {
+    const from = activity(items[shown]!) - DAY_MS
+    while (shown < items.length && activity(items[shown]!) >= from)
+      shown++
+  }
+  return shown
 }
 
 /** Conversations that run in no project. */
 export function plainConversations(
   conversations: readonly SidebarConversation[],
+  sort: SidebarSort,
 ): SidebarConversation[] {
   return sortConversations(
-    conversations.filter((conversation) => conversation.projectId === null)
+    conversations.filter((conversation) => conversation.projectId === null),
+    sort,
   )
 }
 
 /**
  * The projects that hold a listed conversation, in the supplied project
- * order. A project with none has nothing to show, so it is not listed; the
- * open conversation is always listed, so a new conversation's project shows
- * from the moment it opens.
+ * order, which no sort changes: the user finds a project where it was put.
+ * A project with none has nothing to show, so it is not listed; the open
+ * conversation is always listed, so a new conversation's project shows from
+ * the moment it opens.
  */
 export function projectGroups(
   projects: readonly SidebarProject[],
   conversations: readonly SidebarConversation[],
+  sort: SidebarSort,
 ): ProjectGroup[] {
   return projects.flatMap((project) => {
     const items = sortConversations(
       conversations.filter((conversation) => conversation.projectId === project.id),
+      sort,
     )
     return items.length > 0 ? [{ project, items }] : []
   })

@@ -1,12 +1,15 @@
 import { z } from 'zod'
 import { logStorageFailed } from '@jush-ai/web-ui/infra/log'
 import { SIDEBAR_GROUPS } from '@jush-ai/web-ui/sidebar/list-model'
+import { SIDEBAR_SORTS } from '@jush-ai/web-ui/sidebar/group-conversations'
 import { holds } from './account-owner'
 
 const localStateSchema = z.object({
   foldedProjects: z.array(z.string()),
   /** The sidebar's groups folded under their label; absent until the reader folds one. */
   foldedGroups: z.array(z.enum(SIDEBAR_GROUPS)).optional(),
+  /** How each sidebar group sorts; absent until the reader sorts one, and a group absent is manual. */
+  sidebarSorts: z.partialRecord(z.enum(SIDEBAR_GROUPS), z.enum(SIDEBAR_SORTS)).optional(),
   /** The sidebar's width in px; absent until the reader resizes it. */
   sidebarWidth: z.number().int().optional(),
   /** Whether a computer's sidebar is collapsed; absent until the reader collapses it. */

@@ -2,15 +2,18 @@
 //!
 //! The agent lists, shows, creates, changes and deletes the schedules of the
 //! conversation it works in, and runs one now. It acts on this conversation's
-//! schedules only: a schedule wakes no one but this conversation's agent, as
-//! a command's end does.
+//! schedules only, any of them, as the user does in the menu. A schedule
+//! wakes the agent that created it, as a command's end does; a side
+//! question's wakes the main agent, whose aside it is.
 
 use std::rc::{Rc, Weak};
 
+use jush_backend_database::tree;
 use jush_backend_device_access::device_commands::conversation_of;
+use jush_backend_device_access::root_of;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::{
-    ScheduleId, Timestamp,
+    NodeId, ScheduleId, Timestamp,
     output::{Cell, Fields, Table, warning},
 };
 use jush_web_api_protocol::schedules::{
@@ -31,14 +34,14 @@ use crate::conversation::organize::{failed, verb};
 use crate::shard::Shard;
 use crate::shard::credential_commands::print_json;
 
-const SUMMARY: &str = "This conversation's schedules, which wake it: once, on a repeating cycle with tasks in it, every interval, by cron, when a command's output changes, when a URL is called, or each time another conversation finishes working. List, show, create, change, run now and delete them.";
+const SUMMARY: &str = "This conversation's schedules, each of which wakes the agent that created it: once, on a repeating cycle with tasks in it, every interval, by cron, when a command's output changes, when a URL is called, or each time another conversation finishes working. List, show, create, change, run now and delete them.";
 
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "Wakes this conversation once, on a repeating cycle, every interval, by cron, when a command's output changes, on a URL call, or when another conversation finishes.";
+const ENTRY: &str = "Wakes you once, on a repeating cycle, every interval, by cron, when a command's output changes, on a URL call, or when another conversation finishes.";
 
-const LIST_SUMMARY: &str = "List this conversation's schedules: id, whether it is on, its trigger's kind, its next and last run, and its name; show gives the timing and the tasks.";
+const LIST_SUMMARY: &str = "List this conversation's schedules: id, whether it is on, its trigger's kind, its next and last run, the number of the agent it wakes (0 for the main agent), and its name; show gives the timing and the tasks.";
 const SHOW_SUMMARY: &str = "Show one schedule: its trigger, a repeat's tasks with their ids, its prompt, state and latest runs; a URL trigger's address.";
-const CREATE_SUMMARY: &str = "Create a schedule, on at once, with the message each run sends on stdin. One trigger: --repeat with --task-at for its first task, --at, --every, --cron, --watch with --every for a change, --url, or --when-done.";
+const CREATE_SUMMARY: &str = "Create a schedule, on at once, with the message each run sends on stdin. One trigger: --repeat with --task-at for its first task, --at, --every, --cron, --watch with --every for a change, --url, or --when-done. It wakes you, also after you end: a subagent goes on with the run's message, and its parent gets its next report.";
 const EDIT_SUMMARY: &str = "Change the parts the options name and keep the others. --repeat changes a repeat's cycle and keeps its tasks; another trigger option replaces the trigger. A repeat's task: --task picks one by its id (the only one by default) for --task-at, --holidays and stdin; --add-task adds one; --delete-task removes one. Without tasks, stdin replaces the message. --paused pauses it, --on turns it on.";
 const RUN_SUMMARY: &str = "Run a schedule now, whatever its timing, its limit or whether it is paused; --task picks a repeat's task when it has several.";
 const DELETE_SUMMARY: &str = "Delete a schedule and its runs' records.";
@@ -122,12 +125,12 @@ pub(crate) fn schedule_group(shard: Weak<Shard>) -> GroupBuilder {
             .describe("every", "An interval of 1 minute or more, such as 10m, 2h or 1d; with --watch, how often the command runs.")
             .describe("cron", "Five cron fields, such as \"0 9 * * 1-5\", for what the others cannot say.")
             .describe("tz", "An IANA time zone such as Asia/Shanghai; the user's own by default.")
-            .describe("watch", "A command whose output change triggers a run, run every --every on this conversation's device in its directory, as your shell runs it. Its first run only records the output; one over 60 seconds fails.")
+            .describe("watch", "A command whose output change triggers a run, run every --every where your commands run, in your directory, as your shell runs it. Its first run only records the output; one over 60 seconds fails.")
             .describe("url", "A URL trigger: another system calls its address with its secret, which create prints once; edit --new-secret makes a new one.")
             .describe("when-done", "Another conversation, by its id from `jush conversation list`: a run each time it finishes working, whoever asked for the work, carrying how its last turn ended and its last answer. One message's turn alone: `jush conversation send --wake-when-done`.")
             .describe("max-runs-per-day", "With --watch, --url or --when-done: at most this many runs a day, counted from midnight in --tz.")
             .describe("no-limit", "Remove the limit on runs a day.")
-            .describe("if-busy", "While the conversation works: queue, the default, waits for its running turn to end; steer reaches the running turn, as the composer's Steer does.")
+            .describe("if-busy", "While the agent it wakes works: queue, the default, waits for its running turn to end; steer reaches the running turn, as the composer's Steer does.")
             .describe("prompt", "The message each run sends, a repeat's task's or a single trigger's, written as the user would write it; stdin.")
             .stdin_field("prompt")
     };
@@ -235,7 +238,7 @@ async fn list(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8,
     if call.invocation.json {
         return print_json(&port, &schedules).await;
     }
-    let mut table = Table::new(["id", "status", "trigger", "next run", "last run", "name"]);
+    let mut table = Table::new(["id", "status", "trigger", "next run", "last run", "agent", "name"]);
     for schedule in &schedules {
         table.row::<Cell>([
             schedule.id.to_string().into(),
@@ -243,6 +246,7 @@ async fn list(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8,
             trigger_kind(&schedule.trigger).into(),
             schedule.next_at.into(),
             schedule.runs.first().map(|run| run.at).into(),
+            schedule.agent.as_ref().map_or(0, |agent| agent.number).into(),
             schedule.name.as_str().into(),
         ]);
     }
@@ -281,6 +285,7 @@ async fn print_shown(
         .field("ID", schedule.id.to_string())
         .field("Name", schedule.name.as_str())
         .field("Status", status(&schedule))
+        .field("Agent", schedule.agent.as_ref().map_or(0, |agent| agent.number))
         .field("Trigger", trigger_kind(&schedule.trigger));
     match &schedule.trigger {
         Trigger::Time { timing } => match timing {
@@ -765,12 +770,36 @@ async fn user_zone(shard: &Shard) -> Result<String, RpcError> {
 
 async fn create(shard: Rc<Shard>, call: Call<PartsArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let conversation = conversation_of(&call.invocation)?;
+    let agent = schedule_agent(&shard, &conversation, call.invocation.caller.as_ref().map(|caller| &caller.node)).await?;
     let zone = user_zone(&shard).await?;
     let mut patch = patch(&shard, call.args, zone, None, TaskOps::default()).await?;
     // The user's grant is the confirmation: it is on at once.
     patch.paused = Some(false);
-    let (schedule, secret) = shard.create_schedule(&conversation, patch).await.map_err(refused)?;
+    let (schedule, secret) = shard.create_schedule(&conversation, agent, patch).await.map_err(refused)?;
     print_shown(&shard, &port, &call.invocation.path.join(" "), call.invocation.json, schedule, secret).await
+}
+
+/// The subagent a schedule the agent `caller` creates wakes: the caller
+/// itself; none for the main agent and for a side question, whose work is
+/// the main agent's.
+async fn schedule_agent(
+    shard: &Shard,
+    conversation: &ConversationId,
+    caller: Option<&NodeId>,
+) -> Result<Option<NodeId>, RpcError> {
+    let Some(node) = caller.filter(|node| **node != root_of(conversation)).cloned() else {
+        return Ok(None);
+    };
+    let read = node.clone();
+    let record = shard
+        .services()
+        .conversations
+        .read(conversation, move |connection| tree::node_record(connection, &read))
+        .await
+        .map_err(failed)?
+        .flatten()
+        .ok_or_else(|| failed("the calling agent is not in this conversation"))?;
+    Ok(record.side.is_none().then_some(node))
 }
 
 async fn edit(shard: Rc<Shard>, call: Call<EditArgs>, port: RpcPort) -> Result<u8, RpcError> {

@@ -478,6 +478,7 @@
       "suggestedRepliesKeywords": "建议,回复,快捷回复",
       "outputSpeedKeywords": "token,速度,每秒",
       "sendKeywords": "引导,排队,回车",
+      "enterOnPhoneKeywords": "回车,换行,键盘,手机,移动端,Enter",
       "restartKeywords": "重启,更新,继续",
       "retryKeywords": "用量限制,额度,重置",
       "compactIdleKeywords": "压缩,提示缓存,闲置,摘要",

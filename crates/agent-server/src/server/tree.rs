@@ -32,6 +32,7 @@ mod setups;
 mod sides;
 mod supervisor;
 mod told;
+mod wakes;
 
 use std::{
     cell::{Cell, RefCell},
@@ -60,6 +61,7 @@ pub(crate) use self::following::{Following, compare_stored};
 pub(crate) use self::profiles::{Deleted, ListedProfile, ProfileAnswer};
 pub(crate) use self::setups::Reach;
 pub use self::sides::{AskError, side_instruction};
+pub use self::wakes::Wake;
 pub(crate) use self::supervisor::{ShownAgent, StartInput, Stop, TreeEntry, list_text};
 use self::{agents::Agents, live::LiveOutput, reading::OutputReadings, sides::Side, supervisor::{Child, Summary}};
 use super::{AgentServer, ResolveError, connection::{Follows, Outbox}};

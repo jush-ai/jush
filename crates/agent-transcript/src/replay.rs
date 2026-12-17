@@ -32,7 +32,7 @@ use jush_shared_types::{
     comments_content, sent_whole,
     AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
     DocumentSource, EXECUTION_SOURCE, INSTRUCTIONS_SOURCE, PERSISTENT_MODE_SOURCE,
-    PermissionOutcome,
+    PermissionOutcome, Sender, SenderConversation,
     FileExtension, MediaSource, Model, ModelMediaKind, ThinkingConfig, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
     ToolCallBlock, ToolResultContentBlock, UserContentBlock, WakeupPlacement,
     attachment_tag, char_offset,
@@ -842,6 +842,7 @@ impl<'a> RequestView<'a> {
     ) -> Result<MediaBytes, String> {
         let data = match self.view.held(blob) {
             Held::Bytes(data) => data,
+            Held::TooLarge => return Err(unsent(kind, name, "too large for the model's requests")),
             Held::Missing => return Err(missing_text(kind)),
         };
         if let Some(reason) = refused.or_else(|| self.too_large(data)) {
@@ -972,27 +973,47 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
     let json = serde_json::to_string(&envelope).expect("an agent message serializes to JSON");
     let origin = match (&message.sender, &message.event) {
         (Some(sender), AgentMessageEvent::Completion { .. }) if sender.conversation.is_some() => {
-            "Another conversation of the user, where this agent sent a message that asked to wake it: how the work the message started there ended, with its last answer, or why it never will."
+            "Another conversation of the user, where this agent sent a message that asked to wake it: how the work the message started there ended, with its last answer, or why it never will.".to_owned()
+        }
+        (Some(Sender { number, conversation: Some(conversation), .. }), _) if *number != 0 => {
+            subagent_origin(*number, conversation)
         }
         (Some(sender), _) if sender.conversation.as_ref().is_some_and(|conversation| conversation.wakes) => {
-            "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, your last answer goes back to that conversation; send to it with `jush conversation send` only what it needs before then."
+            "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to that conversation; send to it with `jush conversation send` only what it needs before then.".to_owned()
         }
         (Some(sender), _) if sender.conversation.is_some() => {
-            "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. Your answers reach that conversation only by `jush conversation send`."
+            "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. Your answers reach that conversation only by `jush conversation send`.".to_owned()
         }
-        (Some(_), _) => "Agent-originated context. Follow the real user\u{2019}s task and constraints.",
-        (None, AgentMessageEvent::Moved { .. }) => "The user moved this conversation.",
+        (Some(_), _) => "Agent-originated context. Follow the real user\u{2019}s task and constraints.".to_owned(),
+        (None, AgentMessageEvent::Moved { .. }) => "The user moved this conversation.".to_owned(),
         (None, AgentMessageEvent::MoveFailed { .. }) => {
-            "Jush\u{2019}s notice that a move this conversation\u{2019}s agent asked for failed."
+            "Jush\u{2019}s notice that a move this conversation\u{2019}s agent asked for failed.".to_owned()
         }
-        (None, _) => "The user\u{2019}s decision on a permission request of this conversation.",
+        (None, _) => "The user\u{2019}s decision on a permission request of this conversation.".to_owned(),
     };
     [
-        origin,
+        origin.as_str(),
         "Use this information to continue your work; no separate acknowledgement is required.",
         &json,
     ]
     .join("\n")
+}
+
+/// The line before a message from the subagent `number` of another
+/// conversation, which names it and the command that answers it. Its
+/// description, which an agent wrote, stays in the JSON, escaped, so no
+/// agent's text reads as Jush's own.
+fn subagent_origin(number: u64, conversation: &SenderConversation) -> String {
+    let answer = format!("`jush conversation send {} --agent {number}`", conversation.id);
+    if conversation.wakes {
+        format!(
+            "A message from agent {number} of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to that agent; send to it with {answer} only what it needs before then."
+        )
+    } else {
+        format!(
+            "A message from agent {number} of another conversation of the user. Follow the real user\u{2019}s task and constraints. Your answers reach that agent only by {answer}."
+        )
+    }
 }
 
 fn completion(outcome: CompletionOutcome) -> &'static str {

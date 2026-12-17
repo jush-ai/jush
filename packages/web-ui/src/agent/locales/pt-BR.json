@@ -349,7 +349,7 @@
     "uploading": "Enviando {percent}% · {name}",
     "attaching": "Anexando · {name}",
     "failed": "{name} não foi enviado. Tente novamente ou exclua-o.",
-    "refused": "{name} está vazio ou é maior que {limit}.",
+    "refused": "{name} está vazio.",
     "retryOrRemove": "Tente novamente ou remova os anexos que não foram enviados",
     "waitForUpload": "Aguarde os anexos terminarem de ser enviados",
     "pastedNames": "{list}: o nome foi colado no lugar. | {list}: os nomes foram colados no lugar.",

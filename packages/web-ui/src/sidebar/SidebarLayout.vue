@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from './locales/text'
-import { computed, onBeforeUnmount, provide, ref } from 'vue'
+import { computed, onBeforeUnmount, provide, ref, watch } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import { useEscapeClose } from '../composables/useEscapeClose'
 import { PanelLeft } from '@lucide/vue'
@@ -46,6 +46,9 @@ import { sidebarDrawerKey } from './sidebar-drawer'
  *   with it. At the screen's left edge (`SCREEN_EDGE_PX`), whose touch
  *   scrolls nothing, it always opens.
  * - Every swipe follows the finger and settles by one rule (`finger-drag.ts`).
+ * - The pane gives up the focus as soon as the sidebar comes in, by a swipe or
+ *   a button, so the on-screen keyboard goes down with it, as a native app's
+ *   does, and comes back only when the user taps a field again.
  * - The frame shows one top bar there: a page with its own puts the sidebar's
  *   button in it (`useSidebarDrawer`), and the frame's own, the button and
  *   `label`, shows only while none does.
@@ -144,6 +147,22 @@ const scrimShade = computed(() => {
   return open.value ? 1 : 0
 })
 
+/**
+ * Takes the focus out of the main pane, which lowers a phone's on-screen
+ * keyboard: a field the drawer covers keeps no keyboard up, and the pane
+ * coming back brings none.
+ */
+function leavePane(): void {
+  const focused = document.activeElement
+  if (focused instanceof HTMLElement && pane.value?.contains(focused))
+    focused.blur()
+}
+
+watch(open, (isOpen) => {
+  if (isOpen && phone.value)
+    leavePane()
+})
+
 /** A swipe left on the open sidebar or on the pane's edge beside it, which brings the pane back. */
 const drawerOut = createFingerDrag({
   way: -1,
@@ -168,6 +187,7 @@ const drawerIn = createFingerDrag({
   size: drawerWidth,
   hold: () => {
     drawerPull.value = drawerWidth()
+    leavePane()
   },
   follow: (moved) => {
     drawerPull.value = Math.max(0, drawerWidth() - moved)

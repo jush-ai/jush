@@ -10,7 +10,7 @@ use std::sync::Arc;
 use jush_provider_common::{
     media_catalog::Catalog,
     ErrorCode, HttpFailureRecord, ProviderFailure, Secret, model_words,
-    images::{ImageMaker, ImageRequest, MadeImage},
+    images::{ImageMaker, ImageRequest, MadeImage, OutputFormat, aspect_token},
     media::{
         MediaAnswer, MediaCall, MediaCredential, MediaFailure, MediaMaker, MediaModelInfo, MediaVendor, unreadable,
         vendor_message, within_limit,
@@ -165,11 +165,33 @@ impl ImageMaker for KeyImages {
     fn jobs(&self) -> Option<&dyn Jobs<ImageRequest, MadeImage>> {
         Some(self)
     }
+
+    fn unsupported(&self, request: &ImageRequest) -> Option<String> {
+        if request.size.is_some() {
+            return Some("takes no --size (use --aspect and --resolution)".to_owned());
+        }
+        if request.quality.is_some() {
+            return Some("takes no --quality".to_owned());
+        }
+        if request.input_fidelity.is_some() {
+            return Some("takes no --input-fidelity".to_owned());
+        }
+        if request.moderation.is_some() {
+            return Some("takes no --moderation".to_owned());
+        }
+        if request.seed.is_some() {
+            return Some("takes no --seed".to_owned());
+        }
+        if request.format == OutputFormat::Gif {
+            return Some("takes no --format gif".to_owned());
+        }
+        None
+    }
 }
 
 impl Jobs<ImageRequest, MadeImage> for KeyImages {
-    fn ask<'a>(&'a self, http: &'a jush_provider_common::ProviderHttp, _: &'a Catalog, request: ImageRequest) -> BoxFuture<'a, MediaAnswer<String>> {
-        Box::pin(interactions::create(&self.0, http, encode(&request)))
+    fn ask<'a>(&'a self, http: &'a jush_provider_common::ProviderHttp, catalog: &'a Catalog, request: ImageRequest) -> BoxFuture<'a, MediaAnswer<String>> {
+        Box::pin(interactions::create(&self.0, http, encode(catalog, &request)))
     }
 
     fn state<'a>(&'a self, http: &'a jush_provider_common::ProviderHttp, job: JobRef<'a>) -> BoxFuture<'a, MediaAnswer<JobState<MadeImage>>> {
@@ -184,31 +206,95 @@ impl Jobs<ImageRequest, MadeImage> for KeyImages {
     }
 }
 
-/// The interaction `request` asks for: the prompt, then its images, and an
-/// image back in the shape asked.
-fn encode(request: &ImageRequest) -> serde_json::Value {
+/// The interaction `request` asks for: the prompt, then its images (tagging
+/// base image and mask with `annotations` when a hard mask is given), the
+/// requested `response_format` (`aspect_ratio`, `image_size`, `background`,
+/// `mime_type`), `generation_config` (`thinking_level`, `svg_layering`), and
+/// optional `google_search` tool grounding.
+fn encode(catalog: &Catalog, request: &ImageRequest) -> serde_json::Value {
     let mut content = vec![serde_json::json!({ "type": "text", "text": request.prompt })];
-    content.extend(
-        request
-            .images
-            .iter()
-            .map(|image| serde_json::json!({ "type": "image", "data": image.base64(), "mime_type": image.media_type })),
-    );
+    let has_mask = request.mask.is_some();
+    for (index, image) in request.images.iter().enumerate() {
+        let mut block = serde_json::json!({
+            "type": "image",
+            "data": image.base64(),
+            "mime_type": image.media_type,
+        });
+        if index == 0 && has_mask {
+            block["annotations"] = serde_json::json!([{
+                "type": "image_metadata",
+                "reference_type": "base_image",
+            }]);
+        }
+        content.push(block);
+    }
+    if let Some(mask) = &request.mask {
+        content.push(serde_json::json!({
+            "type": "image",
+            "data": mask.base64(),
+            "mime_type": mask.media_type,
+            "annotations": [{
+                "type": "image_metadata",
+                "reference_type": "mask",
+            }],
+        }));
+    }
     let mut format = serde_json::json!({ "type": "image" });
     if let Some(aspect) = request.aspect {
-        format["aspect_ratio"] = serde_json::Value::String(aspect.to_string());
+        format["aspect_ratio"] =
+            serde_json::Value::String(aspect_token(catalog, MediaVendor::Google.id(), &request.model, aspect));
     }
-    serde_json::json!({
+    if let Some(resolution) = &request.resolution {
+        // Google's Interactions API spells the 0.5K tier `"512"` without a `K` suffix.
+        let wire_size = if resolution.eq_ignore_ascii_case("0.5K") {
+            "512".to_owned()
+        } else {
+            resolution.clone()
+        };
+        format["image_size"] = serde_json::Value::String(wire_size);
+    }
+    if request.transparent {
+        format["background"] = serde_json::Value::String("transparent".to_owned());
+        if request.format != OutputFormat::Svg {
+            format["mime_type"] = serde_json::Value::String("image/png".to_owned());
+        }
+    }
+    let mut body = serde_json::json!({
         "model": request.model,
         "input": [{ "type": "user_input", "content": content }],
         "response_format": format,
-    })
+    });
+    let mut generation_config = serde_json::Map::new();
+    if let Some(thinking) = &request.thinking {
+        generation_config.insert("thinking_level".to_owned(), serde_json::Value::String(thinking.clone()));
+    }
+    if request.format == OutputFormat::Svg {
+        generation_config.insert("image_config".to_owned(), serde_json::json!({ "task": "svg_layering" }));
+    }
+    if !generation_config.is_empty() {
+        body["generation_config"] = serde_json::Value::Object(generation_config);
+    }
+    if request.search {
+        body["tools"] = serde_json::json!([{ "type": "google_search" }]);
+    }
+    body
 }
 
-/// The last image of the finished interaction's output; one without an
-/// image fails with what the model said instead, when it said something.
+/// The image of the finished interaction's output; prefers an `image/svg+xml`
+/// block when present (since `svg_layering` emits both the layered SVG and a
+/// flattened PNG preview), else the last image block. One without an image
+/// fails with what the model said instead, when it said something.
 fn read_image(interaction: interactions::Interaction) -> Result<JobState<MadeImage>, MediaFailure> {
-    let Some(image) = interaction.outputs().rev().find(|content| content.kind == "image" && content.data.is_some()) else {
+    let image = interaction
+        .outputs()
+        .rev()
+        .find(|content| {
+            content.kind == "image"
+                && content.data.is_some()
+                && content.mime_type.as_deref().is_some_and(|mime| mime.contains("svg"))
+        })
+        .or_else(|| interaction.outputs().rev().find(|content| content.kind == "image" && content.data.is_some()));
+    let Some(image) = image else {
         return match interaction.said() {
             Some(said) => Ok(JobState::Failed { reason: None, trace: VendorTrace::said(said) }),
             None => Err(unreadable("its answer held no image".to_owned())),
@@ -220,6 +306,7 @@ fn read_image(interaction: interactions::Interaction) -> Result<JobState<MadeIma
         usage: interaction.usage.as_ref().map(interactions::Usage::counts),
         vendor_id: interaction.id.clone(),
         cost: None,
+        compressed: false,
     }))
 }
 

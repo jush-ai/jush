@@ -1,6 +1,7 @@
 import { onBeforeUnmount, ref, type Ref } from 'vue'
+import type { SidebarSorts } from './group-conversations'
 import type { SidebarConversation, SidebarProject, SidebarReorder } from './types'
-import { sidebarDrop } from './reorder'
+import { reorderPeers, sidebarDrop } from './reorder'
 
 type Entry = Pick<SidebarReorder, 'kind' | 'id'>
 
@@ -9,6 +10,7 @@ export function useSidebarDrag(
   container: Readonly<Ref<HTMLElement | undefined>>,
   projects: () => readonly SidebarProject[],
   conversations: () => readonly SidebarConversation[],
+  sorts: () => SidebarSorts,
   commit: (request: SidebarReorder) => void,
 ) {
   const source = ref<Entry | null>(null)
@@ -47,7 +49,7 @@ export function useSidebarDrag(
     }
     const rect = element.getBoundingClientRect()
     const after = pointer.value.y > rect.top + rect.height / 2
-    const request = sidebarDrop(source.value, { kind, id }, after, projects(), conversations())
+    const request = sidebarDrop(source.value, { kind, id }, after, projects(), conversations(), sorts())
     target.value = request ? { id, after, request } : null
   }
 
@@ -121,13 +123,17 @@ export function useSidebarDrag(
     cancel()
   }
 
-  /** A mouse or a pen presses a row; a finger never reorders, its long press opens the row's menu. */
+  /**
+   * A mouse or a pen presses a row; a finger never reorders, its long press opens the row's menu.
+   * A row its group's sort places, with no peer to move among, does not lift.
+   */
   function start(event: PointerEvent, entry: Entry) {
     if (
       event.pointerType === 'touch' ||
       event.button !== 0 ||
       !(event.target instanceof Element) ||
-      event.target.closest('input, [aria-label], [data-no-drag]')
+      event.target.closest('input, [aria-label], [data-no-drag]') ||
+      reorderPeers(entry, projects(), conversations(), sorts()).length < 2
     ) {
       return
     }

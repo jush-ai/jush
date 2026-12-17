@@ -497,6 +497,35 @@ impl RemoteDevice {
         let link = self.link()?;
         let _lease = self.admit()?;
         let offer = link.pipes().offers().offer(link.device(), bytes, sha256);
+        self.send_download(&link, path, offer, options).await
+    }
+
+    /// Streams a file of `size` bytes from `stream` onto the device under
+    /// `path`, with resumable `Range` fetches and SHA-256 verification.
+    pub async fn download_stream(
+        &self,
+        path: &str,
+        size: u64,
+        stream: std::sync::Arc<dyn crate::OfferStream>,
+        sha256: String,
+        options: WriteOptions,
+    ) -> Result<String, DeviceError> {
+        let link = self.link()?;
+        let _lease = self.admit()?;
+        let offer = link
+            .pipes()
+            .offers()
+            .offer_stream(link.device(), size, stream, sha256);
+        self.send_download(&link, path, offer, options).await
+    }
+
+    async fn send_download(
+        &self,
+        link: &crate::link::Link,
+        path: &str,
+        offer: crate::Offer,
+        options: WriteOptions,
+    ) -> Result<String, DeviceError> {
         let written = link
             // The runner answers as it answers a write.
             .call(Expected::Fs("writeFile"), |id| Inbound::FsDownloadFile {

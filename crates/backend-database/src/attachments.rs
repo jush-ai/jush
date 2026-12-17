@@ -38,7 +38,7 @@ impl ControlService {
         let id =
             AttachmentId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
         self.call(move |connection, now| {
-            // An upload is at most 25 MiB, far below the column's range.
+            // Any real file size is far below i64::MAX (~8 EiB).
             let size = i64::try_from(size_bytes).expect("an upload's size fits the column");
             connection.execute(
                 "INSERT INTO attachments (id, user_id, media_type, size_bytes, sha256, snippet, created_at)

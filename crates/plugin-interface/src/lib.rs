@@ -69,7 +69,8 @@ pub use port::{
 };
 pub use providers::{
     AskedVideo, AudioAsk, AudioFacts, AudioFileFormat, AudioOption, AudioVoices, MadeAudio, PcmShape, VoiceInfo,
-    CustomSizeRule, EntryStatus, ImageAsk, ImageAspect, ImageFacts, ImageInput, ImageKind, MadeImage,
+    CustomSizeRule, EntryStatus, ImageAsk, ImageAspect, ImageFacts, ImageFormat, ImageGifAsk, ImageInput, ImageKind,
+    ImageSizeAsk, MadeImage,
     MadeVideo, MediaListing, MediaModel, MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PriceRate, Unable,
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };

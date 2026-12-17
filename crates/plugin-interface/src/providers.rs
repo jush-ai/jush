@@ -91,11 +91,29 @@ pub struct ImageFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolutions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edits: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_images: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transparent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif: Option<bool>,
 }
 
 /// What a video model takes; a fact the vendor does not state is absent,
@@ -198,6 +216,8 @@ pub struct CustomSizeRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiple_of: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_edge: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ratio: Option<u32>,
@@ -257,6 +277,10 @@ pub struct ModelEntry {
     /// Whether its vendor confirms the model that answered; one that does
     /// not, ChatGPT, is shown as asked.
     pub confirmed: bool,
+    /// Options this entry omits relative to the model's full catalog entry
+    /// (such as a subscription endpoint narrower than the vendor's API key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<String>,
     pub status: EntryStatus,
 }
 
@@ -301,7 +325,43 @@ pub struct ImageAsk {
     /// The shape asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect: Option<ImageAspect>,
+    /// Explicit pixel dimensions asked for (`--size WxH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<ImageSizeAsk>,
+    /// Resolution tier asked for (`--resolution 2K`, `4K`, `8K`, `1k`, `2k`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    /// Rendering quality asked for (`--quality low|medium|high|xhigh|max|auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// Pre-render planning/thinking level (`--thinking`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     pub transparent: bool,
+    /// An inpainting mask PNG for an edit (`--mask`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<ImageInput>,
+    /// Input fidelity for an edit (`--input-fidelity low|high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<String>,
+    /// Content moderation level (`--moderation auto|low`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<String>,
+    /// Random seed (`--seed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// Ground generation with web/image search (`--search`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub search: bool,
+    /// Output format asked for (`--format`).
+    #[serde(default, skip_serializing_if = "ImageFormat::is_default")]
+    pub format: ImageFormat,
+    /// Compression quality 0..100 for JPEG or WebP (`--compression`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<u8>,
+    /// Animated GIF controls (`--frames`, `--frame-ms`), only with `format: Gif`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif: Option<ImageGifAsk>,
     /// An image model `jush image models` lists.
     pub model: String,
     /// The entry to make it through, by its name or id, when the agent
@@ -309,6 +369,42 @@ pub struct ImageAsk {
     /// Providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+}
+
+/// Explicit pixel dimensions for an image: two positive whole numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageSizeAsk {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The file format asked for of an image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+    Svg,
+    Gif,
+}
+
+impl ImageFormat {
+    fn is_default(&self) -> bool {
+        *self == Self::Png
+    }
+}
+
+/// Animated GIF options for `ImageAsk`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageGifAsk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_duration_ms: Option<u32>,
 }
 
 /// A shape, such as 16:9: two positive whole numbers.
@@ -365,6 +461,11 @@ pub struct MadeImage {
     /// Whether the vendor confirms `model` made the image; otherwise it is
     /// only the model asked for.
     pub confirmed: bool,
+    /// Whether the vendor already applied the requested `--compression`
+    /// server-side, so the plugin keeps its bytes verbatim instead of
+    /// re-encoding locally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compressed: bool,
 }
 
 /// One video to make: from the prompt, with the frames and references
@@ -747,6 +848,18 @@ pub enum MediaRefusal {
     /// call's words, such as `takes --duration 3 to 10`.
     #[error("{model} {takes}")]
     Untaken { model: String, takes: String },
+    /// The chosen entry's endpoint omits an option that the model's full API
+    /// supports (such as a subscription backend narrower than an API key),
+    /// which failed unpaid rather than silently switching to another entry.
+    /// `can` lists any ready entries that take the option via `--provider`.
+    #[error("{provider} {takes} for {model}")]
+    EntryUntaken {
+        provider: String,
+        model: String,
+        takes: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        can: Vec<String>,
+    },
     /// A speech call named no voice and the vendor has no default one.
     #[error("{vendor} needs a voice")]
     NeedsVoice { vendor: String, model: String },

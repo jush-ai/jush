@@ -1,5 +1,4 @@
 import { baseName } from '@jush-ai/utils'
-import { formatBytes } from '../../files/format'
 import { t } from '../locales/text'
 import type { FileReference } from './copied-message'
 
@@ -95,9 +94,6 @@ export type ClaimFile = (
   file: { name: string; sha256: string; mediaType: string },
   signal: AbortSignal,
 ) => Promise<UploadedFile | null>
-
-/** The backend's limit on an upload (`ATTACHMENT_MAX_BYTES` of the web API), which the page states before sending a larger file. */
-export const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 
 /**
  * A paste this long is a file, not typing: it lands in the composer as
@@ -219,13 +215,13 @@ export function composerAttachmentFromFile(file: File): ComposerFileAttachment {
 }
 
 /**
- * Why a file cannot join a message: only an empty one and one over 25 MB are
- * refused. A name already in the message is no reason, since a name says
- * nothing about a file's contents.
+ * Why a file cannot join a message: only an empty file is refused. A name
+ * already in the message is no reason, since a name says nothing about a
+ * file's contents.
  */
 export function attachmentFileError(file: File): string | undefined {
-  if (!file.size || file.size > ATTACHMENT_MAX_BYTES) {
-    return t('attachments.refused', { name: file.name, limit: formatBytes(ATTACHMENT_MAX_BYTES) })
+  if (!file.size) {
+    return t('attachments.refused', { name: file.name })
   }
 }
 

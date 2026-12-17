@@ -9,20 +9,22 @@
 //!   backend's own restart disconnected;
 //! - its conversation is gone or archived.
 //!
-//! Otherwise its message wakes the conversation: queued behind a turn that
-//! runs, or, when the schedule steers, sent into it as the composer's Steer
-//! sends a queued message. The run ends with the turn its message started, and
-//! a once schedule is deleted with it, unless it was skipped.
+//! Otherwise its message wakes the schedule's agent (`AgentServer::wake`):
+//! queued behind a turn that runs, or, when the schedule steers, sent into it
+//! as the composer's Steer sends a queued message; an agent that ended goes
+//! on with it. The run records the agent its message reached and ends with
+//! the turn the message started there, read from that agent's session, or
+//! from its transcript once it has ended; a once schedule is deleted with it,
+//! unless it was skipped.
 
-use std::rc::Rc;
-
-use jush_agent_server::AgentServer;
-use jush_agent_store::StoreError;
+use jush_agent_server::Wake;
 use jush_backend_database::schedules::{RunCause, StoredRun, StoredSchedule};
+use jush_backend_database::tree;
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
 use jush_shared_types::{
-    Block, QueuedMessage, ScheduleId, ScheduleMark, ScheduleRunId, SessionPhase, Timestamp, TurnId, UserContentBlock,
+    Block, NodeId, QueuedMessage, ScheduleId, ScheduleMark, ScheduleRunId, SessionPhase, Timestamp, TurnId,
+    UserContentBlock,
 };
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -99,6 +101,7 @@ pub(crate) fn skipped(schedule: &StoredSchedule, cause: RunCause, at: Timestamp,
         note: Some(note),
         line: None,
         turn: None,
+        agent: None,
         notified: false,
     }
 }
@@ -123,12 +126,25 @@ impl Shard {
             Ok(Some(record)) if record.owner == *self.user() && !record.archived() => record,
             _ => return Err(Unrunnable::Gone),
         };
-        let device = self
-            .device_shard()
-            .resolve_target(&record)
+        // The device its agent works on: a subagent's own device when it moved
+        // to one, else the conversation's primary device (including a subagent
+        // that only changed its directory on the primary device).
+        let agent_device = self
+            .agent_placement(schedule)
             .await
             .ok()
-            .and_then(|target| target.device().cloned());
+            .flatten()
+            .and_then(|placement| placement.device)
+            .and_then(|device| DeviceId::try_from(device).ok());
+        let device = match agent_device {
+            Some(device) => Some(device),
+            None => self
+                .device_shard()
+                .resolve_target(&record)
+                .await
+                .ok()
+                .and_then(|target| target.device().cloned()),
+        };
         if let Some(device) = device
             && let Some(name) = self.offline_device(&device).await
         {
@@ -166,16 +182,17 @@ impl Shard {
         (record.kind == DeviceKind::User && !self.devices().connected(device)).then_some(record.name)
     }
 
-    /// The schedule's run whose message the conversation works for, with when
-    /// it came.
+    /// The schedule's run whose message the conversation's agent `node` works
+    /// for, with when it came: its own, or else the main agent's.
     ///
-    /// The run covers every turn of the conversation's tree from that message
-    /// until the user next writes to the conversation, whatever the run's state.
-    /// None while the user's own message is the latest, or for a conversation no
-    /// tree holds.
-    pub(crate) fn schedule_input(&self, conversation: &ConversationId) -> Option<(ScheduleMark, Timestamp)> {
+    /// A run covers every turn of the agent it woke from that message until
+    /// that agent is written to again, whatever the run's state; the main
+    /// agent's covers the subagents it starts meanwhile. None while no such
+    /// message is the latest, or for a conversation no tree holds.
+    pub(crate) fn schedule_input(&self, conversation: &ConversationId, node: &NodeId) -> Option<(ScheduleMark, Timestamp)> {
         let root = root_of(conversation);
-        self.agent().node(&root, &root)?.session().schedule_input()
+        let input = |node: &NodeId| self.agent().node(&root, node)?.session().schedule_input();
+        input(node).or_else(|| input(&root))
     }
 
     /// Fires a run of `schedule`: records it, skipped when its conversation
@@ -198,6 +215,7 @@ impl Shard {
             note,
             line: None,
             turn: None,
+            agent: None,
             notified: false,
         };
         if let Err(error) = control.insert_schedule_run(run.clone()).await {
@@ -247,8 +265,8 @@ impl Shard {
     }
 
     /// Starts the run's turn: writes a URL's bodies into the conversation's
-    /// scratch directory, and sends the message, which waits in the queue
-    /// behind a turn that runs.
+    /// scratch directory, and wakes the schedule's agent with the message,
+    /// which waits in its queue behind a turn that runs.
     async fn carry(&self, schedule: &StoredSchedule, run: &mut StoredRun, fired: Fired) -> Result<(), String> {
         let control = &self.services().control;
         let conversation = schedule.conversation.clone();
@@ -256,6 +274,9 @@ impl Shard {
         run.turn = Some(turn.clone());
         control.update_schedule_run(run.clone()).await.map_err(|error| error.to_string())?;
         self.mark(Part::Conversation(conversation.clone()));
+        self.restore_tree(&conversation).await?;
+        let root = root_of(&conversation);
+        let agent = schedule.agent.clone().unwrap_or_else(|| root.clone());
         let prompt = message::prompt_of(schedule, fired.task.as_deref());
         let text = match fired.payload {
             Payload::None => message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::None),
@@ -267,37 +288,38 @@ impl Shard {
                 &message::Extra::Change { before, now },
             ),
             Payload::Calls(calls) => {
-                let written = self.write_bodies(&conversation, &run.id, &calls).await?;
+                let recipient = self.agent().wake_recipient(&root, &agent).await?;
+                let written = self.write_bodies(&conversation, &recipient, &run.id, &calls).await?;
                 message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Calls { calls, written })
             }
             Payload::Done(finished) => {
                 message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Done(finished))
             }
         };
-        self.restore_tree(&conversation).await?;
-        let tree = self
-            .agent()
-            .tree(&root_of(&conversation))
-            .ok_or("the conversation's tree closed before the message")?;
-        let session = tree.root().session();
-        session
-            .send_message(QueuedMessage {
-                comments: Vec::new(),
-                id: turn.clone(),
-                content: vec![UserContentBlock::Text { text }],
-                schedule: Some(ScheduleMark {
-                    schedule_id: schedule.id.clone(),
-                    run_id: run.id.clone(),
-                    name: schedule.name.clone(),
-                    at: fired.at,
-                }),
-            })
-            .map_err(|error| error.to_string())?;
-        // A message that waits behind a running turn reaches it, as the
-        // composer's Steer does; one that started a turn at once waits for
-        // nothing, and the call changes nothing.
-        if schedule.if_busy == IfBusy::Steer {
-            session.send_queued_message(&turn);
+        let message = QueuedMessage {
+            comments: Vec::new(),
+            id: turn.clone(),
+            content: vec![UserContentBlock::Text { text }],
+            schedule: Some(ScheduleMark {
+                schedule_id: schedule.id.clone(),
+                run_id: run.id.clone(),
+                name: schedule.name.clone(),
+                at: fired.at,
+            }),
+        };
+        let wake = Wake::Queued {
+            message,
+            steer: schedule.if_busy == IfBusy::Steer,
+        };
+        let took = self.agent().wake(&root, &agent, wake).await?;
+        // Named once the agent holds the message: a settle before reads the
+        // main agent, which does not hold it, and waits, where an ended
+        // subagent the wake was about to reopen would end the run.
+        if took != root {
+            run.agent = Some(took);
+            control.update_schedule_run(run.clone()).await.map_err(|error| error.to_string())?;
+            // Its turn may have ended before the run named it.
+            self.follow_runs(&conversation);
         }
         Ok(())
     }
@@ -375,7 +397,7 @@ impl Shard {
             let Some(turn) = run.turn.clone() else {
                 continue;
             };
-            let end = match turn_end(self.agent(), conversation, &turn).await {
+            let end = match turn_end(self, conversation, run.agent.as_ref(), &turn).await {
                 Ok(Some(end)) => end,
                 Ok(None) => continue,
                 Err(error) => {
@@ -453,20 +475,47 @@ enum TurnEnd {
     Failed { message: String, code: Option<String> },
 }
 
-/// How the turn `turn` of the conversation's root ended, from its blocks
-/// through the next message wherever they are (`AgentSession::turn_blocks`);
-/// none while its message waits or it runs.
-async fn turn_end<H: jush_agent_tools::DeviceResolver>(
-    agent: &Rc<AgentServer<H>>,
+/// How the turn `turn` of the conversation's agent `node`, the main agent for
+/// none, ended, from its blocks through the next message: wherever they are
+/// for a live agent (`AgentSession::turn_blocks`), and in its transcript for
+/// one that has ended, which rests. An agent stopped while the message waited
+/// in its queue never reads it: the run ends with no answer, as a turn the
+/// user stopped before one does. None while its message waits or it runs,
+/// and while the conversation's tree is closed, whose agents' state its
+/// restore settles.
+async fn turn_end(
+    shard: &Shard,
     conversation: &ConversationId,
+    node: Option<&NodeId>,
     turn: &TurnId,
-) -> Result<Option<TurnEnd>, StoreError> {
-    let Some(tree) = agent.tree(&root_of(conversation)) else {
+) -> Result<Option<TurnEnd>, String> {
+    let root = root_of(conversation);
+    let Some(open) = shard.agent().tree(&root) else {
         return Ok(None);
     };
-    let session = tree.root().session();
-    let resting = session.phase() == SessionPhase::Idle;
-    Ok(session.turn_blocks(turn).await?.and_then(|blocks| turn_end_in(&blocks, resting)))
+    let node = node.cloned().unwrap_or(root);
+    if let Some(live) = open.node(&node) {
+        let session = live.session();
+        let resting = session.phase() == SessionPhase::Idle;
+        let blocks = session.turn_blocks(turn).await.map_err(|error| error.to_string())?;
+        return Ok(blocks.and_then(|blocks| turn_end_in(&blocks, resting)));
+    }
+    let turn = turn.clone();
+    let blocks = shard
+        .services()
+        .conversations
+        .read(conversation, move |connection| {
+            // One its tree is still bringing back has not ended.
+            let ended = tree::node_record(connection, &node)?.is_some_and(|record| record.closed.is_some());
+            if !ended {
+                return Ok(None);
+            }
+            Ok(Some(tree::turn_blocks(connection, &node, &turn)?.unwrap_or_default()))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .flatten();
+    Ok(blocks.and_then(|blocks| turn_end_in(&blocks, true)))
 }
 
 /// How a turn ended from `blocks`, the blocks after its message; none while
