@@ -18,7 +18,11 @@ export function drawnTop(element: Element): number {
  * now puts it; null when it did not move.
  */
 export function glideFrom(element: Element, from: number, options: KeyframeAnimationOptions): Animation | null {
-  const offset = from - element.getBoundingClientRect().top
+  return glideBy(element, from - drawnTop(element), options)
+}
+
+/** A glide whose offset the caller measured along with the rest of a list. */
+export function glideBy(element: Element, offset: number, options: KeyframeAnimationOptions): Animation | null {
   if (Math.abs(offset) < 0.5) {
     return null
   }

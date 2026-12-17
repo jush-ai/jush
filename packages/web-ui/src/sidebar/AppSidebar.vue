@@ -13,6 +13,10 @@ import Tooltip from '@jush-ai/web-ui/ui/Tooltip.vue'
 import RegionStatus from '@jush-ai/web-ui/ui/RegionStatus.vue'
 import ScrollArea from '@jush-ai/web-ui/ui/ScrollArea.vue'
 import Fold from '@jush-ai/web-ui/ui/Fold.vue'
+import ListTransition from '@jush-ai/web-ui/ui/ListTransition'
+import { drawnTop, glideBy } from '@jush-ai/web-ui/ui/glide'
+import { drawnScale } from '@jush-ai/web-ui/ui/reveal'
+import { prefersReducedMotion } from '@jush-ai/web-ui/ui/stream-reveal'
 import { focusedByKeyboard } from '@jush-ai/web-ui/ui/active-row'
 import { focusByPage } from '@jush-ai/web-ui/ui/focus-by-page'
 import { FOLD_MS } from '@jush-ai/web-ui/ui/fold'
@@ -314,6 +318,57 @@ const displayEntries = keptComputed(() => [
   ),
 ])
 
+// Growing and shrinking rows carry their neighbors with them. Only a change
+// in the order of the rows that stay needs a glide of its own. Read all their
+// places before moving any: alternating measurements and transforms made a
+// long reorder lay out the whole list once per row.
+const ENTRY_MOTION = { duration: 180, easing: 'ease' }
+const glides = new WeakMap<Element, Animation>()
+watch([displayEntries, () => props.workspaceId], async ([next, workspace], [previous, before], onCleanup) => {
+  const list = listRef.value
+  if (!list || workspace !== before || prefersReducedMotion())
+    return
+  const oldIds = new Set(previous.map(entry => entry.id))
+  const newIds = new Set(next.map(entry => entry.id))
+  const oldOrder = previous.filter(entry => newIds.has(entry.id))
+  const newOrder = next.filter(entry => oldIds.has(entry.id))
+  const changed = (entry: { id: string }, index: number) => entry.id !== oldOrder[index]!.id
+  const first = newOrder.findIndex(changed)
+  if (first < 0)
+    return
+
+  // Include the middle of a reorder: even a row at the same index can
+  // cross one that's leaving. A sticky group heading never changes places.
+  const range = newOrder.slice(first, newOrder.findLastIndex(changed) + 1)
+  const moving = new Set(range.filter(entry => entry.kind !== 'heading').map(entry => entry.id))
+  const rows = [...list.querySelectorAll<HTMLElement>('[data-sidebar-id]')]
+    .filter(row => moving.has(row.dataset.sidebarId!))
+  // Measure from the list, not the viewport: a scroll isn't a move.
+  const top = drawnTop(list)
+  const tops = rows.map(row => drawnTop(row) - top)
+  for (const row of rows)
+    glides.get(row)?.cancel()
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  await nextTick()
+  if (cancelled || list !== listRef.value)
+    return
+  const scale = drawnScale(list) || 1
+  const origin = drawnTop(list)
+  const offsets = rows.map((row, i) => row.isConnected ? (tops[i]! + origin - drawnTop(row)) / scale : 0)
+  rows.forEach((row, i) => {
+    const glide = glideBy(row, offsets[i]!, ENTRY_MOTION)
+    if (!glide)
+      return
+    glides.set(row, glide)
+    const clear = () => {
+      if (glides.get(row) === glide)
+        glides.delete(row)
+    }
+    glide.finished.then(clear, clear)
+  })
+})
+
 /** The first project header shown, which sits right under the Projects label without a gap. */
 const firstShownProject = computed(() => lines.value.find((line) => line.kind === 'project' && !line.hidden)?.id)
 
@@ -342,6 +397,13 @@ function groupMenu(group: SidebarGroup): ContextMenuDeclaration {
   }
 }
 
+// A row can move even if it has no glide: Show More, for example, travels
+// a whole day as the rows above it open. Wait for those heights too.
+function waitForLanding(row: HTMLElement) {
+  const motions = new Set([...resizing.values(), ...row.getAnimations()])
+  return Promise.allSettled(Array.from(motions, motion => motion.finished))
+}
+
 // Folding is transient; reveal the source again after layout has settled on drop or cancellation.
 watch(drag.source, async (source, previous, onCleanup) => {
   const project = source ?? previous
@@ -366,7 +428,7 @@ watch(drag.source, async (source, previous, onCleanup) => {
     return
 
   // Cancelled transitions still leave a measurable row; only the watcher cancellation stops scrolling.
-  await Promise.allSettled(row.getAnimations().map(animation => animation.finished))
+  await waitForLanding(row)
   if (cancelled || !row.isConnected)
     return
 
@@ -447,9 +509,7 @@ const SCROLL_IN_LIST: ScrollIntoViewOptions & { container: 'nearest' } = {
  * scroll padding) and, for a project's row, its project header (the row's scroll
  * margin).
  *
- * It scrolls once the update and the entry's glide are done: the
- * TransitionGroup compares each row's place before and after an update, and a
- * scroll in between would read as every row moving.
+ * It scrolls once the update and the entry's glide are done.
  */
 watch(
   () => [list.focusedId.value, list.keyboardNav.value, entries.value] as const,
@@ -466,7 +526,7 @@ watch(
       return
     // A reordered entry glides from its old place first; it scrolls into view where it lands.
     // A cancelled glide still lands, and the next key's scroll supersedes this one.
-    await Promise.allSettled(entry.getAnimations().map((animation) => animation.finished))
+    await waitForLanding(entry)
     if (cancelled || !entry.isConnected)
       return
     entry.scrollIntoView(SCROLL_IN_LIST)
@@ -621,34 +681,67 @@ function onListKeydown(event: KeyboardEvent): void {
   list.onKeydown(event)
 }
 
-/* Rows grow and shrink in flow. A leaving row keeps its place and folds its height to
-   nothing while it fades, so the list's height, the scroll position and the rows below all
-   follow it smoothly; a row taken out of flow would vanish in one step at the end, and the
-   scroll position with it. The gap and a project's top margin fold with the row. */
-function beforeEnterEntry(el: Element): void {
-  const row = el as HTMLElement
-  row.style.height = '0'
-  row.style.overflow = 'hidden'
+// Fold in flow, including the gap and a project's top margin. A grid track
+// grows to the row's own height without a layout read per entry.
+const CLOSED = { gridTemplateRows: '0fr', marginTop: '0px', marginBottom: '-1px', opacity: 0 }
+const OPEN = { gridTemplateRows: '1fr' }
+const resizing = new Map<string, Animation>()
+const pending = new Set<Animation>()
+function endResizes(): void {
+  for (const motion of resizing.values())
+    motion.cancel()
+  resizing.clear()
+  pending.clear()
 }
-function enterEntry(el: Element): void {
-  const row = el as HTMLElement
-  row.style.height = `${row.scrollHeight}px`
+
+function resizeEntry(row: HTMLElement, enter: boolean, done: () => void): void {
+  const id = row.dataset.sidebarId!
+  const current = resizing.get(id)
+  // Reversing at time zero would start at the far end. Nothing moved yet.
+  if (prefersReducedMotion() || (current?.currentTime === 0 && current.playbackRate > 0)) {
+    if (current) {
+      pending.delete(current)
+      current.cancel()
+      resizing.delete(id)
+    }
+    done()
+    return
+  }
+  if (!enter)
+    row.style.pointerEvents = 'none'
+  // A second click turns each row around where it stands. When a leaving
+  // key returns, Vue has already replaced its element with a new one.
+  if (current && current.effect instanceof KeyframeEffect) {
+    current.effect.target = row
+    current.reverse()
+    current.finished.then(done, done)
+    return
+  }
+  const motion = row.animate(enter ? [CLOSED, OPEN] : [OPEN, CLOSED], ENTRY_MOTION)
+  resizing.set(id, motion)
+  // Mounting a whole day can outlast the motion. Start the batch on the
+  // first frame the browser can draw, not on the click that added it.
+  motion.pause()
+  if (!pending.size) {
+    requestAnimationFrame(() => {
+      for (const animation of pending)
+        animation.play()
+      pending.clear()
+    })
+  }
+  pending.add(motion)
+  const finish = () => {
+    if (resizing.get(id) === motion)
+      resizing.delete(id)
+    done()
+  }
+  motion.finished.then(finish, finish)
 }
-function afterEnterEntry(el: Element): void {
-  const row = el as HTMLElement
-  row.style.height = ''
-  row.style.overflow = ''
+function enterEntry(el: Element, done: () => void): void {
+  resizeEntry(el as HTMLElement, true, done)
 }
-function beforeLeaveEntry(el: Element): void {
-  const row = el as HTMLElement
-  row.style.height = `${row.offsetHeight}px`
-  row.style.overflow = 'hidden'
-}
-function leaveEntry(el: Element): void {
-  const row = el as HTMLElement
-  row.style.height = '0'
-  row.style.marginTop = '0'
-  row.style.marginBottom = '-1px'
+function leaveEntry(el: Element, done: () => void): void {
+  resizeEntry(el as HTMLElement, false, done)
 }
 
 // Delete asks first. The dialog keeps its targets while it closes, so its leave shows what it asked.
@@ -885,26 +978,23 @@ function selectProjectConversations(project: SidebarProject): void {
              Another workspace is another list, which replaces this one at once, as a switch of
              folder in Finder does: rows of one workspace never leave for or enter from another's.
              The group's slot tracks its own entries. Moving focus on the listbox must not
-             update the group as well: it measures every row twice to find moves. -->
-        <TransitionGroup
+             update the group as well. -->
+        <ListTransition
           v-else
           :key="workspaceId ?? ''"
           v-memo="[workspaceId]"
-          name="sidebar-items"
+          :css="false"
           tag="div"
           class="relative flex flex-col gap-px"
           :style="{ '--fold-ms': `${FOLD_MS}ms` }"
-          @before-enter="beforeEnterEntry"
           @enter="enterEntry"
-          @after-enter="afterEnterEntry"
-          @enter-cancelled="afterEnterEntry"
-          @before-leave="beforeLeaveEntry"
           @leave="leaveEntry"
+          @vue:before-unmount="endResizes"
         >
           <div
             v-for="entry in displayEntries"
             :key="entry.id"
-            class="sidebar-entry relative"
+            class="sidebar-entry relative grid grid-cols-1"
             :class="[
               // A line its folded group hides gives back the 1px gap above it, so the label stands alone.
               entry.hidden ? '-mt-px' : entry.kind === 'project' && entry.id !== firstShownProject ? 'mt-3' : '',
@@ -961,7 +1051,7 @@ function selectProjectConversations(project: SidebarProject): void {
             </SidebarGroupLabel>
             <!-- A line a folded group hides stays listed and folds by height, so the label's
                  group closes smoothly and the open conversation's row glides up under it. -->
-            <Fold v-else :open="!entry.hidden">
+            <Fold v-else class="min-h-0 overflow-clip" :open="!entry.hidden">
               <SidebarProjectHeader
                 v-if="entry.kind === 'project'"
                 :id="rowId(entry.id)"
@@ -1001,7 +1091,7 @@ function selectProjectConversations(project: SidebarProject): void {
               />
             </Fold>
           </div>
-        </TransitionGroup>
+        </ListTransition>
       </div>
     </ScrollArea>
     <Teleport to="body">
@@ -1096,22 +1186,9 @@ function selectProjectConversations(project: SidebarProject): void {
 </template>
 
 <style scoped>
-/* A line its folded group hides gives back its margin as its height folds. The list's own
-   transitions below come later, so they win while an entry enters, leaves or moves. */
+/* A line its folded group hides gives back its margin as its height folds. */
 .sidebar-entry {
   transition: margin-top var(--fold-ms) ease;
-}
-.sidebar-items-move,
-.sidebar-items-enter-active,
-.sidebar-items-leave-active {
-  transition: transform 180ms ease, opacity 180ms ease, height 180ms ease, margin 180ms ease;
-}
-.sidebar-items-enter-from,
-.sidebar-items-leave-to {
-  opacity: 0;
-}
-.sidebar-items-leave-active {
-  pointer-events: none;
 }
 .drop-before::before,
 .drop-after::after {
@@ -1133,10 +1210,7 @@ function selectProjectConversations(project: SidebarProject): void {
   bottom: -1px;
 }
 @media (prefers-reduced-motion: reduce) {
-  .sidebar-entry,
-  .sidebar-items-move,
-  .sidebar-items-enter-active,
-  .sidebar-items-leave-active {
+  .sidebar-entry {
     transition: none;
   }
 }
