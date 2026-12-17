@@ -209,26 +209,41 @@ const recentLists = computed(() => {
 const shownCounts = computed(() => new Map(
   [...recentLists.value].map(([list, items]) => [list, recentShown(items, daysOf(list))] as const),
 ))
-/** What each list's Show More says: how many its click adds, and the dot of the news it hides. */
+// Only opening a row beyond a day's cut affects Show More. Don't scan
+// hidden rows for news again when switching between two visible rows.
+const beyondCut = computed(() => {
+  const ids = new Set<string>()
+  for (const [list, items] of recentLists.value) {
+    for (let i = shownCounts.value.get(list) ?? items.length; i < items.length; i++)
+      ids.add(items[i]!.id)
+  }
+  return ids
+})
+const openBeyondCut = computed(() => props.activeId && beyondCut.value.has(props.activeId) ? props.activeId : null)
+/** The first day that adds rows, and the dot of the news Show More hides. */
 const moreRows = computed(() => new Map([...recentLists.value].map(([list, items]) => {
   const shown = shownCounts.value.get(list) ?? items.length
-  const next = items.slice(shown, recentShown(items, daysOf(list) + 1))
   const hidden = items.slice(shown)
+  const open = openBeyondCut.value
+  // A day with only the open row is already on screen.
+  const added = (days: number) => hidden.slice(0, recentShown(hidden, days)).filter((row) => row.id !== open)
+  const day = added(1)
+  const skip = day.length === 0 && hidden.length > 1
+  const next = skip ? added(2) : day
   return [list, {
-    count: next.filter((conversation) => conversation.id !== props.activeId).length,
-    dot: groupDot(hidden, props.activeId),
+    days: daysOf(list) + (skip ? 2 : 1),
+    first: next[0]?.id,
+    count: next.length,
+    dot: groupDot(hidden, open),
   }] as const
 })))
 
-/** Show More: the list's next day, the keyboard's cursor on its first row. */
 function showMore(key: string | null): void {
-  const items = recentLists.value.get(key)
-  if (!items)
+  const more = moreRows.value.get(key)
+  if (!more?.first)
     return
-  const first = items[shownCounts.value.get(key) ?? items.length]
-  shownDays.value = new Map(shownDays.value).set(key, daysOf(key) + 1)
-  if (first)
-    list.focusedId.value = first.id
+  shownDays.value = new Map(shownDays.value).set(key, more.days)
+  list.focusedId.value = more.first
 }
 
 const byId = keptComputed(
@@ -246,12 +261,7 @@ const keptOpen = computed(() => {
   const folded = row.projectId === null
     ? foldedGroups.value.includes('conversations')
     : foldedGroups.value.includes('projects') || foldedSet.value.has(row.projectId)
-  if (folded)
-    return row.id
-  const items = recentLists.value.get(row.projectId)
-  const shown = shownCounts.value.get(row.projectId)
-  return items && shown !== undefined && shown < items.length && items.findIndex((item) => item.id === row.id) >= shown
-    ? row.id : null
+  return folded ? row.id : openBeyondCut.value
 })
 const lines = computed(() => listLines(
   plain.value,
@@ -268,7 +278,7 @@ const projectById = computed(() => new Map(props.projects.map((project) => [proj
 const foldedProjectDots = computed(() => new Map(groups.value.flatMap((group) => {
   if (!isFolded(group.project.id))
     return []
-  const found = groupDot(group.items, props.activeId)
+  const found = groupDot(group.items, keptOpen.value)
   return found ? [[group.project.id, found] as const] : []
 })))
 /** The projects whose row names its device, since a project of the same name runs on another. */
@@ -285,7 +295,7 @@ const groupLabels = computed(() => {
       group,
       text,
       folded,
-      dot: folded ? groupDot(conversations, props.activeId) : null,
+      dot: folded ? groupDot(conversations, keptOpen.value) : null,
     }
   }
   return {
