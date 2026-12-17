@@ -307,14 +307,14 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
       }
       switch (input.kind) {
         case 'wheel':
+        case 'key':
           begin(frame.t)
           scrollUntil = frame.t + SCROLL_MS
-          way = (input.dy ?? 0) > 0 ? 1 : (input.dy ?? 0) < 0 ? -1 : way
-          break
-        case 'key':
-          begin(input.t)
-          scrollUntil = input.t + SCROLL_MS
-          way = input.key === 'ArrowDown' || input.key === 'PageDown' || input.key === 'End' || input.key === 'Space' ? 1 : -1
+          if (input.kind === 'wheel') {
+            way = (input.dy ?? 0) > 0 ? 1 : (input.dy ?? 0) < 0 ? -1 : way
+          } else {
+            way = input.key === 'ArrowDown' || input.key === 'PageDown' || input.key === 'End' || input.key === 'Space' ? 1 : -1
+          }
           break
         case 'touchstart':
           begin(input.t)
@@ -414,7 +414,13 @@ export function judge(recording: Recording, spec: Spec = SPEC): Violation[] {
     if (mode !== 'follow') {
       home = null
     } else if (home === null || end < 1 || (!busy && before && Math.abs(frame.st - before.st) >= 0.5)) {
-      home = frame.st
+      // A bounce can carry the view past the end.
+      home = Math.min(frame.st, frame.sh - frame.ch)
+    } else if (busy && way < 0 && up < spec.atEnd && before && frame.st > before.st) {
+      // The list can still glide down after an upward input arrives, before
+      // the browser scrolls up. A step back toward the starting point must
+      // not erase part of the reader's scroll.
+      home = Math.max(home, frame.st)
     }
     if (busy && scroll.from) {
       up = Math.max(up, (home ?? scroll.from.st) - frame.st)
