@@ -165,6 +165,8 @@ export interface BlockVirtualizerOptions<Block extends VirtualizedBlock> {
    * than built anew and laid out at a guess for a frame.
    */
   keyOf?: (block: Block) => string
+  /** The scroller moved, before the list measures its rows, including a move the list made in this frame. */
+  onScrollTop?: (top: number) => void
   /**
    * Whether what the list shows still catches up with its source, as a
    * conversation opened from its copy on disk does until its session has
@@ -202,6 +204,13 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
    * event that stands elsewhere is the reader's.
    */
   let scrolledTo = Number.NaN
+  // A move the list makes during layout or a glide sends its scroll event
+  // only next frame. The rows must already stand at the new position now.
+  function scrolledByList(el: HTMLElement | undefined): void {
+    scrolledTo = el?.scrollTop ?? Number.NaN
+    if (el)
+      options.onScrollTop?.(scrolledTo)
+  }
   /**
    * How far the list's end lies below the view, as of the last scroll or
    * growth.
@@ -307,7 +316,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     if (!el || from === null || by === 0)
       return
     el.scrollTop = from + by
-    scrolledTo = el.scrollTop
+    scrolledByList(el)
     // The scroller takes the view no further than its end, and a list
     // shorter than the view nowhere: the rows the view was to follow stood
     // still only by what it did scroll, and the virtualizer's place for the
@@ -348,7 +357,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     return nextTick(() => {
       settlingTop = null
       el.scrollTop = target
-      scrolledTo = el.scrollTop
+      scrolledByList(el)
       // The rows stand where the reader saw them: no row moved.
       if (seen)
         seen = { ...seen, scrollTop: seen.scrollTop + by }
@@ -403,7 +412,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         if (settled) {
           void settled.then(() => {
             elementScroll(offset, options, instance)
-            scrolledTo = scrollContainer.value?.scrollTop ?? Number.NaN
+            scrolledByList(scrollContainer.value)
           })
           return
         }
@@ -412,7 +421,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         // read before the scroll moves them.
         seeRows()
         elementScroll(offset, options, instance)
-        scrolledTo = scrollContainer.value?.scrollTop ?? Number.NaN
+        scrolledByList(scrollContainer.value)
       },
       estimateSize,
       // A row is measured only in the document (`measureElement` below), as
@@ -704,7 +713,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     // it does when rows are added above the view.
     virtualizer.value.scrollOffset = viewTop(el) + moved
     el.scrollTop += moved
-    scrolledTo = el.scrollTop
+    scrolledByList(el)
     scrollOffset.value = viewTop(el)
     logList('debug', 'list.anchor_corrected', { reason: 'reader_control', delta_px: Math.round(moved) })
   }
@@ -716,7 +725,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     pendingFrom = null
     keptRows = []
     el.scrollTop = top
-    scrolledTo = el.scrollTop
+    scrolledByList(el)
     scrollOffset.value = viewTop(el)
     virtualizer.value.scrollOffset = scrollOffset.value
     endDistance.value = distanceFromBottom(el)
@@ -1141,7 +1150,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
     const step = Math.min(left, Math.max(1, Math.round(left * (1 - Math.exp(-(now - glideAt) / GLIDE_MS)))))
     glideAt = now
     el.scrollTop += step
-    scrolledTo = el.scrollTop
+    scrolledByList(el)
     if (seen)
       seen = scrolledRows(seen, el.scrollTop)
     glideFrame = requestAnimationFrame(glide)
@@ -1209,6 +1218,10 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
   }, { flush: 'pre' })
   watch(layout, ([size, , keys], [previousSize, , previousKeys]) => {
     const el = scrollContainer.value
+    // A fold can clamp the scroller without the list scrolling it. Use the
+    // new position before measuring a move or saving the reader's place.
+    if (el && size < previousSize)
+      options.onScrollTop?.(el.scrollTop)
     if (reflowing && el) {
       scrollPending()
       stopRowMoves(el)
@@ -1616,6 +1629,7 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
   function onScroll() {
     const el = scrollContainer.value
     if (el) {
+      options.onScrollTop?.(el.scrollTop)
       scrollOffset.value = viewTop(el)
       // Before the list has scrolled itself, every scroll is the reader's.
       const readers = !(Math.abs(el.scrollTop - scrolledTo) < 1)
