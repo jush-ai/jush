@@ -6,6 +6,7 @@
 // A scene waits for what the list shows, such as its growth by so many
 // pixels, never for time to pass, so the reader acts at the same point of
 // the transcript however fast the machine is.
+import type { Locator } from 'playwright'
 import { PAGE_BLOCKS } from '@jush-ai/protocol'
 import type { Lab, Scene, Watch } from '../jush/transcript'
 import type { Answer } from '../model'
@@ -37,6 +38,18 @@ function work(lab: Lab, steps: number, parts: number, ms: number): Answer[] {
 export async function wheel(lab: Lab, dy: number): Promise<void> {
   await lab.point()
   await lab.page.mouse.wheel(0, dy)
+}
+
+/** Playwright can scroll even a visible control to the center on a retry. Only the reader scrolls the transcript. */
+function clickInPlace(control: Locator): Promise<void> {
+  return control.click({ scroll: 'none' })
+}
+
+const COMMAND_BUTTON = '[data-transcript] [data-row-key] button[aria-expanded]'
+
+/** In a scene with one command, its button is the last one that opens or folds a row. */
+export function toggleCommand(lab: Lab): Promise<void> {
+  return clickInPlace(lab.page.locator(COMMAND_BUTTON).last())
 }
 
 /** Separate rows to page through: a single long answer never crosses a page boundary. */
@@ -292,14 +305,20 @@ export const SCENES: Scene[] = [
       const seen = await lab.watch()
       await ask(lab, [
         [{ run: 'seq 1 40' }],
-        [{ say: lab.text.prose(18), ms: 8000 }],
+        // Even the whole answer leaves the command in view on a slow machine.
+        [{ say: lab.text.prose(5), ms: 8000 }],
       ])
       await seen.grown(300)
-      // The control that opens the command's row: the last in the list that opens or folds something.
-      const row = lab.page.locator('[data-transcript] [data-row-key] button[aria-expanded]').last()
-      await row.click()
-      await seen.grown(200)
-      await row.click()
+      await toggleCommand(lab)
+      // The row may already have opened by the time the click returns. The
+      // answer growing below it says nothing about how far it opened.
+      await lab.page.waitForFunction((selector) => {
+        const button = [...document.querySelectorAll(selector)].at(-1)
+        const row = button?.closest('[data-row-key]')
+        return button?.getAttribute('aria-expanded') === 'true' && row
+          && row.getBoundingClientRect().height >= button.getBoundingClientRect().height + 200
+      }, COMMAND_BUTTON)
+      await toggleCommand(lab)
       await lab.jush.turn()
       await seen.still()
       return seen.stop()
@@ -382,11 +401,11 @@ export const SCENES: Scene[] = [
       const middle = view.y + view.height / 2
       await wheel(lab, (await fold.boundingBox())!.y - middle)
       await seen.still(300)
-      await fold.click()
+      await clickInPlace(fold)
       await seen.still(300)
       await wheel(lab, (await fold.boundingBox())!.y - middle)
       await seen.still(300)
-      await fold.click()
+      await clickInPlace(fold)
       await seen.still()
       return seen.stop()
     },
