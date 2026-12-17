@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "正在加载对话…",
-    "failed": "无法加载对话。"
+    "failed": "无法加载对话。",
+    "showMore": "再显示 {count} 个"
   },
   "foot": {
     "handOff": "接力到其他设备",

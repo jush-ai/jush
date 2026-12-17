@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "Chats werden geladen …",
-    "failed": "Chats konnten nicht geladen werden."
+    "failed": "Chats konnten nicht geladen werden.",
+    "showMore": "{count} weitere anzeigen"
   },
   "foot": {
     "handOff": "An ein anderes Gerät übergeben",

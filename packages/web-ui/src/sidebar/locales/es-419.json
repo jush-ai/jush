@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "Cargando chats…",
-    "failed": "No se pudieron cargar los chats."
+    "failed": "No se pudieron cargar los chats.",
+    "showMore": "Mostrar {count} más"
   },
   "foot": {
     "handOff": "Pasar a otro dispositivo",

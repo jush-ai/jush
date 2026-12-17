@@ -2,8 +2,9 @@ import type { SidebarSorts } from './group-conversations'
 import type { SidebarConversation, SidebarProject, SidebarReorder } from './types'
 
 /**
- * The rows `source` moves among, in the user's order: none where its group's
- * sort places it, which a drag or a key then leaves where it is.
+ * The rows `source` moves among, in the user's order: none for a conversation
+ * its group's sort places, which a drag or a key then leaves where it is.
+ * Projects keep the user's order under every sort.
  */
 export function reorderPeers(
   source: Pick<SidebarReorder, 'kind' | 'id'>,
@@ -12,7 +13,7 @@ export function reorderPeers(
   sorts: SidebarSorts,
 ): string[] {
   if (source.kind === 'project')
-    return (sorts.projects ?? 'manual') === 'manual' ? projects.map((project) => project.id) : []
+    return projects.map((project) => project.id)
   const item = conversations.find((conversation) => conversation.id === source.id)
   if (!item)
     return []

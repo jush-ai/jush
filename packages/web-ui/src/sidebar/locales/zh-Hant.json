@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "正在載入對話…",
-    "failed": "無法載入對話。"
+    "failed": "無法載入對話。",
+    "showMore": "再顯示 {count} 個"
   },
   "foot": {
     "handOff": "接力到其他裝置",

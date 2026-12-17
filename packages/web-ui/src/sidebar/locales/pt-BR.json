@@ -12,7 +12,8 @@
   },
   "list": {
     "loading": "Carregando conversas…",
-    "failed": "Não foi possível carregar as conversas."
+    "failed": "Não foi possível carregar as conversas.",
+    "showMore": "Mostrar mais {count}"
   },
   "foot": {
     "handOff": "Passar para outro dispositivo",

@@ -16,6 +16,8 @@ export interface SidebarListActions {
   fold: (projectId: string, folded: boolean) => void
   rename: (id: string) => void
   togglePin: (ids: string[]) => void
+  /** Show More at the end of the list of `projectId`, or of the plain conversations. */
+  showMore: (projectId: string | null) => void
 }
 
 /**
@@ -31,7 +33,7 @@ export interface SidebarListActions {
  *
  * - The arrows move the focus and the selection with it. Shift+arrows extend.
  * - Space toggles.
- * - Enter opens (or folds a project).
+ * - Enter opens (or folds a project, or shows more of a list).
  * - ←/→ fold and unfold.
  * - ⌘A (Ctrl+A on a PC) selects all; ⌘↑ and ⌘↓ go to the ends.
  * - Esc collapses the selection to the open conversation.
@@ -179,7 +181,7 @@ export function useSidebarList(
             actions.fold(focused.id, true)
             return true
           }
-          if (focused?.kind === 'conversation' && focused.projectId) {
+          if (focused?.projectId) {
             actions.fold(focused.projectId, true)
             focusedId.value = focused.projectId
             return true
@@ -190,6 +192,8 @@ export function useSidebarList(
             actions.toggleFold(focused.id)
           else if (focused?.kind === 'conversation')
             actions.open(focused.id)
+          else if (focused?.kind === 'more')
+            actions.showMore(focused.projectId)
           return focused !== undefined
         case ' ':
           if (focused?.kind === 'conversation')
