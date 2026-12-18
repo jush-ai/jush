@@ -309,8 +309,7 @@
   "notices": {
     "deviceOffline": "{name} 已离线。",
     "moveDevice": "移到其他设备…",
-    "deviceOfflineLastSeen": "{name} 已离线，上次在线 {time}。",
-    "pluginsChanged": "插件已更改"
+    "deviceOfflineLastSeen": "{name} 已离线，上次在线 {time}。"
   },
   "composer": {
     "placeholder": "询问任何问题…",

@@ -31,12 +31,13 @@
 //!
 //! When a change reaches a conversation:
 //!
-//! - The command set may change while the server runs: a tree takes it when it
-//!   opens, records its revision and keeps it until it closes, so a change
-//!   reaches a conversation when its tree opens again.
-//! - The profiles and the Subagents switch are asked at each spawn instead, so
-//!   a change reaches the next spawn.
-//! - A node's system prompt is rendered once, when the node is assembled.
+//! - Plugin and subagent switches update every live tree's command set in
+//!   place, and reach the model on its next request through appended
+//!   `capabilities` / `node_capabilities` context blocks.
+//! - The profiles and the Subagents switch are asked at each spawn and before
+//!   each request.
+//! - A node's system prompt holds only the immutable core and is rendered once,
+//!   when the node is assembled.
 //!
 //! Everything here runs on the user's shard, a single-threaded runtime: nothing
 //! is `Send`, and shared state sits in `Rc` and `RefCell` behind synchronous
@@ -77,5 +78,5 @@ pub use server::{
     Outgoing, SideCard, side_instruction, Follows,
     ProviderResolver, ResolveError, ResolvedFiles, RestoreError, ServerConfig,
     ServerDeps, Tree,
-    TreeStores, Wake, Working,
+    TreeStores, Wake,
 };

@@ -273,6 +273,7 @@ impl TranscriptLog {
         instructions: Vec<InstructionEntry>,
         cwd: Option<String>,
         before_opening: bool,
+        capabilities: Option<Vec<jush_shared_types::CapabilityRecord>>,
     ) -> BlockId {
         let (id, created_at) = self.stamp();
         self.append(Block::Context(ContextBlock {
@@ -287,6 +288,7 @@ impl TranscriptLog {
             cwd,
             entries: Vec::new(),
             before_opening,
+            capabilities,
         }));
         id
     }

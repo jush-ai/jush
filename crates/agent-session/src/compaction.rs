@@ -761,6 +761,7 @@ async fn pass(
                                 text,
                                 instructions: Vec::new(),
                                 cwd: None,
+                                capabilities: None,
                             },
                             false,
                         );

@@ -3,7 +3,7 @@
 //! schema a runner enforces and the type a handler decodes are one
 //! definition (`crates/command-declarations/src/lib.rs`).
 
-use std::{future::Future, marker::PhantomData, rc::Rc};
+use std::{collections::BTreeMap, future::Future, marker::PhantomData, rc::Rc};
 
 use jush_command_declarations::{
     Group, Leaf, LeafKind, LeafOutput, NativeOperation, Node, Schema, StdinRead,
@@ -22,6 +22,7 @@ pub struct GroupBuilder {
     summary: String,
     index_entry: Option<String>,
     details: Option<String>,
+    disabled: BTreeMap<String, String>,
     children: Vec<Declared>,
 }
 
@@ -32,6 +33,7 @@ impl GroupBuilder {
             summary: summary.into(),
             index_entry: None,
             details: None,
+            disabled: BTreeMap::new(),
             children: Vec::new(),
         }
     }
@@ -56,6 +58,13 @@ impl GroupBuilder {
     /// the format of the files its commands read.
     pub fn details(mut self, details: impl Into<String>) -> Self {
         self.details = Some(details.into());
+        self
+    }
+
+    /// Marks subcommand `name` as disabled with `reason`: omitted from
+    /// `--help`, refused directly if invoked.
+    pub fn disabled(mut self, name: impl Into<String>, reason: impl Into<String>) -> Self {
+        self.disabled.insert(name.into(), reason.into());
         self
     }
 
@@ -94,6 +103,7 @@ impl From<GroupBuilder> for Declared {
                 summary: group.summary,
                 index_entry: group.index_entry,
                 details: group.details,
+                disabled: group.disabled,
                 subcommands,
             }),
             handlers,

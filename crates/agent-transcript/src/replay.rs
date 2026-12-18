@@ -29,10 +29,9 @@ use jush_provider_common::{
     UserPart,
 };
 use jush_shared_types::{
-    comments_content, sent_whole,
+    comments_content, is_developer_context, is_shared_prefix_source, sent_whole,
     AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
-    DocumentSource, EXECUTION_SOURCE, INSTRUCTIONS_SOURCE, PERSISTENT_MODE_SOURCE,
-    PermissionOutcome, Sender, SenderConversation,
+    DocumentSource, PermissionOutcome, Sender, SenderConversation,
     FileExtension, MediaSource, Model, ModelMediaKind, ThinkingConfig, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
     ToolCallBlock, ToolResultContentBlock, UserContentBlock, WakeupPlacement,
     attachment_tag, char_offset,
@@ -248,17 +247,17 @@ fn replay_order(blocks: &[Block], start: usize) -> (Vec<usize>, Option<usize>) {
 }
 
 /// The last block of the leading contiguous prefix whose sources are shared
-/// across nodes (`instructions`, `execution`). Root-only sources
-/// (`pinned_documents`), `side_questions`, plugins, and per-directory
-/// `working_directory` follow it so explicit cache breakpoints align between
-/// root, subagents, and worktrees.
+/// across nodes (`capabilities`, `instructions`, `execution`). Node-scoped
+/// capabilities (`node_capabilities`), root-only sources (`pinned_documents`),
+/// `side_questions`, plugins, and per-directory `working_directory` follow it
+/// so explicit cache breakpoints align between root, subagents, and worktrees.
 fn leading_shared_breakpoint(blocks: &[Block], leading: &[usize]) -> Option<usize> {
     let mut last = None;
     for &index in leading {
         let Block::Context(context) = &blocks[index] else {
             break;
         };
-        if context.source == INSTRUCTIONS_SOURCE || context.source == EXECUTION_SOURCE {
+        if is_shared_prefix_source(&context.source) {
             last = Some(index);
         } else {
             break;
@@ -363,7 +362,7 @@ pub fn replay(request: &RequestView) -> Replay {
                 let content = user.lead_content().iter().chain(&user.content).map(|part| request.user_part(part)).collect();
                 items.push(InferenceItem::UserMessage { content });
             }
-            Block::Context(context) if context.source == PERSISTENT_MODE_SOURCE => {
+            Block::Context(context) if is_developer_context(&context.source) => {
                 items.push(InferenceItem::DeveloperContext {
                     text: context.text.clone(),
                 });

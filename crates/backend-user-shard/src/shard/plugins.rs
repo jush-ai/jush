@@ -20,7 +20,6 @@ use jush_web_api_protocol::devices::DeviceKind;
 use jush_backend_device_access::access::DeviceAccessError;
 use jush_backend_device_access::plugin_files::ReadFilesError;
 use jush_backend_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
-use jush_backend_page_sync::Part;
 use jush_backend_device_access::device_commands::reachable;
 use jush_plugin_host::{Lost, MediaCall, ProductPort, ReadOn, VideoJob};
 use jush_backend_providers::vault::seal::Row;
@@ -390,25 +389,14 @@ fn call_failure(error: UserCallError) -> PortFailure {
     }
 }
 
-/// Why a conversation's tree was not reloaded.
-#[derive(Debug, thiserror::Error)]
-pub enum ReloadRefusal {
-    #[error(transparent)]
-    Access(#[from] DeviceAccessError),
-    #[error("The conversation is archived")]
-    Archived,
-    #[error("The conversation's agents are working; reload once they are done")]
-    Working,
-}
-
 impl Shard {
     /// Turns `plugin` on or off for the user (`crates/plugin-host/src/lib.rs`).
     ///
-    /// Every live tree takes the commands of the plugins now on, and its
-    /// summary is marked, since whether a reload would change its system
-    /// prompt may have changed. A plugin turned off has the services of its
-    /// packages stopped on every connected device now, and on the others when
-    /// they connect, as their `hello` names the packages that are off.
+    /// Every live tree takes the commands of the plugins now on in place, and
+    /// its next request appends a `<capability_update>` delta without touching
+    /// the system prompt. A plugin turned off has the services of its packages
+    /// stopped on every connected device now, and on the others when they
+    /// connect, as their `hello` names the packages that are off.
     pub async fn switch_plugin(
         &self,
         plugin: &str,
@@ -427,18 +415,12 @@ impl Shard {
         }
         // Off, it keeps nothing; on, its next context request asks again.
         self.project_files().plugins.forget(|(kept, _)| kept.as_str() == plugin);
-        let marks = self.services().sync.of(self.user());
-        for root in self.agent().live_roots() {
-            marks.mark(Part::Metadata(
-                jush_backend_device_access::conversation_of(&root),
-            ));
-        }
         Ok(())
     }
 
     /// Turns `plugin`'s `feature` on or off for the user: every live tree
-    /// takes the narrowed commands, and its summary is marked, as
-    /// [`Self::switch_plugin`] does.
+    /// takes the narrowed commands in place, and its next request appends a
+    /// `<capability_update>` delta.
     pub async fn switch_plugin_feature(
         &self,
         plugin: &str,
@@ -451,27 +433,7 @@ impl Shard {
         if let Err(error) = self.agent().adopt_toolset().await {
             tracing::error!(event = "plugin_commands.switch_failed", plugin, feature, %error, "the open conversations could not take the plugins' commands");
         }
-        let marks = self.services().sync.of(self.user());
-        for root in self.agent().live_roots() {
-            marks.mark(Part::Metadata(
-                jush_backend_device_access::conversation_of(&root),
-            ));
-        }
         Ok(())
-    }
-
-    /// Closes the conversation's live tree so that it opens again with the
-    /// user's current plugins; a tree that works or an archived
-    /// conversation is refused, and one with no live tree has nothing to do.
-    pub async fn reload_conversation(&self, id: &ConversationId) -> Result<(), ReloadRefusal> {
-        let record = self.device_shard().owned_conversation(id).await?;
-        if record.archived() {
-            return Err(ReloadRefusal::Archived);
-        }
-        self.agent()
-            .reload(&jush_backend_device_access::root_of(&record.id))
-            .await
-            .map_err(|_| ReloadRefusal::Working)
     }
 }
 

@@ -37,7 +37,6 @@ import type { WorkflowChoice, WorkflowList } from './workflow-menu'
 import { composerModel, type ModelSettings, type ModelSettingsChange } from './model-selection'
 import type { ContextLimitChange } from './context-limit'
 import SessionNoticeBar from './SessionNoticeBar.vue'
-import PluginsChangedNotice from './PluginsChangedNotice.vue'
 import DeviceOfflineNotice from './DeviceOfflineNotice.vue'
 import type { OfflineDevice } from './offline-device'
 import { dockCardsKey } from './dock-cards'
@@ -164,11 +163,6 @@ const props = withDefaults(
      * On's online devices.
      */
     offlineDevice?: OfflineDevice | null
-    /**
-     * The conversation runs with commands of plugins since turned on or off:
-     * offers a reload.
-     */
-    pluginsChanged?: boolean
     /** Stops the turn; Stop works until the session took it. */
     onStop?: Action
     /**
@@ -185,8 +179,6 @@ const props = withDefaults(
     onSendSaved?: Action<[id: string, way: SendWay]>
     /** Removes a saved message at once; the caller offers the undo. */
     onDeleteSaved?: Action<[id: string]>
-    /** The reload the composer offered is under way. */
-    reloading?: boolean
     /**
      * Counts the drafts shown from outside, another page's or a restored one.
      * When it changes, the editor shows the draft and its files anew, even when
@@ -265,8 +257,6 @@ const emit = defineEmits<{
    * ends the edit.
    */
   saveEdit: []
-  /** Open the conversation again with the plugins the user has on. */
-  reloadPlugins: []
   /**
    * A device the offline primary device's card chose to move the conversation to.
    */
@@ -760,12 +750,6 @@ function changeDraft(markdown: string, attachments: MessageCapsule[]): void {
           class="mb-2"
           v-bind="offlineDevice"
           @move="emit('moveDevice', $event)"
-        />
-        <PluginsChangedNotice
-          v-if="pluginsChanged"
-          class="mb-2"
-          :reloading="reloading"
-          @reload="emit('reloadPlugins')"
         />
       </Teleport>
       <ComposerShell

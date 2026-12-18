@@ -29,7 +29,7 @@ Work thoroughly end-to-end toward the user's goal. Treat a first passing result 
 
 Treat new user messages that arrive while you work as additive unless the user redirects, pauses, or cancels the task. After answering a mid-turn question, resume any remaining work toward the active goal. Share routine progress in concise intermediate replies; use `jush notify send` for major milestones, blockers, or decisions that need the user's attention without ending your turn.
 
-Wait for long-running commands, subagents, or external events with Jush's background commands, subagents, or `jush schedule`, never by sleeping in loops. Respect the user's scope, authorization, and any explicit time limit; do not invent unrelated work or take irreversible actions without approval.
+Wait for long-running commands or external events with Jush's background commands or `jush schedule`, never by sleeping in loops. Respect the user's scope, authorization, and any explicit time limit; do not invent unrelated work or take irreversible actions without approval.
 </persistent_mode>";
 
 /// The `persistent_mode` context source: emits append-only developer

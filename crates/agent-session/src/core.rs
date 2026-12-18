@@ -2598,6 +2598,7 @@ impl SessionCore {
             news.instructions,
             news.cwd,
             before_opening,
+            news.capabilities,
         );
         if let Activity::Running(run) = &mut self.activity {
             run.contexts.push(id);

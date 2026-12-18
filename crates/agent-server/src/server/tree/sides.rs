@@ -237,7 +237,7 @@ impl<H: DeviceResolver> Tree<H> {
                 model: None,
                 round: 1,
                 started_at: now,
-                can_spawn_subagents: root.record().can_spawn_subagents,
+                can_spawn_subagents: false,
                 web_search: root.record().web_search,
                 closed: None,
                 delivered: false,
@@ -451,9 +451,13 @@ impl<H: DeviceResolver> Tree<H> {
         let deps = &server.deps;
         let activity = self.admission.enter(Purpose::Demand).await;
         let id = origin.record().id.clone();
+        let commands_epoch = server.commands_epoch();
         let inherited = self.root.inherited_commands();
+        let capability = self
+            .subagent_capability(server, NodeRole::Side, false)
+            .await;
         let commands = server
-            .runtime_commands(&inherited, origin.record().can_spawn_subagents)
+            .runtime_commands(&inherited, capability)
             .map_err(|error| error.to_string())?;
         let assembled = node::assemble(NodeSpec {
             origin,
@@ -469,6 +473,7 @@ impl<H: DeviceResolver> Tree<H> {
             context: deps.context.clone(),
             inherited,
             commands,
+            subagent_capability: capability,
             store: self.store.clone(),
             shells: deps.shells.clone(),
             feed: self.live.feed(Some(id.clone())),
@@ -482,6 +487,11 @@ impl<H: DeviceResolver> Tree<H> {
         .await
         .map_err(|error| error.to_string())?;
         let side = self.attach_side(assembled.node);
+        if server.commands_epoch() != commands_epoch
+            && let Err(error) = self.refresh_commands(server).await
+        {
+            self.report(format!("side question {id} could not reconcile commands: {error}"));
+        }
         if let Some(continuation) = assembled.continuation
             && let Err(error) = side.node.continue_from(continuation).await
         {

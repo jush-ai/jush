@@ -43,7 +43,13 @@ impl Instructions {
 /// chose, the worktree's with `worktree`, as the shard holds its workflows,
 /// or that it spawns nothing while it cannot be used, as its spawns fail;
 /// none before the shard holds them.
-async fn workflow_text(shard: &Shard, conversation: &ConversationId, id: &str, worktree: bool) -> Option<WorkflowText> {
+async fn workflow_text(
+    shard: &Shard,
+    conversation: &ConversationId,
+    id: &str,
+    worktree: bool,
+    user_profiles_available: bool,
+) -> Option<WorkflowText> {
     let found = match shard.kept_workflows(conversation, worktree).await {
         Ok(KeptWorkflows::Found(found)) => found,
         Ok(KeptWorkflows::None) => return None,
@@ -60,41 +66,47 @@ async fn workflow_text(shard: &Shard, conversation: &ConversationId, id: &str, w
         return Some(WorkflowText {
             name: id.to_owned(),
             path: path.unwrap_or_default(),
-            text: format!("You can spawn no subagents while this workflow cannot be used: {reason}."),
+            text: format!("This workflow cannot be used: {reason}."),
         });
     }
     let file = file.expect("an available workflow is listed");
     let workflow = file.read.as_ref().ok().expect("an available workflow reads");
-    let mut text = workflow
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(instructions) = workflow
         .instructions
         .as_deref()
         .map(str::trim_end)
         .filter(|instructions| !instructions.trim().is_empty())
-        .map(|instructions| format!("{instructions}\n\n"))
-        .unwrap_or_default();
+    {
+        parts.push(instructions.to_owned());
+    }
     // The user's profiles go by a pointer to the command that lists them, so
     // an edit in Settings changes no conversation's transcript.
     const USERS: &str = "The user's own profiles, which jush agent profiles list shows.";
-    if workflow.profiles.is_empty() && !workflow.user_profiles {
-        text.push_str("You can spawn no subagents.");
-    } else {
-        let only = if workflow.user_profiles { "The" } else { "The only" };
-        text.push_str(&format!("{only} subagents you can spawn, with jush agent spawn --profile <id>:"));
+    let offer_users = workflow.user_profiles && user_profiles_available;
+    if !workflow.profiles.is_empty() || offer_users {
+        let only = if offer_users { "The" } else { "The only" };
+        let mut spawn_list = format!(
+            "{only} subagents you can spawn, with jush agent spawn --profile <id>:"
+        );
         for profile in &workflow.profiles {
-            text.push_str(&format!("\n- {}: {}", profile.id, profile.description));
+            spawn_list.push_str(&format!("\n- {}: {}", profile.id, profile.description));
         }
-        if workflow.user_profiles {
-            text.push_str(&format!("\n- {USERS}"));
+        if offer_users {
+            spawn_list.push_str(&format!("\n- {USERS}"));
         }
+        parts.push(spawn_list);
     }
     if let Some(board) = workflow.board_schema() {
-        text.push_str("\n\n");
-        text.push_str(&board.instructions_text());
+        parts.push(board.instructions_text());
+    }
+    if parts.is_empty() {
+        return None;
     }
     Some(WorkflowText {
         name: workflow.name.clone(),
         path: file.path.clone(),
-        text,
+        text: parts.join("\n\n"),
     })
 }
 
@@ -137,7 +149,19 @@ impl ContextSource for Instructions {
             };
             let workflow = async {
                 match &chosen {
-                    Some((id, worktree)) => workflow_text(&shard, &conversation, id, *worktree).await,
+                    Some((id, worktree)) => {
+                        let user_profiles_available = shard
+                            .services()
+                            .control
+                            .subagent_settings(shard.user().clone())
+                            .await
+                            .map(|settings| {
+                                settings.enabled
+                                    && settings.profiles.iter().any(|profile| profile.enabled)
+                            })
+                            .unwrap_or(false);
+                        workflow_text(&shard, &conversation, id, *worktree, user_profiles_available).await
+                    }
                     None => None,
                 }
             };

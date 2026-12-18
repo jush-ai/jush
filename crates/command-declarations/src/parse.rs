@@ -137,8 +137,18 @@ impl Node {
             };
             match group.subcommands.iter().find(|child| child.name() == token) {
                 Some(child) => node = child,
-                None if help => break,
-                None => return Err(group.refusal(&path.join(" "), &argv[index..])),
+                None => {
+                    if let Some(reason) = group.disabled.get(token) {
+                        let target = format!("{} {token}", path.join(" "));
+                        return Err(UsageError(format!(
+                            "error: '{target}' is disabled: {reason}"
+                        )));
+                    }
+                    if help {
+                        break;
+                    }
+                    return Err(group.refusal(&path.join(" "), &argv[index..]));
+                }
             }
             path.push(node.name().to_owned());
             index += 1;

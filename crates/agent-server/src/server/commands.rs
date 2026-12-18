@@ -5,10 +5,10 @@
 //! - Communication and reads reach any live agent of the tree.
 //! - `cwd` reads or moves the caller's own working directory.
 //!
-//! The model keeps the one `shell` tool. The group is grafted into every node's
-//! command set, the root's included (the product never declares an `agent`
-//! group, the plugin host refuses the name), and no command is stripped by
-//! depth.
+//! The model keeps the one `shell` tool. The group is grafted into a node's
+//! command set according to its active [`SubagentCapability`] (omitted and
+//! recorded as disabled when off; the product never declares an `agent` group
+//! and the plugin host refuses the name), and no command is stripped by depth.
 //!
 //! Design decisions:
 //!
@@ -20,15 +20,15 @@
 //!   quoting or argument limits.
 //! - There is no `--model` option: a child's model comes from its profile or
 //!   its parent.
-//! - `--profile`'s help names no profile: help is part of the system prompt,
-//!   rendered once per tree, and the profiles change with the user's settings.
+//! - `--profile`'s help names no profile: help is cached per capability tier,
+//!   and the profiles change with the user's settings.
 
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
 };
 
-use jush_agent_tools::{DeviceResolver, Toolset};
+use jush_agent_tools::{CapabilityEntry, DeviceResolver, Toolset};
 use jush_device_interface::{
     Call, CommandSet, JUSH_ROOT, GroupBuilder, LeafBuilder, RegisterError, RpcError, RpcPort,
     TypedRpc,
@@ -44,6 +44,7 @@ use super::{
     shell_output::shell_group,
     tree::{ShownAgent, StartInput, Stop, Tree, TreeEntry, list_text},
 };
+use crate::node::NodeRole;
 
 /// The one description of a spawn's brief.
 const SPAWN_PROMPT: &str = "The first message the child receives; it sees nothing else of this conversation.";
@@ -61,9 +62,11 @@ const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the
 /// settings.
 const PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` lists, with when to use each. Required while the conversation runs a project's workflow; otherwise, without it the child inherits your model, prompt, device and commands.";
 
-/// The `--profile` option's description of a send, which names no profile
-/// for the reason [`PROFILE_OPTION`]'s does not.
+/// The `--profile` option's description of a send when `profiles` is enabled.
 const SEND_PROFILE_OPTION: &str = "For one of your children that has ended: the name of a profile `jush agent profiles list` lists, with when to use each, to go on with. Without it the child goes on with the profile it runs on.";
+
+/// The `--profile` option's description of a send when `profiles` is disabled.
+const SEND_PROFILE_OPTION_RESTRICTED: &str = "For one of your children that has ended: a profile name to go on with. Without it the child goes on with the profile it runs on.";
 
 const SHOW_SUMMARY: &str = "Bounded snapshot of any agent in the tree (root excluded): its profile and the model and effort it runs on; for a live one, execution state and recent tool titles with durations; for an archived one, how and when it closed, with the reason if it failed. Idle (s), the seconds since its last event, and Execution for (s) tell motion from stall. Omits what it said, tool outputs, file contents, and older turns: its last line is the history read that prints its latest blocks. Several ids show each in order; --json takes one.";
 
@@ -128,7 +131,105 @@ struct ShowArgs {
 }
 
 /// The group's entry in the model's capability index.
-const AGENT_ENTRY: &str = "Subagents with a fresh context each, run in parallel: spawn, send (going on with an ended one, onto another profile too), abort, list, show; profiles; workflows.";
+const SUBAGENTS_CAPABILITY_ID: &str = "subagents";
+const SUBAGENTS_CAPABILITY_LABEL: &str = "jush agent (subagents)";
+
+const AGENT_FULL_ENTRY: &str = "- jush agent: Subagents with a fresh context each, run in parallel: spawn, send (going on with an ended one, onto another profile too), abort, list, show; profiles; workflows.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:4)`.";
+
+const AGENT_MANAGE_EXISTING_ENTRY: &str = "- jush agent: Spawning new subagents is disabled; manage existing subagents only: send (going on with an ended one), abort, list, show.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:4)`.";
+
+const AGENT_TREE_ONLY_ENTRY: &str = "- jush agent: Agent tree communication (this session may not spawn subagents): send, list, show, cwd.\n  Link a subagent as `[File icons](agent:4)`.";
+
+const AGENT_INSPECT_ONLY_ENTRY: &str = "- jush agent: Read-only inspection of existing subagents for this side question (cannot spawn, send, abort, or change cwd): list, show.\n  Link a subagent as `[File icons](agent:4)`.";
+
+/// What a node may do with the `jush agent` command group: one source of truth
+/// driving both `agent_group` and the `node_capabilities` context block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubagentCapability {
+    /// Root with spawning off and no existing subagents in the conversation:
+    /// omit `jush agent` from commands and context.
+    Off,
+    /// Side question in a conversation with no existing subagents: omit
+    /// `jush agent` from commands and retire any root capability inherited in
+    /// the forked transcript.
+    SideOff,
+    /// Side question in a conversation that holds live or archived subagents:
+    /// read-only `list` and `show` only.
+    InspectOnly,
+    /// Root with spawning off while the conversation already holds live or
+    /// archived subagents: send, abort, list, show only.
+    ManageExisting,
+    /// A subagent that may not spawn children (profile `can_spawn == false`,
+    /// or spawning turned off for the conversation): cwd, send, list, show.
+    TreeOnly,
+    /// Full agent tree access: spawn, cwd, send, abort, list, show, profiles,
+    /// workflows.
+    Full,
+}
+
+impl SubagentCapability {
+    /// Resolves a node's subagent capability from its role, own `can_spawn`
+    /// right, whether the conversation allows spawning now, and whether the
+    /// conversation already has any live or archived subagent.
+    pub(crate) fn for_node(
+        role: NodeRole,
+        node_can_spawn: bool,
+        spawning_allowed: bool,
+        has_subagents: bool,
+    ) -> Self {
+        match role {
+            NodeRole::Root => {
+                if spawning_allowed && node_can_spawn {
+                    Self::Full
+                } else if has_subagents {
+                    Self::ManageExisting
+                } else {
+                    Self::Off
+                }
+            }
+            NodeRole::Child => {
+                if spawning_allowed && node_can_spawn {
+                    Self::Full
+                } else {
+                    Self::TreeOnly
+                }
+            }
+            NodeRole::Side => {
+                if has_subagents {
+                    Self::InspectOnly
+                } else {
+                    Self::SideOff
+                }
+            }
+        }
+    }
+
+    /// Why `jush agent` as a whole is disabled on `jush`, when it is omitted.
+    pub(crate) fn disabled_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Off => Some("subagents are turned off"),
+            Self::SideOff => Some("side questions cannot manage subagents"),
+            Self::InspectOnly | Self::ManageExisting | Self::TreeOnly | Self::Full => None,
+        }
+    }
+
+    /// The capability entry advertised in `node_capabilities`; none when
+    /// `Off` or `SideOff`.
+    pub(crate) fn entry(self) -> Option<CapabilityEntry> {
+        let text = match self {
+            Self::Off | Self::SideOff => return None,
+            Self::InspectOnly => AGENT_INSPECT_ONLY_ENTRY,
+            Self::ManageExisting => AGENT_MANAGE_EXISTING_ENTRY,
+            Self::TreeOnly => AGENT_TREE_ONLY_ENTRY,
+            Self::Full => AGENT_FULL_ENTRY,
+        };
+        Some(CapabilityEntry {
+            id: SUBAGENTS_CAPABILITY_ID.to_owned(),
+            label: SUBAGENTS_CAPABILITY_LABEL.to_owned(),
+            text: text.to_owned(),
+        })
+    }
+}
 
 /// `jush agent spawn --json`.
 #[derive(Serialize, JsonSchema)]
@@ -178,7 +279,7 @@ struct Grafted {
     /// Weak: a node holds its inherited set itself. The allocation stays
     /// while this does, so no other set takes its address.
     inherited: Weak<CommandSet>,
-    can_spawn: bool,
+    subagents: SubagentCapability,
     commands: Weak<CommandSet>,
 }
 
@@ -208,116 +309,205 @@ impl NodeCommandSets {
         composed
     }
 
-    /// The set a node grafted on `inherited` with `can_spawn` holds, if one
+    /// The set a node grafted on `inherited` with `subagents` holds, if one
     /// still does.
-    pub(crate) fn grafted(&self, inherited: &Rc<CommandSet>, can_spawn: bool) -> Option<Rc<CommandSet>> {
+    pub(crate) fn grafted(
+        &self,
+        inherited: &Rc<CommandSet>,
+        subagents: SubagentCapability,
+    ) -> Option<Rc<CommandSet>> {
         let inherited = Rc::downgrade(inherited);
         let mut grafted = self.grafted.borrow_mut();
         grafted.retain(|held| held.commands.strong_count() > 0);
         grafted
             .iter()
-            .find(|held| held.can_spawn == can_spawn && held.inherited.ptr_eq(&inherited))
+            .find(|held| held.subagents == subagents && held.inherited.ptr_eq(&inherited))
             .and_then(|held| held.commands.upgrade())
     }
 
-    pub(crate) fn hold_grafted(&self, inherited: &Rc<CommandSet>, can_spawn: bool, commands: &Rc<CommandSet>) {
+    pub(crate) fn hold_grafted(
+        &self,
+        inherited: &Rc<CommandSet>,
+        subagents: SubagentCapability,
+        commands: &Rc<CommandSet>,
+    ) {
         self.grafted.borrow_mut().push(Grafted {
             inherited: Rc::downgrade(inherited),
-            can_spawn,
+            subagents,
             commands: Rc::downgrade(commands),
         });
     }
 }
 
-/// A node's commands: the product's, with the `jush agent` and `jush shell`
-/// groups grafted under a `jush` group, replacing any `agent` or `shell`
-/// child the product declared, or under a new `jush` root.
+/// A node's commands: the product's, with `jush shell` and (when active)
+/// `jush agent` grafted under a `jush` group, replacing any `agent` or `shell`
+/// child the product declared, or under a new `jush` root. When `subagents` is
+/// `Off`, `agent` is omitted from `jush` and recorded in `disabled`.
 pub(crate) fn with_runtime_groups<H: DeviceResolver>(
     product_commands: &CommandSet,
     server: &Rc<AgentServer<H>>,
-    can_spawn: bool,
+    subagents: SubagentCapability,
 ) -> Result<CommandSet, RegisterError> {
     let mut commands = product_commands.clone();
-    let groups = [
-        agent_group(Rc::downgrade(server), can_spawn),
-        shell_group(Rc::downgrade(server)),
-    ];
+    let shell = shell_group(Rc::downgrade(server));
+    let agent = agent_group(Rc::downgrade(server), subagents);
     let has_jush = commands.declarations().any(|root| root.name() == JUSH_ROOT);
     if has_jush {
-        for group in groups {
-            commands.graft(&[JUSH_ROOT], group)?;
+        commands.graft(&[JUSH_ROOT], shell)?;
+        match agent {
+            Some(group) => commands.graft(&[JUSH_ROOT], group)?,
+            None => commands.disable_subcommand(
+                &[JUSH_ROOT],
+                "agent",
+                subagents.disabled_reason().unwrap_or("subagents are turned off"),
+            )?,
         }
     } else {
-        let jush = groups.into_iter().fold(
-            GroupBuilder::new(JUSH_ROOT, "Jush agent runtime commands."),
-            GroupBuilder::group,
-        );
+        let mut jush = GroupBuilder::new(JUSH_ROOT, "Jush agent runtime commands.").group(shell);
+        match agent {
+            Some(group) => jush = jush.group(group),
+            None => {
+                jush = jush.disabled(
+                    "agent",
+                    subagents.disabled_reason().unwrap_or("subagents are turned off"),
+                );
+            }
+        }
         commands.register(jush)?;
     }
     Ok(commands)
 }
 
-/// The `agent` group of a node: every verb, or communication and reads only
-/// when the node may not spawn.
-fn agent_group<H: DeviceResolver>(server: Weak<AgentServer<H>>, can_spawn: bool) -> GroupBuilder {
-    let summary = if can_spawn {
-        "Agent tree: spawn and manage your own children; send, list and show any live agent, and send to one of your children that has ended to have it go on."
-    } else {
-        "Agent tree communication: this session may not spawn subagents; send, list and show any live agent."
+fn spawn_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
+    LeafBuilder::rpc("spawn", SPAWN_SUMMARY)
+        .input::<SpawnArgs>()
+        .describe("prompt", SPAWN_PROMPT)
+        .describe("profile", PROFILE_OPTION)
+        .stdin_field("prompt")
+        .success_output("stdout is \"subagentId: <id>\"; creation succeeded, not necessarily execution")
+        .json_output::<Started>()
+        .bind(TypedRpc::new(verb(server, spawn)))
+}
+
+fn cwd_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
+    LeafBuilder::rpc("cwd", CWD_SUMMARY)
+        .input::<CwdArgs>()
+        .positionals(["dir"])
+        .bind(TypedRpc::new(verb(server, cwd)))
+}
+
+fn send_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>, has_profiles: bool) -> LeafBuilder {
+    LeafBuilder::rpc("send", SEND_SUMMARY)
+        .input::<SendArgs>()
+        .positionals(["id"])
+        .describe(
+            "profile",
+            if has_profiles {
+                SEND_PROFILE_OPTION
+            } else {
+                SEND_PROFILE_OPTION_RESTRICTED
+            },
+        )
+        .stdin_field("message")
+        .json_output::<Sent>()
+        .bind(TypedRpc::new(verb(server, send)))
+}
+
+fn abort_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
+    LeafBuilder::rpc("abort", ABORT_SUMMARY)
+        .input::<AbortArgs>()
+        .positionals(["id"])
+        .json_output::<Aborted>()
+        .bind(TypedRpc::new(verb(server, abort)))
+}
+
+fn list_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
+    LeafBuilder::rpc("list", LIST_SUMMARY)
+        .input::<ListArgs>()
+        .json_output::<Vec<TreeEntry>>()
+        .bind(TypedRpc::new(verb(server, list)))
+}
+
+fn show_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
+    LeafBuilder::rpc("show", SHOW_SUMMARY)
+        .input::<ShowArgs>()
+        .positionals(["id"])
+        .json_output::<ShownAgent>()
+        .bind(TypedRpc::new(verb(server, show)))
+}
+
+/// The `agent` group of a node for `mode`, omitted from the static system
+/// prompt index (`node_capabilities` advertises it dynamically); `None` when
+/// `SubagentCapability::Off` or `SubagentCapability::SideOff`.
+fn agent_group<H: DeviceResolver>(
+    server: Weak<AgentServer<H>>,
+    mode: SubagentCapability,
+) -> Option<GroupBuilder> {
+    let summary = match mode {
+        SubagentCapability::Off | SubagentCapability::SideOff => return None,
+        SubagentCapability::InspectOnly => {
+            "Read-only agent inspection for this side question: list and show existing subagents."
+        }
+        SubagentCapability::ManageExisting => {
+            "Existing subagents: spawning new subagents is disabled; send, abort, list and show existing subagents."
+        }
+        SubagentCapability::TreeOnly => {
+            "Agent tree communication: this session may not spawn subagents; send, list, show and cwd."
+        }
+        SubagentCapability::Full => {
+            "Agent tree: spawn and manage your own children; send, list and show any live agent, and send to one of your children that has ended to have it go on."
+        }
     };
-    let mut group = GroupBuilder::new("agent", summary).index_entry(AGENT_ENTRY);
-    if can_spawn {
-        group = group.leaf(
-            LeafBuilder::rpc("spawn", SPAWN_SUMMARY)
-                .input::<SpawnArgs>()
-                .describe("prompt", SPAWN_PROMPT)
-                .describe("profile", PROFILE_OPTION)
-                .stdin_field("prompt")
-                .success_output("stdout is \"subagentId: <id>\"; creation succeeded, not necessarily execution")
-                .json_output::<Started>()
-                .bind(TypedRpc::new(verb(server.clone(), spawn))),
-        );
+    let mut group = GroupBuilder::new("agent", summary).omitted_from_index();
+    match mode {
+        SubagentCapability::Full => {
+            group = group
+                .leaf(spawn_leaf(server.clone()))
+                .leaf(cwd_leaf(server.clone()))
+                .leaf(send_leaf(server.clone(), true))
+                .leaf(abort_leaf(server.clone()))
+                .leaf(list_leaf(server.clone()))
+                .leaf(show_leaf(server.clone()))
+                .group(profiles_group(server.clone()))
+                .group(workflows_group(server));
+        }
+        SubagentCapability::ManageExisting => {
+            group = group
+                .disabled("spawn", "subagents are turned off")
+                .disabled("cwd", "subagents are turned off")
+                .disabled("profiles", "subagents are turned off")
+                .disabled("workflows", "subagents are turned off")
+                .leaf(send_leaf(server.clone(), false))
+                .leaf(abort_leaf(server.clone()))
+                .leaf(list_leaf(server.clone()))
+                .leaf(show_leaf(server));
+        }
+        SubagentCapability::TreeOnly => {
+            group = group
+                .disabled("spawn", "this session may not spawn subagents")
+                .disabled("abort", "this session may not spawn subagents")
+                .disabled("profiles", "this session may not spawn subagents")
+                .disabled("workflows", "this session may not spawn subagents")
+                .leaf(cwd_leaf(server.clone()))
+                .leaf(send_leaf(server.clone(), false))
+                .leaf(list_leaf(server.clone()))
+                .leaf(show_leaf(server));
+        }
+        SubagentCapability::InspectOnly => {
+            let reason = "side questions can only inspect existing subagents";
+            group = group
+                .disabled("spawn", reason)
+                .disabled("cwd", reason)
+                .disabled("send", reason)
+                .disabled("abort", reason)
+                .disabled("profiles", reason)
+                .disabled("workflows", reason)
+                .leaf(list_leaf(server.clone()))
+                .leaf(show_leaf(server));
+        }
+        SubagentCapability::Off | SubagentCapability::SideOff => unreachable!(),
     }
-    group = group.leaf(
-        LeafBuilder::rpc("cwd", CWD_SUMMARY)
-            .input::<CwdArgs>()
-            .positionals(["dir"])
-            .bind(TypedRpc::new(verb(server.clone(), cwd))),
-    );
-    group = group.leaf(
-        LeafBuilder::rpc("send", SEND_SUMMARY)
-            .input::<SendArgs>()
-            .positionals(["id"])
-            .describe("profile", SEND_PROFILE_OPTION)
-            .stdin_field("message")
-            .json_output::<Sent>()
-            .bind(TypedRpc::new(verb(server.clone(), send))),
-    );
-    if can_spawn {
-        group = group.leaf(
-            LeafBuilder::rpc("abort", ABORT_SUMMARY)
-                .input::<AbortArgs>()
-                .positionals(["id"])
-                .json_output::<Aborted>()
-                .bind(TypedRpc::new(verb(server.clone(), abort))),
-        );
-    }
-    group
-        .leaf(
-            LeafBuilder::rpc("list", LIST_SUMMARY)
-                .input::<ListArgs>()
-                .json_output::<Vec<TreeEntry>>()
-                .bind(TypedRpc::new(verb(server.clone(), list))),
-        )
-        .leaf(
-            LeafBuilder::rpc("show", SHOW_SUMMARY)
-                .input::<ShowArgs>()
-                .positionals(["id"])
-                .json_output::<ShownAgent>()
-                .bind(TypedRpc::new(verb(server.clone(), show))),
-        )
-        .group(profiles_group(server.clone()))
-        .group(workflows_group(server))
+    Some(group)
 }
 
 /// A verb's call against the live tree of the invoking job's conversation,

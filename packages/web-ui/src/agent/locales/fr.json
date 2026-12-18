@@ -309,8 +309,7 @@
   "notices": {
     "deviceOffline": "{name} est hors ligne.",
     "moveDevice": "Déplacer vers un autre appareil…",
-    "deviceOfflineLastSeen": "{name} est hors ligne. Vu pour la dernière fois {time}.",
-    "pluginsChanged": "Les plug-ins ont changé"
+    "deviceOfflineLastSeen": "{name} est hors ligne. Vu pour la dernière fois {time}."
   },
   "composer": {
     "placeholder": "Posez votre question…",

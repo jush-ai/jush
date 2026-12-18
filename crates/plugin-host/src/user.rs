@@ -54,7 +54,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::Registry;
-use crate::commands::compose;
+use crate::commands::{PluginCapability, capabilities as plugin_capabilities, compose};
 use crate::oauth::{Callback, CallbackError, SignIns};
 use crate::web;
 
@@ -1010,24 +1010,44 @@ impl UserPlugins {
         Ok(())
     }
 
+    /// Whether `feature` of plugin `index` is enabled in `features`.
+    fn feature_on(&self, features: &[Vec<bool>], index: usize, feature: &Feature) -> bool {
+        let declared = &self.0.registry.plugins[index].factory.manifest().features;
+        declared
+            .iter()
+            .position(|candidate| candidate.id == feature.id)
+            .is_some_and(|position| features[index][position])
+    }
+
     /// The toolset of the plugins the user has on: their commands, with the
     /// product's `product` groups under `jush`.
     pub async fn toolset(&self, product: Vec<GroupBuilder>) -> Result<PluginToolset, StoreError> {
         let enabled = self.enabled().await?;
         let features = self.0.features().await?;
-        let on = |index: usize, feature: &Feature| {
-            let declared = &self.0.registry.plugins[index].factory.manifest().features;
-            declared
-                .iter()
-                .position(|candidate| candidate.id == feature.id)
-                .is_some_and(|position| features[index][position])
-        };
-        let commands = compose(&self.0.registry, Some(&self.0), product, |index| enabled[index], on)
-            .expect("the plugins' commands were checked at startup");
+        let commands = compose(
+            &self.0.registry,
+            Some(&self.0),
+            product,
+            |index| enabled[index],
+            |index, feature| self.feature_on(&features, index, feature),
+        )
+        .expect("the plugins' commands were checked at startup");
         Ok(PluginToolset {
             commands,
             revision: self.revision_of(&enabled, &features),
         })
+    }
+
+    /// The active plugin command capabilities for the user now, narrowed to
+    /// enabled features and sorted by command path.
+    pub async fn capabilities(&self) -> Result<Vec<PluginCapability>, StoreError> {
+        let enabled = self.enabled().await?;
+        let features = self.0.features().await?;
+        Ok(plugin_capabilities(
+            &self.0.registry,
+            |index| enabled[index],
+            |index, feature| self.feature_on(&features, index, feature),
+        ))
     }
 
     /// The revision of the toolset the user's plugins give now.
@@ -1062,20 +1082,28 @@ impl UserPlugins {
         parts.join(",")
     }
 
-    /// Asks the context source `plugin` for a node's new context block;
-    /// nothing while the user has it off.
+    /// Asks the context source `plugin` for a node's new context block.
+    ///
+    /// While the user has `plugin` off, emits nothing on a fresh window and
+    /// emits one retirement notice if the current window previously received
+    /// live context from this plugin.
     pub async fn context(
         &self,
         plugin: &PluginId,
         asked: ContextAsk,
         cancel: CancellationToken,
     ) -> Result<Option<String>, PluginError> {
-        let Some((index, _)) = self.0.registry.plugin(plugin.as_str()) else {
+        let Some((index, registered)) = self.0.registry.plugin(plugin.as_str()) else {
             return Ok(None);
         };
         let enabled = self.enabled().await.map_err(PluginError::failed)?;
         if !enabled[index] {
-            return Ok(None);
+            let retired = format!(
+                "The \"{}\" plugin is now disabled; its earlier context above no longer applies.",
+                registered.id().as_str()
+            );
+            let had_live = asked.seen.last().is_some_and(|last| last != &retired);
+            return Ok(had_live.then_some(retired));
         }
         let request = Request::Context {
             user: self.0.user.clone(),

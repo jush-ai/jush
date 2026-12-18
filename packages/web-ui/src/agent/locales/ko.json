@@ -309,8 +309,7 @@
   "notices": {
     "deviceOffline": "{name} 기기가 오프라인입니다.",
     "moveDevice": "다른 기기로 이동…",
-    "deviceOfflineLastSeen": "{name} 기기가 오프라인입니다. 마지막 접속: {time}.",
-    "pluginsChanged": "플러그인 변경됨"
+    "deviceOfflineLastSeen": "{name} 기기가 오프라인입니다. 마지막 접속: {time}."
   },
   "composer": {
     "placeholder": "무엇이든 물어보세요…",

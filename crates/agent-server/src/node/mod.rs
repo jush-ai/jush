@@ -46,7 +46,7 @@ mod reply_files;
 pub use reply_files::{CODE_PATHS_MAX, ReplyFiles, code_path};
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -63,9 +63,9 @@ use jush_agent_store::{
 };
 use jush_agent_tools::{
     CallError, ContextSource, EndOf, Environments, DeviceResolver, ModelIdentity, NodeContext, OwnPlacement,
-    SeenBlock, ShellAccess, ShellEnvironmentFactory, Stopper, StoreNumbers, definitions, end_report,
-    fill_output, interrupted_look, progress_report, report_media, runs_together, stored_running_commands,
-    system_prompt, whole_status,
+    SeenBlock, ShellAccess, ShellEnvironmentFactory, Stopper, StoreNumbers, definitions, diff_capabilities,
+    end_report, fill_output, interrupted_look, progress_report, report_media, runs_together,
+    stored_running_commands, system_prompt, whole_status,
 };
 use jush_agent_transcript::{IdSource, TextBudget};
 use jush_device_interface::{
@@ -75,12 +75,13 @@ use jush_device_interface::{
 use jush_provider_common::{ProviderRuntime, RequestLimits, ToolDefinition};
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{
-    Clock, CommandEnd, CommandId, CommandReport, ModelSelection, ReportEvent, NodeId, QueuedMessage, TurnId,
-    USER_TIME_SOURCE, WORKING_DIRECTORY_SOURCE,
+    Clock, CommandEnd, CommandId, CommandReport, ModelSelection, NODE_CAPABILITIES_SOURCE,
+    NodeId, QueuedMessage, ReportEvent, TurnId, USER_TIME_SOURCE, WORKING_DIRECTORY_SOURCE,
+    is_shared_prefix_source,
 };
 use futures_util::{FutureExt, future::LocalBoxFuture};
 
-use crate::server::{AgentServer, ProviderResolver};
+use crate::server::{AgentServer, ProviderResolver, commands::SubagentCapability};
 
 /// What made Jush resume a child's turn the process interrupted, as its
 /// model reads it.
@@ -211,12 +212,18 @@ impl<H: DeviceResolver> Node<H> {
     }
 
     /// The node's commands are `commands`, `inherited` with the node's
-    /// `jush agent` group grafted, from now on: its shells' jobs offer them
-    /// as they start, and its jobs' calls run in them. Its capability index
-    /// stays.
-    pub(crate) fn replace_commands(&self, inherited: Rc<CommandSet>, commands: Rc<CommandSet>) {
+    /// `jush agent` group grafted for `subagent_capability`, from now on: its
+    /// shells' jobs offer them as they start, and its jobs' calls run in them.
+    /// Its static capability index stays.
+    pub(crate) fn replace_commands(
+        &self,
+        inherited: Rc<CommandSet>,
+        commands: Rc<CommandSet>,
+        subagent_capability: SubagentCapability,
+    ) {
         self.runtime.inherited.replace(inherited);
         self.runtime.commands.replace(commands.clone());
+        self.runtime.subagent_capability.set(subagent_capability);
         if let Err(error) = self.runtime.environments.replace_commands(&commands) {
             // The catalog serves every set the product composes, so this is a
             // defect; the shell keeps the commands it had.
@@ -528,6 +535,7 @@ async fn adopt_all<H: DeviceResolver>(
 pub(crate) struct NodeRuntime<H: DeviceResolver> {
     node: NodeId,
     root: NodeId,
+    role: NodeRole,
     /// The server whose tree the node is in; weak, since the tree holds the
     /// node.
     server: Weak<AgentServer<H>>,
@@ -551,6 +559,8 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     context: Rc<[Rc<dyn ContextSource>]>,
     inherited: RefCell<Rc<CommandSet>>,
     commands: RefCell<Rc<CommandSet>>,
+    /// The subagent capability currently installed in `commands`.
+    subagent_capability: Cell<SubagentCapability>,
     admission: ActivityGate,
     lifecycle: ActivityGate,
     store: Rc<dyn AgentTreeStore>,
@@ -608,6 +618,7 @@ fn working_directory(cwd: Option<String>, device: Option<&str>, seen: &[SeenCont
         text,
         instructions: Vec::new(),
         cwd: Some(cwd),
+        capabilities: None,
     })
 }
 
@@ -918,6 +929,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                         instructions: seen.instructions,
                         current: seen.current,
                         created_at: seen.created_at,
+                        capabilities: seen.capabilities,
                     })
                     .collect();
                 (name, source.context(node, turn, &own).await)
@@ -930,6 +942,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                         text: answer.text,
                         instructions: answer.instructions,
                         cwd: None,
+                        capabilities: answer.capabilities,
                     }),
                     Ok(None) => {}
                     Err(error) => tracing::warn!(
@@ -941,6 +954,58 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                         retry = "before_next_request",
                         "a context source failed"
                     ),
+                }
+            }
+            if let Some(server) = self.server.upgrade()
+                && let Some(tree) = server.tree(&self.root)
+            {
+                let node_can_spawn = match self.role {
+                    NodeRole::Root => true,
+                    NodeRole::Child => self.record.borrow().can_spawn_subagents,
+                    NodeRole::Side => false,
+                };
+                let mut capability = tree
+                    .subagent_capability(&server, self.role, node_can_spawn)
+                    .await;
+                if capability != self.subagent_capability.get() {
+                    if let Err(error) = tree.refresh_commands(&server).await {
+                        tracing::error!(
+                            event = "node_commands.reconcile_failed",
+                            conversation = %self.root,
+                            node = %self.node,
+                            %error,
+                            "could not reconcile node commands before building context"
+                        );
+                    }
+                    capability = self.subagent_capability.get();
+                }
+                let entries: Vec<_> = capability.entry().into_iter().collect();
+                let own_seen: Vec<SeenBlock<'_>> = seen
+                    .iter()
+                    .filter(|seen| seen.source == NODE_CAPABILITIES_SOURCE)
+                    .map(|seen| SeenBlock {
+                        text: seen.text,
+                        instructions: seen.instructions,
+                        current: seen.current,
+                        created_at: seen.created_at,
+                        capabilities: seen.capabilities,
+                    })
+                    .collect();
+                if let Some(answer) = diff_capabilities(&entries, &own_seen) {
+                    let after_shared = news
+                        .iter()
+                        .take_while(|item| is_shared_prefix_source(&item.source))
+                        .count();
+                    news.insert(
+                        after_shared,
+                        NewContext {
+                            source: NODE_CAPABILITIES_SOURCE.to_owned(),
+                            text: answer.text,
+                            instructions: answer.instructions,
+                            cwd: None,
+                            capabilities: answer.capabilities,
+                        },
+                    );
                 }
             }
             if let Some(cwd) = working_directory(
@@ -1316,6 +1381,8 @@ pub(crate) struct NodeSpec<H: DeviceResolver> {
     pub(crate) inherited: Rc<CommandSet>,
     /// `inherited` with the node's `jush agent` group grafted.
     pub(crate) commands: Rc<CommandSet>,
+    /// The subagent capability installed in `commands`.
+    pub(crate) subagent_capability: SubagentCapability,
     pub(crate) store: Rc<dyn AgentTreeStore>,
     pub(crate) shells: Rc<dyn ShellEnvironmentFactory<H::Device>>,
     /// Where the node's environments tell the pages of its commands: the
@@ -1371,6 +1438,7 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         context,
         inherited,
         commands,
+        subagent_capability,
         store,
         shells,
         feed,
@@ -1387,6 +1455,7 @@ pub(crate) async fn assemble<H: DeviceResolver>(
     let node_runtime = Rc::new(NodeRuntime {
         node: record.id.clone(),
         root,
+        role,
         server,
         providers,
         record: RefCell::new(record.clone()),
@@ -1398,6 +1467,7 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         context,
         inherited: RefCell::new(inherited),
         commands: RefCell::new(commands),
+        subagent_capability: Cell::new(subagent_capability),
         admission,
         lifecycle: ActivityGate::new(),
         numbers: Rc::new(StoreNumbers(store.clone())),

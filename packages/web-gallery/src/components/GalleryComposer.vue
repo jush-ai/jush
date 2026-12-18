@@ -91,8 +91,6 @@ const props = withDefaults(
     messageEdit?: MessageEditState | null
     /** The uploads this composer and its edits send files through; its own stand-in without one. */
     upload?: UploadFile
-    /** Plugins changed since the conversation opened: the composer offers a reload. */
-    pluginsChanged?: boolean
     /**
      * The conversation's primary device is an offline paired device: the
      * composer says how to start its runner, and Move to Another Device…
@@ -186,18 +184,6 @@ const savedRows = computed<SavedRow[]>(() => savedMessages.value.map((saved) => 
   parts: savedParts(saved.markdown, saved.files.map((item) => composerCapsule(item))),
   state: saved.saving ? 'saving' : 'saved',
 })))
-/** Whether the reload is offered, and whether one is under way, as the product's summary and store hold them. */
-const pluginsChanged = ref(props.pluginsChanged === true)
-const reloading = ref(false)
-let reloadTimer = 0
-/** Reloads after a beat, as the product's tree closes and reopens; the offer goes. */
-function reloadPlugins() {
-  reloading.value = true
-  reloadTimer = window.setTimeout(() => {
-    reloading.value = false
-    pluginsChanged.value = false
-  }, 600)
-}
 /**
  * The offline primary device's card, until a move takes the conversation to
  * another device or the specimen brings the device back.
@@ -785,7 +771,6 @@ function chooseWorkflow(choice: WorkflowChoice) {
 }
 onBeforeUnmount(() => {
   detach?.()
-  window.clearTimeout(reloadTimer)
   uploads.cancelAll()
   host.release()
   while (attached.value.length) {
@@ -830,12 +815,9 @@ onBeforeUnmount(() => {
     @edit-saved="editSaved"
     @send-saved="sendSaved"
     @delete-saved="deleteSaved"
-    :plugins-changed="pluginsChanged"
-    :reloading="reloading"
     :offline-device="offlineDevice"
     @move-device="moveDevice"
     remote-files
-    @reload-plugins="reloadPlugins"
     @submit="submit"
     @configure="emit('configure')"
     @restore="emit('restore')"

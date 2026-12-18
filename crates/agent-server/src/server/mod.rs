@@ -5,7 +5,7 @@
 //! decodes each client frame, and passes it to its connection; the connection's
 //! outbox carries every server frame back.
 
-mod commands;
+pub(crate) mod commands;
 mod connection;
 mod content;
 mod profile_commands;
@@ -250,11 +250,6 @@ pub trait AgentsSource {
     }
 }
 
-/// The conversation's tree works, which a reload does not interrupt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the conversation's agents are working")]
-pub struct Working;
-
 /// The agent server of one user shard.
 pub struct AgentServer<H: DeviceResolver> {
     deps: ServerDeps<H>,
@@ -268,6 +263,10 @@ pub struct AgentServer<H: DeviceResolver> {
     next_connection: Cell<u64>,
     /// The command sets the nodes of every tree share.
     command_sets: commands::NodeCommandSets,
+    /// Bumped whenever plugin, subagent, profile, or workflow state that
+    /// affects node commands changes, so trees/children/sides assembling in
+    /// flight reconcile once attached.
+    commands_epoch: Cell<u64>,
 }
 
 impl<H: DeviceResolver> AgentServer<H> {
@@ -279,7 +278,16 @@ impl<H: DeviceResolver> AgentServer<H> {
             evictions: TaskTracker::new(),
             next_connection: Cell::new(0),
             command_sets: commands::NodeCommandSets::default(),
+            commands_epoch: Cell::new(0),
         })
+    }
+
+    pub(crate) fn commands_epoch(&self) -> u64 {
+        self.commands_epoch.get()
+    }
+
+    fn bump_commands_epoch(&self) {
+        self.commands_epoch.set(self.commands_epoch.get().wrapping_add(1));
     }
 
     /// A connection for a socket of the conversation `root`, whose frames'
@@ -294,23 +302,42 @@ impl<H: DeviceResolver> AgentServer<H> {
         Connection::new(self.clone(), id, root, resolver)
     }
 
-    /// Gives every live tree the product's toolset now, as the user's switch
-    /// of a plugin asks (`crates/plugin-host/src/lib.rs`): each node's
-    /// commands change, and its system prompt keeps the commands it opened
-    /// with.
+    /// Refreshes every live tree's commands from the latest product toolset
+    /// and subagent state, as a plugin or feature switch asks
+    /// (`crates/plugin-host/src/lib.rs`).
     pub async fn adopt_toolset(self: &Rc<Self>) -> Result<(), String> {
-        let toolset = self.toolset().await?;
+        self.bump_commands_epoch();
         let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
         for tree in trees {
-            tree.adopt_commands(self, &toolset.commands)
-                .map_err(|error| error.to_string())?;
+            tree.refresh_commands(self).await?;
         }
         Ok(())
     }
 
+    /// Re-evaluates commands on every live tree after the user's Subagents
+    /// settings change.
+    pub async fn adopt_subagents(self: &Rc<Self>) -> Result<(), String> {
+        self.bump_commands_epoch();
+        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
+        for tree in trees {
+            tree.refresh_commands(self).await?;
+        }
+        Ok(())
+    }
+
+    /// Re-evaluates commands on `root`'s live tree after its workflow, target,
+    /// or workflow files change.
+    pub async fn adopt_tree_commands(self: &Rc<Self>, root: &NodeId) -> Result<(), String> {
+        self.bump_commands_epoch();
+        let Some(tree) = self.tree(root) else {
+            return Ok(());
+        };
+        tree.refresh_commands(self).await
+    }
+
     /// The product's toolset now: the one a node holds of the product's
     /// current revision, else the product's, composed once and kept while
-    /// a node holds it. Trees that opened with another keep theirs.
+    /// a node holds it.
     async fn toolset(&self) -> Result<Toolset, String> {
         let revision = self.deps.toolsets.revision().await?;
         if let Some(held) = self.command_sets.toolset(&revision) {
@@ -320,19 +347,40 @@ impl<H: DeviceResolver> AgentServer<H> {
         Ok(self.command_sets.hold_toolset(composed))
     }
 
-    /// `inherited` with the server's `jush agent` and `jush shell` groups for
-    /// a node with the spawning right `can_spawn`: the set another node of
-    /// the same two holds, or a new one that later nodes share.
+    /// Whether new subagents may be spawned in `root`'s conversation now.
+    pub(crate) async fn spawning_allowed(&self, root: &NodeId) -> bool {
+        let Ok(settings) = self.deps.subagents.current().await else {
+            return false;
+        };
+        let Ok(profiles) = self.deps.subagents.conversation_profiles(root).await else {
+            return false;
+        };
+        match profiles {
+            jush_agent_tools::ConversationProfiles::Off
+            | jush_agent_tools::ConversationProfiles::Unavailable { .. } => false,
+            jush_agent_tools::ConversationProfiles::Settings => settings.enabled,
+            jush_agent_tools::ConversationProfiles::Workflow(workflow) => {
+                !workflow.profiles.is_empty()
+                    || (workflow.user_profiles
+                        && settings.enabled
+                        && settings.profiles.iter().any(|profile| profile.enabled))
+            }
+        }
+    }
+
+    /// `inherited` with the server's `jush shell` and (when active) `jush agent`
+    /// groups for `subagents`: the set another node of the same two holds, or a
+    /// new one that later nodes share.
     fn runtime_commands(
         self: &Rc<Self>,
         inherited: &Rc<CommandSet>,
-        can_spawn: bool,
+        subagents: commands::SubagentCapability,
     ) -> Result<Rc<CommandSet>, RegisterError> {
-        if let Some(held) = self.command_sets.grafted(inherited, can_spawn) {
+        if let Some(held) = self.command_sets.grafted(inherited, subagents) {
             return Ok(held);
         }
-        let commands = Rc::new(commands::with_runtime_groups(inherited, self, can_spawn)?);
-        self.command_sets.hold_grafted(inherited, can_spawn, &commands);
+        let commands = Rc::new(commands::with_runtime_groups(inherited, self, subagents)?);
+        self.command_sets.hold_grafted(inherited, subagents, &commands);
         Ok(commands)
     }
 
@@ -542,10 +590,25 @@ impl<H: DeviceResolver> AgentServer<H> {
 
     /// The user saved, deleted or renamed one of their subagent profiles:
     /// each live child of every open tree takes its setup as it is now
-    /// (`tree/setups.rs`).
-    pub fn profiles_changed(&self) {
-        for tree in self.trees.borrow().values() {
+    /// (`tree/setups.rs`), and each open tree refreshes its commands in case
+    /// an active workflow with `user_profiles: true` gained or lost its only
+    /// enabled user profile.
+    pub fn profiles_changed(self: &Rc<Self>) {
+        self.bump_commands_epoch();
+        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
+        for tree in trees {
             tree.follow_later(tree.root().id().clone(), Reach::All);
+            let server = self.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(error) = tree.refresh_commands(&server).await {
+                    tracing::error!(
+                        event = "subagent_commands.profiles_refresh_failed",
+                        conversation = %tree.root().id(),
+                        %error,
+                        "the open conversation could not refresh its subagent commands after a profile change"
+                    );
+                }
+            });
         }
     }
 
@@ -601,7 +664,33 @@ impl<H: DeviceResolver> AgentServer<H> {
             return Ok(live.commands());
         }
         let toolset = self.toolset().await?;
-        self.runtime_commands(&toolset.commands, can_spawn)
+        let spawning = self.spawning_allowed(root).await;
+        let store = (self.deps.stores)(root);
+        let role = if node == root {
+            crate::node::NodeRole::Root
+        } else if store
+            .sides()
+            .await
+            .is_ok_and(|sides| sides.iter().any(|record| record.id == *node))
+        {
+            crate::node::NodeRole::Side
+        } else {
+            crate::node::NodeRole::Child
+        };
+        let has_subagents = if matches!(role, crate::node::NodeRole::Side)
+            || (matches!(role, crate::node::NodeRole::Root) && !spawning)
+        {
+            store.subagents().await.is_ok_and(|stored| !stored.is_empty())
+        } else {
+            false
+        };
+        let subagents = commands::SubagentCapability::for_node(
+            role,
+            can_spawn,
+            spawning,
+            has_subagents,
+        );
+        self.runtime_commands(&toolset.commands, subagents)
             .map_err(|error| error.to_string())
     }
 
@@ -715,23 +804,6 @@ impl<H: DeviceResolver> AgentServer<H> {
 
     pub fn live_roots(&self) -> Vec<NodeId> {
         self.trees.borrow().keys().cloned().collect()
-    }
-
-    /// Closes the conversation `root`'s live tree, so that it opens again with
-    /// the product's current toolset.
-    ///
-    /// Its attached connections receive `closed` and connect again. A tree that
-    /// works is not closed; with no live tree there is nothing to do.
-    pub async fn reload(&self, root: &NodeId) -> Result<(), Working> {
-        let _turn = self.opening.acquire(root.clone()).await;
-        let Some(tree) = self.tree(root) else {
-            return Ok(());
-        };
-        if !tree.is_quiescent() {
-            return Err(Working);
-        }
-        self.dispose_tree(root, &tree).await;
-        Ok(())
     }
 
     /// Stops every live tree at once, then disposes each and waits for the

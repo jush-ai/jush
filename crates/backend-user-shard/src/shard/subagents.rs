@@ -47,10 +47,20 @@ pub enum ProfileRefusal {
 impl Shard {
     /// Sets what `patch` names of the user's Subagents switch and limits.
     pub async fn patch_subagents(&self, patch: SubagentsPatch) -> Result<(), StorageError> {
+        let switch_changed = patch.enabled.is_some();
         self.services()
             .control
             .set_subagents(self.user().clone(), patch)
             .await?;
+        if switch_changed
+            && let Err(error) = self.agent().adopt_subagents().await
+        {
+            tracing::error!(
+                event = "subagent_commands.switch_failed",
+                %error,
+                "the open conversations could not update their subagent commands"
+            );
+        }
         self.mark_subagents();
         Ok(())
     }

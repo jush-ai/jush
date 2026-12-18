@@ -309,8 +309,7 @@
   "notices": {
     "deviceOffline": "{name} はオフラインです。",
     "moveDevice": "別のデバイスに移動…",
-    "deviceOfflineLastSeen": "{name} はオフラインです。最終確認：{time}。",
-    "pluginsChanged": "プラグインが変更されました"
+    "deviceOfflineLastSeen": "{name} はオフラインです。最終確認：{time}。"
   },
   "composer": {
     "placeholder": "何でも聞いてください…",

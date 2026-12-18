@@ -14,7 +14,7 @@ use std::fmt;
 
 use jush_command_declarations::{NativeOperation, Node, Schema};
 pub use jush_shared_types::EXECUTION_SOURCE;
-use jush_shared_types::INSTRUCTIONS_SOURCE;
+use jush_shared_types::{CAPABILITIES_SOURCE, INSTRUCTIONS_SOURCE};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,7 +25,7 @@ pub use jush_device_interface::JUSH_ROOT;
 
 /// The `jush` root's summary in the model's command help.
 pub const JUSH_SUMMARY: &str =
-    "The Jush platform command: every subcommand is a platform domain (file, browser, …).";
+    "The Jush platform command: every subcommand is a platform domain.";
 
 /// A plugin's id, such as `browser`: 1 to 32 lowercase letters, digits and
 /// hyphens. It names the plugin's context blocks, values, part of the
@@ -37,7 +37,7 @@ pub struct PluginId(String);
 /// Why a text is not a plugin's id.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "\"{0}\" is not a plugin id: 1 to 32 lowercase letters, digits and hyphens, not \"{EXECUTION_SOURCE}\" or \"{INSTRUCTIONS_SOURCE}\""
+    "\"{0}\" is not a plugin id: 1 to 32 lowercase letters, digits and hyphens, not \"{EXECUTION_SOURCE}\", \"{INSTRUCTIONS_SOURCE}\" or \"{CAPABILITIES_SOURCE}\""
 )]
 pub struct PluginIdError(String);
 
@@ -56,7 +56,8 @@ impl TryFrom<String> for PluginId {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
             && id != EXECUTION_SOURCE
-            && id != INSTRUCTIONS_SOURCE;
+            && id != INSTRUCTIONS_SOURCE
+            && id != CAPABILITIES_SOURCE;
         if valid {
             Ok(Self(id))
         } else {
@@ -109,10 +110,11 @@ pub struct Manifest {
     /// Whether the plugin is a context source, asked before each provider
     /// request of a node while its user has it on.
     ///
-    /// A plugin adds nothing to the system prompt but the index entries of its
-    /// command groups: the prompt is rendered once. What the model must learn
-    /// beyond them, or what differs by user or conversation or changes while
-    /// one lives, reaches it as a `context` block.
+    /// A plugin adds nothing to the static system prompt: its command index
+    /// entries reach the model through appended `capabilities` context blocks,
+    /// and any further plugin-specific state that differs by user or
+    /// conversation or changes while one lives reaches it as the plugin's own
+    /// `context` block.
     #[serde(default)]
     pub context: bool,
     /// Whether it searches each conversation's project directory

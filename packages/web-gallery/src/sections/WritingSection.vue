@@ -335,8 +335,8 @@ const brevityRules: readonly TextRule[] = [
   {
     title: 'A label does not explain mechanics',
     rule: 'Labels, rows, menu items, tooltips, toasts and empty states name a thing or say a state. How it works, and what happens behind it, is not there. A description under a setting is one short sentence at most.',
-    right: ['Plugins changed', 'Blocked in this browser’s site settings.'],
-    wrong: ['Plugins changed. Reload to update the agent’s commands.', 'Only while the conversation is not in front. A turn you stop notifies nothing.'],
+    right: ['Device offline', 'Blocked in this browser’s site settings.'],
+    wrong: ['Device offline. Reconnect the runner to run commands again.', 'Only while the conversation is not in front. A turn you stop notifies nothing.'],
     source: 'macOS 26 System Settings, Firefox Settings',
   },
   {

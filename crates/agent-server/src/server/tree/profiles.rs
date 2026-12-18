@@ -36,10 +36,9 @@
 //!   live one is counted. A limit lowered below what is live ends nothing.
 //! - The switch stops the user's profiles only: a workflow chosen for the
 //!   conversation spawns its own whatever the switch is.
-//! - `profiles list` reads the settings at call time and succeeds while
-//!   subagents are off. The user's profiles are in neither the system prompt
-//!   nor a context block: the prompt is rendered once per tree and could not
-//!   follow an edit, and a block would put every edit into every
+//! - `profiles list` reads the settings at call time when `jush agent profiles`
+//!   is available. The user's profiles are in neither the system prompt nor a
+//!   context block: putting every edit into a context block would churn every
 //!   conversation's transcript, spawning or not. A chosen workflow's profiles
 //!   are in its element of the instructions block, which follows its file
 //!   already.

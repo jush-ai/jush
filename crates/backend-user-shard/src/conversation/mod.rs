@@ -86,7 +86,8 @@ pub(crate) use self::lane::{ConversationFiles, LaneAnswer};
 pub(crate) use self::product::ShardDevices;
 pub(crate) use self::providers::{lent_limits, lent_runtime};
 use self::product::{
-    ExecutionContext, HARNESS_GUIDE, INSTRUCTIONS, PluginContext, ShardAgents, ShardReplyFiles, ShardSubagents, ShardToolsets,
+    ExecutionContext, HARNESS_GUIDE, INSTRUCTIONS, PluginContext, ShardAgents, ShardReplyFiles,
+    ShardSubagents, ShardToolsets, UserCapabilities,
 };
 use self::providers::ConversationProviders;
 use self::small_requests::SmallRequests;
@@ -242,9 +243,13 @@ pub(crate) fn conversation_parts(
 
 /// The context sources a node asks before each provider request, ordered from
 /// most stable to most volatile so shared prefixes stay cacheable:
-/// instructions, execution context, pinned documents, side questions, plugins
-/// in registration order, and the user's time last.
+/// user capabilities, instructions, execution context, pinned documents, side
+/// questions, plugins in registration order, persistent mode, and the user's
+/// time last.
 fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn ContextSource>]> {
+    let capabilities = Rc::new(UserCapabilities {
+        shard: shard.clone(),
+    }) as Rc<dyn ContextSource>;
     let execution = Rc::new(ExecutionContext {
         shard: shard.clone(),
     }) as Rc<dyn ContextSource>;
@@ -263,7 +268,7 @@ fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn Conte
                 plugin,
             }) as Rc<dyn ContextSource>
         });
-    [instructions, execution, pinned, side_questions]
+    [capabilities, instructions, execution, pinned, side_questions]
         .into_iter()
         .chain(plugins)
         .chain([persistent, time])

@@ -8,7 +8,10 @@ use std::collections::HashSet;
 
 use jush_agent_store::media::{ModelView, references};
 use jush_agent_transcript::estimate::{block_tokens, prompt_tokens, text_tokens};
-use jush_shared_types::{Block, ContextRow, ContextRowKind, INSTRUCTIONS_SOURCE, SKILLS_SOURCE};
+use jush_shared_types::{
+    Block, CAPABILITIES_SOURCE, ContextRow, ContextRowKind, INSTRUCTIONS_SOURCE,
+    NODE_CAPABILITIES_SOURCE, SKILLS_SOURCE,
+};
 
 use super::{
     compaction::token_threshold,
@@ -34,7 +37,7 @@ pub(super) fn rows(
     let request = core.request_view(&view);
     let mut fill = Fill {
         prompt_tokens: prompt_tokens(prompt_text, &core.tools),
-        commands: prompt
+        static_commands: prompt
             .layers
             .iter()
             .filter_map(|layer| match layer {
@@ -77,8 +80,10 @@ struct Fill {
     /// System prompt and Commands rows share, as the estimate without an
     /// anchor counts them.
     prompt_tokens: u64,
-    /// The capability index's estimate, with its heading.
-    commands: u64,
+    /// The static capability index inside the system prompt.
+    static_commands: u64,
+    /// Dynamic capability context blocks (`capabilities`, `node_capabilities`).
+    dynamic_commands: u64,
     instructions: u64,
     skills: u64,
     other_context: u64,
@@ -90,6 +95,12 @@ impl Fill {
     /// Messages names is in Messages, the rest of the estimate.
     fn add(&mut self, block: &Block, tokens: u64) {
         match block {
+            Block::Context(context)
+                if context.source == CAPABILITIES_SOURCE
+                    || context.source == NODE_CAPABILITIES_SOURCE =>
+            {
+                self.dynamic_commands += tokens;
+            }
             Block::Context(context) if context.source == INSTRUCTIONS_SOURCE => {
                 self.instructions += tokens;
             }
@@ -106,9 +117,12 @@ impl Fill {
         let carried = [
             (
                 ContextRowKind::SystemPrompt,
-                self.prompt_tokens.saturating_sub(self.commands),
+                self.prompt_tokens.saturating_sub(self.static_commands),
             ),
-            (ContextRowKind::Commands, self.commands),
+            (
+                ContextRowKind::Commands,
+                self.static_commands + self.dynamic_commands,
+            ),
             (ContextRowKind::Instructions, self.instructions),
             (ContextRowKind::Skills, self.skills),
             (ContextRowKind::OtherContext, self.other_context),

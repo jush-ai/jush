@@ -28,8 +28,8 @@
 //! The model's runtime is built first, so one that cannot be built leaves the
 //! child as it was. The record takes the setup next, so a restore finds it;
 //! the session's switch brings the model, compacting first when the history
-//! is over the new window; the system prompt reads the instructions and the
-//! preamble names the spawning right at each request.
+//! is over the new window; the system prompt reads the instructions and
+//! `node_capabilities` advertises the active spawning right at each request.
 //!
 //! ```text
 //! profile saved ───► follow_later(root, All) ─┐
@@ -214,21 +214,10 @@ impl<H: DeviceResolver> Tree<H> {
             self.followed(&record);
             return false;
         }
-        // The commands, then the model's runtime: either failing leaves the
-        // child as it was. The runtime is built for the entry rather than
-        // forked from the parent's, which a request of the parent holds.
-        let commands = if setup.can_spawn_subagents == had.can_spawn_subagents {
-            None
-        } else {
-            let inherited = child.node.inherited_commands();
-            match server.runtime_commands(&inherited, setup.can_spawn_subagents) {
-                Ok(commands) => Some((inherited, commands)),
-                Err(error) => {
-                    self.unfollowed(&record, &error.to_string());
-                    return false;
-                }
-            }
-        };
+        // Build the new model runtime before persisting setup so a failed
+        // runtime leaves the child unchanged. The runtime is built for the
+        // entry rather than forked from the parent's, which a request of the
+        // parent holds.
         let switch = if setup.model == had.model {
             None
         } else {
@@ -254,7 +243,7 @@ impl<H: DeviceResolver> Tree<H> {
             }
             return false;
         }
-        let preamble = subagent_preamble(record.number, owner.record().number, setup.can_spawn_subagents);
+        let preamble = subagent_preamble(record.number, owner.record().number);
         if let Err(error) = child.node.take_setup(setup.clone(), preamble).await {
             if let Some(switch) = switch {
                 switch.discard().await;
@@ -262,8 +251,10 @@ impl<H: DeviceResolver> Tree<H> {
             self.report(format!("subagent {} did not take its setup: {error}", record.id));
             return false;
         }
-        if let Some((inherited, commands)) = commands {
-            child.node.replace_commands(inherited, commands);
+        if setup.can_spawn_subagents != had.can_spawn_subagents
+            && let Err(error) = self.refresh_commands(server).await
+        {
+            self.report(format!("subagent {} could not update commands: {error}", record.id));
         }
         if let Some(switch) = switch
             && let Err(refused) = child.node.session().update_model(switch)

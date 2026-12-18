@@ -15,15 +15,15 @@ use jush_conversation_lane_protocol::JobModel;
 use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
-    BoardSchema, ContextChoice, InstructionEntry, ModelSelection, NodeId, ProviderModel,
-    THINKING_OFF, TurnId, WorkflowChoice,
+    BoardSchema, CapabilityRecord, ContextChoice, InstructionEntry, ModelSelection, NodeId,
+    ProviderModel, THINKING_OFF, TurnId, WorkflowChoice,
 };
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-/// The commands every node of a tree starts from, which a tree takes when
-/// it opens and keeps until it closes; `revision` tells two toolsets with
+/// The commands every node of a tree starts from, which live trees refresh in
+/// place when plugins or features change; `revision` tells two toolsets with
 /// other commands apart.
 #[derive(Clone)]
 pub struct Toolset {
@@ -557,12 +557,14 @@ pub trait DeviceResolver: 'static {
     }
 }
 
-/// What a context source tells the node: its block's text, and for the
-/// instructions source what the text holds.
+/// What a context source tells the node: its block's text, for the
+/// instructions source what the text holds, and for capability sources the
+/// active capability snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextAnswer {
     pub text: String,
     pub instructions: Vec<InstructionEntry>,
+    pub capabilities: Option<Vec<CapabilityRecord>>,
 }
 
 impl From<String> for ContextAnswer {
@@ -570,6 +572,7 @@ impl From<String> for ContextAnswer {
         Self {
             text,
             instructions: Vec::new(),
+            capabilities: None,
         }
     }
 }
@@ -586,6 +589,8 @@ pub struct SeenBlock<'a> {
     pub current: bool,
     /// When the block was written.
     pub created_at: jush_shared_types::Timestamp,
+    /// The capability snapshot recorded by a capability context block.
+    pub capabilities: Option<&'a [CapabilityRecord]>,
 }
 
 /// One source of what the model must learn before a request, such as the

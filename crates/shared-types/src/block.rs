@@ -332,7 +332,10 @@ pub mod client_block {
 
     /// `block` as a client receives it.
     pub(super) fn sent(block: &Block) -> Cow<'_, Block> {
-        let stripped_context = matches!(block, Block::Context(context) if context.before_opening);
+        let stripped_context = matches!(
+            block,
+            Block::Context(context) if context.before_opening || context.capabilities.is_some()
+        );
         if block.entries().is_empty() && !stripped_context {
             return Cow::Borrowed(block);
         }
@@ -342,6 +345,7 @@ pub mod client_block {
         }
         if let Block::Context(context) = &mut sent {
             context.before_opening = false;
+            context.capabilities = None;
         }
         Cow::Owned(sent)
     }
@@ -538,19 +542,71 @@ pub struct ContextBlock {
     #[schemars(skip)]
     #[garde(skip)]
     pub before_opening: bool,
+    /// The active capability set recorded by a [`CAPABILITIES_SOURCE`] or
+    /// [`NODE_CAPABILITIES_SOURCE`] block, so later diff checks never parse
+    /// prose back out of `text`. `Some(vec![])` records that every capability
+    /// of that source is now disabled; `None` on other sources and legacy
+    /// blocks. Never sent to clients ([`client_block`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    #[garde(skip)]
+    pub capabilities: Option<Vec<CapabilityRecord>>,
+}
+
+/// One active capability recorded on a [`ContextBlock`], for exact diffing
+/// across turns without parsing prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CapabilityRecord {
+    pub id: String,
+    pub label: String,
+    /// First 16 hex digits of SHA-256 over the rendered capability text.
+    pub hash: String,
 }
 
 /// The context source of the user's personal instructions and the
 /// project's instruction files, whose block replay sends whole.
 pub const INSTRUCTIONS_SOURCE: &str = "instructions";
 
-/// Whether replay sends a context block of `source` whole: the instructions,
-/// pinned documents, and persistent-mode guidance, each bounded by its owner.
-/// Replay keeps only the start and the end of any other long text.
+/// The context source of the user's toggleable capabilities (command plugins
+/// and their enabled features), emitted before `instructions` and `execution`
+/// so sibling nodes share its prompt-cache prefix. No plugin may use this id.
+pub const CAPABILITIES_SOURCE: &str = "capabilities";
+
+/// The context source of a node's own toggleable capabilities (subagents),
+/// emitted after the shared prefix breakpoint so nodes with different spawning
+/// rights keep their shared cache prefix aligned. No plugin may use this id
+/// (`_` is forbidden in plugin ids).
+pub const NODE_CAPABILITIES_SOURCE: &str = "node_capabilities";
+
+/// Whether replay sends a context block of `source` whole: instructions,
+/// pinned documents, persistent-mode guidance, and capability blocks, each
+/// bounded by its owner. Replay keeps only the start and the end of any other
+/// long text.
 pub fn sent_whole(source: &str) -> bool {
     source == INSTRUCTIONS_SOURCE
         || source == PINNED_DOCUMENTS_SOURCE
         || source == PERSISTENT_MODE_SOURCE
+        || source == CAPABILITIES_SOURCE
+        || source == NODE_CAPABILITIES_SOURCE
+}
+
+/// Whether replay emits a context block of `source` as
+/// `InferenceItem::DeveloperContext` (`role: "developer"` on Responses API
+/// providers, verbatim user text elsewhere).
+pub fn is_developer_context(source: &str) -> bool {
+    source == PERSISTENT_MODE_SOURCE
+        || source == CAPABILITIES_SOURCE
+        || source == NODE_CAPABILITIES_SOURCE
+}
+
+/// Whether `source` belongs to the leading user-wide prefix placed ahead of
+/// node-scoped context so explicit cache breakpoints align across sibling
+/// nodes (`capabilities`, `instructions`, `execution`).
+pub fn is_shared_prefix_source(source: &str) -> bool {
+    source == CAPABILITIES_SOURCE
+        || source == INSTRUCTIONS_SOURCE
+        || source == EXECUTION_SOURCE
 }
 
 /// The context source of persistent-mode instructions and turn time budgets

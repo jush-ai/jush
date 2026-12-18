@@ -309,8 +309,7 @@
   "notices": {
     "deviceOffline": "{name} está sin conexión.",
     "moveDevice": "Mover a otro dispositivo…",
-    "deviceOfflineLastSeen": "{name} está sin conexión. Última conexión: {time}.",
-    "pluginsChanged": "Los plugins cambiaron"
+    "deviceOfflineLastSeen": "{name} está sin conexión. Última conexión: {time}."
   },
   "composer": {
     "placeholder": "Pregunta lo que quieras…",

@@ -116,16 +116,18 @@ fn group_at<'a>(tree: &'a Node<NativeOperation>, path: &[String]) -> Option<&'a 
 }
 
 /// `tree` without the leaves of the features `on` turns down, its groups
-/// saying the sentences of those left on; none when nothing is left.
+/// saying the sentences of those left on and recording `disabled_reason` on
+/// each omitted leaf; none when nothing is left.
 pub(crate) fn narrow(
     tree: &Node<NativeOperation>,
     features: &[Feature],
     on: impl Fn(&Feature) -> bool,
+    disabled_reason: Option<&str>,
 ) -> Option<Node<NativeOperation>> {
     if features.iter().all(&on) {
         return Some(tree.clone());
     }
-    narrow_at(tree, &mut Vec::new(), features, &on)
+    narrow_at(tree, &mut Vec::new(), features, &on, disabled_reason)
 }
 
 fn narrow_at(
@@ -133,6 +135,7 @@ fn narrow_at(
     path: &mut Vec<String>,
     features: &[Feature],
     on: &impl Fn(&Feature) -> bool,
+    disabled_reason: Option<&str>,
 ) -> Option<Node<NativeOperation>> {
     let Node::Group(group) = node else {
         return Some(node.clone());
@@ -140,21 +143,36 @@ fn narrow_at(
     path.push(group.name.clone());
     let own: Vec<&Feature> = features.iter().filter(|feature| feature.group == *path).collect();
     let narrowed = if own.is_empty() {
-        let subcommands: Vec<_> = group
-            .subcommands
-            .iter()
-            .filter_map(|child| narrow_at(child, path, features, on))
-            .collect();
+        let mut subcommands = Vec::with_capacity(group.subcommands.len());
+        let mut disabled = group.disabled.clone();
+        for child in &group.subcommands {
+            if let Some(kept) = narrow_at(child, path, features, on, disabled_reason) {
+                subcommands.push(kept);
+            } else if let Some(reason) = disabled_reason {
+                disabled.insert(child.name().to_owned(), reason.to_owned());
+            }
+        }
         (!subcommands.is_empty()).then(|| {
             Node::Group(Group {
                 subcommands,
+                disabled,
                 ..group.clone()
             })
         })
     } else if own.iter().all(|feature| on(feature)) {
         Some(node.clone())
     } else {
-        let kept: Vec<&Feature> = own.into_iter().filter(|feature| on(feature)).collect();
+        let mut kept: Vec<&Feature> = Vec::new();
+        let mut disabled = group.disabled.clone();
+        for feature in own {
+            if on(feature) {
+                kept.push(feature);
+            } else if let Some(reason) = disabled_reason {
+                for leaf in &feature.leaves {
+                    disabled.insert(leaf.clone(), reason.to_owned());
+                }
+            }
+        }
         let leaves: BTreeSet<&str> = kept
             .iter()
             .flat_map(|feature| feature.leaves.iter().map(String::as_str))
@@ -169,6 +187,7 @@ fn narrow_at(
                     .index_entry
                     .as_ref()
                     .map(|_| joined(|feature| &feature.index_entry)),
+                disabled,
                 subcommands: group
                     .subcommands
                     .iter()

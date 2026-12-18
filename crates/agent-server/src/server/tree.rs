@@ -49,7 +49,7 @@ use jush_agent_transcript::IdSource;
 use jush_conversation_lane_protocol::{
     AgentCost, AgentCode, AgentRole, CacheChart, RequestOutput, STORED_EPOCH, ServerFrame, ShellStatus, TranscriptPatch, Version,
 };
-use jush_device_interface::{CommandSet, PageState, PageView, RegisterError, ShellEnvironment};
+use jush_device_interface::{PageState, PageView, RegisterError, ShellEnvironment};
 use jush_shared_gates::{ActivityGate, KeyedSerialGate, Reservation};
 use jush_shared_types::{Clock, CommandId, ModelSelection, NodeId, SessionPhase};
 use futures_util::future::join_all;
@@ -101,6 +101,9 @@ pub struct Tree<H: DeviceResolver> {
     starts: KeyedSerialGate<NodeId>,
     /// Serializes the passes that bring children's setups current (`setups`).
     setups: tokio::sync::Mutex<()>,
+    /// Serializes refreshes of the tree's installed command sets so concurrent
+    /// plugin, subagent, or workflow switches never install stale commands.
+    commands_refresh: tokio::sync::Mutex<()>,
     /// One more at each of those passes.
     setups_epoch: Cell<u64>,
     /// The starts under way past their owner's check, by owner: a node
@@ -120,8 +123,6 @@ pub struct Tree<H: DeviceResolver> {
     /// Every action of the tree holds a lease on it, and so does a child's
     /// creation; a target switch or an archive reserves it.
     admission: ActivityGate,
-    /// The revision of the toolset the tree opened with.
-    toolset: Rc<str>,
     store: Rc<dyn AgentTreeStore>,
     clock: Arc<dyn Clock>,
     ids: Rc<dyn IdSource>,
@@ -414,35 +415,73 @@ pub(crate) enum CommandPlace<H: DeviceResolver> {
 }
 
 impl<H: DeviceResolver> Tree<H> {
-    /// The revision of the toolset the tree opened with, which the product
-    /// compares with its current one: its nodes' system prompts list those
-    /// commands, whichever commands they have now.
-    pub fn toolset(&self) -> &str {
-        &self.toolset
+    /// Whether this conversation holds any live or archived subagent.
+    pub(crate) fn has_subagents(&self) -> bool {
+        !self.children.borrow().is_empty() || !self.summaries.borrow().is_empty()
     }
 
-    /// Gives every live node of the tree, the root, each child and each side
-    /// question, the product's commands `inherited` with its own runtime
-    /// groups, as the user's switch of a plugin asks.
-    pub(crate) fn adopt_commands(
+    /// Resolves the active [`super::commands::SubagentCapability`] for a node
+    /// of this tree.
+    pub(crate) async fn subagent_capability(
+        &self,
+        server: &AgentServer<H>,
+        role: NodeRole,
+        node_can_spawn: bool,
+    ) -> super::commands::SubagentCapability {
+        let spawning = server.spawning_allowed(self.root.id()).await;
+        super::commands::SubagentCapability::for_node(
+            role,
+            node_can_spawn,
+            spawning,
+            self.has_subagents(),
+        )
+    }
+
+    /// Re-reads the latest product toolset and subagent permission state under
+    /// a per-tree lock and applies the resulting command set synchronously to
+    /// every live node of the tree (root, children, and side questions).
+    pub(crate) async fn refresh_commands(
         &self,
         server: &Rc<AgentServer<H>>,
-        inherited: &Rc<CommandSet>,
-    ) -> Result<(), RegisterError> {
-        let children = self.children.borrow().values().map(|child| child.node().clone()).collect::<Vec<_>>();
-        let sides = self.sides.borrow().values().map(|side| side.node().clone()).collect::<Vec<_>>();
-        let nodes = std::iter::once((self.root.clone(), true)).chain(
-            children
-                .into_iter()
-                .chain(sides)
-                .map(|node| {
-                    let can_spawn = node.record().can_spawn_subagents;
-                    (node, can_spawn)
-                }),
-        );
-        for (node, can_spawn) in nodes {
-            let commands = server.runtime_commands(inherited, can_spawn)?;
-            node.replace_commands(inherited.clone(), commands);
+    ) -> Result<(), String> {
+        let _guard = self.commands_refresh.lock().await;
+        let toolset = server.toolset().await?;
+        let inherited = toolset.commands;
+        let spawning = server.spawning_allowed(self.root.id()).await;
+        let has_subagents = self.has_subagents();
+        let children = self
+            .children
+            .borrow()
+            .values()
+            .map(|child| child.node().clone())
+            .collect::<Vec<_>>();
+        let sides = self
+            .sides
+            .borrow()
+            .values()
+            .map(|side| side.node().clone())
+            .collect::<Vec<_>>();
+        let nodes = std::iter::once((self.root.clone(), NodeRole::Root, true))
+            .chain(children.into_iter().map(|node| {
+                let can_spawn = node.record().can_spawn_subagents;
+                (node, NodeRole::Child, can_spawn)
+            }))
+            .chain(
+                sides
+                    .into_iter()
+                    .map(|node| (node, NodeRole::Side, false)),
+            );
+        for (node, role, can_spawn) in nodes {
+            let capability = super::commands::SubagentCapability::for_node(
+                role,
+                can_spawn,
+                spawning,
+                has_subagents,
+            );
+            let commands = server
+                .runtime_commands(&inherited, capability)
+                .map_err(|error| error.to_string())?;
+            node.replace_commands(inherited.clone(), commands, capability);
         }
         Ok(())
     }
@@ -458,9 +497,9 @@ impl<H: DeviceResolver> Tree<H> {
         root: &NodeId,
     ) -> Result<(Rc<Self>, Option<Continuation>), OpenError> {
         let deps = &server.deps;
+        let commands_epoch = server.commands_epoch();
         let toolset = server.toolset().await.map_err(OpenError::Toolset)?;
         let inherited = toolset.commands.clone();
-        let commands = server.runtime_commands(&inherited, true)?;
         let store = (deps.stores)(root);
         let admission = ActivityGate::new();
         let model = deps.providers.selection(root).await?;
@@ -468,6 +507,14 @@ impl<H: DeviceResolver> Tree<H> {
             .await
             .map_err(AssembleError::from)?;
         let subagents = store.subagents().await.map_err(AssembleError::from)?;
+        let spawning = server.spawning_allowed(root).await;
+        let capability = super::commands::SubagentCapability::for_node(
+            NodeRole::Root,
+            true,
+            spawning,
+            !subagents.is_empty(),
+        );
+        let commands = server.runtime_commands(&inherited, capability)?;
         let selections: Vec<ModelSelection> = subagents.iter().map(|stored| stored.model().clone()).collect();
         let models = deps.subagents.runs_on(&selections).await;
         let mut summaries = BTreeMap::new();
@@ -508,6 +555,7 @@ impl<H: DeviceResolver> Tree<H> {
             context: deps.context.clone(),
             inherited,
             commands,
+            subagent_capability: capability,
             store: store.clone(),
             shells: deps.shells.clone(),
             feed: live.feed(None),
@@ -605,13 +653,13 @@ impl<H: DeviceResolver> Tree<H> {
                 changes,
                 starts: KeyedSerialGate::new(),
                 setups: tokio::sync::Mutex::new(()),
+                commands_refresh: tokio::sync::Mutex::new(()),
                 setups_epoch: Cell::new(0),
                 starting: RefCell::new(HashMap::new()),
                 delivering: RefCell::new(HashMap::new()),
                 admitted: Cell::new(0),
                 lifecycle: TaskTracker::new(),
                 admission,
-                toolset: toolset.revision,
                 store,
                 clock: deps.clock.clone(),
                 ids: deps.ids.clone(),
@@ -631,6 +679,16 @@ impl<H: DeviceResolver> Tree<H> {
             }
         });
         server.trees.borrow_mut().insert(root.clone(), tree.clone());
+        if server.commands_epoch() != commands_epoch
+            && let Err(error) = tree.refresh_commands(server).await
+        {
+            tracing::error!(
+                event = "tree_commands.open_reconcile_failed",
+                conversation = %root,
+                %error,
+                "could not reconcile tree commands after concurrent switch during open"
+            );
+        }
         tree.placement().await;
         tree.show_subagents();
         // Read once the tree is listed, so a ledger row announced meanwhile

@@ -82,8 +82,6 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   metadataRun: string | null
   /** The version of the conversation's agents the page holds; null before it holds any. */
   agentsHeld: Version | null
-  /** The open tree runs with commands of plugins since turned on or off; a reload would change it. */
-  pluginsChanged: boolean
   /** The speed of the root's last turn, which the chips row shows once no reading does. */
   turnSpeed: TurnSpeed | null
   /** The replies the user is likely to send after the root's latest answer, as the metadata brings them; null while none are kept. */

@@ -71,6 +71,7 @@
 //!
 //! The crate creates no session, node or tree and owns no shell interpreter.
 
+mod capabilities;
 mod environments;
 mod frames;
 mod input;
@@ -104,6 +105,7 @@ use jush_shared_types::{CommandId, NodeId, Sequence};
 use futures_util::{future::LocalBoxFuture, stream::FuturesUnordered};
 use tokio_util::sync::CancellationToken;
 
+pub use capabilities::{CapabilityEntry, capability_record, diff_capabilities};
 pub use environments::{Environments, Stopper};
 use environments::Handle;
 pub use frames::{shell_output, shell_status, stored_running_commands};
@@ -528,6 +530,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             }),
             exit,
         );
+        let has_file_view = self.commands.borrow().has_leaf(&["jush", "file", "view"]);
         let mut outcome = result::shell_outcome(
             &status,
             &call.model.model,
@@ -536,6 +539,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
                 moved,
                 unreachable: None,
             },
+            has_file_view,
         )
         .await;
         if running {

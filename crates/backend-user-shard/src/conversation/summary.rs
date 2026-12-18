@@ -127,11 +127,6 @@ impl Shard {
 
     /// What a page shows of `record` while it shows the conversation.
     pub async fn conversation_metadata(&self, record: ConversationRecord) -> Result<ConversationMetadata, StorageError> {
-        let tree = self.agent().tree(&root_of(&record.id));
-        let plugins_changed = match &tree {
-            Some(tree) => tree.toolset() != self.plugins().revision().await.map_err(StorageError::from)?,
-            None => false,
-        };
         let facts = self.summary_facts(&record.id).await;
         let resolved = self.device_shard().resolve_target(&record).await?;
         let services = self.services();
@@ -174,7 +169,6 @@ impl Shard {
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,
             suggested_replies: services.control.suggested_replies(record.id.clone()).await?,
-            plugins_changed,
             notifications_card,
             other_cost,
             first_call_at,

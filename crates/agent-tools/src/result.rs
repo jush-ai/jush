@@ -110,6 +110,7 @@ pub(super) async fn shell_outcome(
     model: &Model,
     limits: RequestLimits,
     look: Look,
+    has_file_view: bool,
 ) -> ToolOutcome {
     let text = unseen_output(status);
     let ended_with = match &status.state {
@@ -122,7 +123,9 @@ pub(super) async fn shell_outcome(
         CommandState::Running { .. } | CommandState::Aborted => None,
     };
     let (media, lines) = match ended_with {
-        Some((media, binary_stdout)) => attached_media(media, binary_stdout, model, limits).await,
+        Some((media, binary_stdout)) => {
+            attached_media(media, binary_stdout, model, limits, has_file_view).await
+        }
         None => (Vec::new(), Vec::new()),
     };
     // The lines about the media are text of the same result, which a
@@ -655,7 +658,7 @@ pub async fn report_media(
     model: &Model,
     limits: RequestLimits,
 ) -> Vec<ResultPart> {
-    let (mut parts, lines) = attached_media(media, None, model, limits).await;
+    let (mut parts, lines) = attached_media(media, None, model, limits, false).await;
     if !lines.is_empty() {
         parts.push(ResultPart::Text(lines.join("\n")));
     }
@@ -673,6 +676,7 @@ async fn attached_media(
     binary: Option<&BinaryOutput>,
     model: &Model,
     limits: RequestLimits,
+    has_file_view: bool,
 ) -> (Vec<ResultPart>, Vec<String>) {
     let mut budget = Budget::new(limits);
     let mut parts = Vec::new();
@@ -683,8 +687,13 @@ async fn attached_media(
         lines.extend(line);
     }
     if let Some(binary) = binary {
+        let hint = if has_file_view {
+            "to look at an image, a video, audio or a PDF, pipe it into jush file view; to keep it, redirect it to a file"
+        } else {
+            "to keep it, redirect it to a file"
+        };
         lines.push(format!(
-            "[binary stdout, {} bytes: not shown; to look at an image, a video, audio or a PDF, pipe it into jush file view; to keep it, redirect it to a file]",
+            "[binary stdout, {} bytes: not shown; {hint}]",
             binary.info.total_bytes
         ));
     }

@@ -338,6 +338,18 @@ impl Shard {
             self.fail_waiting_for(record, device).await?;
         }
         self.switched(&record.id).await;
+        if let Err(error) = self
+            .agent()
+            .adopt_tree_commands(&jush_backend_device_access::root_of(&record.id))
+            .await
+        {
+            tracing::error!(
+                event = "subagent_commands.target_switch_failed",
+                conversation = %record.id,
+                %error,
+                "the open conversation could not refresh its commands after a target move"
+            );
+        }
         if let Some(left) = switched.switch.from.device()
             && Some(left) != switched.switch.to.device()
         {
@@ -583,6 +595,20 @@ impl Shard {
         let mut results = Vec::new();
         for (fields, change) in changes {
             let outcome = self.transition_switching(id, change, &CancellationToken::new()).await;
+            if outcome.is_ok()
+                && fields.contains(&PatchField::Workflow)
+                && let Err(error) = self
+                    .agent()
+                    .adopt_tree_commands(&jush_backend_device_access::root_of(id))
+                    .await
+            {
+                tracing::error!(
+                    event = "subagent_commands.workflow_switch_failed",
+                    conversation = %id,
+                    %error,
+                    "the open conversation could not update its subagent commands after a workflow change"
+                );
+            }
             for field in fields {
                 let result = match &outcome {
                     Ok(_) => FieldResult::Applied { field },

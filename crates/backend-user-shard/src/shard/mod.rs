@@ -27,7 +27,6 @@ pub use self::adoption::KeptJobs;
 pub use self::media_jobs::start_media_followers;
 mod plugins;
 
-pub use self::plugins::ReloadRefusal;
 pub mod device_requests;
 mod policy;
 pub mod port_forwards;

@@ -21,7 +21,6 @@ use axum::http::header::{
 };
 use axum::response::{IntoResponse, Response};
 use jush_plugin_host::{PageCall, PageCallError, SwitchError};
-use jush_backend_user_shard::shard::ReloadRefusal;
 use jush_plugin_interface::{PluginError, PortRefusal};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::UserId;
@@ -134,35 +133,6 @@ fn switch_answer(switched: Result<(), SwitchError>) -> Result<StatusCode, ApiErr
             error.to_string(),
         )),
         Err(SwitchError::Storage(error)) => Err(error.into()),
-    }
-}
-
-/// `POST /conversations/:id/reload`: closes the conversation's tree so
-/// that it opens again with the caller's current plugins.
-pub(super) async fn reload(
-    State(state): State<AppState>,
-    AuthUser(user): AuthUser,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let record = owned(&state.services, &user.id, &id).await?;
-    let reloaded = state
-        .shards
-        .of(&user.id)
-        .call(move |shard, _| async move { shard.reload_conversation(&record.id).await })
-        .await?;
-    match reloaded {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(ReloadRefusal::Access(error)) => Err(error.into()),
-        Err(error @ ReloadRefusal::Archived) => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::ConversationArchived,
-            error.to_string(),
-        )),
-        Err(error @ ReloadRefusal::Working) => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::TurnInFlight,
-            error.to_string(),
-        )),
     }
 }
 

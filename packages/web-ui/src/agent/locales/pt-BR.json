@@ -309,8 +309,7 @@
   "notices": {
     "deviceOffline": "{name} está offline.",
     "moveDevice": "Mover para outro dispositivo…",
-    "deviceOfflineLastSeen": "{name} está offline. Visto por último {time}.",
-    "pluginsChanged": "Os plugins mudaram"
+    "deviceOfflineLastSeen": "{name} está offline. Visto por último {time}."
   },
   "composer": {
     "placeholder": "Pergunte alguma coisa…",

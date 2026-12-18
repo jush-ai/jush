@@ -905,12 +905,16 @@ impl<H: DeviceResolver> Tree<H> {
             identity: deps.instructions.clone(),
             added: record.instructions.as_deref().map(Rc::from),
         };
+        let commands_epoch = server.commands_epoch();
         let inherited = owner.inherited_commands();
         let can_spawn = record.can_spawn_subagents;
+        let capability = self
+            .subagent_capability(server, NodeRole::Child, can_spawn)
+            .await;
         let commands = server
-            .runtime_commands(&inherited, can_spawn)
+            .runtime_commands(&inherited, capability)
             .map_err(|error| error.to_string())?;
-        let preamble = subagent_preamble(record.number, owner.record().number, can_spawn);
+        let preamble = subagent_preamble(record.number, owner.record().number);
         let feed = self.live.feed(Some(record.id.clone()));
         let assembled = node::assemble(NodeSpec {
             origin,
@@ -926,6 +930,7 @@ impl<H: DeviceResolver> Tree<H> {
             context: deps.context.clone(),
             inherited,
             commands,
+            subagent_capability: capability,
             store: self.store.clone(),
             shells: deps.shells.clone(),
             feed,
@@ -946,8 +951,14 @@ impl<H: DeviceResolver> Tree<H> {
             refused.discard().await;
         }
         self.placement().await;
+        let had_sides = !self.sides.borrow().is_empty();
         let child = self.attach_child(assembled.node, runs_on);
         drop(slot);
+        if (server.commands_epoch() != commands_epoch || had_sides)
+            && let Err(error) = self.refresh_commands(server).await
+        {
+            self.report(format!("subagent {} could not reconcile commands: {error}", child.id()));
+        }
         let id = child.id().clone();
         if let Some(continuation) = assembled.continuation
             && let Err(error) = child.node.continue_from(continuation).await
@@ -2437,17 +2448,14 @@ fn bounded(text: &str) -> &str {
 }
 
 /// The child's preamble, after the one it inherits (`crates/agent-server/src/node/mod.rs`).
-pub(super) fn subagent_preamble(child: u64, parent: u64, can_spawn: bool) -> String {
-    let spawning = if can_spawn {
-        "`jush agent spawn` spawns your own children."
-    } else {
-        "This session may not spawn subagents."
-    };
-    [
-        format!("You are agent {child} of this conversation, a subagent of agent {parent}: its messages reach you as user messages, and what you write reaches it."),
-        spawning.to_owned(),
-    ]
-    .join("\n")
+///
+/// Spawning rights live in `node_capabilities` rather than here so edits to a
+/// profile's `can_spawn` take effect cleanly via `<capability_update>` without
+/// duplicating the rule in the preamble.
+pub(super) fn subagent_preamble(child: u64, parent: u64) -> String {
+    format!(
+        "You are agent {child} of this conversation, a subagent of agent {parent}: its messages reach you as user messages, and what you write reaches it."
+    )
 }
 
 /// What a child's supervision observed of its transcript: when it last did

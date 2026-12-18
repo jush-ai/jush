@@ -718,7 +718,6 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             "/subagents/profiles/{id}",
             patch(subagents::patch).delete(subagents::delete),
         )
-        .route("/conversations/{id}/reload", post(plugins::reload))
         .route("/sidebar/reorder", post(sidebar::reorder))
         .route(
             "/projects",

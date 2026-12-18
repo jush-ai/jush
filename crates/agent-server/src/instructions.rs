@@ -222,7 +222,11 @@ pub fn render(
         text.push_str(&entry.section(&workflow.text));
         instructions.push(entry);
     }
-    Some(ContextAnswer { text, instructions })
+    Some(ContextAnswer {
+        text,
+        instructions,
+        capabilities: None,
+    })
 }
 
 /// Returns `path` relative to `cwd` (with `/` separators) when `path` lies

@@ -20,16 +20,18 @@
 //! ```text
 //!              on                          off
 //! instance     made at its first request   dropped with its tasks
-//! commands     in every open tree          gone: a call fails as any
-//!                                          unknown command does
-//! devices        opened again on demand      its packages' residents stop
-//! work tabs   opened again on demand      closed
+//! commands     in every open tree          refused directly as disabled,
+//!                                          omitted from `--help`
+//! devices      opened again on demand      its packages' residents stop
+//! work tabs    opened again on demand      closed
 //! data         kept either way
 //! ```
 //!
-//! An open tree's commands follow a switch at once, but its system prompt,
-//! which is rendered once, keeps listing the commands it opened with until it
-//! opens again, which a reload offers.
+//! Both an open tree's commands and the model's context follow a switch at
+//! once: plugin commands reach the model through appended `capabilities`
+//! context blocks rather than the static system prompt, so switching a plugin
+//! or feature takes effect on the next request without invalidating the prompt
+//! cache.
 //!
 //! Plugins are trusted with every user's data: a plugin serves every user of
 //! the program, and choosing the plugins is the deployment's decision, made
@@ -53,6 +55,7 @@ pub use oauth::{Callback, CallbackError};
 pub use web::client as web_client;
 pub use features::FeatureError;
 pub use registry::{Registry, RegistryError};
+pub use commands::PluginCapability;
 pub use user::{
     ReadOn,
     ContextAsk, Lost, MediaCall, PageCall, PageCallError, WorkError, PluginToolset, ProductPort,

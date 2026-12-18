@@ -481,7 +481,6 @@ export const useConversations = defineStore('conversations', () => {
     }
     conversation.cwd = shown.cwd
     conversation.workflow = shown.workflow
-    conversation.pluginsChanged = shown.pluginsChanged
     conversation.turnSpeed = shown.turnSpeed
     conversation.suggestedReplies = shown.suggestedReplies
     if (shown.model) {
@@ -575,7 +574,6 @@ export const useConversations = defineStore('conversations', () => {
       metadataRun: null,
       agentsHeld: null,
       cwd: local.cwd ?? '',
-      pluginsChanged: false,
       turnSpeed: null,
       suggestedReplies: null,
       workflows: null,
@@ -3174,24 +3172,6 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   /**
-   * Opens the conversation's tree again with the plugins the user has on; its
-   * lane is closed and reconnects, and the summary stops offering the reload.
-   */
-  async function reloadPlugins(conversation: Conversation): Promise<void> {
-    try {
-      await apiRequest(
-        `/conversations/${encodeURIComponent(conversation.id)}/reload`,
-        { method: 'POST', signal: lifetime.signal },
-      )
-    } catch (error) {
-      // A conversation another page deleted meanwhile has nothing to reload.
-      if (errorCode(error) !== 'conversation_not_found') {
-        report('failures.reloadConversation', t('failures.reloadConversation'), error)
-      }
-    }
-  }
-
-  /**
    * Unpins a document the conversation's main agent pinned, which the agent
    * learns before its next request; the chip leaves with the metadata the
    * socket sends.
@@ -4827,12 +4807,6 @@ export const useConversations = defineStore('conversations', () => {
       changeConversations(
         [conversation.id],
         () => detachDevice(conversation, deviceId),
-        undefined,
-      ),
-    reloadPlugins: (conversation: Conversation) =>
-      changeConversations(
-        [conversation.id],
-        () => reloadPlugins(conversation),
         undefined,
       ),
     unpin,

@@ -170,6 +170,7 @@ impl SessionRuntime for TestRuntime {
             text: text.into(),
             instructions: Vec::new(),
             cwd: None,
+            capabilities: None,
         });
         let news: Vec<NewContext> = execution
             .into_iter()

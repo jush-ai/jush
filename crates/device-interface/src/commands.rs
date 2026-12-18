@@ -111,6 +111,7 @@ impl CommandSet {
         let group = group_mut(&mut root, below)
             .ok_or_else(|| RegisterError(format!("\"{named}\" is not a group")))?;
         let name = declared.tree.name().to_owned();
+        group.disabled.remove(&name);
         match group
             .subcommands
             .iter_mut()
@@ -146,6 +147,37 @@ impl CommandSet {
         Ok(())
     }
 
+    /// Removes subcommand `name` (if present) from the group at `parent` and
+    /// records `reason` in `disabled` so invoking it fails directly without
+    /// listing it in `--help`.
+    pub fn disable_subcommand(
+        &mut self,
+        parent: &[&str],
+        name: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<(), RegisterError> {
+        let name = name.into();
+        let named = parent.join(" ");
+        let (root_name, below) = parent
+            .split_first()
+            .ok_or_else(|| RegisterError("disable_subcommand names its parent group".into()))?;
+        let index = self
+            .roots
+            .iter()
+            .position(|root| root.name() == *root_name)
+            .ok_or_else(|| RegisterError(format!("command \"{root_name}\" is not registered")))?;
+        let mut root = self.roots[index].clone();
+        let group = group_mut(&mut root, below)
+            .ok_or_else(|| RegisterError(format!("\"{named}\" is not a group")))?;
+        group.subcommands.retain(|child| child.name() != name);
+        group.disabled.insert(name.clone(), reason.into());
+        let prefix: Vec<String> = parent.iter().map(|part| (*part).to_owned()).collect();
+        let removed = [prefix, vec![name]].concat();
+        self.handlers.retain(|path, _| !path.starts_with(&removed));
+        self.roots[index] = root;
+        Ok(())
+    }
+
     /// The commands whose leaf paths `keep` accepts; a group left without
     /// subcommands goes too.
     pub fn filter(&self, keep: impl Fn(&[String]) -> bool) -> CommandSet {
@@ -168,6 +200,27 @@ impl CommandSet {
     /// The root commands' declarations, in registration order.
     pub fn declarations(&self) -> impl Iterator<Item = &Node<NativeOperation>> {
         self.roots.iter()
+    }
+
+    /// Whether `path` resolves to an enabled leaf command in the set, such as
+    /// `&["jush", "file", "view"]`.
+    pub fn has_leaf(&self, path: &[&str]) -> bool {
+        let Some((root_name, rest)) = path.split_first() else {
+            return false;
+        };
+        let Some(mut node) = self.roots.iter().find(|root| root.name() == *root_name) else {
+            return false;
+        };
+        for name in rest {
+            node = match node {
+                Node::Group(group) => match group.subcommands.iter().find(|child| child.name() == *name) {
+                    Some(child) => child,
+                    None => return false,
+                },
+                Node::Leaf(_) => return false,
+            };
+        }
+        matches!(node, Node::Leaf(_))
     }
 
     /// The model's capability index of the set's top-level groups;
@@ -373,6 +426,7 @@ fn keep_leaves(
                     summary: group.summary.clone(),
                     index_entry: group.index_entry.clone(),
                     details: group.details.clone(),
+                    disabled: group.disabled.clone(),
                     subcommands,
                 })
             })

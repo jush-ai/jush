@@ -16,8 +16,8 @@ use jush_agent_transcript::TextBudget;
 use jush_provider_common::{RequestLimits, ResultPart, ToolDefinition};
 use jush_shared_gates::{GateLease, Reservation};
 use jush_shared_types::{
-    CommandId, CommandReport, InstructionEntry, ModelSelection, NodeId, ShellToolView,
-    ToolView, TurnId,
+    CapabilityRecord, CommandId, CommandReport, InstructionEntry, ModelSelection, NodeId,
+    ShellToolView, ToolView, TurnId,
 };
 use futures_util::{future::LocalBoxFuture, stream::LocalBoxStream};
 use serde_json::Value;
@@ -327,17 +327,21 @@ pub struct SeenContext<'a> {
     pub current: bool,
     /// When the block was written.
     pub created_at: jush_shared_types::Timestamp,
+    /// The capability snapshot recorded by a capability context block.
+    pub capabilities: Option<&'a [CapabilityRecord]>,
 }
 
 /// What one context source answered: a new block's source and text, for
-/// the instructions source what the text holds, and for the working
-/// directory source the directory it names.
+/// the instructions source what the text holds, for the working directory
+/// source the directory it names, and for capability sources the active
+/// capability snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewContext {
     pub source: String,
     pub text: String,
     pub instructions: Vec<InstructionEntry>,
     pub cwd: Option<String>,
+    pub capabilities: Option<Vec<CapabilityRecord>>,
 }
 
 /// One call of a tool.

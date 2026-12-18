@@ -149,6 +149,11 @@ pub struct Group<B = Binding> {
     /// parent's help lists the summary alone.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     pub details: Option<String>,
+    /// Subcommands omitted from `subcommands` because they are currently
+    /// disabled, mapped to the refusal reason shown if invoked. Never listed
+    /// in `--help`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disabled: BTreeMap<String, String>,
     pub subcommands: Vec<Node<B>>,
 }
 
@@ -417,6 +422,7 @@ impl Node<NativeOperation> {
                 summary: group.summary.clone(),
                 index_entry: group.index_entry.clone(),
                 details: group.details.clone(),
+                disabled: group.disabled.clone(),
                 subcommands: group
                     .subcommands
                     .iter()

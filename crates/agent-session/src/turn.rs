@@ -569,20 +569,28 @@ async fn request(
         cancel.check()?;
     }
     let (seen, turn, thinking_effort, turn_started_at) = s.update(|core| {
-        let seen: Vec<(String, String, Vec<InstructionEntry>, bool, jush_shared_types::Timestamp)> =
-            core.replayed()
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Context(context) => Some((
-                        context.source.clone(),
-                        context.text.clone(),
-                        context.instructions.clone(),
-                        core.action_wrote(&context.id),
-                        context.created_at,
-                    )),
-                    _ => None,
-                })
-                .collect();
+        let seen: Vec<(
+            String,
+            String,
+            Vec<InstructionEntry>,
+            bool,
+            jush_shared_types::Timestamp,
+            Option<Vec<jush_shared_types::CapabilityRecord>>,
+        )> = core
+            .replayed()
+            .iter()
+            .filter_map(|block| match block {
+                Block::Context(context) => Some((
+                    context.source.clone(),
+                    context.text.clone(),
+                    context.instructions.clone(),
+                    core.action_wrote(&context.id),
+                    context.created_at,
+                    context.capabilities.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
         let turn = core.turn();
         let effort = core.model.thinking_effort().map(str::to_owned);
         let started_at = core.turn_started_at();
@@ -590,12 +598,13 @@ async fn request(
     });
     let seen: Vec<SeenContext<'_>> = seen
         .iter()
-        .map(|(source, text, instructions, current, created_at)| SeenContext {
+        .map(|(source, text, instructions, current, created_at, capabilities)| SeenContext {
             source,
             text,
             instructions,
             current: *current,
             created_at: *created_at,
+            capabilities: capabilities.as_deref(),
         })
         .collect();
     let meta = crate::runtime::ContextMeta {

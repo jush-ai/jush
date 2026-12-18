@@ -17,6 +17,7 @@
 
 use std::rc::Rc;
 
+use jush_command_declarations::Node;
 use jush_device_interface::{
     CommandSet, Declared, GroupBuilder, RpcError, RpcHandler, RpcInvocation, RpcPort,
 };
@@ -53,14 +54,48 @@ pub(crate) fn compose(
             .expect("the product's groups are a valid `jush` root");
     }
     for (index, registered) in registry.plugins.iter().enumerate() {
+        let manifest = registered.factory.manifest();
         if !include(index) {
+            if user.is_some() && jush {
+                for commands in &registered.commands {
+                    if commands.placement == Placement::Jush {
+                        let _ = set.disable_subcommand(
+                            &[JUSH_ROOT],
+                            commands.tree.name(),
+                            "disabled in Settings > Plugins",
+                        );
+                    }
+                }
+            }
             continue;
         }
-        let features = &registered.factory.manifest().features;
+        let features = &manifest.features;
+        let feature_reason = format!("disabled in Settings > {}", manifest.name);
         for commands in &registered.commands {
-            let Some(tree) = narrow(&commands.tree, features, |feature| on(index, feature)) else {
+            let Some(mut tree) = narrow(
+                &commands.tree,
+                features,
+                |feature| on(index, feature),
+                user.map(|_| feature_reason.as_str()),
+            ) else {
+                if user.is_some() && jush && commands.placement == Placement::Jush {
+                    let _ = set.disable_subcommand(
+                        &[JUSH_ROOT],
+                        commands.tree.name(),
+                        feature_reason.as_str(),
+                    );
+                }
                 continue;
             };
+            // User toolsets omit toggleable plugin groups from the static
+            // system prompt index; they reach the model through appended
+            // `capabilities` context blocks instead. Startup checks keep the
+            // declared index entries so registration still validates them.
+            if user.is_some()
+                && let Node::Group(group) = &mut tree
+            {
+                group.index_entry = Some(String::new());
+            }
             let strip = match commands.placement {
                 Placement::Jush => 1,
                 Placement::Root => 0,
@@ -86,6 +121,54 @@ pub(crate) fn compose(
         }
     }
     Ok(set)
+}
+
+/// One active plugin command group for the appended `capabilities` context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCapability {
+    pub id: String,
+    pub label: String,
+    pub text: String,
+}
+
+/// The active plugin command entries narrowed by `include` and `on`, sorted by
+/// command path so the rendered `<capabilities>` block is deterministic.
+pub(crate) fn capabilities(
+    registry: &Registry,
+    include: impl Fn(usize) -> bool,
+    on: impl Fn(usize, &Feature) -> bool,
+) -> Vec<PluginCapability> {
+    let mut entries = Vec::new();
+    for (index, registered) in registry.plugins.iter().enumerate() {
+        if !include(index) {
+            continue;
+        }
+        let features = &registered.factory.manifest().features;
+        for commands in &registered.commands {
+            let Some(tree) = narrow(&commands.tree, features, |feature| on(index, feature), None)
+            else {
+                continue;
+            };
+            let Node::Group(group) = tree else {
+                continue;
+            };
+            let Some(entry) = group.index_entry.as_deref().filter(|entry| !entry.is_empty()) else {
+                continue;
+            };
+            let label = match commands.placement {
+                Placement::Jush => format!("{JUSH_ROOT} {}", group.name),
+                Placement::Root => group.name.clone(),
+            };
+            let text = format!("- {label}: {entry}");
+            entries.push(PluginCapability {
+                id: format!("plugin:{label}"),
+                label,
+                text,
+            });
+        }
+    }
+    entries.sort_by(|left, right| left.label.cmp(&right.label));
+    entries
 }
 
 /// Forwards an `rpc` call to its plugin, its path from the plugin's own
