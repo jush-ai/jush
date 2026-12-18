@@ -106,6 +106,11 @@ const records: Block[] = [
     'prompt is too long: 214,331 tokens > 200,000 maximum.',
   ),
   errorRecord(
+    'audio_too_large',
+    400,
+    'OpenAI API request failed with HTTP 400: {"error":{"message":"The combined audio input is too large.","type":"invalid_request_error","param":"input","code":"audio_too_large"}}',
+  ),
+  errorRecord(
     'request_too_large',
     413,
     'Anthropic API request failed with HTTP 413: Request exceeds the maximum allowed number of bytes.',

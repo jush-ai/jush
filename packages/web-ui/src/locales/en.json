@@ -295,6 +295,7 @@
     "rate_limit": "The provider is limiting requests.",
     "overloaded": "The provider is overloaded or can’t be reached.",
     "context_length_exceeded": "The conversation is longer than the model’s context.",
+    "audio_too_large": "The audio in this conversation is too large for the provider.",
     "request_too_large": "The request is too large for the provider.",
     "incomplete": "The reply ended before it was complete.",
     "filtered": "The provider’s safety filters stopped this reply.",

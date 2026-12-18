@@ -295,6 +295,7 @@
     "rate_limit": "Le fournisseur limite les requêtes.",
     "overloaded": "Le fournisseur est surchargé ou injoignable.",
     "context_length_exceeded": "La conversation est plus longue que le contexte du modèle.",
+    "audio_too_large": "L’audio de cette conversation est trop volumineux pour le fournisseur.",
     "request_too_large": "La requête est trop volumineuse pour le fournisseur.",
     "incomplete": "La réponse s’est terminée avant d’être complète.",
     "filtered": "Les filtres de sécurité du fournisseur ont arrêté cette réponse.",

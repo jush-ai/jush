@@ -295,6 +295,7 @@
     "rate_limit": "供應商限制了請求頻率。",
     "overloaded": "供應商負載過高或無法連線。",
     "context_length_exceeded": "對話超出了模型的上下文視窗。",
+    "audio_too_large": "對話中的音訊過大，供應商無法處理。",
     "request_too_large": "請求過大，供應商無法處理。",
     "incomplete": "回覆在完成前結束。",
     "filtered": "供應商的安全篩選器攔下了這則回覆。",

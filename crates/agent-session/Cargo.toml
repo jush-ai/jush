@@ -21,7 +21,7 @@ jush-conversation-lane-protocol = { path = "../conversation-lane-protocol" }
 jush-agent-store = { path = "../agent-store" }
 jush-agent-transcript = { path = "../agent-transcript" }
 jush-command-protocol = { path = "../command-protocol" }
-jush-shared-types = { path = "../shared-types" }
+jush-shared-types = { path = "../shared-types", features = ["audio", "mp4"] }
 jush-shared-gates = { path = "../shared-gates" }
 jush-provider-common = { path = "../provider-common" }
 jush-device-interface = { path = "../device-interface" }

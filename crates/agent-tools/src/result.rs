@@ -48,7 +48,7 @@ use jush_device_interface::{
     BinaryOutput, CommandMedium, CommandState, CommandStatus, Newest, OutputText,
     Piece, Seen, Streams, Unreachable, WholeOutput, WholeView,
 };
-use jush_provider_common::{MediaBytes, RequestLimits, ResultPart, MediaKinds};
+use jush_provider_common::{AudioLimits, MediaBytes, RequestLimits, ResultPart, MediaKinds};
 use jush_shared_types::{
     B64Bytes, CommandId, Model, ModelMediaKind, OutputChunk, OutputView, ShellToolView,
     ShellViewStatus, StreamView, ToolView, model_media_type_for,
@@ -607,13 +607,22 @@ fn chars_marker(command: &CommandId, line: u64, from: usize, to: usize, part: us
 /// Bounded because the vendors limit the media of one request.
 const RESULT_MEDIA: usize = 20;
 
+/// Decoded audio accounted for in one tool result against a vendor's audio
+/// limits.
+struct AudioBudget {
+    limits: AudioLimits,
+    hydrated: u64,
+}
+
 /// What a result has attached so far, against its bounds: at most
 /// [`RESULT_MEDIA`] media, whose base64 takes at most half of the body the
-/// model's requests may carry.
+/// model's requests may carry, and whose audio stays within the vendor's
+/// per-clip and combined decoded-audio limits.
 struct Budget {
     attached: usize,
     base64: u64,
     half_body: Option<u64>,
+    audio: Option<AudioBudget>,
 }
 
 impl Budget {
@@ -622,6 +631,7 @@ impl Budget {
             attached: 0,
             base64: 0,
             half_body: limits.body_bytes.map(|bytes| bytes / 2),
+            audio: limits.audio.map(|limits| AudioBudget { limits, hydrated: 0 }),
         }
     }
 
@@ -631,15 +641,69 @@ impl Budget {
             .then(|| format!("a result shows at most {RESULT_MEDIA} media"))
     }
 
-    /// Takes a medium whose base64 is `base64` bytes long, or says why it
-    /// does not fit.
-    fn take(&mut self, base64: u64) -> Result<(), String> {
+    fn check_base64(&self, base64: u64) -> Result<(), String> {
         if let Some(half) = self.half_body
             && self.base64 + base64 > half
         {
             return Err(format!(
                 "its base64 would take the result's media past {half} bytes, half of what this model's requests may carry"
             ));
+        }
+        Ok(())
+    }
+
+    /// Takes a medium whose base64 is `base64` bytes long, or says why it
+    /// does not fit.
+    fn take(&mut self, base64: u64) -> Result<(), String> {
+        self.check_base64(base64)?;
+        self.attached += 1;
+        self.base64 += base64;
+        Ok(())
+    }
+
+    /// Takes an audio recording of `media_type` and raw `bytes`, probing
+    /// container duration off the shard thread (and populating the shared
+    /// content-addressed cache for replay/estimation) and checking per-clip
+    /// duration, combined decoded PCM budget, and base64 body budget atomically
+    /// before mutating state.
+    async fn take_audio(
+        &mut self,
+        media_type: &str,
+        bytes: &bytes::Bytes,
+        base64: u64,
+    ) -> Result<(), String> {
+        self.check_base64(base64)?;
+        let owned_type = media_type.to_owned();
+        let owned_bytes = bytes.clone();
+        let probed = tokio::task::spawn_blocking(move || {
+            let blob = jush_shared_types::BlobRef::of(&owned_bytes);
+            jush_shared_types::audio::cached_duration_seconds(&blob, &owned_type, &owned_bytes)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(audio) = &mut self.audio {
+            if let Some(seconds) = probed
+                && seconds > audio.limits.max_clip_seconds as f64
+            {
+                return Err(format!(
+                    "{} exceeds this model's {} audio limit; split it into shorter clips",
+                    jush_shared_types::audio::format_duration(seconds),
+                    jush_shared_types::audio::format_limit(audio.limits.max_clip_seconds),
+                ));
+            }
+            let seconds = probed.unwrap_or_else(|| {
+                jush_shared_types::audio::fallback_duration_seconds(media_type, bytes.len())
+            });
+            let hydrated = audio.limits.hydrated_bytes(seconds);
+            if audio.hydrated.saturating_add(hydrated) > audio.limits.max_combined_bytes {
+                return Err(if audio.hydrated == 0 {
+                    "exceeds this model's combined audio limit for one request; split it into shorter clips".to_owned()
+                } else {
+                    "would exceed this model's combined audio limit for one request; view it in another call".to_owned()
+                });
+            }
+            audio.hydrated = audio.hydrated.saturating_add(hydrated);
         }
         self.attached += 1;
         self.base64 += base64;
@@ -758,7 +822,12 @@ async fn viewed_medium(
                     not_attached(&format!("over the {MEDIUM_CAP_BYTES}-byte cap")),
                 );
             }
-            if let Err(reason) = budget.take(data.base64_len()) {
+            let admit = if entry.kind == ModelMediaKind::Audio {
+                budget.take_audio(media_type, bytes, data.base64_len()).await
+            } else {
+                budget.take(data.base64_len())
+            };
+            if let Err(reason) = admit {
                 return (None, not_attached(&reason));
             }
             let part = match entry.kind {

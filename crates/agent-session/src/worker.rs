@@ -272,6 +272,7 @@ fn clear(s: &SessionShared) {
     s.update(|core| {
         let model = core.model.clone();
         core.transcript.push_clear(&model);
+        core.reset_audio_eviction();
         core.commit();
         core.take_account(None);
         // The media before the clear are no longer replayed.
@@ -308,6 +309,7 @@ async fn retry(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnErr
             }
         };
         persist::commit_rewrite_held(s, rewind.retained).await?;
+        s.update(SessionCore::reset_audio_eviction);
         rewind.turn
     };
     rerun(s, cancel, turn).await
@@ -368,6 +370,7 @@ async fn resume(
             (unwind(blocks, point.cut), filtered, started_at)
         });
         persist::commit_rewrite_held(s, kept).await?;
+        s.update(SessionCore::reset_audio_eviction);
         if filtered {
             reason.get_or_insert_with(|| turn::FILTERED_REASON.to_owned());
         }

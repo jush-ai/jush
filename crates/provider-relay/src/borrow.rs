@@ -146,6 +146,9 @@ fn failed(lender: &str, code: Option<&ErrorCode>) -> String {
         Some(ErrorCode::ContextLengthExceeded) => {
             format!("The conversation is longer than the model on {lender} accepts.")
         }
+        Some(ErrorCode::AudioTooLarge) => {
+            format!("The audio in the conversation is larger than the provider on {lender} accepts.")
+        }
         Some(ErrorCode::ModelUnavailable) => format!("The model is not available on {lender}."),
         Some(ErrorCode::RequestTooLarge) => format!("The request is larger than the provider on {lender} accepts."),
         Some(ErrorCode::Incomplete) => format!("The provider on {lender} ended the reply early."),

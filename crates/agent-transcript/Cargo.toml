@@ -19,7 +19,7 @@ testing = ["jush-agent-store/testing"]
 [dependencies]
 jush-conversation-lane-protocol = { path = "../conversation-lane-protocol" }
 jush-agent-store = { path = "../agent-store" }
-jush-shared-types = { path = "../shared-types" }
+jush-shared-types = { path = "../shared-types", features = ["audio", "mp4"] }
 jush-provider-common = { path = "../provider-common" }
 comrak = { version = "0.56", default-features = false }
 percent-encoding = "2"

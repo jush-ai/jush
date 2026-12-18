@@ -32,7 +32,7 @@ use std::{
 
 use jush_provider_common::{
     CatalogError, InferenceRequest, Provider, ProviderRun, ProviderRuntime,
-    RequestLimits, Searches, MediaKinds, RuntimeEnv, RuntimeError,
+    AudioLimits, RequestLimits, Searches, MediaKinds, RuntimeEnv, RuntimeError,
     credentials::{Accounts, CredentialPool, SubscriptionAccounts},
     images::ImageMaker,
     quota::{ProviderQuota, QuotaSnapshotStore},
@@ -351,6 +351,7 @@ impl ProviderRuntime for CodexRuntime {
         // `function_call_output.output`; the backend documents no file part
         // (`crates/provider-common/src/contract.rs`).
         RequestLimits {
+            audio: Some(AudioLimits::OPENAI_RESPONSES),
             messages: MediaKinds::IMAGES_AND_AUDIO,
             tool_results: MediaKinds::IMAGES_AND_AUDIO,
             ..RequestLimits::OPENAI

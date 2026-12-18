@@ -20,10 +20,13 @@ use jush_agent_store::{
     media::{self, HeldMedia, ModelView},
 };
 use jush_agent_transcript::{
-    DirtyRows, INTERRUPTED_CODE, INTERRUPTED_TURN_MESSAGE, IdSource, RequestTimes, RequestView,
-    TextBudget, TranscriptLog,
-    estimate::{OutputEstimate, anchor_tokens, blocks_tokens, context_anchor},
-    kept, labelled_output, reasoning_window, replay, turn_of,
+    AudioEviction, DirtyRows, INTERRUPTED_CODE, INTERRUPTED_TURN_MESSAGE, IdSource, RequestTimes,
+    RequestView, TextBudget, TranscriptLog,
+    estimate::{
+        OutputEstimate, anchor_tokens, anchor_unanswered_tools_start, blocks_tokens,
+        context_anchor, context_tokens, unanswered_tool_outputs_tokens,
+    },
+    has_audio, kept, labelled_output, reasoning_window, replay, turn_of,
 };
 use jush_conversation_lane_protocol::{AbortTarget, RequestOutput, TurnSpeed};
 use jush_provider_common::{
@@ -79,6 +82,9 @@ pub(crate) struct SessionCore {
     /// What the session holds for the media its replayed blocks and its
     /// waiting input reference.
     pub(super) media: HeldMedia,
+    /// Reactive audio eviction boundary set when a vendor still refuses
+    /// combined audio despite local budgeting.
+    audio_eviction: Option<AudioEviction>,
     /// The tools its requests declare, which replay reads.
     pub(super) tools: Arc<[ToolDefinition]>,
     /// The actions waiting, in the order they run; the queue is its sends.
@@ -688,6 +694,7 @@ impl SessionCore {
             retired: Vec::new(),
             transcript: parts.transcript,
             media: parts.media,
+            audio_eviction: None,
             tools: parts.tools,
             pending: VecDeque::new(),
             inputs: parts.inputs,
@@ -931,6 +938,7 @@ impl SessionCore {
                 self.transcript.switch_window(from, start, blocks, versions, earlier)
             }
         };
+        self.audio_eviction = None;
         self.persist.rows = Default::default();
         self.outbox.push(SessionEvent::TranscriptChanged {
             patches: batch.patches,
@@ -992,6 +1000,7 @@ impl SessionCore {
         discarded.append(&mut self.retired);
         self.switch = self.waiting_switch.take();
         self.model = model;
+        self.audio_eviction = None;
         if let Some(edit) = &mut self.editing {
             edit.accepted = true;
             edit.resolve(Ok(receipt));
@@ -2532,6 +2541,7 @@ impl SessionCore {
                 "a model switch landed"
             );
             self.model = *switch.model;
+            self.audio_eviction = None;
             self.persist.dirty = true;
             self.requests.save = true;
         }
@@ -3273,10 +3283,14 @@ impl SessionCore {
         system_prompt: String,
         request_id: String,
     ) -> InferenceRequest {
-        let (model, limits) = self
-            .switch_target()
-            .unwrap_or_else(|| (self.model.clone(), self.request_limits()));
-        let replayed = replay(&RequestView::new(view, &model.model, limits, &self.tools));
+        let (model, limits, audio_eviction) = match self.switch_target() {
+            Some((model, limits)) => (model, limits, None),
+            None => (self.model.clone(), self.request_limits(), self.audio_eviction),
+        };
+        let replayed = replay(
+            &RequestView::new(view, &model.model, limits, &self.tools)
+                .with_audio_eviction(audio_eviction),
+        );
         let blocks = replayed
             .blocks
             .into_iter()
@@ -3411,6 +3425,27 @@ impl SessionCore {
     /// replayed blocks: what replay sends it and what the estimates weigh.
     pub(super) fn request_view<'a>(&'a self, view: &'a ModelView) -> RequestView<'a> {
         RequestView::new(view, &self.model.model, self.request_limits(), &self.tools)
+            .with_audio_eviction(self.audio_eviction)
+    }
+
+    pub(super) fn audio_eviction(&self) -> Option<AudioEviction> {
+        self.audio_eviction
+    }
+
+    pub(super) fn set_audio_eviction(&mut self, eviction: AudioEviction) {
+        self.audio_eviction = Some(match self.audio_eviction {
+            Some(existing) => AudioEviction {
+                omit_before: existing.omit_before.max(eviction.omit_before),
+                retire_reasoning_before: existing
+                    .retire_reasoning_before
+                    .max(eviction.retire_reasoning_before),
+            },
+            None => eviction,
+        });
+    }
+
+    pub(super) fn reset_audio_eviction(&mut self) {
+        self.audio_eviction = None;
     }
 
     // Media.
@@ -3470,9 +3505,37 @@ impl SessionCore {
         let start = self.transcript.replay_start();
         let replayed = self.replayed();
         let anchor = context_anchor(replayed);
-        let weighed = ModelView::of(start + anchor.from, &replayed[anchor.from..], &self.media)?;
+        let anchor_idx = anchor.from.saturating_sub(1);
+        let unanswered_start = anchor
+            .anchored
+            .then(|| anchor_unanswered_tools_start(replayed, anchor_idx))
+            .flatten();
+        // When a reactive eviction is active or new audio (after the anchor or
+        // in tool results completed after the anchor response) may trigger an
+        // epoch eviction under `limits.audio`, weigh against the full replayed
+        // view so a stale anchor that counted evicted audio is dropped instead
+        // of overcounting.
+        let needs_full = anchor.anchored
+            && (self.audio_eviction.is_some()
+                || (self.request_limits().audio.is_some()
+                    && (has_audio(&replayed[anchor.from..])
+                        || unanswered_start
+                            .is_some_and(|from| has_audio(&replayed[from..anchor_idx])))));
+        if needs_full {
+            let full = ModelView::of(start, replayed, &self.media)?;
+            return Ok(context_tokens(&self.request_view(&full), system_prompt));
+        }
+        let view_from = unanswered_start.unwrap_or(anchor.from);
+        let weighed = ModelView::of(start + view_from, &replayed[view_from..], &self.media)?;
+        let req = self.request_view(&weighed);
+        let unanswered = if anchor.anchored && unanswered_start.is_some() {
+            unanswered_tool_outputs_tokens(&weighed.blocks, anchor_idx - view_from, &req)
+        } else {
+            0
+        };
         Ok(anchor_tokens(&anchor, system_prompt, &self.tools)
-            + blocks_tokens(&weighed.blocks, &self.request_view(&weighed)))
+            + unanswered
+            + blocks_tokens(&weighed.blocks[anchor.from - view_from..], &req))
     }
 
     /// Drains the transcript's patches into one event and marks their rows
@@ -3530,6 +3593,16 @@ impl SessionCore {
     /// wrote are current.
     pub(super) fn adopt_rewrite(&mut self, blocks: Vec<Block>, version: bool) {
         let batch = self.transcript.replace_all(blocks, version);
+        if version {
+            self.audio_eviction = None;
+        } else if let Some(eviction) = &mut self.audio_eviction {
+            let len = self.transcript.len();
+            eviction.omit_before = eviction.omit_before.min(len);
+            eviction.retire_reasoning_before = eviction.retire_reasoning_before.min(len);
+            if eviction.omit_before == 0 {
+                self.audio_eviction = None;
+            }
+        }
         self.persist.rows = Default::default();
         self.outbox.push(SessionEvent::TranscriptChanged {
             patches: batch.patches,

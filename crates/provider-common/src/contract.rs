@@ -277,6 +277,42 @@ pub enum Ahead {
     Ended,
 }
 
+/// Audio duration and decoded-size bounds a vendor enforces in one request,
+/// separate from the model's token window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct AudioLimits {
+    /// The longest single recording the vendor accepts, in seconds.
+    pub max_clip_seconds: u64,
+    /// The most decoded mono 16-bit PCM bytes across all recordings in one
+    /// request, measured at [`Self::sample_rate`].
+    pub max_combined_bytes: u64,
+    /// The sample rate (Hz) the vendor hydrates recordings to when enforcing
+    /// [`Self::max_combined_bytes`].
+    pub sample_rate: u64,
+}
+
+impl AudioLimits {
+    /// OpenAI Responses API's audio limits, shared by Codex: 20 minutes per
+    /// recording and 64 MiB combined hydrated 24 kHz mono 16-bit PCM.
+    pub const OPENAI_RESPONSES: Self = Self {
+        max_clip_seconds: 20 * 60,
+        max_combined_bytes: 64 * 1024 * 1024,
+        sample_rate: 24_000,
+    };
+
+    /// Decoded mono 16-bit PCM bytes for a recording of `seconds` duration.
+    pub fn hydrated_bytes(self, seconds: f64) -> u64 {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return 0;
+        }
+        let samples = (seconds * self.sample_rate as f64).ceil();
+        if samples >= (u64::MAX / 2) as f64 {
+            return u64::MAX;
+        }
+        (samples as u64).saturating_mul(2)
+    }
+}
+
 /// What a vendor accepts in one request. A
 /// limit the vendor does not document is none: a request it refuses for its
 /// size fails with `request_too_large`, and is never compacted.
@@ -286,6 +322,10 @@ pub struct RequestLimits {
     pub body_bytes: Option<u64>,
     /// The most images one request carries.
     pub images: Option<u32>,
+    /// Per-recording and combined decoded audio limits, when the vendor
+    /// enforces tighter audio bounds than the token window.
+    #[serde(default)]
+    pub audio: Option<AudioLimits>,
     /// The kinds of media the vendor's wire carries in a user's message.
     pub messages: MediaKinds,
     /// The kinds of media the vendor's wire carries in a tool result.
@@ -417,6 +457,7 @@ impl RequestLimits {
     pub const OPENAI: Self = Self {
         body_bytes: Some(512_000_000),
         images: Some(1_500),
+        audio: None,
         messages: MediaKinds::IMAGES_AND_DOCUMENTS,
         tool_results: MediaKinds::NONE,
         tool_result_bytes: None,
@@ -435,6 +476,7 @@ impl RequestLimits {
         Self {
             body_bytes: Some(32_000_000),
             images: Some(images),
+            audio: None,
             messages: MediaKinds::IMAGES_AND_DOCUMENTS,
             tool_results: MediaKinds::NONE,
             tool_result_bytes: None,

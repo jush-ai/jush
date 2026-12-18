@@ -379,12 +379,19 @@ enum Streamed {
     Filtered(String),
 }
 
+/// Maximum reactive earlier-audio evictions for one request after a vendor
+/// `audio_too_large` refusal. Bounded independently of transport retries so a
+/// provider that keeps refusing a shrinking window cannot loop forever.
+const MAX_AUDIO_EVICTIONS: u32 = 3;
+
 /// One provider request, from building it to the end of its stream.
 ///
 /// It retries transient failures while everything the attempt wrote can be
 /// unwound. A request refused for its tokens compacts and goes again, while a
-/// pass compacts; one refused for its size does not. `continues` says it
-/// continues a running turn, so the first pass is followed by a `resume` block.
+/// pass compacts; one refused for its combined audio omits earlier audio and
+/// retries without compacting; one refused for its size does not. `continues`
+/// says it continues a running turn, so the first pass is followed by a
+/// `resume` block.
 ///
 /// Returns what the response's usage said about the compaction threshold
 /// (reaching the threshold triggers a pass only when the response requested a
@@ -404,6 +411,7 @@ async fn stream(
     let policy = s.config.retry;
     let mut attempt = 1;
     let mut refusal_passes = 0;
+    let mut audio_evictions = 0;
     loop {
         // A retry, or the request after a refusal's pass, is built with the
         // facts the entry states when it goes.
@@ -411,7 +419,7 @@ async fn stream(
         let model = s.read(|core| core.model.clone());
         let window = cancel.guard(compaction::window_in_use(s, &model)).await?;
         s.update(|core| core.count_request());
-        let first_attempt = attempt == 1 && refusal_passes == 0;
+        let first_attempt = attempt == 1 && refusal_passes == 0 && audio_evictions == 0;
         let request = request(s, cancel, window, first_attempt).await?;
         let request_id = request.request_id.clone();
         let start = s.read(|core| core.transcript.len());
@@ -419,7 +427,7 @@ async fn stream(
             .update(|core| core.take_runtime())
             .expect("the provider runtime is in its slot between runs");
         let request_cancel = request.cancel.clone();
-        let retry = attempt > 1 || refusal_passes > 0;
+        let retry = attempt > 1 || refusal_passes > 0 || audio_evictions > 0;
         s.update(|core| core.start_output(request_id.clone(), retry));
         let read = read(s, cancel, window, &model, runtime.run(request), &request_cancel).await;
         // However the request ended, no call of it is being written, and
@@ -451,6 +459,43 @@ async fn stream(
             Some(point) => core.transcript.start() + point.cut <= start,
             None => core.transcript.start() > 0,
         });
+        // Refused for combined audio despite local budgeting (for example a
+        // container-probe discrepancy or an undocumented lower cap): omit all
+        // earlier audio before the newest audio-bearing step and retry without
+        // running summary compaction.
+        if failure.code == Some(ErrorCode::AudioTooLarge)
+            && unwindable
+            && audio_evictions < MAX_AUDIO_EVICTIONS
+        {
+            let view = model_view(s, cancel).await?;
+            let next_cut = s.read(|core| core.request_view(&view).next_audio_eviction_cut());
+            if let Some(cut) = next_cut {
+                drop_attempt(s, start).await?;
+                let eviction = jush_agent_transcript::AudioEviction {
+                    omit_before: cut,
+                    retire_reasoning_before: start,
+                };
+                s.update(|core| {
+                    core.set_audio_eviction(eviction);
+                });
+                s.read(|core| {
+                    session_log!(
+                        core,
+                        info,
+                        event = "audio.evicted",
+                        node = %core.id,
+                        turn = %core.turn(),
+                        provider_request_id = request_id,
+                        omitted_before = cut,
+                        retire_reasoning_before = start,
+                        reason = failure.message,
+                        "omitted earlier audio after vendor combined-audio refusal"
+                    );
+                });
+                audio_evictions += 1;
+                continue;
+            }
+        }
         // The same request would be refused again. Refused for its tokens:
         // a pass, then the request built from the compacted history, again
         // while a pass compacts, since a pass whose summary request was

@@ -9,9 +9,11 @@
 //! where an early one is written again and again, each losing detail.
 //!
 //! A request's bytes and its number of images never start a pass. Images are
-//! kept light where they enter, and a request the vendor still refuses for its
-//! size fails the turn with `request_too_large`, which the user's `compact`
-//! continues by summarizing the media away.
+//! kept light where they enter, audio is bounded by replay-time eviction rather
+//! than summary compaction, and a request the vendor still refuses for its size
+//! or combined audio fails the turn with `request_too_large` or
+//! `audio_too_large`, which the user's `compact` continues by summarizing the
+//! media away.
 
 use std::{future::Future, mem, rc::Rc, sync::Arc};
 
@@ -20,7 +22,7 @@ use jush_agent_store::{
     media::{BlobStore, HeldMedia},
 };
 use jush_agent_transcript::{
-    Replay, RequestView, TranscriptLog, compaction_window,
+    AudioEviction, Replay, RequestView, TranscriptLog, compaction_window,
     estimate::{block_tokens, context_tokens, text_tokens},
     kept_messages, last_assistant_text,
 };
@@ -286,7 +288,10 @@ impl Trigger {
                 threshold,
                 "a compaction pass started"
             ),
-            Self::TokenRefusal { request_id, .. } => session_log!(
+            Self::TokenRefusal {
+                request_id,
+                message,
+            } => session_log!(
                 core,
                 info,
                 event = "compaction.started",
@@ -294,6 +299,7 @@ impl Trigger {
                 turn,
                 trigger = "vendor_refused",
                 provider_request_id = request_id,
+                reason = message,
                 "a compaction pass started"
             ),
             Self::ModelSwitch {
@@ -437,6 +443,7 @@ pub(super) async fn context_usage(
         .map_err(|message| {
             TurnError::Failed(Box::new(ErrorReport::agent(AgentCode::PromptUnavailable, message)))
         })?;
+    super::media::warm_held_audio(s, cancel).await?;
     held(s, cancel, |core| usage_at(core, &prompt, window)).await
 }
 
@@ -508,11 +515,17 @@ pub fn compaction_refusal(usage: &ContextUsage, size_refused: bool) -> Option<Re
 }
 
 /// Whether the turn the history leaves unfinished failed because its
-/// request was too large for the vendor (`request_too_large`).
+/// request was too large for the vendor (`request_too_large` or
+/// `audio_too_large`).
 pub(super) fn size_refused(transcript: &TranscriptLog) -> bool {
-    transcript
-        .turn_failure()
-        .is_some_and(|error| error.code.as_deref() == Some(ErrorCode::RequestTooLarge.as_str()))
+    transcript.turn_failure().is_some_and(|error| {
+        matches!(
+            error.code.as_deref(),
+            Some(code)
+                if code == ErrorCode::RequestTooLarge.as_str()
+                    || code == ErrorCode::AudioTooLarge.as_str()
+        )
+    })
 }
 
 /// Before a turn: one pass when the history is over the current model's
@@ -718,17 +731,21 @@ async fn pass(
         facts.attempts += 1;
         // The copy holds what it sends by reference, with the bytes the
         // session holds for it.
-        let (history, held) = s.read(|core| {
-            let blocks = core.transcript.from(view.start + start);
+        let (history, held, audio_eviction) = s.read(|core| {
+            let base = view.start + start;
+            let blocks = core.transcript.from(base);
             let history = if whole {
                 blocks.to_vec()
             } else {
                 blocks[..cut - start].to_vec()
             };
             let held = core.media.select(&history);
-            (history, held)
+            let audio_eviction = core
+                .audio_eviction()
+                .and_then(|eviction| eviction.shifted(base));
+            (history, held, audio_eviction)
         });
-        let summary = match summarize(s, history, held, cancel).await {
+        let summary = match summarize(s, history, held, audio_eviction, cancel).await {
             Err(TurnError::Failed(report)) => return Err(record_failure(s, report)),
             summary => summary?,
         };
@@ -749,6 +766,7 @@ async fn pass(
                     );
                     core.transcript
                         .push_compaction_marker(&model, boundary, compacted_tokens, idle, began);
+                    core.reset_audio_eviction();
                     core.commit();
                     // The next request writes its prefix anew in any case,
                     // so the agent takes an account again for it
@@ -893,12 +911,13 @@ async fn summarize(
     s: &Rc<SessionShared>,
     history: Vec<Block>,
     media: HeldMedia,
+    audio_eviction: Option<AudioEviction>,
     cancel: &TurnCancel,
 ) -> Result<Summary, TurnError> {
     let policy = s.config.retry;
     let mut attempt = 1;
     loop {
-        match ask_copy(s, history.clone(), media.clone(), cancel).await? {
+        match ask_copy(s, history.clone(), media.clone(), audio_eviction, cancel).await? {
             Answer::Summary(summary) => return Ok(summary),
             Answer::OnlyCalls if attempt >= 2 => {
                 return Err(TurnError::Failed(Box::new(ErrorReport::agent(
@@ -928,10 +947,11 @@ async fn ask_copy(
     s: &Rc<SessionShared>,
     history: Vec<Block>,
     media: HeldMedia,
+    audio_eviction: Option<AudioEviction>,
     cancel: &TurnCancel,
 ) -> Result<Answer, TurnError> {
     let base = history.len();
-    let copy = session_copy(s, history, media);
+    let copy = session_copy(s, history, media, audio_eviction);
     let forward = {
         let session = Rc::downgrade(s);
         copy.subscribe(move |event| {
@@ -970,7 +990,12 @@ async fn ask_copy(
         })),
         Ok(Ok(_)) => Ok(Answer::Summary(Summary::Written(String::new()))),
         Ok(Err(report))
-            if report.code.as_deref() == Some(ErrorCode::ContextLengthExceeded.as_str()) =>
+            if matches!(
+                report.code.as_deref(),
+                Some(code)
+                    if code == ErrorCode::ContextLengthExceeded.as_str()
+                        || code == ErrorCode::AudioTooLarge.as_str()
+            ) =>
         {
             Ok(Answer::Summary(Summary::TooLong(report)))
         }
@@ -1001,7 +1026,12 @@ async fn ask_copy(
 /// the session tree, nor a Fork, a persistent root at an earlier message. It
 /// copies part of the history in memory for one summary request, is closed on
 /// every path, and nothing it does changes the session's transcript.
-fn session_copy(s: &Rc<SessionShared>, history: Vec<Block>, media: HeldMedia) -> AgentSession {
+fn session_copy(
+    s: &Rc<SessionShared>,
+    history: Vec<Block>,
+    media: HeldMedia,
+    audio_eviction: Option<AudioEviction>,
+) -> AgentSession {
     let parts = s.read(|core| CoreParts {
         id: core.id.clone(),
         // A summary request is a single non-tool checkpoint, never an uncapped
@@ -1046,7 +1076,11 @@ fn session_copy(s: &Rc<SessionShared>, history: Vec<Block>, media: HeldMedia) ->
             ..s.config
         },
     };
-    AgentSession::start(SessionCore::new(parts), deps)
+    let mut core = SessionCore::new(parts);
+    if let Some(eviction) = audio_eviction {
+        core.set_audio_eviction(eviction);
+    }
+    AgentSession::start(core, deps)
 }
 
 /// A session copy's view of its session's runtime.

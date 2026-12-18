@@ -22,10 +22,13 @@ use jush_agent_store::{
     testing::{MemoryBlobs, png},
 };
 use jush_agent_transcript::{
-    COMPACTION_NOTE, RequestView, estimate::block_tokens, testing::RESUME_TEXT,
+    COMPACTION_NOTE, RequestView,
+    estimate::{block_tokens, context_tokens},
+    replay,
+    testing::RESUME_TEXT,
 };
 use jush_provider_common::{
-    PromptCache, ProviderFailure, RequestLimits, RequestPurpose, testing::TokioClock,
+    AudioLimits, PromptCache, ProviderFailure, RequestLimits, RequestPurpose, testing::TokioClock,
 };
 use jush_shared_types::{
     BlockId, EditCopies, EditKind, EditSegment, EditedFile, Entry, MediaSource, ModelWire,
@@ -3023,6 +3026,7 @@ fn taking(images: Option<u32>, body_bytes: Option<u64>) -> RequestLimits {
     RequestLimits {
         body_bytes,
         images,
+        audio: None,
         messages: jush_provider_common::MediaKinds::ALL,
         tool_results: jush_provider_common::MediaKinds::ALL,
         tool_result_bytes: None,
@@ -3898,4 +3902,1268 @@ async fn a_steer_sent_again_after_a_compaction_or_a_restore_runs_no_turn() {
     restored.steer(text("mind the tests"), steer).unwrap();
     restored.settled().await;
     assert_eq!(provider.requests().len(), requests);
+}
+
+/// A valid 1 kHz mono 16-bit PCM WAV of `seconds` duration (~2 KB/s).
+fn wav_pcm16(seconds: u32) -> B64Bytes {
+    let pcm = jush_shared_types::audio::Pcm::new(1_000, 1, 16).unwrap();
+    let payload_len = (seconds as usize) * 2_000;
+    let header = pcm.wav_header(payload_len).unwrap();
+    let mut bytes = Vec::with_capacity(header.len() + payload_len);
+    bytes.extend_from_slice(&header);
+    bytes.resize(header.len() + payload_len, 0);
+    B64Bytes::from(bytes)
+}
+
+/// A round that emits signed reasoning and calls `listen`.
+fn signed_listen_round(call: &str, thought: &str, sig: &str) -> Turn {
+    Turn::Events(vec![
+        ProviderEvent::ThinkingStart,
+        ProviderEvent::ThinkingDelta(thought.into()),
+        ProviderEvent::ThinkingSignature(sig.into()),
+        event::tool_call(call, "listen", json!({})),
+        event::response(1, 1),
+    ])
+}
+
+/// A round that calls `listen`.
+fn listen_round(call: &str) -> Turn {
+    Turn::Events(vec![
+        event::tool_call(call, "listen", json!({})),
+        event::response(1, 1),
+    ])
+}
+
+/// A tool whose result is a recording of `bytes` with `media_type`.
+fn listen(bytes: B64Bytes, media_type: &'static str) -> (String, Invoke) {
+    tool("listen", move |_| {
+        let clip = ResultPart::Audio(MediaBytes {
+            data: bytes.clone(),
+            media_type: media_type.into(),
+        });
+        Box::pin(async move {
+            Ok(ToolOutcome {
+                output: vec![clip],
+                ..output("")
+            })
+        })
+    })
+}
+
+/// How many audio parts `request` carries across both user messages and tool results.
+fn request_audio_count(request: &jush_provider_common::InferenceRequest) -> usize {
+    request
+        .items
+        .iter()
+        .map(|item| match item {
+            InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
+                content
+                    .iter()
+                    .filter(|part| matches!(part, UserPart::Audio(_)))
+                    .count()
+            }
+            InferenceItem::ToolResult { output, .. } => output
+                .iter()
+                .filter(|part| matches!(part, ResultPart::Audio(_)))
+                .count(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The signatures of all `AssistantThinking` items in `request`.
+fn thinking_signatures(request: &jush_provider_common::InferenceRequest) -> Vec<&str> {
+    request
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            InferenceItem::AssistantThinking {
+                signature: Some(sig),
+                ..
+            } => Some(sig.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+// One session of five scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn forward_epoch_audio_budget_evicts_earlier_audio_preserves_prefix_cache_and_retires_stale_reasoning()
+ {
+    let wav_4s = wav_pcm16(4);
+    let limits = RequestLimits {
+        audio: Some(AudioLimits {
+            max_clip_seconds: 60,
+            // 10 seconds at 24 kHz mono PCM16: fits two 4 s clips (8 s),
+            // overflows on the third (12 s).
+            max_combined_bytes: 24_000 * 2 * 10,
+            sample_rate: 24_000,
+        }),
+        ..taking(None, None)
+    };
+    let provider = ScriptedRuntime::new([
+        signed_listen_round("clip-1", "t1", "sig-1"),
+        signed_listen_round("clip-2", "t2", "sig-2"),
+        signed_listen_round("clip-3", "t3", "sig-3"),
+        signed_listen_round("clip-4", "t4", "sig-4"),
+        answer("finished all four clips"),
+    ])
+    .with_limits(limits);
+    let store = MemoryTreeStore::new();
+    let session = start(
+        &provider,
+        vec![listen(wav_4s, "audio/wav")],
+        &store,
+        SessionConfig::default(),
+    )
+    .await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading("stub", "audio-model", &[FileExtension::Wav])),
+            runtime: None,
+        })
+        .unwrap();
+
+    session
+        .send(text("review the four podcast clips"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    // Round 2 carries clip 1 (4 s); Round 3 carries clips 1 and 2 (8 s) with
+    // an identical prefix to Round 2.
+    assert_eq!(request_audio_count(&requests[1]), 1);
+    assert_eq!(request_audio_count(&requests[2]), 2);
+    assert_eq!(thinking_signatures(&requests[2]), vec!["sig-1", "sig-2"]);
+    assert_eq!(&requests[2].items[..requests[1].items.len()], &requests[1].items[..]);
+
+    // Round 4 (after clip 3 arrives -> 12 s > 10 s): proactively evicts clips 1
+    // and 2 in one batch without failing or running summary compaction, keeps
+    // only clip 3, and retires stale reasoning sig-2 and sig-3 (generated while
+    // clips 1–2 were in context) while preserving pre-audio reasoning sig-1.
+    assert_eq!(request_audio_count(&requests[3]), 1);
+    assert_eq!(thinking_signatures(&requests[3]), vec!["sig-1"]);
+    assert!(
+        format!("{:?}", requests[3].items)
+            .contains("omitted to fit the provider's combined audio limit"),
+        "expected combined-limit omission notice: {:?}",
+        requests[3].items
+    );
+
+    // Round 5 (after clip 4 arrives -> epoch 2 total 8 s <= 10 s): keeps clips
+    // 3 and 4, keeps new-epoch reasoning sig-4, and matches Round 4's prefix
+    // byte-for-byte so prompt caching and WebSocket continuations hit.
+    assert_eq!(request_audio_count(&requests[4]), 2);
+    assert_eq!(thinking_signatures(&requests[4]), vec!["sig-1", "sig-4"]);
+    assert_eq!(&requests[4].items[..requests[3].items.len()], &requests[3].items[..]);
+    assert!(!compacted(&session.history().await.unwrap().blocks));
+}
+
+// One session of three scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn over_limit_user_audio_degrades_on_replay_and_recovers_after_switching_to_unbounded_model() {
+    let wav_15s = wav_pcm16(15);
+    let wav_4s = wav_pcm16(4);
+    let bounded = RequestLimits {
+        audio: Some(AudioLimits {
+            max_clip_seconds: 10,
+            max_combined_bytes: 24_000 * 2 * 10,
+            sample_rate: 24_000,
+        }),
+        ..taking(None, None)
+    };
+    let provider = ScriptedRuntime::new([
+        answer("noted long clip"),
+        answer("heard first two clips"),
+    ])
+    .with_limits(bounded);
+    let store = MemoryTreeStore::new();
+    let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading("stub", "bounded-audio", &[FileExtension::Wav])),
+            runtime: None,
+        })
+        .unwrap();
+
+    let long_ref = BlobRef::of(&wav_15s);
+    let short_ref = BlobRef::of(&wav_4s);
+    let audio_part = |r#ref: &BlobRef| UserContentBlock::Audio {
+        source: MediaSource::Ref {
+            r#ref: r#ref.clone(),
+            media_type: "audio/wav".into(),
+            width: None,
+            height: None,
+        },
+    };
+
+    let mut held_long = HeldMedia::default();
+    held_long.hold(long_ref.clone(), wav_15s);
+    session.hold_media(held_long);
+
+    // Single 15 s clip > 10 s limit degrades to text instead of breaking the turn.
+    session
+        .send(vec![audio_part(&long_ref)], turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+    let requests = provider.requests();
+    assert_eq!(request_audio_count(&requests[0]), 0);
+    assert!(
+        format!("{:?}", requests[0].items).contains("exceeds this model's 10 s audio limit"),
+        "{:?}",
+        requests[0].items
+    );
+
+    let mut held_short = HeldMedia::default();
+    held_short.hold(short_ref.clone(), wav_4s);
+    session.hold_media(held_short);
+
+    // Single message with three 4 s clips (12 s > 10 s combined cap) keeps the
+    // first two and degrades the third.
+    session
+        .send(
+            vec![
+                audio_part(&short_ref),
+                audio_part(&short_ref),
+                audio_part(&short_ref),
+            ],
+            turn("t2"),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    let requests = provider.requests();
+    assert_eq!(request_audio_count(&requests[1]), 2);
+    assert!(
+        format!("{:?}", requests[1].items)
+            .contains("exceeds this model's combined audio limit for one request"),
+        "{:?}",
+        requests[1].items
+    );
+
+    // Switching to an unbounded model (such as Gemini) replays all four stored
+    // clips natively because the transcript itself was never mutated.
+    let unbounded = ScriptedRuntime::new([answer("heard all four")]).with_limits(taking(None, None));
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading("other", "unbounded-audio", &[FileExtension::Wav])),
+            runtime: Some(Box::new(unbounded.clone())),
+        })
+        .unwrap();
+    session
+        .send(text("now listen again"), turn("t3"))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(request_audio_count(&unbounded.requests()[0]), 4);
+}
+
+// One session of six scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn reactive_audio_too_large_evicts_earlier_audio_and_retries_without_compacting() {
+    let mp3 = B64Bytes::from(vec![0xFF; 64]);
+    let combined_refusal = Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+        message: "The combined audio input is too large.".into(),
+        code: ErrorCode::classify(
+            Some("audio_too_large"),
+            "The combined audio input is too large.",
+        ),
+        diagnostics: None,
+        retry_after: None,
+    })]);
+    // No declared AudioLimits (simulates a provider with an undocumented lower
+    // cap or a container-probe discrepancy).
+    let provider = ScriptedRuntime::new([
+        listen_round("clip-1"),
+        listen_round("clip-2"),
+        listen_round("clip-3"),
+        combined_refusal,
+        answer("heard clip 3"),
+        answer("follow-up answer"),
+    ])
+    .with_limits(taking(None, None));
+    let store = MemoryTreeStore::new();
+    let session = start(
+        &provider,
+        vec![listen(mp3, "audio/mpeg")],
+        &store,
+        SessionConfig::default(),
+    )
+    .await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading("stub", "audio-model", &[FileExtension::Mp3])),
+            runtime: None,
+        })
+        .unwrap();
+
+    session
+        .send(text("review the podcast clips"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+    session
+        .send(text("summarize what clip 3 said"), turn("t2"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 6);
+    // Request 4 carried all three clips and was refused.
+    assert_eq!(request_audio_count(&requests[3]), 3);
+    // Retry immediately evicted clips 1 and 2 without any summary compaction,
+    // carrying only clip 3.
+    assert!(!is_copy(&requests[4]));
+    assert_eq!(request_audio_count(&requests[4]), 1);
+    // Follow-up turn keeps the exact evicted prefix so prompt cache stays warm.
+    assert_eq!(request_audio_count(&requests[5]), 1);
+    assert_eq!(&requests[5].items[..requests[4].items.len()], &requests[4].items[..]);
+    assert!(!compacted(&session.history().await.unwrap().blocks));
+}
+
+// One session of four scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn single_recording_audio_refusals_do_not_compact_and_invalid_audio_is_not_classified_as_size()
+ {
+    // Combined-audio refusals -> AudioTooLarge.
+    for (code, message) in [
+        (Some("audio_too_large"), "The combined audio input is too large."),
+        (None, "Total audio duration exceeds maximum of 9.5 hours."),
+    ] {
+        assert_eq!(
+            ErrorCode::classify(code, message),
+            Some(ErrorCode::AudioTooLarge),
+            "classify({code:?}, {message:?})"
+        );
+    }
+    assert_eq!(
+        ErrorCode::from_http(
+            400,
+            r#"OpenAI API request failed with HTTP 400: {"error":{"message":"The combined audio input is too large.","type":"invalid_request_error","param":"input","code":"audio_too_large"}}"#,
+        ),
+        Some(ErrorCode::AudioTooLarge)
+    );
+
+    // Single-recording size/duration refusals -> RequestTooLarge (never ContextLengthExceeded or AudioTooLarge).
+    for (code, message) in [
+        (Some("audio_too_large"), "The audio input is too long."),
+        (Some("audio_too_large"), "The audio input is too large."),
+        (
+            Some("audio_too_large"),
+            "Audio duration 1260.01 exceeds maximum duration of 1200.0.",
+        ),
+        (
+            Some("audio_too_large"),
+            "Audio must be less than 100.0 MB in size.",
+        ),
+        (Some("audio_too_large"), "Invalid recording."),
+        (None, "The audio input is too long."),
+        (
+            None,
+            "Audio duration 1260.01 exceeds maximum duration of 1200.0.",
+        ),
+    ] {
+        assert_eq!(
+            ErrorCode::classify(code, message),
+            Some(ErrorCode::RequestTooLarge),
+            "classify({code:?}, {message:?})"
+        );
+        let body = match code {
+            Some(code) => format!(
+                r#"OpenAI API request failed with HTTP 400: {{"error":{{"message":"{message}","code":"{code}"}}}}"#
+            ),
+            None => format!(
+                r#"OpenAI API request failed with HTTP 400: {{"error":{{"message":"{message}"}}}}"#
+            ),
+        };
+        assert_eq!(
+            ErrorCode::from_http(400, &body),
+            Some(ErrorCode::RequestTooLarge),
+            "from_http(400, {body:?})"
+        );
+    }
+
+    // Invalid/unsupported audio codes never become AudioTooLarge, RequestTooLarge, or ContextLengthExceeded.
+    for code in [
+        "invalid_audio",
+        "invalid_audio_data",
+        "invalid_audio_format",
+        "invalid_audio_sample_rate",
+        "unsupported_audio",
+        "unsupported_audio_codec",
+        "audio_too_short",
+        "missing_audio_sample_rate",
+    ] {
+        for message in [
+            "The combined audio input is too large.",
+            "The audio parameter value is too long.",
+        ] {
+            assert_eq!(
+                ErrorCode::classify(Some(code), message),
+                Some(ErrorCode::Vendor(code.to_owned())),
+                "classify({code}, {message})"
+            );
+            let body = format!(
+                r#"OpenAI API request failed with HTTP 400: {{"error":{{"message":"{message}","code":"{code}"}}}}"#
+            );
+            assert_eq!(
+                ErrorCode::from_http(400, &body),
+                None,
+                "from_http({code}, {message})"
+            );
+        }
+    }
+
+    // A single oversized clip fails fast without running compaction.
+    let single_too_long = Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+        message: "The audio input is too long.".into(),
+        code: ErrorCode::classify(Some("audio_too_large"), "The audio input is too long."),
+        diagnostics: None,
+        retry_after: None,
+    })]);
+    let provider = ScriptedRuntime::new([
+        answer("first"),
+        single_too_long,
+        answer("unexpected summary"),
+        answer("unexpected retry"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session(&provider, Vec::new(), &store).await;
+    session
+        .send(text("one"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let failed = session.send(text("two"), turn("t2")).unwrap().await;
+    assert_eq!(
+        failed.unwrap_err().code.as_deref(),
+        Some("request_too_large")
+    );
+    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(provider.remaining(), 2);
+    assert!(!compacted(&session.history().await.unwrap().blocks));
+}
+
+// One session of three scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn audio_recordings_weigh_by_duration_or_codec_class_and_unfixable_audio_refusal_unlocks_manual_compact()
+ {
+    // 1. Probed valid 5 s WAV weighs 5 * 20 = 100 tokens (+ media_type text).
+    let wav_5s = wav_pcm16(5);
+    let wav_blob = BlobRef::of(&wav_5s);
+    let reading_wav = model_reading("stub", "audio-model", &[FileExtension::Wav]);
+    let wav_block = Block::User(jush_shared_types::UserBlock {
+        id: BlockId::try_from("u-wav").unwrap(),
+        turn_id: turn("t1"),
+        created_at: Timestamp::UNIX_EPOCH,
+        request: None,
+        model: reading_wav.clone(),
+        content: vec![jush_shared_types::UserContentBlock::Audio {
+            source: MediaSource::Ref {
+                r#ref: wav_blob.clone(),
+                media_type: "audio/wav".into(),
+                width: None,
+                height: None,
+            },
+        }],
+        preamble: None,
+        schedule: None,
+        comments: Vec::new(),
+        entries: Vec::new(),
+    });
+    let mut held_wav = HeldMedia::default();
+    held_wav.hold(wav_blob, wav_5s);
+    let wav_view = ModelView::of(0, std::slice::from_ref(&wav_block), &held_wav).unwrap();
+    let probed_tokens = block_tokens(
+        &wav_block,
+        &RequestView::new(&wav_view, &reading_wav.model, taking(None, None), &[]),
+    );
+    assert!(
+        (100..=110).contains(&probed_tokens),
+        "5 s WAV: got {probed_tokens}, expected ~100"
+    );
+    // When omitted by audio budget (max_clip_seconds = 3), it weighs only the
+    // short placeholder text.
+    let tight = RequestLimits {
+        audio: Some(AudioLimits {
+            max_clip_seconds: 3,
+            max_combined_bytes: 24_000 * 2 * 60,
+            sample_rate: 24_000,
+        }),
+        ..taking(None, None)
+    };
+    let omitted_tokens = block_tokens(
+        &wav_block,
+        &RequestView::new(&wav_view, &reading_wav.model, tight, &[]),
+    );
+    assert!(
+        omitted_tokens < 40,
+        "omitted 5 s WAV should weigh only placeholder text, got {omitted_tokens}"
+    );
+
+    // 2. Unprobed recordings fall back to codec compression class + floor.
+    let cases = [
+        ("audio/mpeg", FileExtension::Mp3, 750_000usize, 1_000u64),
+        ("audio/flac", FileExtension::Flac, 2_500_000usize, 1_000u64),
+        ("audio/wav", FileExtension::Wav, 4_000_000usize, 1_000u64),
+        ("audio/mpeg", FileExtension::Mp3, 1_000usize, 300u64),
+    ];
+    for (media_type, ext, len, expected_media) in cases {
+        let data = B64Bytes::from(vec![0u8; len]);
+        let blob = BlobRef::of(&data);
+        let reading = model_reading("stub", "audio-model", &[ext]);
+        let block = Block::User(jush_shared_types::UserBlock {
+            id: BlockId::try_from("u1").unwrap(),
+            turn_id: turn("t1"),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: reading.clone(),
+            content: vec![jush_shared_types::UserContentBlock::Audio {
+                source: MediaSource::Ref {
+                    r#ref: blob.clone(),
+                    media_type: media_type.into(),
+                    width: None,
+                    height: None,
+                },
+            }],
+            preamble: None,
+            schedule: None,
+            comments: Vec::new(),
+            entries: Vec::new(),
+        });
+        let mut held = HeldMedia::default();
+        held.hold(blob, data);
+        let view = ModelView::of(0, std::slice::from_ref(&block), &held).unwrap();
+        let tokens = block_tokens(
+            &block,
+            &RequestView::new(&view, &reading.model, taking(None, None), &[]),
+        );
+        assert!(
+            tokens >= expected_media && tokens <= expected_media + 10,
+            "{media_type} ({len} B): got {tokens} tokens, expected ~{expected_media}"
+        );
+        let text_only = model_of("stub", "text-model");
+        let text_only_tokens = block_tokens(
+            &block,
+            &RequestView::new(&view, &text_only.model, RequestLimits::default(), &[]),
+        );
+        assert!(
+            text_only_tokens < 50,
+            "{media_type} on text-only model: got {text_only_tokens}"
+        );
+    }
+
+    // 3. When no earlier audio can be evicted, `audio_too_large` fails the turn
+    // and unlocks manual `compact` below the normal 20% threshold.
+    let combined_refusal = Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+        message: "The combined audio input is too large.".into(),
+        code: Some(ErrorCode::AudioTooLarge),
+        diagnostics: None,
+        retry_after: None,
+    })]);
+    let provider = ScriptedRuntime::new([
+        answer("first"),
+        combined_refusal,
+        answer("summary of first"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session_with(&provider, Vec::new(), &store, only_when_asked()).await;
+    session
+        .send(text("one"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+    let failed = session.send(text("two"), turn("t2")).unwrap().await;
+    assert_eq!(failed.unwrap_err().code.as_deref(), Some("audio_too_large"));
+    session.compact().unwrap().await.unwrap();
+    assert!(compacted(&session.history().await.unwrap().blocks));
+}
+
+/// Builds a valid MPEG-1 Layer III VBR stream with no Xing/VBRI header:
+/// `fast_frames` at 320 kbps followed by `slow_frames` at 32 kbps (44.1 kHz,
+/// 1,152 samples/frame). A seekable 16-frame estimate guesses far too short;
+/// exact frame counting matches `(fast_frames + slow_frames) * 1152 / 44100`.
+fn vbr_mp3_without_xing(fast_frames: usize, slow_frames: usize) -> B64Bytes {
+    let mut out = Vec::with_capacity(fast_frames * 1044 + slow_frames * 104);
+    for _ in 0..fast_frames {
+        // MPEG-1 (11), Layer III (01), no CRC (1), 320 kbps (1110), 44.1 kHz (00), pad=0.
+        out.extend_from_slice(&[0xFF, 0xFB, 0xE0, 0x00]);
+        out.resize(out.len() + 1044 - 4, 0);
+    }
+    for _ in 0..slow_frames {
+        // MPEG-1, Layer III, no CRC, 32 kbps (0001), 44.1 kHz (00), pad=0.
+        out.extend_from_slice(&[0xFF, 0xFB, 0x10, 0x00]);
+        out.resize(out.len() + 104 - 4, 0);
+    }
+    B64Bytes::from(out)
+}
+
+/// Builds a canonical 44-byte PCM16 WAV whose RIFF size omits the 4-byte `WAVE`
+/// tag (short-RIFF writer quirk) so duration recovery is exercised.
+fn short_riff_pcm16_wav(seconds: u32) -> B64Bytes {
+    let mut wav = wav_pcm16(seconds).into_bytes().to_vec();
+    let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]);
+    wav[4..8].copy_from_slice(&(32u32 + data_len).to_le_bytes());
+    B64Bytes::from(wav)
+}
+
+/// Builds a minimal ISO BMFF M4A header containing one `soun` track lasting
+/// `seconds` (timescale 1,000).
+fn minimal_m4a(seconds: u32) -> B64Bytes {
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+    let duration = seconds * 1_000;
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"M4A ");
+    ftyp.extend_from_slice(&0u32.to_be_bytes());
+    ftyp.extend_from_slice(b"isom");
+
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1_000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&duration.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3; // track enabled + in movie
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    tkhd[20..24].copy_from_slice(&duration.to_be_bytes());
+
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&1_000u32.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&duration.to_be_bytes());
+
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"soun");
+
+    let mut mdia = Vec::new();
+    mdia.extend_from_slice(&mp4_box(b"mdhd", &mdhd));
+    mdia.extend_from_slice(&mp4_box(b"hdlr", &hdlr));
+
+    let mut trak = Vec::new();
+    trak.extend_from_slice(&mp4_box(b"tkhd", &tkhd));
+    trak.extend_from_slice(&mp4_box(b"mdia", &mdia));
+
+    let mut moov = Vec::new();
+    moov.extend_from_slice(&mp4_box(b"mvhd", &mvhd));
+    moov.extend_from_slice(&mp4_box(b"trak", &trak));
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&mp4_box(b"ftyp", &ftyp));
+    out.extend_from_slice(&mp4_box(b"moov", &moov));
+    B64Bytes::from(out)
+}
+
+#[test]
+fn audio_duration_probes_vbr_mp3_short_riff_wav_m4a_and_isolates_cache_by_probe_kind() {
+    // 1. VBR MP3 without Xing/VBRI: 16 frames @ 320 kbps + 200 frames @ 32 kbps.
+    // Exact duration = 216 * 1152 / 44100 = 5.6424 s (seekable 16-frame guess
+    // would wrongly estimate ~0.94 s).
+    let vbr_mp3 = vbr_mp3_without_xing(16, 200).into_bytes();
+    let expected_mp3 = (216.0 * 1152.0) / 44_100.0;
+    let probed_mp3 = jush_shared_types::audio::duration_seconds("audio/mpeg", &vbr_mp3)
+        .expect("VBR MP3 probes exact frame count");
+    assert!(
+        (probed_mp3 - expected_mp3).abs() < 0.05,
+        "got {probed_mp3:.3} s, expected ~{expected_mp3:.3} s"
+    );
+
+    // 2. Minimal M4A audio track duration.
+    let m4a = minimal_m4a(75).into_bytes();
+    let probed_m4a = jush_shared_types::audio::duration_seconds("audio/mp4", &m4a)
+        .expect("minimal M4A probes audio track duration");
+    assert!(
+        (probed_m4a - 75.0).abs() < 0.01,
+        "got {probed_m4a:.3} s, expected 75.0 s"
+    );
+
+    // 3. Short-RIFF PCM16 WAV recovery + `(BlobRef, ProbeKind)` cache isolation:
+    // probing the same blob under `audio/mp4` caches `None` for Mp4, which must
+    // never poison a subsequent `audio/wav` probe of the same `BlobRef`.
+    let short_wav = short_riff_pcm16_wav(10);
+    let wav_blob = BlobRef::of(&short_wav);
+    let short_wav_bytes = short_wav.into_bytes();
+    assert_eq!(
+        jush_shared_types::audio::cached_duration_seconds(&wav_blob, "audio/mp4", &short_wav_bytes),
+        None
+    );
+    let recovered = jush_shared_types::audio::cached_duration_seconds(
+        &wav_blob,
+        "audio/wav",
+        &short_wav_bytes,
+    )
+    .expect("short-RIFF WAV recovers duration despite prior Mp4 miss on same blob");
+    assert!(
+        (recovered - 10.0).abs() < 0.01,
+        "got {recovered:.3} s, expected 10.0 s"
+    );
+}
+
+// One session of five scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn retry_after_reactive_audio_eviction_restores_users_original_clip() {
+    let clip_a = wav_pcm16(3);
+    let clip_b = wav_pcm16(4);
+    let combined_refusal = Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+        message: "The combined audio input is too large.".into(),
+        code: Some(ErrorCode::AudioTooLarge),
+        diagnostics: None,
+        retry_after: None,
+    })]);
+    let provider = ScriptedRuntime::new([
+        listen_round("clip-b"),
+        combined_refusal,
+        answer("heard only clip B after eviction"),
+        answer("heard clip A again after retry"),
+    ])
+    .with_limits(taking(None, None));
+    let blobs = MemoryBlobs::new();
+    let store = MemoryTreeStore::with_blobs(blobs.clone());
+    let session = start(
+        &provider,
+        vec![listen(clip_b, "audio/wav")],
+        &store,
+        SessionConfig::default(),
+    )
+    .await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading("stub", "audio-model", &[FileExtension::Wav])),
+            runtime: None,
+        })
+        .unwrap();
+    let blob_a = blobs.put(clip_a).await.unwrap();
+
+    session
+        .send(
+            vec![
+                UserContentBlock::Text {
+                    text: "listen to clip A".into(),
+                },
+                UserContentBlock::Audio {
+                    source: MediaSource::Ref {
+                        r#ref: blob_a,
+                        media_type: "audio/wav".into(),
+                        width: None,
+                        height: None,
+                    },
+                },
+            ],
+            turn("t1"),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Request 1 carried [A], called tool B. Request 2 carried [A, B] and was
+    // refused; reactive eviction set omit_before = ToolCall B and Request 3
+    // carried only [B].
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(request_audio_count(&requests[0]), 1);
+    assert_eq!(request_audio_count(&requests[1]), 2);
+    assert_eq!(request_audio_count(&requests[2]), 1);
+
+    // Retrying turn `t1` removes ToolCall B and resets `audio_eviction` so the
+    // user's original clip A is replayed instead of silently omitted.
+    session.retry().unwrap().await.unwrap();
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(request_audio_count(&requests[3]), 1);
+}
+
+// One session of two scripted requests plus direct estimate assertions: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn audio_eviction_and_completed_tool_audio_update_anchored_context_estimates() {
+    let wav_6s = wav_pcm16(6);
+    let mut limits = taking(None, None);
+    limits.audio = Some(AudioLimits {
+        max_clip_seconds: 1_200,
+        max_combined_bytes: 48_000 * 10, // 10 s combined budget
+        sample_rate: 24_000,
+    });
+
+    // 1. User clip 2 evicts user clip 1 across a high reported usage anchor:
+    // `context_usage()` drops the stale 20_000-token anchor instead of adding
+    // clip 2 onto usage that still counted evicted clip 1.
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![event::text("heard clip 1"), event::response(20_000, 10)]),
+        expired_key(),
+    ])
+    .with_limits(limits);
+    let blobs = MemoryBlobs::new();
+    let store = MemoryTreeStore::with_blobs(blobs.clone());
+    let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading("stub", "audio-model", &[FileExtension::Wav])),
+            runtime: None,
+        })
+        .unwrap();
+    let blob_1 = blobs.put(wav_6s.clone()).await.unwrap();
+    let blob_2 = blobs.put(wav_pcm16(7)).await.unwrap();
+    let user_audio_msg = |label: &str, r#ref: BlobRef| {
+        vec![
+            UserContentBlock::Text { text: label.into() },
+            UserContentBlock::Audio {
+                source: MediaSource::Ref {
+                    r#ref,
+                    media_type: "audio/wav".into(),
+                    width: None,
+                    height: None,
+                },
+            },
+        ]
+    };
+    session
+        .send(user_audio_msg("clip one", blob_1.clone()), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(session.context_usage().await.unwrap().tokens, 20_010);
+
+    let failed = session
+        .send(user_audio_msg("clip two", blob_2.clone()), turn("t2"))
+        .unwrap()
+        .await;
+    assert!(failed.is_err());
+    let usage = session.context_usage().await.unwrap();
+    assert!(
+        usage.tokens < 5_000 && usage.tokens >= 140,
+        "stale 20k anchor must be dropped after epoch eviction, got {usage:?}"
+    );
+
+    // 2. Completed `ToolCall` audio before the latest `Response` contributes to
+    // the anchored estimate (and invalidates a stale anchor when it triggers
+    // epoch eviction of an earlier tool clip).
+    let reading = model_reading("stub", "audio-model", &[FileExtension::Wav]);
+    let listen_def = jush_provider_common::ToolDefinition {
+        name: "listen".into(),
+        description: "listen".into(),
+        input_schema: serde_json::Map::new(),
+    };
+    let mut held = HeldMedia::default();
+    held.hold(blob_1.clone(), wav_6s.clone());
+    held.hold(blob_2.clone(), wav_pcm16(7));
+    let tool_block = |id: &str, call_id: &str, r#ref: BlobRef| {
+        Block::ToolCall(jush_shared_types::ToolCallBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: reading.clone(),
+            tool_use_id: call_id.into(),
+            tool_name: "listen".into(),
+            input: "{}".into(),
+            status: jush_shared_types::ToolCallStatus::Completed,
+            output: vec![jush_shared_types::ToolResultContentBlock::Audio {
+                source: jush_shared_types::ToolMediaSource::Ref {
+                    r#ref,
+                    media_type: "audio/wav".into(),
+                    width: None,
+                    height: None,
+                },
+            }],
+            view: None,
+            writing_started_at: None,
+            ended_at: None,
+            run: None,
+            entries: Vec::new(),
+        })
+    };
+    let response_block = |id: &str, input_tokens: u64| {
+        Block::Response(jush_shared_types::ResponseBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: reading.clone(),
+            usage: Some(TokenUsage {
+                input_tokens,
+                output_tokens: 10,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            }),
+            sent_at: Some(Timestamp::UNIX_EPOCH),
+            first_sent_at: None,
+            first_output_at: None,
+        })
+    };
+
+    // Single newly completed tool clip (6 s = 120 tok) added to 510-token anchor.
+    let single_tool_blocks = vec![
+        tool_block("tc-1", "c1", blob_1.clone()),
+        response_block("r-1", 500),
+    ];
+    let single_view = ModelView::of(0, &single_tool_blocks, &held).unwrap();
+    let single_tokens = context_tokens(
+        &RequestView::new(&single_view, &reading.model, limits, std::slice::from_ref(&listen_def)),
+        "sys",
+    );
+    assert!(
+        single_tokens >= 510 + 120,
+        "unanswered tool audio must be added to anchor, got {single_tokens}"
+    );
+
+    // Second newly completed tool clip (7 s) evicts the first (6 s) across the
+    // emitting `Response 2` (20_010 tokens): anchor is invalidated and dropped.
+    let evicted_tool_blocks = vec![
+        tool_block("tc-1", "c1", blob_1),
+        response_block("r-1", 500),
+        tool_block("tc-2", "c2", blob_2),
+        response_block("r-2", 20_000),
+    ];
+    let evicted_view = ModelView::of(0, &evicted_tool_blocks, &held).unwrap();
+    let evicted_tokens = context_tokens(
+        &RequestView::new(&evicted_view, &reading.model, limits, std::slice::from_ref(&listen_def)),
+        "sys",
+    );
+    assert!(
+        evicted_tokens < 5_000 && evicted_tokens >= 140,
+        "tool-triggered epoch eviction must invalidate emitting Response anchor, got {evicted_tokens}"
+    );
+}
+
+// One session of two scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn standalone_oversized_unprobed_clip_does_not_evict_earlier_valid_audio_or_reasoning() {
+    let mut limits = taking(None, None);
+    limits.audio = Some(AudioLimits {
+        max_clip_seconds: 1_200,
+        max_combined_bytes: 48_000 * 10, // 10 s combined budget
+        sample_rate: 24_000,
+    });
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingDelta("thought on clip 1".into()),
+            ProviderEvent::ThinkingSignature("sig-1".into()),
+            event::text("heard clip 1"),
+            event::response(100, 10),
+        ]),
+        answer("clip 1 still present"),
+    ])
+    .with_limits(limits);
+    let blobs = MemoryBlobs::new();
+    let store = MemoryTreeStore::with_blobs(blobs.clone());
+    let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading(
+                "stub",
+                "audio-model",
+                &[FileExtension::Wav, FileExtension::M4a],
+            )),
+            runtime: None,
+        })
+        .unwrap();
+
+    // Valid 4 s WAV fits easily.
+    let valid_blob = blobs.put(wav_pcm16(4)).await.unwrap();
+    // Unprobed 96 KB M4A has compressed fallback = 12 s (> 10 s combined cap alone).
+    let oversized_unprobed = blobs.put(B64Bytes::from(vec![0x55; 96_000])).await.unwrap();
+
+    session
+        .send(
+            vec![
+                UserContentBlock::Text {
+                    text: "clip one".into(),
+                },
+                UserContentBlock::Audio {
+                    source: MediaSource::Ref {
+                        r#ref: valid_blob,
+                        media_type: "audio/wav".into(),
+                        width: None,
+                        height: None,
+                    },
+                },
+            ],
+            turn("t1"),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    session
+        .send(
+            vec![
+                UserContentBlock::Text {
+                    text: "oversized unprobed clip".into(),
+                },
+                UserContentBlock::Audio {
+                    source: MediaSource::Ref {
+                        r#ref: oversized_unprobed,
+                        media_type: "audio/mp4".into(),
+                        width: None,
+                        height: None,
+                    },
+                },
+            ],
+            turn("t2"),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    // Clip 1 stays kept and sig-1 stays intact; only the standalone oversized
+    // clip is omitted.
+    assert_eq!(request_audio_count(&requests[1]), 1);
+    assert_eq!(thinking_signatures(&requests[1]), vec!["sig-1"]);
+    assert!(
+        format!("{:?}", requests[1].items)
+            .contains("exceeds this model's combined audio limit for one request"),
+        "{:?}",
+        requests[1].items
+    );
+}
+
+// One session of five scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn reactive_audio_eviction_on_later_text_turn_retires_post_audio_reasoning_and_keeps_post_eviction_reasoning()
+ {
+    let combined_refusal = Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+        message: "The combined audio input is too large.".into(),
+        code: Some(ErrorCode::AudioTooLarge),
+        diagnostics: None,
+        retry_after: None,
+    })]);
+    let signed_answer = |thought: &str, sig: &str, reply: &str| {
+        Turn::Events(vec![
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingDelta(thought.into()),
+            ProviderEvent::ThinkingSignature(sig.into()),
+            event::text(reply),
+            event::response(100, 10),
+        ])
+    };
+    let provider = ScriptedRuntime::new([
+        signed_answer("thought 1", "sig-1", "heard clip 1"),
+        signed_answer("thought 2", "sig-2", "heard clip 2"),
+        combined_refusal,
+        signed_answer("thought 3", "sig-3", "summary after eviction"),
+        answer("follow-up after eviction"),
+    ])
+    .with_limits(taking(None, None));
+    let blobs = MemoryBlobs::new();
+    let store = MemoryTreeStore::with_blobs(blobs.clone());
+    let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(model_reading("stub", "audio-model", &[FileExtension::Wav])),
+            runtime: None,
+        })
+        .unwrap();
+    let blob_1 = blobs.put(wav_pcm16(3)).await.unwrap();
+    let blob_2 = blobs.put(wav_pcm16(4)).await.unwrap();
+    let msg = |label: &str, r#ref: BlobRef| {
+        vec![
+            UserContentBlock::Text { text: label.into() },
+            UserContentBlock::Audio {
+                source: MediaSource::Ref {
+                    r#ref,
+                    media_type: "audio/wav".into(),
+                    width: None,
+                    height: None,
+                },
+            },
+        ]
+    };
+
+    session.send(msg("clip 1", blob_1), turn("t1")).unwrap().await.unwrap();
+    session.send(msg("clip 2", blob_2), turn("t2")).unwrap().await.unwrap();
+    // Text-only turn 3 hits reactive combined-audio refusal.
+    session.send(text("summarize"), turn("t3")).unwrap().await.unwrap();
+    // Follow-up text turn 4 runs after post-eviction reasoning `sig-3`.
+    session.send(text("follow up"), turn("t4")).unwrap().await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    // Request 3 (index 2) carried both clips and both sig-1, sig-2 -> refused.
+    assert_eq!(request_audio_count(&requests[2]), 2);
+    assert_eq!(thinking_signatures(&requests[2]), vec!["sig-1", "sig-2"]);
+    // Retry (index 3) evicted clip 1, kept clip 2, and retired BOTH sig-1 and
+    // sig-2 (since sig-2 was generated against the pre-eviction [clip 1, clip 2]
+    // prefix).
+    assert_eq!(request_audio_count(&requests[3]), 1);
+    assert!(thinking_signatures(&requests[3]).is_empty());
+    // Follow-up (index 4) keeps post-eviction sig-3 while sig-1/sig-2 stay retired.
+    assert_eq!(request_audio_count(&requests[4]), 1);
+    assert_eq!(thinking_signatures(&requests[4]), vec!["sig-3"]);
+}
+
+#[test]
+fn audio_eviction_preserves_search_opaque_blocks_and_undeclared_tool_audio_weighs_text_only() {
+    let reading = model_reading("stub", "audio-model", &[FileExtension::Wav]);
+    let wav_6s = wav_pcm16(6);
+    let wav_7s = wav_pcm16(7);
+    let wav_60s = wav_pcm16(60);
+    let b1 = BlobRef::of(&wav_6s);
+    let b2 = BlobRef::of(&wav_7s);
+    let b60 = BlobRef::of(&wav_60s);
+    let mut held = HeldMedia::default();
+    held.hold(b1.clone(), wav_6s);
+    held.hold(b2.clone(), wav_7s);
+    held.hold(b60.clone(), wav_60s);
+
+    let mut limits = taking(None, None);
+    limits.audio = Some(AudioLimits {
+        max_clip_seconds: 1_200,
+        max_combined_bytes: 48_000 * 10, // 10 s combined budget
+        sample_rate: 24_000,
+    });
+
+    let user_block = |id: &str, t: &str, r#ref: BlobRef| {
+        Block::User(jush_shared_types::UserBlock {
+            id: BlockId::try_from(id).unwrap(),
+            turn_id: turn(t),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: reading.clone(),
+            content: vec![jush_shared_types::UserContentBlock::Audio {
+                source: MediaSource::Ref {
+                    r#ref,
+                    media_type: "audio/wav".into(),
+                    width: None,
+                    height: None,
+                },
+            }],
+            preamble: None,
+            schedule: None,
+            comments: Vec::new(),
+            entries: Vec::new(),
+        })
+    };
+    let opaque_block = |id: &str, view: jush_shared_types::OpaqueView, entries: Vec<Entry>| {
+        Block::Opaque(jush_shared_types::OpaqueBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: reading.clone(),
+            call_id: None,
+            status: jush_shared_types::OpaqueStatus::Completed,
+            view,
+            ended_at: None,
+            run: None,
+            entries,
+        })
+    };
+
+    let reasoning_entry = Entry::new("openai", &json!({"type": "reasoning", "id": "rs_1"})).unwrap();
+    let search_entry = Entry::new("openai", &json!({"type": "web_search_call", "id": "ws_1"})).unwrap();
+    let mixed_reasoning = Entry::new("openai", &json!({"type": "reasoning", "id": "rs_2"})).unwrap();
+    let mixed_search = Entry::new("openai", &json!({"type": "web_search_call", "id": "ws_2"})).unwrap();
+
+    let blocks = vec![
+        user_block("u-1", "t1", b1),
+        opaque_block(
+            "op-reason",
+            jush_shared_types::OpaqueView::Reasoning,
+            vec![reasoning_entry],
+        ),
+        opaque_block(
+            "op-search",
+            jush_shared_types::OpaqueView::Search {
+                action: jush_shared_types::SearchAction::Web {
+                    queries: vec!["podcast".into()],
+                },
+                sources: Vec::new(),
+            },
+            vec![search_entry],
+        ),
+        opaque_block(
+            "op-mixed",
+            jush_shared_types::OpaqueView::Other {
+                vendor: "openai".into(),
+                name: "mixed".into(),
+            },
+            vec![mixed_reasoning, mixed_search],
+        ),
+        user_block("u-2", "t2", b2),
+    ];
+
+    let view = ModelView::of(0, &blocks, &held).unwrap();
+    let request = RequestView::new(&view, &reading.model, limits, &[]);
+    let replayed = replay(&request);
+
+    let opaque_entry_ids: Vec<String> = replayed
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            jush_provider_common::InferenceItem::Opaque { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|entry| {
+            serde_json::from_str::<serde_json::Value>(entry.json())
+                .ok()
+                .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+        })
+        .collect();
+    assert_eq!(opaque_entry_ids, vec!["ws_1", "ws_2"]);
+    assert_eq!(block_tokens(&blocks[1], &request), 0);
+    assert!(block_tokens(&blocks[2], &request) > 0);
+    assert!(block_tokens(&blocks[3], &request) > 0);
+
+    // Undeclared tool call containing 60 s WAV weighs only its text fallback
+    // (< 50 tokens), whereas when declared it weighs >= 1,200 audio tokens.
+    let tool_call = Block::ToolCall(jush_shared_types::ToolCallBlock {
+        id: BlockId::try_from("tc-removed").unwrap(),
+        created_at: Timestamp::UNIX_EPOCH,
+        request: None,
+        model: reading.clone(),
+        tool_use_id: "call-1".into(),
+        tool_name: "removed_tool".into(),
+        input: "{}".into(),
+        status: jush_shared_types::ToolCallStatus::Completed,
+        output: vec![jush_shared_types::ToolResultContentBlock::Audio {
+            source: jush_shared_types::ToolMediaSource::Ref {
+                r#ref: b60,
+                media_type: "audio/wav".into(),
+                width: None,
+                height: None,
+            },
+        }],
+        view: None,
+        writing_started_at: None,
+        ended_at: None,
+        run: None,
+        entries: Vec::new(),
+    });
+    let tool_view = ModelView::of(0, std::slice::from_ref(&tool_call), &held).unwrap();
+    let undeclared_tokens = block_tokens(
+        &tool_call,
+        &RequestView::new(&tool_view, &reading.model, taking(None, None), &[]),
+    );
+    assert!(
+        undeclared_tokens < 50,
+        "undeclared tool audio must weigh text only, got {undeclared_tokens}"
+    );
+    let declared_def = jush_provider_common::ToolDefinition {
+        name: "removed_tool".into(),
+        description: "removed".into(),
+        input_schema: serde_json::Map::new(),
+    };
+    let declared_tokens = block_tokens(
+        &tool_call,
+        &RequestView::new(
+            &tool_view,
+            &reading.model,
+            taking(None, None),
+            std::slice::from_ref(&declared_def),
+        ),
+    );
+    assert!(
+        declared_tokens >= 1_200,
+        "declared 60 s tool audio must weigh >= 1,200 tokens, got {declared_tokens}"
+    );
 }

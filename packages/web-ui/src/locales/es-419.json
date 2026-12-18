@@ -295,6 +295,7 @@
     "rate_limit": "El proveedor está limitando las solicitudes.",
     "overloaded": "El proveedor está sobrecargado o no se puede acceder a él.",
     "context_length_exceeded": "El chat es más largo que el contexto del modelo.",
+    "audio_too_large": "El audio de este chat es demasiado grande para el proveedor.",
     "request_too_large": "La solicitud es demasiado grande para el proveedor.",
     "incomplete": "La respuesta terminó antes de completarse.",
     "filtered": "Los filtros de seguridad del proveedor detuvieron esta respuesta.",

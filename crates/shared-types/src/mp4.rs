@@ -71,3 +71,22 @@ pub fn read(bytes: &[u8]) -> Result<Mp4Facts, NotMp4> {
     let (width, height) = size.ok_or(NotMp4::NoVideo)?;
     Ok(Mp4Facts { seconds, width, height, sound })
 }
+
+/// How long the longest audio track of the MP4/M4A `bytes` plays, in seconds.
+pub fn audio_seconds(bytes: &[u8]) -> Option<f64> {
+    let context = mp4parse::read_mp4(&mut Cursor::new(bytes)).ok()?;
+    let mut seconds: f64 = 0.0;
+    let mut has_audio = false;
+    for track in &context.tracks {
+        if track.track_type == TrackType::Audio {
+            has_audio = true;
+            if let Some(duration) = presented(&context, track)
+                && duration.is_finite()
+                && duration > 0.0
+            {
+                seconds = seconds.max(duration);
+            }
+        }
+    }
+    (has_audio && seconds > 0.0).then_some(seconds)
+}

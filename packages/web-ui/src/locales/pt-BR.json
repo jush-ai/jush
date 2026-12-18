@@ -295,6 +295,7 @@
     "rate_limit": "O provedor está limitando as solicitações.",
     "overloaded": "O provedor está sobrecarregado ou não pode ser acessado.",
     "context_length_exceeded": "A conversa é mais longa que o contexto do modelo.",
+    "audio_too_large": "O áudio desta conversa é grande demais para o provedor.",
     "request_too_large": "A solicitação é grande demais para o provedor.",
     "incomplete": "A resposta terminou antes de ficar completa.",
     "filtered": "Os filtros de segurança do provedor interromperam esta resposta.",

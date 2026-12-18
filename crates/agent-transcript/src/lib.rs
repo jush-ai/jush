@@ -32,8 +32,8 @@ pub use ids::{IdSource, RandomIds};
 pub use journal::{DirtyRows, PatchBatch};
 pub use log::{AskedEnd, PendingCall, RequestTimes, TranscriptLog, kept};
 pub use replay::{
-    REPLAY_CHARS, ReasoningWindow, Replay, ReplayedBlock, RequestView, TextBudget, bound_text,
-    reasoning_window, replay, tool_input,
+    AudioEviction, REPLAY_CHARS, ReasoningWindow, Replay, ReplayedBlock, RequestView, TextBudget,
+    bound_text, has_audio, reasoning_window, replay, tool_input, uncached_audio_blobs,
 };
 pub use reply_markdown::{PicturePlace, has_scheme, markdown_options, named_pictures, picture_place};
 pub use reports::{duration, labelled_output, report_text, reports_text};

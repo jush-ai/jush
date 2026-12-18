@@ -8,20 +8,26 @@
 //! crate that hands audio on.
 
 #[cfg(feature = "audio")]
-use std::io::Cursor;
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{self, Cursor, Read, Seek, SeekFrom},
+    sync::{LazyLock, Mutex},
+};
 
 #[cfg(feature = "audio")]
 use symphonia::core::codecs::CodecParameters;
 #[cfg(feature = "audio")]
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_OPUS, CODEC_ID_VORBIS};
 #[cfg(feature = "audio")]
+use symphonia::core::errors::Error as SymphoniaError;
+#[cfg(feature = "audio")]
 use symphonia::core::formats::probe::Hint;
 #[cfg(feature = "audio")]
 use symphonia::core::formats::well_known::{FORMAT_ID_FLAC, FORMAT_ID_MP3, FORMAT_ID_OGG, FORMAT_ID_WAVE};
 #[cfg(feature = "audio")]
-use symphonia::core::formats::{FormatOptions, Track};
+use symphonia::core::formats::{FormatOptions, FormatReader, Track};
 #[cfg(feature = "audio")]
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 #[cfg(feature = "audio")]
 use symphonia::core::meta::MetadataOptions;
 
@@ -72,25 +78,119 @@ pub enum NotAudio {
     NoLength,
 }
 
+/// Compression class of an audio media type, shared by fallback duration
+/// estimation and unprobed token weighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecClass {
+    /// Lossy compressed audio (MP3, M4A, OGG, AAC, WebM, etc.).
+    Compressed,
+    /// Lossless compressed audio (FLAC).
+    Lossless,
+    /// Uncompressed PCM audio (WAV, AIFF, L16/PCM).
+    Uncompressed,
+}
+
+/// Classifies `media_type` by its audio compression class.
+pub fn codec_class(media_type: &str) -> CodecClass {
+    let essence = media_type.split(';').next().unwrap_or(media_type).trim();
+    if essence.eq_ignore_ascii_case("audio/flac") || essence.eq_ignore_ascii_case("audio/x-flac") {
+        CodecClass::Lossless
+    } else if essence.eq_ignore_ascii_case("audio/wav")
+        || essence.eq_ignore_ascii_case("audio/x-wav")
+        || essence.eq_ignore_ascii_case("audio/wave")
+        || essence.eq_ignore_ascii_case("audio/aiff")
+        || essence.eq_ignore_ascii_case("audio/x-aiff")
+        || essence.eq_ignore_ascii_case("audio/l16")
+        || essence.eq_ignore_ascii_case("audio/pcm")
+    {
+        CodecClass::Uncompressed
+    } else {
+        CodecClass::Compressed
+    }
+}
+
+/// Formats an audio duration for model-facing notices (`"25.0 min"` or `"45 s"`).
+pub fn format_duration(seconds: f64) -> String {
+    if seconds >= 60.0 {
+        format!("{:.1} min", seconds / 60.0)
+    } else {
+        format!("{:.0} s", seconds.ceil())
+    }
+}
+
+/// Formats a per-clip duration limit for model-facing notices (`"20 min"` or `"10 s"`).
+pub fn format_limit(seconds: u64) -> String {
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} s")
+    }
+}
+
+/// Conservative duration estimate (in seconds) from encoded byte length and
+/// codec compression class when container headers cannot be probed.
+pub fn fallback_duration_seconds(media_type: &str, byte_len: usize) -> f64 {
+    if byte_len == 0 {
+        return 0.0;
+    }
+    // Lossy speech/music ~64 kbps (8 KB/s), FLAC ~480 kbps (60 KB/s),
+    // uncompressed PCM ~24 kHz mono 16-bit (48 KB/s).
+    let bytes_per_second = match codec_class(media_type) {
+        CodecClass::Lossless => 60_000.0,
+        CodecClass::Uncompressed => 48_000.0,
+        CodecClass::Compressed => 8_000.0,
+    };
+    byte_len as f64 / bytes_per_second
+}
+
+/// A non-seekable `MediaSource` over `bytes::Bytes`: stops Symphonia's MP3
+/// demuxer from guessing VBR duration from only the first 16 frames when no
+/// Xing/Info/VBRI header is present, while still reading Xing/Info/VBRI tags
+/// in O(1).
+#[cfg(feature = "audio")]
+struct NonSeekableBytes(Cursor<bytes::Bytes>);
+
+#[cfg(feature = "audio")]
+impl Read for NonSeekableBytes {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(feature = "audio")]
+impl Seek for NonSeekableBytes {
+    fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "non-seekable audio probe"))
+    }
+}
+
+#[cfg(feature = "audio")]
+impl MediaSource for NonSeekableBytes {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
 /// The facts of the audio file `bytes`: a container this reads with an
 /// audio track whose length its header states or its packets add up to.
 #[cfg(feature = "audio")]
 pub fn read(bytes: &bytes::Bytes) -> Result<AudioFacts, NotAudio> {
-    // A clone of `Bytes` shares the file rather than copying it.
-    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes.clone())), MediaSourceStreamOptions::default());
-    let mut reader = symphonia::default::get_probe()
-        .probe(&Hint::new(), source, FormatOptions::default(), MetadataOptions::default())
-        .map_err(NotAudio::Unreadable)?;
+    let mut reader = open_symphonia("", bytes, false)?;
     let container = reader.format_info().format;
-    let track = reader
-        .tracks()
-        .iter()
-        .find(|track| matches!(track.codec_params, Some(CodecParameters::Audio(_))))
-        .cloned()
-        .ok_or(NotAudio::NoAudio)?;
+    if container == FORMAT_ID_MP3 {
+        // Re-open non-seekable so MP3s without Xing/VBRI count exact frames
+        // instead of estimating from the first 16 frames.
+        reader = open_symphonia("audio/mpeg", bytes, true)?;
+    }
+    let track = first_audio_track(reader.as_ref()).ok_or(NotAudio::NoAudio)?;
     let Some(CodecParameters::Audio(codec)) = &track.codec_params else {
         return Err(NotAudio::NoAudio);
     };
+    let sample_rate = codec.sample_rate;
     let format = match container {
         FORMAT_ID_MP3 => AudioFormat::Mp3,
         FORMAT_ID_WAVE => AudioFormat::Wav,
@@ -100,23 +200,90 @@ pub fn read(bytes: &bytes::Bytes) -> Result<AudioFacts, NotAudio> {
         FORMAT_ID_OGG => return Err(NotAudio::Codec("Ogg")),
         _ => return Err(NotAudio::Codec(reader.format_info().short_name)),
     };
-    if let Some(seconds) = stated(&track, codec.sample_rate) {
-        return Ok(AudioFacts { format, seconds });
+    let seconds = reader_duration_seconds(reader.as_mut(), track, sample_rate)?;
+    Ok(AudioFacts { format, seconds })
+}
+
+#[cfg(feature = "audio")]
+fn open_symphonia(
+    essence: &str,
+    bytes: &bytes::Bytes,
+    non_seekable: bool,
+) -> Result<Box<dyn FormatReader>, NotAudio> {
+    let media: Box<dyn MediaSource> = if non_seekable {
+        Box::new(NonSeekableBytes(Cursor::new(bytes.clone())))
+    } else {
+        Box::new(Cursor::new(bytes.clone()))
+    };
+    let source = MediaSourceStream::new(media, MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    if !essence.is_empty() {
+        hint.mime_type(essence);
     }
-    // A header that states no length, such as an MP3's without a Xing
-    // frame: its packets' lengths add up to it.
-    let time_base = track.time_base.ok_or(NotAudio::NoLength)?;
+    symphonia::default::get_probe()
+        .probe(&hint, source, FormatOptions::default(), MetadataOptions::default())
+        .map_err(NotAudio::Unreadable)
+}
+
+#[cfg(feature = "audio")]
+fn first_audio_track(reader: &dyn FormatReader) -> Option<Track> {
+    reader
+        .tracks()
+        .iter()
+        .find(|track| matches!(track.codec_params, Some(CodecParameters::Audio(_))))
+        .cloned()
+}
+
+/// Duration in seconds from `track`'s header when stated, else summed across
+/// all packets (including chained Ogg links signaled by `ResetRequired`).
+#[cfg(feature = "audio")]
+fn reader_duration_seconds(
+    reader: &mut dyn FormatReader,
+    mut track: Track,
+    sample_rate: Option<u32>,
+) -> Result<f64, NotAudio> {
+    if let Some(seconds) = stated(&track, sample_rate)
+        && seconds.is_finite()
+        && seconds > 0.0
+    {
+        return Ok(seconds);
+    }
+    let mut time_base = track.time_base.ok_or(NotAudio::NoLength)?;
+    let mut total_seconds = 0.0_f64;
     let mut ticks: u64 = 0;
-    while let Some(packet) = reader.next_packet().map_err(NotAudio::Unreadable)? {
-        if packet.track_id == track.id {
-            ticks += packet.dur.get();
+    loop {
+        match reader.next_packet() {
+            Ok(Some(packet)) => {
+                if packet.track_id == track.id {
+                    ticks = ticks.saturating_add(packet.dur.get());
+                }
+            }
+            Ok(None) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                if ticks > 0 {
+                    total_seconds += time_base
+                        .calc_duration(symphonia::core::units::Duration::new(ticks))
+                        .ok_or(NotAudio::NoLength)?
+                        .as_secs_f64();
+                    ticks = 0;
+                }
+                track = first_audio_track(reader).ok_or(NotAudio::NoAudio)?;
+                time_base = track.time_base.ok_or(NotAudio::NoLength)?;
+            }
+            Err(error) => return Err(NotAudio::Unreadable(error)),
         }
     }
-    let seconds = time_base
-        .calc_duration(symphonia::core::units::Duration::new(ticks))
-        .ok_or(NotAudio::NoLength)?
-        .as_secs_f64();
-    Ok(AudioFacts { format, seconds })
+    if ticks > 0 {
+        total_seconds += time_base
+            .calc_duration(symphonia::core::units::Duration::new(ticks))
+            .ok_or(NotAudio::NoLength)?
+            .as_secs_f64();
+    }
+    if total_seconds.is_finite() && total_seconds > 0.0 {
+        Ok(total_seconds)
+    } else {
+        Err(NotAudio::NoLength)
+    }
 }
 
 /// The length `track`'s header states: its duration in its time base,
@@ -130,6 +297,186 @@ fn stated(track: &Track, sample_rate: Option<u32>) -> Option<f64> {
     }
     let (frames, rate) = (track.num_frames?, sample_rate?);
     (rate > 0).then(|| frames as f64 / f64::from(rate))
+}
+
+/// Normalized parser class used as part of the duration cache key so identical
+/// bytes under distinct container hints never collide.
+#[cfg(feature = "audio")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ProbeKind {
+    Mp4,
+    Mp3,
+    Wav,
+    Other,
+}
+
+#[cfg(feature = "audio")]
+impl ProbeKind {
+    fn of(media_type: &str) -> (Self, &str) {
+        let essence = media_type.split(';').next().unwrap_or(media_type).trim();
+        let kind = if essence.eq_ignore_ascii_case("audio/mp4")
+            || essence.eq_ignore_ascii_case("audio/m4a")
+            || essence.eq_ignore_ascii_case("audio/x-m4a")
+        {
+            Self::Mp4
+        } else if essence.eq_ignore_ascii_case("audio/mpeg")
+            || essence.eq_ignore_ascii_case("audio/mp3")
+        {
+            Self::Mp3
+        } else if essence.eq_ignore_ascii_case("audio/wav")
+            || essence.eq_ignore_ascii_case("audio/x-wav")
+            || essence.eq_ignore_ascii_case("audio/wave")
+        {
+            Self::Wav
+        } else {
+            Self::Other
+        };
+        (kind, essence)
+    }
+}
+
+/// Maximum entries kept in [`DURATION_CACHE`]. Bounded with FIFO eviction so a
+/// long-lived server does not retain duration metadata for every closed
+/// session's blobs and a single large session never thrashes the whole map.
+#[cfg(feature = "audio")]
+const AUDIO_DURATION_CACHE_MAX: usize = 1_024;
+
+#[cfg(feature = "audio")]
+type DurationCacheKey = (crate::BlobRef, ProbeKind);
+
+#[cfg(feature = "audio")]
+#[derive(Default)]
+struct DurationCache {
+    entries: HashMap<DurationCacheKey, Option<f64>>,
+    order: VecDeque<DurationCacheKey>,
+}
+
+#[cfg(feature = "audio")]
+impl DurationCache {
+    fn get(&self, key: &DurationCacheKey) -> Option<Option<f64>> {
+        self.entries.get(key).copied()
+    }
+
+    fn insert(&mut self, key: DurationCacheKey, value: Option<f64>) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, value);
+            return;
+        }
+        if self.entries.len() >= AUDIO_DURATION_CACHE_MAX
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+#[cfg(feature = "audio")]
+static DURATION_CACHE: LazyLock<Mutex<DurationCache>> =
+    LazyLock::new(|| Mutex::new(DurationCache::default()));
+
+/// How long the audio recording `bytes` (of `media_type`) plays, in seconds,
+/// probed from container headers and exact packet durations without decoding
+/// audio samples.
+#[cfg(feature = "audio")]
+pub fn duration_seconds(media_type: &str, bytes: &bytes::Bytes) -> Option<f64> {
+    let (kind, essence) = ProbeKind::of(media_type);
+    if kind == ProbeKind::Mp4 {
+        #[cfg(feature = "mp4")]
+        return crate::mp4::audio_seconds(bytes);
+        #[cfg(not(feature = "mp4"))]
+        return None;
+    }
+    if let Some(seconds) = probe_symphonia_seconds(kind, essence, bytes) {
+        return Some(seconds);
+    }
+    if kind == ProbeKind::Wav {
+        return short_pcm16_riff_seconds(bytes);
+    }
+    None
+}
+
+/// Whether `blob` under `media_type` already has a cached duration probe.
+#[cfg(feature = "audio")]
+pub fn is_duration_cached(blob: &crate::BlobRef, media_type: &str) -> bool {
+    let (kind, _) = ProbeKind::of(media_type);
+    DURATION_CACHE
+        .lock()
+        .is_ok_and(|cache| cache.entries.contains_key(&(blob.clone(), kind)))
+}
+
+/// Content-addressed cached wrapper over [`duration_seconds`], keyed by
+/// `(blob, parser_class)` so repeated replays and token estimates probe each
+/// recording at most once.
+#[cfg(feature = "audio")]
+pub fn cached_duration_seconds(
+    blob: &crate::BlobRef,
+    media_type: &str,
+    bytes: &bytes::Bytes,
+) -> Option<f64> {
+    let (kind, _) = ProbeKind::of(media_type);
+    let key = (blob.clone(), kind);
+    if let Ok(cache) = DURATION_CACHE.lock()
+        && let Some(cached) = cache.get(&key)
+    {
+        return cached;
+    }
+    let probed = duration_seconds(media_type, bytes);
+    if let Ok(mut cache) = DURATION_CACHE.lock() {
+        cache.insert(key, probed);
+    }
+    probed
+}
+
+#[cfg(feature = "audio")]
+fn probe_symphonia_seconds(kind: ProbeKind, essence: &str, bytes: &bytes::Bytes) -> Option<f64> {
+    let mut reader = open_symphonia(essence, bytes, kind == ProbeKind::Mp3).ok()?;
+    if kind != ProbeKind::Mp3 && reader.format_info().format == FORMAT_ID_MP3 {
+        reader = open_symphonia("audio/mpeg", bytes, true).ok()?;
+    }
+    let track = first_audio_track(reader.as_ref())?;
+    let Some(CodecParameters::Audio(codec)) = &track.codec_params else {
+        return None;
+    };
+    let sample_rate = codec.sample_rate;
+    reader_duration_seconds(reader.as_mut(), track, sample_rate).ok()
+}
+
+/// Recovers duration from a canonical 44-byte PCM16 WAV whose RIFF length
+/// omits the four-byte `WAVE` tag (a common writer quirk).
+#[cfg(feature = "audio")]
+fn short_pcm16_riff_seconds(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() <= 44
+        || &bytes[..4] != b"RIFF"
+        || &bytes[8..16] != b"WAVEfmt "
+        || &bytes[36..40] != b"data"
+    {
+        return None;
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let channels = u16_at(22);
+    let rate = u32_at(24);
+    let stride = u16_at(32);
+    let data_len = u32_at(40);
+    let size = u32::try_from(bytes.len() - 8).ok()?;
+    if u32_at(4) != size.checked_sub(4)?
+        || u32_at(16) != 16
+        || u16_at(20) != 1
+        || u16_at(34) != 16
+        || channels == 0
+        || channels.checked_mul(2) != Some(stride)
+        || rate == 0
+        || rate.checked_mul(u32::from(stride)) != Some(u32_at(28))
+        || data_len != size.checked_sub(36)?
+        || !data_len.is_multiple_of(u32::from(stride))
+    {
+        return None;
+    }
+    let frames = data_len / u32::from(stride);
+    let seconds = f64::from(frames) / f64::from(rate);
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
 /// Raw PCM as a vendor sends it, without a header: signed little-endian

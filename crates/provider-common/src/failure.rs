@@ -246,8 +246,11 @@ pub enum ErrorCode {
     Overloaded,
     /// The request holds more tokens than the model accepts.
     ContextLengthExceeded,
-    /// The request's body or its number of images is more than the vendor
-    /// accepts, however few tokens it holds.
+    /// The combined audio across the conversation exceeds what the vendor
+    /// accepts in one request, however few tokens the prompt holds.
+    AudioTooLarge,
+    /// The request's body, a single recording, or its number of images is
+    /// more than the vendor accepts, however few tokens it holds.
     RequestTooLarge,
     /// The vendor ended the reply before it was complete: for its output
     /// limit or another reason it named.
@@ -298,6 +301,7 @@ impl ErrorCode {
             Self::RateLimit => "rate_limit",
             Self::Overloaded => "overloaded",
             Self::ContextLengthExceeded => "context_length_exceeded",
+            Self::AudioTooLarge => "audio_too_large",
             Self::RequestTooLarge => "request_too_large",
             Self::Incomplete => "incomplete",
             Self::Filtered => "filtered",
@@ -328,6 +332,8 @@ impl ErrorCode {
             429 => Some(Self::RateLimit),
             408 | 409 | 425 | 500.. => Some(Self::Overloaded),
             413 => Some(Self::RequestTooLarge),
+            400 if has_invalid_audio_json_code(message) => None,
+            400 if AUDIO_TOO_LARGE.is_match(message) => Some(Self::AudioTooLarge),
             400 if TOO_LARGE.is_match(message) => Some(Self::RequestTooLarge),
             400 if TOO_LONG.is_match(message) => Some(Self::ContextLengthExceeded),
             _ => None,
@@ -347,6 +353,10 @@ impl ErrorCode {
     /// own sign of a used-up account is read by its provider.
     pub fn classify(code: Option<&str>, message: &str) -> Option<Self> {
         let code = code.filter(|code| !code.is_empty());
+        if let Some(vendor) = code.filter(|vendor| is_invalid_audio_code(vendor)) {
+            let Ok(parsed) = vendor.parse();
+            return Some(parsed);
+        }
         let text = words(&format!("{} {message}", code.unwrap_or_default()));
         let category = CATEGORIES
             .iter()
@@ -392,6 +402,7 @@ impl FromStr for ErrorCode {
             "rate_limit" => Self::RateLimit,
             "overloaded" => Self::Overloaded,
             "context_length_exceeded" => Self::ContextLengthExceeded,
+            "audio_too_large" => Self::AudioTooLarge,
             "request_too_large" => Self::RequestTooLarge,
             "incomplete" => Self::Incomplete,
             "filtered" => Self::Filtered,
@@ -409,15 +420,53 @@ impl FromStr for ErrorCode {
     }
 }
 
-/// A 400 whose text says the request's body or images are more than the vendor
-/// takes.
+/// Whether a vendor error code names a corrupt, unsupported or too-short
+/// recording rather than a size or context limit.
+fn is_invalid_audio_code(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    lower == "invalid_audio"
+        || lower.starts_with("invalid_audio_")
+        || lower == "audio_too_short"
+        || lower == "missing_audio_sample_rate"
+        || lower == "unsupported_audio"
+        || lower.starts_with("unsupported_audio_")
+}
+
+/// Extracts a JSON `"code": "..."` field from an HTTP error body so HTTP and
+/// stream classification share [`is_invalid_audio_code`].
+static JSON_ERROR_CODE: LazyLock<Regex> = LazyLock::new(|| pattern(r#"(?i)"code"\s*:\s*"([^"]+)""#));
+
+fn has_invalid_audio_json_code(message: &str) -> bool {
+    JSON_ERROR_CODE
+        .captures_iter(message)
+        .filter_map(|captures| captures.get(1))
+        .any(|code| is_invalid_audio_code(code.as_str()))
+}
+
+/// A 400 whose text says the combined audio across the conversation exceeds
+/// the vendor's limit (for example OpenAI Responses' 64 MiB decoded-audio cap).
+/// Tried before [`TOO_LARGE`] and [`TOO_LONG`].
+static AUDIO_TOO_LARGE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r#"(?i)\b(?:combined|total)\s+audio\b[^"\n]*\b(?:too\s+(?:large|long)|exceeds?|limit|maximum)\b"#,
+    )
+});
+
+/// A 400 whose text says the request's body, a single recording, or its images
+/// are more than the vendor takes.
 ///
-/// Examples are the Anthropic API's refusals of a request with more images than
-/// it takes, or with more than 20 images when one exceeds its size for
-/// many-image requests. It is tried before [`TOO_LONG`], which `too large`
+/// Examples are Anthropic's image-count and many-image refusals, and OpenAI's
+/// single-recording audio size or duration refusals. Tried after
+/// [`AUDIO_TOO_LARGE`] and before [`TOO_LONG`], which `too large` or `too long`
 /// alone matches.
 static TOO_LARGE: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"(?i)too many images|many-image|request too large|payload too large")
+    pattern(concat!(
+        r"(?i)too many images|many-image|request too large|payload too large",
+        r"|\baudio_too_large\b",
+        r"|\baudio(?:\s+(?:input|file|clip|recording))?\s+(?:is\s+)?too\s+(?:large|long)\b",
+        r#"|\baudio\s+duration\b[^"\n]*\b(?:exceeds?|longer\s+than|too\s+long|maximum)\b"#,
+        r"|\baudio\s+must\s+be\s+(?:less|smaller|shorter)\s+than\b",
+    ))
 });
 
 /// A 404 whose text says the vendor does not serve the model: Google's
@@ -434,13 +483,21 @@ static TOO_LONG: LazyLock<Regex> =
 
 /// The categories a vendor's failure text is read into, in the order they
 /// are tried, over [`words`].
-static CATEGORIES: LazyLock<[(ErrorCode, Regex); 6]> = LazyLock::new(|| {
+static CATEGORIES: LazyLock<[(ErrorCode, Regex); 7]> = LazyLock::new(|| {
     [
         (
+            ErrorCode::AudioTooLarge,
+            pattern(r"\b(?:combined|total) audio\b.*\b(?:too (?:large|long)|exceeds?|limit|maximum)\b"),
+        ),
+        (
             ErrorCode::RequestTooLarge,
-            pattern(
+            pattern(concat!(
                 r"\btoo many images\b|\bmany image\b|\brequest too large\b|\bpayload too large\b",
-            ),
+                r"|\baudio too large\b",
+                r"|\baudio (?:(?:input|file|clip|recording) )?(?:is )?too (?:large|long)\b",
+                r"|\baudio duration\b.*\b(?:exceeds?|longer than|too long|maximum)\b",
+                r"|\baudio must be (?:less|smaller|shorter) than\b",
+            )),
         ),
         (
             ErrorCode::ContextLengthExceeded,

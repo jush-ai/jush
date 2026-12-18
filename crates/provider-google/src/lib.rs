@@ -212,6 +212,7 @@ impl ProviderRuntime for GoogleRuntime {
         RequestLimits {
             body_bytes: Some(20_000_000),
             images: Some(3_600),
+            audio: None,
             // `inlineData` parts in a message, and beside the
             // `functionResponse` (`crates/provider-common/src/contract.rs`).
             messages: MediaKinds::ALL,

@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use jush_provider_common::{
     InferenceRequest, OfferedModel, Provider, ProviderHttp, ProviderRun, ProviderRuntime,
-    ModelWires, RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, endpoint_url, read_http_failure,
+    AudioLimits, ModelWires, RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, endpoint_url, read_http_failure,
     audio::AudioMaker,
     images::ImageMaker,
     media::MediaVendor,
@@ -269,6 +269,8 @@ impl ProviderRuntime for OpenAiRuntime {
             WireApi::ChatCompletions => MediaKinds::IMAGES_AND_DOCUMENTS,
         };
         RequestLimits {
+            audio: (self.shared.wire == WireApi::Responses)
+                .then_some(AudioLimits::OPENAI_RESPONSES),
             messages: kinds,
             tool_results: kinds,
             ..RequestLimits::OPENAI

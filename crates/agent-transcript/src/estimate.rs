@@ -6,14 +6,15 @@ use std::borrow::Cow;
 
 use jush_provider_common::{MediaBytes, Medium, ToolDefinition};
 use jush_shared_types::{
-    MessageComment,
-    B64Bytes, Block, DocumentSource, KeptMessage, ModelMediaKind, ResponseBlock,
-    ToolResultContentBlock, UserContentBlock, comments_content, sent_whole,
+    B64Bytes, BlobRef, Block, BlockId, DocumentSource, KeptMessage, MediaSource, MessageComment,
+    ModelMediaKind, OpaqueView, ResponseBlock, ToolCallBlock, ToolCallStatus, ToolMediaSource,
+    ToolResultContentBlock, UserContentBlock, audio::{CodecClass, codec_class}, comments_content,
+    sent_whole,
 };
 
 use super::{
     COMPACTION_NOTE, gone_text,
-    replay::{RequestView, bound_text, resume_text},
+    replay::{RequestView, bound_text, is_reasoning_entry, resume_text},
     replay_start,
 };
 
@@ -22,6 +23,20 @@ use super::{
 const IMAGE_TOKENS: u64 = 1_600;
 /// Bytes per token of an image with its bytes.
 const IMAGE_BYTES_PER_TOKEN: u64 = 1_000;
+/// Audio tokens per second when a recording's duration is probed from its
+/// container header (1,200 tokens/min, between OpenAI's 10–20 tok/s and
+/// Gemini's 32 tok/s).
+const AUDIO_TOKENS_PER_SECOND: f64 = 20.0;
+/// Fallback floor for an unprobed recording or one fetched by URL (~10–15
+/// seconds at 20–32 tokens/s).
+const AUDIO_TOKENS: u64 = 300;
+/// Fallback bytes per token of unprobed lossy compressed audio (MP3, M4A, OGG,
+/// AAC, WebM).
+const AUDIO_COMPRESSED_BYTES_PER_TOKEN: u64 = 750;
+/// Bytes per token of lossless compressed audio (FLAC).
+const AUDIO_LOSSLESS_BYTES_PER_TOKEN: u64 = 2_500;
+/// Bytes per token of uncompressed PCM audio (WAV, AIFF, L16/PCM).
+const AUDIO_UNCOMPRESSED_BYTES_PER_TOKEN: u64 = 4_000;
 /// Bytes per token of a document.
 const DOCUMENT_BYTES_PER_TOKEN: u64 = 4;
 
@@ -158,8 +173,86 @@ pub fn context_anchor(blocks: &[Block]) -> ContextAnchor {
 pub fn context_tokens(request: &RequestView, system_prompt: &str) -> u64 {
     let blocks = request.blocks();
     let anchor = context_anchor(blocks);
+    if anchor.anchored {
+        let anchor_idx = anchor.from.saturating_sub(1);
+        if request.audio_evicted_across(anchor_idx) {
+            let start = replay_start(blocks);
+            return prompt_tokens(system_prompt, request.tools())
+                + blocks_tokens(&blocks[start..], request);
+        }
+        return anchor.tokens
+            + unanswered_tool_outputs_tokens(blocks, anchor_idx, request)
+            + blocks_tokens(&blocks[anchor.from..], request);
+    }
     anchor_tokens(&anchor, system_prompt, request.tools())
         + blocks_tokens(&blocks[anchor.from..], request)
+}
+
+/// The earliest index in `blocks` of a completed `Block::ToolCall` emitted by
+/// the anchor `Block::Response` at `anchor_idx` (whose `.output` was populated
+/// after that response reported its usage), or `None` when none exists.
+pub fn anchor_unanswered_tools_start(blocks: &[Block], anchor_idx: usize) -> Option<usize> {
+    let mut earliest = None;
+    let mut idx = anchor_idx;
+    while idx > 0 {
+        idx -= 1;
+        match &blocks[idx] {
+            Block::ToolCall(call) => {
+                if call.status != ToolCallStatus::Executing && !call.output.is_empty() {
+                    earliest = Some(idx);
+                }
+            }
+            Block::Response(_)
+            | Block::User(_)
+            | Block::Steer(_)
+            | Block::Wakeup(_)
+            | Block::Resume(_)
+            | Block::Clear(_)
+            | Block::CompactionBoundary(_)
+            | Block::CompactionMarker(_) => break,
+            _ => {}
+        }
+    }
+    earliest
+}
+
+/// Estimates the tool outputs completed after the anchor `Block::Response` at
+/// `anchor_idx` (weighing only `.output`, since `.tool_name` and `.input` were
+/// already counted in the anchor response's `output_tokens`).
+pub fn unanswered_tool_outputs_tokens(
+    blocks: &[Block],
+    anchor_idx: usize,
+    request: &RequestView,
+) -> u64 {
+    let Some(from) = anchor_unanswered_tools_start(blocks, anchor_idx) else {
+        return 0;
+    };
+    blocks[from..anchor_idx]
+        .iter()
+        .map(|block| match block {
+            Block::ToolCall(call)
+                if call.status != ToolCallStatus::Executing && !call.output.is_empty() =>
+            {
+                tool_output_tokens(block.id(), call, request)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn tool_output_tokens(block_id: &BlockId, call: &ToolCallBlock, request: &RequestView) -> u64 {
+    if !request.declares(&call.tool_name) {
+        return text_tokens(&bound_text(&request.undeclared_call(call)));
+    }
+    let mut lines = Vec::with_capacity(call.output.len());
+    let mut media = 0;
+    let mut audio_slot = 0;
+    for part in &call.output {
+        let (line, weight) = result_estimate(block_id, &mut audio_slot, part, request);
+        lines.push(line);
+        media += weight;
+    }
+    text_tokens(&lines.join("\n")) + media
 }
 
 /// What the estimate starts from at `anchor`: the usage it holds, or
@@ -217,16 +310,24 @@ fn usage_anchor(blocks: &[Block]) -> Option<(usize, u64)> {
 /// The text a block's estimate counts, and the weight of its media.
 fn block_estimate(block: &Block, request: &RequestView) -> (String, u64) {
     let text = match block {
-        Block::User(user) => return with_comments(content_estimate(&user.content, request), &user.comments, request),
-        Block::Steer(steer) => return with_comments(content_estimate(&steer.content, request), &steer.comments, request),
+        Block::User(user) => {
+            return with_comments(block.id(), &user.content, &user.comments, request);
+        }
+        Block::Steer(steer) => {
+            return with_comments(block.id(), &steer.content, &steer.comments, request);
+        }
+        Block::ToolCall(call) if !request.declares(&call.tool_name) => {
+            bound_text(&request.undeclared_call(call)).into_owned()
+        }
         Block::ToolCall(call) => {
             let mut lines = vec![
                 Cow::Borrowed(call.tool_name.as_str()),
                 Cow::Borrowed(call.input.as_str()),
             ];
             let mut media = 0;
+            let mut audio_slot = 0;
             for part in &call.output {
-                let (line, weight) = result_estimate(part, request);
+                let (line, weight) = result_estimate(block.id(), &mut audio_slot, part, request);
                 lines.push(line);
                 media += weight;
             }
@@ -235,8 +336,9 @@ fn block_estimate(block: &Block, request: &RequestView) -> (String, u64) {
         Block::Wakeup(wakeup) => {
             let mut lines = vec![bound_text(&crate::reports_text(&wakeup.reports)).into_owned()];
             let mut media = 0;
+            let mut audio_slot = 0;
             for part in wakeup.reports.iter().flat_map(|report| &report.media) {
-                let (line, weight) = result_estimate(part, request);
+                let (line, weight) = result_estimate(block.id(), &mut audio_slot, part, request);
                 lines.push(line.into_owned());
                 media += weight;
             }
@@ -248,11 +350,36 @@ fn block_estimate(block: &Block, request: &RequestView) -> (String, u64) {
             serde_json::to_string(&receipt.message).expect("an agent message serializes to JSON")
         }
         Block::Resume(resume) => resume_text(resume),
-        Block::Thinking(thinking) => match &thinking.signature {
-            Some(_) => thinking.text.clone(),
-            None => bound_text(&thinking.text).into_owned(),
-        },
-        Block::Opaque(step) => step.entries.iter().map(|entry| entry.json()).collect::<Vec<_>>().join("\n"),
+        Block::Thinking(thinking) => {
+            if request.retires_reasoning(&thinking.id) {
+                String::new()
+            } else {
+                match &thinking.signature {
+                    Some(_) => thinking.text.clone(),
+                    None => bound_text(&thinking.text).into_owned(),
+                }
+            }
+        }
+        Block::Opaque(step) => {
+            if request.retires_reasoning(&step.id) {
+                if matches!(step.view, OpaqueView::Reasoning) {
+                    String::new()
+                } else {
+                    step.entries
+                        .iter()
+                        .filter(|entry| !is_reasoning_entry(entry))
+                        .map(|entry| entry.json())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            } else {
+                step.entries
+                    .iter()
+                    .map(|entry| entry.json())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
         Block::Text(text) => bound_text(&text.text).into_owned(),
         Block::Response(response) => {
             serde_json::to_string(&response.usage).expect("token usage serializes to JSON")
@@ -276,21 +403,33 @@ fn block_estimate(block: &Block, request: &RequestView) -> (String, u64) {
 
 /// A message's or a steer's estimate with its comments before its content:
 /// their text parts, each bounded as replay bounds it, and their pictures.
-fn with_comments((text, media): (String, u64), comments: &[MessageComment], request: &RequestView) -> (String, u64) {
+fn with_comments(
+    block_id: &BlockId,
+    content: &[UserContentBlock],
+    comments: &[MessageComment],
+    request: &RequestView,
+) -> (String, u64) {
     let lead = comments_content(comments);
+    let mut audio_slot = 0;
     if lead.is_empty() {
-        return (text, media);
+        return content_estimate(block_id, &mut audio_slot, content, request);
     }
-    let (lead_text, lead_media) = content_estimate(&lead, request);
+    let (lead_text, lead_media) = content_estimate(block_id, &mut audio_slot, &lead, request);
+    let (text, media) = content_estimate(block_id, &mut audio_slot, content, request);
     (format!("{lead_text}\n{text}"), media + lead_media)
 }
 
 /// A message's content: one line per part, and the weight of its media.
-fn content_estimate(content: &[UserContentBlock], request: &RequestView) -> (String, u64) {
+fn content_estimate(
+    block_id: &BlockId,
+    audio_slot: &mut usize,
+    content: &[UserContentBlock],
+    request: &RequestView,
+) -> (String, u64) {
     let mut lines = Vec::with_capacity(content.len());
     let mut media = 0;
     for part in content {
-        let (line, weight) = content_part_estimate(part, request);
+        let (line, weight) = content_part_estimate(block_id, audio_slot, part, request);
         lines.push(line);
         media += weight;
     }
@@ -300,11 +439,14 @@ fn content_estimate(content: &[UserContentBlock], request: &RequestView) -> (Str
 /// A message's part: its line, and the weight of the medium the request
 /// carries.
 ///
-/// - An image, a video or a recording weighs its URL or media type.
+/// - An image, a video or a recording weighs its URL or media type, plus the
+///   weight of its bytes (or duration / floor) for images and recordings.
 /// - A document weighs `<fileName> <mediaType>`.
 /// - A medium the request carries as text weighs that text.
-/// - Videos and recordings weigh nothing.
+/// - Videos weigh nothing.
 fn content_part_estimate<'a>(
+    block_id: &BlockId,
+    audio_slot: &mut usize,
     part: &'a UserContentBlock,
     request: &RequestView,
 ) -> (Cow<'a, str>, u64) {
@@ -327,11 +469,22 @@ fn content_part_estimate<'a>(
             Ok(Medium::Url(url)) => (Cow::Owned(url), 0),
             Err(text) => (Cow::Owned(text), 0),
         },
-        UserContentBlock::Audio { source } => match request.medium(ModelMediaKind::Audio, source) {
-            Ok(Medium::Bytes(MediaBytes { media_type, .. })) => (Cow::Owned(media_type), 0),
-            Ok(Medium::Url(url)) => (Cow::Owned(url), 0),
-            Err(text) => (Cow::Owned(text), 0),
-        },
+        UserContentBlock::Audio { source } => {
+            let slot = *audio_slot;
+            *audio_slot += 1;
+            match request.user_audio(block_id, slot, source) {
+                Ok(Medium::Bytes(MediaBytes { data, media_type })) => {
+                    let blob = match source {
+                        MediaSource::Ref { r#ref, .. } => Some(r#ref),
+                        MediaSource::Url { .. } => None,
+                    };
+                    let weight = audio_weight(blob, &media_type, &data);
+                    (Cow::Owned(media_type), weight)
+                }
+                Ok(Medium::Url(url)) => (Cow::Owned(url), AUDIO_TOKENS),
+                Err(text) => (Cow::Owned(text), 0),
+            }
+        }
         UserContentBlock::Document { source } => match request.document(source) {
             Ok(MediaBytes { data, media_type }) => {
                 let DocumentSource::Ref { file_name, .. } = source;
@@ -349,6 +502,8 @@ fn content_part_estimate<'a>(
 /// request carries. A medium is its media type, or the text the request
 /// carries in its place, and a medium that is gone is its text.
 fn result_estimate<'a>(
+    block_id: &BlockId,
+    audio_slot: &mut usize,
     part: &'a ToolResultContentBlock,
     request: &RequestView,
 ) -> (Cow<'a, str>, u64) {
@@ -359,7 +514,18 @@ fn result_estimate<'a>(
         }
         ToolResultContentBlock::Image { source } => (ModelMediaKind::Image, source),
         ToolResultContentBlock::Video { source } => (ModelMediaKind::Video, source),
-        ToolResultContentBlock::Audio { source } => (ModelMediaKind::Audio, source),
+        ToolResultContentBlock::Audio { source } => {
+            let slot = *audio_slot;
+            *audio_slot += 1;
+            return match request.tool_audio(block_id, slot, source) {
+                Ok(MediaBytes { data, media_type }) => {
+                    let ToolMediaSource::Ref { r#ref, .. } = source;
+                    let weight = audio_weight(Some(r#ref), &media_type, &data);
+                    (Cow::Owned(media_type), weight)
+                }
+                Err(text) => (Cow::Owned(text), 0),
+            };
+        }
         ToolResultContentBlock::Document { source } => {
             return match request.tool_document(source) {
                 Ok(MediaBytes { data, media_type }) => {
@@ -375,10 +541,9 @@ fn result_estimate<'a>(
     };
     match request.tool_medium(kind, source) {
         Ok(MediaBytes { data, media_type }) => {
-            let weight = if kind == ModelMediaKind::Image {
-                image_weight(&data)
-            } else {
-                0
+            let weight = match kind {
+                ModelMediaKind::Image => image_weight(&data),
+                ModelMediaKind::Audio | ModelMediaKind::Video | ModelMediaKind::Document => 0,
             };
             (Cow::Owned(media_type), weight)
         }
@@ -389,6 +554,29 @@ fn result_estimate<'a>(
 /// The weight of an image the request carries with its bytes.
 fn image_weight(data: &B64Bytes) -> u64 {
     IMAGE_TOKENS.max(byte_count(data.len()).div_ceil(IMAGE_BYTES_PER_TOKEN))
+}
+
+/// The weight of a recording the request carries with its bytes: duration-based
+/// when container headers can be probed (cached by `blob`), falling back to
+/// codec compression class when unprobed.
+fn audio_weight(blob: Option<&BlobRef>, media_type: &str, data: &B64Bytes) -> u64 {
+    let probed = match blob {
+        Some(blob) => jush_shared_types::audio::cached_duration_seconds(
+            blob,
+            media_type,
+            &data.clone().into_bytes(),
+        ),
+        None => jush_shared_types::audio::duration_seconds(media_type, &data.clone().into_bytes()),
+    };
+    if let Some(seconds) = probed {
+        return ((seconds * AUDIO_TOKENS_PER_SECOND).ceil() as u64).max(1);
+    }
+    let bytes_per_token = match codec_class(media_type) {
+        CodecClass::Lossless => AUDIO_LOSSLESS_BYTES_PER_TOKEN,
+        CodecClass::Uncompressed => AUDIO_UNCOMPRESSED_BYTES_PER_TOKEN,
+        CodecClass::Compressed => AUDIO_COMPRESSED_BYTES_PER_TOKEN,
+    };
+    AUDIO_TOKENS.max(byte_count(data.len()).div_ceil(bytes_per_token))
 }
 fn byte_count(bytes: usize) -> u64 {
     u64::try_from(bytes).expect("a length fits in 64 bits")

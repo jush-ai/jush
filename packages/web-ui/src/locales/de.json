@@ -295,6 +295,7 @@
     "rate_limit": "Der Anbieter begrenzt Anfragen.",
     "overloaded": "Der Anbieter ist überlastet oder nicht erreichbar.",
     "context_length_exceeded": "Der Chat ist länger als der Kontext des Modells.",
+    "audio_too_large": "Die Audiodateien in diesem Chat sind zu groß für den Anbieter.",
     "request_too_large": "Die Anfrage ist zu groß für den Anbieter.",
     "incomplete": "Die Antwort endete, bevor sie vollständig war.",
     "filtered": "Die Sicherheitsfilter des Anbieters haben diese Antwort gestoppt.",

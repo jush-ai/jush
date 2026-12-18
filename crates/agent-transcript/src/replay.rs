@@ -16,22 +16,24 @@
 //! - New blocks are appended.
 //! - A tool call's result completes a call no request carried yet.
 //! - A view is never replayed.
-//! - Only compaction, a clear, a model switch and an edit change what an
-//!   earlier request carried, and a retry or a resume cuts back to an earlier
-//!   request.
+//! - Only compaction, a clear, a model switch, an edit, and an audio-budget
+//!   epoch eviction change what an earlier request carried, and a retry or a
+//!   resume cuts back to an earlier request.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use jush_agent_store::media::{Held, ModelView, missing_text};
 use jush_provider_common::{
-    InferenceItem, MediaBytes, Medium, RequestLimits, ResultPart, ToolDefinition, MediaKinds,
-    UserPart,
+    AudioLimits, InferenceItem, MediaBytes, Medium, RequestLimits, ResultPart, ToolDefinition,
+    MediaKinds, UserPart,
 };
 use jush_shared_types::{
     comments_content, is_developer_context, is_shared_prefix_source, sent_whole,
     AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
-    DocumentSource, PermissionOutcome, Sender, SenderConversation,
+    DocumentSource, OpaqueView, PermissionOutcome, Sender, SenderConversation,
     FileExtension, MediaSource, Model, ModelMediaKind, ThinkingConfig, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
     ToolCallBlock, ToolResultContentBlock, UserContentBlock, WakeupPlacement,
     attachment_tag, char_offset,
@@ -359,7 +361,13 @@ pub fn replay(request: &RequestView) -> Replay {
         let kept_past_summary = kept.contains(&index);
         match block {
             Block::User(user) => {
-                let content = user.lead_content().iter().chain(&user.content).map(|part| request.user_part(part)).collect();
+                let mut audio_slot = 0;
+                let content = user
+                    .lead_content()
+                    .iter()
+                    .chain(&user.content)
+                    .map(|part| request.user_part(block.id(), &mut audio_slot, part))
+                    .collect();
                 items.push(InferenceItem::UserMessage { content });
             }
             Block::Context(context) if is_developer_context(&context.source) => {
@@ -387,19 +395,22 @@ pub fn replay(request: &RequestView) -> Replay {
                 }
             }
             Block::Wakeup(wakeup) => {
-                let content = request.reports(&wakeup.reports);
+                let content = request.reports(block.id(), &wakeup.reports);
                 items.push(match wakeup.placement {
                     WakeupPlacement::NewTurn => InferenceItem::UserMessage { content },
                     WakeupPlacement::Steer => InferenceItem::UserSteer { content },
                 });
             }
-            Block::Steer(steer) => items.push(InferenceItem::UserSteer {
-                content: comments_content(&steer.comments)
-                    .iter()
-                    .chain(&steer.content)
-                    .map(|part| request.user_part(part))
-                    .collect(),
-            }),
+            Block::Steer(steer) => {
+                let mut audio_slot = 0;
+                items.push(InferenceItem::UserSteer {
+                    content: comments_content(&steer.comments)
+                        .iter()
+                        .chain(&steer.content)
+                        .map(|part| request.user_part(block.id(), &mut audio_slot, part))
+                        .collect(),
+                });
+            }
             Block::AgentMessage(receipt) => items.push(InferenceItem::UserSteer {
                 content: vec![UserPart::Text(agent_message_envelope(&receipt.message))],
             }),
@@ -407,6 +418,9 @@ pub fn replay(request: &RequestView) -> Replay {
                 content: vec![UserPart::Text(resume_text(resume))],
             }),
             Block::Thinking(thinking) => {
+                if request.retires_reasoning(&thinking.id) {
+                    continue;
+                }
                 // The vendor verifies signed reasoning as it was sent.
                 let replayed = match &thinking.signature {
                     Some(_) => thinking.text.clone(),
@@ -420,9 +434,26 @@ pub fn replay(request: &RequestView) -> Replay {
                 });
             }
             Block::Opaque(step) => {
+                let entries = if request.retires_reasoning(&step.id) {
+                    if matches!(step.view, OpaqueView::Reasoning) {
+                        continue;
+                    }
+                    let kept_entries: Vec<_> = step
+                        .entries
+                        .iter()
+                        .filter(|entry| !is_reasoning_entry(entry))
+                        .cloned()
+                        .collect();
+                    if kept_entries.is_empty() {
+                        continue;
+                    }
+                    kept_entries
+                } else {
+                    step.entries.clone()
+                };
                 items.push(InferenceItem::Opaque {
                     model_id: step.model.model.id.clone(),
-                    entries: step.entries.clone(),
+                    entries,
                     kept_past_summary,
                 });
             }
@@ -445,12 +476,13 @@ pub fn replay(request: &RequestView) -> Replay {
                     input: tool_input(&call.input),
                 });
                 if call.status != ToolCallStatus::Executing {
+                    let mut audio_slot = 0;
                     items.push(InferenceItem::ToolResult {
                         tool_use_id: call.tool_use_id.clone(),
                         output: call
                             .output
                             .iter()
-                            .map(|part| request.result(part))
+                            .map(|part| request.result(block.id(), &mut audio_slot, part))
                             .collect(),
                         is_error: call.status == ToolCallStatus::Error,
                     });
@@ -482,10 +514,15 @@ pub fn replay(request: &RequestView) -> Replay {
             }
         }
         if items.len() > first {
+            let entries = if request.audio_altered_block(block.id()) {
+                Vec::new()
+            } else {
+                block.entries().to_vec()
+            };
             replayed.push(ReplayedBlock {
                 id: block.id().clone(),
                 items: first..items.len(),
-                entries: block.entries().to_vec(),
+                entries,
                 kept_past_summary,
             });
         }
@@ -540,10 +577,231 @@ pub struct RequestView<'a> {
     messages: MediaKinds,
     /// The kinds of media the vendor's wire carries in a tool result.
     tool_results: MediaKinds,
+    /// Per-recording and combined decoded audio limits declared by the vendor.
+    audio: Option<AudioLimits>,
+    /// Reactive audio eviction boundary set when a vendor still refuses
+    /// combined audio despite local budgeting.
+    audio_eviction: Option<AudioEviction>,
     /// When set, replays `Block::ReasoningUpdate` blocks after the given
     /// baseline index for the same `(provider_id, model.id)` as
     /// `InferenceItem::ReasoningUpdate`.
     reasoning_updates_from: Option<(usize, &'a str)>,
+    /// Lazily computed audio omission and reasoning-retirement plan shared by
+    /// `replay()` and `estimate`.
+    audio_plan: OnceCell<AudioPlan>,
+}
+
+/// Reactive audio eviction boundary recorded after a vendor combined-audio
+/// refusal (`audio_too_large`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioEviction {
+    /// Absolute transcript index before which audio is omitted.
+    pub omit_before: usize,
+    /// Absolute transcript index before which signed/encrypted reasoning
+    /// generated against the pre-eviction prefix is retired (the transcript
+    /// length when the refusal triggered eviction).
+    pub retire_reasoning_before: usize,
+}
+
+impl AudioEviction {
+    /// Shifts both indices down by `base` when slicing a session copy's
+    /// history starting at `base`; none if nothing before `base` remains
+    /// omitted.
+    pub fn shifted(self, base: usize) -> Option<Self> {
+        let omit_before = self.omit_before.saturating_sub(base);
+        (omit_before > 0).then(|| Self {
+            omit_before,
+            retire_reasoning_before: self.retire_reasoning_before.saturating_sub(base),
+        })
+    }
+}
+
+/// Whether a recorded vendor entry in an `OpaqueBlock` is an encrypted
+/// reasoning item (`"type": "reasoning"`) that must be retired when earlier
+/// audio in its prefix is evicted.
+pub(crate) fn is_reasoning_entry(entry: &jush_shared_types::Entry) -> bool {
+    #[derive(serde::Deserialize)]
+    struct EntryKind<'a> {
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+    }
+    serde_json::from_str::<EntryKind<'_>>(entry.json())
+        .ok()
+        .is_some_and(|parsed| parsed.kind == Some("reasoning"))
+}
+
+/// One audio occurrence in a block, preserving whether it came from a user
+/// message (`MediaSource`) or a tool/wakeup result (`ToolMediaSource`).
+enum AudioPart<'a> {
+    User(&'a MediaSource),
+    Tool(&'a ToolMediaSource),
+}
+
+impl<'a> AudioPart<'a> {
+    fn blob_ref(&self) -> Option<(&'a BlobRef, &'a str)> {
+        match self {
+            Self::User(MediaSource::Ref {
+                r#ref, media_type, ..
+            }) => Some((r#ref, media_type)),
+            Self::User(MediaSource::Url { .. }) => None,
+            Self::Tool(ToolMediaSource::Ref {
+                r#ref, media_type, ..
+            }) => Some((r#ref, media_type)),
+        }
+    }
+}
+
+/// Visits every audio occurrence in `block` in exact replay slot order.
+///
+/// This is the single owner of audio slot numbering across `User`, `Steer`,
+/// `Wakeup`, and `ToolCall` blocks.
+fn for_each_audio_part(block: &Block, mut f: impl FnMut(usize, AudioPart<'_>)) {
+    let mut slot = 0usize;
+    match block {
+        Block::User(user) => {
+            let lead = user.lead_content();
+            for part in lead.iter().chain(&user.content) {
+                if let UserContentBlock::Audio { source } = part {
+                    f(slot, AudioPart::User(source));
+                    slot += 1;
+                }
+            }
+        }
+        Block::Steer(steer) => {
+            let comments = comments_content(&steer.comments);
+            for part in comments.iter().chain(&steer.content) {
+                if let UserContentBlock::Audio { source } = part {
+                    f(slot, AudioPart::User(source));
+                    slot += 1;
+                }
+            }
+        }
+        Block::Wakeup(wakeup) => {
+            for part in wakeup.reports.iter().flat_map(|report| &report.media) {
+                if let ToolResultContentBlock::Audio { source } = part {
+                    f(slot, AudioPart::Tool(source));
+                    slot += 1;
+                }
+            }
+        }
+        Block::ToolCall(call) => {
+            for part in &call.output {
+                if let ToolResultContentBlock::Audio { source } = part {
+                    f(slot, AudioPart::Tool(source));
+                    slot += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether any block in `blocks` references a stored audio recording.
+pub fn has_audio(blocks: &[Block]) -> bool {
+    let mut found = false;
+    for block in blocks {
+        for_each_audio_part(block, |_, part| {
+            if part.blob_ref().is_some() {
+                found = true;
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Held audio blobs in `view` whose duration is not yet cached, so the session
+/// can probe them off the shard thread before replay or estimation runs.
+pub fn uncached_audio_blobs(view: &ModelView) -> Vec<(BlobRef, String, B64Bytes)> {
+    let mut seen: HashSet<(BlobRef, String)> = HashSet::new();
+    let mut uncached = Vec::new();
+    for block in &view.blocks {
+        for_each_audio_part(block, |_, part| {
+            let Some((blob, media_type)) = part.blob_ref() else {
+                return;
+            };
+            if jush_shared_types::audio::is_duration_cached(blob, media_type) {
+                return;
+            }
+            if let Held::Bytes(data) = view.held(blob)
+                && seen.insert((blob.clone(), media_type.to_owned()))
+            {
+                uncached.push((blob.clone(), media_type.to_owned(), data.clone()));
+            }
+        });
+    }
+    uncached
+}
+
+/// Why one natively-supported audio occurrence is omitted from the request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AudioOmission {
+    /// Single recording exceeds `AudioLimits::max_clip_seconds`.
+    ClipTooLong { seconds: f64, max_seconds: u64 },
+    /// Earlier recording evicted in a batch to stay under `max_combined_bytes`
+    /// or after a vendor combined-audio refusal.
+    CombinedLimit,
+    /// Overflow recording within a single message/step that alone exceeds
+    /// `max_combined_bytes`.
+    SingleStepOverflow,
+}
+
+impl AudioOmission {
+    fn placeholder(self, media_type: &str) -> String {
+        match self {
+            Self::ClipTooLong {
+                seconds,
+                max_seconds,
+            } => unsent(
+                "audio",
+                media_type,
+                &format!(
+                    "{} exceeds this model's {} audio limit",
+                    jush_shared_types::audio::format_duration(seconds),
+                    jush_shared_types::audio::format_limit(max_seconds),
+                ),
+            ),
+            Self::CombinedLimit => unsent(
+                "audio",
+                media_type,
+                "omitted to fit the provider's combined audio limit",
+            ),
+            Self::SingleStepOverflow => unsent(
+                "audio",
+                media_type,
+                "exceeds this model's combined audio limit for one request",
+            ),
+        }
+    }
+}
+
+/// Forward-epoch audio omission and reasoning-retirement plan for one request.
+#[derive(Default)]
+struct AudioPlan {
+    omissions: HashMap<(BlockId, usize), AudioOmission>,
+    altered_blocks: HashSet<BlockId>,
+    retired_reasoning: HashSet<BlockId>,
+    /// Block indices (`0..blocks.len()`) whose `Response` usage was measured
+    /// before the latest combined-audio eviction (and therefore still includes
+    /// evicted audio tokens).
+    invalidated_anchors: HashSet<usize>,
+    /// Absolute transcript indices of the first block of each audio-bearing
+    /// request group that still carries kept audio, in replay order.
+    kept_group_starts: Vec<usize>,
+}
+
+struct AudioClipRef {
+    order_pos: usize,
+    block_id: BlockId,
+    slot: usize,
+    hydrated: u64,
+}
+
+struct AudioGroup {
+    first_transcript_index: usize,
+    clips: Vec<AudioClipRef>,
 }
 
 impl<'a> RequestView<'a> {
@@ -562,7 +820,10 @@ impl<'a> RequestView<'a> {
             half_body: limits.body_bytes.map(|bytes| bytes / 2),
             messages: limits.messages,
             tool_results: limits.tool_results,
+            audio: limits.audio,
+            audio_eviction: None,
             reasoning_updates_from: None,
+            audio_plan: OnceCell::new(),
         }
     }
 
@@ -573,15 +834,330 @@ impl<'a> RequestView<'a> {
         self
     }
 
+    /// Applies a reactive audio eviction boundary after a vendor combined-audio
+    /// refusal.
+    pub fn with_audio_eviction(mut self, eviction: Option<AudioEviction>) -> Self {
+        self.audio_eviction = eviction;
+        self.audio_plan = OnceCell::new();
+        self
+    }
+
+    /// If this request carries kept audio in at least two distinct request
+    /// groups, returns the absolute transcript index of the newest kept audio
+    /// group so all earlier audio can be omitted on retry after a vendor
+    /// `audio_too_large` refusal.
+    pub fn next_audio_eviction_cut(&self) -> Option<usize> {
+        let starts = &self.audio_plan().kept_group_starts;
+        (starts.len() >= 2).then(|| *starts.last().expect("at least two kept audio groups"))
+    }
+
+    /// Whether `block_id` is in the post-eviction interval where signed
+    /// `Thinking` and encrypted reasoning entries in `Opaque` blocks are
+    /// retired.
+    pub(crate) fn retires_reasoning(&self, block_id: &BlockId) -> bool {
+        self.audio_plan().retired_reasoning.contains(block_id)
+    }
+
+    /// Whether an audio eviction invalidated the reported token usage of the
+    /// `Response` block at `anchor_block_index` (because audio that contributed
+    /// to that response's usage has since been omitted).
+    pub(crate) fn audio_evicted_across(&self, anchor_block_index: usize) -> bool {
+        self.audio_plan()
+            .invalidated_anchors
+            .contains(&anchor_block_index)
+    }
+
+    fn audio_altered_block(&self, block_id: &BlockId) -> bool {
+        self.audio_plan().altered_blocks.contains(block_id)
+    }
+
+    fn audio_plan(&self) -> &AudioPlan {
+        self.audio_plan.get_or_init(|| self.build_audio_plan())
+    }
+
+    fn build_audio_plan(&self) -> AudioPlan {
+        let blocks = self.view.blocks.as_slice();
+        let start = replay_start(blocks);
+        let (order, _) = replay_order(blocks, start);
+        let mut omissions: HashMap<(BlockId, usize), AudioOmission> = HashMap::new();
+        let mut altered_blocks: HashSet<BlockId> = HashSet::new();
+        let mut first_epoch_omitted: Option<usize> = None;
+        let mut groups: Vec<AudioGroup> = Vec::new();
+        let mut open_tool_group: Option<usize> = None;
+
+        for (order_pos, &block_idx) in order.iter().enumerate() {
+            let block = &blocks[block_idx];
+            let transcript_index = self.view.start + block_idx;
+            let is_tool_call = match block {
+                Block::Response(_) => {
+                    open_tool_group = None;
+                    continue;
+                }
+                Block::User(_) | Block::Steer(_) | Block::Wakeup(_) => {
+                    open_tool_group = None;
+                    false
+                }
+                Block::ToolCall(call)
+                    if self.declares(&call.tool_name)
+                        && call.status != ToolCallStatus::Executing =>
+                {
+                    true
+                }
+                _ => continue,
+            };
+
+            let mut clips = Vec::new();
+            for_each_audio_part(block, |slot, part| {
+                let Some((blob, media_type)) = part.blob_ref() else {
+                    return;
+                };
+                let data = match part {
+                    AudioPart::User(source) => match self.medium(ModelMediaKind::Audio, source) {
+                        Ok(Medium::Bytes(bytes)) => bytes.data,
+                        _ => return,
+                    },
+                    AudioPart::Tool(source) => {
+                        match self.tool_medium(ModelMediaKind::Audio, source) {
+                            Ok(bytes) => bytes.data,
+                            Err(_) => return,
+                        }
+                    }
+                };
+                self.plan_clip(
+                    order_pos,
+                    transcript_index,
+                    block.id(),
+                    slot,
+                    blob,
+                    media_type,
+                    &data,
+                    &mut omissions,
+                    &mut altered_blocks,
+                    &mut first_epoch_omitted,
+                    &mut clips,
+                );
+            });
+            if clips.is_empty() {
+                continue;
+            }
+            if is_tool_call {
+                match open_tool_group {
+                    Some(group_idx) => groups[group_idx].clips.extend(clips),
+                    None => {
+                        open_tool_group = Some(groups.len());
+                        groups.push(AudioGroup {
+                            first_transcript_index: transcript_index,
+                            clips,
+                        });
+                    }
+                }
+            } else {
+                groups.push(AudioGroup {
+                    first_transcript_index: transcript_index,
+                    clips,
+                });
+            }
+        }
+
+        // Forward-epoch partitioning under `audio.max_combined_bytes`:
+        // once a new group overflows the current epoch, omit all earlier
+        // groups in one sweep so the prefix stays byte-identical across the
+        // entire next epoch.
+        let mut epoch_start_group = 0usize;
+        if let Some(limits) = self.audio {
+            let mut used = 0u64;
+            for g in 0..groups.len() {
+                let group_total: u64 = groups[g]
+                    .clips
+                    .iter()
+                    .map(|clip| clip.hydrated)
+                    .fold(0u64, u64::saturating_add);
+                if used > 0 && used.saturating_add(group_total) > limits.max_combined_bytes {
+                    for evicted in &groups[epoch_start_group..g] {
+                        for clip in &evicted.clips {
+                            omissions
+                                .entry((clip.block_id.clone(), clip.slot))
+                                .or_insert(AudioOmission::CombinedLimit);
+                            altered_blocks.insert(clip.block_id.clone());
+                            first_epoch_omitted = Some(
+                                first_epoch_omitted
+                                    .map_or(clip.order_pos, |min| min.min(clip.order_pos)),
+                            );
+                        }
+                    }
+                    epoch_start_group = g;
+                    used = 0;
+                }
+                for clip in &groups[g].clips {
+                    if used.saturating_add(clip.hydrated) <= limits.max_combined_bytes {
+                        used = used.saturating_add(clip.hydrated);
+                    } else {
+                        omissions.insert(
+                            (clip.block_id.clone(), clip.slot),
+                            AudioOmission::SingleStepOverflow,
+                        );
+                        altered_blocks.insert(clip.block_id.clone());
+                    }
+                }
+            }
+        }
+
+        let mut kept_group_starts = Vec::new();
+        let mut first_kept_order_pos: Option<usize> = None;
+        for group in &groups[epoch_start_group..] {
+            let mut has_kept = false;
+            for clip in &group.clips {
+                if !omissions.contains_key(&(clip.block_id.clone(), clip.slot)) {
+                    has_kept = true;
+                    first_kept_order_pos = Some(
+                        first_kept_order_pos
+                            .map_or(clip.order_pos, |min| min.min(clip.order_pos)),
+                    );
+                }
+            }
+            if has_kept {
+                kept_group_starts.push(group.first_transcript_index);
+            }
+        }
+
+        let mut retired_reasoning = HashSet::new();
+        let mut invalidated_anchors = HashSet::new();
+        if let Some(first_omitted) = first_epoch_omitted {
+            let kept_boundary = match first_kept_order_pos {
+                Some(pos) if matches!(blocks[order[pos]], Block::ToolCall(_)) => {
+                    // A `ToolCall` block sits before the `Response` that emitted
+                    // it, while its audio output is populated after that
+                    // `Response`. Reasoning and the emitting `Response`'s usage
+                    // still measured the pre-eviction prefix until after that
+                    // `Response`.
+                    order[pos + 1..]
+                        .iter()
+                        .position(|&block_idx| matches!(blocks[block_idx], Block::Response(_)))
+                        .map_or(order.len(), |offset| pos + 1 + offset + 1)
+                }
+                Some(pos) => pos,
+                None => order.len(),
+            };
+            let reactive_boundary = self
+                .audio_eviction
+                .map(|eviction| {
+                    order
+                        .iter()
+                        .position(|&block_idx| {
+                            self.view.start + block_idx >= eviction.retire_reasoning_before
+                        })
+                        .unwrap_or(order.len())
+                })
+                .unwrap_or(0);
+            let boundary = kept_boundary.max(reactive_boundary);
+            for (order_pos, &block_idx) in order.iter().enumerate() {
+                if order_pos > first_omitted && order_pos < boundary {
+                    match &blocks[block_idx] {
+                        Block::Thinking(thinking) if thinking.signature.is_some() => {
+                            retired_reasoning.insert(thinking.id.clone());
+                        }
+                        Block::Opaque(step) => {
+                            retired_reasoning.insert(step.id.clone());
+                        }
+                        Block::Response(_) => {
+                            invalidated_anchors.insert(block_idx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        AudioPlan {
+            omissions,
+            altered_blocks,
+            retired_reasoning,
+            invalidated_anchors,
+            kept_group_starts,
+        }
+    }
+
+    fn plan_clip(
+        &self,
+        order_pos: usize,
+        transcript_index: usize,
+        block_id: &BlockId,
+        slot: usize,
+        blob: &BlobRef,
+        media_type: &str,
+        data: &B64Bytes,
+        omissions: &mut HashMap<(BlockId, usize), AudioOmission>,
+        altered_blocks: &mut HashSet<BlockId>,
+        first_epoch_omitted: &mut Option<usize>,
+        clips: &mut Vec<AudioClipRef>,
+    ) {
+        let probed = self.audio.and_then(|_| {
+            jush_shared_types::audio::cached_duration_seconds(
+                blob,
+                media_type,
+                &data.clone().into_bytes(),
+            )
+        });
+        if let (Some(limits), Some(seconds)) = (self.audio, probed)
+            && seconds > limits.max_clip_seconds as f64
+        {
+            omissions.insert(
+                (block_id.clone(), slot),
+                AudioOmission::ClipTooLong {
+                    seconds,
+                    max_seconds: limits.max_clip_seconds,
+                },
+            );
+            altered_blocks.insert(block_id.clone());
+            return;
+        }
+        let hydrated = match self.audio {
+            Some(limits) => {
+                let seconds = probed.unwrap_or_else(|| {
+                    jush_shared_types::audio::fallback_duration_seconds(media_type, data.len())
+                });
+                let bytes = limits.hydrated_bytes(seconds);
+                // A single recording that exceeds `max_combined_bytes` on its
+                // own can never fit in any request; omit it before epoch
+                // partitioning so it never evicts earlier valid recordings.
+                if bytes > limits.max_combined_bytes {
+                    omissions.insert(
+                        (block_id.clone(), slot),
+                        AudioOmission::SingleStepOverflow,
+                    );
+                    altered_blocks.insert(block_id.clone());
+                    return;
+                }
+                bytes
+            }
+            None => 0,
+        };
+        if self
+            .audio_eviction
+            .is_some_and(|eviction| transcript_index < eviction.omit_before)
+        {
+            omissions.insert((block_id.clone(), slot), AudioOmission::CombinedLimit);
+            altered_blocks.insert(block_id.clone());
+            *first_epoch_omitted = Some(first_epoch_omitted.map_or(order_pos, |min| min.min(order_pos)));
+            return;
+        }
+        clips.push(AudioClipRef {
+            order_pos,
+            block_id: block_id.clone(),
+            slot,
+            hydrated,
+        });
+    }
+
     /// Whether the request declares the tool `name`.
-    fn declares(&self, name: &str) -> bool {
+    pub(crate) fn declares(&self, name: &str) -> bool {
         jush_provider_common::offers(self.tools, name)
     }
 
     /// A call of a tool the request does not declare, such as one removed
     /// since, with its result, as the model's text: `[called yield
     /// {"durationMs":600000}: yield scheduled]`.
-    fn undeclared_call(&self, call: &ToolCallBlock) -> String {
+    pub(crate) fn undeclared_call(&self, call: &ToolCallBlock) -> String {
         let input = tool_input(&call.input);
         let input = match &input {
             Value::String(text) => text.clone(),
@@ -629,7 +1205,12 @@ impl<'a> RequestView<'a> {
     /// A message's part as the model receives it: the user's text whole, a
     /// reference as its text, an attachment record as its tag, and a medium
     /// with its bytes or as its text.
-    fn user_part(&self, part: &UserContentBlock) -> UserPart {
+    fn user_part(
+        &self,
+        block_id: &BlockId,
+        audio_slot: &mut usize,
+        part: &UserContentBlock,
+    ) -> UserPart {
         match part {
             UserContentBlock::Text { text } => UserPart::Text(text.clone()),
             UserContentBlock::Reference { reference } => UserPart::Text(reference.clone()),
@@ -647,7 +1228,9 @@ impl<'a> RequestView<'a> {
                 }
             }
             UserContentBlock::Audio { source } => {
-                match self.medium(ModelMediaKind::Audio, source) {
+                let slot = *audio_slot;
+                *audio_slot += 1;
+                match self.user_audio(block_id, slot, source) {
                     Ok(Medium::Bytes(bytes)) => UserPart::Audio(bytes),
                     Ok(Medium::Url(url)) => UserPart::Text(format!("[{url}]")),
                     Err(text) => UserPart::Text(text),
@@ -664,6 +1247,38 @@ impl<'a> RequestView<'a> {
                 Err(text) => UserPart::Text(text),
             },
         }
+    }
+
+    /// A message's recording after applying the request's audio budget plan.
+    pub(crate) fn user_audio(
+        &self,
+        block_id: &BlockId,
+        slot: usize,
+        source: &MediaSource,
+    ) -> Result<Medium, String> {
+        if let Some(&omission) = self.audio_plan().omissions.get(&(block_id.clone(), slot)) {
+            let media_type = match source {
+                MediaSource::Ref { media_type, .. } => media_type.as_str(),
+                MediaSource::Url { url } => url.as_str(),
+            };
+            return Err(omission.placeholder(media_type));
+        }
+        self.medium(ModelMediaKind::Audio, source)
+    }
+
+    /// A tool result's or wakeup report's recording after applying the
+    /// request's audio budget plan.
+    pub(crate) fn tool_audio(
+        &self,
+        block_id: &BlockId,
+        slot: usize,
+        source: &ToolMediaSource,
+    ) -> Result<MediaBytes, String> {
+        if let Some(&omission) = self.audio_plan().omissions.get(&(block_id.clone(), slot)) {
+            let ToolMediaSource::Ref { media_type, .. } = source;
+            return Err(omission.placeholder(media_type));
+        }
+        self.tool_medium(ModelMediaKind::Audio, source)
     }
 
     /// A message's image, video or recording: its URL, which names no type,
@@ -721,9 +1336,10 @@ impl<'a> RequestView<'a> {
     /// After a report whose job viewed media come those media, each as a tool
     /// result's medium is replayed, with the lines about them
     /// (`crates/agent-tools/src/result.rs`).
-    fn reports(&self, reports: &[CommandReport]) -> Vec<UserPart> {
+    fn reports(&self, block_id: &BlockId, reports: &[CommandReport]) -> Vec<UserPart> {
         let mut parts = Vec::new();
         let mut text: Vec<String> = Vec::new();
+        let mut audio_slot = 0usize;
         for report in reports {
             text.push(crate::report_text(report));
             if report.media.is_empty() {
@@ -732,7 +1348,7 @@ impl<'a> RequestView<'a> {
             parts.push(bounded(&text.join("\n\n")));
             text.clear();
             for part in &report.media {
-                parts.push(match self.result(part) {
+                parts.push(match self.result(block_id, &mut audio_slot, part) {
                     ResultPart::Text(text) => UserPart::Text(text),
                     ResultPart::Image(bytes) => UserPart::Image(Medium::Bytes(bytes)),
                     ResultPart::Video(bytes) => UserPart::Video(Medium::Bytes(bytes)),
@@ -752,7 +1368,12 @@ impl<'a> RequestView<'a> {
     /// A tool result's part as the model receives it: a text bounded, a
     /// medium with its held bytes or as its text, and a medium that is gone
     /// as its text.
-    fn result(&self, part: &ToolResultContentBlock) -> ResultPart {
+    fn result(
+        &self,
+        block_id: &BlockId,
+        audio_slot: &mut usize,
+        part: &ToolResultContentBlock,
+    ) -> ResultPart {
         match part {
             ToolResultContentBlock::Text { text } => {
                 ResultPart::Text(bound_text(text).into_owned())
@@ -770,7 +1391,9 @@ impl<'a> RequestView<'a> {
                 }
             }
             ToolResultContentBlock::Audio { source } => {
-                match self.tool_medium(ModelMediaKind::Audio, source) {
+                let slot = *audio_slot;
+                *audio_slot += 1;
+                match self.tool_audio(block_id, slot, source) {
                     Ok(bytes) => ResultPart::Audio(bytes),
                     Err(text) => ResultPart::Text(text),
                 }

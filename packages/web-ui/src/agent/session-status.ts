@@ -232,13 +232,13 @@ export function nothingToClear(blocks: readonly { type: string }[]): boolean {
 }
 
 /**
- * Whether the unfinished turn among `blocks` failed because its request was
- * too large for the vendor: Compact then summarizes the media away at any
- * share, and Resume continues the turn.
+ * Whether the unfinished turn among `blocks` failed because its request or
+ * combined audio was too large for the vendor: Compact then summarizes the
+ * media away at any share, and Resume continues the turn.
  */
 export function refusedForSize(blocks: readonly RecordCandidate[]): boolean {
   const end = turnRecord(blocks)
-  return end?.type === 'error' && end.code === 'request_too_large'
+  return end?.type === 'error' && (end.code === 'request_too_large' || end.code === 'audio_too_large')
 }
 
 /**
