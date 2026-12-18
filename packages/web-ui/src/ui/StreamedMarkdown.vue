@@ -83,7 +83,13 @@ const files = useMessageFiles()
 function settled(text: string): string {
   return holdIncompleteMarkdown(text).visible
 }
-const { shown, steps } = useStreamReveal(() => props.content, () => props.streaming, settled, () => props.arrivals)
+const { shown, steps } = useStreamReveal(
+  () => props.content,
+  () => props.streaming,
+  settled,
+  (text) => markdown.mayLoadOnAppend(text),
+  () => props.arrivals,
+)
 
 // While the text arrives, and while the rest of it still shows after the stream
 // ends, the steps show only what has settled; the last step shows it as it is.
@@ -203,7 +209,7 @@ function placesIn(nodes: readonly ChildNode[], fresh: readonly ChildNode[]): Pla
   }
 }
 
-useMarkdownBlocks({
+const markdown = useMarkdownBlocks({
   root: () => root.value,
   text: () => visible.value,
   streaming: () => props.streaming,

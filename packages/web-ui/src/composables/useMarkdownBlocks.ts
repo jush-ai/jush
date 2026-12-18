@@ -1,6 +1,6 @@
 import { computed, effectScope, onMounted, onScopeDispose, shallowRef, watch, type ComputedRef, type EffectScope } from 'vue'
 import { messageBlockEnds } from '../markdown/render'
-import { fadesIn, wrapSteps, type RevealStep } from '../ui/stream-reveal'
+import { fadesIn, mayLoadResources, wrapSteps, type RevealStep } from '../ui/stream-reveal'
 
 /** A block of a reply as the page shows it. */
 interface Block<T> {
@@ -90,7 +90,7 @@ function stillShows(shown: ChildNode, fresh: ChildNode): boolean {
  * did stay as they are. A fresh render fades in the steps still fading within
  * it, before it reaches the page.
  */
-export function useMarkdownBlocks<T>(options: MarkdownBlocksOptions<T>): void {
+export function useMarkdownBlocks<T>(options: MarkdownBlocksOptions<T>) {
   const blocks = shallowRef<Block<T>[]>([])
   /**
    * The settled blocks' text, which the reply's text starts with while it
@@ -225,6 +225,14 @@ export function useMarkdownBlocks<T>(options: MarkdownBlocksOptions<T>): void {
   onMounted(sync)
   watch(() => blocks.value.map((entry) => entry.html.value), sync, { flush: 'post' })
   onScopeDispose(() => replace([]))
+
+  return {
+    // An append renders only the unsettled tail. A picture or code fence
+    // in a settled block can no longer start a load as the text grows.
+    mayLoadOnAppend(text: string): boolean {
+      return mayLoadResources(text.slice(settledText?.length ?? 0))
+    },
+  }
 }
 
 /**
