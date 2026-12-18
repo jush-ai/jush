@@ -86,7 +86,7 @@ const classes = computed(() => [
 
 <style scoped>
 .status-dot-breathing {
-  animation: status-dot-breathe 2.4s ease-in-out infinite;
+  animation: status-dot-breathe 2.4s ease-in-out var(--status-dot-iterations, infinite);
 }
 
 @keyframes status-dot-breathe {

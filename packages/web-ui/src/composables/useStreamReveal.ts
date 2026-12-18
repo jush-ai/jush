@@ -1,5 +1,6 @@
 import { onScopeDispose, ref, shallowRef, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import type { TextArrival } from '@jush-ai/conversation-client'
+import { pageVisibility } from '../transport/liveness'
 import { alignShown, arrivedSteps, nextStepEnd, STREAM_PACE, stepInterval, type RevealStep } from '../ui/stream-reveal'
 
 /**
@@ -20,23 +21,54 @@ export function useStreamReveal(
   content: MaybeRefOrGetter<string>,
   streaming: MaybeRefOrGetter<boolean>,
   safe: (text: string) => string,
+  mayLoadOnAppend: (text: string) => boolean,
   arrivals: MaybeRefOrGetter<readonly TextArrival[] | undefined> = undefined,
 ) {
   const shown = ref(toValue(content))
   const steps = shallowRef<RevealStep[]>(
-    toValue(streaming) ? arrivedSteps(toValue(arrivals) ?? [], shown.value.length, performance.now()) : [],
+    toValue(streaming) && pageVisibility.value === 'visible'
+      ? arrivedSteps(toValue(arrivals) ?? [], shown.value.length, performance.now())
+      : [],
   )
   let timer: ReturnType<typeof setTimeout> | undefined
+  let pending: { frame: number; text: string } | undefined
+
+  function cancelFrame(): void {
+    if (pending) {
+      cancelAnimationFrame(pending.frame)
+      pending = undefined
+    }
+  }
+
+  function paint(): void {
+    if (pending) {
+      shown.value = pending.text
+      pending = undefined
+    }
+  }
 
   /**
    * Shows `text` up to `end`, the part not shown before as a step when `fade`.
    */
   function show(end: number, text: string, fade = true): void {
-    const start = alignShown(shown.value, text).length
+    const previous = pending?.text ?? shown.value
+    const start = alignShown(previous, text).length
     const now = performance.now()
     const fading = steps.value.filter((step) => now - step.at < STREAM_PACE.fadeMs && step.end <= start)
     steps.value = fade && end > start ? [...fading, { start, end, at: now }] : fading
-    shown.value = text.slice(0, end)
+
+    // Several steps can arrive before one paint. Keep each fade's own start,
+    // but lay out appended text only once. Never hold the first text, a
+    // rewrite, a possible resource load, or the end of a stream for a frame.
+    const next = text.slice(0, end)
+    if (!fade || !toValue(streaming) || !previous || start < previous.length || mayLoadOnAppend(next)) {
+      cancelFrame()
+      shown.value = next
+    } else if (pending) {
+      pending.text = next
+    } else if (next !== shown.value) {
+      pending = { frame: requestAnimationFrame(paint), text: next }
+    }
   }
 
   // Whether the text was streaming when it last changed, and has not all
@@ -53,14 +85,9 @@ export function useStreamReveal(
       return
     }
     live = true
-    const from = alignShown(shown.value, text).length
+    const from = alignShown(pending?.text ?? shown.value, text).length
     // Once the stream has ended, all of the text is safe to show.
     const ceiling = ending ? text.length : safe(text).length
-    if (document.hidden) {
-      show(Math.max(from, ceiling), text)
-      live = !ending
-      return
-    }
     if (from >= ceiling) {
       show(from, text)
       live = !ending
@@ -74,25 +101,29 @@ export function useStreamReveal(
       live = !ending
   }
 
-  // New text steps at once when nothing is waiting, otherwise the running wait
-  // takes it, the end of a stream included.
-  function arrive(): void {
-    if (timer === undefined)
-      step()
-  }
-
-  function onVisibility(): void {
-    if (!document.hidden && live) {
+  // While hidden, plain text can wait for the end of its stream or the
+  // page's return. Keep rendering rewrites and anything that might start a
+  // load, so a picture or a widget is ready when the reader returns.
+  watch([() => toValue(content), () => toValue(streaming), pageVisibility], ([text, running, visibility], [, , before]) => {
+    if (visibility === 'hidden' || before === 'hidden') {
       clearTimeout(timer)
+      timer = undefined
+      cancelFrame()
+      live = running
+      if (steps.value.length)
+        steps.value = []
+      if (!running)
+        shown.value = text
+      else if (visibility === 'visible' || !text.startsWith(shown.value) || mayLoadOnAppend(text))
+        shown.value = safe(text)
+    } else if (timer === undefined) {
+      // Otherwise the running wait takes the new text, the end of a stream included.
       step()
     }
-  }
-
-  watch([() => toValue(content), () => toValue(streaming)], arrive)
-  document.addEventListener('visibilitychange', onVisibility)
+  })
   onScopeDispose(() => {
     clearTimeout(timer)
-    document.removeEventListener('visibilitychange', onVisibility)
+    cancelFrame()
   })
 
   return { shown, steps }

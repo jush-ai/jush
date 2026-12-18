@@ -29,8 +29,7 @@ export function net(tool: Tool) {
       slot.net = state
     })
     if (change.reach !== undefined) {
-      // The page's own view, navigator.onLine and requests to other servers, is offline only when `offline`.
-      await (await tool.browser.page()).context().setOffline(state.reach === 'offline')
+      await tool.browser.setOffline(state.reach === 'offline')
     }
     return state
   }

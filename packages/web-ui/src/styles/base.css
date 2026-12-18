@@ -1555,22 +1555,33 @@ html[data-theme="light"] .file-pill {
  * in the strongest text color, which brightens it on a dark surface and darkens it
  * on a light one.
  *
- * It shows only through a band that sweeps from before the row's start to past its
- * end.
+ * Moving the mask position repaints the text every frame. Instead, move the
+ * masked layer and move its copy back by as much, so the text stays in place.
+ * The layer extends a band past the row so even a short row fits the whole
+ * gradient. The copy has the row's exact width, including when it truncates.
  */
-.shimmer-band {
+.shimmer-band,
+.shimmer-copy {
   position: absolute;
-  inset: 0;
-  display: flex;
   align-items: inherit;
   justify-content: inherit;
   gap: inherit;
   overflow: hidden;
+}
+
+.shimmer-band {
+  inset: 0 calc(-1 * var(--shimmer-band)) 0 0;
   pointer-events: none;
   mask-image: linear-gradient(90deg, transparent, black 30%, black 70%, transparent);
   mask-size: var(--shimmer-band) 100%;
   mask-repeat: no-repeat;
   animation: shimmer-sweep var(--shimmer-ms) linear infinite;
+}
+
+.shimmer-copy {
+  inset: 0 var(--shimmer-band) 0 0;
+  display: flex;
+  animation: shimmer-counter var(--shimmer-ms) linear infinite;
 }
 
 .shimmer-band,
@@ -1580,12 +1591,13 @@ html[data-theme="light"] .file-pill {
 }
 
 @keyframes shimmer-sweep {
-  from {
-    mask-position: calc(0% - var(--shimmer-band)) 0;
-  }
-  to {
-    mask-position: calc(100% + var(--shimmer-band)) 0;
-  }
+  from { transform: translateX(calc(-1 * var(--shimmer-band))); }
+  to { transform: translateX(calc(100% - var(--shimmer-band))); }
+}
+
+@keyframes shimmer-counter {
+  from { transform: translateX(var(--shimmer-band)); }
+  to { transform: translateX(-100%); }
 }
 
 @media (prefers-reduced-motion: reduce) {

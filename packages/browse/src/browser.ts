@@ -372,7 +372,11 @@ export class Browser {
     }
     const opening = (async () => {
       const session = await connection.context.newCDPSession(page)
-      await applyEmulation(session, readState(this.slot).emulation ?? {}, connection.userAgent)
+      const state = readState(this.slot)
+      if (state.net?.reach === 'offline') {
+        await reportOffline(session, true)
+      }
+      await applyEmulation(session, state.emulation ?? {}, connection.userAgent)
       // Playwright's own session emulates no focus (the module's comment).
       await session.send('Emulation.setFocusEmulationEnabled', { enabled: !this.covers.has(page) })
       return session
@@ -396,6 +400,21 @@ export class Browser {
   /** Answers once the server's session with `page`, a page of the slot's browser, holds the slot's emulation and focus. */
   async prepared(page: Page): Promise<void> {
     await this.session(page, await this.connection())
+  }
+
+  /** Takes the context's requests and each page's view of the network offline or back online together. */
+  async setOffline(offline: boolean): Promise<void> {
+    const connection = await this.connection()
+    await connection.context.setOffline(offline)
+    await Promise.all(connection.context.pages().map(async (page) => {
+      try {
+        await reportOffline(await this.session(page, connection), offline)
+      } catch (error) {
+        if (!page.isClosed()) {
+          throw error
+        }
+      }
+    }))
   }
 
   /** The server's DevTools protocol session with the page, which holds its emulation. */
@@ -558,6 +577,20 @@ export class Browser {
       this.print(`The browser did not quit when asked (${firstLine(error)}); stopping it`)
     }
   }
+}
+
+/**
+ * On navigation Chromium restores navigator.onLine from the last session
+ * attached to the page, ours. Playwright's session still blocks requests,
+ * but without this override a reloaded page would report a network.
+ */
+async function reportOffline(session: CDPSession, offline: boolean): Promise<void> {
+  await session.send('Network.overrideNetworkState', {
+    offline,
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+  })
 }
 
 /**

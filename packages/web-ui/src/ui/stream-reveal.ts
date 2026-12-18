@@ -1,5 +1,6 @@
 import { sliceHead } from '@jush-ai/utils'
 import { openBlockMathAt } from '../markdown/math-syntax'
+import { isHttpUrl } from '../markdown/filePath'
 import { ATTACHMENT_TAG } from '../markdown/attachment-block'
 import { BOARD_TAG } from '../markdown/board-block'
 import { CREDENTIAL_TAG } from '../markdown/credential-block'
@@ -27,6 +28,24 @@ export const STREAM_PACE = {
 export function stepInterval(backlog: number): number {
   const ms = (STREAM_PACE.targetLagMs * STREAM_PACE.stepChars) / Math.max(1, backlog)
   return Math.min(STREAM_PACE.maxStepMs, Math.max(STREAM_PACE.minStepMs, ms))
+}
+
+/**
+ * A render can start a load for an image, a tag (attachments and plugin
+ * blocks), math, a code fence's language, or a file link's icon. Err on the
+ * side of rendering: only the Markdown reader decides what the marks mean.
+ */
+export function mayLoadResources(text: string): boolean {
+  if (/!\[|<|\$|```|~~~|\]:/.test(text))
+    return true
+  // A web link needs no file icon. Wait for a closing parenthesis before
+  // checking its target: the stream can split the scheme itself.
+  const end = text.lastIndexOf(')')
+  for (let at = text.indexOf(']('); at >= 0 && at < end; at = text.indexOf('](', at + 2)) {
+    if (!isHttpUrl(text.slice(at + 2)))
+      return true
+  }
+  return false
 }
 
 // A run of marks that ends the text, after a space or within a word, as the

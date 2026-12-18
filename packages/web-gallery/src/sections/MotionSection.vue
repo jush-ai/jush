@@ -135,15 +135,18 @@ const exploratoryMarks: {
       note="A row still working: one band of light sweeps across the whole row, toward the strongest text color, brighter on a dark surface and darker on a light one. A row of two parts, a label and its detail or a word and a title, sweeps as one, each part keeping its color outside the band. The band moves at one speed, so a short label does not crawl and a long row does not race. Reduced motion shows the row still."
     >
       <div class="flex max-w-xl flex-col gap-1">
-        <FunctionalBlock :loading="shimmering" label="Thinking">
+        <FunctionalBlock :loading="shimmering">
           <template #icon><Brain :size="ICON_PX.in28" /></template>
+          <span class="min-w-0 truncate">Thinking</span>
         </FunctionalBlock>
         <FunctionalBlock :loading="shimmering">
           <template #icon><SquareTerminal :size="ICON_PX.in28" /></template>
           <span class="min-w-0 truncate">Run the checkout tests again with the slow network profile</span>
         </FunctionalBlock>
-        <FunctionalBlock :loading="shimmering" label="Read" detail="packages/web/src/checkout/api.ts">
+        <FunctionalBlock :loading="shimmering">
           <template #icon><FileText :size="ICON_PX.in28" /></template>
+          <span class="shrink-0">Read</span>
+          <span class="min-w-0 truncate font-mono text-fg-muted group-hover:text-fg-body">packages/web/src/checkout/api.ts</span>
         </FunctionalBlock>
         <FunctionalBlock :loading="shimmering">
           <template #icon><SquareTerminal :size="ICON_PX.in28" /></template>

@@ -7,6 +7,7 @@ import type { TurnSpeed } from '@jush-ai/protocol'
 import { ICON_PX } from '../ui/icon-metrics'
 import { formatDecimal } from '../ui/numbers'
 import { formatTokens } from '../ui/token-count'
+import { pageVisibility } from '../transport/liveness'
 import { t } from './locales/text'
 import { useRequestOutput } from './request-output'
 
@@ -25,10 +26,12 @@ const props = defineProps<{
 }>()
 
 const motion = usePreferredReducedMotion()
-const { shown, count, speed, turnSpeed } = useRequestOutput({
+const visibleReading = () => props.visible !== false && pageVisibility.value === 'visible'
+const { shown: reading, count, speed, turnSpeed } = useRequestOutput({
   output: () => props.output(),
   scope: () => props.scope,
   turnSpeed: () => props.turnSpeed,
+  visible: visibleReading,
   reducedMotion: () => motion.value === 'reduce',
 })
 
@@ -45,13 +48,20 @@ watch(switching, () => {
   switching.value = false
 }, { flush: 'post' })
 const FADE = computed(() => ({
-  css: !switching.value,
+  css: !switching.value && visibleReading(),
   leaveActiveClass: 'transition-opacity duration-200 ease-out',
   leaveToClass: 'opacity-0',
 }))
 
-/** The speed the row shows: the reading's while one shows, then the last turn's. */
-const rate = computed(() => (shown.value ? speed.value : turnSpeed.value))
+// A roll changes the count every frame, but the row only needs to render
+// when the words or digits it shows change.
+const shown = computed(() => reading.value !== null)
+const tokens = computed(() => Math.round(count.value))
+const countLabel = computed(() => t('dock.outputTokens', { tokens: formatTokens(tokens.value) }, tokens.value))
+const rate = computed(() => {
+  const value = shown.value ? speed.value : turnSpeed.value
+  return value === null ? null : formatDecimal(value, 0)
+})
 </script>
 
 <template>
@@ -75,7 +85,7 @@ const rate = computed(() => (shown.value ? speed.value : turnSpeed.value))
       <Transition v-bind="FADE">
         <span v-if="shown" class="inline-flex h-chip shrink-0 items-center gap-1 whitespace-nowrap">
           <ArrowDown :size="ICON_PX.in20" />
-          {{ t('dock.outputTokens', { tokens: formatTokens(Math.round(count)) }, Math.round(count)) }}
+          {{ countLabel }}
         </span>
       </Transition>
       <!--
@@ -92,7 +102,7 @@ const rate = computed(() => (shown.value ? speed.value : turnSpeed.value))
         <Transition v-bind="FADE">
           <span v-if="shown">·&nbsp;</span>
         </Transition>
-        {{ t(shown ? 'dock.tokenRate' : 'dock.lastTurnRate', { rate: formatDecimal(rate, 0) }) }}
+        {{ t(shown ? 'dock.tokenRate' : 'dock.lastTurnRate', { rate }) }}
       </span>
     </div>
   </Transition>

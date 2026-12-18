@@ -168,6 +168,10 @@ export default defineConfig({
       '@jush-ai/web-ui': resolve(import.meta.dirname, '../web-ui/src'),
     },
   },
+  // Match the backend's same-origin assets. Vite's CORS middleware adds
+  // Vary: Origin, so a module request with Origin misses the copy the
+  // service worker cached without that header on the first visit.
+  preview: { cors: false },
   server: {
     host: '127.0.0.1',
     port: 18934,

@@ -36,6 +36,9 @@ withDefaults(defineProps<{
 .activity-mark {
   display: block;
   overflow: visible;
+  /* The track is a circle. Rotating the whole mark lets the browser reuse
+     the drawing instead of laying out the arc on every frame. */
+  animation: activity-spin 0.9s linear infinite;
 }
 
 .activity-track,
@@ -52,9 +55,6 @@ withDefaults(defineProps<{
 .activity-arc {
   stroke-linecap: round;
   stroke-dasharray: 36 18;
-  transform-box: view-box;
-  transform-origin: 12px 12px;
-  animation: activity-spin 0.9s linear infinite;
 }
 
 @keyframes activity-spin {
