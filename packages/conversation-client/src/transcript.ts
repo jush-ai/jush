@@ -322,18 +322,30 @@ export function boundedTranscript<B extends Held>(
   const keep = (window: TranscriptWindow<B>, from: number, to: number) => {
     kept.set(window, [...kept.get(window) ?? [], [from, to]])
   }
-  keep(tail, Math.max(0, tail.blocks.length - half), tail.blocks.length)
+  const tailRange: [number, number] = [Math.max(0, tail.blocks.length - half), tail.blocks.length]
+  keep(tail, tailRange[0], tailRange[1])
   const anchored = anchor === null ? undefined : windowOf(held, anchor)
+  let anchorRange: [number, number] | undefined
   if (anchored) {
     const at = anchored.blocks.findIndex((block) => block.id === anchor)
-    keep(anchored, Math.max(0, at - half), Math.min(anchored.blocks.length, at + half + 1))
+    anchorRange = [Math.max(0, at - half), Math.min(anchored.blocks.length, at + half + 1)]
+    keep(anchored, anchorRange[0], anchorRange[1])
   }
   if (also) {
+    const shown = anchored ?? tail
+    const shownRange = anchorRange ?? tailRange
     for (const window of held.windows) {
       const from = Math.max(also.start - window.start, 0)
       const to = Math.min(also.end - window.start, window.blocks.length)
       if (from < to) {
-        keep(window, from, to)
+        // A page just joined onto the shown window stays contiguous with it
+        // instead of splitting off as a detached window that the list would
+        // immediately re-fetch.
+        if (window === shown) {
+          keep(window, Math.min(shownRange[0], from), Math.max(shownRange[1], to))
+        } else {
+          keep(window, from, to)
+        }
       }
     }
   }

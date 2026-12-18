@@ -13,6 +13,7 @@ import { isTextBlockStreaming, isThinkingBlockStreaming } from './block-streamin
 import { rowKey } from './row-key'
 import type { PendingAction } from './activity-slot'
 import { useMessageRows } from './message-rows'
+import { SHOWN_HALF } from './history'
 import { useHistoryReading } from './history-reading'
 import type { AgentActivity } from './agent-activity'
 import { useChromeEntrance } from './useChromeEntrance'
@@ -386,7 +387,11 @@ const isEntering = useChromeEntrance(
 const paneStatus = computed(() =>
   props.pendingSubmissions?.length || slot.value
     ? null
-    : sessionPaneStatus(props.load ?? 'ready', renderBlocks.value.some((row) => row.type !== 'activity_slot' && row.type !== 'session_failure')),
+    : sessionPaneStatus(
+        props.load ?? 'ready',
+        renderBlocks.value.some((row) => row.type !== 'activity_slot' && row.type !== 'session_failure')
+          || (props.blocks.length > 0 && (!props.atStart || !props.atEnd)),
+      ),
 )
 const mutedIds = keptComputed(() => messageEditSuffixIds(renderBlocks.value, props.editTargetId))
 // The transcript's requests, which its rows' file pills read for what each
@@ -483,6 +488,7 @@ function placePaintGuard(top: number): void {
 }
 
 const {
+  virtualizer,
   virtualItems,
   totalSize,
   measureElement,
@@ -672,9 +678,34 @@ const PREFETCH_SCREENS = 3
  * observers already hold: a scroll within the reach changes none of these, so
  * it asks the page for nothing and forces no layout.
  */
-const nearStart = computed(() => !props.atStart && scrollOffset.value < PREFETCH_SCREENS * viewportHeight.value)
+/**
+ * Vertical span of the content rows, excluding temporary `history_edge`
+ * loading rows so showing or hiding a spinner at the prefetch boundary
+ * cannot push the edge out of reach and discard a page just read.
+ */
+const contentStart = computed(() => {
+  void totalSize.value
+  const rows = renderBlocks.value
+  if (rows.length === 0 || rows.every((row) => row.type === 'history_edge'))
+    return totalSize.value
+  if (rows[0]?.type !== 'history_edge')
+    return 0
+  return virtualizer.value.measurementsCache[1]?.start ?? totalSize.value
+})
+const contentEnd = computed(() => {
+  void totalSize.value
+  const rows = renderBlocks.value
+  const last = rows.length - 1
+  if (last < 0 || rows.every((row) => row.type === 'history_edge'))
+    return 0
+  if (rows[last]?.type !== 'history_edge')
+    return totalSize.value
+  return virtualizer.value.measurementsCache[last - 1]?.end ?? 0
+})
+
+const nearStart = computed(() => !props.atStart && scrollOffset.value - contentStart.value < PREFETCH_SCREENS * viewportHeight.value)
 const nearEnd = computed(() =>
-  !props.atEnd && totalSize.value - scrollOffset.value - viewportHeight.value < PREFETCH_SCREENS * viewportHeight.value)
+  !props.atEnd && contentEnd.value - scrollOffset.value - viewportHeight.value < PREFETCH_SCREENS * viewportHeight.value)
 // The view's first rows: the moment the reader has something to read.
 watch(
   [() => props.node ?? props.conversationId, () => renderBlocks.value.some((row) => row.type !== 'activity_slot' && row.type !== 'session_failure' && row.type !== 'history_edge')],
@@ -720,7 +751,8 @@ watch(
     // list's scroll position belongs to the window shown before. A list that
     // has not placed itself yet is at its first layout, whose offset is 0:
     // it is not near the start, it is not anywhere yet.
-    if (!props.onScreen || paneStatus.value || props.revealBlockId || !placed.value) {
+    const ready = placed.value || (renderBlocks.value.length === 0 && props.blocks.length > 0)
+    if (!props.onScreen || paneStatus.value || props.revealBlockId || !ready) {
       return
     }
     const before = nearStart.value || hasStale.value
@@ -748,6 +780,12 @@ const SHOWN_SETTLE_MS = 200
 // side, which the host holds beyond.
 let toldShown: string | null | undefined
 let toldWithin = 0
+let toldLength = 0
+watch([() => props.conversationId, () => props.node], () => {
+  toldShown = undefined
+  toldWithin = 0
+  toldLength = 0
+})
 function tellShownNow(): void {
   if (!props.onScreen || paneStatus.value || props.revealBlockId) {
     return
@@ -759,12 +797,19 @@ function tellShownNow(): void {
   // else a transcript that folds into few rows lets go of the page it just
   // read before, which the view asks for again, and again.
   const whole = props.atEnd && props.atStart && isAtBottom.value
-  const shown = whole ? null : heldBlockOf(anchorId())?.block
+  // A window holding only hidden blocks (such as empty reasoning checkpoints)
+  // has no rendered block row to anchor on; keep the previously told block if
+  // still held, else the window's first block, so paging stays contiguous.
+  const keptAnchor = typeof toldShown === 'string' && props.blocks.some((each) => each.id === toldShown)
+    ? toldShown
+    : props.blocks[0]?.id
+  const shown = whole ? null : heldBlockOf(anchorId())?.block ?? keptAnchor
   if (shown === undefined) {
     return
   }
   const from = shown ?? props.blocks.at(-1)?.id
   const within = from === undefined ? 0 : blocksWithinReach(from)
+  toldLength = props.blocks.length
   if (shown === toldShown && within === toldWithin) {
     return
   }
@@ -775,9 +820,19 @@ function tellShownNow(): void {
 const tellShown = useDebounceFn(tellShownNow, SHOWN_SETTLE_MS)
 onScopeDispose(tellShown.cancel)
 // The reach changes as the reader scrolls, and as blocks arrive while the view
-// stays put: steps that fold into a row already shown move nothing.
-watch([scrollOffset, () => props.blocks.length], () => {
+// stays put: steps that fold into a row already shown move nothing. A long run
+// of streamed blocks (such as empty reasoning checkpoints) can arrive faster
+// than the scroll settle timer, so update immediately whenever the held window
+// grows by half a page since the last report.
+watch(scrollOffset, () => {
   void tellShown()
+})
+watch(() => props.blocks.length, (len) => {
+  if (Math.abs(len - toldLength) >= SHOWN_HALF / 2) {
+    tellShownNow()
+  } else {
+    void tellShown()
+  }
 })
 
 /** A run's row is not itself a stored block. A queued message has none. */
@@ -800,29 +855,59 @@ function heldBlockOf(id: string | undefined): { block: string, index: number } |
  * within the reach the list asks pages for.
  */
 function blocksWithinReach(anchor: string): number {
-  const near = rowsNear(PREFETCH_SCREENS * viewportHeight.value)
-  const position = new Map(props.blocks.map((block, index) => [block.id, index]))
-  const at = position.get(anchor)
-  if (!near || at === undefined) {
+  const at = props.blocks.findIndex((block) => block.id === anchor)
+  if (at < 0) {
     return 0
   }
-  /** The place of a row's first or last held block; none for a row of no block. */
-  const placeOf = (row: number, last: boolean): number | undefined => {
-    const shown = renderBlocks.value[row]
-    if (!shown) {
-      return undefined
+  const reach = PREFETCH_SCREENS * viewportHeight.value
+  // When the prefetch reach covers the start or end of the rendered list,
+  // hidden blocks at that edge (such as empty reasoning checkpoints or
+  // filtered metadata blocks) are within reach too; omitting them lets the
+  // host drop pages the view is still trying to read past.
+  let first: number | undefined = scrollOffset.value - contentStart.value < reach ? 0 : undefined
+  let last: number | undefined = contentEnd.value - scrollOffset.value - viewportHeight.value < reach
+    ? props.blocks.length - 1
+    : undefined
+  if (first === undefined || last === undefined) {
+    const near = rowsNear(reach)
+    if (near) {
+      const position = new Map(props.blocks.map((block, index) => [block.id, index]))
+      /** The place of a row's first or last held block; none for a row of no block. */
+      const placeOf = (row: number, end: boolean): number | undefined => {
+        const shown = renderBlocks.value[row]
+        if (!shown) {
+          return undefined
+        }
+        let best: number | undefined
+        const consider = (id: string) => {
+          const place = position.get(id)
+          if (place === undefined)
+            return
+          best = best === undefined ? place : end ? Math.max(best, place) : Math.min(best, place)
+        }
+        const considerStep = (step: { id: string; parts?: readonly { id: string }[] }) => {
+          consider(step.id)
+          if (step.parts) {
+            for (const part of step.parts)
+              consider(part.id)
+          }
+        }
+        if ('steps' in shown) {
+          consider(shown.id)
+          for (const step of shown.steps)
+            considerStep(step)
+        } else {
+          considerStep(shown)
+        }
+        return best
+      }
+      for (let row = near.first; row <= near.last && first === undefined; row += 1) {
+        first = placeOf(row, false)
+      }
+      for (let row = near.last; row >= near.first && last === undefined; row -= 1) {
+        last = placeOf(row, true)
+      }
     }
-    const ids = [shown.id, ...('steps' in shown ? shown.steps.map((step) => step.id) : [])]
-    const held = ids.map((id) => position.get(id)).filter((place): place is number => place !== undefined)
-    return held.length === 0 ? undefined : last ? Math.max(...held) : Math.min(...held)
-  }
-  let first: number | undefined
-  for (let row = near.first; row <= near.last && first === undefined; row += 1) {
-    first = placeOf(row, false)
-  }
-  let last: number | undefined
-  for (let row = near.last; row >= near.first && last === undefined; row -= 1) {
-    last = placeOf(row, true)
   }
   return Math.max(0, at - (first ?? at), (last ?? at) - at)
 }

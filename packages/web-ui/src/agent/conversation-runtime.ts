@@ -9,6 +9,7 @@ import {
   SessionError,
   applyTranscriptPatches,
   heldEdge,
+  latestWindow,
   resetTranscript,
   windowOf,
   type ConversationClient,
@@ -30,7 +31,7 @@ import type {
 import { ConversationLaneError } from '../transport/conversation-lane'
 import { pendingReturnCheck, waitToReconnect } from '../transport/liveness'
 import { failureHeadline } from './error-detail'
-import { boundedHistory } from './history'
+import { SHOWN_HALF, boundedHistory } from './history'
 import { hasAcceptedSubmission, isWritten } from './submission'
 import type { ConversationState } from './types'
 
@@ -202,6 +203,7 @@ export class ConversationRuntime {
    * that says Jush resumes it. Null while no reconnection opens.
    */
   private gathering: ClientSessionEvent[] | null = null
+  private replayingGathered = false
 
   constructor(options: ConversationRuntimeOptions) {
     this.options = options
@@ -233,8 +235,13 @@ export class ConversationRuntime {
     if (!held?.length) {
       return
     }
-    for (const event of held) {
-      this.applyEvent(event)
+    this.replayingGathered = true
+    try {
+      for (const event of held) {
+        this.applyEvent(event)
+      }
+    } finally {
+      this.replayingGathered = false
     }
     triggerRef(this.client)
   }
@@ -873,10 +880,17 @@ export class ConversationRuntime {
         break
       case 'transcript_patch':
         if (event.node === state.id) {
-          state.history = boundedHistory(
-            applyTranscriptPatches(state.history, event.patches, performance.now(), event.version),
-            state,
-          )
+          const before = state.history
+          const next = applyTranscriptPatches(before, event.patches, performance.now(), event.version)
+          // Across a synchronous reconnection flush or a large single-frame
+          // patch burst, keep an anchor already in the live tail bridged to
+          // the new end until Vue flushes `tellShownNow()`.
+          const anchoredInTail = state.shownAt !== null && windowOf(before, state.shownAt) === latestWindow(before)
+          const burst = this.replayingGathered || next.length - before.length >= SHOWN_HALF / 2
+          const also = anchoredInTail && burst && next.length > before.length
+            ? { start: next.length - 1, end: next.length }
+            : undefined
+          state.history = boundedHistory(next, state, also)
           state.failures = withAdded(state.failures, event.failures)
         }
         break
