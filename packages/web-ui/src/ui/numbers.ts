@@ -5,9 +5,19 @@ export function formatCount(count: number): string {
   return new Intl.NumberFormat(pageLanguage()).format(count)
 }
 
+// A rolling count and its speed can share one formatter across every frame.
+const decimals = new Map<string, Intl.NumberFormat>()
+
 /** `value` with at most `digits` decimals, none when they would be zeros: "12.3", "200". */
 export function formatDecimal(value: number, digits: number): string {
-  return new Intl.NumberFormat(pageLanguage(), { maximumFractionDigits: digits }).format(value)
+  const language = pageLanguage()
+  const key = `${language}:${digits}`
+  let format = decimals.get(key)
+  if (!format) {
+    format = new Intl.NumberFormat(language, { maximumFractionDigits: digits })
+    decimals.set(key, format)
+  }
+  return format.format(value)
 }
 
 /**

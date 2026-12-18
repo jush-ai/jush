@@ -2,6 +2,7 @@
 import { keptComputed } from '../infra/keep-same'
 import type { ShownError } from '../infra/errors'
 import { pageLog } from '../infra/log'
+import { pageVisibility } from '../transport/liveness'
 import { viewReady } from '../infra/view-timing'
 import type { ProviderFailureFacts } from '@jush-ai/protocol'
 import { computed, nextTick, onBeforeUnmount, onScopeDispose, ref, shallowRef, watch } from 'vue'
@@ -504,7 +505,9 @@ const {
     keyOf,
     onScrollTop: placePaintGuard,
     log: { conversation: () => logConversation.value, node: () => props.node ?? null },
-    behind: () => !live.value,
+    // A stream catches up on the first visible frame. Place that text as
+    // existing content rather than gliding through it on the way to the end.
+    behind: () => !live.value || pageVisibility.value === 'hidden',
     latest: () => props.latest,
     end: () => props.transcriptEnd,
   })

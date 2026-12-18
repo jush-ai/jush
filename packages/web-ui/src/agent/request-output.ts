@@ -24,6 +24,8 @@ export interface RequestOutputSources {
   scope: () => string
   /** The speed of the conversation's last turn, as the server keeps it; null before its first. */
   turnSpeed: () => TurnSpeed | null
+  /** Whether both the page and the reading are visible. */
+  visible: () => boolean
   /** The user asked for less motion: the count changes at once. */
   reducedMotion: () => boolean
   /** Where the roll's frames come from; none changes the count at once. */
@@ -88,17 +90,19 @@ export function useRequestOutput(sources: RequestOutputSources): RequestOutputDi
     stopClock()
   }
 
-  function show(reading: RequestOutputReading, rolls: boolean): void {
-    release()
-    shown.value = reading
-    if (rolls && view !== undefined) {
+  // Keep the reading and its linger even when nobody sees it. Otherwise a
+  // hidden page queues a new animation for each reading until it returns.
+  function display(reading: RequestOutputReading, rolls: boolean): void {
+    if (!sources.visible())
+      return
+    if (rolls && view !== undefined && count.value !== reading.tokens) {
       const current = roll
       // It ends, never fails, when a later change aborts it.
       void transition(count, count.value, reading.tokens, { duration: ROLL_MS, window: view, abort: () => current !== roll })
     } else {
       count.value = reading.tokens
     }
-    if (reading.firstTokenAt !== null && reading.endedAt === null)
+    if (linger === undefined && reading.firstTokenAt !== null && reading.endedAt === null)
       startClock(reading.firstTokenAt)
   }
 
@@ -113,7 +117,9 @@ export function useRequestOutput(sources: RequestOutputSources): RequestOutputDi
     const sameScope = previous !== undefined && previous[1] === scope
     if (output !== null) {
       const sameRequest = sameScope && shown.value?.requestId === output.requestId
-      show(output, sameRequest && !sources.reducedMotion())
+      release()
+      shown.value = output
+      display(output, sameRequest && !sources.reducedMotion())
     } else if (sameScope && shown.value !== null) {
       // The turn ended: the last reading stays a moment.
       if (linger === undefined) {
@@ -125,9 +131,18 @@ export function useRequestOutput(sources: RequestOutputSources): RequestOutputDi
     }
   }, { immediate: true, flush: 'sync' })
 
+  watch(sources.visible, () => {
+    roll += 1
+    stopClock()
+    if (shown.value)
+      display(shown.value, false)
+  }, { flush: 'sync' })
+
   tryOnScopeDispose(release)
 
   const speed = computed(() => {
+    if (!sources.visible())
+      return null
     void seconds.value
     const reading = shown.value
     if (reading === null || reading.firstTokenAt === null)

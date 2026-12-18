@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { keptComputed } from '../infra/keep-same'
 import { computed, ref, useTemplateRef, watch } from 'vue'
-import { useElementSize, useEventListener } from '@vueuse/core'
+import { useElementSize } from '@vueuse/core'
 
 /**
  * A row of text that is still working: one band of light sweeps across the whole
@@ -51,10 +51,6 @@ watch(() => props.active, (active) => {
   // without the Web Animations API, has no sweep to finish.
   finishing.value = !active && (band.value?.getAnimations?.().some((animation) => animation.playState === 'running') ?? false)
 })
-// An infinite animation reports the end of each sweep; the one that ends after the row stopped is the last.
-useEventListener(band, 'animationiteration', () => {
-  finishing.value = false
-})
 
 const sweep = keptComputed(() => {
   if (!shown.value || !root.value) {
@@ -70,10 +66,17 @@ const sweep = keptComputed(() => {
 </script>
 
 <template>
-  <div ref="root" class="relative flex min-w-0" :style="sweep">
+  <div ref="root" class="relative flex min-w-0 overflow-clip" :style="sweep">
     <slot />
-    <div v-if="shown" ref="band" class="shimmer-band" aria-hidden="true" inert>
-      <slot />
+    <div
+      v-if="shown"
+      ref="band"
+      class="shimmer-band"
+      aria-hidden="true"
+      inert
+      @animationiteration.self="finishing = false"
+    >
+      <div class="shimmer-copy"><slot /></div>
     </div>
   </div>
 </template>
