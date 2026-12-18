@@ -67,7 +67,8 @@ export function model(tool: Tool) {
       return
     }
     await chip.getByRole('button').click()
-    await page.locator('[data-model-menu-models]').hover()
+    // A phone's sheet opens a submenu only on a press, not on hover.
+    await page.locator('[data-model-menu-models]').click()
     // The model's row in the menu; the chip carries the same hook and stands outside it.
     await page.locator(`[role=menu] [data-model=${JSON.stringify(wanted)}]`).click()
     await page.waitForFunction((model) => document.querySelector(`[data-model-selector][data-model=${JSON.stringify(model)}]`) !== null, wanted).catch(() => {
