@@ -32,6 +32,7 @@ import { operations } from '@jush-ai/web-ui/ui/operations'
 import { sendNowOperation } from '@jush-ai/web-ui/agent/pending-steers'
 import { sessionShown, transcriptShown } from '@jush-ai/web-ui/agent/session-status'
 import { dismissToast, showToast } from '@jush-ai/web-ui/infra/toast'
+import { keptComputed } from '@jush-ai/web-ui/infra/keep-same'
 import { plainCopy } from '@jush-ai/web-ui/infra/plain-copy'
 import { pageLog } from '@jush-ai/web-ui/infra/log'
 import type { PersistedScrollState } from '@jush-ai/web-ui/composables/useBlockVirtualizer'
@@ -250,6 +251,8 @@ export const useConversations = defineStore('conversations', () => {
   const resources = useResources()
   const session = useSession()
   const items = ref<Conversation[]>([])
+  // The list changes far less often than the transcript of an open conversation.
+  const byId = computed(() => new Map(items.value.map((item) => [item.id, item])))
   /**
    * The conversations this page had a record of that were deleted since, by
    * this page or another; a page that shows one goes to a new conversation.
@@ -332,7 +335,7 @@ export const useConversations = defineStore('conversations', () => {
     () => session.user?.id ?? null,
   )
   /** The copies of the conversations opened here, for opening offline. */
-  const copies = createConversationCopies(() => items.value, () => session.user?.id ?? null)
+  const copies = createConversationCopies((id) => byId.value.get(id), () => session.user?.id ?? null)
   /**
    * Counts the times New gave the user the draft already shown, whose
    * composer then takes the focus again.
@@ -669,12 +672,17 @@ export const useConversations = defineStore('conversations', () => {
     })
   }
 
-  /** A connected session knows its status better than the sidebar does. */
-  function takeSummary(current: Conversation, record: ConversationSummary): void {
+  function takeSummary(current: Conversation, record: ConversationSummary, previous?: ConversationSummary): void {
     const archiveChanged = current.archived !== record.archived
-    Object.assign(current, listEntry(record))
-    if (!cache.get(current.id)?.runtime?.connected) {
-      current.status = summaryStatus(record.status)
+    // Other entries are shared with the last list. A newly synced draft may
+    // still show its own title until the list speaks again.
+    if (record !== previous || current.title !== record.title || archiveChanged) {
+      Object.assign(current, listEntry(record))
+    }
+    // A session that knew better than the list may have disconnected since.
+    const status = summaryStatus(record.status)
+    if (current.status !== status && !cache.get(current.id)?.runtime?.connected) {
+      current.status = status
     }
     if (archiveChanged) {
       followArchive(current)
@@ -684,12 +692,12 @@ export const useConversations = defineStore('conversations', () => {
   // Apply list changes in the same step so what follows a write sees them.
   watch(
     () => product.conversationSummaries,
-    (conversations) => {
+    (conversations, before) => {
       if (!conversations) {
         return
       }
       const previous = items.value
-      const held = new Map(previous.map((item) => [item.id, item]))
+      const held = byId.value
       const listed = new Set(conversations.map((record) => record.id))
       for (const item of previous) {
         if (item.persistence === 'synced' && !listed.has(item.id)) {
@@ -704,13 +712,13 @@ export const useConversations = defineStore('conversations', () => {
       // New conversations before their first send, which only this page
       // has; they keep the front, in their own order.
       const local = previous.filter((item) => item.persistence !== 'synced' && !listed.has(item.id))
-      const synced = conversations.map((record) => {
+      const synced = conversations.map((record, index) => {
         const current = held.get(record.id)
         if (!current) {
           return newConversation(record)
         }
         if (current.persistence === 'synced') {
-          takeSummary(current, record)
+          takeSummary(current, record, before?.[index])
         }
         return current
       })
@@ -985,7 +993,8 @@ export const useConversations = defineStore('conversations', () => {
    * its opening failed, which waits for Retry.
    */
   function openListed(): void {
-    const active = items.value.find((item) => item.id === product.activeConversationId)
+    const id = product.activeConversationId
+    const active = id === null ? undefined : byId.value.get(id)
     if (active && active.load !== 'failed' && !cache.get(active.id)) {
       void activate(active.id)
     }
@@ -1563,7 +1572,7 @@ export const useConversations = defineStore('conversations', () => {
       reader: conversationReader(id),
       logged: (event, fields) => pageLog.info(event, fields, id),
       shows: (node) => {
-        const conversation = items.value.find((item) => item.id === id)
+        const conversation = byId.value.get(id)
         return product.activeConversationId === id && conversation !== undefined
           && (node === null || node === id || conversation.shownSubagent === node || sideNodes(conversation).includes(node))
       },
@@ -1582,7 +1591,7 @@ export const useConversations = defineStore('conversations', () => {
         if (!parsed.success) {
           return null
         }
-        const conversation = items.value.find((item) => item.id === id)
+        const conversation = byId.value.get(id)
         const data = parsed.data
         if (!conversation) {
           return { apply: () => {} }
@@ -2325,7 +2334,7 @@ export const useConversations = defineStore('conversations', () => {
   const shownRecently: string[] = []
 
   /** The conversations whose turn runs, as the list says it. */
-  const listedRunning = computed(() => new Set(
+  const listedRunning = keptComputed(() => new Set(
     (product.conversationSummaries ?? [])
       .filter((record) => isRunning(summaryStatus(record.status)))
       .map((record) => record.id),

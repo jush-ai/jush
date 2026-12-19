@@ -29,28 +29,28 @@ export function useSidebarDrag(
   let frame = 0
   let suppressClick = false
 
+  // One listener on the list: WebKit tracks a separate touch region for
+  // each row with its own pointer listener, even in a hidden drawer.
+  function rowAt(node: Element | null): { element: HTMLElement; entry: Entry } | null {
+    const element = node?.closest<HTMLElement>('[data-sidebar-id]')
+    if (!element || !container.value?.contains(element))
+      return null
+    const { sidebarKind: kind, sidebarId: id } = element.dataset
+    if ((kind !== 'project' && kind !== 'conversation') || id === undefined)
+      return null
+    return { element, entry: { kind, id } }
+  }
+
   function locate() {
-    const element = document
-      .elementFromPoint(pointer.value.x, pointer.value.y)
-      ?.closest<HTMLElement>('[data-sidebar-id]')
-    if (!source.value || !element || !container.value?.contains(element)) {
+    const row = rowAt(document.elementFromPoint(pointer.value.x, pointer.value.y))
+    if (!source.value || !row) {
       target.value = null
       return
     }
-    const kind = element.dataset.sidebarKind
-    if (kind !== 'project' && kind !== 'conversation') {
-      target.value = null
-      return
-    }
-    const id = element.dataset.sidebarId
-    if (id === undefined) {
-      target.value = null
-      return
-    }
-    const rect = element.getBoundingClientRect()
+    const rect = row.element.getBoundingClientRect()
     const after = pointer.value.y > rect.top + rect.height / 2
-    const request = sidebarDrop(source.value, { kind, id }, after, projects(), conversations(), sorts())
-    target.value = request ? { id, after, request } : null
+    const request = sidebarDrop(source.value, row.entry, after, projects(), conversations(), sorts())
+    target.value = request ? { id: row.entry.id, after, request } : null
   }
 
   function scroll() {
@@ -127,18 +127,20 @@ export function useSidebarDrag(
    * A mouse or a pen presses a row; a finger never reorders, its long press opens the row's menu.
    * A row its group's sort places, with no peer to move among, does not lift.
    */
-  function start(event: PointerEvent, entry: Entry) {
+  function pointerDown(event: PointerEvent, renamingId: string | null) {
+    suppressClick = false
     if (
       event.pointerType === 'touch' ||
       event.button !== 0 ||
       !(event.target instanceof Element) ||
-      event.target.closest('input, [aria-label], [data-no-drag]') ||
-      reorderPeers(entry, projects(), conversations(), sorts()).length < 2
+      event.target.closest('input, [aria-label], [data-no-drag]')
     ) {
       return
     }
+    const entry = rowAt(event.target)?.entry
+    if (!entry || entry.id === renamingId || reorderPeers(entry, projects(), conversations(), sorts()).length < 2)
+      return
     cancel()
-    suppressClick = false
     candidate = {
       entry,
       x: event.clientX,
@@ -160,9 +162,6 @@ export function useSidebarDrag(
     suppressClick = false
   }
 
-  function pointerDown() {
-    suppressClick = false
-  }
   onBeforeUnmount(cancel)
-  return { source, target, pointer, start, cancel, click, pointerDown }
+  return { source, target, pointer, cancel, click, pointerDown }
 }

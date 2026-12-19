@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { z } from 'zod'
 import { schemaRefusal } from '@jush-ai/protocol'
 import { errorMessage, reportError } from '@jush-ai/web-ui/infra/errors'
+import { keepSame } from '@jush-ai/web-ui/infra/keep-same'
 import { pageLog } from '@jush-ai/web-ui/infra/log'
 import { Slot, type SlotAnswer } from '@jush-ai/web-ui/infra/slot'
 import { browserOnline, waitToReconnect, type ReconnectWait } from '@jush-ai/web-ui/transport/liveness'
@@ -134,7 +135,8 @@ function partOf(event: PartEvent): Part {
 function withSummary(conversations: ConversationSummary[], summary: ConversationSummary): ConversationSummary[] {
   const index = conversations.findIndex((conversation) => conversation.id === summary.id)
   if (index >= 0) {
-    return conversations.toSpliced(index, 1, summary)
+    // Output alone advances the revision without changing the target or work.
+    return conversations.toSpliced(index, 1, keepSame(conversations[index], summary))
   }
   return summary.archived ? [...conversations, summary] : [summary, ...conversations]
 }
@@ -438,11 +440,25 @@ export const useProduct = defineStore('product', () => {
   const read = slot.read
   /** The account a channel of an account still to choose its password sent first, before any state; null otherwise. */
   const firstUser = ref<ProductState['user'] | null>(null)
-  /** What the page shows: the state it last read with its own changes not landed yet applied on top. */
-  const snapshot = slot.shown
-  // A list update replaces the array. Other parts and the channel's version
-  // can change on their own without making readers traverse the list again.
-  const conversationSummaries = computed(() => snapshot.value?.conversations)
+  // Output updates the conversation list and the channel's resume position.
+  // Neither changes the account, devices or other parts the rest of the page draws.
+  const conversationSummaries = computed(() => slot.shown.value?.conversations)
+  const conversationsKnown = computed(() => conversationSummaries.value !== undefined)
+  type Snapshot = Omit<ProductState, 'conversations' | 'version'>
+  const snapshot = computed<Snapshot | null>((previous) => {
+    const shown = slot.shown.value
+    if (!shown) {
+      return null
+    }
+    const { conversations, version, ...parts } = shown
+    // Only a pending edit can remake a part on every message. Compare such
+    // parts by value, but never walk the catalog or plugin data just read.
+    const keys = Object.keys(parts) as (keyof Snapshot)[]
+    const same = (key: keyof Snapshot) => previous && Object.hasOwn(previous, key) && (
+      previous[key] === parts[key] || (parts[key] !== read.value?.[key] && keepSame(previous[key], parts[key]) === previous[key])
+    )
+    return previous && keys.length === Object.keys(previous).length && keys.every(same) ? previous : parts
+  })
   /**
    * Where the state's read stands: a view of the whole state waits for it,
    * and a view of one part for that part (`partLoad`).
@@ -463,8 +479,9 @@ export const useProduct = defineStore('product', () => {
    * there, from the offline copy or a read; still to come; or not coming,
    * when the backend refused the state's read and the page holds none of it.
    */
-  function partLoad(part: keyof PageState): 'loading' | 'ready' | 'failed' {
-    return snapshot.value?.[part] !== undefined ? 'ready' : load.value === 'failed' ? 'failed' : 'loading'
+  function partLoad(part: Exclude<keyof PageState, 'version'>): 'loading' | 'ready' | 'failed' {
+    const ready = part === 'conversations' ? conversationsKnown.value : snapshot.value?.[part] !== undefined
+    return ready ? 'ready' : load.value === 'failed' ? 'failed' : 'loading'
   }
   /**
    * Whether the page holds the catalog of the entries' models, which comes
@@ -956,7 +973,7 @@ export const useProduct = defineStore('product', () => {
    * rejects when `signal` aborts first.
    */
   function until(check: (state: ProductState) => boolean, signal: AbortSignal): Promise<void> {
-    return holds(() => snapshot.value !== null && check(snapshot.value), signal)
+    return holds(() => slot.shown.value !== null && check(slot.shown.value), signal)
   }
 
   /** Resolves once `condition` holds, as the state it reads changes; rejects when `signal` aborts first. */

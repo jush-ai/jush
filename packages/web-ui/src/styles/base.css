@@ -197,6 +197,7 @@
 @variant phone {
   :root {
     --agent-chrome: 15px;
+    --conversation-dot-scale: 1.35;
     --spacing-hit-xs: 28px;
     --spacing-hit-sm: 36px;
     --spacing-hit: 40px;

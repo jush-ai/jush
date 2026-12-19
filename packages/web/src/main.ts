@@ -305,10 +305,8 @@ router.beforeEach(async (to) => {
 for (const [axis, value] of Object.entries(productAppearance)) {
   document.documentElement.setAttribute(`data-${axis}`, value)
 }
-// Each value is put on the document when it changes, not each time the
-// product's state does: the appearance is made anew for every message of
-// the sync channel, and an attribute written again, even unchanged, tells
-// what watches the document's appearance to draw again.
+// Writing an unchanged attribute would still tell what watches the
+// document's appearance to draw again.
 const stopAppearance = watch(
   [
     () => resources.appearance.tone,

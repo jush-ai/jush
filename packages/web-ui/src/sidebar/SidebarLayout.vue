@@ -339,14 +339,20 @@ useEventListener(frame, 'touchstart', frameTouchStart, { passive: true })
 .frame-drawer {
   --status-dot-iterations: infinite;
   translate: calc(var(--reveal) - 100%) 0;
-  transition: translate 300ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s 300ms, --status-dot-iterations 0s 300ms;
+  transition:
+    translate 300ms cubic-bezier(0.32, 0.72, 0, 1),
+    visibility 0s 300ms,
+    --status-dot-iterations 0s 300ms,
+    --conversation-dot-scale 0s 300ms;
 }
 
-/* Visibility alone leaves every running conversation's dot animating.
-   Stop them with visibility, not while the drawer is still sliding out. */
+/* Visibility alone leaves running dots animating and WebKit merging touch
+   regions for every scaled dot as the transcript changes. Stop both only
+   when the drawer has slid out. */
 @supports (transition-behavior: allow-discrete) {
   .frame-drawer:not([data-shown]) {
     --status-dot-iterations: 0;
+    --conversation-dot-scale: none;
     transition-behavior: allow-discrete;
   }
 }

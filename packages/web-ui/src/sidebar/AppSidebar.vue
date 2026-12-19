@@ -652,9 +652,9 @@ function onListFocusout(event: FocusEvent): void {
   list.keyboardNav.value = false
 }
 
-function onListPointerDown() {
+function onListPointerDown(event: PointerEvent) {
   list.keyboardNav.value = false
-  drag.pointerDown()
+  drag.pointerDown(event, renamingId.value)
 }
 
 // A key closes an open menu first: its targets are the selection the key is about to change.
@@ -1033,7 +1033,6 @@ function selectProjectConversations(project: SidebarProject): void {
             ]"
             :data-sidebar-id="entry.id"
             :data-sidebar-kind="entry.kind"
-            @pointerdown="entry.kind !== 'heading' && entry.kind !== 'more' && renamingId !== entry.id && drag.start($event, entry)"
           >
             <SidebarGroupLabel
               v-if="entry.kind === 'heading'"
