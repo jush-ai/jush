@@ -14,6 +14,6 @@
 
 set -euo pipefail
 
-readonly series=0.2
+readonly series=0.3
 
 echo "$series.$(git rev-list --count "${1:-HEAD}")"
