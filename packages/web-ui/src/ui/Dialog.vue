@@ -117,6 +117,8 @@ const emit = defineEmits<{
 
 const slots = defineSlots<{
   default(): unknown
+  /** Actions that stay beside Close, outside the content's gestures and scrolling. */
+  'before-close'?(): unknown
   /** The buttons, Cancel before the default button. */
   footer?(): unknown
   /** What stands apart at the leading edge: a link, or Delete beside Save. */
@@ -236,7 +238,8 @@ useEscapeClose(() => props.isOpen && !pinned.value && props.overlayStore.isTop(i
           :aria-label="label"
           @keydown="pressDefault"
         >
-          <div v-if="!hideClose" class="dialog-close absolute right-3 top-3 z-10">
+          <div v-if="!hideClose" class="dialog-close absolute right-3 top-3 z-10 flex items-center gap-1">
+            <slot name="before-close" />
             <IconButton
               :icon="X"
               variant="ghost"

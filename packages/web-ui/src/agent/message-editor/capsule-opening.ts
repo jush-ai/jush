@@ -1,28 +1,22 @@
-import { computed, type ComputedRef } from 'vue'
-import { useMessageFiles } from '../../markdown/message-files'
+import { downloadUrl } from '../../files/download'
+import type { ConversationFiles } from '../../markdown/types'
+import type { MessageCapsule } from './capsules'
 
-/**
- * What a click on an attached file's capsule in the conversation does, for a
- * file that is no picture or video, which the page's viewer shows instead: a
- * file on the conversation's device opens through the `file` intent, where a
- * plugin opens it. `path` is where the file is, none for a file the device does
- * not hold; a composer opens nothing.
- */
-export function useCapsuleOpening(editable: () => boolean, path: () => string | null | undefined): {
-  opens: ComputedRef<string | null>
-  open(): void
-} {
-  const files = useMessageFiles()
-  const opens = computed(() => {
-    const at = path()
-    return !editable() && at && files()?.open ? at : null
-  })
-  return {
-    opens,
-    open() {
-      if (opens.value) {
-        files()?.open?.({ path: opens.value, line: null })
-      }
-    },
-  }
+/** A sent file outside the media viewer: a path on this device or the owner's stored copy. */
+export function capsuleOpening(capsule: MessageCapsule, files: ConversationFiles | undefined): (() => void) | null {
+  const { path, device, attachmentId, name, reference } = capsule
+  if (path && !device && files?.open)
+    return () => files.open?.({ path, line: null })
+  if (reference?.type !== 'stored' || !files?.sentFileUrl)
+    return null
+
+  const { sha256, mediaType, size } = reference
+  const url = files.sentFileUrl(sha256, mediaType)
+  if (!url)
+    return null
+  const preview = files.openAttachment
+  // A document without its attachment record still has a name and a blob.
+  return preview && attachmentId && size !== undefined
+    ? () => preview(attachmentId, { name, url, size, sha256, mediaType })
+    : () => downloadUrl(url, name)
 }

@@ -3,7 +3,6 @@ import { GALLERY_MARKS, shownAmong } from '../fixtures/device-marks'
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import SidebarLayout from '@jush-ai/web-ui/sidebar/SidebarLayout.vue'
-import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
 import AppSidebar from '@jush-ai/web-ui/sidebar/AppSidebar.vue'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import SettingsDialog from '@jush-ai/web-ui/settings/SettingsDialog.vue'
@@ -28,7 +27,7 @@ import { projectWorkflows } from '../fixtures/workflows'
 import { galleryBrowser } from '../fixtures/live-browser'
 import { galleryPasskeyOffer } from '../fixtures/passkey-offer'
 import { galleryPasswordChoice } from '../fixtures/password-choice'
-import { galleryConversationFiles } from '../fixtures/message-files'
+import { provideFrameFiles } from '../fixtures/message-files'
 import { galleryPageHost, openExaSignIn, skillsPlugin, webPlugin } from '../fixtures/plugins'
 import { createSettingsState } from '../fixtures/settings'
 import { gallerySchedules, switched } from '../fixtures/schedules'
@@ -107,16 +106,7 @@ const longModel = scene === 'long-model'
 const commandOf = useCallTerminals(() => session.terminals)
 provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId))
 
-/** A file a message names opens in its window, full screen, as the product opens it. */
-const files = galleryConversationFiles(project.source, (target) => {
-  work.openIn(fileIntent(target))
-}, ({ commit, root }) => {
-  work.openIn({ intent: 'commit', payload: { commit, ...(root === undefined ? {} : { root }) } })
-}, (target) => {
-  work.openIn(fileIntent(target, true))
-}, (id, { name, size, url }) => {
-  work.openIn({ intent: 'attachment', payload: { id, name, size, url } })
-})
+const { files, uploads } = provideFrameFiles(project.source, work.openIn)
 
 const devices: DeviceOption[] = shownAmong([
   { id: 'mac', name: 'MacBook Pro', state: 'online', path: 'thisComputer', mark: GALLERY_MARKS.mac },
@@ -352,6 +342,7 @@ onMounted(async () => {
             :compacting="session.phase === 'compacting'"
             :usage="session.contextUsage ?? undefined"
             :flow="flow"
+            :file-host="uploads"
             v-bind="longModel ? {
               providers: longNameProviders,
               models: longNameModels,

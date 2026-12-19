@@ -410,7 +410,7 @@ const conversationFiles = computed<MessageFiles | undefined>(() => {
   const files = shownFiles()
   if (!props.elsewhere || !files)
     return files
-  return { cwd: files.cwd, attachment: files.attachment, openAttachment: files.openAttachment, credentials: files.credentials }
+  return { cwd: files.cwd, attachment: files.attachment, sentFileUrl: files.sentFileUrl, openAttachment: files.openAttachment, credentials: files.credentials }
 })
 provideMessageFiles(() => conversationFiles.value)
 const mediaAddress = useMediaAddress()

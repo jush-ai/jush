@@ -1,5 +1,7 @@
 import { MODEL_MEDIA_MAX_BYTES, type UserContentBlock } from '@jush-ai/protocol'
 import { delay } from '@jush-ai/utils'
+import { onBeforeUnmount } from 'vue'
+import { provideBlobUrl } from '@jush-ai/web-ui/agent/media-source'
 import type { MessageEditContent } from '@jush-ai/web-ui/agent/message-editing'
 import { clampUnit, encodeRemoteReference, type ClaimFile, type UploadedFile, type UploadFile } from '@jush-ai/web-ui/agent/message-input/attachments'
 import { galleryBlobUrl, galleryHoldsBlob } from './blobs'
@@ -22,13 +24,21 @@ export async function sweepUpload(signal: AbortSignal, report: (progress: number
   }
 }
 
+/** Sent files outlive the composer when a session switches to the frame's windows. */
+export function provideGalleryUploads(nextAttachment: number) {
+  const uploads = galleryUploads(nextAttachment)
+  provideBlobUrl((ref, mediaType) => uploads.sentFileUrl(ref, mediaType) ?? galleryBlobUrl(ref, mediaType))
+  onBeforeUnmount(uploads.release)
+  return uploads
+}
+
 /**
  * The gallery's stand-in for the backend's uploads: a file sweeps its
  * progress as a slow network would, and the answer says what the backend
  * would, a text file's opening among it. The files stay in the page under
  * their blob names, so a message that received one can show its picture.
  */
-export function galleryUploads() {
+export function galleryUploads(nextAttachment = 1) {
   const blobs = new Map<string, { file: File; url: string }>()
 
   const upload: UploadFile = async (file, options) => {
@@ -57,16 +67,22 @@ export function galleryUploads() {
     return { id: crypto.randomUUID(), mediaType: file.mediaType, sha256: file.sha256 }
   }
 
+  /** Only a file the specimen actually holds can be opened or saved. */
+  function sentFileUrl(sha256: string, mediaType: string): string | undefined {
+    return blobs.get(sha256)?.url ?? (galleryHoldsBlob(sha256) ? galleryBlobUrl(sha256, mediaType) : undefined)
+  }
+
   /** Where a blob's picture loads from: one uploaded in this page, or a fixture's. */
   function picture(sha256: string, mediaType: string): string | undefined {
     if (!mediaType.startsWith('image/')) {
       return undefined
     }
-    return blobs.get(sha256)?.url ?? galleryBlobUrl(sha256, mediaType)
+    return sentFileUrl(sha256, mediaType)
   }
 
-  /** The number the next file received takes, as the conversation's next attachment. */
-  let nextAttachment = 1
+  function attachmentId(): string {
+    return `a${nextAttachment++}`
+  }
 
   /**
    * An edit's content as the transcript would record it once the backend
@@ -86,7 +102,7 @@ export function galleryUploads() {
       const record: UserContentBlock = {
         type: 'attachment',
         name: part.fileName,
-        id: `a${nextAttachment++}`,
+        id: attachmentId(),
         mediaType: part.mediaType,
         sizeBytes,
         sha256: part.sha256,
@@ -106,5 +122,5 @@ export function galleryUploads() {
     blobs.clear()
   }
 
-  return { upload, claim, picture, received, release }
+  return { upload, claim, picture, received, release, sentFileUrl, attachmentId }
 }

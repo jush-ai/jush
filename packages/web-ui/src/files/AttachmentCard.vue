@@ -1,14 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Download } from '@lucide/vue'
-import IconButton from '../ui/IconButton.vue'
-import Tooltip from '../ui/Tooltip.vue'
 import TruncatedText from '../ui/TruncatedText.vue'
+import DownloadButton from './DownloadButton.vue'
 import FileIcon from './FileIcon.vue'
-import { downloadUrl } from './download'
 import { fileKindName } from './file-bar'
 import { formatBytes } from './format'
-import { t } from './locales/text'
 
 /**
  * An attachment block's card: the file's icon, its name, its kind and size, and
@@ -40,11 +36,6 @@ function press(event: KeyboardEvent): void {
   event.preventDefault()
   open()
 }
-
-function download(): void {
-  if (props.file)
-    downloadUrl(props.file.url, props.file.name)
-}
 </script>
 
 <template>
@@ -64,9 +55,7 @@ function download(): void {
         <TruncatedText class="text-chrome text-fg" :text="file.name" />
         <div class="truncate text-detail tabular-nums text-fg-muted">{{ facts }}</div>
       </div>
-      <Tooltip :content="t('actions.download')">
-        <IconButton :icon="Download" variant="ghost" :aria-label="t('actions.download')" @click.stop="download" />
-      </Tooltip>
+      <DownloadButton :source="{ src: file.url, name: file.name }" />
     </template>
   </div>
 </template>

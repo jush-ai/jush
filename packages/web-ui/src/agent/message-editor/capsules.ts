@@ -17,6 +17,8 @@ import { splitMessageContent } from '../message-input/message-content'
  */
 export interface MessageCapsule {
   id: string
+  /** The conversation's attachment number, unlike `id`, which is local to the message. */
+  attachmentId?: string
   name: string
   /** A picture's address, or the media block it loads from. */
   image?: string | MediaSource
@@ -185,6 +187,7 @@ export function contentCapsule(id: string, blocks: readonly MessageEditContent[]
       // original does.
       capsule = {
         ...capsule,
+        attachmentId: block.id,
         name: block.name,
         snippet: block.snippet,
         image: capsule.image ?? blobImage(block.mediaType, block.sha256),

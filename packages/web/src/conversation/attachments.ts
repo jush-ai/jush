@@ -2,7 +2,7 @@ import { computed, type ComputedRef } from 'vue'
 import type { AttachmentLookup, MessageAttachment } from '@jush-ai/web-ui/markdown/types'
 import { apiRequest } from '../api/client'
 import { describedAttachment } from '../api/attachments'
-import { blobUrl } from '../api/uploads'
+import { blobUrl } from '../api/blobs'
 import { useConversations } from './store'
 
 /**

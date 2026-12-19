@@ -6,7 +6,6 @@ import {
 import { delay } from '@jush-ai/utils'
 import type { ClaimFile, UploadedFile, UploadFile } from '@jush-ai/web-ui/agent/message-input/attachments'
 import { readImage } from '@jush-ai/web-ui/agent/message-editor/intake'
-import type { BlobUrl } from '@jush-ai/web-ui/agent/media-source'
 import type { KeepPicture } from '@jush-ai/web-ui/agent/comments/pictures'
 import { coded, environmental } from '@jush-ai/web-ui/infra/errors'
 import { PAGE_HEADER, PAGE_ID } from '@jush-ai/web-ui/infra/log'
@@ -18,13 +17,6 @@ import {
   attachmentUploadAnswerSchema,
 } from './generated/web-api'
 import { hashFileSha256 } from './sha256'
-
-/**
- * Where the page loads a blob of the user's own, seen as `mediaType`: a message's
- * upload or a tool's medium.
- */
-export const blobUrl: BlobUrl = (ref, mediaType) =>
-  apiUrl(`/blobs/${encodeURIComponent(ref)}?${new URLSearchParams({ type: mediaType })}`)
 
 /** The media type a file's bytes are sent as. */
 function sentMediaType(file: File): string {

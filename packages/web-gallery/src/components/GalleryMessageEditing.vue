@@ -22,7 +22,8 @@ import {
 import type { Block, MessageComment, UserContentBlock } from '@jush-ai/protocol'
 import type { TitleText } from '@jush-ai/web-ui/ui/ui-text'
 import { demoImageUrl, demoModel } from '../fixtures/blocks'
-import { galleryUploads } from '../fixtures/upload-sweep'
+import { sentAttachment } from '../fixtures/attachments'
+import { provideGalleryUploads } from '../fixtures/upload-sweep'
 import { PROJECT_ROOT } from '../fixtures/project'
 
 const props = defineProps<{
@@ -106,7 +107,7 @@ const outcomeLabels: Record<Outcome, TitleText> = {
 const accepted = new Set<string>()
 const completion = shallowRef<Deferred<void> | null>(null)
 /** The stand-in for the backend's uploads, which an edit sends its added files through. */
-const uploads = galleryUploads()
+const uploads = provideGalleryUploads(2)
 
 function userBlock(id: string, content: UserContentBlock[], comments: MessageComment[] = []): Block {
   return {
@@ -152,10 +153,7 @@ function reset(): void {
   write(userBlock(`user-${run}-2`, [
     { type: 'text', text: 'Review the result against ' },
     { type: 'image', source: { type: 'url', url: demoImageUrl } },
-    {
-      type: 'attachment', name: 'before.png', id: 'a1',
-      mediaType: 'image/png', sizeBytes: 48211, sha256: 'e'.repeat(64),
-    },
+    { ...sentAttachment('a1'), name: 'before.png' },
     { type: 'text', text: ', and keep the **padding** as it is.' },
   ], testComments(`reply-${run}-1`)), `reply-${run}-1`)
   write(replyBlock(`reply-${run}-2a`, 'The padding matches; the result is ready.'), `user-${run}-2`)
@@ -284,7 +282,6 @@ function changeComments(change: Parameters<typeof changeEditComments>[1]): void 
 
 onBeforeUnmount(() => {
   completion.value?.reject(new Error('Example closed'))
-  uploads.release()
 })
 </script>
 
@@ -302,6 +299,7 @@ onBeforeUnmount(() => {
     <div class="flex h-[32rem] overflow-hidden rounded-xl border border-line">
       <ChatSession @show-subagent="() => {}"
         :conversation="session" has-provider
+        :files="{ sentFileUrl: uploads.sentFileUrl }"
         :commenting="commenting"
         :edit-version="{ epoch: 'gallery-editing', revision }"
         :message-edit="messageEdit"
@@ -314,7 +312,7 @@ onBeforeUnmount(() => {
           <GalleryComposer
             draft="An unrelated composer draft"
             v-model:message-edit="messageEdit"
-            :upload="uploads.upload"
+            :file-host="uploads"
             @submit-edit="submitMessageEdit(editHost)"
           >
             <!-- The edit's own comments, as the product's composer lists them. -->

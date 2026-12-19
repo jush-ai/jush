@@ -6,6 +6,7 @@ import { shownComment, type ShownComment } from '@jush-ai/web-ui/agent/comments/
 import { provideMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
 import type { ConversationFiles } from '@jush-ai/web-ui/markdown/types'
 import { demoImageUrl, longUserText } from '../fixtures/blocks'
+import { sentAttachment } from '../fixtures/attachments'
 import GallerySection from './GallerySection.vue'
 import GallerySpecimen from './GallerySpecimen.vue'
 import type { SentenceText } from '@jush-ai/web-ui/ui/ui-text'
@@ -109,14 +110,7 @@ const specimens: {
     content: [
       { type: 'text', text: 'The capture ' },
       { type: 'image', source: { type: 'url', url: demoImageUrl } },
-      {
-        type: 'attachment',
-        name: 'login-fail.png',
-        id: 'a1',
-        mediaType: 'image/png',
-        sizeBytes: 48211,
-        sha256: 'demo-png',
-      },
+      { ...sentAttachment('a1'), name: 'login-fail.png' },
       { type: 'text', text: ` shows it. ${longUserText}` },
     ],
   },

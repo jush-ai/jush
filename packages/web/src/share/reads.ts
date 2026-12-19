@@ -1,11 +1,10 @@
 import type { ReplyBlockFacts } from '@jush-ai/protocol'
 import { oneRunPerKey } from '@jush-ai/utils'
-import type { BlobUrl } from '@jush-ai/web-ui/agent/media-source'
 import { pageBeside, shownWindow } from '@jush-ai/web-ui/agent/history'
 import type { HistoryReading } from '@jush-ai/web-ui/agent/history-reading'
 import type { SharedItem } from '@jush-ai/web-ui/share/shared-items'
 import { addWindow, type HeldTranscript } from '@jush-ai/web-ui/transport/protocol'
-import { ApiError, apiRequest, apiUrl, readResponse } from '../api/client'
+import { ApiError, apiRequest, readResponse } from '../api/client'
 import { createReading } from '../conversation/reading'
 import {
   sharedConversationSchema,
@@ -20,11 +19,6 @@ import {
  */
 export function sharePath(token: string): string {
   return `/shares/${encodeURIComponent(token)}`
-}
-
-/** Where the blobs a share shows load from. */
-export function shareBlobUrl(token: string): BlobUrl {
-  return (ref, mediaType) => apiUrl(`${sharePath(token)}/blobs/${encodeURIComponent(ref)}?${new URLSearchParams({ type: mediaType })}`)
 }
 
 /** The page holds nothing of a share before its first page. */

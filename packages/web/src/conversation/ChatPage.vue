@@ -37,6 +37,7 @@ import type { NotificationsCardView } from '@jush-ai/web-ui/requests/Notificatio
 import { useSideQuestions } from './side-questions'
 import { conversationFiles } from './files'
 import type { EditSelectionHandler } from '@jush-ai/web-ui/agent/edit-selection'
+import { blobUrl } from '../api/blobs'
 import { attachmentOrigin, useMessageAttachments } from './attachments'
 import { useReplyBlockFacts } from './reply-blocks'
 import type { ConversationFiles } from '@jush-ai/web-ui/markdown/types'
@@ -330,6 +331,7 @@ const files = computed<ConversationFiles | undefined>(() => {
       device: executionFor(current).deviceId ?? null,
       online: primaryDevice.value?.state === 'online',
     }),
+    sentFileUrl: blobUrl,
     openAttachment: work.canOpen('attachment')
       ? (id, { name, size, url }) => work.openIn(current.id, { intent: 'attachment', payload: { id, name, size, url } })
       : undefined,

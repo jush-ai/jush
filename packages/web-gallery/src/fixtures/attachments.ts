@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import type { ReplyPicture } from '@jush-ai/protocol'
+import type { ReplyPicture, UserContentBlock } from '@jush-ai/protocol'
 import type { AttachmentLookup, AttachmentOrigin } from '@jush-ai/web-ui/markdown/types'
 import { galleryBlobSize, galleryBlobUrl, galleryBlobs } from './blobs'
 import { PROJECT_ROOT } from './project'
@@ -31,6 +31,12 @@ const attachments: Record<string, { name: string; mediaType: string; size: numbe
   a14: { name: 'photo.png', mediaType: 'image/png', size: 15822, blob: galleryBlobs.screenshot, source: { device: GALLERY_DEVICE, path: `${PROJECT_ROOT}/assets/photo.png` } },
   a15: { name: 'page-full.png', mediaType: 'image/png', size: 8035, blob: galleryBlobs.fullPage, source: { device: GALLERY_DEVICE, path: `${PROJECT_ROOT}/assets/page-full.png` } },
   a13: { name: 'app.zip', mediaType: 'application/zip', size: 140, blob: galleryBlobs.archive, source: { device: GALLERY_DEVICE, path: `${PROJECT_ROOT}/dist/app.zip` } },
+}
+
+/** The same file in a sent message, which carries its own record. */
+export function sentAttachment(id: string): Extract<UserContentBlock, { type: 'attachment' }> {
+  const { name, mediaType, size, blob } = attachments[id]!
+  return { type: 'attachment', id, name, mediaType, sizeBytes: size, sha256: blob }
 }
 
 /**

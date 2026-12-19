@@ -6,6 +6,7 @@ import FloatingWindow from '../ui/FloatingWindow.vue'
 import { appOverlayStore } from '../overlay/appOverlay'
 import { startPointerDrag } from '../ui/pointer-drag'
 import { isClick } from './image-zoom'
+import DownloadButton from './DownloadButton.vue'
 import MediumStage from './MediumStage.vue'
 import { formatCount } from '../ui/numbers'
 import { formatZoom } from './image-zoom'
@@ -173,6 +174,9 @@ function onSize(width: number, height: number): void {
     close-over-content
     @close="viewer.close()"
   >
+    <template #before-close>
+      <DownloadButton v-if="medium" :source="medium" over-content />
+    </template>
     <div class="flex h-full min-h-0 flex-col" @pointerdown="onScreenPress">
       <div class="min-h-0 flex-1">
         <ReuseMedium :flush="false" :full-screen="true" />
@@ -194,7 +198,12 @@ function onSize(width: number, height: number): void {
     @keydown="onKeydown"
   >
     <template #title>{{ medium?.name }}</template>
-    <template v-if="details(true)" #trailing>{{ details(true) }}</template>
+    <template #trailing>
+      <div class="flex items-center gap-1">
+        {{ details(true) }}
+        <DownloadButton v-if="medium" :source="medium" size="sm" />
+      </div>
+    </template>
     <ReuseMedium flush :full-screen="false" />
   </FloatingWindow>
 </template>

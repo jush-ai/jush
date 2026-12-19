@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, watchEffect } from 'vue'
 import { useResizeObserver } from '@vueuse/core'
-import { ChevronLeft, ChevronRight, Download } from '@lucide/vue'
+import { ChevronLeft, ChevronRight } from '@lucide/vue'
 import IconButton from '../ui/IconButton.vue'
 import RegionStatus from '../ui/RegionStatus.vue'
 import Tooltip from '../ui/Tooltip.vue'
@@ -9,7 +9,7 @@ import TruncatedText from '../ui/TruncatedText.vue'
 import { formatCount } from '../ui/numbers'
 import { usePhone } from '../ui/phone'
 import { useWindowDismiss } from '../windows/window-dismiss'
-import { downloadUrl } from './download'
+import DownloadButton from './DownloadButton.vue'
 import MediumStage from './MediumStage.vue'
 import { arrowStep, samePlace, useMediaViewer, type MediumPlace } from './media-viewer'
 import FileIcon from './FileIcon.vue'
@@ -132,17 +132,6 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault()
   viewer.step(step)
 }
-
-/** Downloads the medium as it shows: a device file's version, or its address. */
-function download(): void {
-  const shown = medium.value
-  if (!shown)
-    return
-  if (shown.file)
-    downloadUrl(shown.file.contents.url(shown.file.path, { download: true }))
-  else
-    downloadUrl(shown.src, shown.name)
-}
 </script>
 
 <template>
@@ -162,9 +151,7 @@ function download(): void {
       </span>
       <span v-if="resolution && kept >= 1" class="ml-2 shrink-0 tabular-nums">{{ resolution }}</span>
       <span v-if="bytes !== null && kept >= 2" class="ml-2 shrink-0 tabular-nums">{{ formatBytes(bytes) }}</span>
-      <Tooltip :content="t('actions.download')">
-        <IconButton :icon="Download" variant="ghost" size="sm" :aria-label="t('actions.download')" @click="download" />
-      </Tooltip>
+      <DownloadButton :source="medium" size="sm" />
       <Tooltip :content="t('media.previous')">
         <IconButton :icon="ChevronLeft" variant="ghost" size="sm" :aria-label="t('media.previous')" :disabled="!reach.previous" @click="viewer.step(-1)" />
       </Tooltip>
