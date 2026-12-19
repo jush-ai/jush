@@ -247,6 +247,13 @@ pub trait ProviderRuntime {
     /// it holds.
     fn request_limits(&self, model: &Model) -> RequestLimits;
 
+    /// Which recorded reasoning signatures or entries this runtime actually
+    /// replays on its wire, shared with transcript estimation and compaction
+    /// recovery so both use the runtime's exact replay rule.
+    fn reasoning_replay(&self) -> ReasoningReplay {
+        ReasoningReplay::ProviderScoped
+    }
+
     /// The vendor-hosted searches this runtime declares for `request` after
     /// applying `request.web_search`. Default: none.
     fn effective_searches(&self, _request: &InferenceRequest) -> Searches {
@@ -260,6 +267,27 @@ pub trait ProviderRuntime {
     fn model_wire(&self, _model_id: &str) -> Option<ModelWire> {
         None
     }
+}
+
+/// Which recorded reasoning signatures or entries a [`ProviderRuntime`] replays
+/// on its wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReasoningReplay {
+    /// Replays signed `Thinking` blocks whose signature starts with this tag
+    /// and reasoning `Opaque` blocks whose entries carry this owner (for
+    /// example `"codex:"`, `"openai:"`, `"anthropic:"`, `"google:"`,
+    /// `"grok-build:"`, or `"compatible:<entry_id>:"`).
+    SignatureTag(String),
+    /// Replays reasoning blocks carrying recorded entries owned by this
+    /// provider (for example Claude Code's `"claude-code:"`).
+    EntryOwner(&'static str),
+    /// Never replays recorded reasoning (for example Chat Completions or
+    /// Antigravity).
+    None,
+    /// Runtime does not advertise a wire tag (for example a relay wrapper or an
+    /// unconfigured stub); callers scope reasoning to matching `provider_id`.
+    #[default]
+    ProviderScoped,
 }
 
 /// What made a session's next request known but for its input

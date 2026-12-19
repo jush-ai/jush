@@ -27,8 +27,8 @@ use std::ops::Range;
 
 use jush_agent_store::media::{Held, ModelView, missing_text};
 use jush_provider_common::{
-    AudioLimits, InferenceItem, MediaBytes, Medium, RequestLimits, ResultPart, ToolDefinition,
-    MediaKinds, UserPart,
+    AudioLimits, InferenceItem, MediaBytes, Medium, ReasoningReplay, RequestLimits, ResultPart,
+    ToolDefinition, MediaKinds, UserPart,
 };
 use jush_shared_types::{
     comments_content, is_developer_context, is_shared_prefix_source, sent_whole,
@@ -516,6 +516,13 @@ pub fn replay(request: &RequestView) -> Replay {
         if items.len() > first {
             let entries = if request.audio_altered_block(block.id()) {
                 Vec::new()
+            } else if request.retires_reasoning(block.id()) && matches!(block, Block::Opaque(_)) {
+                block
+                    .entries()
+                    .iter()
+                    .filter(|entry| !is_reasoning_entry(entry))
+                    .cloned()
+                    .collect()
             } else {
                 block.entries().to_vec()
             };
@@ -582,6 +589,16 @@ pub struct RequestView<'a> {
     /// Reactive audio eviction boundary set when a vendor still refuses
     /// combined audio despite local budgeting.
     audio_eviction: Option<AudioEviction>,
+    /// Provider entry receiving this request, when known (used when
+    /// `reasoning_replay` is [`ReasoningReplay::ProviderScoped`]).
+    provider_id: Option<&'a str>,
+    /// Which recorded reasoning signatures or entries the active runtime
+    /// actually replays on its wire.
+    reasoning_replay: ReasoningReplay,
+    /// When set, omits all `Block::Thinking` and reasoning `Block::Opaque`
+    /// entries from replay and estimation (used when a compaction summary retry
+    /// drops signed reasoning after a cache-warm attempt fails).
+    retire_all_reasoning: bool,
     /// When set, replays `Block::ReasoningUpdate` blocks after the given
     /// baseline index for the same `(provider_id, model.id)` as
     /// `InferenceItem::ReasoningUpdate`.
@@ -822,9 +839,33 @@ impl<'a> RequestView<'a> {
             tool_results: limits.tool_results,
             audio: limits.audio,
             audio_eviction: None,
+            provider_id: None,
+            reasoning_replay: ReasoningReplay::ProviderScoped,
+            retire_all_reasoning: false,
             reasoning_updates_from: None,
             audio_plan: OnceCell::new(),
         }
+    }
+
+    /// Scopes provider-specific signature checks to `provider_id` when
+    /// `reasoning_replay` is [`ReasoningReplay::ProviderScoped`].
+    pub fn with_provider(mut self, provider_id: &'a str) -> Self {
+        self.provider_id = Some(provider_id);
+        self
+    }
+
+    /// Sets the runtime's reasoning replay rule so estimation and compaction
+    /// recovery match the wire encoder's exact signature/entry eligibility.
+    pub fn with_reasoning_replay(mut self, replay: ReasoningReplay) -> Self {
+        self.reasoning_replay = replay;
+        self
+    }
+
+    /// Omits all `Block::Thinking` and reasoning `Block::Opaque` entries from
+    /// replay and estimation when `retire` is `true`.
+    pub fn with_retire_all_reasoning(mut self, retire: bool) -> Self {
+        self.retire_all_reasoning = retire;
+        self
     }
 
     /// Replays in-band `Block::ReasoningUpdate` transitions recorded after
@@ -851,11 +892,75 @@ impl<'a> RequestView<'a> {
         (starts.len() >= 2).then(|| *starts.last().expect("at least two kept audio groups"))
     }
 
-    /// Whether `block_id` is in the post-eviction interval where signed
-    /// `Thinking` and encrypted reasoning entries in `Opaque` blocks are
-    /// retired.
+    pub(crate) fn provider_id(&self) -> Option<&str> {
+        self.provider_id
+    }
+
+    pub(crate) fn reasoning_replay(&self) -> &ReasoningReplay {
+        &self.reasoning_replay
+    }
+
+    /// Whether `provider_id` matches this request's provider (or this request
+    /// is not scoped to a specific provider).
+    pub(crate) fn matches_provider(&self, provider_id: &str) -> bool {
+        self.provider_id.is_none_or(|id| id == provider_id)
+    }
+
+    /// Whether signed `Thinking` and encrypted reasoning entries in `Opaque`
+    /// blocks at `block_id` are retired from this request.
     pub(crate) fn retires_reasoning(&self, block_id: &BlockId) -> bool {
-        self.audio_plan().retired_reasoning.contains(block_id)
+        self.retire_all_reasoning || self.audio_plan().retired_reasoning.contains(block_id)
+    }
+
+    /// Whether `blocks` contains any active (non-retired) signed reasoning or
+    /// reasoning `Opaque` block that this request's runtime replays.
+    pub fn has_active_signed_reasoning(&self, blocks: &[Block]) -> bool {
+        blocks.iter().any(|block| {
+            if self.retires_reasoning(block.id()) {
+                return false;
+            }
+            match &self.reasoning_replay {
+                ReasoningReplay::SignatureTag(tag) => match block {
+                    Block::Thinking(thinking) => thinking
+                        .signature
+                        .as_deref()
+                        .is_some_and(|sig| sig.starts_with(tag.as_str())),
+                    Block::Opaque(step) => {
+                        (matches!(step.view, OpaqueView::Reasoning)
+                            || step.entries.iter().any(is_reasoning_entry))
+                            && step
+                                .entries
+                                .iter()
+                                .any(|entry| entry.owner() == tag.as_str())
+                    }
+                    _ => false,
+                },
+                ReasoningReplay::EntryOwner(owner) => match block {
+                    Block::Thinking(thinking) => {
+                        thinking.entries.iter().any(|entry| entry.owner() == *owner)
+                    }
+                    Block::Opaque(step) => {
+                        (matches!(step.view, OpaqueView::Reasoning)
+                            || step.entries.iter().any(is_reasoning_entry))
+                            && step.entries.iter().any(|entry| entry.owner() == *owner)
+                    }
+                    _ => false,
+                },
+                ReasoningReplay::None => false,
+                ReasoningReplay::ProviderScoped => match block {
+                    Block::Thinking(thinking) => {
+                        thinking.signature.is_some()
+                            && self.matches_provider(&thinking.model.provider_id)
+                    }
+                    Block::Opaque(step) => {
+                        self.matches_provider(&step.model.provider_id)
+                            && (matches!(step.view, OpaqueView::Reasoning)
+                                || step.entries.iter().any(is_reasoning_entry))
+                    }
+                    _ => false,
+                },
+            }
+        })
     }
 
     /// Whether an audio eviction invalidated the reported token usage of the

@@ -257,6 +257,32 @@ pub enum ReasoningType {
     Reasoning,
 }
 
+/// Decodes a tagged Responses reasoning signature (`<tag>{...}`) into its
+/// [`ReasoningItem`], returning `None` when `signature` does not start with
+/// `tag` or does not parse as a reasoning item.
+pub fn parse_reasoning_signature(signature: &str, tag: &str) -> Option<ReasoningItem> {
+    let json = signature.strip_prefix(tag)?;
+    serde_json::from_str(json).ok()
+}
+
+/// Extracts the base64 length of `encrypted_content` from a Responses reasoning
+/// signature matching `tag` (or any `<tag>:{...}` signature when `tag` is
+/// `None`).
+pub fn encrypted_reasoning_len(signature: &str, tag: Option<&str>) -> Option<usize> {
+    let json = match tag {
+        Some(tag) => signature.strip_prefix(tag)?,
+        None => {
+            let brace = signature.find('{')?;
+            if brace == 0 || signature.as_bytes()[brace - 1] != b':' {
+                return None;
+            }
+            &signature[brace..]
+        }
+    };
+    let item: ReasoningItem = serde_json::from_str(json).ok()?;
+    item.encrypted_content.map(|content| content.len())
+}
+
 /// One part of a reasoning item's summary or content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningPart {

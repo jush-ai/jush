@@ -97,6 +97,10 @@ impl ProviderRuntime for AgyRuntime {
             ..RequestLimits::default()
         }
     }
+
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        jush_provider_common::ReasoningReplay::None
+    }
 }
 
 /// One run: the process kept for the session when it serves the request,

@@ -4,12 +4,15 @@
 
 use std::borrow::Cow;
 
-use jush_provider_common::{MediaBytes, Medium, ToolDefinition};
+use jush_provider_common::{
+    MediaBytes, Medium, ReasoningReplay, ToolDefinition, wire::responses::encrypted_reasoning_len,
+};
 use jush_shared_types::{
     B64Bytes, BlobRef, Block, BlockId, DocumentSource, KeptMessage, MediaSource, MessageComment,
-    ModelMediaKind, OpaqueView, ResponseBlock, ToolCallBlock, ToolCallStatus, ToolMediaSource,
-    ToolResultContentBlock, UserContentBlock, audio::{CodecClass, codec_class}, comments_content,
-    sent_whole,
+    ModelMediaKind, OpaqueView, ResponseBlock, ThinkingBlock, ToolCallBlock, ToolCallStatus,
+    ToolMediaSource, ToolResultContentBlock, UserContentBlock,
+    audio::{CodecClass, codec_class},
+    comments_content, sent_whole,
 };
 
 use super::{
@@ -39,6 +42,10 @@ const AUDIO_LOSSLESS_BYTES_PER_TOKEN: u64 = 2_500;
 const AUDIO_UNCOMPRESSED_BYTES_PER_TOKEN: u64 = 4_000;
 /// Bytes per token of a document.
 const DOCUMENT_BYTES_PER_TOKEN: u64 = 4;
+/// Encryption envelope overhead stripped from decoded Responses API
+/// `encrypted_content` bytes before converting to tokens, matching OpenAI
+/// Codex CLI's `estimate_reasoning_length`.
+const ENCRYPTED_REASONING_OVERHEAD_BYTES: usize = 650;
 
 pub use jush_shared_types::text_tokens;
 
@@ -102,10 +109,105 @@ fn is_cjk(character: char) -> bool {
     )
 }
 
+/// Estimated token weight of a signed `Block::Thinking` signature carrying
+/// Responses API `encrypted_content`, using OpenAI Codex CLI's byte-to-token
+/// approximation. Returns `0` for signatures without an `encrypted_content`
+/// payload (such as Anthropic and Google cryptographic signatures).
+pub fn encrypted_reasoning_tokens(signature: &str) -> u64 {
+    encrypted_reasoning_tokens_for_tag(signature, None)
+}
+
+/// Same as [`encrypted_reasoning_tokens`], restricted to signatures starting
+/// with `tag` when `Some`.
+pub fn encrypted_reasoning_tokens_for_tag(signature: &str, tag: Option<&str>) -> u64 {
+    let Some(encoded_len) = encrypted_reasoning_len(signature, tag) else {
+        return 0;
+    };
+    let approx_bytes = encoded_len
+        .saturating_mul(3)
+        .checked_div(4)
+        .unwrap_or(0)
+        .saturating_sub(ENCRYPTED_REASONING_OVERHEAD_BYTES);
+    u64::try_from(approx_bytes).unwrap_or(u64::MAX).div_ceil(4)
+}
+
+/// Estimated tokens of active (non-retired) encrypted reasoning in `blocks`
+/// that `request` replays to its provider.
+pub fn encrypted_reasoning_tokens_in(blocks: &[Block], request: &RequestView) -> u64 {
+    let provider_id = request.provider_id();
+    let replay = request.reasoning_replay();
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Thinking(thinking) if !request.retires_reasoning(&thinking.id) => {
+                thinking_encrypted_tokens(thinking, provider_id, replay)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Estimated tokens of encrypted reasoning in `blocks` matching `replay` (and
+/// `provider_id` for [`ReasoningReplay::ProviderScoped`]), without consulting
+/// a `RequestView`'s audio-eviction retirement set.
+pub fn encrypted_reasoning_tokens_for_replay(
+    blocks: &[Block],
+    provider_id: Option<&str>,
+    replay: &ReasoningReplay,
+) -> u64 {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Thinking(thinking) => thinking_encrypted_tokens(thinking, provider_id, replay),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn thinking_encrypted_tokens(
+    thinking: &ThinkingBlock,
+    provider_id: Option<&str>,
+    replay: &ReasoningReplay,
+) -> u64 {
+    let Some(sig) = thinking.signature.as_deref() else {
+        return 0;
+    };
+    match replay {
+        ReasoningReplay::SignatureTag(tag) => {
+            encrypted_reasoning_tokens_for_tag(sig, Some(tag.as_str()))
+        }
+        ReasoningReplay::EntryOwner(_) | ReasoningReplay::None => 0,
+        ReasoningReplay::ProviderScoped => {
+            if provider_id.is_none_or(|id| id == thinking.model.provider_id) {
+                encrypted_reasoning_tokens(sig)
+            } else {
+                0
+            }
+        }
+    }
+}
+
 /// A block's estimate in `request`: the estimate of its text plus the
 /// weight of its media, each as the request carries it: with its bytes,
 /// weighed by them, or as the text that names it, which counts as text.
 pub fn block_tokens(block: &Block, request: &RequestView) -> u64 {
+    if let Block::Thinking(thinking) = block {
+        if request.retires_reasoning(&thinking.id) {
+            return 0;
+        }
+        return match &thinking.signature {
+            Some(_) => {
+                let plain = text_tokens(&thinking.text);
+                let encrypted = thinking_encrypted_tokens(
+                    thinking,
+                    request.provider_id(),
+                    request.reasoning_replay(),
+                );
+                plain.max(encrypted)
+            }
+            None => text_tokens(&bound_text(&thinking.text)),
+        };
+    }
     let (text, media) = block_estimate(block, request);
     text_tokens(&text) + media
 }
@@ -175,14 +277,16 @@ pub fn context_tokens(request: &RequestView, system_prompt: &str) -> u64 {
     let anchor = context_anchor(blocks);
     if anchor.anchored {
         let anchor_idx = anchor.from.saturating_sub(1);
+        let start = replay_start(blocks);
         if request.audio_evicted_across(anchor_idx) {
-            let start = replay_start(blocks);
             return prompt_tokens(system_prompt, request.tools())
                 + blocks_tokens(&blocks[start..], request);
         }
-        return anchor.tokens
+        let anchored_total = anchor.tokens
             + unanswered_tool_outputs_tokens(blocks, anchor_idx, request)
             + blocks_tokens(&blocks[anchor.from..], request);
+        let active_encrypted = encrypted_reasoning_tokens_in(&blocks[start..], request);
+        return anchored_total.max(active_encrypted);
     }
     anchor_tokens(&anchor, system_prompt, request.tools())
         + blocks_tokens(&blocks[anchor.from..], request)
@@ -350,16 +454,7 @@ fn block_estimate(block: &Block, request: &RequestView) -> (String, u64) {
             serde_json::to_string(&receipt.message).expect("an agent message serializes to JSON")
         }
         Block::Resume(resume) => resume_text(resume),
-        Block::Thinking(thinking) => {
-            if request.retires_reasoning(&thinking.id) {
-                String::new()
-            } else {
-                match &thinking.signature {
-                    Some(_) => thinking.text.clone(),
-                    None => bound_text(&thinking.text).into_owned(),
-                }
-            }
-        }
+        Block::Thinking(_) => unreachable!("block_tokens handles Block::Thinking directly"),
         Block::Opaque(step) => {
             if request.retires_reasoning(&step.id) {
                 if matches!(step.view, OpaqueView::Reasoning) {

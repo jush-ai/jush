@@ -581,8 +581,7 @@ fn push_tool_result<'a>(
 /// provider's vendor signed it: a signature without the tag, or one that is
 /// not a reasoning item, belongs to another provider's transcript.
 fn own_reasoning(signature: &str, tag: &str) -> Option<ReasoningItem> {
-    let json = signature.strip_prefix(tag)?;
-    serde_json::from_str(json).ok()
+    crate::wire::responses::parse_reasoning_signature(signature, tag)
 }
 
 fn responses_audio_part(bytes: &MediaBytes) -> InputPart<'static> {

@@ -22,8 +22,8 @@ use jush_agent_store::{
     testing::{MemoryBlobs, png},
 };
 use jush_agent_transcript::{
-    COMPACTION_NOTE, RequestView,
-    estimate::{block_tokens, context_tokens},
+    COMPACTION_NOTE, RequestView, compaction_window,
+    estimate::{block_tokens, context_tokens, encrypted_reasoning_tokens},
     replay,
     testing::RESUME_TEXT,
 };
@@ -5166,4 +5166,879 @@ fn audio_eviction_preserves_search_opaque_blocks_and_undeclared_tool_audio_weigh
         declared_tokens >= 1_200,
         "declared 60 s tool audio must weigh >= 1,200 tokens, got {declared_tokens}"
     );
+}
+
+fn responses_sig(tag: &str, encoded_len: usize) -> String {
+    let payload = "A".repeat(encoded_len);
+    format!(r#"{tag}{{"type":"reasoning","encrypted_content":"{payload}"}}"#)
+}
+
+// Pure in-memory transcript estimation checks: sub-millisecond.
+#[test]
+fn encrypted_reasoning_tokens_weighs_responses_payloads_and_ignores_other_providers() {
+    // 3,800 base64 chars -> 2,850 decoded bytes -> 2,200 net bytes -> 550 tokens.
+    let codex_sig = responses_sig("codex:", 3_800);
+    assert_eq!(encrypted_reasoning_tokens(&codex_sig), 550);
+    // Multi-colon provider tags (`compatible:<entry_id>:`) are parsed too.
+    let compat_sig = responses_sig("compatible:custom-entry:", 3_800);
+    assert_eq!(encrypted_reasoning_tokens(&compat_sig), 550);
+    // Payloads smaller than the 650-byte envelope overhead weigh zero.
+    assert_eq!(encrypted_reasoning_tokens(&responses_sig("codex:", 800)), 0);
+    // Non-Responses cryptographic signatures have no encrypted_content weight.
+    assert_eq!(
+        encrypted_reasoning_tokens(&format!("anthropic:{}", "E".repeat(4_000))),
+        0
+    );
+    assert_eq!(
+        encrypted_reasoning_tokens(&format!("google:{}", "C".repeat(4_000))),
+        0
+    );
+
+    let codex_model = model_of("codex", "gpt-test");
+    let anthropic_model = model_of("anthropic", "claude-test");
+    let thinking = |id: &str, text: &str, sig: &str| {
+        Block::Thinking(jush_shared_types::ThinkingBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: codex_model.clone(),
+            text: text.to_owned(),
+            signature: Some(sig.to_owned()),
+            ended_at: None,
+            run: None,
+            text_length: None,
+            entries: Vec::new(),
+        })
+    };
+    let user = |id: &str, msg: &str| {
+        Block::User(jush_shared_types::UserBlock {
+            id: BlockId::try_from(id).unwrap(),
+            turn_id: turn("t1"),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: codex_model.clone(),
+            content: vec![jush_shared_types::UserContentBlock::Text {
+                text: msg.to_owned(),
+            }],
+            preamble: None,
+            schedule: None,
+            comments: Vec::new(),
+            entries: Vec::new(),
+        })
+    };
+    let response = |id: &str, input: u64, output: u64| {
+        Block::Response(jush_shared_types::ResponseBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: codex_model.clone(),
+            usage: Some(TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            }),
+            sent_at: None,
+            first_sent_at: None,
+            first_output_at: None,
+        })
+    };
+
+    let held = jush_agent_store::media::HeldMedia::default();
+    let empty_thought = thinking("th-1", "", &codex_sig);
+    let view = ModelView::of(0, std::slice::from_ref(&empty_thought), &held).unwrap();
+    let same_provider =
+        RequestView::new(&view, &codex_model.model, taking(None, None), &[]).with_provider("codex");
+    assert_eq!(block_tokens(&empty_thought, &same_provider), 550);
+
+    let other_provider = RequestView::new(&view, &anthropic_model.model, taking(None, None), &[])
+        .with_provider("anthropic");
+    assert_eq!(block_tokens(&empty_thought, &other_provider), 0);
+
+    let retired = same_provider.with_retire_all_reasoning(true);
+    assert_eq!(block_tokens(&empty_thought, &retired), 0);
+
+    // Anchored context estimate: healthy encrypted reasoning (550) below
+    // reported usage (1,000) does not double-count; a burst (3 x 550 = 1,650)
+    // exceeds usage (1,000) and surfaces through max(anchored, encrypted).
+    let healthy_blocks = vec![
+        user("u-1", "hi"),
+        thinking("th-h1", "", &codex_sig),
+        response("r-1", 900, 100),
+    ];
+    let healthy_view = ModelView::of(0, &healthy_blocks, &held).unwrap();
+    let healthy_req = RequestView::new(&healthy_view, &codex_model.model, taking(None, None), &[])
+        .with_provider("codex");
+    assert_eq!(context_tokens(&healthy_req, "sys"), 1_000);
+
+    let burst_blocks = vec![
+        user("u-1", "hi"),
+        thinking("th-b1", "", &codex_sig),
+        thinking("th-b2", "", &codex_sig),
+        thinking("th-b3", "", &codex_sig),
+        response("r-1", 900, 100),
+    ];
+    let burst_view = ModelView::of(0, &burst_blocks, &held).unwrap();
+    let burst_req = RequestView::new(&burst_view, &codex_model.model, taking(None, None), &[])
+        .with_provider("codex");
+    assert_eq!(context_tokens(&burst_req, "sys"), 1_650);
+
+    // Switching to another provider ignores foreign encrypted reasoning.
+    let switched_req =
+        RequestView::new(&burst_view, &anthropic_model.model, taking(None, None), &[])
+            .with_provider("anthropic");
+    assert_eq!(context_tokens(&switched_req, "sys"), 1_000);
+}
+
+// Pure in-memory compaction_window checks: sub-millisecond.
+#[test]
+fn compaction_window_bounds_kept_tail_past_oversized_responses() {
+    let model = small_model();
+    let sig = responses_sig("codex:", 3_800); // 550 tokens > 500 cap
+    let held = jush_agent_store::media::HeldMedia::default();
+
+    let user = |id: &str, msg: &str| {
+        Block::User(jush_shared_types::UserBlock {
+            id: BlockId::try_from(id).unwrap(),
+            turn_id: turn(id),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: model.clone(),
+            content: vec![jush_shared_types::UserContentBlock::Text {
+                text: msg.to_owned(),
+            }],
+            preamble: None,
+            schedule: None,
+            comments: Vec::new(),
+            entries: Vec::new(),
+        })
+    };
+    let thinking = |id: &str| {
+        Block::Thinking(jush_shared_types::ThinkingBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: model.clone(),
+            text: String::new(),
+            signature: Some(sig.clone()),
+            ended_at: None,
+            run: None,
+            text_length: None,
+            entries: Vec::new(),
+        })
+    };
+    let text_block = |id: &str, msg: &str| {
+        Block::Text(jush_shared_types::TextBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: model.clone(),
+            text: msg.to_owned(),
+            ended_at: None,
+            forkable: true,
+            code_files: None,
+            pictures: None,
+            entries: Vec::new(),
+        })
+    };
+    let resp = |id: &str| {
+        Block::Response(jush_shared_types::ResponseBlock {
+            id: BlockId::try_from(id).unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: model.clone(),
+            usage: Some(TokenUsage {
+                input_tokens: 100,
+                output_tokens: 10,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            }),
+            sent_at: None,
+            first_sent_at: None,
+            first_output_at: None,
+        })
+    };
+
+    // 1. Oversized latest response alone -> cuts after Response (blocks.len()).
+    let blocks = vec![user("u1", "start"), thinking("th1"), text_block("a1", "ok"), resp("r1")];
+    let view = ModelView::of(0, &blocks, &held).unwrap();
+    let req = RequestView::new(&view, &model.model, taking(None, None), &[])
+        .with_provider(&model.provider_id);
+    let win = compaction_window(&req, &model, 150, Some(500));
+    assert_eq!(win.cut, blocks.len());
+
+    // 2. Oversized latest response + unanswered trailing User -> cuts before User.
+    let mut with_user = blocks.clone();
+    with_user.push(user("u2", "next step"));
+    let view = ModelView::of(0, &with_user, &held).unwrap();
+    let req = RequestView::new(&view, &model.model, taking(None, None), &[])
+        .with_provider(&model.provider_id);
+    let win = compaction_window(&req, &model, 150, Some(500));
+    assert_eq!(win.cut, 4);
+
+    // 3. Oversized earlier response followed by a tiny latest response -> cuts
+    //    before the tiny latest response so the oversized response is summarized.
+    let earlier_oversized = vec![
+        user("u1", "start"),
+        thinking("th1"),
+        text_block("a1", "big"),
+        resp("r1"),
+        user("u2", "ping"),
+        text_block("a2", "pong"),
+        resp("r2"),
+    ];
+    let view = ModelView::of(0, &earlier_oversized, &held).unwrap();
+    let req = RequestView::new(&view, &model.model, taking(None, None), &[])
+        .with_provider(&model.provider_id);
+    let win = compaction_window(&req, &model, 150, Some(500));
+    assert_eq!(win.cut, 5, "must not step back over oversized earlier response");
+
+    // 4. Tiny normal response + giant unanswered User (>= cap) -> does not cut
+    //    past the tiny normal response.
+    let huge_next = vec![
+        user("u1", "start"),
+        text_block("a1", "short"),
+        resp("r1"),
+        user("u2", &"x".repeat(3_000)),
+    ];
+    let view = ModelView::of(0, &huge_next, &held).unwrap();
+    let req = RequestView::new(&view, &model.model, taking(None, None), &[])
+        .with_provider(&model.provider_id);
+    let win = compaction_window(&req, &model, 150, Some(500));
+    assert_eq!(win.cut, 1);
+}
+
+// One session and five scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn encrypted_reasoning_burst_triggers_compaction_cuts_response_and_retries_summary_without_reasoning()
+{
+    let sig = responses_sig("codex:", 3_800); // 550 tokens per block
+    let overloaded = || {
+        Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+            message: "An error occurred while processing your request.".into(),
+            code: Some(ErrorCode::Overloaded),
+            diagnostics: None,
+            retry_after: None,
+        })])
+    };
+    let burst_turn = Turn::Events(vec![
+        ProviderEvent::ThinkingStart,
+        ProviderEvent::ThinkingSignature(sig.clone()),
+        ProviderEvent::ThinkingStart,
+        ProviderEvent::ThinkingSignature(sig),
+        event::text("working"),
+        // Reported usage (110) stays well below the 500-token threshold while
+        // encrypted reasoning (1,100) exceeds it.
+        event::response(100, 10),
+    ]);
+    let provider = ScriptedRuntime::new([
+        burst_turn,
+        // Compaction attempt 1 (cache-warm with signed reasoning) exhausts its
+        // transient retries (`max_attempts = 2`) with deterministic overloaded.
+        overloaded(),
+        overloaded(),
+        // Compaction attempt 2 (fresh runtime without signed reasoning) succeeds.
+        answer("clean summary without reasoning"),
+        // Turn 2 proceeds on the compacted history.
+        answer("all clear"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let config = SessionConfig {
+        retry: jush_agent_session::RetryPolicy {
+            max_attempts: 2,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::from_secs(1),
+        },
+        ..SessionConfig::default()
+    };
+    let session = start(&provider, Vec::new(), &store, config).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(small_model()),
+            runtime: None,
+        })
+        .unwrap();
+    session
+        .send(text("start work"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    let usage = session.context_usage().await.unwrap();
+    assert!(
+        usage.tokens >= 1_100,
+        "encrypted reasoning burst must surface in context usage, got {}",
+        usage.tokens
+    );
+
+    session
+        .send(text("continue"), turn("t2"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    assert_eq!(provider.remaining(), 0);
+    // Attempt 1 borrowed the compaction runtime (`for_compaction`), while
+    // attempt 2 created a fresh runtime (`fresh`) without incrementing clones.
+    assert_eq!(provider.compaction_clones(), 1);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    let summary_with_reasoning = &requests[1];
+    let summary_without_reasoning = &requests[3];
+    let turn_two = &requests[4];
+
+    assert!(
+        summary_with_reasoning
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. })),
+        "first summary attempt should stay cache-warm with signed reasoning"
+    );
+    assert!(
+        !summary_without_reasoning
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. })),
+        "retry summary attempt must omit signed reasoning"
+    );
+    assert!(
+        !turn_two
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. })),
+        "oversized Turn 1 response must be compacted away before Turn 2"
+    );
+    assert!(
+        turn_two.items.iter().any(|item| matches!(
+            item,
+            InferenceItem::UserMessage { content }
+                if content.iter().any(|part| matches!(part, UserPart::Text(t) if t.contains("clean summary without reasoning")))
+        )),
+        "Turn 2 must carry the summary boundary"
+    );
+    assert!(
+        turn_two.items.iter().any(|item| matches!(
+            item,
+            InferenceItem::UserMessage { content }
+                if content.iter().any(|part| matches!(part, UserPart::Text(t) if t == "continue"))
+        )),
+        "Turn 2 must preserve the unanswered user input after the boundary"
+    );
+}
+
+// Two sessions and seven scripted requests total: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn in_turn_encrypted_reasoning_burst_compacts_before_tool_round_and_arrived_input() {
+    let sig = responses_sig("codex:", 3_800); // 550 tokens > 500 threshold
+
+    // Part A: tool round with low reported usage (110) but 550 encrypted tokens.
+    let burst_call = Turn::Events(vec![
+        ProviderEvent::ThinkingStart,
+        ProviderEvent::ThinkingSignature(sig.clone()),
+        event::tool_call("c1", "work", json!({})),
+        event::response(100, 10),
+    ]);
+    let provider = ScriptedRuntime::new([
+        burst_call,
+        answer("summary after tool burst"),
+        answer("finished after compaction"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output("ok")) }));
+    let session = small_session(&provider, vec![work], &store).await;
+    session.send(text("run tool"), turn("t1")).unwrap().await.unwrap();
+
+    assert_eq!(provider.remaining(), 0);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(is_copy(&requests[1]), "in-turn compaction must run after tool burst");
+    assert!(
+        !requests[2]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. })),
+        "continuation after in-turn compaction must drop the oversized reasoning"
+    );
+
+    // Part B: answered response (no tool call) with encrypted burst while a
+    // steer arrives mid-stream so the turn continues.
+    let (held, release) = gated_turn(vec![
+        ProviderEvent::ThinkingStart,
+        ProviderEvent::ThinkingSignature(sig),
+        event::text("partial answer"),
+        event::response(100, 10),
+    ]);
+    let provider = ScriptedRuntime::new([
+        held,
+        answer("summary before steer continuation"),
+        answer("answered steer cleanly"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session(&provider, Vec::new(), &store).await;
+    let running = session.send(text("start"), turn("t1")).unwrap();
+    until(|| provider.requests().len() == 1).await;
+    session
+        .steer(text("also check this"), BlockId::try_from("s-1").unwrap())
+        .unwrap();
+    let _ = release.send(());
+    running.await.unwrap();
+
+    assert_eq!(provider.remaining(), 0);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        is_copy(&requests[1]),
+        "continuing turn via arrived input must compact before the next request"
+    );
+    assert!(
+        !requests[2]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. })),
+        "continuation after steer compaction must not replay the oversized reasoning"
+    );
+}
+
+// Two sessions and nine scripted requests total: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn compaction_summary_retire_reasoning_handles_request_too_large_and_context_length_exceeded()
+{
+    let sig = responses_sig("codex:", 3_800);
+    let request_too_large = || {
+        Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+            message: "Request exceeds maximum size".into(),
+            code: Some(ErrorCode::RequestTooLarge),
+            diagnostics: None,
+            retry_after: None,
+        })])
+    };
+    let signed_answer = |reply: &str| {
+        Turn::Events(vec![
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingSignature(sig.clone()),
+            event::text(reply),
+            event::response(100, 10),
+        ])
+    };
+
+    // 1. RequestTooLarge retries once without reasoning; a second
+    //    RequestTooLarge fails immediately without shrinking the window.
+    let provider = ScriptedRuntime::new([
+        signed_answer("one"),
+        signed_answer("two"),
+        request_too_large(),
+        request_too_large(),
+        answer("should never be asked"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session_with(&provider, Vec::new(), &store, only_when_asked()).await;
+    session.send(text("A"), turn("t1")).unwrap().await.unwrap();
+    session.send(text("B"), turn("t2")).unwrap().await.unwrap();
+
+    let failed = session.compact().unwrap().await;
+    assert_eq!(failed.unwrap_err().code.as_deref(), Some("request_too_large"));
+    assert_eq!(summary_sizes(&provider).len(), 2);
+    assert_eq!(provider.remaining(), 1);
+
+    // 2. ContextLengthExceeded retires reasoning first, then falls through to
+    //    window-only / halving while keeping reasoning retired.
+    let provider = ScriptedRuntime::new([
+        signed_answer("one"),
+        signed_answer("two"),
+        signed_answer("three"),
+        too_long(), // attempt 1: whole + reasoning
+        too_long(), // attempt 2: whole, no reasoning
+        answer("half summary without reasoning"), // attempt 3: window/half, no reasoning
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session_with(&provider, Vec::new(), &store, only_when_asked()).await;
+    session.send(text(&"a".repeat(600)), turn("t1")).unwrap().await.unwrap();
+    session.send(text(&"b".repeat(600)), turn("t2")).unwrap().await.unwrap();
+    session.send(text(&"c".repeat(600)), turn("t3")).unwrap().await.unwrap();
+
+    session.compact().unwrap().await.unwrap();
+    assert_eq!(provider.remaining(), 0);
+    let summaries: Vec<_> = provider
+        .requests()
+        .into_iter()
+        .filter(is_copy)
+        .collect();
+    assert_eq!(summaries.len(), 3);
+    assert!(
+        summaries[0]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. }))
+    );
+    assert!(
+        !summaries[1]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. }))
+    );
+    assert!(
+        !summaries[2]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. }))
+    );
+    assert!(summaries[2].items.len() < summaries[1].items.len());
+}
+
+// Reproduces Finding 1: halving during preflight leaves an oversized response
+// after the first boundary; preflight must keep compacting until below
+// threshold so the next turn does not replay the offending reasoning.
+#[tokio::test(flavor = "local")]
+async fn preflight_runs_follow_up_pass_when_halving_leaves_oversized_reasoning() {
+    let sig = responses_sig("codex:", 3_800); // 550 tokens > 500 threshold
+    let provider = ScriptedRuntime::new([
+        answer("first"),
+        Turn::Events(vec![
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingSignature(sig.clone()),
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingSignature(sig),
+            event::text("second"),
+            event::response(100, 10),
+        ]),
+        // Pass 1: attempt 1 (whole + reasoning) -> too_long, attempt 2 (whole,
+        // no reasoning) -> too_long, attempt 3 (window, no reasoning) ->
+        // too_long, attempt 4 (halved window) -> succeeds, leaving the
+        // oversized second response intact after the first boundary.
+        too_long(),
+        too_long(),
+        too_long(),
+        answer("summary of first half"),
+        // Pass 2: summarizes the remaining oversized second response.
+        answer("summary clearing oversized second response"),
+        // Turn 3 proceeds without replaying any encrypted reasoning.
+        answer("turn 3 ok"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session(&provider, Vec::new(), &store).await;
+    session
+        .send(text(&"a".repeat(800)), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap();
+    session
+        .send(text(&"b".repeat(800)), turn("t2"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    session
+        .send(text("continue"), turn("t3"))
+        .unwrap()
+        .await
+        .unwrap();
+
+    assert_eq!(provider.remaining(), 0);
+    let requests = provider.requests();
+    let final_req = requests.last().unwrap();
+    assert!(!is_copy(final_req));
+    assert!(
+        !final_req
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. })),
+        "next normal request after halved preflight must not replay oversized reasoning"
+    );
+}
+
+// Reproduces Finding 2: an interrupted oversized response without a closing
+// Response (`[User, encrypted Thinking, visible Text, Error]`) must be
+// compactable so Resume / Compact can recover instead of deadlocking.
+#[tokio::test(flavor = "local")]
+async fn interrupted_oversized_response_without_response_block_can_compact_and_resume() {
+    let sig = responses_sig("codex:", 3_800); // 550 tokens > 500 threshold
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingSignature(sig.clone()),
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingSignature(sig),
+            event::text("Partial visible progress before crash."),
+            ProviderEvent::Error(ProviderFailure {
+                message: "server_error".into(),
+                code: Some(ErrorCode::Overloaded),
+                diagnostics: None,
+                retry_after: None,
+            }),
+        ]),
+        // Compaction summary during Resume preflight (or manual Compact).
+        answer("summary of interrupted work"),
+        // Resumed turn continues cleanly without replaying the burst.
+        answer("finished cleanly"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let config = SessionConfig {
+        retry: jush_agent_session::RetryPolicy {
+            max_attempts: 1,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::from_secs(1),
+        },
+        ..SessionConfig::default()
+    };
+    let session = start(&provider, Vec::new(), &store, config).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(small_model()),
+            runtime: None,
+        })
+        .unwrap();
+
+    session
+        .send(text("do task"), turn("t1"))
+        .unwrap()
+        .await
+        .unwrap_err();
+
+    session.resume(None).unwrap().await.unwrap();
+
+    assert_eq!(provider.remaining(), 0);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(is_copy(&requests[1]), "preflight compaction must run on resume");
+    assert!(
+        !requests[2]
+            .items
+            .iter()
+            .any(|item| matches!(item, InferenceItem::AssistantThinking { .. })),
+        "resumed request must not replay the interrupted oversized reasoning"
+    );
+}
+
+// Reproduces Finding 4: Overloaded with Retry-After exceeding policy max_delay
+// must remain terminal and must not trigger an immediate fallback summary call.
+#[tokio::test(flavor = "local")]
+async fn compaction_fallback_respects_retry_after_exceeding_max_delay() {
+    let sig = responses_sig("codex:", 3_800);
+    let long_retry_after = Turn::Events(vec![ProviderEvent::Error(ProviderFailure {
+        message: "Service unavailable".into(),
+        code: Some(ErrorCode::Overloaded),
+        diagnostics: None,
+        retry_after: Some(std::time::Duration::from_secs(120)),
+    })]);
+    let provider = ScriptedRuntime::new([
+        Turn::Events(vec![
+            ProviderEvent::ThinkingStart,
+            ProviderEvent::ThinkingSignature(sig),
+            event::text("one"),
+            event::response(100, 10),
+        ]),
+        long_retry_after,
+        answer("must not immediately violate retry-after"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let config = SessionConfig {
+        compaction: only_when_asked(),
+        retry: jush_agent_session::RetryPolicy {
+            max_attempts: 3,
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::from_secs(30),
+        },
+        ..SessionConfig::default()
+    };
+    let session = start(&provider, Vec::new(), &store, config).await;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(small_model()),
+            runtime: None,
+        })
+        .unwrap();
+    session.send(text("A"), turn("t1")).unwrap().await.unwrap();
+
+    let failed = session.compact().unwrap().await;
+    assert_eq!(failed.unwrap_err().code.as_deref(), Some("overloaded"));
+    assert_eq!(
+        summary_sizes(&provider).len(),
+        1,
+        "must not immediately send fallback summary when Retry-After exceeds max_delay"
+    );
+    assert_eq!(provider.remaining(), 1);
+}
+
+// Reproduces Finding 5: recalling the only steer while in-turn compaction runs
+// after an answered response must end the turn without sending an extra request.
+#[tokio::test(flavor = "local")]
+async fn recalling_the_only_steer_during_compaction_ends_turn_without_extra_request() {
+    let sig = responses_sig("codex:", 3_800);
+    let (held_answer, release_answer) = gated_turn(vec![
+        ProviderEvent::ThinkingStart,
+        ProviderEvent::ThinkingSignature(sig),
+        event::text("complete answer"),
+        event::response(100, 10),
+    ]);
+    let (held_summary, release_summary) = gated_turn(vec![
+        event::text("compacted summary"),
+        event::response(0, 0),
+    ]);
+    let provider = ScriptedRuntime::new([
+        held_answer,
+        held_summary,
+        answer("unexpected continuation after steer recall"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = small_session(&provider, Vec::new(), &store).await;
+    let running = session.send(text("start"), turn("t1")).unwrap();
+    until(|| provider.requests().len() == 1).await;
+
+    let steer_id = BlockId::try_from("s-recall").unwrap();
+    session.steer(text("temporary steer"), steer_id.clone()).unwrap();
+    let _ = release_answer.send(());
+
+    // Wait until the compaction summary request is in flight, then recall the steer.
+    until(|| provider.requests().len() == 2).await;
+    assert!(session.cancel_pending_steer(&steer_id));
+    let _ = release_summary.send(());
+
+    running.await.unwrap();
+
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "recalling the only steer during compaction must not trigger a third request"
+    );
+    assert_eq!(provider.remaining(), 1);
+}
+
+// Reproduces Finding 6: retire_all_reasoning must preserve non-reasoning
+// Opaque block entries (such as Claude Code hosted search records).
+#[test]
+fn retire_all_reasoning_preserves_non_reasoning_opaque_entries() {
+    let model = small_model();
+    let held = jush_agent_store::media::HeldMedia::default();
+    let search_entry = Entry::new("claude-code", &json!({
+        "type": "assistant",
+        "message": {"content": [{"type": "server_tool_use", "name": "web_search"}]}
+    }))
+    .unwrap();
+    let reasoning_entry = Entry::new("codex:", &json!({
+        "type": "reasoning",
+        "id": "rs_1"
+    }))
+    .unwrap();
+    let blocks = vec![
+        Block::Opaque(jush_shared_types::OpaqueBlock {
+            id: BlockId::try_from("op-search").unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: model.clone(),
+            call_id: Some("ws_1".into()),
+            status: jush_shared_types::OpaqueStatus::Completed,
+            view: jush_shared_types::OpaqueView::Search {
+                action: jush_shared_types::SearchAction::Web {
+                    queries: vec!["rust".into()],
+                },
+                sources: Vec::new(),
+            },
+            ended_at: None,
+            run: None,
+            entries: vec![search_entry.clone()],
+        }),
+        Block::Opaque(jush_shared_types::OpaqueBlock {
+            id: BlockId::try_from("op-mixed").unwrap(),
+            created_at: Timestamp::UNIX_EPOCH,
+            request: None,
+            model: model.clone(),
+            call_id: None,
+            status: jush_shared_types::OpaqueStatus::Completed,
+            view: jush_shared_types::OpaqueView::Other {
+                vendor: "stub".into(),
+                name: "mixed".into(),
+            },
+            ended_at: None,
+            run: None,
+            entries: vec![reasoning_entry, search_entry.clone()],
+        }),
+    ];
+    let view = ModelView::of(0, &blocks, &held).unwrap();
+    let request = RequestView::new(&view, &model.model, taking(None, None), &[])
+        .with_retire_all_reasoning(true);
+    let replayed = replay(&request);
+    assert_eq!(replayed.blocks.len(), 2);
+    assert_eq!(
+        replayed.blocks[0].entries,
+        vec![search_entry.clone()],
+        "hosted search entries must survive retire_all_reasoning"
+    );
+    assert_eq!(
+        replayed.blocks[1].entries,
+        vec![search_entry],
+        "mixed opaque block must retain its non-reasoning entries"
+    );
+}
+
+// Pure in-memory ReasoningReplay checks across entries sharing a vendor tag: sub-millisecond.
+#[test]
+fn reasoning_replay_matches_shared_vendor_tag_across_entries_and_excludes_non_replaying_wires() {
+    let personal_model = model_of("openai-personal", "gpt-test");
+    let work_model = model_of("openai-work", "gpt-test");
+    let sig = responses_sig("openai:", 3_800); // 550 tokens
+    let held = jush_agent_store::media::HeldMedia::default();
+    let thought = Block::Thinking(jush_shared_types::ThinkingBlock {
+        id: BlockId::try_from("th-openai").unwrap(),
+        created_at: Timestamp::UNIX_EPOCH,
+        request: None,
+        model: personal_model.clone(),
+        text: String::new(),
+        signature: Some(sig),
+        ended_at: None,
+        run: None,
+        text_length: None,
+        entries: Vec::new(),
+    });
+    let view = ModelView::of(0, std::slice::from_ref(&thought), &held).unwrap();
+
+    // Another OpenAI API key entry (`openai-work`) shares the `"openai:"`
+    // signature tag, so both estimation and recovery see the replayed reasoning.
+    let work_responses = RequestView::new(&view, &work_model.model, taking(None, None), &[])
+        .with_provider("openai-work")
+        .with_reasoning_replay(jush_provider_common::ReasoningReplay::SignatureTag(
+            "openai:".to_owned(),
+        ));
+    assert_eq!(block_tokens(&thought, &work_responses), 550);
+    assert!(work_responses.has_active_signed_reasoning(std::slice::from_ref(&thought)));
+
+    // Codex (`"codex:"`) does not replay `"openai:"` signatures.
+    let codex = RequestView::new(&view, &work_model.model, taking(None, None), &[])
+        .with_provider("codex")
+        .with_reasoning_replay(jush_provider_common::ReasoningReplay::SignatureTag(
+            "codex:".to_owned(),
+        ));
+    assert_eq!(block_tokens(&thought, &codex), 0);
+    assert!(!codex.has_active_signed_reasoning(std::slice::from_ref(&thought)));
+
+    // Chat Completions (`ReasoningReplay::None`) replays no reasoning even on
+    // the same provider entry.
+    let chat_wire = RequestView::new(&view, &personal_model.model, taking(None, None), &[])
+        .with_provider("openai-personal")
+        .with_reasoning_replay(jush_provider_common::ReasoningReplay::None);
+    assert_eq!(block_tokens(&thought, &chat_wire), 0);
+    assert!(!chat_wire.has_active_signed_reasoning(std::slice::from_ref(&thought)));
+
+    // Claude Code (`EntryOwner("claude-code:")`) tracks its own recorded entries.
+    let cc_entry = Entry::new("claude-code:", &json!({"type": "assistant"})).unwrap();
+    let cc_thought = Block::Thinking(jush_shared_types::ThinkingBlock {
+        id: BlockId::try_from("th-cc").unwrap(),
+        created_at: Timestamp::UNIX_EPOCH,
+        request: None,
+        model: model_of("claude-code", "claude-test"),
+        text: "thinking".into(),
+        signature: Some("raw-sig".into()),
+        ended_at: None,
+        run: None,
+        text_length: None,
+        entries: vec![cc_entry],
+    });
+    let cc_view = ModelView::of(0, std::slice::from_ref(&cc_thought), &held).unwrap();
+    let cc_req = RequestView::new(&cc_view, &work_model.model, taking(None, None), &[])
+        .with_provider("claude-code")
+        .with_reasoning_replay(jush_provider_common::ReasoningReplay::EntryOwner(
+            "claude-code:",
+        ));
+    assert!(cc_req.has_active_signed_reasoning(std::slice::from_ref(&cc_thought)));
+    assert!(!cc_req.has_active_signed_reasoning(std::slice::from_ref(&thought)));
 }

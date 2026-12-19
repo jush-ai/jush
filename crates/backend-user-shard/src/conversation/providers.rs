@@ -1267,6 +1267,13 @@ impl ProviderRuntime for ConversationRuntime {
         }
     }
 
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        match &self.current {
+            Some(current) => current.runtime.reasoning_replay(),
+            None => jush_provider_common::ReasoningReplay::ProviderScoped,
+        }
+    }
+
     fn effective_searches(&self, request: &InferenceRequest) -> jush_provider_common::Searches {
         match &self.current {
             Some(current) => current.runtime.effective_searches(request),

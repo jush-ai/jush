@@ -220,4 +220,8 @@ impl ProviderRuntime for GoogleRuntime {
             tool_result_bytes: None,
         }
     }
+
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        jush_provider_common::ReasoningReplay::SignatureTag(SIGNATURE_TAG.to_owned())
+    }
 }

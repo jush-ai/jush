@@ -358,6 +358,10 @@ impl ProviderRuntime for CodexRuntime {
         }
     }
 
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        jush_provider_common::ReasoningReplay::SignatureTag(SIGNATURE_TAG.to_owned())
+    }
+
     fn effective_searches(&self, request: &InferenceRequest) -> Searches {
         self.shared.searches.with_web(request.web_search)
     }

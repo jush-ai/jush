@@ -167,4 +167,8 @@ impl ProviderRuntime for AnthropicRuntime {
             ..RequestLimits::anthropic_messages(model)
         }
     }
+
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        jush_provider_common::ReasoningReplay::SignatureTag(request::SIGNATURE_TAG.to_owned())
+    }
 }

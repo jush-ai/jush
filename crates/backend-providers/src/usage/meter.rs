@@ -476,6 +476,10 @@ impl ProviderRuntime for MeteredRuntime {
         self.inner.request_limits(model)
     }
 
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        self.inner.reasoning_replay()
+    }
+
     fn effective_searches(&self, request: &InferenceRequest) -> Searches {
         self.inner.effective_searches(request)
     }

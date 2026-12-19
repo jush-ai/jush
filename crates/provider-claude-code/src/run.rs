@@ -196,6 +196,10 @@ impl ProviderRuntime for ClaudeCodeRuntime {
             ..RequestLimits::anthropic_messages(model)
         }
     }
+
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        jush_provider_common::ReasoningReplay::EntryOwner(crate::RECORD_OWNER)
+    }
 }
 
 /// One run: the process kept for the session when it can go on with the

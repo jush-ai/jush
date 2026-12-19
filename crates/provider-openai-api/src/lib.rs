@@ -276,4 +276,13 @@ impl ProviderRuntime for OpenAiRuntime {
             ..RequestLimits::OPENAI
         }
     }
+
+    fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
+        match self.shared.wire {
+            WireApi::Responses => jush_provider_common::ReasoningReplay::SignatureTag(
+                self.shared.signature_tag.to_string(),
+            ),
+            WireApi::ChatCompletions => jush_provider_common::ReasoningReplay::None,
+        }
+    }
 }

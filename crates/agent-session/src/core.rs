@@ -13,6 +13,7 @@ use std::{
     num::NonZeroU32,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use jush_agent_store::{
@@ -24,14 +25,15 @@ use jush_agent_transcript::{
     RequestView, TextBudget, TranscriptLog,
     estimate::{
         OutputEstimate, anchor_tokens, anchor_unanswered_tools_start, blocks_tokens,
-        context_anchor, context_tokens, unanswered_tool_outputs_tokens,
+        context_anchor, context_tokens, encrypted_reasoning_tokens_for_replay,
+        encrypted_reasoning_tokens_in, unanswered_tool_outputs_tokens,
     },
     has_audio, kept, labelled_output, reasoning_window, replay, turn_of,
 };
 use jush_conversation_lane_protocol::{AbortTarget, RequestOutput, TurnSpeed};
 use jush_provider_common::{
-    Ahead, EntriesOf, InferenceRequest, PromptCache, ProviderEvent, ProviderFailure, RequestPurpose,
-    ProviderRuntime, RequestBlock, RequestLimits, ToolDefinition,
+    Ahead, EntriesOf, InferenceRequest, PromptCache, ProviderEvent, ProviderFailure,
+    ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits, RequestPurpose, ToolDefinition,
 };
 use jush_shared_types::{
     ScheduleMark, MessageComment,
@@ -85,6 +87,13 @@ pub(crate) struct SessionCore {
     /// Reactive audio eviction boundary set when a vendor still refuses
     /// combined audio despite local budgeting.
     audio_eviction: Option<AudioEviction>,
+    /// Omits all `Block::Thinking` and reasoning `Block::Opaque` entries from
+    /// replay and estimation (used by compaction copies retrying after a
+    /// cache-warm summary attempt failed).
+    retire_all_reasoning: bool,
+    /// Vendor `Retry-After` carried by the last terminal stream failure, so a
+    /// compaction pass honors vendor backoff constraints before falling back.
+    last_failure_retry_after: Option<Duration>,
     /// The tools its requests declare, which replay reads.
     pub(super) tools: Arc<[ToolDefinition]>,
     /// The actions waiting, in the order they run; the queue is its sends.
@@ -621,7 +630,7 @@ pub(super) struct Effects {
 /// not change while the runtime is out.
 pub(super) enum ProviderSlot {
     Held(Box<dyn ProviderRuntime>),
-    Out(RequestLimits),
+    Out(RequestLimits, ReasoningReplay),
 }
 
 impl ProviderSlot {
@@ -629,7 +638,7 @@ impl ProviderSlot {
     pub(super) fn held(&self) -> Option<&dyn ProviderRuntime> {
         match self {
             Self::Held(runtime) => Some(runtime.as_ref()),
-            Self::Out(_) => None,
+            Self::Out(_, _) => None,
         }
     }
 
@@ -637,7 +646,7 @@ impl ProviderSlot {
     pub(super) fn held_mut(&mut self) -> Option<&mut (dyn ProviderRuntime + 'static)> {
         match self {
             Self::Held(runtime) => Some(runtime.as_mut()),
-            Self::Out(_) => None,
+            Self::Out(_, _) => None,
         }
     }
 }
@@ -695,6 +704,8 @@ impl SessionCore {
             transcript: parts.transcript,
             media: parts.media,
             audio_eviction: None,
+            retire_all_reasoning: false,
+            last_failure_retry_after: None,
             tools: parts.tools,
             pending: VecDeque::new(),
             inputs: parts.inputs,
@@ -2458,7 +2469,9 @@ impl SessionCore {
     /// The model the recorded switch lands with at the next provider
     /// request, and what its vendor takes in one request, from the runtime
     /// it lands on.
-    pub(super) fn switch_target(&self) -> Option<(ModelSelection, RequestLimits)> {
+    pub(super) fn switch_target(
+        &self,
+    ) -> Option<(ModelSelection, RequestLimits, ReasoningReplay)> {
         let switch = self.switch.as_ref()?;
         let runtime = switch
             .runtime
@@ -2466,7 +2479,8 @@ impl SessionCore {
             .or(self.provider.held())
             .expect("the provider runtime is in its slot between runs");
         let limits = runtime.request_limits(&switch.model.model);
-        Some((ModelSelection::clone(&switch.model), limits))
+        let reasoning_replay = runtime.reasoning_replay();
+        Some((ModelSelection::clone(&switch.model), limits, reasoning_replay))
     }
 
     /// Every selection the session holds: its model's, and those of the
@@ -3283,12 +3297,19 @@ impl SessionCore {
         system_prompt: String,
         request_id: String,
     ) -> InferenceRequest {
-        let (model, limits, audio_eviction) = match self.switch_target() {
-            Some((model, limits)) => (model, limits, None),
-            None => (self.model.clone(), self.request_limits(), self.audio_eviction),
+        let (model, limits, reasoning_replay, audio_eviction) = match self.switch_target() {
+            Some((model, limits, replay)) => (model, limits, replay, None),
+            None => (
+                self.model.clone(),
+                self.request_limits(),
+                self.reasoning_replay(),
+                self.audio_eviction,
+            ),
         };
         let replayed = replay(
             &RequestView::new(view, &model.model, limits, &self.tools)
+                .with_provider(&model.provider_id)
+                .with_reasoning_replay(reasoning_replay)
                 .with_audio_eviction(audio_eviction),
         );
         let blocks = replayed
@@ -3398,7 +3419,16 @@ impl SessionCore {
     pub(super) fn request_limits(&self) -> RequestLimits {
         match &self.provider {
             ProviderSlot::Held(runtime) => runtime.request_limits(&self.model.model),
-            ProviderSlot::Out(limits) => *limits,
+            ProviderSlot::Out(limits, _) => *limits,
+        }
+    }
+
+    /// Which recorded reasoning signatures or entries the active runtime
+    /// replays on its wire.
+    pub(super) fn reasoning_replay(&self) -> ReasoningReplay {
+        match &self.provider {
+            ProviderSlot::Held(runtime) => runtime.reasoning_replay(),
+            ProviderSlot::Out(_, replay) => replay.clone(),
         }
     }
 
@@ -3407,9 +3437,10 @@ impl SessionCore {
     /// model; none when it is out already.
     pub(super) fn take_runtime(&mut self) -> Option<Box<dyn ProviderRuntime>> {
         let limits = self.request_limits();
-        match mem::replace(&mut self.provider, ProviderSlot::Out(limits)) {
+        let replay = self.reasoning_replay();
+        match mem::replace(&mut self.provider, ProviderSlot::Out(limits, replay)) {
             ProviderSlot::Held(runtime) => Some(runtime),
-            ProviderSlot::Out(_) => None,
+            ProviderSlot::Out(_, _) => None,
         }
     }
 
@@ -3417,7 +3448,7 @@ impl SessionCore {
     fn place_runtime(&mut self, runtime: Box<dyn ProviderRuntime>) -> Option<Box<dyn ProviderRuntime>> {
         match mem::replace(&mut self.provider, ProviderSlot::Held(runtime)) {
             ProviderSlot::Held(replaced) => Some(replaced),
-            ProviderSlot::Out(_) => None,
+            ProviderSlot::Out(_, _) => None,
         }
     }
 
@@ -3425,7 +3456,43 @@ impl SessionCore {
     /// replayed blocks: what replay sends it and what the estimates weigh.
     pub(super) fn request_view<'a>(&'a self, view: &'a ModelView) -> RequestView<'a> {
         RequestView::new(view, &self.model.model, self.request_limits(), &self.tools)
+            .with_provider(&self.model.provider_id)
+            .with_reasoning_replay(self.reasoning_replay())
             .with_audio_eviction(self.audio_eviction)
+            .with_retire_all_reasoning(self.retire_all_reasoning)
+    }
+
+    pub(super) fn set_retire_all_reasoning(&mut self, retire: bool) {
+        self.retire_all_reasoning = retire;
+    }
+
+    pub(super) fn set_last_failure_retry_after(&mut self, retry_after: Option<Duration>) {
+        self.last_failure_retry_after = retry_after;
+    }
+
+    pub(super) fn last_failure_retry_after(&self) -> Option<Duration> {
+        self.last_failure_retry_after
+    }
+
+    /// Estimated tokens of active (non-retired) encrypted reasoning in the
+    /// current compaction window for this session's active runtime.
+    pub(super) fn active_encrypted_reasoning_tokens(&self) -> u64 {
+        if self.retire_all_reasoning {
+            return 0;
+        }
+        let replayed = self.replayed();
+        if self.audio_eviction.is_some()
+            || (self.request_limits().audio.is_some() && has_audio(replayed))
+        {
+            if let Ok(full) = ModelView::of(self.transcript.replay_start(), replayed, &self.media) {
+                return encrypted_reasoning_tokens_in(&full.blocks, &self.request_view(&full));
+            }
+        }
+        encrypted_reasoning_tokens_for_replay(
+            replayed,
+            Some(&self.model.provider_id),
+            &self.reasoning_replay(),
+        )
     }
 
     pub(super) fn audio_eviction(&self) -> Option<AudioEviction> {
@@ -3533,9 +3600,28 @@ impl SessionCore {
         } else {
             0
         };
-        Ok(anchor_tokens(&anchor, system_prompt, &self.tools)
+        let anchored_total = anchor_tokens(&anchor, system_prompt, &self.tools)
             + unanswered
-            + blocks_tokens(&weighed.blocks[anchor.from - view_from..], &req))
+            + blocks_tokens(&weighed.blocks[anchor.from - view_from..], &req);
+        if anchor.anchored {
+            let upper = if self.retire_all_reasoning {
+                0
+            } else {
+                encrypted_reasoning_tokens_for_replay(
+                    replayed,
+                    Some(&self.model.provider_id),
+                    &self.reasoning_replay(),
+                )
+            };
+            if upper > anchored_total {
+                if self.request_limits().audio.is_some() && has_audio(replayed) {
+                    let full = ModelView::of(start, replayed, &self.media)?;
+                    return Ok(context_tokens(&self.request_view(&full), system_prompt));
+                }
+                return Ok(upper);
+            }
+        }
+        Ok(anchored_total)
     }
 
     /// Drains the transcript's patches into one event and marks their rows

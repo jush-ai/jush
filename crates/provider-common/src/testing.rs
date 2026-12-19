@@ -13,7 +13,7 @@ use futures_util::{
 
 use crate::{
     Ahead, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun, ProviderRuntime,
-    RequestLimits, ToolCall, MediaKinds,
+    ReasoningReplay, RequestLimits, ToolCall, MediaKinds,
 };
 
 /// Builders of the events a scripted run yields.
@@ -101,6 +101,7 @@ struct Script {
     compaction_clones: usize,
     limits: RequestLimits,
     wire: Option<ModelWire>,
+    reasoning_replay: ReasoningReplay,
 }
 
 impl ScriptedRuntime {
@@ -117,6 +118,7 @@ impl ScriptedRuntime {
                     ..RequestLimits::default()
                 },
                 wire: None,
+                reasoning_replay: ReasoningReplay::ProviderScoped,
             })),
         }
     }
@@ -134,6 +136,13 @@ impl ScriptedRuntime {
     #[must_use]
     pub fn with_model_wire(self, wire: ModelWire) -> Self {
         self.script.borrow_mut().wire = Some(wire);
+        self
+    }
+
+    /// Reasoning replay rule advertised by this scripted runtime.
+    #[must_use]
+    pub fn with_reasoning_replay(self, replay: ReasoningReplay) -> Self {
+        self.script.borrow_mut().reasoning_replay = replay;
         self
     }
 
@@ -202,6 +211,10 @@ impl ProviderRuntime for ScriptedRuntime {
 
     fn request_limits(&self, _model: &Model) -> RequestLimits {
         self.script.borrow().limits
+    }
+
+    fn reasoning_replay(&self) -> ReasoningReplay {
+        self.script.borrow().reasoning_replay.clone()
     }
 
     fn model_wire(&self, _model_id: &str) -> Option<ModelWire> {

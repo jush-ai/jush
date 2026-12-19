@@ -176,15 +176,6 @@ async fn run_turn(
                 continue;
             }
         };
-        let reached = match threshold {
-            ThresholdCheck::Reached(trigger) => Some(trigger),
-            ThresholdCheck::Under => {
-                consecutive_auto_compactions = 0;
-                None
-            }
-            ThresholdCheck::None => None,
-        };
-        let recover = reached.is_some();
         cancel.check()?;
         // A session copy's answer is its summary: a call in it never
         // runs.
@@ -193,6 +184,17 @@ async fn run_turn(
             return Ok(());
         }
         let arrived = s.update(|core| core.arrived_since(before));
+        let pending_tools = s.read(|core| !core.transcript.pending_tool_calls().is_empty());
+        let continuing = pending_tools || arrived;
+        let reached = match threshold {
+            ThresholdCheck::Reached(trigger) if continuing => Some(trigger),
+            ThresholdCheck::Under => {
+                consecutive_auto_compactions = 0;
+                None
+            }
+            ThresholdCheck::Reached(_) | ThresholdCheck::None => None,
+        };
+        let recover = reached.is_some();
         // A response that requested no tool held its events for the turn's
         // end (`read`); a turn that goes on to compact or to the input that
         // arrived meanwhile shows them now.
@@ -222,24 +224,30 @@ async fn run_turn(
             if compacted {
                 consecutive_auto_compactions += 1;
                 // Looping on a pass that freed nothing would summarize its own
-                // summaries and pile up `resume` blocks.
+                // summaries and pile up `resume` blocks. When no tools ran,
+                // fall through to the arrived-input check below so recalling a
+                // steer during compaction ends the turn cleanly without sending
+                // an unwanted continuation request.
                 if estimate(s, cancel).await? < before_compaction {
-                    s.update(|core| core.push_resume(None));
-                    again = WaitStart::CompactionEnd;
-                    s.read(|core| core.log_continued("after_compaction"));
-                    continue;
+                    if executed {
+                        s.update(|core| core.push_resume(None));
+                        again = WaitStart::CompactionEnd;
+                        s.read(|core| core.log_continued("after_compaction"));
+                        continue;
+                    }
+                } else {
+                    s.read(|core| {
+                        session_log!(
+                            core,
+                            info,
+                            event = "compaction.skipped",
+                            node = %core.id,
+                            turn = %core.turn(),
+                            reason = "no_gain",
+                            "a pass freed no tokens, so the turn goes on without compacting again"
+                        );
+                    });
                 }
-                s.read(|core| {
-                    session_log!(
-                        core,
-                        info,
-                        event = "compaction.skipped",
-                        node = %core.id,
-                        turn = %core.turn(),
-                        reason = "no_gain",
-                        "a pass freed no tokens, so the turn goes on without compacting again"
-                    );
-                });
             }
         } else if reached.is_some() {
             // The turn stayed over the threshold across consecutive passes: the
@@ -307,10 +315,11 @@ pub(super) async fn apply_switch(
     cancel: &TurnCancel,
 ) -> Result<bool, TurnError> {
     refresh_facts(s, cancel).await?;
-    let Some((target, limits)) = s.read(|core| core.switch_target()) else {
+    let Some((target, limits, reasoning_replay)) = s.read(|core| core.switch_target()) else {
         return Ok(false);
     };
-    let compacted = compaction::compact_to_fit(s, &target, limits, cancel).await?;
+    let compacted =
+        compaction::compact_to_fit(s, &target, limits, reasoning_replay, cancel).await?;
     let replaced = s.update(|core| core.install_switch());
     for mut runtime in replaced {
         runtime.close().await;
@@ -393,10 +402,10 @@ const MAX_AUDIO_EVICTIONS: u32 = 3;
 /// says it continues a running turn, so the first pass is followed by a
 /// `resume` block.
 ///
-/// Returns what the response's usage said about the compaction threshold
-/// (reaching the threshold triggers a pass only when the response requested a
-/// tool), or, when `resumes`, the vendor's filter stopping the reply, which
-/// the turn goes on after.
+/// Returns whether the response's usage or active encrypted reasoning reached
+/// the compaction threshold (`run_turn()` compacts only when the turn continues
+/// for pending tools or arrived input), or, when `resumes`, the vendor's filter
+/// stopping the reply, which the turn goes on after.
 ///
 /// The stage stays streaming across the waits, so steers keep being accepted. A
 /// message the user sent now cuts the stream, or the wait before a retry,
@@ -407,7 +416,10 @@ async fn stream(
     continues: bool,
     resumes: bool,
 ) -> Result<Streamed, TurnError> {
-    s.update(|core| core.set_stage(TurnStage::Streaming));
+    s.update(|core| {
+        core.set_stage(TurnStage::Streaming);
+        core.set_last_failure_retry_after(None);
+    });
     let policy = s.config.retry;
     let mut attempt = 1;
     let mut refusal_passes = 0;
@@ -439,13 +451,24 @@ async fn stream(
         });
         s.return_runtime(runtime);
         let failure = match read? {
-            Ok(reached) => {
+            Ok(mut reached) => {
                 let due = s.update(|core| {
                     core.set_stage(TurnStage::Preparing);
                     core.idle_compaction_due(window)
                 });
                 s.emit(SessionEvent::IdleCompactionDue { due });
                 compaction::report_context_usage(s, cancel).await;
+                if !matches!(reached, ThresholdCheck::Reached(_))
+                    && let Some(threshold) = s.config.compaction.threshold(window, &model.model)
+                {
+                    let encrypted = s.read(SessionCore::active_encrypted_reasoning_tokens);
+                    if encrypted >= threshold {
+                        reached = ThresholdCheck::Reached(Trigger::Usage {
+                            tokens: encrypted,
+                            threshold,
+                        });
+                    }
+                }
                 return Ok(Streamed::Answered(reached));
             }
             Err(failure) => with_request_id(failure, &request_id),
@@ -521,7 +544,10 @@ async fn stream(
         }
         if !(unwindable && policy.retries(attempt, &failure)) {
             let report = ErrorReport::from(&failure);
-            s.update(|core| core.record_failure(&report));
+            s.update(|core| {
+                core.set_last_failure_retry_after(failure.retry_after);
+                core.record_failure(&report);
+            });
             return Err(TurnError::Failed(Box::new(report)));
         }
         let unwound_blocks = s.read(|core| core.transcript.len().saturating_sub(start));
@@ -815,12 +841,12 @@ async fn read(
                     ProviderEvent::TextDelta(_) | ProviderEvent::ThinkingSignature(_)
                 );
                 // Every response's usage is checked, so an over-window report
-                // is logged; only a call that requested a tool starts a pass:
-                // one that ended the turn as answered is not continued, and
-                // the pass before the next turn compacts.
+                // is logged; `run_turn()` compacts only when the turn continues
+                // (for pending tools or arrived input), leaving a finishing
+                // answer to preflight compaction on the next turn.
                 if let ProviderEvent::Response(Some(usage)) = &event {
                     match s.config.compaction.check(window, model, usage) {
-                        ThresholdCheck::Reached(trigger) if !answered => {
+                        ThresholdCheck::Reached(trigger) => {
                             threshold = ThresholdCheck::Reached(trigger);
                         }
                         ThresholdCheck::Under

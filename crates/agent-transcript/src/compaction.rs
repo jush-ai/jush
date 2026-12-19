@@ -10,8 +10,9 @@
 use jush_shared_types::{Block, KeptMessage, ModelSelection, choose_kept, comments_content};
 
 use super::{
-    estimate::block_tokens,
-    cuts_context, is_answer,
+    cuts_context,
+    estimate::{block_tokens, blocks_tokens},
+    is_answer,
     replay::RequestView,
     replay_start,
 };
@@ -40,15 +41,21 @@ pub struct CompactionWindow {
 
 /// The window of the next pass over the blocks of `request`, a request of
 /// `model`, which keeps at least `budget` estimated tokens after its cut where
-/// it can.
+/// it can while never retaining an oversized response tail at or over
+/// `max_tail`.
 ///
 /// The cut is:
 ///
-/// 1. the latest end of a request `model` answered that leaves the budget after
-///    it;
-/// 2. otherwise the latest end of a request `model` answered;
-/// 3. when `model` answered none since the last compaction, as right after a
-///    switch, the latest answered request's end, whichever model answered it.
+/// 1. when the latest answered response tail alone weighs at least `max_tail`,
+///    right after the latest `response` block (before any unanswered trailing
+///    `user` block), so one pass summarizes the oversized response;
+/// 2. otherwise the latest end of a request `model` answered that leaves at
+///    least `budget` tokens without stepping back onto an earlier response
+///    that pushes the kept tail to `max_tail`;
+/// 3. otherwise the latest end of a request `model` answered;
+/// 4. when `model` answered none since the last compaction, as right after a
+///    switch, the latest answered request's end (or past it when its response
+///    tail alone reaches `max_tail`).
 ///
 /// An end of a request's content never parts a call from its result: a
 /// `tool_call` block holds both.
@@ -56,15 +63,15 @@ pub fn compaction_window(
     request: &RequestView,
     model: &ModelSelection,
     budget: u64,
+    max_tail: Option<u64>,
 ) -> CompactionWindow {
     let blocks = request.blocks();
     let start = replay_start(blocks);
     let answered = answered_requests(blocks);
     let Some(latest) = answered.last().map(|(end, _)| *end) else {
-        return CompactionWindow {
-            start,
-            cut: unanswered_input(blocks).max(start),
-        };
+        let base = unanswered_input(blocks).max(start);
+        let cut = oversized_interrupted_end(blocks, base, request, max_tail).unwrap_or(base);
+        return CompactionWindow { start, cut };
     };
     let ends: Vec<usize> = answered
         .iter()
@@ -72,17 +79,47 @@ pub fn compaction_window(
         .map(|(end, _)| *end)
         .collect();
     let Some(&current) = ends.last() else {
-        return CompactionWindow { start, cut: latest };
+        let tail_end = unanswered_input(blocks).max(latest);
+        if let Some(end) = oversized_interrupted_end(blocks, tail_end, request, max_tail) {
+            return CompactionWindow { start, cut: end };
+        }
+        let cut = if max_tail
+            .is_some_and(|cap| blocks_tokens(&blocks[latest..tail_end], request) >= cap)
+        {
+            tail_end
+        } else {
+            latest
+        };
+        return CompactionWindow { start, cut };
     };
+    let tail_end = unanswered_input(blocks).max(current);
+    if let Some(end) = oversized_interrupted_end(blocks, tail_end, request, max_tail) {
+        return CompactionWindow { start, cut: end };
+    }
+    if max_tail.is_some_and(|cap| blocks_tokens(&blocks[current..tail_end], request) >= cap) {
+        return CompactionWindow {
+            start,
+            cut: tail_end,
+        };
+    }
     // The estimates after each end, summed from the last block back.
     let mut after = 0;
     let mut from = blocks.len();
+    let mut prev: Option<usize> = None;
     for &end in ends.iter().rev() {
-        after += blocks[end..from]
-            .iter()
-            .map(|block| block_tokens(block, request))
-            .sum::<u64>();
+        let next_after = after
+            + blocks[end..from]
+                .iter()
+                .map(|block| block_tokens(block, request))
+                .sum::<u64>();
+        if let Some(later) = prev
+            && max_tail.is_some_and(|cap| next_after >= cap)
+        {
+            return CompactionWindow { start, cut: later };
+        }
+        after = next_after;
         from = end;
+        prev = Some(end);
         if after >= budget {
             return CompactionWindow { start, cut: end };
         }
@@ -131,6 +168,27 @@ fn answered_requests(blocks: &[Block]) -> Vec<(usize, &ModelSelection)> {
         }
     }
     answered
+}
+
+/// If `blocks[from..]` holds an interrupted partial response (answer blocks
+/// without a closing `Response`) whose answer blocks alone weigh at least
+/// `max_tail`, returns the index immediately after its last answer block so
+/// compaction can summarize it rather than leaving it uncompactable.
+fn oversized_interrupted_end(
+    blocks: &[Block],
+    from: usize,
+    request: &RequestView,
+    max_tail: Option<u64>,
+) -> Option<usize> {
+    let cap = max_tail?;
+    let last_answer = blocks[from..].iter().rposition(is_answer)?;
+    let end = from + last_answer + 1;
+    let answer_tokens: u64 = blocks[from..end]
+        .iter()
+        .filter(|block| is_answer(block))
+        .map(|block| block_tokens(block, request))
+        .sum();
+    (answer_tokens >= cap).then_some(end)
 }
 
 /// Where the input no request has answered begins.
