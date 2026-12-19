@@ -1,8 +1,9 @@
 import { getActivePinia } from 'pinia'
-import { watch } from 'vue'
+import { computed, watch } from 'vue'
 import { z } from 'zod'
 import type { DeviceScope, PageHost } from '@jush-ai/web-ui/plugins/page'
 import { disposePluginStores } from '@jush-ai/web-ui/plugins/stores'
+import { keptComputed } from '@jush-ai/web-ui/infra/keep-same'
 import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
 import { workspaceName } from '@jush-ai/web-ui/workspaces/workspaces'
 import { userStreamOf } from '@jush-ai/web-ui/transport/user-stream'
@@ -96,6 +97,14 @@ export function productPageHost(): PageHost {
   const workspaces = useWorkspaces()
   const conversations = useConversations()
   const states = usePluginStates()
+  // Blocks can load only once the backend has the plugin on, and disappear
+  // as soon as either side turns it off. A document follows just this set.
+  const confirmedPlugins = computed(() => product.read?.plugins)
+  const enabled = keptComputed(() => new Set(
+    (confirmedPlugins.value ?? [])
+      .filter((entry) => entry.enabled && pluginEnabled(product.snapshot, entry.id))
+      .map((entry) => entry.id),
+  ))
   /** The device of a conversation `on` names, its primary device without one, and `plugin`'s packages, once the product state names both. */
   function hostDevice(plugin: string, on: DeviceScope) {
     const state = product.snapshot
@@ -126,9 +135,7 @@ export function productPageHost(): PageHost {
     },
     sourceDocument: (plugin, tag, id) => `/api/plugins/${encodeURIComponent(plugin)}/sources/${encodeURIComponent(tag)}/${encodeURIComponent(id)}`,
     userState: (plugin) => product.snapshot?.pluginStates?.[plugin],
-    // On once the backend has it on, as the page shows a switch at once and
-    // the backend serves its blocks only after; off at once either way.
-    enabled: (plugin) => pluginEnabled(product.snapshot, plugin) && pluginEnabled(product.read, plugin),
+    enabled: (plugin) => enabled.value.has(plugin),
     features: (plugin) => product.snapshot?.plugins?.find((entry) => entry.id === plugin)?.features ?? {},
     setFeature: (plugin, feature, enabled) => usePluginSettings().switchFeature(plugin, feature, enabled),
     followState: states.follow,

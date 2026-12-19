@@ -33,7 +33,7 @@ interface Written {
  * left stale blocks or the page never showed the disk's copy, the write's
  * runs replace the disk's.
  */
-export function createConversationCopies(items: () => Conversation[], userId: () => string | null) {
+export function createConversationCopies(find: (id: string) => Conversation | undefined, userId: () => string | null) {
   /** What watches each opened conversation for a change. */
   const watches = new Map<string, WatchStopHandle>()
   /** The conversations whose metadata and agents are to be written. */
@@ -45,10 +45,6 @@ export function createConversationCopies(items: () => Conversation[], userId: ()
   /** The nodes whose next write replaces the disk's runs, as a reset held stale blocks in them. */
   const unvouched = new Set<string>()
   let timer: ReturnType<typeof setTimeout> | null = null
-
-  function find(id: string): Conversation | undefined {
-    return items().find((item) => item.id === id)
-  }
 
   /** The page opened conversation `id`: what it holds of it is kept on disk from now on. */
   function opened(id: string): void {

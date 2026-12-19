@@ -14,6 +14,7 @@ import {
   type Version,
 } from '@jush-ai/protocol'
 import { reportError } from '@jush-ai/web-ui/infra/errors'
+import { keepSame } from '@jush-ai/web-ui/infra/keep-same'
 import { pageLog } from '@jush-ai/web-ui/infra/log'
 import { viewSupplied } from '@jush-ai/web-ui/infra/view-timing'
 import { addWindow, heldTranscript, type HeldBlock, type HeldTranscript, type TranscriptWindow } from '@jush-ai/web-ui/transport/protocol'
@@ -22,6 +23,7 @@ import { pageBuild } from './product'
 import {
   conversationMetadataSchema,
   userDtoSchema,
+  type ConversationSummary,
   type UserDto,
 } from '../api/generated/web-api'
 import { readStateSchema, type PageState, type ReadState } from './lists'
@@ -35,7 +37,8 @@ import { t } from './locales/text'
  *
  * - The account's record: the parts of the product state that show the
  *   conversations (`COPIED_GROUPS`), and the account the session names, each
- *   group with its own format. Nothing else of the state is written to disk.
+ *   group with its own format. A newer output revision needed to acknowledge
+ *   an unread mark sits beside the record until the next full write.
  * - Each conversation's record: its metadata and its agents at their
  *   version, and the descriptions of the attachments its replies name, so
  *   an opening from the copy shows the whole conversation at once.
@@ -68,7 +71,7 @@ const CONVERSATIONS = 'conversations'
 const NODES = 'nodes'
 /** Each block by `[node, index]`. */
 const BLOCKS = 'blocks'
-/** The one key of the account's record. */
+/** The account's record, with advances of unread output under `[ACCOUNT_KEY, id]`. */
 const ACCOUNT_KEY = 'account'
 
 /** The most the disk holds, in bytes, when the browser grants as much: the copy grows with every conversation read, and the disk is the user's. */
@@ -137,6 +140,14 @@ const accountRecordSchema = z.object({
   format: z.string(),
   user: keptSchema,
   parts: z.record(z.string(), keptSchema),
+})
+
+const unreadOutputSchema = z.object({
+  format: z.string(),
+  userId: z.string(),
+  conversation: z.string(),
+  readRevision: z.int().nonnegative(),
+  revision: z.int().nonnegative(),
 })
 
 const conversationRecordSchema = z.object({
@@ -214,6 +225,7 @@ function hashOf(text: string): string {
 
 /** The account's record's own format, the layout that holds its values, each of which names its own. */
 const accountFormat = formatOf(accountRecordSchema)
+const unreadOutputFormat = formatOf(unreadOutputSchema)
 /** The format of the account the record names. */
 const userFormat = formatOf(userDtoSchema)
 /** What a group of `parts` is read as: each of them, missing when the state held none. */
@@ -345,7 +357,12 @@ function keptValue<S extends z.ZodType>(kept: z.infer<typeof keptSchema> | undef
  * records stay, each read by its own format.
  */
 export async function readAccountCopy(): Promise<AccountCopy | null> {
-  const value = await database.transaction(ACCOUNT, 'readonly', (store) => store.get(ACCOUNT_KEY))
+  const { value, advances } = await database.across([ACCOUNT], 'readonly', (transaction) => {
+    const store = transaction.objectStore(ACCOUNT)
+    const record = store.get(ACCOUNT_KEY)
+    const output = store.getAll(IDBKeyRange.bound([ACCOUNT_KEY], [ACCOUNT_KEY, []]))
+    return () => ({ value: record.result, advances: output.result })
+  })
   if (value === undefined) {
     return null
   }
@@ -359,8 +376,19 @@ export async function readAccountCopy(): Promise<AccountCopy | null> {
   // A value of this format that does not read is a defect, said once: the
   // record goes with it, as a record that does not read does.
   if (typeof user === 'string' || typeof conversations === 'string' || models === 'defect') {
-    await database.transaction(ACCOUNT, 'readwrite', (store) => store.delete(ACCOUNT_KEY))
+    await database.transaction(ACCOUNT, 'readwrite', (store) => store.clear())
     return null
+  }
+  if (advances.length) {
+    const entries = new Map(conversations.value.conversations?.map((entry) => [entry.id, entry]))
+    for (const advance of advances) {
+      const output = ours(unreadOutputSchema, unreadOutputFormat(), advance, user.value.id)
+      const entry = output && entries.get(output.conversation)
+      // A different tab may have replaced the account or read the answer.
+      if (output && entry && needsAcknowledgement(entry) && entry.readRevision === output.readRevision) {
+        entry.revision = Math.max(entry.revision, output.revision)
+      }
+    }
   }
   pageLog.info('offline_copy.read', { what: 'account', models: models === 'other' ? 'dropped' : 'kept' })
   return { user: user.value, parts: { ...conversations.value, ...(models === 'other' ? {} : models.value) } }
@@ -888,9 +916,43 @@ export function startAccountCache(
   }
 }
 
-/** Whether `a` and `b` hold the same value of each part the copy keeps. */
-function sameParts(a: PageState, b: PageState): boolean {
-  return COPIED_PARTS.every((part) => a[part] === b[part])
+/** A summary's output revision is used only to acknowledge these marks. */
+function needsAcknowledgement(entry: ConversationSummary): boolean {
+  return entry.unread !== null || entry.unreadCredentialRequests > 0
+}
+
+/**
+ * The output revisions an offline page needs, or null if anything else
+ * changed and the account needs a full write. A transcript has its own
+ * copy and version, independent of the sidebar's unread mark.
+ */
+function advancedOutput(last: PageState, next: PageState): ConversationSummary[] | null {
+  if (COPIED_PARTS.some((part) => part !== 'conversations' && last[part] !== next[part])) {
+    return null
+  }
+  const before = last.conversations
+  const after = next.conversations
+  if (before === after) {
+    return []
+  }
+  if (!before || !after || before.length !== after.length) {
+    return null
+  }
+  const advances: ConversationSummary[] = []
+  for (let index = 0; index < after.length; index += 1) {
+    const entry = after[index]!
+    const previous = before[index]!
+    if (entry === previous) {
+      continue
+    }
+    if (entry.revision <= previous.revision || keepSame(previous, { ...entry, revision: previous.revision }) !== previous) {
+      return null
+    }
+    if (needsAcknowledgement(entry)) {
+      advances.push(entry)
+    }
+  }
+  return advances
 }
 
 /**
@@ -904,46 +966,78 @@ function keepAccountCopy(
   taken: (userId: string) => Promise<void>,
 ): { settled(): Promise<void>; stop(): void } {
   let next: AccountCopy | null = null
-  /** What was last asked to be written, which a change of no part it keeps does not write again. */
+  /** Compare with the last copy processed, never an intermediate change skipped during a write. */
   let last: AccountCopy | null = null
   let writing: Promise<void> | null = null
+  const stopDeletion = database.onDeleted(() => {
+    // The next write must include the account, not just output revisions.
+    last = null
+  })
+
+  async function write({ user, parts }: AccountCopy, advances: ConversationSummary[] | null): Promise<void> {
+    await taken(user.id)
+    // Signed out meanwhile, the session ended or another account took the
+    // browser: the cache is gone, and stays gone. A state another
+    // account's cookie read under the page is not this account's either.
+    if (!account() || !holds(user.id) || (parts.user !== undefined && parts.user.id !== user.id)) {
+      last = null
+      return
+    }
+    if (advances) {
+      await withRoom(null, () => database.across([ACCOUNT], 'readwrite', (transaction) => {
+        const store = transaction.objectStore(ACCOUNT)
+        for (const { id, revision, readRevision } of advances) {
+          const output = { format: unreadOutputFormat(), userId: user.id, conversation: id, readRevision, revision }
+          store.put(output, [ACCOUNT_KEY, id])
+        }
+        return () => {}
+      }))
+      return
+    }
+    const record = stored({
+      format: accountFormat(),
+      user: { format: userFormat(), value: user },
+      parts: Object.fromEntries(GROUPS.map((group) => [group, { format: groupFormats[group](), value: groupParts(parts, group) }])),
+    })
+    await withRoom(null, () => database.transaction(ACCOUNT, 'readwrite', (store) => {
+      // The record includes all advances. Replace both in one transaction.
+      store.clear()
+      return store.put(record, ACCOUNT_KEY)
+    }))
+  }
 
   async function drain(): Promise<void> {
     try {
       while (next) {
-        const { user, parts } = next
+        const copy: AccountCopy = next
         next = null
-        await taken(user.id)
-        // Signed out meanwhile, the session ended or another account took the
-        // browser: the cache is gone, and stays gone. A state another
-        // account's cookie read under the page is not this account's either.
-        if (!account() || !holds(user.id) || (parts.user !== undefined && parts.user.id !== user.id)) {
-          return
+        const advances = last?.user === copy.user ? advancedOutput(last.parts, copy.parts) : null
+        last = copy
+        if (advances?.length === 0) {
+          continue
         }
-        const record = stored({
-          format: accountFormat(),
-          user: { format: userFormat(), value: user },
-          parts: Object.fromEntries(GROUPS.map((group) => [group, { format: groupFormats[group](), value: groupParts(parts, group) }])),
-        })
-        await withRoom(null, () => database.transaction(ACCOUNT, 'readwrite', (store) => store.put(record, ACCOUNT_KEY)))
+        try {
+          await write(copy, advances)
+        } catch (error) {
+          // A later change must write the whole copy if this write failed.
+          last = null
+          reportError(t('failures.keepOffline'), error, { site: 'failures.keepOffline' })
+        }
       }
-    } catch (error) {
-      // The page works without the copy; it goes on showing the backend's state.
-      reportError(t('failures.keepOffline'), error, { site: 'failures.keepOffline' })
+    } finally {
+      writing = null
     }
   }
 
   // Heard at once, so a write asked for is one `settled` waits for.
   const stop = watch(account, (copy) => {
-    if (copy && last && copy.user === last.user && sameParts(copy.parts, last.parts)) {
+    next = copy
+    if (!copy) {
+      last = null
       return
     }
-    last = copy
-    next = copy
-    // Cleared once the writes end, after it was set.
-    writing ??= drain().finally(() => {
-      writing = null
-    })
+    // Set `writing` before the drain, which may have no disk work at all.
+    writing ??= Promise.resolve().then(drain)
   }, { immediate: true, flush: 'sync' })
   return {
     settled: async () => {
@@ -951,6 +1045,7 @@ function keepAccountCopy(
     },
     stop: () => {
       stop()
+      stopDeletion()
       next = null
       last = null
     },
