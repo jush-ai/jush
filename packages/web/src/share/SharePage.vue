@@ -8,7 +8,7 @@ import SharedReplyBlock from '@jush-ai/web-ui/share/SharedReplyBlock.vue'
 import type { SharedItem } from '@jush-ai/web-ui/share/shared-items'
 import { t } from '@jush-ai/web-ui/share/locales/text'
 import { pageTitle } from '@jush-ai/web-ui/sidebar/tab-attention'
-import { provideBlobUrl } from '@jush-ai/web-ui/agent/media-source'
+import { providePageBlobs } from '../api/blobs'
 import { provideHistoryReading } from '@jush-ai/web-ui/agent/history-reading'
 import { provideMediaViewer } from '@jush-ai/web-ui/files/media-viewer'
 import { providePageHost } from '@jush-ai/web-ui/plugins/page'
@@ -22,7 +22,7 @@ import type { ReplyBlockLookup } from '@jush-ai/web-ui/markdown/types'
 import { lookupAttachment } from '../api/attachments'
 import { update } from '../state/update'
 import type { SharedConversation as Share } from '../api/generated/web-api'
-import { EMPTY_SHARE, createShareReads, readShare, shareBlobUrl, sharePath } from './reads'
+import { EMPTY_SHARE, createShareReads, readShare, sharePath } from './reads'
 import { sharePageHost } from './page-host'
 import { replyBlockKey } from '../conversation/activity'
 
@@ -50,8 +50,7 @@ function lookupBlock(tag: string, id: string): ReplyBlockLookup {
   const facts = blockFacts[replyBlockKey(tag, id)]
   return facts === undefined || facts === null ? { state: 'missing' } : { state: 'found', facts }
 }
-const blobUrl = shareBlobUrl(props.token)
-provideBlobUrl(blobUrl)
+const blobUrl = providePageBlobs(sharePath(props.token))
 provideHistoryReading(reads.reading)
 const mediaViewer = provideMediaViewer()
 // The replies' widgets, and any plugin's reply blocks, through the share's routes.

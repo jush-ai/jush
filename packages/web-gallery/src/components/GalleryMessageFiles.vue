@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import AssistantTextBlock from '@jush-ai/web-ui/agent/blocks/AssistantTextBlock.vue'
+import UserBlock from '@jush-ai/web-ui/agent/blocks/UserBlock.vue'
 import { provideMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
 import type { ConversationFiles } from '@jush-ai/web-ui/markdown/types'
-import type { CodeFile, ReplyPicture } from '@jush-ai/protocol'
+import type { CodeFile, ReplyPicture, UserContentBlock } from '@jush-ai/protocol'
 
 /**
- * A reply that names files: the attachments the agent uploaded, or the
- * project's files, which open in the frame's windows.
+ * A message whose files open in the frame's windows: a reply naming files
+ * or a message the user sent with attachments.
  */
 const props = defineProps<{
   /** The gallery project, with its attachments. */
   files: ConversationFiles
   cwd: string
-  content: string
+  content: string | UserContentBlock[]
   /** The files its inline code names, as the backend keeps them with the reply. */
   codeFiles?: readonly CodeFile[]
   /** The pictures of the device it shows, with their copies, as the backend keeps them with the reply. */
@@ -25,7 +26,10 @@ const createdAt = new Date(Date.now() - 60_000).toISOString()
 </script>
 
 <template>
-  <div class="gallery-frame bg-surface py-3">
+  <div v-if="typeof content !== 'string'" class="gallery-frame gallery-user-frame bg-surface">
+    <UserBlock :content="content" />
+  </div>
+  <div v-else class="gallery-frame bg-surface py-3">
     <AssistantTextBlock :content="content" :code-files="codeFiles" :pictures="pictures" :created-at="createdAt" />
   </div>
 </template>

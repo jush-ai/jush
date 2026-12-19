@@ -44,7 +44,6 @@ import {
   type ComposerAttachmentInput,
   type ComposerFileAttachment,
   type UploadedFile,
-  type UploadFile,
 } from '@jush-ai/web-ui/agent/message-input/attachments'
 import { applyModelChange, type ModelSettings, type ModelSettingsChange } from '@jush-ai/web-ui/agent/model-selection'
 import type { ModelInfo, ProviderInfo } from '@jush-ai/web-ui/transport/protocol'
@@ -90,7 +89,7 @@ const props = withDefaults(
     hold?: string | null
     messageEdit?: MessageEditState | null
     /** The uploads this composer and its edits send files through; its own stand-in without one. */
-    upload?: UploadFile
+    fileHost?: ReturnType<typeof galleryUploads>
     /**
      * The conversation's primary device is an offline paired device: the
      * composer says how to start its runner, and Move to Another Device…
@@ -239,9 +238,7 @@ const clearDone = computed(() => props.flow?.state ? nothingToClear(props.flow.s
 const cardCost = useCardCost('profiles')
 const composer = ref<InstanceType<typeof SessionComposer>>()
 const uploads = new AttachmentUploadQueue()
-const host = galleryUploads()
-/** The gallery's stand-in for the backend, unless the page that holds this composer brings its own. */
-const upload: UploadFile = (file, options) => (props.upload ?? host.upload)(file, options)
+const host = props.fileHost ?? galleryUploads()
 /**
  * The bytes of each file the composer carries, and what its upload answered
  * once it has. A file the specimen starts with stands in without bytes, under
@@ -279,6 +276,7 @@ const composerProps = computed(() => {
     onSteer: _steer,
     onQueue: _queue,
     flow: _flow,
+    fileHost: _fileHost,
     sendNextWaiting: _sendNextWaiting,
     sendWhileRunning: _sendWhileRunning,
     offlineDevice: _offlineDevice,
@@ -304,16 +302,22 @@ const costProfiles = computed(() => workflow.value
 /** Pictures of sent files stay loadable while the transcript shows them; they go with the page. */
 const sentPictures: string[] = []
 
+function forgetUpload(id: string) {
+  uploads.cancel(id)
+  picked.delete(id)
+  answers.delete(id)
+  pastedClaims.delete(id)
+}
+
 /** Lets a file go: its upload stops, unless a sent message `keepsUpload` waits for it. */
 function forget(id: string, release: boolean, keepsUpload = false) {
-  if (!keepsUpload) {
-    uploads.cancel(id)
-    picked.delete(id)
-    answers.delete(id)
-    pastedClaims.delete(id)
-  }
+  // A pasted image can borrow the conversation's URL. Only the composer’s
+  // own preview goes away with it.
+  const ownPreview = picked.has(id)
+  if (!keepsUpload)
+    forgetUpload(id)
   const item = attached.value.find((file) => file.id === id)
-  if (item && isComposerFile(item) && item.src?.startsWith('blob:')) {
+  if (ownPreview && item && isComposerFile(item) && item.src?.startsWith('blob:')) {
     if (release) {
       URL.revokeObjectURL(item.src)
     } else {
@@ -342,9 +346,6 @@ function arrange(ids: string[]) {
   }
 }
 
-/** The number the gallery's next sent file takes, as the conversation's next attachment. */
-let nextAttachment = 1
-
 /** A sent file as the transcript records it: a record under the conversation's next attachment number, a picture before it, or a device's file. */
 function sentBlocks(item: ComposerAttachment): UserContentBlock[] {
   // The gallery's devices go by their names.
@@ -352,18 +353,19 @@ function sentBlocks(item: ComposerAttachment): UserContentBlock[] {
     return [{ type: 'reference', reference: encodeRemoteReference(item.device, item.path, item.device) }]
   }
   const answer = answers.get(item.id)
-  const sizeBytes = picked.get(item.id)?.size ?? 0
+  const sizeBytes = picked.get(item.id)?.size ?? pastedClaims.get(item.id)?.file.size ?? 0
   const record: UserContentBlock = {
     type: 'attachment',
     name: item.name,
-    id: `a${nextAttachment++}`,
+    id: host.attachmentId(),
     mediaType: answer?.mediaType ?? 'application/octet-stream',
     sizeBytes,
     sha256: answer?.sha256 ?? '0'.repeat(64),
     ...(item.snippet ? { snippet: item.snippet } : {}),
   }
-  return item.src && sizeBytes <= MODEL_MEDIA_MAX_BYTES
-    ? [{ type: 'image', source: { type: 'url', url: item.src } }, record]
+  const picture = host.picture(record.sha256, record.mediaType) ?? item.src
+  return picture && sizeBytes <= MODEL_MEDIA_MAX_BYTES
+    ? [{ type: 'image', source: { type: 'url', url: picture } }, record]
     : [record]
 }
 
@@ -568,33 +570,33 @@ const slots = useSlots()
  * going on for it; false when it has nothing to send.
  */
 function handOn(text: string, sent: ComposerAttachment[], way: SendWay): boolean {
-  const content = joinMessageContent(text, sent.map(sentBlocks))
   // What the `carried` slot shows goes with the message, so it may go without text.
-  if (!content.length && !slots.carried) {
+  if (isEmptyMessage(text, sent.length) && !slots.carried) {
     return false
   }
   const waiting = sent.filter((item) => isComposerFile(item) && item.phase !== 'ready')
+  // The pending message shows the composer's files. Make its records only
+  // once, when all the uploads have answered, including the first to finish.
+  const content = () => joinMessageContent(text, sent.map(sentBlocks))
   const ready = waiting.length
     ? Promise.all(waiting.map((item) => transfers.get(item.id))).then(() => {
         if (waiting.some((item) => !answers.has(item.id))) {
           throw new Error('A file of this message did not upload.')
         }
-        const blocks = joinMessageContent(text, sent.map(sentBlocks))
-        for (const item of waiting) {
-          picked.delete(item.id)
-          answers.delete(item.id)
-          pastedClaims.delete(item.id)
-        }
-        return blocks
+        return content()
+      }).finally(() => {
+        for (const item of sent)
+          forgetUpload(item.id)
       })
     : undefined
   // The message as the composer shows it, which the page holds until the server confirms it.
   const message: SentMessage = { text, attachments: sent, ready }
+  const blocks = ready ? [] : content()
   for (const item of sent) {
-    forget(item.id, false, waiting.includes(item))
+    forget(item.id, false, !!ready)
   }
   const hand = (to: (content: UserContentBlock[], message: SentMessage) => void) =>
-    ready ? void ready.then((blocks) => to(blocks, message), () => productWould('Retry the Upload')) : to(content, message)
+    ready ? void ready.then((uploaded) => to(uploaded, message), () => productWould('Retry the Upload')) : to(blocks, message)
   if (way === 'steer') {
     if (props.onSteer) {
       hand(props.onSteer)
@@ -608,7 +610,7 @@ function handOn(text: string, sent: ComposerAttachment[], way: SendWay): boolean
       productWould('Queue the Message')
     }
   } else {
-    emit('send', content, message)
+    emit('send', blocks, message)
   }
   return true
 }
@@ -687,11 +689,8 @@ async function transferOf(
   const claim = pastedClaims.get(id)
   if (claim) {
     const answer = await host.claim(claim.file, signal)
-    if (answer) {
-      // The file's size, for the record a sent message keeps.
-      picked.set(id, new File([], claim.file.name, { type: claim.file.mediaType }))
+    if (answer)
       return answer
-    }
     if (!claim.picture) {
       throw new Error(`${claim.file.name} is not among this account's files.`)
     }
@@ -699,7 +698,7 @@ async function transferOf(
     picked.set(id, claim.picture)
     item.src = filePreviewUrl(claim.picture) ?? item.src
   }
-  return upload(picked.get(id)!, { signal, progress: report })
+  return host.upload(picked.get(id)!, { signal, progress: report })
 }
 
 /** Takes files and puts their capsules in the message, where the composer said they would land. */
@@ -772,7 +771,8 @@ function chooseWorkflow(choice: WorkflowChoice) {
 onBeforeUnmount(() => {
   detach?.()
   uploads.cancelAll()
-  host.release()
+  if (!props.fileHost)
+    host.release()
   while (attached.value.length) {
     forget(attached.value[0]!.id, true)
   }
@@ -793,7 +793,7 @@ onBeforeUnmount(() => {
     @submit-edit="submitEdit"
     @save-edit="saveSavedEdit"
     :attachments="attached"
-    :upload="upload"
+    :upload="host.upload"
     :claim="host.claim"
     :paste="paste"
     :providers="props.providers ?? demoProviders"

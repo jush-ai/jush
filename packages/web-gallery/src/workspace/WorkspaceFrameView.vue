@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
 import SidebarLayout from '@jush-ai/web-ui/sidebar/SidebarLayout.vue'
-import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
 import AppSidebar from '@jush-ai/web-ui/sidebar/AppSidebar.vue'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import { provideLiveCalls } from '@jush-ai/web-ui/agent/live-calls'
@@ -12,7 +11,7 @@ import { appShortcuts } from '@jush-ai/web-ui/settings/shortcuts'
 import GalleryComposer from '../components/GalleryComposer.vue'
 import { demoModel, transcriptDemoBlocks } from '../fixtures/blocks'
 import { galleryBrowser } from '../fixtures/live-browser'
-import { galleryConversationFiles } from '../fixtures/message-files'
+import { provideFrameFiles } from '../fixtures/message-files'
 import { createGalleryProject } from '../fixtures/project'
 import { twoSaved } from '../fixtures/saved'
 import { galleryBoard } from '../fixtures/board'
@@ -64,16 +63,7 @@ provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId))
 const schedules = ref(gallerySchedules())
 const board = ref(galleryBoard())
 
-/** A file a message names opens in Files; a commit in Changes; an attachment in Attachments. */
-const files = galleryConversationFiles(project.source, (target) => {
-  work.openIn(fileIntent(target))
-}, ({ commit, root }) => {
-  work.openIn({ intent: 'commit', payload: { commit, ...(root === undefined ? {} : { root }) } })
-}, (target) => {
-  work.openIn(fileIntent(target, true))
-}, (id, { name, size, url }) => {
-  work.openIn({ intent: 'attachment', payload: { id, name, size, url } })
-})
+const { files, uploads } = provideFrameFiles(project.source, work.openIn)
 
 // A picture or a video a message shows opens in Attachments, as the product's does.
 provideMediaViewer({
@@ -152,6 +142,7 @@ const activeConversation = ref<string | null>('c-login')
             :compacting="session.phase === 'compacting'"
             :usage="session.contextUsage ?? undefined"
             :flow="flow"
+            :file-host="uploads"
             :saved="twoSaved"
             :workflows="projectWorkflows"
             @send="flow.turn"

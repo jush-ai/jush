@@ -135,8 +135,16 @@ export function capsuleMedium(
     return kind === 'image' || kind === 'video' ? { kind, name, file: { path, contents } } : null
   }
   const bytes = reference && 'size' in reference ? reference.size ?? null : null
-  if (image !== undefined)
+  if (image !== undefined) {
+    // The model's image can be smaller than the upload. Only the owner can
+    // open the original, whose dimensions the thumbnail cannot tell us.
+    if (typeof image !== 'string' && image.type === 'ref' && reference?.type === 'stored' && reference.sha256 !== image.ref) {
+      const original = files?.sentFileUrl?.(reference.sha256, reference.mediaType)
+      if (original)
+        return { kind: 'image', src: original, name, size: null, bytes }
+    }
     return { kind: 'image', src: typeof image === 'string' ? image : address(image), name, size: typeof image === 'string' ? null : sourceSize(image), bytes }
+  }
   if (video !== undefined)
     return { kind: 'video', src: address(video), name, size: sourceSize(video), bytes }
   return null

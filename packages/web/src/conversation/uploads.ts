@@ -13,7 +13,8 @@ import type { CopiedStoredFile } from '@jush-ai/web-ui/agent/message-input/copie
 import { t } from './locales/text'
 import { coded, errorFields, errorMessage, reportError } from '@jush-ai/web-ui/infra/errors'
 import { pageLog } from '@jush-ai/web-ui/infra/log'
-import { blobUrl, claimStoredFile, uploadAttachment } from '../api/uploads'
+import { blobUrl } from '../api/blobs'
+import { claimStoredFile, uploadAttachment } from '../api/uploads'
 import type { Conversation, PendingSend, ProductAttachment } from '../state/types'
 
 /** The files of the messages sent and not yet confirmed, which the composer carries until they are. */

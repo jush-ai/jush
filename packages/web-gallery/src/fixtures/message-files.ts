@@ -1,6 +1,7 @@
 import type { CodeFile } from '@jush-ai/protocol'
 import type { MemoryDirectory, MemoryFileSource } from '@jush-ai/web-ui/files/memory-source'
 import type { ConversationFiles } from '@jush-ai/web-ui/markdown/types'
+import { fileIntent, type IntentRequest } from '@jush-ai/web-ui/plugins/intents'
 import { baseName } from '@jush-ai/utils'
 import { readCommitHash } from '@jush-ai/web-ui/files/history'
 import { productWould } from '../product-would'
@@ -9,6 +10,22 @@ import { GALLERY_DEVICE } from './devices'
 import { LINKED_COMMIT, sharedHistory } from './history'
 import { PROJECT_ROOT } from './project'
 import { galleryReplyBlock } from './widgets'
+import { provideGalleryUploads } from './upload-sweep'
+
+/** A frame's composer and transcript share the files of one conversation. */
+export function provideFrameFiles(source: MemoryFileSource, open: (request: IntentRequest) => void) {
+  // The conversation's fixtures already use a1 through a16.
+  const uploads = provideGalleryUploads(17)
+  const files = galleryConversationFiles(
+    source,
+    (target) => open(fileIntent(target)),
+    ({ commit, root }) => open({ intent: 'commit', payload: { commit, ...(root === undefined ? {} : { root }) } }),
+    (target) => open(fileIntent(target, true)),
+    (id, { name, size, url }) => open({ intent: 'attachment', payload: { id, name, size, url } }),
+  )
+  files.sentFileUrl = uploads.sentFileUrl
+  return { files, uploads }
+}
 
 /** Whether `path` is a file of the memory tree `root`, as a device's stat says. */
 function isFile(root: MemoryDirectory, path: string): boolean {

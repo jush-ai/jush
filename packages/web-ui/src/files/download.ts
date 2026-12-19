@@ -1,6 +1,14 @@
 import { showToast } from '../infra/toast'
 import { pageLog } from '../infra/log'
+import { WEB_LINK_REL } from '../markdown/filePath'
 import { t } from './locales/text'
+
+let browserAddress = (url: string): string => url
+
+/** How the page asks its server for a download rather than an inline preview. */
+export function configureBrowserDownloads(address: (url: string) => string): void {
+  browserAddress = address
+}
 
 /**
  * Starts the download of `url`, which the server answers as an attachment:
@@ -18,8 +26,14 @@ export function downloadUrl(url: string, name = ''): void {
     return
   }
   const link = document.createElement('a')
-  link.href = url
+  link.href = browserAddress(url)
   link.download = name
+  // Another site can answer inline despite `download`. If it does, show
+  // its file in a new tab without giving the site this page's address.
+  if ((link.protocol === 'https:' || link.protocol === 'http:') && link.origin !== location.origin) {
+    link.target = '_blank'
+    link.rel = WEB_LINK_REL
+  }
   link.click()
 }
 

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { AT_REST, rootActivity } from '@jush-ai/web-ui/agent/agent-activity'
-import { fileIntent } from '@jush-ai/web-ui/plugins/intents'
 import { SHAPES, useCardCost } from '../fixtures/cost'
 import { GALLERY_MARKS, shownAmong } from '../fixtures/device-marks'
 import { correction, requestFailure } from '../fixtures/request-failures'
@@ -82,13 +81,13 @@ import FileView from '@jush-ai/web-ui/files/FileView.vue'
 import StreamedMarkdown from '@jush-ai/web-ui/ui/StreamedMarkdown.vue'
 import { createGalleryChangeSet, createGalleryProject, gallerySides, PROJECT_ROOT, QUOTED_CODE, SLOT_ROOT } from '../fixtures/project'
 import { galleryBrowser, type GalleryBrowser } from '../fixtures/live-browser'
-import { galleryAttachmentOrigin, galleryConversationFiles, namedCodeFiles, namedFilesMarkdown } from '../fixtures/message-files'
+import { galleryAttachmentOrigin, namedCodeFiles, namedFilesMarkdown, provideFrameFiles } from '../fixtures/message-files'
 import Switch from '@jush-ai/web-ui/ui/Switch.vue'
 import { provideMediaViewer } from '@jush-ai/web-ui/files/media-viewer'
 import GalleryMessageFiles from '../components/GalleryMessageFiles.vue'
 import { credentialMarkdown, galleryCredentials } from '../fixtures/credentials'
 import GalleryAgentLinks from '../components/GalleryAgentLinks.vue'
-import { attachmentMarkdown, audioAttachmentMarkdown, frameMediaMarkdown, edgedImagesMarkdown, fiveMediaMarkdown, devicePicturesKept, devicePicturesMarkdown, listAttachmentMarkdown, loneImageMarkdown, twoMediaMarkdown, unloadedImageMarkdown, unloadedImageReached } from '../fixtures/attachments'
+import { attachmentMarkdown, audioAttachmentMarkdown, sentAttachment, frameMediaMarkdown, edgedImagesMarkdown, fiveMediaMarkdown, devicePicturesKept, devicePicturesMarkdown, listAttachmentMarkdown, loneImageMarkdown, twoMediaMarkdown, unloadedImageMarkdown, unloadedImageReached } from '../fixtures/attachments'
 import { reloadFailedMedia } from '@jush-ai/web-ui/files/media-reload'
 import { productWould } from '../product-would'
 import { useGalleryShares } from '../fixtures/sharing'
@@ -161,6 +160,7 @@ import type { AgentMessage, UserContentBlock } from '@jush-ai/protocol'
 import { applyModelChange, type ModelSettings, type ModelSettingsChange } from '@jush-ai/web-ui/agent/model-selection'
 import { composerAttachment, encodeRemoteReference } from '@jush-ai/web-ui/agent/message-input/attachments'
 import { ATTACHMENT_MARK } from '@jush-ai/web-ui/markdown/user-markdown'
+import { provideMessageFiles, useMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import FunctionalBlock from '@jush-ai/web-ui/agent/blocks/FunctionalBlock.vue'
 import Tag from '@jush-ai/web-ui/ui/Tag.vue'
@@ -792,24 +792,21 @@ const sessionPins = ref<PinnedDocumentView[]>([
   { id: 2, path: `${PROJECT_ROOT}/AGENTS.md`, device: 'MacBook Pro', deviceId: GALLERY_DEVICE },
   { id: 3, path: '/home/alex/notes/release-checklist.md', device: 'Build Server', deviceId: 'gallery-build-server' },
 ])
-/** The session's messages reach the gallery project: images from its fixtures, files opened in the frame's windows. */
-const sessionFiles = {
-  ...galleryConversationFiles(project.source, (target) => {
-    // From the session page, which shows no window, a click opens the frame's.
-    frameWork.openIn(fileIntent(target))
-    view.value = 'frame'
-  }, ({ commit, root }) => {
-    frameWork.openIn({ intent: 'commit', payload: { commit, ...(root === undefined ? {} : { root }) } })
-    view.value = 'frame'
-  }, (target) => {
-    frameWork.openIn(fileIntent(target, true))
-    view.value = 'frame'
-  }, (id, { name, size, url }) => {
-    frameWork.openIn({ intent: 'attachment', payload: { id, name, size, url } })
-    view.value = 'frame'
-  }),
-  attachmentOrigin: galleryAttachmentOrigin(project.source, () => deviceOnline.value),
-}
+// Session and Frame share a conversation. Only Frame shows its windows.
+const { files: sessionFiles, uploads: sessionUploads } = provideFrameFiles(project.source, (request) => {
+  frameWork.openIn(request)
+  view.value = 'frame'
+})
+sessionFiles.attachmentOrigin = galleryAttachmentOrigin(project.source, () => deviceOnline.value)
+// Standalone transcripts such as Turn open attachments in the same frame
+// as their pictures, keeping the gallery's other file actions.
+const pageFiles = useMessageFiles()
+provideMessageFiles(() => ({
+  ...pageFiles(),
+  cwd: project.root,
+  sentFileUrl: sessionFiles.sentFileUrl,
+  openAttachment: sessionFiles.openAttachment,
+}))
 /** The user's credentials the credential cards name. */
 const sessionCredentials = galleryCredentials()
 // The session's pictures and videos open in the Media tab of the frame's windows, as a conversation's do.
@@ -1353,54 +1350,19 @@ const markdownSnippet = `# Release notes · 0.9
 - Terminal tabs close with the running command`
 /** A sent message with its files where the user put them: a record for each, the picture before an image's. */
 const attachmentBubble: UserContentBlock[] = [
-  { type: 'text', text: 'The spec is ' },
-  {
-    type: 'document',
-    source: {
-      type: 'ref',
-      ref: galleryBlobs.guide,
-      mediaType: 'application/pdf',
-      fileName: 'login-failure.pdf',
-    },
-  },
-  {
-    type: 'attachment',
-    name: 'login-failure.pdf',
-    id: 'a2',
-    mediaType: 'application/pdf',
-    sizeBytes: 120334,
-    sha256: 'demo-pdf',
-  },
-  { type: 'text', text: ', the screenshot from CI is ' },
+  { type: 'text', text: 'The guide is ' },
+  { type: 'document', source: { type: 'ref', ref: galleryBlobs.guide, mediaType: 'application/pdf', fileName: 'guide.pdf' } },
+  sentAttachment('a3'),
+  { type: 'text', text: ', the screenshot is ' },
   { type: 'image', source: { type: 'ref', ref: galleryBlobs.screenshot, mediaType: 'image/png', width: 480, height: 300 } },
-  {
-    type: 'attachment',
-    name: 'login-fail.png',
-    id: 'a3',
-    mediaType: 'image/png',
-    sizeBytes: 48211,
-    sha256: 'demo-png',
-  },
-  { type: 'text', text: ', the recording of it is ' },
+  sentAttachment('a1'),
+  { type: 'text', text: ', and the recording is ' },
   { type: 'video', source: { type: 'ref', ref: galleryBlobs.recording, mediaType: 'video/webm', width: 320, height: 180 } },
-  {
-    type: 'attachment',
-    name: 'login-fail.webm',
-    id: 'a4',
-    mediaType: 'video/webm',
-    sizeBytes: 23336,
-    sha256: 'demo-webm',
-  },
-  { type: 'text', text: ' and its log is ' },
-  {
-    type: 'attachment',
-    name: 'ci.log',
-    id: 'a5',
-    mediaType: 'text/plain',
-    sizeBytes: 2048,
-    sha256: 'demo-log',
-    snippet: pastedSnippet,
-  },
+  sentAttachment('a2'),
+  { type: 'text', text: '. Include the voice-over ' },
+  sentAttachment('a11'),
+  { type: 'text', text: ' in the build ' },
+  sentAttachment('a13'),
   { type: 'text', text: '. The manifest on my laptop is ' },
   {
     type: 'reference',
@@ -1453,13 +1415,13 @@ const composerDrafts = {
 const lineCapsulesBubble: UserContentBlock[] = [
   { type: 'text', text: 'Before: ' },
   { type: 'image', source: { type: 'ref', ref: galleryBlobs.screenshot, mediaType: 'image/png', width: 480, height: 300 } },
-  { type: 'attachment', name: 'before.png', id: 'a6', mediaType: 'image/png', sizeBytes: 48211, sha256: 'demo-before' },
+  sentAttachment('a1'),
   { type: 'text', text: '\nAfter: ' },
-  { type: 'image', source: { type: 'ref', ref: galleryBlobs.screenshot, mediaType: 'image/png', width: 480, height: 300 } },
-  { type: 'attachment', name: 'after.png', id: 'a7', mediaType: 'image/png', sizeBytes: 48011, sha256: 'demo-after' },
-  { type: 'text', text: '\nThe log ' },
-  { type: 'attachment', name: 'ci.log', id: 'a8', mediaType: 'text/plain', sizeBytes: 2048, sha256: 'demo-log', snippet: pastedSnippet },
-  { type: 'text', text: ' shows the padding change landing after the layout pass, which is why the modal jumps by one column on the first frame.' },
+  { type: 'image', source: { type: 'ref', ref: galleryBlobs.chart, mediaType: 'image/png', width: 480, height: 300 } },
+  sentAttachment('a6'),
+  { type: 'text', text: '\nThe notes ' },
+  { ...sentAttachment('a12'), snippet: '# Release notes\n\n## 2.4.0' },
+  { type: 'text', text: ' cover the changes to the sign-in page.' },
 ]
 const userBubble = [
   {
@@ -1594,7 +1556,7 @@ const editHost: MessageEditHost = {
       {
         type: 'user', id: request.operationId, turnId: request.operationId,
         createdAt: new Date().toISOString(), model: demoModel,
-        content: request.content as UserContentBlock[], preamble: null,
+        content: sessionUploads.received(request.content), preamble: null,
       },
       {
         type: 'text', id: `reply-${request.operationId}`,
@@ -2440,7 +2402,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="Attachments in a Message"
-        note="What the agent gave the user with jush attachment upload, delivered as a block of its own: <attachment id=&quot;a3&quot; /> on a line of its own. An image, and a video’s first frame with its play mark, is a tile: scaled down with its proportions kept to fit a third of the message’s width less the two 8px gaps, and 240px tall, never enlarged and never cropped, so three fill a line; the tall page and the wide timeline each show whole. Its box comes from its record’s pixel size before its bytes arrive and follows the message’s width; the demo’s record carries no size, so its frame is 16:9 until it arrives. Every image has a 1px edge in the theme’s faint line over its outermost pixels and the same small corner as the tile, so a screenshot on white or on dark does not melt into the page. One whose bytes did not come keeps its box, with the faint edge and the ImageOff mark at its middle in place of the browser’s broken picture, and loads again by itself when the page reaches the backend again, is shown again, or comes back online. A lone one stands on a line of its own 12px from the text above and below; images and videos whose blocks follow each other stand side by side 8px apart and wrap. Resting the pointer on any of them for 300 ms shows it large in a card above it, with its name and pixel size under it; a phone shows none. A click opens an image or a video in the frame’s Attachments window: the bar names it, gives its place among the conversation’s pictures and videos, 3 / 12, between Previous and Next, and offers Download; the arrow keys step through them, Left and Up back, Right and Down on, a picture zooms with the wheel or a pinch, pans by dragging, and a double-click switches between fitting the window and its own size, and a video plays under Jush’s frosted capsule of controls, whose Left and Right move the playhead. An image or a video opens as its own copy, the bytes its tile shows, whatever became of the file it was uploaded from: the chart’s file has changed since. The card of another file opens the file it was uploaded from in Files while the device is online and has the file, and its copy otherwise, so the switch shows the two. Audio is its inline player. Any other file is a card, 360px wide at most, with the file tree’s icon, its name, and its kind and size: a click opens it in its window: the file it was uploaded from, as it is now, in the File view, as a link to it opens, while its device is the conversation’s, online, and has the file; otherwise the attachment’s copy, previewed as the File view previews a file. Only Download downloads. The switch simulates the device going offline: the guide and the build then open their copies, the release notes, whose file is gone, always do; cards on consecutive lines stack. The tag in a sentence, and a link to attachment:a3, are text, and a number the conversation does not have says so in the block’s place. In a list, a screenshot’s block on the line after an item’s words stands on its own line under them, and two stand side by side under them. A picture of the device a reply names by its path, ![chart](out/chart.png), is shown as the tile of the copy the backend made when the reply ended, as an attachment’s is, and the page reads no device to show it: while its copy is being made it is a box with its alt text, and a picture the backend could not copy, or kept no copy of, is a link to its file’s path, with why in parentheses when it is known. A click on a copy opens it in the Media tab, as it does an attachment’s, whatever became of the file."
+        note="What the agent gave the user with jush attachment upload, delivered as a block of its own: <attachment id=&quot;a3&quot; /> on a line of its own. An image, and a video’s first frame with its play mark, is a tile: scaled down with its proportions kept to fit a third of the message’s width less the two 8px gaps, and 240px tall, never enlarged and never cropped, so three fill a line; the tall page and the wide timeline each show whole. Its box comes from its record’s pixel size before its bytes arrive and follows the message’s width; the demo’s record carries no size, so its frame is 16:9 until it arrives. Every image has a 1px edge in the theme’s faint line over its outermost pixels and the same small corner as the tile, so a screenshot on white or on dark does not melt into the page. One whose bytes did not come keeps its box, with the faint edge and the ImageOff mark at its middle in place of the browser’s broken picture, and loads again by itself when the page reaches the backend again, is shown again, or comes back online. A lone one stands on a line of its own 12px from the text above and below; images and videos whose blocks follow each other stand side by side 8px apart and wrap. Resting the pointer on any of them for 300 ms shows it large in a card above it, with its name and pixel size under it; a phone shows none. A click opens an image or a video in the frame’s Attachments window: the bar names it, gives its place among the conversation’s pictures and videos, 3 / 12, between Previous and Next, and offers Download; the arrow keys step through them, Left and Up back, Right and Down on, a picture zooms with the wheel or a pinch, pans by dragging, and a double-click switches between fitting the window and its own size, and a video plays under Jush’s frosted capsule of controls, whose Left and Right move the playhead. An image or a video opens as its own copy, the bytes its tile shows, whatever became of the file it was uploaded from: the chart’s file has changed since. The card of another file opens the file it was uploaded from in Files while the device is online and has the file, and its copy otherwise, so the switch shows the two. Audio plays in place. Download at the end of the player saves the file without interrupting playback or seeking. Any other file is a card, 360px wide at most, with the file tree’s icon, its name, and its kind and size: a click opens it in its window: the file it was uploaded from, as it is now, in the File view, as a link to it opens, while its device is the conversation’s, online, and has the file; otherwise the attachment’s copy, previewed as the File view previews a file. Download saves the stored copy, including a PDF, without opening it. The switch simulates the device going offline: the guide and the build then open their copies, the release notes, whose file is gone, always do; cards on consecutive lines stack. The tag in a sentence, and a link to attachment:a3, are text, and a number the conversation does not have says so in the block’s place. In a list, a screenshot’s block on the line after an item’s words stands on its own line under them, and two stand side by side under them. A picture of the device a reply names by its path, ![chart](out/chart.png), is shown as the tile of the copy the backend made when the reply ended, as an attachment’s is, and the page reads no device to show it: while its copy is being made it is a box with its alt text, and a picture the backend could not copy, or kept no copy of, is a link to its file’s path, with why in parentheses when it is known. A click on a copy opens it in the Media tab, as it does an attachment’s, whatever became of the file."
       >
         <GallerySpecimen variant="the conversation’s device, simulated for every specimen below" wide>
           <Switch v-model="deviceOnline" label="Device online" />
@@ -2461,7 +2423,7 @@ onBeforeUnmount(() => {
         <GallerySpecimen variant="a run of five, wrapping" wide>
           <GalleryMessageFiles :files="sessionFiles" :cwd="project.root" :content="fiveMediaMarkdown" />
         </GallerySpecimen>
-        <GallerySpecimen variant="a voice-over, played where it is" wide>
+        <GallerySpecimen variant="a voice-over with playback, seeking and Download" wide>
           <GalleryMessageFiles :files="sessionFiles" :cwd="project.root" :content="audioAttachmentMarkdown" />
         </GallerySpecimen>
         <GallerySpecimen variant="files as cards, the tag in a sentence, a missing number, a recording of unknown size" wide>
@@ -2506,7 +2468,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="UserBlock"
-        note="User; files as capsules where they were put: pointed at, an image or a video shows large in its preview card after 300 ms, with the file’s name and pixel size under it, and a text file its opening lines; Markdown, shown as it was typed and highlighted as the composer highlights it, every mark kept and dimmed, a heading bold, code in monospace and its colors; pending steer, queued, and stuck. A message waiting to be sent, as a steer or queued, stands back from the sent ones: dimmer words on half a bubble’s fill, with Send, Recall and Delete in its last row, whose hovered fill stands as far from the bubble’s bottom as from its start, and what happens to it at the row’s end, the clock’s Sending soon or the queue’s Queued; its words keep their place as it is sent. Long messages have a view of their own: Lengths."
+        note="Files in a sent message open their stored copies with Download. In the composer they stay editable. Pointed at, an image or a video shows large in its preview card after 300 ms, with the file’s name and pixel size under it, and a text file its opening lines; Markdown, shown as it was typed and highlighted as the composer highlights it, every mark kept and dimmed, a heading bold, code in monospace and its colors; pending steer, queued, and stuck. A message waiting to be sent, as a steer or queued, stands back from the sent ones: dimmer words on half a bubble’s fill, with Send, Recall and Delete in its last row, whose hovered fill stands as far from the bubble’s bottom as from its start, and what happens to it at the row’s end, the clock’s Sending soon or the queue’s Queued; its words keep their place as it is sent. Long messages have a view of their own: Lengths."
       >
         <div class="specimen-stack specimen-stack-loose">
           <GallerySpecimen
@@ -2534,17 +2496,13 @@ onBeforeUnmount(() => {
             variant="files in the text"
             wide
           >
-            <div class="gallery-frame gallery-user-frame bg-surface">
-              <UserBlock :content="attachmentBubble" />
-            </div>
+            <GalleryMessageFiles :files="sessionFiles" :cwd="project.root" :content="attachmentBubble" />
           </GallerySpecimen>
           <GallerySpecimen
             variant="files on consecutive lines"
             wide
           >
-            <div class="gallery-frame gallery-user-frame bg-surface">
-              <UserBlock :content="lineCapsulesBubble" />
-            </div>
+            <GalleryMessageFiles :files="sessionFiles" :cwd="project.root" :content="lineCapsulesBubble" />
           </GallerySpecimen>
           <GallerySpecimen
             variant="Markdown · as typed, highlighted"
@@ -3504,6 +3462,7 @@ onBeforeUnmount(() => {
                   :running="turnFlow.state.phase === 'running' || turnFlow.startingTurn.value"
                   :compacting="turnFlow.state.phase === 'compacting'"
                   :flow="turnFlow"
+                  :file-host="sessionUploads"
                   :send-next-waiting="turnNextWaiting"
                   @send="turnFlow.turn"
                   @steer="turnFlow.steer"
@@ -4215,6 +4174,7 @@ onBeforeUnmount(() => {
                     :compacting="session.phase === 'compacting'"
                     :usage="session.contextUsage ?? undefined"
                     :flow="sessionFlow"
+                    :file-host="sessionUploads"
                     @send="sessionFlow.turn"
                     @steer="sessionFlow.steer"
                     @queue="sessionFlow.queue"
@@ -4640,6 +4600,7 @@ onBeforeUnmount(() => {
             :usage="session.contextUsage ?? undefined"
             :archived="session.archived"
             :flow="sessionFlow"
+            :file-host="sessionUploads"
             @restore="session.archived = false"
             @send="sessionFlow.turn"
             @steer="sessionFlow.steer"

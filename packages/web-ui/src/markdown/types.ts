@@ -134,10 +134,13 @@ export interface ConversationFiles {
    */
   shareReplyBlock?(tag: string, id: string, title: string): void
   /**
-   * Opens attachment `id`, a file that is no image, video or audio, in the
-   * conversation's windows through the `attachment` intent, previewed from its copy; absent
-   * while no plugin the user has on opens it, as on a share, and its card then
-   * only offers Download.
+   * Where the owner can read an original upload from a sent message. A share
+   * can show media in the transcript but has no access to these originals.
+   */
+  sentFileUrl?(sha256: string, mediaType: string): string | undefined
+  /**
+   * Opens the stored copy of attachment `id` through the `attachment` intent.
+   * Without a plugin that opens it, a card only offers Download.
    */
   openAttachment?(id: string, attachment: MessageAttachment): void
   /**

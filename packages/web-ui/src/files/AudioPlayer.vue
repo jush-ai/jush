@@ -3,6 +3,7 @@ import { Pause, Play } from '@lucide/vue'
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { ICON_PX } from '../ui/icon-metrics'
 import { clock } from './clock'
+import DownloadButton from './DownloadButton.vue'
 import { t } from './locales/text'
 import { dropSource } from './preview'
 import { waveformOf } from './waveform'
@@ -103,7 +104,7 @@ onBeforeUnmount(() => {
     the padding is the same above, below and left of it.
   -->
   <span
-    class="audio-player inline-flex w-[min(100%,320px)] select-none items-center gap-2.5 rounded-2xl border border-line bg-surface-float p-1.5 pr-3 align-middle"
+    class="audio-player inline-flex w-[min(100%,320px)] select-none items-center gap-2.5 rounded-2xl border border-line bg-surface-float p-1.5 align-middle"
     data-audio-player
   >
     <audio
@@ -159,6 +160,7 @@ onBeforeUnmount(() => {
         >
       </span>
     </span>
+    <DownloadButton :source="props" size="sm" />
   </span>
 </template>
 

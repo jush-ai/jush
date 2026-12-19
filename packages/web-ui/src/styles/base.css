@@ -2444,7 +2444,8 @@ html[data-theme="light"] .file-pill {
 /* Where the system has a menu of its own for a picture, as on an iPhone, a
    message's picture keeps it (`markdown/render.ts`), whatever around it takes
    the long press for the page. */
-.markdown-body :where(.media-lone, .media-run) img {
+.markdown-body :where(.media-lone, .media-run) img,
+.message-capsule-line[role="button"] img {
   -webkit-touch-callout: default;
 }
 

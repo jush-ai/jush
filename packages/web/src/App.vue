@@ -27,7 +27,7 @@ import UpdateFailedScreen from '@jush-ai/web-ui/ui/UpdateFailedScreen.vue'
 import UpdatingScreen from '@jush-ai/web-ui/ui/UpdatingScreen.vue'
 import { update } from './state/update'
 import MediaViewer from '@jush-ai/web-ui/files/MediaViewer.vue'
-import { provideBlobUrl } from '@jush-ai/web-ui/agent/media-source'
+import { providePageBlobs } from './api/blobs'
 import { provideKeepPicture } from '@jush-ai/web-ui/agent/comments/pictures'
 import { provideMediaViewer } from '@jush-ai/web-ui/files/media-viewer'
 import DevicePairingDialog from '@jush-ai/web-ui/devices/DevicePairingDialog.vue'
@@ -51,7 +51,7 @@ import { useWork } from './conversation/work'
 import { useResources } from './state/resources'
 import { useSession } from './auth/session'
 import { claimDevice, useInstallCommands } from './devices/pairing'
-import { blobUrl, keepPicture } from './api/uploads'
+import { keepPicture } from './api/uploads'
 import { providePageHost } from '@jush-ai/web-ui/plugins/page'
 import { provideEnterOnPhone } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
 import { usePreferences } from './state/preferences'
@@ -63,7 +63,7 @@ import { usePageDebugging } from './debug/page-debugging'
 import { usePasskeyOffer } from './auth/passkey-offer'
 import PasswordChoice from './auth/PasswordChoice.vue'
 import { attended, glance, opened, shown } from './state/attention'
-provideBlobUrl(blobUrl)
+providePageBlobs()
 provideKeepPicture(keepPicture)
 /** How many recent conversations the search window lists before the user types. */
 const RECENT_CONVERSATIONS = 20

@@ -5,7 +5,8 @@ import { useTranscript } from '../edit-selection'
 import { useMediaAddress } from '../media-source'
 import { capsuleMedium } from '../transcript-pictures'
 import AttachmentCapsule from './AttachmentCapsule.vue'
-import { useCapsuleOpening } from './capsule-opening'
+import { pressOnKey } from '../../ui/button-events'
+import { capsuleOpening } from './capsule-opening'
 import { useMessageFiles } from '../../markdown/message-files'
 import { useTransfers, type MessageCapsule } from './capsules'
 
@@ -13,8 +14,8 @@ import { useTransfers, type MessageCapsule } from './capsules'
  * A file's capsule where it stands in a message: in the composer's editor,
  * through its node view, and in a sent message as it is drawn
  * (`SentMessage`). A click in the conversation opens the file: a picture or
- * a video in the page's viewer, at its place among the transcript's, and any
- * other file on the conversation's device where a plugin opens it.
+ * a video in the page's viewer, at its place among the transcript's, or the
+ * file on the conversation's device or in the owner's uploads.
  */
 const props = defineProps<{
   /** The file as the message's node carries it. */
@@ -39,25 +40,20 @@ const transfer = computed(() => {
 const viewer = props.editable ? null : useMediaViewer()
 const address = props.editable ? null : useMediaAddress()
 const transcript = useTranscript()
-/** The picture or the video the file shows large; null for a file of another kind, or in a composer. */
 const files = useMessageFiles()
-const medium = computed(() => (capsule.value && address ? capsuleMedium(capsule.value, address, files()) : null))
-/**
- * Any other file on another device is not on the conversation's device, so it
- * opens nothing.
- */
-const { opens, open: openFile } = useCapsuleOpening(
-  () => props.editable || medium.value !== null,
-  () => capsule.value?.device ? null : capsule.value?.path,
-)
-
-function open(event: MouseEvent): void {
-  const shown = medium.value
-  if (shown && viewer)
-    viewer.show({ ...shown, row: transcriptRowOf(event.currentTarget instanceof Element ? event.currentTarget : null) }, transcript?.pictures)
-  else
-    openFile()
-}
+const open = computed(() => {
+  if (!capsule.value || !address || !viewer)
+    return null
+  const file = capsule.value
+  const current = files()
+  const medium = capsuleMedium(file, address, current)
+  if (!medium)
+    return capsuleOpening(file, current)
+  return (event: MouseEvent) => {
+    const row = transcriptRowOf(event.currentTarget instanceof Element ? event.currentTarget : null)
+    viewer.show({ ...medium, row }, transcript?.pictures)
+  }
+})
 </script>
 
 <template>
@@ -67,9 +63,14 @@ function open(event: MouseEvent): void {
     :transfer="transfer"
     :selected="selected"
     :retryable="!!transfers?.retry"
-    :class="opens || medium ? 'cursor-pointer' : ''"
+    :class="open ? 'cursor-pointer' : ''"
+    :role="open ? 'button' : undefined"
+    :tabindex="open ? 0 : undefined"
+    data-drawn-target
     data-drag-handle
-    @click="open"
+    @click="open?.($event)"
+    @keydown="open && pressOnKey($event)"
+    @keyup="open && pressOnKey($event)"
     @retry="transfers?.retry?.(capsule.id)"
   />
 </template>
