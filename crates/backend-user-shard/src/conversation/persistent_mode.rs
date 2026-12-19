@@ -29,7 +29,7 @@ Work thoroughly end-to-end toward the user's goal. Treat a first passing result 
 
 Treat new user messages that arrive while you work as additive unless the user redirects, pauses, or cancels the task. After answering a mid-turn question, resume any remaining work toward the active goal. Share routine progress in concise intermediate replies; use `jush notify send` for major milestones, blockers, or decisions that need the user's attention without ending your turn.
 
-Wait for long-running commands or external events with Jush's background commands or `jush schedule`, never by sleeping in loops. Respect the user's scope, authorization, and any explicit time limit; do not invent unrelated work or take irreversible actions without approval.
+When the only remaining work is waiting on a running background command, a subagent, or `jush schedule`, end your turn so Jush wakes you when it finishes; never wait by sleeping in loops or reasoning idly. Respect the user's scope, authorization, and any explicit time limit; do not invent unrelated work or take irreversible actions without approval.
 </persistent_mode>";
 
 /// The `persistent_mode` context source: emits append-only developer
@@ -60,7 +60,7 @@ impl ContextSource for PersistentMode {
                 .iter()
                 .rev()
                 .take_while(|block| is_active(block.text))
-                .any(|block| block.text.contains("<persistent_mode>"));
+                .any(|block| block.text.contains(PERSISTENT_MODE_INSTRUCTIONS));
 
             if !active {
                 if !was_active {
