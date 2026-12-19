@@ -165,7 +165,9 @@ pub async fn execute(
     result.map_err(|error| operation.failure(error, tab.id().as_str(), None))
 }
 
-/// Set and verify the file list on an enabled browser file input.
+/// Give the files to an enabled file input. Chrome dispatches the input and
+/// change events before it answers. A page may take the files and clear or
+/// replace the input in either handler, so its later value is not a receipt.
 async fn attach(
     tab: &BrowserTab,
     input: &element::TargetElement,
@@ -206,19 +208,6 @@ async fn attach(
                 )
                 .await?;
             operation.complete_input();
-            let attached: usize = element::call(
-                tab.page(),
-                input,
-                "function() { return this.files.length; }",
-                vec![],
-            )
-            .await?;
-            if attached != files.len() {
-                return Err(BrowserError::NotActionable {
-                    condition: "the page did not retain the attached files".into(),
-                    interceptor: None,
-                });
-            }
             Ok(())
         })
         .await
