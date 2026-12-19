@@ -37,7 +37,7 @@ const tone = computed(() => conversationDotTone(props.conversation))
       :label="tone === 'attention' ? t('dot.needsYou') : undefined"
     />
   </template>
-  <span v-else class="flex size-3.5 shrink-0 items-center justify-center phone:size-4 phone:[&>*]:scale-[1.35]">
+  <span v-else class="flex size-3.5 shrink-0 items-center justify-center phone:size-4 phone:[&>*]:scale-(--conversation-dot-scale)">
     <StatusDot v-if="tone === 'attention'" tone="attention" :label="t('dot.needsYou')" />
     <StatusDot v-else-if="tone" :tone="tone" :breathing="conversation.status === 'active'" />
     <StatusDot v-else tone="muted" ring />
