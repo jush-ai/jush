@@ -29,10 +29,8 @@ pub struct ResumePoint {
 /// The first other block stops the scan; reaching the block that opened the
 /// turn makes it a rerun.
 ///
-/// Recovery is this one mechanism. A transient provider failure and a human
-/// asking to continue a dead turn ask the same question, how the turn gets
-/// finished, and the answer depends only on what has already left the process,
-/// never on which of the two asked or how the turn died.
+/// On-disk recovery and human Resume use this mechanism. It depends only on
+/// what may already have left the process, never on how the turn died.
 ///
 /// A caller must not branch on the failure kind. A terminal error can arrive
 /// after ten minutes of tool calls as easily as before the first token, so
@@ -42,8 +40,10 @@ pub struct ResumePoint {
 /// The scan stops at the first block someone may already have acted on, since
 /// blocks stream outward as they are produced and become effects that cannot be
 /// recalled: rendering, posting, running the tool. A tool call stops it
-/// whatever its status, as one still executing outlived the process and whether
-/// its effect landed is unknown. A rerun spares the model a continuation
+/// whatever its status, as one still executing on disk may have outlived the
+/// process and whether its effect landed is unknown. (In-process stream
+/// failures before `run_tools()` begins handle drafted, unexecuted tool calls
+/// directly in `agent-session`.) A rerun spares the model a continuation
 /// attached to a stub of its own aborted output.
 ///
 /// `retry` ([`rewind`]) is not recovery: it discards the whole turn for a
@@ -85,7 +85,7 @@ pub fn unwind(blocks: &[Block], cut: usize) -> Vec<Block> {
 }
 
 /// Whether a block is a leftover of an attempt that nobody can have acted on.
-fn is_leftover(block: &Block) -> bool {
+pub fn is_leftover(block: &Block) -> bool {
     match block {
         Block::Thinking(_) | Block::Error(_) => true,
         // Reasoning; a step the vendor ran is work done, which the next

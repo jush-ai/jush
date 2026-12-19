@@ -24,8 +24,9 @@ pub use compaction::{
     summary_text,
 };
 pub use cut::{
-    CutError, ForkEnd, ResumePoint, Rewind, before_input, ended_turn, ended_turn_answer, fork_prefix, last_answer, last_failure, side_end,
-    last_assistant_text, last_turn, resume_point, resume_point_within, rewind, turn_of, turn_record, unwind,
+    CutError, ForkEnd, ResumePoint, Rewind, before_input, ended_turn, ended_turn_answer,
+    fork_prefix, is_leftover, last_answer, last_assistant_text, last_failure, last_turn,
+    resume_point, resume_point_within, rewind, side_end, turn_of, turn_record, unwind,
 };
 pub use earlier::{Earlier, UserInput, user_input};
 pub use ids::{IdSource, RandomIds};

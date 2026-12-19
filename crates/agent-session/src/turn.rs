@@ -54,14 +54,14 @@ use jush_agent_store::{Kind, StoreError, changes, media, media::ModelView};
 use jush_agent_transcript::{
     PendingCall,
     estimate::context_tokens,
-    resume_point_within, tool_input,
+    is_leftover, tool_input,
 };
 use jush_provider_common::{
     ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun,
 };
 use jush_shared_types::{
     Block, BlockId, InstructionEntry, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView,
-    PERSISTENT_MODE_SOURCE, ToolView, USER_TIME_SOURCE,
+    PERSISTENT_MODE_SOURCE, ToolCallStatus, ToolView, USER_TIME_SOURCE,
 };
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -477,10 +477,13 @@ async fn stream(
             s.update(|core| core.set_stage(TurnStage::Preparing));
             return Ok(Streamed::Filtered(failure.message));
         }
-        // A scan that passes the whole window cuts before it.
-        let unwindable = s.read(|core| match resume_point_within(core.transcript.blocks()) {
-            Some(point) => core.transcript.start() + point.cut <= start,
-            None => core.transcript.start() > 0,
+        // Within `stream()`, `run_tools()` has not started for anything written
+        // since `start`, so drafted unexecuted tool calls can still be unwound
+        // cleanly on retry without weakening disk crash-recovery rules in
+        // `cut.rs`.
+        let unwindable = s.read(|core| {
+            let local_start = start.saturating_sub(core.transcript.start());
+            attempt_unwindable(&core.transcript.blocks()[local_start..])
         });
         // Refused for combined audio despite local budgeting (for example a
         // container-probe discrepancy or an undocumented lower cap): omit all
@@ -543,6 +546,19 @@ async fn stream(
             }
         }
         if !(unwindable && policy.retries(attempt, &failure)) {
+            if let Err(error) = strip_unexecuted_calls(s, start).await {
+                s.read(|core| {
+                    session_log!(
+                        core,
+                        warn,
+                        event = "model_request.strip_unexecuted_calls_failed",
+                        node = %core.id,
+                        turn = %core.turn(),
+                        error = %error,
+                        "failed to persist cleanup of unexecuted tool calls; recording original provider failure"
+                    );
+                });
+            }
             let report = ErrorReport::from(&failure);
             s.update(|core| {
                 core.set_last_failure_retry_after(failure.retry_after);
@@ -602,6 +618,59 @@ async fn compact_before_request(
         s.update(|core| core.push_resume(None));
     }
     Ok(compacted)
+}
+
+/// Whether a block drafted during `stream()` is an unexecuted tool call that
+/// never entered `run_tools()`.
+fn is_unexecuted_call(block: &Block) -> bool {
+    matches!(
+        block,
+        Block::ToolCall(call)
+            if call.status == ToolCallStatus::Executing && call.output.is_empty()
+    )
+}
+
+/// Whether every block written by the current `stream()` attempt can be
+/// unwound cleanly before retrying.
+fn attempt_unwindable(blocks: &[Block]) -> bool {
+    blocks
+        .iter()
+        .all(|block| is_leftover(block) || is_unexecuted_call(block))
+}
+
+/// Strips drafted, unexecuted tool calls appended after the last `Response` in
+/// `blocks[start..]` before recording a terminal stream failure, so a call
+/// that never ran is neither marked aborted nor left to block a clean Resume.
+async fn strip_unexecuted_calls(s: &SessionShared, start: usize) -> Result<(), StoreError> {
+    let rewritten = s.read(|core| {
+        let blocks = core.transcript.blocks();
+        let local_start = start.saturating_sub(core.transcript.start());
+        let tail_start = blocks[local_start..]
+            .iter()
+            .rposition(|block| matches!(block, Block::Response(_)))
+            .map_or(local_start, |pos| local_start + pos + 1);
+        if !blocks[tail_start..].iter().any(is_unexecuted_call) {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(blocks.len());
+        kept.extend_from_slice(&blocks[..tail_start]);
+        kept.extend(
+            blocks[tail_start..]
+                .iter()
+                .filter(|block| !is_unexecuted_call(block))
+                .cloned(),
+        );
+        for index in tail_start..kept.len() {
+            let sender_below = kept[index].run().is_some();
+            let run = changes::run_of(&kept[..index], &kept[index], sender_below);
+            kept[index].set_run(run);
+        }
+        Some(kept)
+    });
+    if let Some(blocks) = rewritten {
+        persist::commit_rewrite(s, blocks).await?;
+    }
+    Ok(())
 }
 
 /// Drops what a failed attempt wrote, cutting the history to its first
