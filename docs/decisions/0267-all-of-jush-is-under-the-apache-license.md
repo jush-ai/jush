@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: superseded by 0436
 ---
 
 # All of Jush is under the Apache License 2.0

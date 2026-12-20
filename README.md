@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="#license"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
+  <a href="#license"><img alt="License" src="https://img.shields.io/badge/license-MITNC--1.0-red"></a>
   <a href="https://github.com/jush-ai/jush/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/jush-ai/jush"></a>
   <a href="https://github.com/jush-ai/jush/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jush-ai/jush/actions/workflows/ci.yml/badge.svg"></a>
 </p>
@@ -171,4 +171,4 @@ Pi and herdr, feature by feature: [Jush compared](docs/comparison.md).
 
 ## License
 
-Jush is released under the [Apache License 2.0](LICENSE).
+Jush is released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

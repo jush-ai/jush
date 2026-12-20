@@ -160,5 +160,5 @@ contract for one vendor family. For the steps, see
 
 ## License
 
-Jush is under the [Apache License 2.0](LICENSE), and a contribution falls
-under it, as its section 5 says.
+Jush is under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). By
+contributing, you agree that your contributions are licensed under it.

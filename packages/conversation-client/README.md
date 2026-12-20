@@ -37,5 +37,5 @@ Jush has no TypeScript SDK. The client drives a conversation the backend runs.
 It does not run Jush's agent itself
 ([ARCHITECTURE.md](../../ARCHITECTURE.md)).
 
-Part of [Jush](../../README.md). The package is under the Apache License 2.0.
+Part of [Jush](../../README.md). The package is under the MIT + NO CLAUDE License (MITNC-1.0).
 For the text, see [LICENSE](../../LICENSE).

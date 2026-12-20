@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="#授權條款"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
+  <a href="#授權條款"><img alt="License" src="https://img.shields.io/badge/license-MITNC--1.0-red"></a>
   <a href="https://github.com/jush-ai/jush/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/jush-ai/jush"></a>
   <a href="https://github.com/jush-ai/jush/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jush-ai/jush/actions/workflows/ci.yml/badge.svg"></a>
 </p>
@@ -161,4 +161,4 @@ Jush 與 OpenHands、Orca、T3 Code、DeepSeek Harness、opencode、Pi、herdr �
 
 ## 授權條款
 
-Jush 以 [Apache License 2.0](LICENSE) 發布。
+Jush 以 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 發布。
