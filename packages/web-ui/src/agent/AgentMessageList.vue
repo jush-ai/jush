@@ -465,29 +465,6 @@ const scrollArea = ref<InstanceType<typeof ScrollArea>>()
 const scrollContainer = computed(() => scrollArea.value?.el)
 const viewportHeight = ref(0)
 
-// A flick can take the browser past the painted rows before the scroll event,
-// even on a reversal into mounted rows. Let the last frame travel at most
-// an eighth of a view, within the painted margin. The sticky box holds the
-// rows and their marks together until the next frame replaces them.
-const paintSpace = ref<HTMLElement>()
-const paintGuard = ref<HTMLElement>()
-
-// Use only the scroller's actual position. The virtual position already
-// includes a resize or page correction when the old rows are measured.
-// Move the guard in half-margin steps, without rendering the rows again.
-function placePaintGuard(top: number): void {
-  const space = paintSpace.value
-  const box = paintGuard.value
-  if (!space || !box || !viewportHeight.value)
-    return
-  const step = Math.max(1, Math.floor(viewportHeight.value / 16))
-  const origin = Math.max(0, Math.floor(top / step) * step)
-  space.style.height = `${origin}px`
-  box.style.translate = `0 ${-origin}px`
-  box.style.top = `${-2 * step}px`
-  box.style.bottom = `calc(100% - ${step}px)`
-}
-
 const {
   virtualizer,
   virtualItems,
@@ -509,7 +486,6 @@ const {
 } =
   useBlockVirtualizer(scrollContainer, renderBlocks, () => props.persistedScrollState, {
     keyOf,
-    onScrollTop: placePaintGuard,
     log: { conversation: () => logConversation.value, node: () => props.node ?? null },
     // A stream catches up on the first visible frame. Place that text as
     // existing content rather than gliding through it on the way to the end.
@@ -921,11 +897,9 @@ function blocksWithinReach(anchor: string): number {
 // where the reader left it, by the clearance it then has.
 watch(
   () => props.bottomOffset,
-  (height, before) => {
+  () => {
     if (!placed.value)
       return
-    if (height < before)
-      placePaintGuard(scrollContainer.value?.scrollTop ?? 0)
     const wasAtBottom = isAtBottom.value
     nextTick(() => {
       if (wasAtBottom)
@@ -947,7 +921,6 @@ useResizeObserver(scrollContainer, ([entry]) => {
   viewportHeight.value = height
   if (!height)
     return
-  placePaintGuard(scrollContainer.value?.scrollTop ?? 0)
   if (!placed.value)
     void nextTick(restoreScroll)
   else if (isAtBottom.value)
@@ -997,87 +970,77 @@ defineExpose({
       />
       <div
         v-else
-        class="w-full px-[var(--session-gutter,0px)]"
+        class="w-full overflow-y-clip px-[var(--session-gutter,0px)] pt-2"
         :style="{ paddingBottom: 'var(--transcript-clearance)' }"
       >
-        <!-- Keep the inset above the rows inside the guard, which starts at
-             the top of the scroller. The space it takes stays in the list. -->
+        <!-- Set the selection mode before layout and stop the dock's clearance
+             here. Changing either on a laid-out list restyles every row. -->
         <div
-          class="box-content overflow-y-clip pb-2"
+          ref="rowsRoot"
+          :data-drawn-selection="phone ? undefined : ''"
+          class="relative w-full"
           :style="{ height: `${totalSize - rowsShift}px`, '--transcript-clearance': 'initial' }"
         >
-          <div ref="paintSpace" />
-          <div ref="paintGuard" class="sticky h-0">
-            <!-- Set the selection mode before layout and stop the dock's
-                 clearance above. Changing either restyles every row. -->
+          <DrawnSelection v-if="!phone" :root="rowsRoot" />
+          <CommentLayer
+            v-if="commenting"
+            ref="comments"
+            :root="rowsRoot"
+            :draws="onReplies"
+            :text-of="replyText"
+            :commenting="commenting"
+            :sent="sentComments ?? []"
+            :asking="asking"
+            :hold-for-reader="holdForReader"
+            :revealed-block-comment="revealedBlockComment"
+            @consume-reveal="consumeBlockReveal"
+          />
+          <!--
+            The rows slide to their places (`moveRows`): the clip keeps a sliding
+            row from enlarging the scrollable height, which would scroll the list.
+            Picture outlines share the rows' position but not this clip.
+          -->
+          <div class="absolute inset-0 overflow-y-clip">
             <div
-              ref="rowsRoot"
-              :data-drawn-selection="phone ? undefined : ''"
-              class="relative top-2 w-full"
-              :style="{ height: `${totalSize - rowsShift}px` }"
+              v-for="item in virtualItems"
+              :key="String(item.key)"
+              :data-index="item.index"
+              :data-block-id="renderBlocks[item.index]!.id"
+              :data-row-key="String(item.key)"
+              :ref="(el) => measureElement(el as Element)"
+              class="absolute inset-x-0 top-0 [--found-inset-x:max(0px,calc(var(--agent-pad-x,2rem)-0.5rem))]"
+              :style="{ transform: `translateY(${item.start - rowsShift}px)` }"
             >
-              <DrawnSelection v-if="!phone" :root="rowsRoot" />
-              <CommentLayer
-                v-if="commenting"
-                ref="comments"
-                :root="rowsRoot"
-                :draws="onReplies"
-                :text-of="replyText"
-                :commenting="commenting"
-                :sent="sentComments ?? []"
-                :asking="asking"
-                :hold-for-reader="holdForReader"
-                :revealed-block-comment="revealedBlockComment"
-                @consume-reveal="consumeBlockReveal"
-              />
-              <!--
-                The rows slide to their places (`moveRows`): the clip keeps a sliding
-                row from enlarging the scrollable height, which would scroll the list.
-                Picture outlines share the rows' position but not this clip.
-              -->
-              <div class="absolute inset-0 overflow-y-clip">
-                <div
-                  v-for="item in virtualItems"
-                  :key="String(item.key)"
-                  :data-index="item.index"
-                  :data-block-id="renderBlocks[item.index]!.id"
-                  :data-row-key="String(item.key)"
-                  :ref="(el) => measureElement(el as Element)"
-                  class="absolute inset-x-0 top-0 [--found-inset-x:max(0px,calc(var(--agent-pad-x,2rem)-0.5rem))]"
-                  :style="{ transform: `translateY(${item.start - rowsShift}px)` }"
+              <MessageEditRegion :muted="mutedIds.has(renderBlocks[item.index]!.id)">
+                <AgentMessageVirtualBlock
+                  :block="renderBlocks[item.index]!"
+                  :open="runs.isOpen(renderBlocks[item.index]!)"
+                  :is-thinking-streaming="isStreamingThinkingAt(item.index)"
+                  :is-text-streaming="isStreamingTextAt(item.index)"
+                  :show-assistant-footer="footerIds.has(renderBlocks[item.index]!.id)"
+                  :fork="fork ? rowActionsOf(renderBlocks[item.index]!).fork : undefined"
+                  :fork-state="forkStates.get(renderBlocks[item.index]!.id)"
+                  :share="share ? rowActionsOf(renderBlocks[item.index]!).share : undefined"
+                  :hide-fork="hideFork"
+                  :failure="failures?.[renderBlocks[item.index]!.id]"
+                  :summary-tokens="summaryTokens.get(renderBlocks[item.index]!.id)"
+                  :entering="isEntering(String(item.key))"
+                  :editable="renderBlocks[item.index]!.id === editableUserId"
+                  :regenerate="renderBlocks[item.index]!.id === regenerateId ? regenerate : undefined"
+                  :versions="versionChoices.get(renderBlocks[item.index]!.id)"
+                  v-bind="{ 'onUpdate:open': rowActionsOf(renderBlocks[item.index]!)['onUpdate:open'] }"
+                  @recall-steer="(id) => emit('recallSteer', id)"
+                  @interrupt-pending-steer="(id) => emit('interruptPendingSteer', id)"
+                  @retry-undelivered="(id) => emit('retryUndelivered', id)"
+                  @recall-queued="(id) => emit('recallQueued', id)"
+                  @send-queued="(id) => emit('sendQueued', id)"
+                  @edit-user="(id) => emit('editUser', id)"
+                  @edit-submission="(id) => emit('editSubmission', id)"
+                  @delete-unsent="(id) => emit('deleteUnsent', id)"
+                  @retry-load="emit('retryLoad')"
                 >
-                  <MessageEditRegion :muted="mutedIds.has(renderBlocks[item.index]!.id)">
-                    <AgentMessageVirtualBlock
-                      :block="renderBlocks[item.index]!"
-                      :open="runs.isOpen(renderBlocks[item.index]!)"
-                      :is-thinking-streaming="isStreamingThinkingAt(item.index)"
-                      :is-text-streaming="isStreamingTextAt(item.index)"
-                      :show-assistant-footer="footerIds.has(renderBlocks[item.index]!.id)"
-                      :fork="fork ? rowActionsOf(renderBlocks[item.index]!).fork : undefined"
-                      :fork-state="forkStates.get(renderBlocks[item.index]!.id)"
-                      :share="share ? rowActionsOf(renderBlocks[item.index]!).share : undefined"
-                      :hide-fork="hideFork"
-                      :failure="failures?.[renderBlocks[item.index]!.id]"
-                      :summary-tokens="summaryTokens.get(renderBlocks[item.index]!.id)"
-                      :entering="isEntering(String(item.key))"
-                      :editable="renderBlocks[item.index]!.id === editableUserId"
-                      :regenerate="renderBlocks[item.index]!.id === regenerateId ? regenerate : undefined"
-                      :versions="versionChoices.get(renderBlocks[item.index]!.id)"
-                      v-bind="{ 'onUpdate:open': rowActionsOf(renderBlocks[item.index]!)['onUpdate:open'] }"
-                      @recall-steer="(id) => emit('recallSteer', id)"
-                      @interrupt-pending-steer="(id) => emit('interruptPendingSteer', id)"
-                      @retry-undelivered="(id) => emit('retryUndelivered', id)"
-                      @recall-queued="(id) => emit('recallQueued', id)"
-                      @send-queued="(id) => emit('sendQueued', id)"
-                      @edit-user="(id) => emit('editUser', id)"
-                      @edit-submission="(id) => emit('editSubmission', id)"
-                      @delete-unsent="(id) => emit('deleteUnsent', id)"
-                      @retry-load="emit('retryLoad')"
-                    >
-                    </AgentMessageVirtualBlock>
-                  </MessageEditRegion>
-                </div>
-              </div>
+                </AgentMessageVirtualBlock>
+              </MessageEditRegion>
             </div>
           </div>
         </div>

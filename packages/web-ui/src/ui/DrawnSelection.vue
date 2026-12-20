@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { inTextField } from './context-menu'
 import { heldSelection, NO_SHAPES, selectionShapes, type DrawnShapes } from './drawn-selection'
 
@@ -22,6 +22,7 @@ const props = defineProps<{
 
 const layer = ref<HTMLElement>()
 const shapes = shallowRef<DrawnShapes>(NO_SHAPES)
+const hasShapes = computed(() => shapes.value.strips.length > 0 || shapes.value.pictures.length > 0)
 const active = ref(true)
 
 // The focus moving into a frame of the page's blurs the window first: the page still has it once that is done.
@@ -102,7 +103,8 @@ onBeforeUnmount(() => cancelAnimationFrame(frame))
 </script>
 
 <template>
-  <div ref="layer" data-drawn-selection-layer aria-hidden="true" class="drawn-selection pointer-events-none absolute inset-0 z-20" :class="{ 'drawn-selection-inactive': !active }">
+  <!-- Hide the blend layer while nothing is selected so Chromium does not hold a full-transcript mix-blend-mode layer idle. -->
+  <div v-show="hasShapes" ref="layer" data-drawn-selection-layer aria-hidden="true" class="drawn-selection pointer-events-none absolute inset-0 z-20" :class="{ 'drawn-selection-inactive': !active }">
     <div
       v-for="(strip, index) in shapes.strips"
       :key="`strip:${index}`"
