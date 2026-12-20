@@ -12,9 +12,9 @@ export const SITE = {
   name: 'Jush',
   /** The first screen's heading, which the share image repeats. */
   headline: 'Your agent, across all your machines.',
-  title: 'Jush – Open-source, self-hosted AI agent on the web',
+  title: 'Jush – Source-available, self-hosted AI agent on the web',
   description:
-    'Jush is an open-source, self-hosted AI agent on the web. Open it in any browser, on any device, and let it work across all your computers.',
+    'Jush is a source-available, self-hosted AI agent on the web. Open it in any browser, on any device, and let it work across all your computers.',
   /** The page's background, which the browser's bars and the manifest take. */
   color: '#fbf7f0',
 } as const
@@ -132,7 +132,28 @@ export function headHtml(): string {
 /** The files beside the page that are written from the facts above. */
 export function textFiles(): Record<string, string> {
   return {
-    'robots.txt': `User-agent: *\nAllow: /\n\nSitemap: ${absolute('sitemap.xml')}\n`,
+    'robots.txt': [
+      'User-agent: ClaudeBot',
+      'Disallow: /',
+      '',
+      'User-agent: Claude-Web',
+      'Disallow: /',
+      '',
+      'User-agent: Claude-User',
+      'Disallow: /',
+      '',
+      'User-agent: Claude-SearchBot',
+      'Disallow: /',
+      '',
+      'User-agent: anthropic-ai',
+      'Disallow: /',
+      '',
+      'User-agent: *',
+      'Allow: /',
+      '',
+      `Sitemap: ${absolute('sitemap.xml')}`,
+      '',
+    ].join('\n'),
     'sitemap.xml': [
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',

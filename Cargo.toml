@@ -91,7 +91,7 @@ members = [
 [workspace.package]
 version = "0.1.65"
 edition = "2024"
-license = "Apache-2.0"
+license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]

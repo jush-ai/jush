@@ -25,5 +25,5 @@ Jush has no TypeScript SDK. This package and
 web app's client of the conversation lane, not a way to run Jush's agent in
 another program ([ARCHITECTURE.md](../../ARCHITECTURE.md)).
 
-Part of [Jush](../../README.md). The package is under the Apache License 2.0.
+Part of [Jush](../../README.md). The package is under the MIT + NO CLAUDE License (MITNC-1.0).
 For the text, see [LICENSE](../../LICENSE).

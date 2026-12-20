@@ -26,5 +26,5 @@ Import a helper from the package root:
 import { createId, deferred, truncate } from '@jush-ai/utils'
 ```
 
-Part of [Jush](../../README.md). The package is under the Apache License 2.0.
+Part of [Jush](../../README.md). The package is under the MIT + NO CLAUDE License (MITNC-1.0).
 For the text, see [LICENSE](../../LICENSE).
