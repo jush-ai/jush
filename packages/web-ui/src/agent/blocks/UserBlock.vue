@@ -41,7 +41,6 @@ const props = defineProps<{
    * the attachment marks in its text; its content is then text alone.
    */
   attachments?: readonly ComposerAttachment[]
-  forceStuck?: boolean
   /**
    * A message the agent has not read yet, drawn faded, with what happens to it
    * said under it and its controls in view. It is one of two kinds:
@@ -393,8 +392,7 @@ watch(() => props.pending, measure, { flush: 'post' })
 <template>
   <div
     v-context-menu="menu"
-    class="group/user relative z-10 flex flex-col items-end bg-surface px-[var(--agent-pad-x,2rem)] pb-2 pt-1.5"
-    :class="forceStuck ? 'user-sticky' : ''"
+    class="group/user relative flex flex-col items-end px-[var(--agent-pad-x,2rem)] pb-2 pt-1.5"
   >
     <div v-if="origin" class="flex max-w-[80%] select-none items-center gap-1.5 pb-1 text-detail text-fg-subtle">
       <AlarmClock :size="ICON_PX.in24" class="shrink-0" aria-hidden="true" />
@@ -576,15 +574,5 @@ watch(() => props.pending, measure, { flush: 'post' })
 .user-waiting {
   --fill-color: color-mix(in srgb, var(--color-surface-card) 50%, var(--surface-current));
   background-color: var(--fill-color);
-}
-
-.user-sticky::after {
-  content: '';
-  position: absolute;
-  bottom: -32px;
-  inset-inline: 0;
-  height: 33px;
-  background: linear-gradient(to bottom, var(--color-surface), transparent);
-  pointer-events: none;
 }
 </style>

@@ -1435,12 +1435,6 @@ const queuedBubble = [
     text: 'Also add a case for the expired cookie.',
   },
 ]
-const stuckBubble = [
-  {
-    type: 'text' as const,
-    text: 'Do not touch the cookie helper. Only fix the assertion.',
-  },
-]
 const pendingSteerShown = ref(true)
 const queuedShown = ref(true)
 /**
@@ -2468,7 +2462,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="UserBlock"
-        note="Files in a sent message open their stored copies with Download. In the composer they stay editable. Pointed at, an image or a video shows large in its preview card after 300 ms, with the file’s name and pixel size under it, and a text file its opening lines; Markdown, shown as it was typed and highlighted as the composer highlights it, every mark kept and dimmed, a heading bold, code in monospace and its colors; pending steer, queued, and stuck. A message waiting to be sent, as a steer or queued, stands back from the sent ones: dimmer words on half a bubble’s fill, with Send, Recall and Delete in its last row, whose hovered fill stands as far from the bubble’s bottom as from its start, and what happens to it at the row’s end, the clock’s Sending soon or the queue’s Queued; its words keep their place as it is sent. Long messages have a view of their own: Lengths."
+        note="Files in a sent message open their stored copies with Download. In the composer they stay editable. Pointed at, an image or a video shows large in its preview card after 300 ms, with the file’s name and pixel size under it, and a text file its opening lines; Markdown, shown as it was typed and highlighted as the composer highlights it, every mark kept and dimmed, a heading bold, code in monospace and its colors; pending steer and queued. A message waiting to be sent, as a steer or queued, stands back from the sent ones: dimmer words on half a bubble’s fill, with Send, Recall and Delete in its last row, whose hovered fill stands as far from the bubble’s bottom as from its start, and what happens to it at the row’s end, the clock’s Sending soon or the queue’s Queued; its words keep their place as it is sent. Long messages have a view of their own: Lengths."
       >
         <div class="specimen-stack specimen-stack-loose">
           <GallerySpecimen
@@ -2543,17 +2537,6 @@ onBeforeUnmount(() => {
                 @recall="recallSpecimen((shown) => (queuedShown = shown))"
                 @send-now="queuedShown = false"
                 @delete="queuedShown = false"
-              />
-            </div>
-          </GallerySpecimen>
-          <GallerySpecimen
-            variant="stuck"
-            wide
-          >
-            <div class="gallery-frame gallery-user-frame bg-surface">
-              <UserBlock
-                :content="stuckBubble"
-                force-stuck
               />
             </div>
           </GallerySpecimen>
