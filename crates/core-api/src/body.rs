@@ -270,7 +270,7 @@ impl Lines {
 }
 
 /// A body whose broken rules are refused in words for the user, which the
-/// page shows as they are, such as a port forward's or a credential's.
+/// page shows as they are, such as a port forward's.
 pub trait Worded {
     /// The words for what `report` found broken.
     fn refusal(report: &garde::Report) -> String;

@@ -43,7 +43,7 @@
 //!
 //! A Fork copies history and configuration, not live state. The destination
 //! starts idle, with no queue, pending steer, edit receipt, child, running
-//! command or credential request.
+//! command or wait for the user.
 //!
 //! Attached devices are copied as configuration, but a device revoked before
 //! publication is left out, as its revocation detached it from the source.

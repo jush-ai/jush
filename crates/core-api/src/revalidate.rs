@@ -31,12 +31,11 @@ use jush_core_sync::etag_of_json;
 
 /// Whether the answer of a `GET` of `path`, relative to `/api`, holds a secret
 /// or is a session's own: the authentication routes except the passkey list,
-/// which names no secret, a credential's values, a schedule's URL secret
-/// and a subscription sign-in's code.
+/// which names no secret, a schedule's URL secret and a subscription
+/// sign-in's code.
 fn is_sensitive(path: &str) -> bool {
     path == "/auth"
         || (path.starts_with("/auth/") && path != "/auth/passkeys")
-        || path == "/credentials"
         || path.starts_with("/providers/subscription-login/")
         || path.ends_with("/secret")
 }

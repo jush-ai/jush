@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0443
 ---
 
 # One core runs Jush's agents, in the server and in any program

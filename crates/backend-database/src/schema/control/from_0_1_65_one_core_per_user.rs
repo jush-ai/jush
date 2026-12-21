@@ -7,6 +7,10 @@
 //! `users/<id>/search.sqlite`. The blobs stay in the object store, in the
 //! namespace each user has.
 //!
+//! The user's credentials become the values and secrets of the server's
+//! credentials plugin, each one's values sealed again for the plugin's
+//! secret; their requests, whose commands ended with the server, go.
+//!
 //! A core's database is written under another name and takes its own name when
 //! it is whole. The control database commits last, so a start that stops
 //! anywhere runs the step again: it writes each core's database anew and moves
@@ -14,10 +18,11 @@
 
 use std::path::Path;
 
+use jush_shared_types::Timestamp;
 use rusqlite::types::Value;
-use rusqlite::{Connection, Transaction, params_from_iter};
+use rusqlite::{Connection, Transaction, params, params_from_iter};
 
-use super::super::{ControlSteps, Migration, corrupt};
+use super::super::{ControlSteps, Migration, corrupt, corrupt_text};
 
 pub(super) const MIGRATION: Migration = Migration::Code(control_from_0_1_65_one_core_per_user);
 
@@ -56,7 +61,6 @@ const TABLES: &[(&str, &str)] = &[
     ("plugin_secrets", OF_USER),
     // A client an issuer gave the whole server: each core keeps using it.
     ("plugin_oauth_clients", "?1 = ?1"),
-    ("user_credentials", OF_USER),
     ("conversations", OF_USER),
     ("schedules", OF_CONVERSATIONS),
     ("schedule_runs", OF_SCHEDULES),
@@ -77,7 +81,6 @@ const TABLES: &[(&str, &str)] = &[
          OR project_id IN (SELECT id FROM projects WHERE user_id = ?1)",
     ),
     ("saved_sends", OF_CONVERSATIONS),
-    ("credential_requests", OF_CONVERSATIONS),
     ("interrupted_turns", OF_CONVERSATIONS),
     ("idle_compactions", OF_CONVERSATIONS),
     ("conversation_deletions", OF_USER),
@@ -104,7 +107,7 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
         .collect::<rusqlite::Result<_>>()?;
     for user in &users {
         let directory = data.join("users").join(user);
-        write_core(transaction, user, &directory)?;
+        write_core(transaction, user, &directory, steps)?;
         move_conversations(transaction, user, data, &directory)?;
         move_database(&data.join("search").join(format!("{user}.sqlite")), &directory.join("search.sqlite"))?;
     }
@@ -133,6 +136,7 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
     for (table, _) in TABLES.iter().rev() {
         transaction.execute_batch(&format!("DROP TABLE {table};"))?;
     }
+    transaction.execute_batch("DROP TABLE credential_requests; DROP TABLE user_credentials;")?;
     Ok(())
 }
 
@@ -211,7 +215,7 @@ CREATE INDEX provider_share_keys_provider ON provider_share_keys (owner_id, prov
 
 /// Writes the core database of `user` in `directory` from the rows of the
 /// control database, in place of one a stopped start left.
-fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path) -> rusqlite::Result<()> {
+fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
     std::fs::create_dir_all(directory).map_err(corrupt)?;
     let writing = directory.join("core.sqlite.writing");
     remove_file(&writing)?;
@@ -222,6 +226,7 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path) -> ru
     for (table, condition) in TABLES {
         copy_rows(transaction, &written, user, table, condition)?;
     }
+    copy_credentials(transaction, &written, user, steps)?;
     // A usage row a media job keeps for its end named its user.
     written.execute_batch("UPDATE media_jobs SET usage = json_remove(usage, '$.user');")?;
     written.pragma_update(None, "user_version", version)?;
@@ -233,6 +238,54 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path) -> ru
         remove_file(&with_suffix(&path, sidecar))?;
     }
     std::fs::rename(&writing, path).map_err(corrupt)
+}
+
+/// The plugin the server keeps its users' credentials in.
+const CREDENTIALS_PLUGIN: &str = "credentials";
+
+/// Writes the credentials of `user` as the credentials plugin keeps them
+/// (`crates/plugin-credentials/plugin/src/store.rs`): each one's name, note,
+/// fields and times as the value `credential.<id>`, and its values, sealed
+/// again, as the secret `<id>`.
+fn copy_credentials(from: &Connection, to: &Connection, user: &str, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(
+        "SELECT id, name, note, fields, sealed, keep_until, last_used_at, created_at, updated_at
+           FROM user_credentials WHERE user_id = ?1",
+    )?;
+    let mut rows = rows.query([user])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get("id")?;
+        let name: String = row.get("name")?;
+        let fields: serde_json::Value = serde_json::from_str(&row.get::<_, String>("fields")?).map_err(corrupt)?;
+        let time = |column: &str| -> rusqlite::Result<Option<String>> {
+            row.get::<_, Option<i64>>(column)?
+                .map(|millisecond| Timestamp::from_millisecond(millisecond).map(|time| time.to_string()).map_err(corrupt))
+                .transpose()
+        };
+        let created_at = time("created_at")?.ok_or_else(|| corrupt_text("a credential has no creation time"))?;
+        let updated_at = time("updated_at")?.ok_or_else(|| corrupt_text("a credential has no change time"))?;
+        let document = serde_json::json!({
+            "name": name,
+            "note": row.get::<_, String>("note")?,
+            "fields": fields,
+            "keepUntil": time("keep_until")?,
+            "lastUsedAt": time("last_used_at")?,
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        });
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
+            params![CREDENTIALS_PLUGIN, format!("credential.{id}"), document.to_string()],
+        )?;
+        let sealed = steps
+            .credential_values(user, &name, &id, &row.get::<_, Vec<u8>>("sealed")?)
+            .map_err(|error| corrupt_text(&error))?;
+        to.execute(
+            "INSERT INTO plugin_secrets (plugin, name, sealed, revision) VALUES (?1, ?2, ?3, 1)",
+            params![CREDENTIALS_PLUGIN, id, sealed],
+        )?;
+    }
+    Ok(())
 }
 
 /// Copies `table`'s rows that `condition` picks for `user`, in the columns the

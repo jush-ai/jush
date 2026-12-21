@@ -1,6 +1,6 @@
 _version: 1
 acp:
-  credential_request: "正在等待憑證「%{name}」。請在 Jush 的對話中儲存：%{link}"
+  wait_for_user: "正在 Jush 中等待你的回答：%{title}。打開對話：%{link}"
   answer_restarts: "回答將重新開始。"
   model_missing: "尚未為新對話選擇模型。請在 Jush 中選擇模型，然後再試一次。"
   model_missing_project: "尚未為「%{project}」中的新對話選擇模型。請在 Jush 中選擇模型，然後再試一次。"

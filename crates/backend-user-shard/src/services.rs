@@ -183,6 +183,10 @@ impl ControlSteps for ServerReseal {
     fn provider_config_format_3(&self, id: &ProviderId, sealed: &[u8]) -> Result<Option<Vec<u8>>, String> {
         self.vault.provider_config_format_3(id, sealed)
     }
+
+    fn credential_values(&self, user: &str, name: &str, id: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        self.vault.credential_values(user, name, id, sealed)
+    }
 }
 
 /// The users' cores, whose entries the vault keeps, with the control

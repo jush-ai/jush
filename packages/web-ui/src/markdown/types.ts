@@ -221,12 +221,11 @@ export interface MessageCommitTarget {
 
 /**
  * What the page knows of a saved credential a reply's card names: it still
- * reads the user's credentials, could not read them, has the credential,
- * or none is saved by that name.
+ * reads the user's credentials, has the credential, or none is saved by that
+ * name.
  */
 export type CredentialLookup =
   | { state: 'loading' }
-  | { state: 'failed' }
   | { state: 'found'; credential: SettingsCredential }
   | { state: 'missing' }
 
@@ -242,8 +241,6 @@ export type CredentialReveal =
 
 /** The user's credentials as the cards of their replies read them. */
 export interface MessageCredentials {
-  /** Reads and follows the user's credentials while a card shows; the function it answers lets them go. */
-  hold(): () => void
   /** The saved credential named `name`. */
   find(name: string): CredentialLookup
   /** The value of the field `field` of the credential `id`, which Copy and Show ask for. */

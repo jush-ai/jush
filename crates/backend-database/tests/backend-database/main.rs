@@ -71,6 +71,10 @@ fn the_split_gives_each_user_a_core_and_moves_their_files_there() {
         fn provider_config_format_3(&self, id: &ProviderId, _: &[u8]) -> Result<Option<Vec<u8>>, String> {
             Err(format!("entry {id} is read by no step here"))
         }
+
+        fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+            Err(format!("credential {id} is read by no step here"))
+        }
     }
 
     let data = tempfile::tempdir().unwrap();
@@ -392,6 +396,10 @@ fn each_configuration_of_format_2_is_sealed_again_in_format_3() {
                 b"format 3" => Ok(None),
                 _ => Err(format!("entry {id} does not open")),
             }
+        }
+
+        fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+            Err(format!("credential {id} is read by no later step here"))
         }
     }
 

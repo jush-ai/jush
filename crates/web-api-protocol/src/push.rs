@@ -13,8 +13,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::ids::ConversationId;
-use crate::credential_requests::CredentialRequestId;
+use crate::ids::{ConversationId, CredentialRequestId};
 
 /// `GET /push/key`: the key the page subscribes with, the uncompressed
 /// P-256 point in URL-safe base64 without padding.

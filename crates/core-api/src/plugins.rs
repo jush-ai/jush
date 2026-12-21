@@ -31,7 +31,7 @@ use crate::api::Api;
 use crate::body::{JsonBody, JsonValueBody};
 use crate::conversations::owned;
 use crate::error::{ApiError, status_of};
-use crate::caller::Principal;
+use crate::caller::{CallerOf, Principal};
 use crate::query::QueryParams;
 
 /// `GET /api/plugins/:plugin/files/:name`: a file the plugin's pages load.
@@ -127,7 +127,7 @@ pub(crate) async fn switch_feature(
 fn switch_answer(switched: Result<(), SwitchError>) -> Result<StatusCode, ApiError> {
     match switched {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(error @ (SwitchError::UnknownPlugin(_) | SwitchError::UnknownFeature { .. })) => Err(ApiError::new(
+        Err(error @ (SwitchError::UnknownPlugin(_) | SwitchError::Fixed(_) | SwitchError::UnknownFeature { .. })) => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             ErrorCode::UnknownPlugin,
             error.to_string(),
@@ -139,38 +139,43 @@ fn switch_answer(switched: Result<(), SwitchError>) -> Result<StatusCode, ApiErr
 /// `POST /plugins/:plugin/calls/:method`.
 pub(crate) async fn user_call(
     State(state): State<Api>,
-    Principal(user): Principal,
+    CallerOf(caller): CallerOf,
     Path((plugin, method)): Path<(String, String)>,
     JsonValueBody(params): JsonValueBody,
 ) -> Result<Json<Value>, ApiError> {
+    let proved = caller.proved_lately();
     let call = PageCall {
         plugin,
         method,
         params,
         conversation: None,
         device: None,
+        proved_lately: proved.is_ok(),
     };
-    page_call(&state, &user, call).await
+    page_call(&state, caller.principal(), call, proved).await
 }
 
 /// `POST /conversations/:id/plugins/:plugin/calls/:method?device=`, for a
 /// conversation the user owns.
 pub(crate) async fn conversation_call(
     State(state): State<Api>,
-    Principal(user): Principal,
+    CallerOf(caller): CallerOf,
     Path((id, plugin, method)): Path<(String, String, String)>,
     QueryParams(query): QueryParams<PluginCallQuery>,
     JsonValueBody(params): JsonValueBody,
 ) -> Result<Json<Value>, ApiError> {
-    let record = owned(&state.services, &user, &id).await?;
+    let user = caller.principal();
+    let record = owned(&state.services, user, &id).await?;
+    let proved = caller.proved_lately();
     let call = PageCall {
         plugin,
         method,
         params,
         conversation: Some(record.id),
         device: query.device,
+        proved_lately: proved.is_ok(),
     };
-    page_call(&state, &user, call).await
+    page_call(&state, user, call, proved).await
 }
 
 /// `GET /conversations/:id/plugins/:plugin/state`, for a conversation the
@@ -195,18 +200,24 @@ pub(crate) async fn conversation_state(
     Ok(Json(answer))
 }
 
+/// Makes `call`; a method that needs a caller who proved itself lately is
+/// refused with why the caller did not, `proved`.
 async fn page_call(
     state: &Api,
     user: &UserId,
     call: PageCall,
+    proved: Result<(), ApiError>,
 ) -> Result<Json<Value>, ApiError> {
     let result = state
         .shards
         .of(user)
         .call(move |core, cancel| async move { core.plugins().page_call(call, cancel).await })
-        .await?
-        .map_err(refused)?;
-    Ok(Json(result))
+        .await?;
+    match result {
+        Ok(result) => Ok(Json(result)),
+        Err(error @ PageCallError::NotProvedLately { .. }) => Err(proved.err().unwrap_or_else(|| refused(error))),
+        Err(error) => Err(refused(error)),
+    }
 }
 
 /// What a call or a state read that did not answer answers.
@@ -224,6 +235,7 @@ pub fn refused(error: PageCallError) -> ApiError {
             ErrorCode::UnknownPluginMethod,
             message,
         ),
+        PageCallError::NotProvedLately { .. } => ApiError::forbidden(message),
         PageCallError::InvalidParams(_) | PageCallError::Plugin(PluginError::Usage { .. }) => {
             ApiError::invalid_body(message)
         }

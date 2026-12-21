@@ -31,8 +31,6 @@ pub mod connection;
 pub mod content;
 pub mod conversations;
 mod cost;
-mod credential_requests;
-mod credentials;
 pub mod debug;
 pub mod devices;
 mod direct;
@@ -183,10 +181,6 @@ pub fn routes() -> Router<Api> {
             get(saved::read).put(saved::write).delete(saved::remove),
         )
         .route(
-            "/conversations/{id}/credential-requests/{request}",
-            post(credential_requests::answer),
-        )
-        .route(
             "/conversations/{id}/plugins/{plugin}/calls/{method}",
             post(plugins::conversation_call),
         )
@@ -212,9 +206,6 @@ pub fn routes() -> Router<Api> {
         .route("/port-forwards", get(port_forwards::list).post(port_forwards::create))
         .route("/port-forwards/{id}", patch(port_forwards::patch).delete(port_forwards::delete))
         .route("/port-forwards/{id}/retry", post(port_forwards::retry))
-        .route("/credentials", get(credentials::list).post(credentials::create))
-        .route("/credentials/{id}", patch(credentials::change).delete(credentials::delete))
-        .route("/credentials/{id}/fields/{field}/reveal", post(credentials::reveal))
         .route("/subagents", put(subagents::switch))
         .route("/subagents/profiles", post(subagents::create))
         .route("/subagents/profiles/{id}", patch(subagents::patch).delete(subagents::delete))

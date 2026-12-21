@@ -190,7 +190,6 @@
     "conversation_unreadable": "Der Server konnte den Verlauf dieses Chats nicht lesen.",
     "credential_request_not_found": "Diese Anfrage wurde bereits beantwortet.",
     "invalid_answer": "Die Antwort passt nicht zur Anfrage.",
-    "invalid_answer_missing": "Gib einen Wert für „{field}“ ein.",
     "credential_not_found": "Die Zugangsdaten wurden nicht gefunden.",
     "credential_name_taken": "Andere Zugangsdaten haben diesen Namen.",
     "port_forward_not_found": "Diese Portweiterleitung existiert nicht mehr.",

@@ -190,7 +190,6 @@
     "conversation_unreadable": "O servidor não conseguiu ler o histórico desta conversa.",
     "credential_request_not_found": "Esta solicitação já foi respondida.",
     "invalid_answer": "A resposta não corresponde à solicitação.",
-    "invalid_answer_missing": "Digite um valor para “{field}”.",
     "credential_not_found": "A credencial não foi encontrada.",
     "credential_name_taken": "Outra credencial tem este nome.",
     "port_forward_not_found": "Este encaminhamento de porta não existe mais.",

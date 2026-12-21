@@ -81,15 +81,19 @@ import type { Process } from './process'
 import { CoreRoutes, JsonLines, query, segment } from './routes'
 import {
   corePlugins,
-  credentials,
   instructions,
   subagents,
   type CorePlugins,
-  type Credentials,
   type Instructions,
   type Subagents,
 } from './settings'
 import { StreamSocket } from './socket'
+
+/**
+ * What a core notifies the program of: every notification but a credential
+ * request, which only the server's credentials plugin sends.
+ */
+export type CoreNotification = Exclude<PushMessage, { kind: 'credential_request' }>
 
 /** How a notification went, as the program answers the core: `id` aside. */
 export type Notified = StarterAnswer extends infer Answer ? (Answer extends { id: number } ? Omit<Answer, 'id'> : never) : never
@@ -125,7 +129,6 @@ export class Core {
   readonly conversations: Conversations
   readonly providers: Providers
   readonly devices: Devices
-  readonly credentials: Credentials
   readonly instructions: Instructions
   readonly subagents: Subagents
   readonly plugins: CorePlugins
@@ -144,7 +147,7 @@ export class Core {
   // Read by `follow`, which opening the core awaits before it hands the core over.
   private stateRead!: CoreState
   private readonly stateListeners = new Set<(state: CoreState) => void>()
-  private notify: ((message: PushMessage) => Promise<Notified> | Notified) | null = null
+  private notify: ((message: CoreNotification) => Promise<Notified> | Notified) | null = null
   private starter: Lane | null = null
   private sync: Lane | null = null
   private closed = false
@@ -159,7 +162,6 @@ export class Core {
     this.conversations = new Conversations(this.routes, () => this.stateRead)
     this.providers = new Providers(this.routes)
     this.devices = new Devices(this.routes, opening.process, opening.runner, opening.dir, (id, ended) => this.online(id, ended))
-    this.credentials = credentials(this.routes)
     this.instructions = instructions(this.routes)
     this.subagents = subagents(this.routes)
     this.plugins = corePlugins(this.routes)
@@ -193,14 +195,14 @@ export class Core {
    * listens for them.
    */
   on(event: 'state', listener: (state: CoreState) => void): () => void
-  on(event: 'notify', listener: (message: PushMessage) => Promise<Notified> | Notified): () => void
-  on(event: 'state' | 'notify', listener: ((state: CoreState) => void) | ((message: PushMessage) => Promise<Notified> | Notified)): () => void {
+  on(event: 'notify', listener: (message: CoreNotification) => Promise<Notified> | Notified): () => void
+  on(event: 'state' | 'notify', listener: ((state: CoreState) => void) | ((message: CoreNotification) => Promise<Notified> | Notified)): () => void {
     if (event === 'state') {
       const each = listener as (state: CoreState) => void
       this.stateListeners.add(each)
       return () => this.stateListeners.delete(each)
     }
-    const notify = listener as (message: PushMessage) => Promise<Notified> | Notified
+    const notify = listener as (message: CoreNotification) => Promise<Notified> | Notified
     this.notify = notify
     this.openStarter()
     return () => {
@@ -358,7 +360,8 @@ export class Core {
         process.emitWarning(schemaRefusal(parsed.error))
         return
       }
-      const { id, message: notification } = parsed.data
+      const { id, message: sent } = parsed.data
+      const notification = sent as CoreNotification
       const notify = this.notify
       void Promise.resolve(notify === null ? ({ type: 'nowhere' } as Notified) : notify(notification))
         .catch((): Notified => ({ type: 'nowhere' }))

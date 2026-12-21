@@ -131,7 +131,6 @@ export function galleryCredentials(): MessageCredentials {
   const saved = demoCredentials()
   const verification = galleryVerification()
   return {
-    hold: () => () => {},
     find(name): CredentialLookup {
       const found = saved.find((credential) => credential.name.toLowerCase() === name.toLowerCase())
       return found ? { state: 'found', credential: found } : { state: 'missing' }

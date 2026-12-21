@@ -73,6 +73,7 @@ impl Plugin for Instance {
                     Err(PluginError::undeclared("reply blocks"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
+                Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }

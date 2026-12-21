@@ -147,7 +147,7 @@ enum Needs {
 
 use Needs::{Operation, Plugin, PluginState, Reading};
 use PageOperation::{
-    Ask, Attach, Changes, ChooseDevice, ChooseModel, Decide, Delete, Files, Fork,
+    Ask, Attach, Changes, ChooseDevice, ChooseModel, Delete, Files, Fork,
     MessageAgents, Pins, Schedules, Send, WriteFiles,
 };
 
@@ -192,7 +192,6 @@ const ROUTES: &[(Option<Method>, &str, Needs)] = &[
     (Some(Method::GET), "/conversations/{id}/saved/{message}", Reading),
     (Some(Method::PUT), "/conversations/{id}/saved/{message}", Operation(Send)),
     (Some(Method::DELETE), "/conversations/{id}/saved/{message}", Operation(Send)),
-    (Some(Method::POST), "/conversations/{id}/credential-requests/{request}", Operation(Decide)),
     (Some(Method::POST), "/conversations/{id}/plugins/{plugin}/calls/{method}", Plugin),
     (Some(Method::GET), "/conversations/{id}/plugins/{plugin}/state", PluginState),
     (Some(Method::DELETE), "/conversations/{id}/pins/{pin}", Operation(Pins)),
@@ -611,7 +610,6 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
         | SyncEvent::Logins { .. }
         | SyncEvent::Subagents { .. }
         | SyncEvent::Instructions { .. }
-        | SyncEvent::Credentials { .. }
         | SyncEvent::PortForwards { .. }
         | SyncEvent::Passkeys { .. }
         | SyncEvent::Sessions { .. }

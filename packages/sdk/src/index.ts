@@ -49,6 +49,7 @@ export {
   Providers,
   type AcceptedSocket,
   type ConversationOptions,
+  type CoreNotification,
   type ExecOptions,
   type ExecResult,
   type FileBytes,
@@ -63,7 +64,6 @@ export {
   type ConversationPlugins,
   type ConversationSchedules,
   type ForkOptions,
-  type PendingCredentialRequest,
   type Turn,
 } from './conversation'
 export type { ConversationChanges, ConversationFiles, DeviceFiles } from './files'
@@ -73,7 +73,7 @@ export type { Models, Usage, UsageReportOptions } from './models'
 export type { CommandHistoryOptions, CoreCommands, CoreHistory, HistorySearchOptions } from './commands'
 export type { Projects, Workspaces } from './organize'
 export type { PortForwards } from './port-forwards'
-export type { CorePlugins, Credentials, Instructions, Subagents } from './settings'
+export type { CorePlugins, Instructions, Subagents } from './settings'
 export type { SideQuestionAsk, SideQuestions } from './side-questions'
 // The types the methods take and answer, which `@jush-agent/protocol`
 // defines from the core's own; a name the SDK gives a class of its own,

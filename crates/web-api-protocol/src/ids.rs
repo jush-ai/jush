@@ -22,9 +22,9 @@ jush_shared_types::id!(
 );
 
 jush_shared_types::id!(
-    /// One of a user's credentials, which the backend assigns and its
-    /// name can change under.
-    UserCredentialId
+    /// A credential request's id, which the credentials plugin assigns
+    /// when an agent asks.
+    CredentialRequestId
 );
 
 jush_shared_types::id!(

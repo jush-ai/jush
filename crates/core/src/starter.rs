@@ -90,6 +90,11 @@ pub trait Starter {
     /// Sends `message` to the user, after the notifications before it.
     fn notify(&self, message: PushMessage) -> LocalBoxFuture<'_, Result<Notified, StorageError>>;
 
+    /// What the starter makes of the message `message` of its plugin
+    /// `plugin` (`PortMessage::Starter`); a refusal says why in words the
+    /// plugin reads, as for a plugin it has none of.
+    fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>>;
+
     /// How a notification reaches the user now.
     fn reach(&self) -> LocalBoxFuture<'_, Result<Reach, StorageError>>;
 

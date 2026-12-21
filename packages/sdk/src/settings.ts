@@ -1,17 +1,11 @@
 /**
- * A core's settings a program manages: credentials, the instructions every
- * agent reads, subagents and their profiles, and plugins.
+ * A core's settings a program manages: the instructions every agent reads,
+ * subagents and their profiles, and plugins.
  */
 import {
-  credentialAnswerSchema,
-  credentialListSchema,
   instructionsAnswerSchema,
   profileAnswerSchema,
-  revealedValueSchema,
   subagentSettingsSchema,
-  type CredentialDto,
-  type CredentialPatch,
-  type NewCredential,
   type NewProfile,
   type ProfilePatch,
   type SubagentProfile,
@@ -20,26 +14,6 @@ import {
 } from '@jush-agent/protocol'
 import { z } from 'zod'
 import { segment, type CoreRoutes } from './routes'
-
-export interface Credentials {
-  list(): Promise<CredentialDto[]>
-  create(credential: NewCredential): Promise<CredentialDto>
-  update(id: string, patch: CredentialPatch): Promise<CredentialDto>
-  remove(id: string): Promise<void>
-  /** The value of the credential's field `field`. */
-  reveal(id: string, field: string): Promise<string>
-}
-
-export function credentials(routes: CoreRoutes): Credentials {
-  const one = (id: string) => `/credentials/${segment(id)}`
-  return {
-    list: async () => (await routes.json('GET', '/credentials', credentialListSchema)).credentials,
-    create: async (credential) => (await routes.json('POST', '/credentials', credentialAnswerSchema, credential)).credential,
-    update: async (id, patch) => (await routes.json('PATCH', one(id), credentialAnswerSchema, patch)).credential,
-    remove: (id) => routes.send('DELETE', one(id)),
-    reveal: async (id, field) => (await routes.json('POST', `${one(id)}/fields/${segment(field)}/reveal`, revealedValueSchema)).value,
-  }
-}
 
 /** The instructions every agent of the core reads, as Settings › Instructions keeps them. */
 export interface Instructions {

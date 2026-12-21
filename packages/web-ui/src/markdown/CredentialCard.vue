@@ -26,7 +26,7 @@ import type { MessageCredentials } from './types'
  * - No longer saved: no credential of the name, or none with the field.
  * - The name comes from the block: while the page reads the credentials the
  *   card shows it alone, and where the page has none to read, as on a
- *   share, or could not read them, it shows it with Saved credential.
+ *   share, it shows it with Saved credential.
  */
 const props = defineProps<{
   name: string
@@ -34,11 +34,6 @@ const props = defineProps<{
   field: string | null
   credentials: MessageCredentials | undefined
 }>()
-
-watch(() => props.credentials, (credentials, _, onCleanup) => {
-  if (credentials)
-    onCleanup(credentials.hold())
-}, { immediate: true })
 
 const lookup = computed(() => props.credentials?.find(props.name) ?? null)
 const credential = computed(() => (lookup.value?.state === 'found' ? lookup.value.credential : null))
@@ -48,7 +43,7 @@ const fields = computed<SettingsCredentialField[]>(() => {
 })
 /** What the card's second line says in place of a value; null while it shows fields or still waits. */
 const status = computed(() => {
-  if (!lookup.value || lookup.value.state === 'failed')
+  if (!lookup.value)
     return t('markdown.credential.saved')
   if (lookup.value.state === 'missing' || (credential.value && fields.value.length === 0))
     return t('markdown.credential.missing')

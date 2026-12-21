@@ -49,8 +49,9 @@ export interface SidebarConversation {
    */
   unread: UnreadEnd | null
   /**
-   * A credential request waits for the user's answer and has not been read: the yellow dot. A
-   * request read but not answered still waits in the conversation, but its row is settled.
+   * A command waits for the user's answer, such as a credential request, and the conversation has
+   * not been read since: the yellow dot. A wait read but not answered still waits in the
+   * conversation, but its row is settled.
    */
   needsYou?: boolean
   /**

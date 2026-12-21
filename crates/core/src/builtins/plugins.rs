@@ -1,7 +1,8 @@
 //! The built-in plugins, one per plugin crate, in their order of registration.
 //!
-//! This is the list the server and a program's process register. A plugin
-//! leaves a release by leaving this list.
+//! This is the list a program's process registers, and the server with its
+//! own after it (`jush_backend::server_plugins`). A plugin leaves a release
+//! by leaving this list.
 
 use std::path::Path;
 

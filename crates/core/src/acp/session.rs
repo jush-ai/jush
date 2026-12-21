@@ -25,7 +25,7 @@ use jush_conversation_lane_protocol::{
 };
 use jush_shared_types::{Block, BlockId, Labels, ModelSelection, NodeId, TurnId, UserContentBlock};
 use jush_web_api_protocol::conversations::FirstMessageAnswer;
-use jush_web_api_protocol::credential_requests::{CredentialRequest, CredentialRequestId};
+use jush_core_store::waits::WaitForUser;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::ConversationId;
 use sha2::{Digest as _, Sha256};
@@ -229,8 +229,8 @@ struct Session {
     ended: CancellationToken,
     /// The model the client was last told the conversation infers with.
     model: Option<ModelSelection>,
-    /// The credential requests the client was told of.
-    asked: HashSet<CredentialRequestId>,
+    /// The waits for the user the client was told of, by plugin and call.
+    asked: HashSet<(String, String)>,
     latest: watch::Sender<Option<ConversationId>>,
 }
 
@@ -997,7 +997,8 @@ impl Session {
     }
 
     /// Tells the client what changed of the conversation itself: its model,
-    /// as another page chose it, and a credential an agent asks for.
+    /// as another page chose it, and what a plugin's call waits for the user
+    /// for.
     async fn record_changed(&mut self) -> Result<(), Gone> {
         // A conversation deleted meanwhile closes its tree, which ends the
         // session.
@@ -1014,26 +1015,25 @@ impl Session {
                 Err(error) => tracing::warn!(event = "acp.options_unread", conversation = %self.conversation, %error, "a session's options were not read"),
             }
         }
-        if record.credential_requests == 0 {
+        if record.waits_for_user == 0 {
             return Ok(());
         }
-        let core = self.core.credential_request_core();
-        match jush_core_credential_requests::read(core, &self.conversation).await {
-            Ok(read) => {
-                for request in read.requests {
-                    if self.asked.insert(request.id.clone()) {
-                        self.tell_asked(&request).await?;
+        match self.core.store().waits_for_user(self.conversation.clone()).await {
+            Ok(waits) => {
+                for wait in waits {
+                    if self.asked.insert((wait.plugin.clone(), wait.call.clone())) {
+                        self.tell_asked(&wait).await?;
                     }
                 }
             }
-            Err(error) => tracing::warn!(event = "acp.credential_requests_unread", conversation = %self.conversation, error = &error as &dyn std::error::Error, "a conversation's credential requests were not read"),
+            Err(error) => tracing::warn!(event = "acp.waits_unread", conversation = %self.conversation, error = &error as &dyn std::error::Error, "a conversation's waits for the user were not read"),
         }
         Ok(())
     }
 
-    /// Tells the client to save the credential in the conversation, whose card
-    /// takes the secret: ACP has no channel for one.
-    async fn tell_asked(&self, request: &CredentialRequest) -> Result<(), Gone> {
+    /// Tells the client to answer in the conversation, whose page takes the
+    /// answer: ACP has no channel for one, such as a credential's secret.
+    async fn tell_asked(&self, wait: &WaitForUser) -> Result<(), Gone> {
         let link = self
             .core
             .services()
@@ -1045,13 +1045,13 @@ impl Session {
             .expect("a path joins any HTTP URL");
         let language = self.core.language().await;
         let message = rust_i18n::t!(
-            "acp.credential_request",
+            "acp.wait_for_user",
             locale = language.tag(),
-            name = request.name,
+            title = wait.title,
             link = link
         );
         let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(message.into_owned())))
-            .message_id(MessageId::new(request.id.as_str()));
+            .message_id(MessageId::new(format!("{}-{}", wait.plugin, wait.call)));
         self.peer.update(&self.id, SessionUpdate::AgentMessageChunk(chunk)).await
     }
 

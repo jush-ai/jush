@@ -221,6 +221,7 @@ impl Plugin for Instance {
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
+                Request::Opened { .. } => Err(PluginError::undeclared("opened")),
             }
         })
     }

@@ -1,4 +1,4 @@
-//! The product's `jush credentials` group.
+//! The `jush credentials` group.
 //!
 //! An agent can:
 //!
@@ -28,11 +28,6 @@
 //! passing a secret where the model does not read it, into a pipe, a file or a
 //! `$(…)`, since a value the job prints joins the transcript.
 //!
-//! The command line the model wrote, which the transcript keeps, holds the
-//! `$(…)` as written, never its value. Jush writes no value into the transcript,
-//! a log or a frame to the page, but a visible field's in Settings' list. A
-//! value enters the transcript only when an agent's command prints it.
-//!
 //! # Keeping
 //!
 //! How long a credential is kept is the agent's decision, with the request's
@@ -40,29 +35,23 @@
 //! as a form does not ask how long its data is kept.
 
 use std::collections::BTreeMap;
-use std::rc::{Rc, Weak};
 
-use jush_core_store::credentials::StoredCredential;
-use jush_core_credential_requests::{Answer, ask_credential, read_credential, save_credential};
-use jush_core_store::credential_requests::CredentialAsk;
-use jush_device_interface::{
-    Call, GroupBuilder, LeafBuilder, RpcError, RpcInvocation, RpcPort, TypedRpc,
-};
-use jush_shared_types::{
-    Nullable, Timestamp,
-    output::{Cell, Fields, Table},
-};
-use jush_web_api_protocol::credentials::{
-    CredentialField, FieldKind, Keep, distinct,
-};
-use jush_web_api_protocol::text::Trimmed;
 use garde::Validate;
+use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
+use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, Scope};
+use jush_shared_types::output::{Cell, Fields, Table};
+use jush_shared_types::{Nullable, Timestamp};
+use jush_web_api_protocol::ids::{ConversationId, CredentialRequestId};
+use jush_web_api_protocol::text::Trimmed;
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::Core;
-use super::credentials::CredentialError;
-use crate::conversation::organize::{failed, verb};
+use crate::protocol::{CredentialField, FieldKind, Keep, distinct};
+use crate::requests::{Answer, Ask};
+use crate::store::{self, Stored};
+use crate::{Asked, State, now};
 
 const SUMMARY: &str = "The user's credentials: named secrets such as API keys, tokens and passwords, each with fields. Ask the user for one, pass a field's value on without reading it, list and show them, or remove one.";
 
@@ -167,15 +156,20 @@ struct Shown {
     updated_at: Timestamp,
 }
 
-/// The `credentials` group, whose handlers act in `core`.
-pub(crate) fn credentials_group(core: Weak<Core>) -> GroupBuilder {
+/// The plugin's commands: the `jush credentials` group.
+pub(crate) fn commands() -> CommandPlugin {
+    CommandPlugin::new(Placement::Jush, vec![credentials_group()])
+        .expect("the credentials group is a valid declaration")
+}
+
+fn credentials_group() -> GroupBuilder {
     GroupBuilder::new("credentials", SUMMARY)
         .index_entry(ENTRY)
         .leaf(
             LeafBuilder::rpc("list", LIST_SUMMARY)
                 .input::<NoArgs>()
                 .json_output::<Vec<Listed>>()
-                .bind(TypedRpc::new(verb(core.clone(), list))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("show", SHOW_SUMMARY)
@@ -183,7 +177,7 @@ pub(crate) fn credentials_group(core: Weak<Core>) -> GroupBuilder {
                 .describe("name", "The credential's name.")
                 .positionals(["name"])
                 .json_output::<Shown>()
-                .bind(TypedRpc::new(verb(core.clone(), show))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("request", REQUEST_SUMMARY)
@@ -201,7 +195,7 @@ pub(crate) fn credentials_group(core: Weak<Core>) -> GroupBuilder {
                 .positionals(["name"])
                 .running_hint(RUNNING_HINT)
                 .json_output::<Listed>()
-                .bind(TypedRpc::new(verb(core.clone(), request))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("save", SAVE_SUMMARY)
@@ -214,7 +208,7 @@ pub(crate) fn credentials_group(core: Weak<Core>) -> GroupBuilder {
                 .positionals(["name"])
                 .stdin_field("values")
                 .json_output::<Listed>()
-                .bind(TypedRpc::new(verb(core.clone(), save))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("read", READ_SUMMARY)
@@ -222,22 +216,53 @@ pub(crate) fn credentials_group(core: Weak<Core>) -> GroupBuilder {
                 .describe("name", "The credential's name.")
                 .describe("field", "The field's name.")
                 .positionals(["name", "field"])
-                .bind(TypedRpc::new(verb(core.clone(), read))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("remove", REMOVE_SUMMARY)
                 .input::<NameArgs>()
                 .describe("name", "The credential's name.")
                 .positionals(["name"])
-                .bind(TypedRpc::new(verb(core, remove))),
+                .bind(PortHandled),
         )
 }
 
-fn listed(credential: &StoredCredential) -> Listed {
+/// Runs the leaf `invocation` names, which [`CommandPlugin::check`] passed.
+pub(crate) async fn run(state: &State, invocation: RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let leaf = invocation.path.last().cloned().unwrap_or_default();
+    match leaf.as_str() {
+        "list" => {
+            let NoArgs {} = args(&invocation)?;
+            list(&invocation, port).await
+        }
+        "show" => show(args(&invocation)?, &invocation, port).await,
+        "request" => request(state, args(&invocation)?, &invocation, port).await,
+        "save" => save(state, args(&invocation)?, &invocation, port).await,
+        "read" => read(state, args(&invocation)?, port).await,
+        "remove" => remove(state, args(&invocation)?, port).await,
+        leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
+    }
+}
+
+fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
+    serde_json::from_value(Value::Object(invocation.args.clone()))
+        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
+}
+
+fn failed(message: impl ToString) -> PluginError {
+    PluginError::failed(message)
+}
+
+/// The refusal of a credential the user has none of by `name`.
+fn no_credential(name: &str) -> PluginError {
+    failed(format!("\u{201c}{name}\u{201d}: the user has no credential of that name"))
+}
+
+fn listed(stored: &Stored) -> Listed {
     Listed {
-        name: credential.name.clone(),
-        fields: credential.fields.clone(),
-        keep_until: credential.keep_until,
+        name: stored.record.name.clone(),
+        fields: stored.record.fields.clone(),
+        keep_until: stored.record.keep_until,
     }
 }
 
@@ -275,20 +300,16 @@ fn listed_text(listed: &Listed) -> String {
     fields.render()
 }
 
-pub(crate) async fn print_json(port: &RpcPort, value: &impl Serialize) -> Result<u8, RpcError> {
+async fn print_json(port: &PluginPort, value: &impl Serialize) -> Result<u8, PluginError> {
     let text = serde_json::to_string(value).map_err(failed)?;
-    port.stdout(format!("{text}\n")).await?;
+    port.rpc().stdout(format!("{text}\n")).await?;
     Ok(0)
 }
 
-async fn list(core: Rc<Core>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let credentials = core
-        .store().user_credentials()
-        .await
-        .map_err(failed)?;
-    let listed: Vec<Listed> = credentials.iter().map(listed).collect();
-    if call.invocation.json {
-        return print_json(&port, &listed).await;
+async fn list(invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let listed: Vec<Listed> = store::list(port).await?.iter().map(listed).collect();
+    if invocation.json {
+        return print_json(port, &listed).await;
     }
     let mut table = Table::new(["name", "fields", "keep until"]);
     for credential in &listed {
@@ -298,30 +319,20 @@ async fn list(core: Rc<Core>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, R
             credential.keep_until.into(),
         ]);
     }
-    port.stdout(table.render()).await?;
+    port.rpc().stdout(table.render()).await?;
     Ok(0)
 }
 
-async fn show(core: Rc<Core>, call: Call<NameArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let store = core.store();
-    let name = call.args.name;
-    let Some(credential) = store.user_credential_named(name.clone())
-        .await
-        .map_err(failed)?
-    else {
-        return Err(failed(format!(
-            "\u{201c}{name}\u{201d}: the user has no credential of that name"
-        )));
+async fn show(args: NameArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let name = args.name;
+    let Some(credential) = store::named(port, &name).await? else {
+        return Err(no_credential(&name));
     };
     // A visible value is shown; a secret one never.
-    let mut values = store.user_credential_values(credential.id.clone())
-        .await
-        .map_err(failed)?
-        .map(|(_, values)| values)
-        .unwrap_or_default();
-    let credential_fields = credential.fields.clone();
+    let mut values = store::values(port, &credential.id).await?.values;
+    let record = credential.record;
     let shown = Shown {
-        fields: credential
+        fields: record
             .fields
             .iter()
             .map(|field| ShownField {
@@ -334,15 +345,15 @@ async fn show(core: Rc<Core>, call: Call<NameArgs>, port: RpcPort) -> Result<u8,
                 },
             })
             .collect(),
-        name: credential.name,
-        note: credential.note,
-        keep_until: credential.keep_until,
-        last_used_at: credential.last_used_at,
-        created_at: credential.created_at,
-        updated_at: credential.updated_at,
+        name: record.name,
+        note: record.note,
+        keep_until: record.keep_until,
+        last_used_at: record.last_used_at,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
     };
-    if call.invocation.json {
-        return print_json(&port, &shown).await;
+    if invocation.json {
+        return print_json(port, &shown).await;
     }
     let mut fields = Fields::new();
     fields
@@ -353,15 +364,15 @@ async fn show(core: Rc<Core>, call: Call<NameArgs>, port: RpcPort) -> Result<u8,
         .field("Updated", shown.updated_at)
         .table(
             "Fields",
-            &field_table(credential_fields.iter().zip(&shown.fields).map(|(field, shown)| (field, shown.value.as_deref()))),
+            &field_table(record.fields.iter().zip(&shown.fields).map(|(field, shown)| (field, shown.value.as_deref()))),
         )
         .text("Note", &shown.note);
-    port.stdout(fields.render()).await?;
+    port.rpc().stdout(fields.render()).await?;
     Ok(0)
 }
 
 /// One `--field` value, `<name>:<secret|visible>:<label>`.
-fn parse_field(text: &str) -> Result<CredentialField, RpcError> {
+fn parse_field(text: &str) -> Result<CredentialField, PluginError> {
     let usage = || {
         failed(format!(
             "--field {text:?}: a field is <name>:<secret|visible>:<label>, such as token:secret:\"Access token\""
@@ -386,15 +397,10 @@ fn parse_field(text: &str) -> Result<CredentialField, RpcError> {
 }
 
 /// The name and the ask a `request` or a `save` names.
-fn asked(
-    name: String,
-    field: &[String],
-    reason: Option<String>,
-    keep: Option<Keep>,
-) -> Result<(String, CredentialAsk), RpcError> {
+fn asked(name: String, field: &[String], reason: Option<String>, keep: Option<Keep>) -> Result<(String, Ask), PluginError> {
     let name = Trimmed::from(name).into_string();
     if name.is_empty() {
-        return Err(failed("a credential's name has at least one character".to_owned()));
+        return Err(failed("a credential's name has at least one character"));
     }
     let fields = field
         .iter()
@@ -402,7 +408,7 @@ fn asked(
         .collect::<Result<Vec<_>, _>>()?;
     distinct(fields.iter().map(|field| field.name.as_str()))
         .map_err(|error| failed(format!("--field: {error}")))?;
-    let ask = CredentialAsk {
+    let ask = Ask {
         reason: reason.map(|reason| Trimmed::from(reason).into_string()).unwrap_or_default(),
         fields,
         keep: keep.unwrap_or(Keep::Hour),
@@ -412,7 +418,7 @@ fn asked(
 
 /// Each field's value from `save`'s standard input. A problem names the
 /// line, never what it holds, which may be a secret.
-fn piped_values(fields: &[CredentialField], input: &str) -> Result<BTreeMap<String, String>, RpcError> {
+fn piped_values(fields: &[CredentialField], input: &str) -> Result<BTreeMap<String, String>, PluginError> {
     let mut values = BTreeMap::new();
     if let [field] = fields {
         let value = input
@@ -462,86 +468,149 @@ fn piped_values(fields: &[CredentialField], input: &str) -> Result<BTreeMap<Stri
     Ok(values)
 }
 
-async fn request(core: Rc<Core>, call: Call<RequestArgs>, port: RpcPort) -> Result<u8, RpcError> {
+/// The refusal of a credential whose name is saved with other `fields`.
+fn fields_differ(name: &str, fields: &[CredentialField]) -> PluginError {
+    let fields = fields
+        .iter()
+        .map(|field| format!("{}:{}", field.name, field.kind.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    failed(format!(
+        "\u{201c}{name}\u{201d} is saved with other fields ({fields}): use those fields, or another name"
+    ))
+}
+
+fn conversation_of(invocation: &RpcInvocation) -> Result<ConversationId, PluginError> {
+    ConversationId::try_from(invocation.context.conversation.as_str())
+        .map_err(|_| failed("the call names no conversation"))
+}
+
+/// Asks the user for the credential `name` and waits for the answer, until
+/// the call is stopped, which takes the request away. A credential of the
+/// name saved with other fields refuses the request before the user sees
+/// it.
+async fn request(state: &State, args: RequestArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
     let RequestArgs {
         name,
         field,
         reason,
         keep,
-    } = call.args;
+    } = args;
     let (name, ask) = asked(name, &field, reason, keep)?;
-    let answer = ask_credential(core.credential_request_core(), &call.invocation, name.clone(), ask, &port).await?;
+    let conversation = conversation_of(invocation)?;
+    let (request, mut wait) = {
+        let _changing = state.changing.lock().await;
+        if let Some(saved) = store::named(port, &name).await?
+            && !saved.record.same_fields(&ask.fields)
+        {
+            return Err(fields_differ(&name, &saved.record.fields));
+        }
+        state.requests.ask(port, conversation.clone(), name.clone(), ask)
+    };
+    port.changed(Scope::Conversation).await?;
+    // The title is the name alone: the core words what surrounds it in the
+    // user's language, which the plugin does not know.
+    port.wait_for_user(Some(name.clone())).await?;
+    let asked = Asked {
+        conversation,
+        request: CredentialRequestId::try_from(request).expect("a UUID is not empty"),
+        name: name.clone(),
+    };
+    // The card shows whether or not a notification reaches the user.
+    if let Err(error) = port.starter(serde_json::to_value(asked).expect("a request encodes as JSON")).await {
+        tracing::warn!(event = "credential_request.notify_failed", %error, "a credential request's notification was not sent");
+    }
+    let answer = tokio::select! {
+        answer = &mut wait.answered => answer,
+        () = port.cancelled() => return Err(failed("the call was cancelled")),
+    };
     match answer {
-        Answer::Saved { credential, .. } => print_saved(&call.invocation, &port, &credential).await,
-        Answer::Declined => Err(failed(format!(
-            "the user declined to save \u{201c}{name}\u{201d}"
-        ))),
-        Answer::Withdrawn => Err(failed(format!(
-            "the request for \u{201c}{name}\u{201d} was withdrawn: the conversation was archived"
-        ))),
+        Ok(Answer::Saved(credential)) => print_saved(invocation, port, &credential).await,
+        Ok(Answer::Declined) => Err(failed(format!("the user declined to save \u{201c}{name}\u{201d}"))),
+        // The sender goes only with an answer.
+        Err(_) => Err(failed(format!("the request for \u{201c}{name}\u{201d} was withdrawn"))),
     }
 }
 
-async fn save(core: Rc<Core>, call: Call<SaveArgs>, port: RpcPort) -> Result<u8, RpcError> {
+async fn save(state: &State, args: SaveArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
     let SaveArgs {
         name,
         field,
         reason,
         keep,
         values,
-    } = call.args;
+    } = args;
     let (name, ask) = asked(name, &field, reason, keep)?;
-    let values = values.ok_or_else(|| failed("pipe the values on standard input".to_owned()))?;
+    let values = values.ok_or_else(|| failed("pipe the values on standard input"))?;
     let values = piped_values(&ask.fields, &values)?;
-    let saved = save_credential(core.credential_request_core(), &call.invocation, name, ask, values).await?;
-    print_saved(&call.invocation, &port, &saved.credential).await
+    let saved = {
+        let _changing = state.changing.lock().await;
+        store::save(port, &name, &ask.fields, &ask.reason, ask.keep, values, now()).await?
+    };
+    let credential = saved.map_err(|fields| fields_differ(&name, &fields))?;
+    state.changed(port, &[&name]).await?;
+    print_saved(invocation, port, &credential).await
 }
 
 /// Prints the credential `request` or `save` saved.
-async fn print_saved(invocation: &RpcInvocation, port: &RpcPort, credential: &StoredCredential) -> Result<u8, RpcError> {
+async fn print_saved(invocation: &RpcInvocation, port: &PluginPort, credential: &Stored) -> Result<u8, PluginError> {
     let saved = listed(credential);
     if invocation.json {
         return print_json(port, &saved).await;
     }
-    port.stdout(listed_text(&saved)).await?;
+    port.rpc().stdout(listed_text(&saved)).await?;
     Ok(0)
 }
 
-async fn read(core: Rc<Core>, call: Call<ReadArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let value = read_credential(
-        core.credential_request_core(),
-        &call.invocation,
-        call.args.name,
-        call.args.field,
-    )
-    .await?;
-    port.stdout(value).await?;
-    Ok(0)
-}
-
-async fn remove(core: Rc<Core>, call: Call<NameArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let name = call.args.name;
-    let Some(credential) = core
-        .store().user_credential_named(name.clone())
-        .await
-        .map_err(failed)?
-    else {
-        return Err(failed(format!(
-            "\u{201c}{name}\u{201d}: the user has no credential of that name"
-        )));
-    };
-    // Named as it is saved, whatever the case it was asked for in.
-    let name = credential.name;
-    match core.remove_credential(credential.id).await {
-        Ok(()) => {}
-        Err(CredentialError::Refused(_)) => {
+/// Writes the field's value, read now as the credential's last use.
+async fn read(state: &State, args: ReadArgs, port: &PluginPort) -> Result<u8, PluginError> {
+    let ReadArgs { name, field } = args;
+    let value = {
+        let _changing = state.changing.lock().await;
+        let Some(mut stored) = store::named(port, &name).await? else {
             return Err(failed(format!(
-                "\u{201c}{name}\u{201d}: the user has no credential of that name"
+                "\u{201c}{name}\u{201d}: the user has no credential of that name; `jush credentials list` lists them"
+            )));
+        };
+        if !stored.record.fields.iter().any(|known| known.name == field) {
+            return Err(failed(format!(
+                "\u{201c}{name}\u{201d}: no field \u{201c}{field}\u{201d}; its fields are {}",
+                stored
+                    .record
+                    .fields
+                    .iter()
+                    .map(|field| field.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
-        Err(CredentialError::Storage(error)) => return Err(failed(error)),
-    }
-    port.stdout(format!("Removed the credential \u{201c}{name}\u{201d}.\n"))
-        .await?;
+        let Some(value) = store::values(port, &stored.id).await?.values.remove(&field) else {
+            return Err(failed(format!(
+                "\u{201c}{name}\u{201d}: the field \u{201c}{field}\u{201d} has no value yet; the user fills it in Settings \u{203a} Credentials"
+            )));
+        };
+        stored.record.last_used_at = Some(now());
+        store::write(port, &stored).await?;
+        value
+    };
+    port.changed(Scope::User).await?;
+    port.rpc().stdout(value).await?;
+    Ok(0)
+}
+
+async fn remove(state: &State, args: NameArgs, port: &PluginPort) -> Result<u8, PluginError> {
+    let name = args.name;
+    let removed = {
+        let _changing = state.changing.lock().await;
+        let Some(stored) = store::named(port, &name).await? else {
+            return Err(no_credential(&name));
+        };
+        store::remove(port, &stored).await?;
+        stored
+    };
+    // Named as it is saved, whatever the case it was asked for in.
+    let name = removed.record.name;
+    state.changed(port, &[&name]).await?;
+    port.rpc().stdout(format!("Removed the credential \u{201c}{name}\u{201d}.\n")).await?;
     Ok(0)
 }

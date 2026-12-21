@@ -4,7 +4,7 @@
 //! It is stored as one BLOB of a random 12-byte nonce, the ciphertext and the 16-byte tag.
 //!
 //! The plugins' secrets are sealed here too (`crates/plugin-host/src/secrets.rs`), through the
-//! product's side of the plugin host's port, and so are the values of the users' credentials.
+//! product's side of the plugin host's port, the values of the users' credentials among them.
 //!
 //! # The core's secret
 //!
@@ -136,7 +136,10 @@ pub enum Row<'a> {
         user: &'a UserId,
         name: &'a str,
     },
-    /// A user's credential's values, by the user and the credential's name.
+    /// A user's credential's values, by the user and the credential's name,
+    /// as a server's control database sealed them before its split. Only the
+    /// split, which seals them again as the credentials plugin's secret,
+    /// opens it.
     Credential { user: &'a UserId, name: &'a str },
     /// A schedule's URL secret, by the schedule's id.
     ScheduleSecret(&'a str),

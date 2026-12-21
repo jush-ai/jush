@@ -38,7 +38,6 @@
 
 mod etag;
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -82,8 +81,6 @@ pub enum Part {
     Subagents,
     /// The personal instructions.
     Instructions,
-    /// The user's credentials, without their values.
-    Credentials,
     /// The user's port forwards with what their runners announced.
     PortForwards,
     /// The user's passkeys.
@@ -494,25 +491,5 @@ impl Drop for Registration {
         if let Some(entry) = users.get_mut(&self.user) {
             entry.channels.retain(|channel| !Arc::ptr_eq(channel, &self.channel));
         }
-    }
-}
-
-/// Counts, for each conversation, how many times one of its parts changed since
-/// its core started, such as its credential requests.
-///
-/// The conversation's metadata carries the count. A conversation without an
-/// entry has changed none. The counts live on the user's core, which nothing
-/// else reaches.
-#[derive(Default)]
-pub struct Revisions(RefCell<HashMap<ConversationId, u64>>);
-
-impl Revisions {
-    pub fn of(&self, conversation: &ConversationId) -> u64 {
-        self.0.borrow().get(conversation).copied().unwrap_or(0)
-    }
-
-    /// Counts a change of `conversation`'s part.
-    pub fn raise(&self, conversation: &ConversationId) {
-        *self.0.borrow_mut().entry(conversation.clone()).or_default() += 1;
     }
 }

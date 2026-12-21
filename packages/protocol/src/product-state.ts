@@ -5,7 +5,6 @@ import { z } from 'zod'
 import {
   cloudIsolationSchema,
   coreStateSchema,
-  credentialDtoSchema,
   passkeyListSchema,
   portForwardDtoSchema,
   productStateSchema,
@@ -25,7 +24,6 @@ import {
 export const heldListsShape = {
   subagents: subagentSettingsSchema.optional(),
   instructions: z.string().optional(),
-  credentials: z.array(credentialDtoSchema).optional(),
   passkeys: passkeyListSchema.optional(),
   sessions: z.array(sessionDtoSchema).optional(),
   users: usersSchema.optional(),
@@ -162,8 +160,6 @@ export function partEvent(state: PageState, part: Part): PartEvent {
       return { type: 'subagents', subagents: known(state.subagents, part) }
     case 'instructions':
       return { type: 'instructions', instructions: known(state.instructions, part) }
-    case 'credentials':
-      return { type: 'credentials', credentials: known(state.credentials, part) }
     case 'passkeys':
       return { type: 'passkeys', ...known(state.passkeys, part) }
     case 'sessions':
@@ -234,8 +230,6 @@ export function withPart<State extends PageState>(
       return { ...state, subagents: event.subagents }
     case 'instructions':
       return { ...state, instructions: event.instructions }
-    case 'credentials':
-      return { ...state, credentials: event.credentials }
     case 'passkeys':
       return { ...state, passkeys: { passkeys: event.passkeys, userHandle: event.userHandle } }
     case 'sessions':

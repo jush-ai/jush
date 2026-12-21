@@ -163,6 +163,14 @@ pub enum Request {
         conversation: ConversationId,
         running: bool,
     },
+    /// The user's core opened, for a plugin that asks to hear it
+    /// ([`crate::Manifest::opened`]) and the user has on: once each time it
+    /// opens. The request is stopped as the core closes, so the plugin may
+    /// keep answering it for work it does while the core runs, such as a
+    /// timer.
+    Opened {
+        user: UserId,
+    },
     /// The facts of the reply blocks `ids` of the plugin's `tag`, which a
     /// reply's data carries for the page's component to draw each with
     /// before anything loads, such as a widget's frame and name. It reaches

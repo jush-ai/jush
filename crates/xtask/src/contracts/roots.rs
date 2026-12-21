@@ -124,7 +124,7 @@ pub fn protocol() -> Vec<Root> {
 /// body, which the web app and a program's SDK send and read.
 pub fn web() -> Vec<Root> {
     use api::{
-        attachments, auth, cloud, command_history, conversations, credential_requests, credentials, devices, diagnostics, drafts, error, files, instructions, port_forwards,
+        attachments, auth, cloud, command_history, conversations, devices, diagnostics, drafts, error, files, instructions, port_forwards,
         work,
         passkeys,
         plugins, providers, push, saved, schedules, search, server_upgrade, sessions, storage, settings, shares, side_questions, sidebar, state, subagents, usage, users, workflows, projects, workspaces,
@@ -191,11 +191,6 @@ pub fn web() -> Vec<Root> {
         receives::<push::PushKey>(),
         sends::<push::PushSubscriptionBody>(),
         receives::<push::PushMessage>(),
-        receives::<credentials::CredentialList>(),
-        receives::<credentials::CredentialAnswer>(),
-        receives::<credentials::RevealedValue>(),
-        sends::<credentials::NewCredential>(),
-        sends::<credentials::CredentialPatch>(),
         receives::<port_forwards::PortForwardList>(),
         receives::<port_forwards::PortForwardAnswer>(),
         sends::<port_forwards::PortForwardPatch>(),
@@ -348,7 +343,6 @@ pub fn web() -> Vec<Root> {
         sends::<saved::SavedWrite>(),
         receives::<saved::SavedAnswer>(),
         receives::<saved::SavedRemoved>(),
-        sends::<credential_requests::CredentialRequestAnswer>(),
         sends::<devices::DirectRequest>(),
         receives::<devices::DirectMessage>(),
         sends::<direct::ChannelHeader>(),

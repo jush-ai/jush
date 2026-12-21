@@ -1,6 +1,6 @@
 _version: 1
 acp:
-  credential_request: "認証情報「%{name}」を待っています。Jush のチャットで保存してください: %{link}"
+  wait_for_user: "Jush であなたの回答を待っています: %{title}。チャットを開く: %{link}"
   answer_restarts: "回答を最初からやり直します。"
   model_missing: "新規チャットのモデルが選択されていません。Jush でモデルを選択してから、もう一度お試しください。"
   model_missing_project: "%{project} の新規チャットのモデルが選択されていません。Jush でモデルを選択してから、もう一度お試しください。"

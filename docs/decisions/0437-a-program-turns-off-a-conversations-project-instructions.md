@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0443
 ---
 
 # A program turns off a conversation's project instructions

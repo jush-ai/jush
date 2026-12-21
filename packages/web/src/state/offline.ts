@@ -154,7 +154,7 @@ const conversationRecordSchema = z.object({
   format: z.string(),
   userId: z.string(),
   metadata: conversationMetadataSchema,
-  /** The backend's run the metadata was read in, whose count its credential requests' and plugin states' revisions are of. */
+  /** The backend's run the metadata was read in, whose count its plugin states' revisions are of. */
   run: z.string().nullable(),
   /**
    * The web app's build that wrote the metadata's plugin states, which are
@@ -918,7 +918,7 @@ export function startAccountCache(
 
 /** A summary's output revision is used only to acknowledge these marks. */
 function needsAcknowledgement(entry: ConversationSummary): boolean {
-  return entry.unread !== null || entry.unreadCredentialRequests > 0
+  return entry.unread !== null || entry.unreadWaitsForUser > 0
 }
 
 /**

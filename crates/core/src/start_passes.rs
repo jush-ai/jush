@@ -30,14 +30,10 @@ pub async fn take_up(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(
     // not stop the start: the next run finishes it, and no request finds
     // its conversation meanwhile.
     start_step("pending_deletions", finish_deletions(cores, shards)).await;
-    // A credential request's command ended with the run before, so no one
-    // waits for its answer; and a credential whose time came while the core
-    // was not running is removed. A failure does not stop the start: the core
-    // removes what is past due when it starts, and the next run withdraws
-    // the requests.
+    // A plugin's call that waited for the user ended with the run before.
+    // A failure does not stop the start: the next run ends the waits.
     for (_, store) in cores {
-        start_step("credential_requests", store.withdraw_credential_requests()).await;
-        start_step("expired_credentials", store.expire_all_user_credentials()).await;
+        start_step("waits_for_user", store.end_waits_for_user()).await;
     }
     // Each root's turn the last stop interrupted goes on, in the background,
     // as the user's Resume would, and so do the subagents it interrupted

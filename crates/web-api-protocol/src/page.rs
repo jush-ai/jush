@@ -37,9 +37,6 @@ pub enum PageOperation {
     Ask,
     /// Messages a subagent.
     MessageAgents,
-    /// Answers a credential request: saves the values it asks for, or
-    /// declines it.
-    Decide,
     /// Forks the conversation.
     Fork,
     /// Deletes the conversation.

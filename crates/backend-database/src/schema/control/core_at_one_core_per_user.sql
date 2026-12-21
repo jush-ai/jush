@@ -230,21 +230,6 @@ CREATE TABLE plugin_oauth_clients (
   PRIMARY KEY (plugin, issuer)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE user_credentials (
-  id           TEXT PRIMARY KEY,
-  name         TEXT NOT NULL,
-  note         TEXT NOT NULL,
-  fields       TEXT NOT NULL,
-  sealed       BLOB NOT NULL,
-  keep_until   INTEGER,
-  last_used_at INTEGER,
-  created_at   INTEGER NOT NULL,
-  updated_at   INTEGER NOT NULL,
-  UNIQUE (name)
-) STRICT;
-
-CREATE INDEX user_credentials_by_expiry ON user_credentials (keep_until) WHERE keep_until IS NOT NULL;
-
 CREATE TABLE schedules (
   id               TEXT PRIMARY KEY,
   conversation_id  TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
@@ -555,16 +540,20 @@ CREATE TABLE saved_sends (
 
 CREATE INDEX saved_sends_by_age ON saved_sends (sent_at);
 
-CREATE TABLE credential_requests (
-  id              TEXT PRIMARY KEY,
+-- What a plugin's call waits for the user for, by the plugin and the call
+-- (`crates/core-store/src/waits.rs`): the conversation, the plugin's title,
+-- when, and whether the user has read the conversation since.
+CREATE TABLE waits_for_user (
+  plugin          TEXT NOT NULL,
+  call            TEXT NOT NULL,
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  name            TEXT NOT NULL,
-  ask             TEXT NOT NULL,
+  title           TEXT NOT NULL,
   created_at      INTEGER NOT NULL,
-  read            INTEGER NOT NULL DEFAULT 0 CHECK (read IN (0, 1))
-) STRICT;
+  read            INTEGER NOT NULL CHECK (read IN (0, 1)),
+  PRIMARY KEY (plugin, call)
+) STRICT, WITHOUT ROWID;
 
-CREATE INDEX credential_requests_of_conversation ON credential_requests (conversation_id, created_at);
+CREATE INDEX waits_for_user_of_conversation ON waits_for_user (conversation_id, created_at);
 
 CREATE TABLE interrupted_turns (
   conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,

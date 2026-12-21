@@ -1278,10 +1278,10 @@ watch(
               :output-speed="outputSpeed"
               @scroll-to-bottom="scrollToBottom"
             >
-              <template v-if="dockShown && ((credentialRequests?.length && may('decide')) || notificationsCard)" #above>
+              <template v-if="dockShown && (credentialRequests?.length || notificationsCard)" #above>
                 <!-- Keyed by request: the next one starts with its own empty form. -->
                 <CredentialRequestCard
-                  v-if="credentialRequests?.[0] && may('decide')"
+                  v-if="credentialRequests?.[0]"
                   :key="credentialRequests[0].id"
                   :request="credentialRequests[0]"
                   :count="credentialRequests.length"

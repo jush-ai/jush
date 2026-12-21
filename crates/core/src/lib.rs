@@ -103,9 +103,7 @@ pub(crate) mod agent_profiles;
 pub mod builtins;
 pub mod conversation;
 pub mod cores;
-pub(crate) mod credential_commands;
-mod credential_requests;
-pub mod credentials;
+mod waits;
 pub mod device_requests;
 pub mod extensions;
 pub mod holds;
@@ -242,16 +240,9 @@ pub struct Core {
     plugins: UserPlugins,
     /// What the core remembers of its devices' plugin directories.
     plugin_installs: PluginInstalls,
-    /// How many times each conversation's credential requests changed
-    /// since the core started.
-    credential_request_revisions: jush_core_sync::Revisions,
     /// The project files its conversations use, kept current by the
     /// runner's file watch.
     project_files: ProjectFiles,
-    /// The commands that wait for the answers to their credential requests.
-    credential_waits: jush_core_credential_requests::Waits,
-    /// What rearms the expiry of the user's credentials.
-    credential_expiry: credentials::CredentialExpiry,
     /// What the user's runners announced of their forwards, and the peers
     /// introduced between two of them.
     forwards: port_forwards::ForwardsHeld,
@@ -330,11 +321,12 @@ impl Core {
         core
             .tasks
             .spawn_local(core.clone().follow_rotation_changes(changes));
-        // And the expiry of the user's credentials, which
-        // removes at once what is past due.
-        core
-            .tasks
-            .spawn_local(core.clone().follow_credential_expiry());
+        // And the plugins that do work of their own while the
+        // core runs, which its close stops.
+        let opened = core.clone();
+        core.tasks.spawn_local(async move {
+            opened.plugins().opened(opened.closing.clone()).await;
+        });
         // And the user's schedules, which fire what a
         // backend that was down missed.
         core
@@ -420,10 +412,7 @@ impl Core {
             subscription_cli: SubscriptionCli::default(),
             plugins,
             plugin_installs: PluginInstalls::default(),
-            credential_request_revisions: jush_core_sync::Revisions::default(),
             project_files,
-            credential_waits: jush_core_credential_requests::Waits::default(),
-            credential_expiry: credentials::CredentialExpiry::default(),
             forwards: port_forwards::ForwardsHeld::default(),
             worktrees: worktrees::WorktreesHeld::default(),
             schedules: crate::schedules::Schedules::default(),

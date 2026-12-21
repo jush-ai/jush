@@ -75,9 +75,9 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
    */
   metadata: Raw<Slot<ConversationMetadata>>
   /**
-   * The backend's run the metadata was read in, whose count its credential
-   * requests' and plugin states' revisions are of: a copy on disk may hold
-   * one an earlier run counted. Null when no run is known.
+   * The backend's run the metadata was read in, whose count its plugin
+   * states' revisions are of: a copy on disk may hold one an earlier run
+   * counted. Null when no run is known.
    */
   metadataRun: string | null
   /** The version of the conversation's agents the page holds; null before it holds any. */

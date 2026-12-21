@@ -1,7 +1,7 @@
 import { getActivePinia } from 'pinia'
 import { computed, watch } from 'vue'
 import { z } from 'zod'
-import type { DeviceScope, PageHost } from '@jush-agent/web-ui/plugins/page'
+import type { DeviceScope, PageHost, PluginCallOptions } from '@jush-agent/web-ui/plugins/page'
 import { disposePluginStores } from '@jush-agent/web-ui/plugins/stores'
 import { keptComputed } from '@jush-agent/web-ui/infra/keep-same'
 import { appOverlayStore } from '@jush-agent/web-ui/overlay/appOverlay'
@@ -44,6 +44,36 @@ import { usePluginSettings } from '../settings/plugins'
  * - The app's Pinia, which holds the plugins' stores; a plugin the user turns
  *   off has its stores disposed then, and only its own.
  */
+/**
+ * Calls the method `method` of `plugin`, the user's or on a device of a
+ * conversation, over the plugin call routes. A call that cannot reach the
+ * backend waits for it in the HTTP client and goes then
+ * (`packages/web-ui/src/plugins/page.ts`); a failure is thrown as a page sees
+ * it (`callFailure`).
+ */
+export async function callPlugin(
+  plugin: string,
+  method: string,
+  params: unknown,
+  on: DeviceScope | null,
+  options?: PluginCallOptions,
+): Promise<unknown> {
+  const scope = on === null ? '' : `/conversations/${encodeURIComponent(on.conversation)}`
+  const device = on?.device == null ? '' : `?device=${encodeURIComponent(on.device)}`
+  const path = `${scope}/plugins/${encodeURIComponent(plugin)}/calls/${encodeURIComponent(method)}${device}`
+  try {
+    const response = await apiRequest(path, {
+      method: 'POST',
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      ...jsonBody(params),
+    })
+    return await readResponse(response, z.unknown())
+  } catch (error) {
+    throw callFailure(error)
+  }
+}
+
 /**
  * Opens a tab now, in the click that asked for it, and sends it to `url`
  * once that arrives; a URL that never comes closes it.
@@ -139,24 +169,7 @@ export function productPageHost(): PageHost {
     features: (plugin) => product.snapshot?.plugins?.find((entry) => entry.id === plugin)?.features ?? {},
     setFeature: (plugin, feature, enabled) => usePluginSettings().switchFeature(plugin, feature, enabled),
     followState: states.follow,
-    async call(plugin, method, params, on, options) {
-      const scope = on === null ? '' : `/conversations/${encodeURIComponent(on.conversation)}`
-      const device = on?.device == null ? '' : `?device=${encodeURIComponent(on.device)}`
-      const path = `${scope}/plugins/${encodeURIComponent(plugin)}/calls/${encodeURIComponent(method)}${device}`
-      try {
-        // A call that cannot reach the backend waits for it in the HTTP client and goes then
-        // (`packages/web-ui/src/plugins/page.ts`).
-        const response = await apiRequest(path, {
-          method: 'POST',
-          signal: options?.signal,
-          timeoutMs: options?.timeoutMs,
-          ...jsonBody(params),
-        })
-        return await readResponse(response, z.unknown())
-      } catch (error) {
-        throw callFailure(error)
-      }
-    },
+    call: callPlugin,
     stream(name, on) {
       // Over the direct channel while the device has one.
       return directStream(() => directRouteOn(on.conversation, on.device), name, userStreamOf(on.conversation, name, on.device))

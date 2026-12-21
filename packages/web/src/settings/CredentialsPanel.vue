@@ -2,15 +2,13 @@
 import { appOverlayStore } from '@jush-agent/web-ui/overlay/appOverlay'
 import SettingsCredentials from '@jush-agent/web-ui/settings/SettingsCredentials.vue'
 import AsyncRegion from '@jush-agent/web-ui/ui/AsyncRegion.vue'
-import { useProduct } from '../state/product'
 import { useCredentialSettings } from './credentials'
 
-const product = useProduct()
 const credentials = useCredentialSettings()
 </script>
 
 <template>
-  <AsyncRegion :state="product.listLoad('credentials')" :on-retry="() => product.retryList('credentials')">
+  <AsyncRegion :state="credentials.load">
     <SettingsCredentials
       :credentials="credentials.credentials"
       :overlay-store="appOverlayStore"

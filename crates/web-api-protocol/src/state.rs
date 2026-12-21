@@ -10,7 +10,6 @@ use serde_json::Value;
 use crate::auth::UserDto;
 use crate::cloud::CloudStatus;
 use crate::conversations::ConversationSummary;
-use crate::credentials::CredentialDto;
 use crate::devices::{DeviceDto, InstallCommands, StunUrl};
 use jush_conversation_lane_protocol::{Held, Version};
 
@@ -76,8 +75,8 @@ pub struct CoreState {
     /// against the schema its page package's types are generated from.
     pub plugin_states: BTreeMap<String, Value>,
     /// This run of the process, an id it chooses when it starts. The
-    /// revisions it counts in memory, such as a conversation's list of
-    /// credential requests, compare only within one run: a page holding
+    /// revisions it counts in memory, such as those of a plugin's
+    /// conversation state, compare only within one run: a page holding
     /// one of another run reads again.
     pub run: String,
     /// The version of the product state this read is current as of: the page
@@ -134,7 +133,6 @@ pub enum SyncFollowed {
     State,
     Instructions,
     Subagents,
-    Credentials,
     PortForwards,
     Passkeys,
     Sessions,
@@ -283,13 +281,6 @@ pub enum SyncEvent {
     /// The user saved their personal instructions.
     Instructions {
         instructions: String,
-        /// The entity tag of the list's route's answer; empty when it has none.
-        etag: String,
-    },
-    /// A credential was saved, used or removed: the user's
-    /// credentials, without their values.
-    Credentials {
-        credentials: Vec<CredentialDto>,
         /// The entity tag of the list's route's answer; empty when it has none.
         etag: String,
     },

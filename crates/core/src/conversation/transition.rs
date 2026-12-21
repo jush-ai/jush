@@ -422,15 +422,11 @@ impl Core {
     }
 
     /// What follows the archive of the conversation `id`: its title and
-    /// suggested replies requests and its idle watch end, and its requests
-    /// are withdrawn, so a command that waits for a credential request's
-    /// answer returns.
+    /// suggested replies requests and its idle watch end.
     fn archived(&self, id: &ConversationId) {
         self.titles().abort(id);
         self.suggested_replies().stop(id);
         self.stop_idle(id);
-        jush_core_credential_requests::changed(self.credential_request_core(), id);
-        jush_core_credential_requests::withdrawn(self.credential_request_core(), id);
         // Its schedules wake nothing now; what they had under way drops.
         let core = self.this();
         let id = id.clone();

@@ -244,6 +244,21 @@ pub trait ProductPort {
     /// away, such as a token renewal that asked its vendor. A core already
     /// gone drops `work` unstarted.
     fn spawn(&self, work: LocalBoxFuture<'static, ()>);
+
+    /// The call `call` of the plugin `plugin`, about `conversation`, waits
+    /// for the user for `title`, or with none no longer does
+    /// ([`PortMessage::WaitForUser`]).
+    fn wait_for_user<'a>(
+        &'a self,
+        plugin: &'a str,
+        conversation: &'a ConversationId,
+        call: &'a str,
+        title: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<(), PortFailure>>;
+
+    /// What whoever runs the core makes of the message `message` of the
+    /// plugin `plugin` ([`PortMessage::Starter`]).
+    fn starter<'a>(&'a self, plugin: &'a str, message: Value) -> LocalBoxFuture<'a, Result<Value, PortFailure>>;
 }
 
 /// Where a request's reads of files go (`crates/plugin-interface/src/lib.rs`).
@@ -273,6 +288,10 @@ pub struct PageCall {
     /// The device of the conversation the page asked about; none for its
     /// primary device.
     pub device: Option<DeviceId>,
+    /// Whether the caller proved itself lately, which a method that says
+    /// [`proved_lately`](jush_plugin_interface::Method::proved_lately)
+    /// needs.
+    pub proved_lately: bool,
 }
 
 /// Why a page call did not answer.
@@ -284,6 +303,10 @@ pub enum PageCallError {
     Disabled(String),
     #[error("The plugin \"{plugin}\" has no method \"{method}\" here")]
     UnknownMethod { plugin: String, method: String },
+    /// The method needs a caller who proved itself lately, and this one did
+    /// not.
+    #[error("The method \"{method}\" of the plugin \"{plugin}\" needs a caller who proved itself lately")]
+    NotProvedLately { plugin: String, method: String },
     #[error("{0}")]
     InvalidParams(String),
     #[error(transparent)]
@@ -332,6 +355,8 @@ impl WorkError {
 pub enum SwitchError {
     #[error("No plugin \"{0}\"")]
     UnknownPlugin(String),
+    #[error("The plugin \"{0}\" is always on")]
+    Fixed(String),
     #[error("The plugin \"{plugin}\" has no feature \"{feature}\"")]
     UnknownFeature { plugin: String, feature: String },
     #[error(transparent)]
@@ -488,6 +513,7 @@ impl Shared {
             call,
             media_asked: std::cell::Cell::new(0),
             video: RefCell::new(None),
+            waits: std::cell::Cell::new(false),
         };
         let registry = self.registry();
         let enabled = self.enabled(&registry).await.map_err(PluginError::failed)?;
@@ -534,7 +560,9 @@ impl Shared {
                 return Err(PluginError::Ended { message });
             }
         };
-        let port = PluginPort::new(Rc::new(transport), cancel);
+        let transport = Rc::new(transport);
+        let _wait_end = WaitEnd(transport.clone());
+        let port = PluginPort::new(transport, cancel);
         // A request the switch cut off ends here, which drops what it was
         // doing; the instance goes once the last request holding it ended.
         tokio::select! {
@@ -591,14 +619,16 @@ impl Shared {
     }
 
     /// Whether the user has each plugin of `registry` on, by its index: one
-    /// declared in no version is off.
+    /// declared in no version is off, and a fixed one on.
     async fn enabled(&self, registry: &Registry) -> Result<Vec<bool>, StoreError> {
         let switches = self.switches().await?;
         Ok(registry
             .plugins
             .iter()
             .map(|registered| {
-                registered.has_declaration() && switches.get(registered.id().as_str()).copied().unwrap_or(true)
+                registered.has_declaration()
+                    && (registered.factory.manifest().fixed
+                        || switches.get(registered.id().as_str()).copied().unwrap_or(true))
             })
             .collect())
     }
@@ -907,19 +937,47 @@ impl UserPlugins {
         });
     }
 
+    /// Tells each plugin the user has on that asks to hear it
+    /// ([`Manifest::opened`](jush_plugin_interface::Manifest::opened)) that
+    /// the core opened, and resolves once every one answered, which
+    /// `closing`, cancelled as the core closes, stops. A failure is logged:
+    /// nobody else waits for it.
+    pub async fn opened(&self, closing: CancellationToken) {
+        let plugins = self
+            .receivers_of(|registered| registered.current && registered.factory.manifest().opened)
+            .await;
+        let requests = plugins.into_iter().map(|plugin| {
+            let shared = self.0.clone();
+            let closing = closing.clone();
+            async move {
+                let request = Request::Opened { user: shared.user.clone() };
+                if let Err(error) = shared.request(plugin, request, None, None, closing).await {
+                    tracing::warn!(
+                        event = "plugin_opened.failed",
+                        plugin = shared.plugin_id(plugin),
+                        %error,
+                        "a plugin could not do its part of the core's opening"
+                    );
+                }
+            }
+        });
+        futures_util::future::join_all(requests).await;
+    }
+
     /// Whether the user has each plugin of `registry` on, by its index.
     async fn enabled(&self, registry: &Registry) -> Result<Vec<bool>, StoreError> {
         self.0.enabled(registry).await
     }
 
     /// The program's plugins with whether the user has each on, for the
-    /// settings page.
+    /// settings page, which lists no fixed one.
     pub async fn entries(&self) -> Result<Vec<PluginEntry>, StoreError> {
         let registry = self.0.registry();
         let enabled = self.enabled(&registry).await?;
         let features = self.0.features(&registry).await?;
         Ok(registry
             .present()
+            .filter(|(_, registered)| !registered.factory.manifest().fixed)
             .map(|(index, registered)| {
                 let manifest = registered.factory.manifest();
                 PluginEntry {
@@ -1002,6 +1060,9 @@ impl UserPlugins {
         let Some((index, registered)) = registry.declared_plugin(plugin) else {
             return Err(SwitchError::UnknownPlugin(plugin.to_owned()));
         };
+        if registered.factory.manifest().fixed {
+            return Err(SwitchError::Fixed(plugin.to_owned()));
+        }
         let _switching = self.0.switching.lock().await;
         let mut current = self.enabled(&registry).await?;
         if current[index] == enabled {
@@ -1928,6 +1989,12 @@ impl UserPlugins {
                 method: call.method,
             });
         };
+        if method.proved_lately && !call.proved_lately {
+            return Err(PageCallError::NotProvedLately {
+                plugin: call.plugin,
+                method: call.method,
+            });
+        }
         method
             .params
             .check(&call.params)
@@ -2004,6 +2071,33 @@ struct RequestPort {
     /// The request's video's job, from its ask to its video; dropped with
     /// the request.
     video: RefCell<Option<VideoJob>>,
+    /// Whether its call said it waits for the user and did not say it no
+    /// longer does.
+    waits: std::cell::Cell<bool>,
+}
+
+/// Ends the wait for the user a request's call said, as the request ends,
+/// however it ends: a plugin need not say that it no longer waits.
+struct WaitEnd(Rc<RequestPort>);
+
+impl Drop for WaitEnd {
+    fn drop(&mut self) {
+        let port = &self.0;
+        if !port.waits.replace(false) {
+            return;
+        }
+        let Some(conversation) = port.conversation.clone() else {
+            return;
+        };
+        let plugin = port.shared.plugin_id(port.plugin);
+        let call = port.call.0.clone();
+        let product = port.shared.product.clone();
+        port.shared.product.spawn(Box::pin(async move {
+            if let Err(error) = product.wait_for_user(&plugin, &conversation, &call, None).await {
+                tracing::warn!(event = "plugin_wait.end_failed", %plugin, %conversation, %error, "a plugin's wait for the user did not end with its request");
+            }
+        }));
+    }
 }
 
 impl RequestPort {
@@ -2300,6 +2394,20 @@ impl RequestPort {
             PortMessage::OauthSignOut => {
                 shared.oauth_sign_out(self.plugin, &self.cancel).await?;
                 PortAnswer::Done
+            }
+            PortMessage::WaitForUser { title } => {
+                let plugin = shared.plugin_id(self.plugin);
+                self.waits.set(title.is_some());
+                product
+                    .wait_for_user(&plugin, self.conversation()?, &self.call.0, title)
+                    .await?;
+                PortAnswer::Done
+            }
+            PortMessage::Starter { message } => {
+                let plugin = shared.plugin_id(self.plugin);
+                PortAnswer::Starter {
+                    answer: product.starter(&plugin, message).await?,
+                }
             }
             PortMessage::MediaModels { kind } => PortAnswer::MediaModels {
                 listing: product.media_models(kind).await?,

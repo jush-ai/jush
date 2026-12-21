@@ -214,7 +214,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 const LIST_FIELDS = {
   subagents: 'subagents',
   instructions: 'instructions',
-  credentials: 'credentials',
   passkeys: 'passkeys',
   sessions: 'sessions',
   users: 'users',

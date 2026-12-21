@@ -203,6 +203,21 @@ pub enum PortMessage {
     /// Revokes the user's sign-in at the vendor when it offers revocation,
     /// and forgets it either way.
     OauthSignOut,
+    /// The request's call waits for the user of its conversation, for
+    /// `title`, such as the name of what it asks for; `null` once it no
+    /// longer does. Until the user reads the conversation, the backend marks
+    /// it as needing them and tells an ACP client that follows it. The wait
+    /// also ends with the request, when the conversation is archived and
+    /// when the core opens again.
+    WaitForUser {
+        title: Option<String>,
+    },
+    /// A message to whoever runs the core, the server or a program, which
+    /// answers what it makes of it; [`PortRefusal::Starter`] when it takes
+    /// none from the plugin.
+    Starter {
+        message: Value,
+    },
     /// The models of `kind` of the user's provider entries, each with the
     /// entries that offer it.
     MediaModels {
@@ -359,6 +374,9 @@ pub enum PortAnswer {
     AudioVoices {
         voices: AudioVoices,
     },
+    Starter {
+        answer: Value,
+    },
     Refused {
         refusal: PortRefusal,
     },
@@ -397,6 +415,7 @@ impl PortAnswer {
             Self::VideoProgress { .. } => "video_progress",
             Self::Audio { .. } => "audio",
             Self::AudioVoices { .. } => "audio_voices",
+            Self::Starter { .. } => "starter",
             Self::Refused { .. } => "refused",
         }
     }
@@ -676,6 +695,10 @@ pub enum PortRefusal {
     /// A device's `git` answered nothing.
     #[error("{refusal}")]
     Git { refusal: GitRefusal },
+    /// Whoever runs the core takes no message from the plugin, or not this
+    /// one, in its words.
+    #[error("{message}")]
+    Starter { message: String },
 }
 
 /// Why a typed port operation did not answer.
@@ -1070,6 +1093,21 @@ impl PluginPort {
     pub async fn remove_secret(&self, name: SecretName, revision: u64) -> Result<(), PortFailure> {
         self.done("remove_secret", PortMessage::RemoveSecret { name, revision })
             .await
+    }
+
+    /// Says that the request's call waits for the user of its conversation,
+    /// for `title`, or with none that it no longer does.
+    pub async fn wait_for_user(&self, title: Option<String>) -> Result<(), PortFailure> {
+        self.done("wait_for_user", PortMessage::WaitForUser { title }).await
+    }
+
+    /// Sends `message` to whoever runs the core and answers what it made
+    /// of it.
+    pub async fn starter(&self, message: Value) -> Result<Value, PortFailure> {
+        match self.ask(PortMessage::Starter { message }).await? {
+            PortAnswer::Starter { answer } => Ok(answer),
+            answer => Err(unexpected("starter", &answer)),
+        }
     }
 
     /// Sends `request`, and answers the vendor's response whatever its

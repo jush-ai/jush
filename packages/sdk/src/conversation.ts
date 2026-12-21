@@ -6,8 +6,7 @@
  *
  * `run(input)` sends a message and waits for the turn it starts to end, as
  * the Codex SDK's `thread.run`; `events()` is everything the conversation's
- * lane tells, as an async iterator, with a `credential_request` event for
- * each credential request the conversation's metadata adds.
+ * lane tells, as an async iterator.
  */
 import {
   addPage,
@@ -48,7 +47,6 @@ import {
   type ConversationUpdate,
   type ConversationWorkflowList,
   type CostWindow,
-  type CredentialRequest,
   type MessageResults,
   type PluginStateAnswer,
   type RecentCost,
@@ -90,21 +88,8 @@ export interface Turn {
   text: string
 }
 
-/**
- * A credential an agent of the conversation asks the user to save, whose
- * command waits for the answer, which the program may give.
- */
-export interface PendingCredentialRequest {
-  readonly request: CredentialRequest
-  /** Saves the credential with each field's value by its name, kept as the request's `keep` says. */
-  save(values: Record<string, string>): Promise<void>
-  decline(): Promise<void>
-}
-
-/** What `events()` yields: the lane's events, and each new credential request. */
-export type ConversationEvent =
-  | ClientSessionEvent
-  | { type: 'credential_request'; credentialRequest: PendingCredentialRequest }
+/** What `events()` yields: the lane's events. */
+export type ConversationEvent = ClientSessionEvent
 
 /**
  * Where a fork's history ends, one of the two: `through` a completed text of
@@ -139,8 +124,6 @@ export class Conversation {
   /** The root's transcript, as the lane keeps it. */
   private transcript: HeldTranscript = EMPTY_TRANSCRIPT
   private metadata: ConversationMetadata | null = null
-  /** The credential requests told already. */
-  private readonly told = new Set<string>()
   private readonly listeners = new Set<(event: ConversationEvent) => void>()
   /** What waits for a change of the transcript or the metadata, and fails once the conversation closes. */
   private readonly waiters = new Set<{ changed: () => void; closed: () => void }>()
@@ -317,12 +300,6 @@ export class Conversation {
 
   private takeMetadata(metadata: ConversationMetadata): void {
     this.metadata = metadata
-    for (const request of metadata.credentialRequests.requests) {
-      if (!this.told.has(request.id)) {
-        this.told.add(request.id)
-        this.emit({ type: 'credential_request', credentialRequest: this.credentialRequest(request) })
-      }
-    }
     this.changed()
   }
 
@@ -332,24 +309,10 @@ export class Conversation {
     }
   }
 
-  private credentialRequest(request: CredentialRequest): PendingCredentialRequest {
-    const answer = (body: unknown) => this.routes.send('POST', `/conversations/${segment(this.id)}/credential-requests/${segment(request.id)}`, body)
-    return {
-      request,
-      save: (values) => answer({ answer: 'save', values }),
-      decline: () => answer({ answer: 'decline' }),
-    }
-  }
-
   private emit(event: ConversationEvent): void {
     for (const listener of [...this.listeners]) {
       listener(event)
     }
-  }
-
-  /** The credential requests waiting for the user's answer. */
-  get credentialRequests(): PendingCredentialRequest[] {
-    return (this.metadata?.credentialRequests.requests ?? []).map((request) => this.credentialRequest(request))
   }
 
   /** The root's blocks the conversation holds, oldest first. */

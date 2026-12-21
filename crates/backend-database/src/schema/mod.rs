@@ -99,5 +99,11 @@ pub trait ControlSteps: Send + Sync {
     /// error, which never quotes the configuration, says why it cannot be
     /// read.
     fn provider_config_format_3(&self, id: &ProviderId, sealed: &[u8]) -> Result<Option<Vec<u8>>, String>;
+
+    /// The values `sealed` of the credential `id` of `user`, named `name`,
+    /// opened and sealed again as the credentials plugin's secret `id`
+    /// (`schema/control/from_0_1_65_one_core_per_user.rs`); an error, which
+    /// never quotes the values, says why they cannot be opened.
+    fn credential_values(&self, user: &str, name: &str, id: &str, sealed: &[u8]) -> Result<Vec<u8>, String>;
 }
 

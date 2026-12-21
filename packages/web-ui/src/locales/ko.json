@@ -190,7 +190,6 @@
     "conversation_unreadable": "서버에서 이 대화의 기록을 읽을 수 없습니다.",
     "credential_request_not_found": "이 요청은 이미 응답되었습니다.",
     "invalid_answer": "응답이 요청과 맞지 않습니다.",
-    "invalid_answer_missing": "“{field}”의 값을 입력하십시오.",
     "credential_not_found": "자격 증명을 찾을 수 없습니다.",
     "credential_name_taken": "다른 자격 증명에서 이 이름을 사용하고 있습니다.",
     "port_forward_not_found": "이 포트 전달은 더 이상 존재하지 않습니다.",

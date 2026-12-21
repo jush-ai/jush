@@ -190,7 +190,6 @@
     "conversation_unreadable": "サーバーはこのチャットの履歴を読み取れませんでした。",
     "credential_request_not_found": "このリクエストにはすでに回答済みです。",
     "invalid_answer": "回答がリクエストに合っていません。",
-    "invalid_answer_missing": "「{field}」の値を入力してください。",
     "credential_not_found": "認証情報が見つかりませんでした。",
     "credential_name_taken": "この名前は別の認証情報で使用されています。",
     "port_forward_not_found": "このポート転送はもう存在しません。",

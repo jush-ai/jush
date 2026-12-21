@@ -1,6 +1,6 @@
 _version: 1
 acp:
-  credential_request: "자격 증명 ‘%{name}’을(를) 기다리고 있습니다. Jush의 대화에서 저장하십시오: %{link}"
+  wait_for_user: "Jush에서 답변을 기다리고 있습니다: %{title}. 대화 열기: %{link}"
   answer_restarts: "답변을 처음부터 다시 시작합니다."
   model_missing: "새 대화에 선택된 모델이 없습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."
   model_missing_project: "%{project}의 새 대화에 선택된 모델이 없습니다. Jush에서 모델을 선택한 다음 다시 시도하십시오."

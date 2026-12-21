@@ -18,6 +18,7 @@
     "crates/plugin-skills/page",
     "crates/plugin-web/page",
     "crates/plugin-widget/page",
+    "crates/plugin-credentials/page",
     "packages/web-gallery",
     "packages/web",
     "packages/site",

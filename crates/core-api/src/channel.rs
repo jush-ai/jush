@@ -233,7 +233,6 @@ fn list_of(part: &Part) -> Option<SyncFollowed> {
     Some(match part {
         Part::Instructions => SyncFollowed::Instructions,
         Part::Subagents => SyncFollowed::Subagents,
-        Part::Credentials => SyncFollowed::Credentials,
         Part::PortForwards => SyncFollowed::PortForwards,
         Part::Passkeys => SyncFollowed::Passkeys,
         Part::Sessions => SyncFollowed::Sessions,
@@ -249,7 +248,6 @@ fn part_of(list: SyncFollowed) -> Option<Part> {
         SyncFollowed::State => return None,
         SyncFollowed::Instructions => Part::Instructions,
         SyncFollowed::Subagents => Part::Subagents,
-        SyncFollowed::Credentials => Part::Credentials,
         SyncFollowed::PortForwards => Part::PortForwards,
         SyncFollowed::Passkeys => Part::Passkeys,
         SyncFollowed::Sessions => Part::Sessions,
@@ -426,7 +424,6 @@ impl Channel<'_> {
         let (list, tag) = match &event {
             SyncEvent::Instructions { etag, .. } => (SyncFollowed::Instructions, etag),
             SyncEvent::Subagents { etag, .. } => (SyncFollowed::Subagents, etag),
-            SyncEvent::Credentials { etag, .. } => (SyncFollowed::Credentials, etag),
             SyncEvent::PortForwards { etag, .. } => (SyncFollowed::PortForwards, etag),
             SyncEvent::Passkeys { etag, .. } => (SyncFollowed::Passkeys, etag),
             SyncEvent::Sessions { etag, .. } => (SyncFollowed::Sessions, etag),
@@ -527,7 +524,6 @@ fn part_name(part: &Part) -> (&'static str, Option<&ConversationId>, Option<&str
         Part::Cloud => ("cloud", None, None),
         Part::Subagents => ("subagents", None, None),
         Part::Instructions => ("instructions", None, None),
-        Part::Credentials => ("credentials", None, None),
         Part::PortForwards => ("port_forwards", None, None),
         Part::Passkeys => ("passkeys", None, None),
         Part::Sessions => ("sessions", None, None),

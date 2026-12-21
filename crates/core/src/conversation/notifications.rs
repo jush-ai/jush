@@ -1,10 +1,9 @@
 //! The push notifications of the user's conversations.
 //!
-//! Three things notify:
+//! Two things notify:
 //!
 //! - a turn of the root that the user asked for and that ends, with an
 //!   answer or an error, once the conversation no longer runs;
-//! - an agent's request for a credential;
 //! - what the agent sends with `jush notify send`.
 //!
 //! The core decides what notifies; its starter decides where each goes and
@@ -48,7 +47,6 @@ use jush_core_store::conversation_index::AskedEnd;
 use jush_core_sync::Part;
 use jush_shared_types::BlockId;
 use jush_web_api_protocol::ids::ConversationId;
-use jush_web_api_protocol::credential_requests::CredentialRequestId;
 use jush_web_api_protocol::push::{ANSWER_START_CHARS, PushMessage};
 
 use crate::Core;
@@ -185,25 +183,6 @@ impl Core {
         if let Err(error) = self.starter().notify(message).await {
             tracing::warn!(event = "notification.failed", user = %self.user(), error = &error as &dyn std::error::Error, "a notification was not sent");
         }
-    }
-
-    /// Notifies that an agent of the conversation asks the user to save the
-    /// credential `name`.
-    pub(crate) fn notify_asked(&self, conversation: &ConversationId, request: CredentialRequestId, name: String) {
-        let this = self.this();
-        let conversation = conversation.clone();
-        self.tasks().spawn_local(async move {
-            let Some(title) = this.conversation_title(&conversation).await else {
-                return;
-            };
-            let message = PushMessage::CredentialRequest {
-                conversation_id: conversation,
-                title,
-                request,
-                name,
-            };
-            this.notify(message).await;
-        });
     }
 
     /// The conversation's title, null while it has none; none when the

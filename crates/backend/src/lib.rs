@@ -69,9 +69,9 @@
 //! ```text
 //! jush-backend (configuration, composition)
 //!   |-- core-providers (the credential vault)
+//!   |-- plugin-credentials (the user's credentials, the server's plugin)
 //!   `-- backend-http (the HTTP edge)
 //!         `-- backend-user-shard (the user's core, conversations)
-//!               |-- core-credential-requests (an agent's credential requests)
 //!               |-- core-device-access --> backend-cloud, backend-runners
 //!               |-- backend-cloud -------> backend-runners, core-providers,
 //!               |                          core-idle-watch
@@ -79,6 +79,9 @@
 //!               `-- (as each needs) -----> backend-database, core-blobs,
 //!                                          core-sync
 //! ```
+//!
+//! The plugins the server registers are the built-in ones and its own after
+//! them (`server_plugins`), which `xtask contracts` reads the pages of.
 //!
 //! A test imports each part it replaces from the library that owns it
 //! (`provider-registry`, `backend-user-shard`, `backend-cloud`,
@@ -98,4 +101,4 @@ mod sampling;
 
 pub use backend::{Backend, ShutdownError, ShutdownErrors, StartError, publish_commands};
 pub use config::secret::{InstanceSecret, SecretError};
-pub use config::{BackendConfig, Config, ConfigError, StorageKind};
+pub use config::{BackendConfig, Config, ConfigError, StorageKind, server_plugins};

@@ -691,26 +691,6 @@ schedule your program made.
 Each conversation in `core.state` lists its schedules with their next time
 and last run, and `core.on('state')` hears of each change and each run.
 
-## Credential requests
-
-An agent that needs a secret the user has not saved, such as an API token,
-asks for it with `jush credentials request`, and its command waits for the
-answer in the conversation. `events()` yields a `credential_request` event
-for each request, and `conversation.credentialRequests` lists those
-waiting:
-
-```ts
-for await (const event of conversation.events()) {
-  if (event.type === 'credential_request') {
-    await event.credentialRequest.save({ token: 'xoxb-example' })
-  }
-}
-```
-
-`save(values)` takes a value for each of the request's `fields`, by name,
-and keeps the credential as the request's `keep` says; `decline()` refuses
-it.
-
 ## Plugins
 
 A plugin gives the agents commands that your program runs. The following
@@ -786,8 +766,14 @@ commands: {
 ```
 
 A plugin can also add a context block before each request (`context`),
-search a conversation's project (`projectSearch`), and follow conversations
-being deleted or forked.
+search a conversation's project (`projectSearch`), follow conversations
+being deleted or forked, and work while a core runs: `opened` is called
+each time a core opens, and its `port.signal` aborts as the core closes.
+`fixed: true` keeps a plugin on for everyone, with no switch to turn it off.
+A command that waits for the user says so with
+`call.ask({ type: 'wait_for_user', title: 'Approve the deploy' })`: the
+conversation's summary counts it in `waitsForUser` until the command ends
+or sends the title `null`.
 
 A command your program runs outlives your program's restart. If your
 program stops while `run` is under way, the command waits, and once your
@@ -842,11 +828,11 @@ shows them. `core.on('state', listener)` calls the listener at each change,
 and answers a function that stops it.
 
 `core.on('notify', listener)` receives what the app would notify the user
-of: a turn that finished or failed, a credential request, or a notification
-the agent sent with `jush notify send`. A program has one such listener for
-each core, and a new one replaces it; when several services listen to one
-core, the one that listened last receives them. Answer how you delivered
-it; the agent's `jush notify send` reports it:
+of: a turn that finished or failed, or a notification the agent sent with
+`jush notify send`. A program has one such listener for each core, and a
+new one replaces it; when several services listen to one core, the one that
+listened last receives them. Answer how you delivered it; the agent's
+`jush notify send` reports it:
 
 ```ts
 core.on('notify', async (message) => {
@@ -1086,11 +1072,7 @@ input and answer types are exported from `@jush-agent/sdk`:
 // The root agent's transcript, whose id is the conversation's.
 const page = await conversation.history.transcript(conversation.id, { latest: true })
 const changed = await conversation.changes.status()
-const token = await core.credentials.create({
-  name: 'Deploy Token',
-  fields: [{ name: 'token', label: 'Token', kind: 'secret', value: deployToken }],
-  keep: 'always',
-})
+await core.instructions.set('Answer in short paragraphs.')
 ```
 
 | Object | Methods |
@@ -1108,7 +1090,6 @@ const token = await core.credentials.create({
 | `core.history` | `search(text, options)` |
 | `core.models` | `search(text)`, `refresh()` |
 | `core.providers` | `list`, `create`, `update`, `remove`, `catalog`, `order`, `status`, `quota`, `test`, `cli`, `installCli`, `accounts(id)`, `signIn` |
-| `core.credentials` | `list`, `create`, `update`, `remove`, `reveal(id, field)` |
 | `core.instructions` | `get()`, `set(text)` |
 | `core.subagents` | `get()`, `update(patch)`, `profiles.create`, `profiles.update`, `profiles.remove` |
 | `core.plugins` | `enable(plugin, on)`, `enableFeature(plugin, feature, on)`, `call(plugin, method, input)` |
@@ -1145,10 +1126,10 @@ async function answer(request: Request): Promise<Response> {
 
 - The page reaches that conversation alone: its transcript, its agents,
   the media its messages name, and the windows `allow` names. It never
-  reaches another conversation, the providers, credentials or settings.
+  reaches another conversation, the providers or settings.
 - `allow` lists what the page may do beyond reading, each a
   `PageOperation`: `send`, `attach`, `steer`, `edit`, `stop`, `retry`,
-  `compact`, `clear`, `ask`, `messageAgents`, `decide`, `fork`, `delete`,
+  `compact`, `clear`, `ask`, `messageAgents`, `fork`, `delete`,
   `rename`, `chooseModel`, `chooseDevice`, `chooseWorkflow`, `pins`,
   `schedules`, and the windows `files`, `writeFiles`, `changes`, `browser`,
   `simulators`, `plugins`. The page shows no control of the rest, and the

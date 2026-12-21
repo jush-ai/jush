@@ -884,6 +884,8 @@ fn open_config(key: &VaultKey, id: &ProviderId, sealed: &[u8]) -> Result<ApiKeyC
 /// - To entries that connect through a device, it reads each endpoint and
 ///   seals again one that named a device by its id, the endpoint now on the
 ///   device itself.
+/// - To credentials, it seals each one's values again as the credentials
+///   plugin's secret.
 pub struct VaultReseal {
     key: VaultKey,
 }
@@ -909,6 +911,22 @@ impl VaultReseal {
             .open(seal::Row::AutomationSecret(id), sealed)
             .map_err(|error| error.to_string())?;
         Ok(self.key.seal(seal::Row::ScheduleSecret(id), &secret))
+    }
+
+    pub fn credential_values(&self, user: &str, name: &str, id: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        let user = UserId::try_from(user).map_err(|error| error.to_string())?;
+        let values = self
+            .key
+            .open(seal::Row::Credential { user: &user, name }, sealed)
+            .map_err(|error| error.to_string())?;
+        Ok(self.key.seal(
+            seal::Row::PluginSecret {
+                plugin: "credentials",
+                user: &user,
+                name: id,
+            },
+            &values,
+        ))
     }
 
     pub fn provider_endpoint_on_device(

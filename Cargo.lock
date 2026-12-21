@@ -4995,6 +4995,7 @@ dependencies = [
  "jush-core-store",
  "jush-device-interface",
  "jush-machine-manager-protocol",
+ "jush-plugin-credentials",
  "jush-plugin-image",
  "jush-plugin-interface",
  "jush-provider-antigravity",
@@ -5235,13 +5236,13 @@ dependencies = [
  "jush-core",
  "jush-core-api",
  "jush-core-blobs",
- "jush-core-credential-requests",
  "jush-core-device-access",
  "jush-core-devices",
  "jush-core-providers",
  "jush-core-store",
  "jush-core-sync",
  "jush-machine-manager-protocol",
+ "jush-plugin-credentials",
  "jush-plugin-host",
  "jush-plugin-interface",
  "jush-provider-common",
@@ -5257,6 +5258,7 @@ dependencies = [
  "reqwest",
  "rust-i18n",
  "semver",
+ "serde_json",
  "sysinfo",
  "thiserror 2.0.20",
  "tokio",
@@ -5497,7 +5499,6 @@ dependencies = [
  "jush-command-protocol",
  "jush-conversation-lane-protocol",
  "jush-core-blobs",
- "jush-core-credential-requests",
  "jush-core-device-access",
  "jush-core-devices",
  "jush-core-idle-watch",
@@ -5576,7 +5577,6 @@ dependencies = [
  "jush-conversation-lane-protocol",
  "jush-core",
  "jush-core-blobs",
- "jush-core-credential-requests",
  "jush-core-device-access",
  "jush-core-devices",
  "jush-core-providers",
@@ -5636,21 +5636,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "jush-core-credential-requests"
-version = "0.1.65"
-dependencies = [
- "futures-util",
- "jush-core-store",
- "jush-core-sync",
- "jush-device-interface",
- "jush-web-api-protocol",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -6063,6 +6048,27 @@ name = "jush-plugin-changes"
 version = "0.1.65"
 dependencies = [
  "jush-plugin-interface",
+]
+
+[[package]]
+name = "jush-plugin-credentials"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "garde",
+ "jiff",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -12491,6 +12497,7 @@ dependencies = [
  "fs_extra",
  "futures-util",
  "garde",
+ "jush-backend",
  "jush-command-package-browser-protocol",
  "jush-command-package-fetch-protocol",
  "jush-command-package-file-protocol",
@@ -12498,7 +12505,6 @@ dependencies = [
  "jush-command-package-subscription-cli-protocol",
  "jush-command-protocol",
  "jush-conversation-lane-protocol",
- "jush-core",
  "jush-live-view-protocol",
  "jush-machine-manager-protocol",
  "jush-plugin-interface",

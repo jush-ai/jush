@@ -45,8 +45,8 @@ pub struct CoreStore {
     db: tokio_rusqlite::Connection,
     clock: Arc<dyn Clock>,
     principal: UserId,
-    /// What its credentials, its entries' keys and its plugins' and
-    /// schedules' secrets are sealed under.
+    /// What its entries' keys and its plugins' and schedules' secrets are
+    /// sealed under.
     key: VaultKey,
     directory: PathBuf,
     conversations: ConversationStores,

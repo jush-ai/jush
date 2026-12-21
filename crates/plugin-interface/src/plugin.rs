@@ -191,6 +191,7 @@ impl Plugin for CommandPlugin {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
+                Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {
                     Err(PluginError::undeclared("package messages"))
                 }
@@ -223,6 +224,7 @@ impl Plugin for NoRequests {
             Request::HomeSearch { .. } => "home search",
             Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => "conversations",
             Request::ConversationRunning { .. } => "running",
+            Request::Opened { .. } => "opened",
             Request::PackageMessage { .. } | Request::PackageLost { .. } => "package messages",
         };
         Box::pin(async move { Err(PluginError::undeclared(what)) })

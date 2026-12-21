@@ -19,11 +19,11 @@ use super::{Directory, Error, module, read_definitions, received, register, sour
 /// `plugin-<name>` lives in its plugin's directory, `crates/plugin-<name>/page`.
 pub const SCOPE: &str = "@jush-agent/";
 
-/// Each plugin the backend registers whose manifest names a page package,
+/// Each plugin the server registers whose manifest names a page package,
 /// with its page, in registration order.
 pub fn pages() -> Vec<(Manifest, Page)> {
     // The manifests alone are read: no plugin keeps data in the directory.
-    jush_core::builtins::plugins(&std::env::temp_dir().join("jush-contracts"))
+    jush_backend::server_plugins(&std::env::temp_dir().join("jush-contracts"))
         .iter()
         .filter_map(|factory| {
             let manifest = factory.manifest();

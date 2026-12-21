@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0443
 ---
 
 # Every capability of a core is a typed method of the SDK

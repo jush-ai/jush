@@ -73,11 +73,11 @@ pub struct ConversationRecord {
     /// The revision of the conversation's attached devices, raised by each
     /// change of them; 0 before the first.
     pub devices_revision: u64,
-    /// How many credential requests of the conversation wait for the user.
-    pub credential_requests: u64,
+    /// How many calls of the conversation's plugins wait for the user.
+    pub waits_for_user: u64,
     /// How many of those the user has not read yet: none has been
     /// acknowledged since it was raised (`mark_conversation_read`).
-    pub unread_credential_requests: u64,
+    pub unread_waits_for_user: u64,
     /// Whether it has a schedule, so its entry reads its schedules only then.
     pub scheduled: bool,
     /// The browser profile it names, whose Chrome its browser shares with
@@ -333,8 +333,8 @@ const CONVERSATION_COLUMNS: &str = "id, workspace_id, title, title_origin, archi
          OR project_id = (SELECT id FROM projects
                             WHERE id = conversations.target_project_id AND saved_scope = 'project')) AS saved,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
-     (SELECT count(*) FROM credential_requests WHERE conversation_id = conversations.id) AS credential_requests,
-     (SELECT count(*) FROM credential_requests WHERE conversation_id = conversations.id AND NOT read) AS unread_credential_requests,
+     (SELECT count(*) FROM waits_for_user WHERE conversation_id = conversations.id) AS waits_for_user,
+     (SELECT count(*) FROM waits_for_user WHERE conversation_id = conversations.id AND NOT read) AS unread_waits_for_user,
      EXISTS (SELECT 1 FROM schedules WHERE conversation_id = conversations.id) AS scheduled";
 
 /// A selection as its typed columns: the kind and what the kind names.
@@ -571,9 +571,9 @@ impl CoreStore {
         .await
     }
 
-    /// Acknowledges the output up to `revision`, and the credential requests
-    /// that wait; an acknowledgement never moves the read revision back. A
-    /// request raised later is unread. Answers whether anything changed.
+    /// Acknowledges the output up to `revision`, and the waits for the user;
+    /// an acknowledgement never moves the read revision back. A wait said
+    /// later is unread. Answers whether anything changed.
     pub async fn mark_conversation_read(
         &self,
         id: ConversationId,
@@ -582,12 +582,12 @@ impl CoreStore {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let read = read_output(&transaction, &id, revision)?;
-            let requests = transaction.execute(
-                "UPDATE credential_requests SET read = 1 WHERE conversation_id = ?1 AND NOT read",
+            let waits = transaction.execute(
+                "UPDATE waits_for_user SET read = 1 WHERE conversation_id = ?1 AND NOT read",
                 [id.as_str()],
             )?;
             transaction.commit()?;
-            Ok(read + requests > 0)
+            Ok(read + waits > 0)
         })
         .await
     }
@@ -690,7 +690,7 @@ impl CoreStore {
             }
             match &change {
                 RecordChange::Archived(archived) => {
-                    // An archive withdraws the credential requests.
+                    // An archive ends the waits for the user.
                     if *archived {
                         archive_in(&transaction, &id, now)?;
                     } else {
@@ -1125,15 +1125,15 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "devices_revision",
             u64::try_from(row.get::<_, i64>("devices_revision")?),
         )?,
-        credential_requests: decode(
-            "credential_requests",
-            "id",
-            u64::try_from(row.get::<_, i64>("credential_requests")?),
+        waits_for_user: decode(
+            "waits_for_user",
+            "call",
+            u64::try_from(row.get::<_, i64>("waits_for_user")?),
         )?,
-        unread_credential_requests: decode(
-            "credential_requests",
+        unread_waits_for_user: decode(
+            "waits_for_user",
             "read",
-            u64::try_from(row.get::<_, i64>("unread_credential_requests")?),
+            u64::try_from(row.get::<_, i64>("unread_waits_for_user")?),
         )?,
         scheduled: row.get("scheduled")?,
         browser_profile: row
@@ -1438,9 +1438,9 @@ impl CoreStore {
 }
 
 /// Archives the conversation `id` at `now`; one archived already keeps its
-/// time. An archive withdraws the credential requests.
+/// time. An archive ends the waits for the user.
 pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
-    connection.execute("DELETE FROM credential_requests WHERE conversation_id = ?1", [id.as_str()])?;
+    connection.execute("DELETE FROM waits_for_user WHERE conversation_id = ?1", [id.as_str()])?;
     connection.execute(
         "UPDATE conversations SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
         params![id.as_str(), now.as_millisecond()],

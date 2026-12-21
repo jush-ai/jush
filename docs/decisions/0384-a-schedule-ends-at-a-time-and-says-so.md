@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed, superseded in part by 0443
 ---
 
 # A schedule ends at a time, and its end wakes the conversation once

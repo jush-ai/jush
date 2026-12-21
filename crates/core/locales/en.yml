@@ -1,6 +1,6 @@
 _version: 1
 acp:
-  credential_request: "Waiting for the credential “%{name}”. Save it in the conversation in Jush: %{link}"
+  wait_for_user: "Waiting for your answer in Jush: %{title}. Open the conversation: %{link}"
   answer_restarts: "The answer starts over."
   model_missing: "No model is chosen for new conversations. Choose a model in Jush, then try again."
   model_missing_project: "No model is chosen for new conversations in %{project}. Choose a model in Jush, then try again."

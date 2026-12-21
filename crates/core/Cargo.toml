@@ -30,7 +30,6 @@ jush-core-blobs = { path = "../core-blobs" }
 jush-core-providers = { path = "../core-providers" }
 jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
-jush-core-credential-requests = { path = "../core-credential-requests" }
 jush-command-package-subscription-cli-protocol = { path = "../command-package-subscription-cli-protocol" }
 jush-plugin-host = { path = "../plugin-host" }
 jush-plugin-interface = { path = "../plugin-interface" }

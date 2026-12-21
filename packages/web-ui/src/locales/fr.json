@@ -190,7 +190,6 @@
     "conversation_unreadable": "Le serveur n’a pas pu lire l’historique de cette conversation.",
     "credential_request_not_found": "Cette demande a déjà reçu une réponse.",
     "invalid_answer": "La réponse ne correspond pas à la demande.",
-    "invalid_answer_missing": "Saisissez une valeur pour « {field} ».",
     "credential_not_found": "L’identifiant est introuvable.",
     "credential_name_taken": "Un autre identifiant porte ce nom.",
     "port_forward_not_found": "Cette redirection de port n’existe plus.",

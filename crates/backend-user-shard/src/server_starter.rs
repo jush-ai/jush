@@ -195,6 +195,37 @@ impl Starter for ServerStarter {
         })
     }
 
+    /// The server answers its own credentials plugin alone: each request it
+    /// tells of reaches the user as a notification
+    /// (`jush_plugin_credentials::Asked`).
+    fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            if plugin != jush_plugin_credentials::PLUGIN {
+                return Err(format!("the server takes no message from the plugin \"{plugin}\""));
+            }
+            let asked: jush_plugin_credentials::Asked =
+                serde_json::from_value(message).map_err(|error| format!("the message is no credential request: {error}"))?;
+            let core = self.core.upgrade().ok_or("the core is closing")?;
+            // A conversation gone meanwhile is told of nowhere.
+            let Some(record) = core
+                .store()
+                .conversation(asked.conversation.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(serde_json::Value::Null);
+            };
+            let message = PushMessage::CredentialRequest {
+                conversation_id: asked.conversation,
+                title: record.title,
+                request: asked.request,
+                name: asked.name,
+            };
+            self.notify(message).await.map_err(|error| error.to_string())?;
+            Ok(serde_json::Value::Null)
+        })
+    }
+
     fn conversation_shares<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<ConversationShares, StorageError>> {
         Box::pin(async move {
             let shares = self

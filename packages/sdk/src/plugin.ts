@@ -96,6 +96,14 @@ export interface PluginDefinition {
   projectSearch?(request: Extract<PluginRequest, { type: 'project_search' }>, port: PluginPort): Promise<Extract<Reply, { type: 'project' }>>
   onConversationDeleted?(request: Extract<PluginRequest, { type: 'conversation_deleted' }>, port: PluginPort): Promise<void>
   onConversationForked?(request: Extract<PluginRequest, { type: 'conversation_forked' }>, port: PluginPort): Promise<void>
+  /**
+   * Called once each time a core opens, for work the plugin does
+   * while the core runs, such as a timer: `port.signal` aborts as the core
+   * closes.
+   */
+  opened?(request: Extract<PluginRequest, { type: 'opened' }>, port: PluginPort): Promise<void>
+  /** Every user has it on, and no one can turn it off. */
+  fixed?: boolean
 }
 
 /** A plugin: its manifest, and the definition that answers its requests. */
@@ -121,6 +129,8 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     projectSearch: definition.projectSearch !== undefined,
     conversations: definition.onConversationDeleted !== undefined || definition.onConversationForked !== undefined,
     streams: [],
+    fixed: definition.fixed === true,
+    opened: definition.opened !== undefined,
   }
   return { manifest, definition }
 }
@@ -406,6 +416,9 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
       return { type: 'done' }
     case 'conversation_forked':
       await definition.onConversationForked?.(call, port)
+      return { type: 'done' }
+    case 'opened':
+      await definition.opened?.(call, port)
       return { type: 'done' }
     default:
       throw undeclared(call.type)

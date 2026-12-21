@@ -219,21 +219,8 @@ pub enum ErrorCode {
     PageNotConnected,
     /// The code the page runs did not settle in the time the request gave it.
     RunTimedOut,
-    /// The conversation has no credential request of that id: another page
-    /// answered it, or its command stopped waiting.
-    CredentialRequestNotFound,
-    /// The answer does not fit the request: a credential request is
-    /// answered with a value for each of its fields.
-    InvalidAnswer,
-    /// The caller has no credential of that id.
-    CredentialNotFound,
-    /// Another of the caller's credentials has the name.
-    CredentialNameTaken,
     /// The caller has no port forward of that id.
     PortForwardNotFound,
-    /// A credential of the requested name is saved with other fields: its
-    /// new values would not fit them.
-    CredentialFieldsDiffer,
     /// The passkey challenge expired or was used: the page asks for another.
     PasskeyExpired,
     /// No account has the passkey the browser signed with; `credentialId`

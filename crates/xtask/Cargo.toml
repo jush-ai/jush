@@ -56,7 +56,7 @@ default = ["developer"]
 # The build workflow builds xtask without them, and so without the core they
 # compile (`.github/workflows/build.yml`).
 developer = [
-  "dep:jush-core",
+  "dep:jush-backend",
   "dep:jush-provider-common",
   "dep:jush-provider-registry",
   "dep:log",
@@ -70,11 +70,11 @@ developer = [
 ]
 
 # What `xtask contracts` and `xtask dev` need, which exist only on Unix. The
-# built-in plugins, whose manifests the page packages' types and the plugin
-# page registry are generated from; the echo endpoint `xtask dev` serves; the
-# process groups it starts its programs in.
+# plugins the server registers, whose manifests the page packages' types and
+# the plugin page registry are generated from; the echo endpoint `xtask dev`
+# serves; the process groups it starts its programs in.
 [target.'cfg(unix)'.dependencies]
-jush-core = { path = "../core", optional = true }
+jush-backend = { path = "../backend", optional = true }
 # The vendors the backend offers, read from models.dev as it reads them
 # (`xtask logos`).
 jush-provider-common = { path = "../provider-common", optional = true }

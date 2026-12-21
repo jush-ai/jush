@@ -19,7 +19,6 @@ use crate::query::StrictBool;
 use crate::drafts::ConversationDraft;
 use crate::attached_devices::ConversationDevices;
 use crate::work::{HeldState, Work};
-use crate::credential_requests::ConversationCredentialRequests;
 use crate::saved::SavedListing;
 use crate::shares::ConversationShare;
 use crate::workflows::ConversationWorkflowList;
@@ -270,16 +269,16 @@ pub struct ConversationSummary {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<UnreadEnd>")]
     pub unread: Option<UnreadEnd>,
-    /// How many credential requests of the conversation wait for the user,
-    /// which the sidebar shows as the needs-you mark.
+    /// How many calls of the conversation's plugins wait for the user, such
+    /// as a credential request's.
     #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub credential_requests: u64,
+    pub waits_for_user: u64,
     /// How many of those the user has not read: the sidebar's needs-you mark
     /// shows while this is above zero, and settles once the user reads the
     /// conversation, as it does for an answer. The read acknowledgement reads
     /// them with the output.
     #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub unread_credential_requests: u64,
+    pub unread_waits_for_user: u64,
     /// The schedules that wake the conversation, newest first: the sidebar
     /// marks a conversation that has one with an alarm clock, and its
     /// Schedules menu lists them.
@@ -388,10 +387,6 @@ pub struct ConversationMetadata {
     /// it holds, counted in memory.
     #[garde(dive)]
     pub plugin_revisions: Vec<PluginRevision>,
-    /// The conversation's credential requests, under a revision that rises
-    /// with each change of them in this run of the backend.
-    #[garde(dive)]
-    pub credential_requests: ConversationCredentialRequests,
     /// The conversation's workflow-defined task board when enabled or holding
     /// historical rows; null otherwise.
     #[serde(deserialize_with = "Option::deserialize")]

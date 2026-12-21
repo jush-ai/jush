@@ -142,6 +142,17 @@ pub struct Manifest {
     /// Its user streams.
     #[serde(default)]
     pub streams: Vec<Stream>,
+    /// Whether every user has it on, whatever they chose: settings neither
+    /// list it nor offer to turn it off. For a plugin that holds a part of
+    /// the program's own product, such as the user's credentials.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
+    /// Whether it is asked once as each user's core opens
+    /// ([`Request::Opened`](crate::Request::Opened)), for work of its own
+    /// that starts then, such as removing what expired while the core was
+    /// closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opened: bool,
     /// Its part of the web app's data and calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
@@ -165,6 +176,8 @@ impl Manifest {
             conversations: false,
             running: false,
             streams: Vec::new(),
+            fixed: false,
+            opened: false,
             page: None,
             oauth: None,
         }
@@ -435,6 +448,12 @@ pub struct Method {
     /// as a command group is.
     #[serde(default)]
     pub operations: Vec<NativeOperation>,
+    /// Whether only a caller who proved itself lately calls it, as a
+    /// server's session verified in the last five minutes, so that a
+    /// browser left signed in cannot: for a method that answers a secret.
+    /// A program's page never calls it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proved_lately: bool,
 }
 
 impl Method {
@@ -447,11 +466,19 @@ impl Method {
             params: schema_of::<P>(Direction::Deserializes),
             result: schema_of::<R>(Direction::Serializes),
             operations: Vec::new(),
+            proved_lately: false,
         }
     }
 
     pub fn calls(mut self, operation: NativeOperation) -> Self {
         self.operations.push(operation);
+        self
+    }
+
+    /// Only a caller who proved itself lately calls it: see
+    /// [`Method::proved_lately`].
+    pub fn proved_lately(mut self) -> Self {
+        self.proved_lately = true;
         self
     }
 }

@@ -181,7 +181,6 @@ pub fn is_core_part(part: &Part) -> bool {
         | Part::Devices
         | Part::Subagents
         | Part::Instructions
-        | Part::Credentials
         | Part::PortForwards
         | Part::Plugins
         | Part::Plugin(_)
@@ -253,11 +252,6 @@ pub async fn read_core_part(core: &Core, part: &Part) -> Result<Option<SyncEvent
                 instructions,
             }
         }
-        // The credentials' route sends no tag.
-        Part::Credentials => SyncEvent::Credentials {
-            credentials: core.credential_list().await?,
-            etag: String::new(),
-        },
         Part::PortForwards => {
             let forwards = core.port_forward_list().await?;
             let list = PortForwardList { forwards };

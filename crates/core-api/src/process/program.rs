@@ -279,6 +279,11 @@ impl Starter for ProgramStarter {
         Box::pin(async move { Ok(self.starter_lane.notify(message).await) })
     }
 
+    /// A program's plugins speak to the program over their own lanes.
+    fn plugin_message<'a>(&'a self, plugin: &'a str, _: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move { Err(format!("the program takes no message from the plugin \"{plugin}\" here")) })
+    }
+
     /// The programs are one receiver while a starter lane is open.
     fn reach(&self) -> LocalBoxFuture<'_, Result<Reach, StorageError>> {
         let open = usize::from(self.starter_lane.is_open());

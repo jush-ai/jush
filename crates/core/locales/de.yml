@@ -1,6 +1,6 @@
 _version: 1
 acp:
-  credential_request: "Die Zugangsdaten „%{name}“ werden benötigt. Speichere sie im Chat in Jush: %{link}"
+  wait_for_user: "Jush wartet auf deine Antwort: %{title}. Chat öffnen: %{link}"
   answer_restarts: "Die Antwort beginnt von vorn."
   model_missing: "Für neue Chats ist kein Modell ausgewählt. Wähle in Jush ein Modell aus und versuche es erneut."
   model_missing_project: "Für neue Chats in %{project} ist kein Modell ausgewählt. Wähle in Jush ein Modell aus und versuche es erneut."

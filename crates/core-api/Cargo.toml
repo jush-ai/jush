@@ -33,7 +33,6 @@ jush-core-providers = { path = "../core-providers" }
 jush-core = { path = "../core" }
 jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
-jush-core-credential-requests = { path = "../core-credential-requests" }
 jush-plugin-host = { path = "../plugin-host" }
 jush-plugin-interface = { path = "../plugin-interface" }
 jush-shared-types = { path = "../shared-types" }

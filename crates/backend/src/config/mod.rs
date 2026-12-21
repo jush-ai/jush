@@ -88,6 +88,15 @@ use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, Runner
 
 use self::secret::InstanceSecret;
 
+/// The plugins the server registers, whose data is under `data_dir`: the
+/// built-in ones, then the server's own, which a program's process leaves to
+/// its program, such as the user's credentials.
+pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
+    let mut plugins = jush_core::builtins::plugins(data_dir);
+    plugins.push(Box::new(jush_plugin_credentials::Credentials::new()));
+    plugins
+}
+
 /// The STUN server a backend names when its configuration names none:
 /// Cloudflare's public one.
 const DEFAULT_STUN_URLS: &str = "stun:stun.cloudflare.com:3478";
@@ -591,7 +600,7 @@ impl BackendConfig {
         claude_code_entrypoint: Option<String>,
     ) -> Self {
         let subscriptions_machine = MachineSlot::default();
-        let plugins = jush_core::builtins::plugins(&data_dir);
+        let plugins = server_plugins(&data_dir);
         Self {
             log: ServerLog::detached(&data_dir),
             data_dir,

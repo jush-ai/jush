@@ -32,7 +32,7 @@ use jush_core_store::schedules::StoredSchedule;
 use super::ScheduleError;
 use crate::conversation::organize::{failed, verb};
 use crate::Core;
-use crate::credential_commands::print_json;
+use crate::provider_commands::json as print_json;
 
 const SUMMARY: &str = "This conversation's schedules, each of which wakes the agent that created it: once, on a repeating cycle with tasks in it, every interval, by cron, when a command's output changes, when a URL is called, or each time another conversation finishes working. List, show, create, change, run now and delete them.";
 

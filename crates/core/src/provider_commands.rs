@@ -563,7 +563,8 @@ async fn out(port: &RpcPort, text: String) -> Result<u8, RpcError> {
     Ok(0)
 }
 
-async fn json(port: &RpcPort, value: &impl Serialize) -> Result<u8, RpcError> {
+/// Prints `value` as a line of JSON, as a command's `--json` does.
+pub(crate) async fn json(port: &RpcPort, value: &impl Serialize) -> Result<u8, RpcError> {
     let text = serde_json::to_string(value).expect("a command's output serializes");
     out(port, format!("{text}\n")).await
 }

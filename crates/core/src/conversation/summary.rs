@@ -7,8 +7,8 @@
 //! cost of its rows of no agent, and each list its view shows whole under its
 //! revision: its messages saved for later as the composer lists them, the
 //! states plugins hold for its work's tabs, its attached devices, its
-//! directory's workflows, its credential requests and the commands its
-//! calls left running that ended. Each is read with an indexed query that
+//! directory's workflows and the commands its calls left running that
+//! ended. Each is read with an indexed query that
 //! touches no transcript row. The work's tabs are the
 //! entry's, so the page draws the work as soon as the conversation is listed.
 //!
@@ -118,8 +118,8 @@ impl Core {
             created_at: record.created_at,
             updated_at: record.updated_at,
             revision: facts.revision,
-            credential_requests: record.credential_requests,
-            unread_credential_requests: record.unread_credential_requests,
+            waits_for_user: record.waits_for_user,
+            unread_waits_for_user: record.unread_waits_for_user,
             schedules,
             work,
         })
@@ -146,7 +146,6 @@ impl Core {
             .tab_states(record.id.clone(), CancellationToken::new())
             .await
             .map_err(StorageError::from)?;
-        let credential_requests = jush_core_credential_requests::read(self.credential_request_core(), &record.id).await?;
         let other_cost = self.store().conversation_costs(record.id.clone())
             .await?
             .into_iter()
@@ -181,7 +180,6 @@ impl Core {
             pins,
             last_attachment: facts.last_attachment,
             plugin_revisions: self.plugins().plugin_revisions(&record.id),
-            credential_requests,
             board,
             ended_commands,
             id: record.id,

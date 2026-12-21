@@ -100,4 +100,8 @@ impl ControlSteps for NoSeals {
     fn provider_config_format_3(&self, id: &ProviderId, _: &[u8]) -> Result<Option<Vec<u8>>, String> {
         Err(format!("no key opens the configuration of entry {id} here"))
     }
+
+    fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err(format!("no key opens the values of credential {id} here"))
+    }
 }

@@ -323,6 +323,31 @@ impl ProductPort for CorePort {
             core.tasks().spawn_local(work);
         }
     }
+
+    fn wait_for_user<'a>(
+        &'a self,
+        plugin: &'a str,
+        conversation: &'a ConversationId,
+        call: &'a str,
+        title: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<(), PortFailure>> {
+        Box::pin(async move {
+            self.core()?
+                .wait_for_user(plugin, conversation, call, title)
+                .await
+                .map_err(failed)
+        })
+    }
+
+    fn starter<'a>(&'a self, plugin: &'a str, message: Value) -> LocalBoxFuture<'a, Result<Value, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            core.starter()
+                .plugin_message(plugin, message)
+                .await
+                .map_err(|message| PortFailure::Refused(PortRefusal::Starter { message }))
+        })
+    }
 }
 
 /// The client of a shard thread's plugins' outbound requests
