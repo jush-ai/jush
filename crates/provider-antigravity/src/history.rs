@@ -19,7 +19,7 @@
 //!
 //! The format is `agy`'s own and undocumented (`agy` 1.5.26).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -30,10 +30,10 @@ use rusqlite::{Connection, MAIN_DB};
 use serde_json::Value;
 
 use crate::record::{
-    self, DONE, ERROR_STATUS, GENERIC, Message, PLANNER_RESPONSE, SYSTEM_MESSAGE, StoredEntry,
-    TOOL_SOURCE_CUSTOMIZATION, USER_INPUT,
+    self, DONE, ERROR_STATUS, GENERIC, Message, PLANNER_RESPONSE, SEARCH_WEB, SYSTEM_MESSAGE,
+    StoredEntry, TOOL_SOURCE_CUSTOMIZATION, USER_INPUT,
 };
-use crate::tools;
+use crate::{WEB_SEARCH, tools};
 
 /// The bytes of an SQLite header that name its journal: 2 for WAL, which
 /// `agy` uses, and 1 for a rollback journal, which an in-memory copy needs.
@@ -58,8 +58,9 @@ pub(crate) fn fill(
     input: usize,
     blocks: &[RequestBlock],
     use_recorded: bool,
+    web_search: bool,
 ) -> Result<(Bytes, FillStats), String> {
-    let (steps, recorded, synthesized) = build_steps(items, input, blocks, use_recorded);
+    let (steps, recorded, synthesized) = build_steps(items, input, blocks, use_recorded, web_search);
     let mut image = database.to_vec();
     let wal = image.get(JOURNAL_VERSIONS) == Some(&[WAL, WAL][..]);
     if wal {
@@ -141,6 +142,9 @@ struct BuiltStep {
 struct ResolvedBlock {
     range: std::ops::Range<usize>,
     steps: Vec<(u64, u64, Vec<u8>)>,
+    /// Recorded `USER_INPUT` media steps (tool-result images) retained when a
+    /// mixed `search_web` block falls back to synthesis.
+    preserved_media_steps: Vec<(u64, u64, Vec<u8>)>,
     call_link: Option<String>,
     covered_by_next: bool,
     is_user: bool,
@@ -153,6 +157,7 @@ fn build_steps(
     input: usize,
     blocks: &[RequestBlock],
     use_recorded: bool,
+    web_search: bool,
 ) -> (Vec<BuiltStep>, u64, u64) {
     let history = &items[..input];
     let alone: Vec<RequestBlock>;
@@ -262,11 +267,21 @@ fn build_steps(
                 }
             }
         }
+        let mut preserved_media_steps = Vec::new();
+        if usable && !web_search {
+            strip_web_searches(
+                &mut steps,
+                &mut preserved_media_steps,
+                &mut call_link,
+                &mut covered_by_next,
+            );
+        }
         // A ToolCall block whose tool was later removed from `request.tools`
         // replays as assistant text instead of ToolUse/ToolResult; drop its
         // tool-linked recorded steps so synthesis writes the text cleanly.
         if !usable || (call_link.is_some() && !has_tool) {
             steps.clear();
+            preserved_media_steps.clear();
             call_link = None;
             covered_by_next = false;
         }
@@ -274,6 +289,7 @@ fn build_steps(
         resolved.push(ResolvedBlock {
             range,
             steps,
+            preserved_media_steps,
             call_link,
             covered_by_next,
             is_user,
@@ -503,6 +519,18 @@ fn build_steps(
                 | InferenceItem::ReasoningUpdate { .. } => {}
             }
         }
+        if !block.preserved_media_steps.is_empty() {
+            end_response(&mut synth_response, &mut out, &mut synthesized_count);
+            for (kind, status, payload) in &block.preserved_media_steps {
+                out.push(BuiltStep {
+                    kind: *kind,
+                    status: *status,
+                    payload: payload.clone(),
+                    from_record: true,
+                });
+                recorded_count += 1;
+            }
+        }
     }
 
     end_response(&mut synth_response, &mut out, &mut synthesized_count);
@@ -516,6 +544,85 @@ fn build_steps(
         &mut synthesized_count,
     );
     (out, recorded_count, synthesized_count)
+}
+
+/// Whether a `PLANNER_RESPONSE` step calls only `search_web` (even if a call
+/// entry omits its id) and carries no assistant text.
+fn is_pure_search_planner(payload: &[u8]) -> bool {
+    let calls = record::planner_raw_tool_calls(payload);
+    !calls.is_empty()
+        && calls
+            .iter()
+            .all(|tc| record::tool_call_name(tc).as_deref() == Some(WEB_SEARCH))
+        && !record::planner_has_text(payload)
+}
+
+/// Removes recorded `search_web` steps when web search is off so `agy` does
+/// not re-expose `search_web` from loaded history.
+///
+/// A `PLANNER_RESPONSE` that calls only `search_web` with no text is dropped
+/// together with its `search_web` tool steps, keeping surrounding recorded
+/// steps intact. A `PLANNER_RESPONSE` that mixes `search_web` with text or
+/// another tool clears the block's recorded steps so it falls back to
+/// synthesis without mutating signed protobufs, while preserving any recorded
+/// tool-result image `USER_INPUT` steps attached to that block.
+fn strip_web_searches(
+    steps: &mut Vec<(u64, u64, Vec<u8>)>,
+    preserved_media_steps: &mut Vec<(u64, u64, Vec<u8>)>,
+    call_link: &mut Option<String>,
+    covered_by_next: &mut bool,
+) {
+    let mut dropped_calls = HashSet::new();
+    let mut mixed = false;
+    for (kind, _, payload) in steps.iter() {
+        if *kind != PLANNER_RESPONSE {
+            continue;
+        }
+        let calls = record::planner_raw_tool_calls(payload);
+        let has_search = calls
+            .iter()
+            .any(|tc| record::tool_call_name(tc).as_deref() == Some(WEB_SEARCH));
+        if !has_search {
+            continue;
+        }
+        if is_pure_search_planner(payload) {
+            for tc in calls {
+                if let Some(id) = record::tool_call_id(tc) {
+                    dropped_calls.insert(id);
+                }
+            }
+        } else {
+            mixed = true;
+            break;
+        }
+    }
+    if mixed {
+        for (kind, status, payload) in steps.drain(..) {
+            if kind == USER_INPUT {
+                preserved_media_steps.push((kind, status, payload));
+            }
+        }
+        *call_link = None;
+        *covered_by_next = false;
+        return;
+    }
+    steps.retain(|(kind, _, payload)| {
+        if *kind == PLANNER_RESPONSE {
+            return !is_pure_search_planner(payload);
+        }
+        if *kind == SEARCH_WEB {
+            return false;
+        }
+        if !matches!(*kind, USER_INPUT | SYSTEM_MESSAGE) {
+            if record::step_tool_name(payload).as_deref() == Some(WEB_SEARCH) {
+                return false;
+            }
+            if record::step_call_id(payload).is_some_and(|id| dropped_calls.contains(&id)) {
+                return false;
+            }
+        }
+        true
+    });
 }
 
 /// Synthesizes a `GENERIC` step for the `ToolResult` in `block_items`, bound

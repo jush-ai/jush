@@ -36,8 +36,8 @@ use async_stream::stream;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::Stream;
 use jush_provider_common::{
-    InferenceRequest, ProviderEvent, ProviderRun, ProviderRuntime, RequestLimits,
-    MediaKinds,
+    InferenceRequest, MediaKinds, ProviderEvent, ProviderRun, ProviderRuntime, RequestLimits,
+    Searches,
 };
 use jush_provider_subscription_cli::{Placement, ProcessSlot};
 use jush_shared_types::{Model, TokenUsage};
@@ -101,6 +101,10 @@ impl ProviderRuntime for AgyRuntime {
     fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
         jush_provider_common::ReasoningReplay::None
     }
+
+    fn effective_searches(&self, request: &InferenceRequest) -> Searches {
+        self.shared.searches.with_web(request.web_search)
+    }
 }
 
 /// One run: the process kept for the session when it serves the request,
@@ -112,7 +116,10 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
         // end, however long its process waits on a tool's result.
         runtime.slot.act(&*runtime.placement);
         let kept = runtime.slot.take();
-        let declined = kept.as_ref().and_then(|live| live.serves(&request).err());
+        let web_search = runtime.shared.searches.with_web(request.web_search).web;
+        let declined = kept
+            .as_ref()
+            .and_then(|live| live.serves(&request, web_search).err());
         let mut live = match kept {
             Some(mut live) if declined.is_none() => {
                 match cancel.run_until_cancelled(live.give(&runtime.shared, &request)).await {
