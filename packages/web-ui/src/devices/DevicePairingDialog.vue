@@ -26,7 +26,10 @@ const props = defineProps<{
   isOpen: boolean
   overlayStore: OverlayStore
   installCommands: DeviceInstallCommands
-  phase: PairingPhase /** Stack on an open dialog, when opened from inside one. */
+  phase: PairingPhase
+  /** Name of the existing paired device being replaced in place, if any. */
+  replacing?: string | null
+  /** Stack on an open dialog, when opened from inside one. */
   stack?: boolean
 }>()
 const emit = defineEmits<{
@@ -56,13 +59,32 @@ function submit() {
  */
 const phone = usePhone()
 const systemOptions = computed(() => (phone.value ? deviceSystems.map(({ value, label }) => ({ value, label })) : deviceSystems))
+const title = computed(() =>
+  props.replacing ? t('pairing.replaceTitle', { device: props.replacing }) : t('pairing.title'),
+)
+const hint = computed(() => {
+  if (props.phase.kind === 'setup') {
+    return props.replacing
+      ? t('pairing.replaceSetupHint', { device: props.replacing })
+      : t('pairing.setupHint')
+  }
+  if (props.phase.kind === 'done') {
+    return props.replacing
+      ? t('pairing.replaceDoneHint', { device: props.replacing })
+      : t('pairing.doneHint')
+  }
+  return props.replacing ? t('pairing.replaceCodeHint') : t('pairing.codeHint')
+})
+const actionLabel = computed(() =>
+  props.replacing ? t('pairing.replaceAction') : t('pairing.pair'),
+)
 </script>
 
 <template>
   <Dialog
     :is-open="isOpen"
     :overlay-store="overlayStore"
-    :label="t('pairing.title')"
+    :label="title"
     :stack="stack"
     @close="emit('close')"
   >
@@ -70,15 +92,9 @@ const systemOptions = computed(() => (phone.value ? deviceSystems.map(({ value, 
          in any language (`browse.md`). -->
     <div class="flex flex-col gap-4 px-5 pt-5" data-device-pairing>
       <header class="select-none pr-10">
-        <h3 class="text-[15px] font-medium text-fg-emphasis">{{ t('pairing.title') }}</h3>
+        <h3 class="text-[15px] font-medium text-fg-emphasis">{{ title }}</h3>
         <p class="mt-0.5 text-explanation leading-5 text-fg-muted">
-          {{
-            phase.kind === 'setup'
-              ? t('pairing.setupHint')
-              : phase.kind === 'done'
-                ? t('pairing.doneHint')
-                : t('pairing.codeHint')
-          }}
+          {{ hint }}
         </p>
       </header>
       <div
@@ -165,7 +181,7 @@ const systemOptions = computed(() => (phone.value ? deviceSystems.map(({ value, 
           :disabled="!code.trim()"
           :loading="phase.kind === 'pairing'"
           @click="submit"
-          >{{ t('pairing.pair') }}</Button
+          >{{ actionLabel }}</Button
         >
       </template>
     </template>

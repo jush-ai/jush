@@ -176,6 +176,8 @@ pub struct DeviceDto {
     #[schemars(with = "Nullable<Elevation>")]
     pub elevation: Option<Elevation>,
     pub elevation_prompt: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// The commands that install and start the runner on a computer of each
@@ -195,12 +197,21 @@ pub struct Devices {
 }
 
 /// `POST /devices/claim`: the pairing code a waiting runner printed, spelled
-/// in any case, with any spaces and dashes.
+/// in any case, with any spaces and dashes. When `replace` names a paired
+/// device of the caller, the waiting runner takes that device's place instead
+/// of creating a new one. When `ephemeral` is set, the device is revoked
+/// automatically after staying offline past its grace window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Claim {
     #[garde(length(chars, min = 1))]
     pub code: String,
+    #[serde(default)]
+    #[garde(skip)]
+    pub replace: Option<DeviceId>,
+    #[serde(default)]
+    #[garde(skip)]
+    pub ephemeral: bool,
 }
 
 /// `PATCH /devices/:id`: a paired device's new name, its route, or both;

@@ -85,7 +85,12 @@
     "notReported": "Aún no informado",
     "runner": "Runner",
     "runnerUpdates": "Se actualiza solo la próxima vez que se conecte.",
+    "lifecycle": "Ciclo de vida",
+    "ephemeral": "Efímero",
+    "ephemeralValue": "Efímero · Se revoca tras 10 min sin conexión",
     "paired": "Vinculado",
+    "replaceThis": "Reemplazar este dispositivo",
+    "replace": "Reemplazar…",
     "revokeThis": "Revocar este dispositivo",
     "revoke": "Revocar…",
     "lastSeen": "Última conexión",
@@ -141,7 +146,13 @@
     "pair": "Vincular dispositivo",
     "invalidCode": "Este código no está disponible. Pega el código más reciente del runner.",
     "rateLimited": "Demasiados intentos. Espera un minuto antes de volver a intentarlo.",
-    "unavailable": "No se pudo acceder a Jush. Revisa tu conexión y vuelve a intentarlo."
+    "deviceUnavailable": "Este dispositivo ya no está disponible para reemplazarlo.",
+    "unavailable": "No se pudo acceder a Jush. Revisa tu conexión y vuelve a intentarlo.",
+    "replaceTitle": "Reemplazar “{device}”",
+    "replaceSetupHint": "Inicia el runner en el nuevo dispositivo para reemplazar “{device}”. Conserva su nombre, proyectos y conversaciones, y el runner anterior se elimina si está conectado.",
+    "replaceCodeHint": "Escribe el código de vinculación que mostró el nuevo runner.",
+    "replaceDoneHint": "El nuevo dispositivo tomó el lugar de “{device}” y está listo para usar.",
+    "replaceAction": "Reemplazar dispositivo"
   },
   "revoke": {
     "title": "¿Revocar este dispositivo?",

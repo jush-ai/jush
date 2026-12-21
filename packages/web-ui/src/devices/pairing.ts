@@ -6,6 +6,15 @@ export type PairingDevice = {
   id: string
   name: string
 }
+export type PairingClaimOptions = {
+  /** Replace this paired device in place instead of creating a new one. */
+  replace?: string
+  signal?: AbortSignal
+}
+export type PairingReplaceTarget = {
+  id: string
+  name: string
+}
 export type PairingResult =
   | {
       ok: true
@@ -13,7 +22,7 @@ export type PairingResult =
     }
   | {
       ok: false
-      code: 'invalid_code' | 'rate_limited' | 'unavailable'
+      code: 'invalid_code' | 'rate_limited' | 'device_unavailable' | 'unavailable'
       /** The request that refused the code; none when no answer came. */
       requestId: string | null
     }
@@ -36,6 +45,9 @@ export const pairingErrors = {
   get rate_limited() {
     return t('pairing.rateLimited')
   },
+  get device_unavailable() {
+    return t('pairing.deviceUnavailable')
+  },
   get unavailable() {
     return t('pairing.unavailable')
   },
@@ -43,10 +55,11 @@ export const pairingErrors = {
 
 /** UI lifecycle shared by settings, onboarding and device-selection entry points. */
 export function useDevicePairing(
-  claim: (code: string, signal?: AbortSignal) => Promise<PairingResult>,
+  claim: (code: string, options?: PairingClaimOptions) => Promise<PairingResult>,
 ) {
   const isOpen = ref(false)
   const phase = ref<PairingPhase>({ kind: 'setup' })
+  const replacing = ref<PairingReplaceTarget | null>(null)
   let controller: AbortController | null = null
   function cancelRequest() {
     controller?.abort()
@@ -66,10 +79,20 @@ export function useDevicePairing(
     onPaired = null
     isOpen.value = false
   }
-  /** Opens on its first step; `paired` hears of the device once the claim succeeds. */
+  /** Opens on its first step to add a device; `paired` hears of it once the claim succeeds. */
   function open(paired?: (device: PairingDevice) => void) {
     cancelRequest()
     generation++
+    replacing.value = null
+    onPaired = paired ?? null
+    phase.value = { kind: 'setup' }
+    isOpen.value = true
+  }
+  /** Opens on its first step to replace `target` in place. */
+  function openReplace(target: PairingReplaceTarget, paired?: (device: PairingDevice) => void) {
+    cancelRequest()
+    generation++
+    replacing.value = target
     onPaired = paired ?? null
     phase.value = { kind: 'setup' }
     isOpen.value = true
@@ -83,7 +106,10 @@ export function useDevicePairing(
     let result: PairingResult
     try {
       controller = new AbortController()
-      result = await claim(code.trim(), controller.signal)
+      result = await claim(code.trim(), {
+        replace: replacing.value?.id,
+        signal: controller.signal,
+      })
     } catch (error) {
       result = {
         ok: false,
@@ -113,7 +139,9 @@ export function useDevicePairing(
   return {
     isOpen,
     phase,
+    replacing,
     open,
+    openReplace,
     close,
     reset,
     submit,

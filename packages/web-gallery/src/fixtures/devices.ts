@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { statusPath, type DeviceRoute, type DirectAttempt, type DirectStatus, type PathFigures } from '@jush-ai/web-ui/devices/direct'
+import type { PairingClaimOptions } from '@jush-ai/web-ui/devices/pairing'
 import type { SettingsDevice } from '@jush-ai/web-ui/settings/types'
 import { demoDeviceReport, demoDeviceStart } from './device-installation'
 import { ago } from './time'
@@ -126,7 +127,7 @@ const day = minutes(24 * 60)
  * measured nothing.
  */
 function demoDevice(
-  device: Pick<SettingsDevice, 'id' | 'name' | 'state' | 'downloadPercent' | 'seen' | 'start' | 'autostartUnavailable' | 'elevation' | 'home' | 'mark'> & { os: SettingsDevice['os']; runnerVersion: string | null },
+  device: Pick<SettingsDevice, 'id' | 'name' | 'state' | 'downloadPercent' | 'seen' | 'start' | 'autostartUnavailable' | 'elevation' | 'home' | 'ephemeral' | 'mark'> & { os: SettingsDevice['os']; runnerVersion: string | null },
   scenario: DirectScenario,
   paired: number,
   measured = true,
@@ -178,6 +179,13 @@ export function galleryDevices(): GalleryDevice[] {
       { id: 'lab', name: 'lab-workstation-with-a-long-hostname', state: 'updating', downloadPercent: 26, seen: ago(minutes(2)), autostartUnavailable: { cause: 'noSystemd' }, mark: { logo: 'ubuntu', number: 2 }, ...current('linux') },
       'notOffered',
       2 * day,
+    ),
+    demoDevice(
+      // An ephemeral disposable worker paired via CLI: revoked automatically
+      // after 10 minutes offline.
+      { id: 'worker', name: 'gpu-worker', state: 'online', seen: ago(0), home: '/home/alex', ephemeral: true, mark: { logo: 'debian', number: 1 }, os: { name: 'Debian 12', arch: 'x86_64' }, runnerVersion: DEMO_RUNNER_RELEASE },
+      'internet',
+      minutes(35),
     ),
   ]
 }
@@ -321,9 +329,63 @@ export function useGalleryDevices(initial: () => GalleryDevice[]) {
       shown.value = null
   }
 
-  /** A device the pairing dialog paired joins the list, online and tried at once. */
-  async function claim(_code: string) {
-    await new Promise((resolve) => window.setTimeout(resolve, 900))
+  /** Waits `ms`, ending early with AbortError when `signal` aborts. */
+  function wait(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        timers.delete(timer)
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      const onAbort = () => {
+        window.clearTimeout(timer)
+        timers.delete(timer)
+        reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      timers.add(timer)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  /** Pairs a new device, or replaces an existing one in place while keeping its id and name. */
+  async function claim(_code: string, options?: PairingClaimOptions) {
+    await wait(900, options?.signal)
+    if (options?.replace) {
+      const target = find(options.replace)
+      if (!target) {
+        return { ok: false as const, code: 'device_unavailable' as const, requestId: null }
+      }
+      const now = new Date().toISOString()
+      const ubuntu = devices.value.filter((device) => device.id !== target.id && device.mark?.logo === 'ubuntu')
+      const nextMark =
+        target.mark?.logo === 'ubuntu'
+          ? target.mark
+          : { logo: 'ubuntu' as const, number: Math.max(0, ...ubuntu.map((device) => device.mark?.number ?? 0)) + 1 }
+      const route = target.direct.route
+      Object.assign(target, {
+        state: 'online',
+        downloadPercent: null,
+        seen: now,
+        pairedAt: now,
+        home: '/home/alex',
+        start: demoDeviceStart('linux'),
+        autostartUnavailable: null,
+        elevation: null,
+        elevationPrompt: false,
+        ephemeral: false,
+        mark: nextMark,
+        ...demoDeviceReport('linux', DEMO_RUNNER_RELEASE),
+        direct: { ...demoDirect(route === 'server' ? 'serverOnly' : 'connected'), route, peer: false, chosen: false, attempt: null, figures: { direct: null, relay: null }, measuredAt: null },
+      })
+      scenarios.value[target.id] = route === 'server' ? 'serverOnly' : 'connected'
+      if (route !== 'server') {
+        tryNow(target.id)
+      }
+      return { ok: true as const, device: { id: target.id, name: target.name } }
+    }
     // A Mac, which takes the next Apple number, as the backend gives it.
     const apple = devices.value.filter((device) => device.mark?.logo === 'apple')
     const device: SettingsDevice = {

@@ -63,10 +63,11 @@ pub(crate) async fn accept(services: Arc<Services>, shards: Shards, mut socket: 
         }
         return;
     };
+    let token_hash = TokenHash::of(token.expose());
     let lookup = async {
         services
             .control
-            .device_by_token(TokenHash::of(token.expose()))
+            .device_by_token(token_hash.clone())
             .await
     };
     let device = tokio::select! {
@@ -126,7 +127,11 @@ pub(crate) async fn accept(services: Arc<Services>, shards: Shards, mut socket: 
     }
     let adopted = shards
         .of(&owner)
-        .adopt(move |shard| async move { shard.adopt_runner(device, runner, kept, socket).await })
+        .adopt(move |shard| async move {
+            shard
+                .adopt_runner(device, token_hash, runner, kept, socket)
+                .await
+        })
         .await;
     // A shard that is closing takes no runner: dropping the socket closes it
     // without a word, as shutdown does to every runner.
@@ -288,15 +293,16 @@ async fn hand_over(
     grant: ClaimGrant,
 ) {
     let ClaimGrant {
-        device,
-        token,
+        user,
+        options,
         bound,
     } = grant;
-    let owner = device.user.clone();
     let adopted = shards
-        .of(&owner)
+        .of(&user)
         .adopt(move |shard| async move {
-            shard.adopt_claimed(device, runner, instance, token, socket, bound).await
+            shard
+                .adopt_claimed(runner, instance, options, socket, bound)
+                .await
         })
         .await;
     if adopted.is_err() {

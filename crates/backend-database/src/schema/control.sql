@@ -240,7 +240,10 @@ CREATE TABLE devices (
   -- The proxy an account's machine reaches the network through alone, from
   -- its next start; none for one that connects from the server, and for
   -- every other machine. A proxy a machine names can't be removed.
-  proxy_id TEXT REFERENCES proxies (id) CHECK (proxy_id IS NULL OR machine IS 'account')
+  proxy_id TEXT REFERENCES proxies (id) CHECK (proxy_id IS NULL OR machine IS 'account'),
+  -- Whether a paired device is revoked automatically after staying offline
+  -- past the ephemeral grace window.
+  ephemeral INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1))
 ) STRICT;
 CREATE UNIQUE INDEX devices_one_machine ON devices (user_id, machine)
   WHERE kind = 'managed' AND machine IS NOT 'account';

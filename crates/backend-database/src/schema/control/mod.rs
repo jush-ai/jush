@@ -110,6 +110,7 @@ mod from_0_1_5979_suggested_reply_history;
 mod from_0_1_5979_suggested_reply_words;
 mod from_0_1_5979_conversation_work;
 mod from_0_3_6493;
+mod from_0_3_6495;
 
 pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
@@ -514,5 +515,9 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_3_6493.sql"),
         migration: from_0_3_6493::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6495.sql"),
+        migration: from_0_3_6495::MIGRATION,
     },
 ];

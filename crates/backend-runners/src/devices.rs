@@ -64,6 +64,12 @@ const REVOKED: &str = "device revoked";
 /// Why a revoked device's commands are lost.
 const REVOKED_LOST: &str = "its device was revoked";
 
+/// Why a replaced device's previous connection ended.
+const REPLACED: &str = "device replaced";
+
+/// Why a replaced device's commands on the superseded runner are lost.
+const REPLACED_LOST: &str = "its device was replaced";
+
 /// Why the backend's shutdown ended a connection.
 const SHUTTING_DOWN: &str = "backend shutting down";
 
@@ -179,9 +185,12 @@ struct DeviceSlot {
     jobs: DeviceJobs,
     /// The link's session and the calls that go on across the connections.
     session: DeviceSession,
-    /// Set once the device is revoked: the projects that went with it,
-    /// which its runner hears of as its connection ends.
-    revoked: RefCell<Option<Vec<String>>>,
+    /// Pending `Inbound::Revoked` frames keyed by the exact connection that
+    /// must receive each one as it closes (empty project list when replaced in
+    /// place). Kept per link so a newly bound runner on a replaced slot never
+    /// consumes its predecessor's revocation and back-to-back revocations never
+    /// overwrite an earlier closing link's frame.
+    revoked: RefCell<Vec<(Link, Vec<String>)>>,
     /// Set while the backend ends the live connection itself, whose end
     /// then leaves the device offline at once.
     ended_by_backend: Cell<bool>,
@@ -289,7 +298,7 @@ impl DeviceSlot {
             link: watch::Sender::new(DeviceLink::Offline { last: None }),
             jobs: DeviceJobs::default(),
             session: DeviceSession::new(device.as_str()),
-            revoked: RefCell::new(None),
+            revoked: RefCell::new(Vec::new()),
             ended_by_backend: Cell::new(false),
             returning: RefCell::new(returning),
             updating: RefCell::new(None),
@@ -834,6 +843,7 @@ impl Devices {
             start_command,
             autostart_unavailable: device.autostart_unavailable,
             elevation: device.elevation,
+            ephemeral: device.ephemeral,
         }
     }
 
@@ -878,11 +888,42 @@ impl Devices {
     /// removes itself.
     pub fn revoke(&self, device: &DeviceId, projects: Vec<String>) {
         let slot = self.slot(device);
-        slot.revoked.replace(Some(projects));
+        if let DeviceLink::Online(link) = &*slot.link.borrow() {
+            let mut revoked = slot.revoked.borrow_mut();
+            if let Some((_, existing)) = revoked.iter_mut().find(|(target, _)| target == link) {
+                *existing = projects;
+            } else {
+                revoked.push((link.clone(), projects));
+            }
+        }
         self.disconnect(device, REVOKED);
         // The device's commands go with it, and the calls they made.
         slot.jobs.lose_for_good(REVOKED_LOST);
         slot.session.end(REVOKED_LOST);
+    }
+
+    /// Ends any previous runner serving `device` before a replacement binds:
+    /// if a live link exists it receives `Inbound::Revoked` with no removed
+    /// projects so the superseded runner removes itself cleanly, its live jobs
+    /// are lost without permanently marking the slot gone, its session ends,
+    /// and stale update state is cleared.
+    pub fn revoke_for_replacement(&self, device: &DeviceId) {
+        let slot = self.slot(device);
+        if let DeviceLink::Online(link) = &*slot.link.borrow() {
+            let mut revoked = slot.revoked.borrow_mut();
+            if let Some((_, existing)) = revoked.iter_mut().find(|(target, _)| target == link) {
+                existing.clear();
+            } else {
+                revoked.push((link.clone(), Vec::new()));
+            }
+        }
+        slot.updating.take();
+        slot.download.set(None);
+        self.disconnect(device, REPLACED);
+        // Lose only the superseded runner's live jobs; unlike `revoke`, the
+        // device slot lives on for the replacement runner.
+        slot.jobs.lose_all(REPLACED_LOST);
+        slot.session.end(REPLACED_LOST);
     }
 
     /// Loses the commands taken up on `device` from now on, which the
@@ -1070,16 +1111,34 @@ impl Serving {
             ),
             LinkEnd::Closed(_) | LinkEnd::Disconnected(_) => {}
         }
-        if let Some(projects) = slot.revoked.take() {
+        let revoked_projects = {
+            let mut revoked = slot.revoked.borrow_mut();
+            revoked
+                .iter()
+                .position(|(target, _)| target == &link)
+                .map(|index| revoked.swap_remove(index).1)
+        };
+        // Bound best-effort farewell writes so a stalled TCP peer cannot delay
+        // `went_offline` / `settled()` during a replacement or reconnect.
+        const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+        if let Some(projects) = revoked_projects {
             let frame = wire::encode(&Inbound::Revoked { projects })
                 .expect("the backend's own runner messages encode")
                 .into_bytes();
             // A runner that went away has nothing left to remove; it learns
             // of the revocation when its token is refused.
-            let _ = outgoing.send(Message::Binary(wire::own_frame(frame).into())).await;
+            let _ = tokio::time::timeout(
+                FAREWELL_TIMEOUT,
+                outgoing.send(Message::Binary(wire::own_frame(frame).into())),
+            )
+            .await;
         }
         // The connection is over whether or not the close reaches the runner.
-        let _ = outgoing.send(Message::Close(close_frame(&end))).await;
+        let _ = tokio::time::timeout(
+            FAREWELL_TIMEOUT,
+            outgoing.send(Message::Close(close_frame(&end))),
+        )
+        .await;
         let to = slot.went_offline(&link, identity, wait, &marks);
         let session_ms = millis(connected_at.elapsed());
         let (cause, reason) = match &end {

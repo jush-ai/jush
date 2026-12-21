@@ -96,9 +96,22 @@ impl DeviceSession {
         }))
     }
 
+    /// Draws a fresh session number without altering the current session yet,
+    /// so a claim can announce it before tearing down a replaced runner.
+    pub fn draw_number() -> u64 {
+        uuid::Uuid::new_v4().as_u64_pair().0
+    }
+
     /// The number of the session, which the answer to a hello names.
     pub fn number(&self) -> u64 {
         self.0.number.get()
+    }
+
+    /// Starts a fresh session for `instance` under a pre-drawn `number`.
+    pub fn begin_numbered(&self, instance: u64, number: u64) {
+        self.0.instance.set(Some(instance));
+        self.restart(None, true);
+        self.0.number.set(number);
     }
 
     /// Whether a hello of runner start `instance` with `resume` carries the

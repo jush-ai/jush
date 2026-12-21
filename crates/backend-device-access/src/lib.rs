@@ -228,6 +228,12 @@ pub trait DeviceShard {
         &self,
         id: jush_web_api_protocol::ids::PortForwardId,
     ) -> LocalBoxFuture<'_, Result<(), String>>;
+    /// Revokes the paired device `device`, removing its row, projects and
+    /// attachments, and disconnecting its runner if online.
+    fn revoke_device(
+        &self,
+        device: DeviceId,
+    ) -> LocalBoxFuture<'_, Result<jush_backend_database::devices::DeviceRemoval, String>>;
 }
 
 /// The root node of a conversation's tree, whose id is the conversation's in

@@ -7,19 +7,28 @@
 //! - revokes a device, which ends its connection for good;
 //! - renames a device.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use axum::extract::ws::Message;
 use jush_backend_database::StorageError;
+use jush_backend_database::accounts::TokenHash;
+use jush_backend_database::control::ControlService;
 use jush_backend_device_access::DeviceShard;
-use jush_backend_database::devices::{DeviceChange, DeviceRecord, DeviceRemoval, FirstHome};
+use jush_backend_database::devices::{
+    DeviceChange, DeviceRecord, DeviceRemoval, FirstHome, ReplaceDeviceRefusal,
+};
 use jush_backend_page_sync::Part;
 use jush_plugin_host::Lost;
-use jush_runner_client::{Beginning, Hello, Link, LinkOptions, RemoteDevice, device_identity};
+use jush_runner_client::{Beginning, DeviceSession, Hello, Link, LinkOptions, RemoteDevice, device_identity};
 use jush_device_interface::{DeviceErrorKind, DeviceFs as _};
-use jush_backend_runners::devices::{DeviceRecorder, Download, Reported, RunnerSocket, Serving, Updating, send};
-use jush_runner_protocol::values::DeviceToken;
+use jush_backend_runners::claims::{ClaimOptions, ClaimRefusal};
+use jush_backend_runners::codes::new_device_token;
+use jush_backend_runners::devices::{
+    DeviceRecorder, Download, RETURN_GRACE, Reported, RunnerSocket, Serving, Updating, send,
+};
 use jush_runner_protocol::wire::{HelloErrorCode, Inbound, KeptJob, Resume, RunnerInfo};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::ConversationId;
@@ -32,7 +41,7 @@ use jush_runner_protocol::release::PrefetchState;
 use tokio::sync::{oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::Shard;
+use super::{Shard, Shards};
 use super::policy::ShardPolicy;
 
 /// Why a connection that did not answer its ping ended when a new one of
@@ -41,7 +50,92 @@ const REPLACED: &str = "replaced by a new connection of the device's runner";
 
 /// How often a device's pages hear of its download's progress, at most
 /// (`crates/runner/src/update.rs`).
-const DOWNLOAD_ANNOUNCED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+const DOWNLOAD_ANNOUNCED_EVERY: Duration = Duration::from_secs(1);
+
+/// How long an ephemeral paired device may remain offline before it is revoked
+/// automatically.
+pub const EPHEMERAL_OFFLINE_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// Backoff before retrying an ephemeral expiry check or revocation after a
+/// transient storage error.
+const EPHEMERAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Pending auto-revocation timers for offline ephemeral paired devices,
+/// generation-stamped so a stale timer can never revoke a reconnected or
+/// rescheduled device.
+#[derive(Default)]
+pub(crate) struct EphemeralExpiry {
+    timers: RefCell<HashMap<DeviceId, ArmedEphemeral>>,
+    next_generation: Cell<u64>,
+}
+
+struct ArmedEphemeral {
+    generation: u64,
+    task: AbortOnDropHandle<()>,
+}
+
+impl EphemeralExpiry {
+    /// Ends every timer, for the shard's close.
+    pub(crate) fn clear(&self) {
+        self.timers.borrow_mut().clear();
+    }
+
+    /// Cancels any pending expiry timer for `device`.
+    pub(crate) fn cancel(&self, device: &DeviceId) {
+        self.timers.borrow_mut().remove(device);
+    }
+
+    fn is_armed(&self, device: &DeviceId) -> bool {
+        self.timers.borrow().contains_key(device)
+    }
+
+    fn next_generation(&self) -> u64 {
+        let next = self.next_generation.get().wrapping_add(1);
+        self.next_generation.set(next);
+        next
+    }
+
+    fn current(&self, device: &DeviceId, generation: u64) -> bool {
+        self.timers
+            .borrow()
+            .get(device)
+            .is_some_and(|armed| armed.generation == generation)
+    }
+
+    /// Detaches and removes the timer for `device` when its generation still
+    /// matches, so the firing task continues running without self-aborting.
+    fn release(&self, device: &DeviceId, generation: u64) -> bool {
+        let mut timers = self.timers.borrow_mut();
+        if timers
+            .get(device)
+            .is_some_and(|armed| armed.generation == generation)
+            && let Some(armed) = timers.remove(device)
+        {
+            drop(armed.task.detach());
+            return true;
+        }
+        false
+    }
+}
+
+/// Starts each shard that owns an ephemeral paired device at backend startup
+/// so offline ephemeral devices left from a prior run expire on time.
+pub async fn start_ephemeral_expiry(
+    control: &ControlService,
+    shards: &Shards,
+) -> Result<(), StorageError> {
+    for user in control.owners_of_ephemeral_devices().await? {
+        if let Err(error) = shards.of(&user).call(|_, _| async {}).await {
+            tracing::warn!(
+                event = "ephemeral_devices.start_failed",
+                %user,
+                %error,
+                "ephemeral devices were not reconciled on startup"
+            );
+        }
+    }
+    Ok(())
+}
 
 /// What a runner's hello says of the jobs it keeps (`crates/runner/src/connection/kept.rs`).
 pub struct KeptJobs {
@@ -57,10 +151,39 @@ impl Shard {
     pub async fn adopt_runner(
         self: Rc<Self>,
         device: DeviceRecord,
+        token_hash: TokenHash,
         runner: RunnerInfo,
         kept: KeptJobs,
         mut socket: RunnerSocket,
     ) {
+        let _gate = self.device_gates().acquire(device.id.clone()).await;
+        // Re-verify the device token under the per-device lifecycle gate so a
+        // runner authenticated just before a revocation or in-place
+        // replacement cannot bind afterwards.
+        let device = match self.services().control.device_by_token(token_hash).await {
+            Ok(Some(fresh)) if fresh.id == device.id && fresh.user == *self.user() => fresh,
+            Ok(_) => {
+                let refusal = Inbound::HelloError {
+                    code: HelloErrorCode::UnknownDevice,
+                    reason: "unknown device".into(),
+                };
+                if send(&mut socket, &refusal).await.is_ok() {
+                    let _ = socket.send(Message::Close(None)).await;
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "runner_adoption.read_failed",
+                    device_id = %device.id,
+                    what = "device_token",
+                    outcome = "runner_reconnects",
+                    error = &error as &dyn std::error::Error,
+                    "the device's token could not be verified"
+                );
+                return;
+            }
+        };
         // The update the runner was sent to is over, whatever this hello
         // comes to.
         if self.devices().hello(&device.id) {
@@ -273,39 +396,174 @@ impl Shard {
         let _ = send(&mut socket, &welcome).await;
         self.forwards_presence(&device.id, true).await;
         self.projects_presence(&device.id).await;
+        drop(_gate);
         serving.serve(socket).await;
         self.forwards_presence(&device.id, false).await;
+        self.maybe_schedule_ephemeral_expiry(device.id).await;
     }
 
-    /// Takes the socket of a runner a claim just paired with `device`, and
-    /// answers the device as it is once the runner is bound.
+    /// Claims a waiting runner's socket into this shard — creating a new
+    /// paired device or replacing an existing one in place under its
+    /// per-device lifecycle gate — and reports the outcome on `bound`.
+    ///
+    /// Runs inside the runner's own shard task so cancelling the calling HTTP
+    /// or CLI request mid-flight never aborts the handover or its rollback.
+    /// Delivering `Inbound::Claimed` to the new runner is the irreversible
+    /// commit point: once the runner holds its new token, the database record
+    /// is never rolled back even if the shard begins closing.
     pub async fn adopt_claimed(
         self: Rc<Self>,
-        device: DeviceRecord,
         runner: RunnerInfo,
         instance: u64,
-        token: DeviceToken,
+        options: ClaimOptions,
         mut socket: RunnerSocket,
-        bound: oneshot::Sender<DeviceDto>,
+        bound: oneshot::Sender<Result<DeviceDto, ClaimRefusal>>,
     ) {
-        // A device just paired has no session before this connection; the
-        // runner's next hello resumes the one it begins now.
-        let session = self.devices().session(&device.id);
-        session.begin(instance, None);
-        let claimed = Inbound::Claimed {
-            device_token: token,
-            device_id: device.id.to_string(),
-            device_name: device.name.clone(),
-            session: session.number(),
+        let token = new_device_token();
+        let hash = TokenHash::of(token.expose());
+        let session_number = DeviceSession::draw_number();
+
+        let (device, replacing, _gate) = if let Some(target) = options.replace {
+            let gate = self.device_gates().acquire(target.clone()).await;
+            if self.is_closing() {
+                let _ = bound.send(Err(ClaimRefusal::UnknownCode));
+                return;
+            }
+            let replaced = match self
+                .services()
+                .control
+                .replace_device(
+                    self.user().clone(),
+                    target.clone(),
+                    runner.platform,
+                    hash.clone(),
+                    options.ephemeral,
+                )
+                .await
+            {
+                Ok(Ok(replaced)) => replaced,
+                Ok(Err(ReplaceDeviceRefusal::NotFound)) => {
+                    let _ = bound.send(Err(ClaimRefusal::DeviceNotFound));
+                    return;
+                }
+                Ok(Err(ReplaceDeviceRefusal::Managed)) => {
+                    let _ = bound.send(Err(ClaimRefusal::DeviceManaged));
+                    return;
+                }
+                Err(error) => {
+                    let _ = bound.send(Err(ClaimRefusal::Storage(error)));
+                    return;
+                }
+            };
+            let claimed = Inbound::Claimed {
+                device_token: token,
+                device_id: replaced.device.id.to_string(),
+                device_name: replaced.device.name.clone(),
+                session: session_number,
+            };
+            // Before `Claimed` is sent, the previous device and runner have not
+            // been touched; a failure restores the old record cleanly.
+            if send(&mut socket, &claimed).await.is_err() {
+                let was_ephemeral = replaced.rollback.was_ephemeral();
+                if let Err(error) = self
+                    .services()
+                    .control
+                    .restore_replaced_device(replaced.rollback, hash)
+                    .await
+                {
+                    tracing::error!(
+                        event = "runner_adoption.rollback_failed",
+                        device_id = %target,
+                        error = &error as &dyn std::error::Error,
+                        "failed to restore replaced device after claim send failure"
+                    );
+                } else if was_ephemeral
+                    && !self.devices().connected(&target)
+                    && !self.ephemeral_expiry().is_armed(&target)
+                {
+                    self.schedule_ephemeral_expiry(target, EPHEMERAL_OFFLINE_GRACE);
+                }
+                let _ = bound.send(Err(ClaimRefusal::UnknownCode));
+                return;
+            }
+            // COMMIT POINT: the new runner now holds the rotated token.
+            // Tear down any superseded runner, wait for its driver and pipes
+            // to settle, and clear machine-specific persisted state before
+            // starting the new session and binding.
+            self.devices().revoke_for_replacement(&replaced.device.id);
+            self.devices().settled(&replaced.device.id).await;
+            match self
+                .services()
+                .control
+                .clear_replaced_device_state(replaced.device.id.clone())
+                .await
+            {
+                Ok(running) => self.take_up(running.into_iter()),
+                Err(error) => {
+                    tracing::warn!(
+                        event = "runner_adoption.clear_failed",
+                        device_id = %replaced.device.id,
+                        what = "replaced_device_state",
+                        error = &error as &dyn std::error::Error,
+                        "the replaced device's previous runtime state could not be cleared"
+                    );
+                }
+            }
+            (replaced.device, true, Some(gate))
+        } else {
+            if self.is_closing() {
+                let _ = bound.send(Err(ClaimRefusal::UnknownCode));
+                return;
+            }
+            let device = match self
+                .services()
+                .control
+                .create_device(
+                    self.user().clone(),
+                    runner.name.clone(),
+                    runner.platform,
+                    hash,
+                    options.ephemeral,
+                )
+                .await
+            {
+                Ok(device) => device,
+                Err(error) => {
+                    let _ = bound.send(Err(ClaimRefusal::Storage(error)));
+                    return;
+                }
+            };
+            let gate = self.device_gates().acquire(device.id.clone()).await;
+            let claimed = Inbound::Claimed {
+                device_token: token,
+                device_id: device.id.to_string(),
+                device_name: device.name.clone(),
+                session: session_number,
+            };
+            if send(&mut socket, &claimed).await.is_err() {
+                if let Err(error) = self
+                    .services()
+                    .control
+                    .delete_device(device.id.clone())
+                    .await
+                {
+                    tracing::error!(
+                        event = "runner_adoption.rollback_failed",
+                        device_id = %device.id,
+                        error = &error as &dyn std::error::Error,
+                        "failed to delete newly created device after claim send failure"
+                    );
+                }
+                let _ = bound.send(Err(ClaimRefusal::UnknownCode));
+                return;
+            }
+            (device, false, Some(gate))
         };
-        // A runner lost on the way leaves the grant unanswered, and the claim
-        // then deletes the device it made.
-        if send(&mut socket, &claimed).await.is_err() {
-            return;
-        }
-        // A closing shard takes no runner, and the claim that waits for the
-        // answer deletes the device it made. A device just paired has no
-        // jobs.
+
+        // Past the commit point: if the shard is closing now, the new runner
+        // already holds its token and will reconnect when the backend starts.
+        let session = self.devices().session(&device.id);
+        session.begin_numbered(instance, session_number);
         let hello = Hello {
             instance,
             release: runner.version.clone(),
@@ -316,23 +574,142 @@ impl Shard {
             recorded: Default::default(),
         };
         let Some((serving, reported)) = self.bind(&device.id, runner, hello) else {
+            let _ = bound.send(Ok(self
+                .devices()
+                .dto(device, self.services().public_url.get())));
             return;
         };
-        // A device just paired has nothing an earlier release left.
+        if replacing {
+            // Plugins holding residents or cached CLI versions for the old
+            // machine must drop them, as they do when a runner starts anew.
+            let shard = self.clone();
+            let device_id = device.id.clone();
+            self.tasks().spawn_local(async move {
+                shard.package_lost(&device_id, Lost::Every).await;
+            });
+        }
         if let Some(settle) = reported.await {
             self.tasks().spawn_local(settle);
         }
-        // The claim that waits for this answer may have gone; the runner is
-        // paired all the same.
         let id = device.id.clone();
-        let _ = bound.send(
-            self.devices()
-                .dto(device, self.services().public_url.get()),
-        );
+        // Refresh the stored record so the returned DTO carries the newly
+        // recorded OS, runner version, mark number, and ephemeral flag.
+        let dto_record = self
+            .services()
+            .control
+            .device(id.clone())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(device);
+        let _ = bound.send(Ok(self
+            .devices()
+            .dto(dto_record, self.services().public_url.get())));
         self.forwards_presence(&id, true).await;
         self.projects_presence(&id).await;
+        drop(_gate);
         serving.serve(socket).await;
         self.forwards_presence(&id, false).await;
+        self.maybe_schedule_ephemeral_expiry(id).await;
+    }
+
+    /// Reconciles persisted ephemeral paired devices for this user when the
+    /// shard starts, arming expiry timers for any that are offline based on
+    /// `COALESCE(last_seen_at, claimed_at)`.
+    ///
+    /// Always enforces at least `RETURN_GRACE` (3× the runner's 10 s maximum
+    /// reconnect backoff) after startup so an ephemeral device that was online
+    /// continuously before an unclean crash has time to reconnect before being
+    /// considered offline.
+    pub(crate) async fn reconcile_ephemeral_devices(self: Rc<Self>) {
+        let devices = loop {
+            if self.is_closing() {
+                return;
+            }
+            match self
+                .services()
+                .control
+                .ephemeral_devices(self.user().clone())
+                .await
+            {
+                Ok(devices) => break devices,
+                Err(error) => {
+                    tracing::warn!(
+                        event = "ephemeral_devices.reconcile_failed",
+                        user = %self.user(),
+                        error = &error as &dyn std::error::Error,
+                        "ephemeral devices could not be listed on shard start; retrying"
+                    );
+                    tokio::time::sleep(EPHEMERAL_RETRY_BACKOFF).await;
+                }
+            }
+        };
+        if self.is_closing() {
+            return;
+        }
+        let now = self.services().clock.now().to_jiff();
+        for device in devices {
+            if self.devices().connected(&device.id) || self.ephemeral_expiry().is_armed(&device.id) {
+                continue;
+            }
+            let since = device.last_seen_at.unwrap_or(device.claimed_at).to_jiff();
+            let elapsed = Duration::try_from(now.duration_since(since)).unwrap_or(Duration::ZERO);
+            let remaining = EPHEMERAL_OFFLINE_GRACE.saturating_sub(elapsed);
+            let returning = self
+                .devices()
+                .returning(&device.id)
+                .unwrap_or(Duration::ZERO);
+            self.schedule_ephemeral_expiry(
+                device.id,
+                remaining.max(RETURN_GRACE).max(returning),
+            );
+        }
+    }
+
+    /// After a runner connection ends, arms the ephemeral offline expiry timer
+    /// if the device is still ephemeral, still exists, and is no longer
+    /// connected. On a transient read error, arms the timer conservatively so
+    /// the expiry task re-checks storage when the grace window ends instead of
+    /// silently leaking an ephemeral device.
+    async fn maybe_schedule_ephemeral_expiry(self: &Rc<Self>, device: DeviceId) {
+        if self.is_closing() || self.devices().connected(&device) {
+            return;
+        }
+        match self.services().control.device(device.clone()).await {
+            Ok(Some(record)) if record.kind == DeviceKind::User && record.ephemeral => {
+                self.schedule_ephemeral_expiry(device, EPHEMERAL_OFFLINE_GRACE);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    event = "device.ephemeral_check_failed",
+                    device_id = %device,
+                    error = &error as &dyn std::error::Error,
+                    "device could not be read after disconnect; arming conservative ephemeral check"
+                );
+                self.schedule_ephemeral_expiry(device, EPHEMERAL_OFFLINE_GRACE);
+            }
+        }
+    }
+
+    fn schedule_ephemeral_expiry(self: &Rc<Self>, device: DeviceId, delay: Duration) {
+        if self.is_closing() || self.devices().connected(&device) {
+            return;
+        }
+        let generation = self.ephemeral_expiry().next_generation();
+        let task = self.tasks().spawn_local(ephemeral_expiry_timer(
+            Rc::downgrade(self),
+            device.clone(),
+            generation,
+            delay,
+        ));
+        self.ephemeral_expiry().timers.borrow_mut().insert(
+            device,
+            ArmedEphemeral {
+                generation,
+                task: AbortOnDropHandle::new(task),
+            },
+        );
     }
 
     /// Publishes a new connection of the device under the shard's policy, with
@@ -387,6 +764,9 @@ impl Shard {
                     target: runner.native_target.clone(),
                 },
             );
+        // Only cancel an ephemeral offline timer after the new runner is bound
+        // so a failed handshake never disarms pending auto-revocation.
+        self.ephemeral_expiry().cancel(device);
         // What its conversations keep of its files is searched again on the
         // new connection, and it receives the plugins' directories.
         self.project_files().online(device);
@@ -619,6 +999,12 @@ impl Shard {
     /// removes itself. The user's revocation and the runner's own request both
     /// come here.
     pub async fn revoke_device(self: &Rc<Self>, device: DeviceId) -> Result<DeviceRemoval, StorageError> {
+        let _gate = self.device_gates().acquire(device.clone()).await;
+        self.revoke_device_locked(device).await
+    }
+
+    async fn revoke_device_locked(self: &Rc<Self>, device: DeviceId) -> Result<DeviceRemoval, StorageError> {
+        self.ephemeral_expiry().cancel(&device);
         let removal = self
             .services()
             .control
@@ -714,4 +1100,89 @@ async fn settle_first_home(access: Option<RemoteDevice>, seen: DeviceRecorder, d
         }
     }
     seen.settle_first_home(device, first, resolved).await;
+}
+
+/// Waits `delay` (plus any remaining post-restart returning window), acquires
+/// the per-device lifecycle gate, re-checks connection state, generation, and
+/// stored `ephemeral` flag atomically with revocation, and retries after a
+/// short backoff on transient storage errors.
+async fn ephemeral_expiry_timer(
+    shard: Weak<Shard>,
+    device: DeviceId,
+    generation: u64,
+    mut delay: Duration,
+) {
+    loop {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let Some(live) = shard.upgrade() else {
+            return;
+        };
+        if live.is_closing() || !live.ephemeral_expiry().current(&device, generation) {
+            return;
+        }
+        let _gate = live.device_gates().acquire(device.clone()).await;
+        if live.is_closing() || !live.ephemeral_expiry().current(&device, generation) {
+            return;
+        }
+        if live.devices().connected(&device) {
+            live.ephemeral_expiry().release(&device, generation);
+            return;
+        }
+        if let Some(rest) = live.devices().returning(&device) {
+            drop(_gate);
+            delay = rest;
+            continue;
+        }
+        let record = match live.services().control.device(device.clone()).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                live.ephemeral_expiry().release(&device, generation);
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "device.ephemeral_check_failed",
+                    device_id = %device,
+                    error = &error as &dyn std::error::Error,
+                    "ephemeral device could not be checked before auto-revocation; retrying"
+                );
+                drop(_gate);
+                delay = EPHEMERAL_RETRY_BACKOFF;
+                continue;
+            }
+        };
+        if live.is_closing()
+            || !live.ephemeral_expiry().current(&device, generation)
+            || record.user != *live.user()
+            || record.kind != DeviceKind::User
+            || !record.ephemeral
+            || live.devices().connected(&device)
+            || live.devices().returning(&device).is_some()
+        {
+            live.ephemeral_expiry().release(&device, generation);
+            return;
+        }
+        if !live.ephemeral_expiry().release(&device, generation) {
+            return;
+        }
+        tracing::info!(
+            event = "device.ephemeral_expired",
+            device_id = %device,
+            device_name = %record.name,
+            "revoking ephemeral paired device after offline grace window"
+        );
+        if let Err(error) = live.revoke_device_locked(device.clone()).await {
+            tracing::warn!(
+                event = "device.ephemeral_revoke_failed",
+                device_id = %device,
+                error = &error as &dyn std::error::Error,
+                "expired ephemeral device could not be revoked; retrying"
+            );
+            drop(_gate);
+            live.schedule_ephemeral_expiry(device, EPHEMERAL_RETRY_BACKOFF);
+        }
+        return;
+    }
 }

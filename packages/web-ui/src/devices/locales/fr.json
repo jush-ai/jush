@@ -85,7 +85,12 @@
     "notReported": "Pas encore signalé",
     "runner": "Runner",
     "runnerUpdates": "Il se met à jour de lui-même à sa prochaine connexion.",
+    "lifecycle": "Cycle de vie",
+    "ephemeral": "Éphémère",
+    "ephemeralValue": "Éphémère · Révoqué après 10 min hors ligne",
     "paired": "Jumelé",
+    "replaceThis": "Remplacer cet appareil",
+    "replace": "Remplacer…",
     "revokeThis": "Révoquer cet appareil",
     "revoke": "Révoquer…",
     "lastSeen": "Vu pour la dernière fois",
@@ -141,7 +146,13 @@
     "pair": "Jumeler l’appareil",
     "invalidCode": "Ce code n’est pas disponible. Collez le dernier code du runner.",
     "rateLimited": "Trop de tentatives. Attendez une minute avant de réessayer.",
-    "unavailable": "Impossible de joindre Jush. Vérifiez votre connexion et réessayez."
+    "deviceUnavailable": "Cet appareil n’est plus disponible pour être remplacé.",
+    "unavailable": "Impossible de joindre Jush. Vérifiez votre connexion et réessayez.",
+    "replaceTitle": "Remplacer « {device} »",
+    "replaceSetupHint": "Démarrez le runner sur le nouvel appareil pour remplacer « {device} ». Son nom, ses projets et ses conversations sont conservés, et l’ancien runner se supprime s’il est connecté.",
+    "replaceCodeHint": "Saisissez le code de jumelage affiché par le nouveau runner.",
+    "replaceDoneHint": "Le nouvel appareil a pris la place de « {device} » et est prêt à l’emploi.",
+    "replaceAction": "Remplacer l’appareil"
   },
   "revoke": {
     "title": "Révoquer cet appareil ?",

@@ -15,18 +15,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use jush_backend_database::StorageError;
-use jush_backend_database::accounts::TokenHash;
 use jush_backend_database::control::ControlService;
-use jush_backend_database::devices::DeviceRecord;
-use jush_runner_protocol::values::DeviceToken;
 use jush_runner_protocol::wire::RunnerInfo;
-use jush_web_api_protocol::devices::DeviceDto;
-use jush_web_api_protocol::ids::UserId;
+use jush_web_api_protocol::devices::{DeviceDto, DeviceKind};
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 use tokio::sync::oneshot;
 
 use jush_shared_gates::RateWindow;
 
-use crate::codes::{ClaimCode, new_device_token};
+use crate::codes::ClaimCode;
 
 /// The window claim attempts are counted in. Attempts are limited because a
 /// pairing code is short, and unlimited tries would let a user guess one.
@@ -58,6 +55,15 @@ pub struct PendingRunner {
     grant: oneshot::Sender<ClaimGrant>,
 }
 
+/// Options carried by a pairing claim.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimOptions {
+    /// Replace this paired device in place instead of creating a new one.
+    pub replace: Option<DeviceId>,
+    /// Revoke the device automatically after staying offline past the grace window.
+    pub ephemeral: bool,
+}
+
 /// Why a claim paired no device.
 #[derive(Debug, thiserror::Error)]
 pub enum ClaimRefusal {
@@ -68,17 +74,27 @@ pub enum ClaimRefusal {
     /// never issued.
     #[error("unknown or expired pairing code")]
     UnknownCode,
+    /// `replace` named no device owned by the caller.
+    #[error("device not found")]
+    DeviceNotFound,
+    /// `replace` named a managed device (such as the Cloud).
+    #[error("managed devices cannot be replaced by pairing")]
+    DeviceManaged,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
 
-/// What a claim hands its runner: the device made for it, the token only
-/// the runner receives, and where the device's answer goes once the runner's
-/// socket is bound in the user's shard.
+/// What a claim hands its waiting runner: the claiming user, the claim options
+/// (create vs replace, ephemeral), and where the shard sends the outcome once
+/// the handover finishes or rolls back.
+///
+/// The database mutation and rollback live inside the user's shard rather than
+/// the HTTP or CLI request future so cancelling a client request mid-flight
+/// cannot abort rollback or leave an orphaned device token.
 pub struct ClaimGrant {
-    pub device: DeviceRecord,
-    pub token: DeviceToken,
-    pub bound: oneshot::Sender<DeviceDto>,
+    pub user: UserId,
+    pub options: ClaimOptions,
+    pub bound: oneshot::Sender<Result<DeviceDto, ClaimRefusal>>,
 }
 
 impl PendingClaims {
@@ -96,40 +112,39 @@ impl PendingClaims {
     }
 
     /// Pairs the runner waiting under `code`, spelled as a person types it,
-    /// with `user`: the device is made, its token goes to that runner alone,
-    /// and the answer is the device once the runner's socket is bound in the
-    /// user's shard. Add Device's `POST /devices/claim` and `jush device pair`
-    /// both claim this way.
+    /// with `user`: hands the claim to the runner's task so the user's shard
+    /// creates or replaces the device under its per-device gate, sends the
+    /// token to that runner alone, and answers with the bound device.
+    /// `POST /devices/claim` and `jush device pair` both claim this way.
     pub async fn claim(
         &self,
         control: &ControlService,
         user: &UserId,
         code: &str,
+        options: ClaimOptions,
     ) -> Result<DeviceDto, ClaimRefusal> {
         if !self.attempts.attempt(user) {
             return Err(ClaimRefusal::TooManyAttempts);
         }
+        // Validate the replacement target before taking the pairing code so
+        // an invalid target does not burn a waiting runner's code.
+        if let Some(target) = options.replace.as_ref() {
+            let existing = control.device(target.clone()).await?;
+            match existing {
+                Some(record) if record.user == *user => {
+                    if record.kind != DeviceKind::User {
+                        return Err(ClaimRefusal::DeviceManaged);
+                    }
+                }
+                _ => return Err(ClaimRefusal::DeviceNotFound),
+            }
+        }
         let pending = ClaimCode::parse(code)
             .and_then(|code| self.take(&code))
             .ok_or(ClaimRefusal::UnknownCode)?;
-        let token = new_device_token();
-        let device = control
-            .create_device(
-                user.clone(),
-                pending.runner.name.clone(),
-                pending.runner.platform,
-                TokenHash::of(token.expose()),
-            )
-            .await?;
-        let id = device.id.clone();
-        match pending.grant(device, token).await {
-            Ok(device) => Ok(device),
-            Err(_) => {
-                // The runner went away before it held its token: the device
-                // it would have been goes too.
-                control.delete_device(id).await?;
-                Err(ClaimRefusal::UnknownCode)
-            }
+        match pending.grant(user.clone(), options).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(ClaimRefusal::UnknownCode),
         }
     }
 
@@ -177,15 +192,20 @@ impl PendingClaims {
 }
 
 impl PendingRunner {
-    /// Hands the runner its device and token. The answer is the device as it
-    /// is once the runner is bound; none when the runner went away before.
-    pub fn grant(self, device: DeviceRecord, token: DeviceToken) -> oneshot::Receiver<DeviceDto> {
+    /// Hands the waiting runner its claiming user and options. The answer is
+    /// the bound device or refusal from the user's shard; closed when the
+    /// runner went away or the backend closed before the shard ran.
+    pub fn grant(
+        self,
+        user: UserId,
+        options: ClaimOptions,
+    ) -> oneshot::Receiver<Result<DeviceDto, ClaimRefusal>> {
         let (bound, answer) = oneshot::channel();
         // A runner that went away dropped its end, and `answer` then resolves
-        // without a device.
+        // as closed.
         let _ = self.grant.send(ClaimGrant {
-            device,
-            token,
+            user,
+            options,
             bound,
         });
         answer

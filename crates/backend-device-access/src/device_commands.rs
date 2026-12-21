@@ -8,7 +8,11 @@
 //!   it first when the conversation does not reach it.
 //! - `install-command` prints the command that installs the runner on a
 //!   computer.
-//! - `pair` pairs the computer whose installer shows a code and attaches it.
+//! - `pair` pairs the computer whose installer shows a code and attaches it,
+//!   optionally replacing an existing paired device in place (`--replace`) or
+//!   marking it ephemeral (`--ephemeral`).
+//! - `revoke` revokes a paired device by name or id, whether online or offline
+//!   (main agent only).
 //! - `attach` attaches a device at once.
 //! - `detach` detaches a device at once, stopping the conversation's commands
 //!   there except those of a subagent that works there.
@@ -69,7 +73,7 @@ use jush_shared_types::{
     StreamKind, Timestamp,
     output::{Cell, Fields, Table, warning},
 };
-use jush_backend_runners::claims::ClaimRefusal;
+use jush_backend_runners::claims::{ClaimOptions, ClaimRefusal};
 use jush_backend_runners::install::install_commands;
 use jush_web_api_protocol::devices::{DeviceKind, DeviceState};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -84,10 +88,10 @@ use crate::access::{DeviceRole, JobAgent, ReachableDevice};
 use crate::transition::ChangeRefusal;
 
 const SUMMARY: &str =
-    "The devices this conversation reaches: list them with their machines and how busy each is, show one in full or the primary one, stream bytes to or from another, pair a computer, attach or detach one, move where you work to another device or directory, forward a port from one device to another.";
+    "The devices this conversation reaches: list them with their machines and how busy each is, show one in full or the primary one, stream bytes to or from another, pair or replace a computer (optionally ephemeral), revoke a paired device, attach or detach one, move where you work to another device or directory, forward a port from one device to another.";
 
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "Devices and their machines: list, show, stream bytes between two, attach, detach, move where you work, forward ports, pair.";
+const ENTRY: &str = "Devices and their machines: list, show, stream bytes between two, attach, detach, move where you work, forward ports, pair, revoke.";
 
 const MOVE_SUMMARY: &str = "Make another device where you work, or another directory there: `jush device move <device> <directory>`, the device by name or id from `jush device list` (`Cloud` for the user's Cloud), the directory an absolute path there. The main agent moves the conversation without asking the device: the directory is taken as typed and created by the first command there, a mistyped one too, and the device it leaves stays attached. A subagent moves only itself, to a directory that exists, and attaches nothing: a device only it works on is the conversation's while it works there. The move applies at once: commands already running finish where they are, every later command runs there.";
 
@@ -95,7 +99,9 @@ const ATTACH_SUMMARY: &str = "Attach one of the user's devices or the Cloud to t
 
 const INSTALL_COMMAND_SUMMARY: &str = "The command that installs the runner on a computer, as Add Device shows it; run it there and pass the pairing code it shows to `jush device pair`.";
 
-const PAIR_SUMMARY: &str = "Pair the computer whose installer shows `<code>` with the user's account and attach it to this conversation, so a `shell` call's `device` reaches it.";
+const PAIR_SUMMARY: &str = "Pair the computer whose installer shows `<code>` with the user's account and attach it to this conversation, so a `shell` call's `device` reaches it. With `--replace <device>` (main agent only), bind the waiting runner into an existing paired device's slot so it keeps its id, name, projects, conversations and port forwards while rotating its token. With `--ephemeral`, revoke the device automatically after staying offline for 10 minutes.";
+
+const REVOKE_SUMMARY: &str = "Revoke a paired device, by name or id from `jush device list`, whether online or offline (main agent only). Its projects go with it while their files and conversations stay; if its runner is connected, the runner removes itself. Refused for the Cloud and for this conversation's primary device (move first).";
 
 const DETACH_SUMMARY: &str = "Detach an attached device, by name or id from `jush device list`, at once; this conversation's commands that run there end, except those of a subagent that works there.";
 
@@ -153,6 +159,18 @@ struct PairArgs {
     /// The pairing code the computer's installer shows
     #[schemars(length(min = 1))]
     code: String,
+    /// Replace this paired device (name or id from jush device list) in place instead of creating a new one (main agent only)
+    replace: Option<String>,
+    /// Revoke the paired device automatically after staying offline for 10 minutes
+    ephemeral: Option<bool>,
+}
+
+/// The input of `jush device revoke`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RevokeArgs {
+    /// Paired device name or id from jush device list
+    device: String,
 }
 
 /// The input of `jush device move`.
@@ -229,6 +247,12 @@ pub fn device_group(shard: Weak<dyn DeviceShard>) -> GroupBuilder {
                 .bind(TypedRpc::new(verb(shard.clone(), pair))),
         )
         .leaf(
+            LeafBuilder::rpc("revoke", REVOKE_SUMMARY)
+                .input::<RevokeArgs>()
+                .positionals(["device"])
+                .bind(TypedRpc::new(verb(shard.clone(), revoke))),
+        )
+        .leaf(
             LeafBuilder::rpc("attach", ATTACH_SUMMARY)
                 .input::<AttachArgs>()
                 .positionals(["device"])
@@ -276,6 +300,37 @@ pub async fn resolve_device(
         .into_iter()
         .next()
         .ok_or_else(|| RpcError::Failed(format!("{wanted}: no device of this name or id (see `jush device list`)")))
+}
+
+/// Resolves `wanted` for destructive lifecycle operations (`revoke`,
+/// `pair --replace`): an exact device id always wins, while multiple devices
+/// sharing the same name are refused so the caller picks the exact id from
+/// `jush device list`.
+async fn resolve_unique_device(
+    shard: &dyn DeviceShard,
+    conversation: &ConversationId,
+    wanted: &str,
+) -> Result<NamedDevice, RpcError> {
+    let matches = devices_named(shard, conversation, wanted).await?;
+    if let Some(exact) = matches.iter().find(|each| each.device.as_str() == wanted) {
+        return Ok(exact.clone());
+    }
+    match matches.len() {
+        0 => Err(RpcError::Failed(format!(
+            "{wanted}: no device of this name or id (see `jush device list`)"
+        ))),
+        1 => Ok(matches.into_iter().next().expect("length checked")),
+        _ => {
+            let ids = matches
+                .iter()
+                .map(|each| each.device.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(RpcError::Failed(format!(
+                "{wanted}: multiple devices share this name ({ids}); pass the device id from `jush device list`"
+            )))
+        }
+    }
 }
 
 /// The device `named` as the conversation reaches it, for a `shell` call that
@@ -472,6 +527,9 @@ struct ListedDevice {
     runner: Option<String>,
     /// When its runner was last connected; null before its first.
     last_seen: Option<Timestamp>,
+    /// Whether this paired device is revoked automatically after staying
+    /// offline for 10 minutes.
+    ephemeral: bool,
 }
 
 fn role_word(role: DeviceRole) -> &'static str {
@@ -505,13 +563,14 @@ async fn list(shard: Rc<dyn DeviceShard>, call: Call<NoArgs>, port: RpcPort) -> 
     if call.invocation.json {
         return print_json(&port, &listed).await;
     }
-    let mut table = Table::new(["name", "id", "status", "role", "system", "cpu", "memory", "disk", "directory"]);
+    let mut table = Table::new(["name", "id", "status", "role", "ephemeral", "system", "cpu", "memory", "disk", "directory"]);
     for device in &listed {
         table.row::<Cell>([
             device.name.as_str().into(),
             device.id.as_str().into(),
             device.status.into(),
             device.role.into(),
+            device.ephemeral.then_some("yes").into(),
             device.machine.system_cell().into(),
             device.machine.cpu_cell().into(),
             device.machine.memory_cell().into(),
@@ -561,6 +620,9 @@ async fn show(shard: Rc<dyn DeviceShard>, call: Call<ShowArgs>, port: RpcPort) -
         .field("Disk", machine.disk_line())
         .field("Up", machine.up_line())
         .field("Runner", device.runner.as_deref());
+    if device.ephemeral {
+        fields.field("Lifecycle", "ephemeral (revoked after 10 min offline)");
+    }
     if machine.usage.is_none() {
         fields.field("Last seen", device.last_seen);
     }
@@ -608,6 +670,7 @@ async fn listed_devices(
                     machine: Machine::of(device, shard.devices().link(&device.id).as_ref(), now),
                     runner: device.runner_version.clone(),
                     last_seen: device.last_seen_at,
+                    ephemeral: device.ephemeral,
                 },
             )
         })
@@ -700,11 +763,55 @@ async fn install_command(
 
 async fn pair(shard: Rc<dyn DeviceShard>, call: Call<PairArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let Call {
-        args: PairArgs { code },
+        args: PairArgs {
+            code,
+            replace,
+            ephemeral,
+        },
         invocation,
     } = call;
     let conversation = conversation_of(&invocation)?;
-    let device = match shard.claims().claim(shard.control(), shard.user(), &code).await {
+    let replace_target = match replace {
+        Some(wanted) => {
+            if invocation
+                .caller
+                .as_ref()
+                .is_none_or(|caller| caller.node != root_of(&conversation))
+            {
+                return Err(RpcError::Failed(
+                    "only the main agent can replace a device".into(),
+                ));
+            }
+            if wanted == "Cloud" {
+                return Err(RpcError::Failed(
+                    "the Cloud cannot be replaced by pairing".into(),
+                ));
+            }
+            let named = resolve_unique_device(&*shard, &conversation, &wanted).await?;
+            if named.cloud {
+                return Err(RpcError::Failed(
+                    "the Cloud cannot be replaced by pairing".into(),
+                ));
+            }
+            if invocation.device == named.device.as_str() {
+                return Err(RpcError::Failed(format!(
+                    "{}: cannot replace the device running this command; move the conversation or run from another device first",
+                    named.name
+                )));
+            }
+            Some(named)
+        }
+        None => None,
+    };
+    let options = ClaimOptions {
+        replace: replace_target.as_ref().map(|named| named.device.clone()),
+        ephemeral: ephemeral.unwrap_or(false),
+    };
+    let device = match shard
+        .claims()
+        .claim(shard.control(), shard.user(), &code, options)
+        .await
+    {
         Ok(device) => device,
         Err(ClaimRefusal::UnknownCode) => {
             return Err(RpcError::Failed(format!(
@@ -716,8 +823,61 @@ async fn pair(shard: Rc<dyn DeviceShard>, call: Call<PairArgs>, port: RpcPort) -
                 "Too many pairing codes were tried in the last minute; wait a minute, then pass the newest code the installer shows.".into(),
             ));
         }
+        Err(ClaimRefusal::DeviceNotFound) => {
+            return Err(RpcError::Failed(
+                "the device to replace no longer exists (see `jush device list`)".into(),
+            ));
+        }
+        Err(ClaimRefusal::DeviceManaged) => {
+            return Err(RpcError::Failed(
+                "the Cloud cannot be replaced by pairing".into(),
+            ));
+        }
         Err(ClaimRefusal::Storage(error)) => return Err(RpcError::Failed(error.to_string())),
     };
+    let ephemeral_note = if device.ephemeral {
+        " (ephemeral; revoked after 10 min offline)"
+    } else {
+        ""
+    };
+    if replace_target.is_some() {
+        let reached = reachable(&*shard, &conversation).await?;
+        let existing = reached
+            .iter()
+            .find(|each| each.device == device.id && each.role != DeviceRole::Agent);
+        match existing {
+            Some(each) if each.role == DeviceRole::Primary => {
+                port.stdout(format!(
+                    "Replaced {} (id {}){ephemeral_note}; it stays this conversation's primary device.\n",
+                    device.name, device.id
+                ))
+                .await?;
+            }
+            Some(each) => {
+                port.stdout(format!(
+                    "Replaced {} (id {}){ephemeral_note}; still attached as {}.\n",
+                    device.name, device.id, each.name
+                ))
+                .await?;
+            }
+            None => {
+                let attached = attach_device(&*shard, &conversation, &device.id, &device.name)
+                    .await
+                    .map_err(|error| {
+                        RpcError::Failed(format!(
+                            "Replaced {} (id {}), but it could not be attached: {error}",
+                            device.name, device.id
+                        ))
+                    })?;
+                port.stdout(format!(
+                    "Replaced {} (id {}){ephemeral_note}; attached as {attached}.\n",
+                    device.name, device.id
+                ))
+                .await?;
+            }
+        }
+        return Ok(0);
+    }
     let attached = attach_device(&*shard, &conversation, &device.id, &device.name)
         .await
         .map_err(|error| {
@@ -727,10 +887,71 @@ async fn pair(shard: Rc<dyn DeviceShard>, call: Call<PairArgs>, port: RpcPort) -
             ))
         })?;
     port.stdout(format!(
-        "Paired as {}; attached as {attached}.\n",
+        "Paired as {}{ephemeral_note}; attached as {attached}.\n",
         device.name
     ))
     .await?;
+    Ok(0)
+}
+
+async fn revoke(
+    shard: Rc<dyn DeviceShard>,
+    call: Call<RevokeArgs>,
+    port: RpcPort,
+) -> Result<u8, RpcError> {
+    let Call {
+        args: RevokeArgs { device: wanted },
+        invocation,
+    } = call;
+    let conversation = conversation_of(&invocation)?;
+    if invocation
+        .caller
+        .as_ref()
+        .is_none_or(|caller| caller.node != root_of(&conversation))
+    {
+        return Err(RpcError::Failed(
+            "only the main agent can revoke a device".into(),
+        ));
+    }
+    if wanted == "Cloud" {
+        return Err(RpcError::Failed("the Cloud cannot be revoked".into()));
+    }
+    let named = resolve_unique_device(&*shard, &conversation, &wanted).await?;
+    if named.cloud {
+        return Err(RpcError::Failed("the Cloud cannot be revoked".into()));
+    }
+    let reached = reachable(&*shard, &conversation).await?;
+    if reached
+        .iter()
+        .any(|each| each.device == named.device && each.role == DeviceRole::Primary)
+    {
+        return Err(RpcError::Failed(format!(
+            "{}: this conversation's primary device, which cannot be revoked from itself; move the conversation to another device with `jush device move` first",
+            named.name
+        )));
+    }
+    if invocation.device == named.device.as_str() {
+        return Err(RpcError::Failed(format!(
+            "{}: cannot revoke the device running this command; run from another device instead",
+            named.name
+        )));
+    }
+    let removal = shard
+        .revoke_device(named.device.clone())
+        .await
+        .map_err(RpcError::Failed)?;
+    let count = removal.projects.len();
+    if count > 0 {
+        let noun = if count == 1 { "project" } else { "projects" };
+        port.stdout(format!(
+            "Revoked {} (id {}); removed {count} {noun} (files and conversations kept).\n",
+            named.name, named.device
+        ))
+        .await?;
+    } else {
+        port.stdout(format!("Revoked {} (id {}).\n", named.name, named.device))
+            .await?;
+    }
     Ok(0)
 }
 

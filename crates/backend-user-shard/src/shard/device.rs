@@ -209,6 +209,19 @@ impl DeviceShard for Shard {
     fn remove_port_forward(&self, id: jush_web_api_protocol::ids::PortForwardId) -> LocalBoxFuture<'_, Result<(), String>> {
         Box::pin(async move { Shard::remove_port_forward(self, id).await.map_err(|error| error.to_string()) })
     }
+
+    fn revoke_device(
+        &self,
+        device: DeviceId,
+    ) -> LocalBoxFuture<'_, Result<jush_backend_database::devices::DeviceRemoval, String>> {
+        let shard = Shard::this(self);
+        Box::pin(async move {
+            shard
+                .revoke_device(device)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 impl Shard {

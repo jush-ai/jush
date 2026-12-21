@@ -57,6 +57,7 @@ function productDevice(device: DeviceDto, devices: readonly DeviceDto[]): Device
     elevationPrompt: device.elevationPrompt,
     os: device.os,
     runnerVersion: device.runnerVersion,
+    ephemeral: device.ephemeral ?? false,
     mark: deviceMarkOf(device, devices),
   }
 }

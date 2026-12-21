@@ -1,5 +1,5 @@
 import { computed, type ComputedRef } from 'vue'
-import type { PairingResult } from '@jush-ai/web-ui/devices/pairing'
+import type { PairingClaimOptions, PairingResult } from '@jush-ai/web-ui/devices/pairing'
 import { ApiError, apiRequest, jsonBody, readResponse } from '../api/client'
 import { deviceAnswerSchema, type Claim, type InstallCommands } from '../api/generated/web-api'
 import { useProduct } from '../state/product'
@@ -15,13 +15,14 @@ export function useInstallCommands(): ComputedRef<InstallCommands | null> {
 
 export async function claimDevice(
   code: string,
-  signal?: AbortSignal,
+  options?: PairingClaimOptions,
 ): Promise<PairingResult> {
   try {
+    const body: Claim = options?.replace ? { code, replace: options.replace } : { code }
     const response = await apiRequest('/devices/claim', {
       method: 'POST',
-      signal,
-      ...jsonBody({ code } satisfies Claim),
+      signal: options?.signal,
+      ...jsonBody(body),
     })
     // The device list shows it once the channel brings the devices.
     const { device } = await readResponse(response, deviceAnswerSchema)
@@ -31,9 +32,12 @@ export async function claimDevice(
     }
   } catch (error) {
     if (error instanceof ApiError) {
-      const code = PAIRING_REFUSALS.find((refusal) => refusal === error.code)
-      if (code !== undefined) {
-        return { ok: false, code, requestId: error.requestId }
+      if (error.code === 'device_not_found' || error.code === 'device_managed') {
+        return { ok: false, code: 'device_unavailable', requestId: error.requestId }
+      }
+      const refusal = PAIRING_REFUSALS.find((candidate) => candidate === error.code)
+      if (refusal !== undefined) {
+        return { ok: false, code: refusal, requestId: error.requestId }
       }
     }
     throw error

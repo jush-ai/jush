@@ -77,6 +77,8 @@ const props = defineProps<{
   /** The directories of the projects on the device, which go with it. */
   projects?: readonly string[]
   overlayStore: OverlayStore
+  /** Whether Replace… can open the pairing dialog now (install commands loaded). */
+  canReplace?: boolean
   /** Revokes the device; the dialog's button works until it settles. */
   onRevoke?: Action
   /** Asks the device's Windows runner to run elevated; Request works until the prompt shows. */
@@ -88,6 +90,7 @@ const emit = defineEmits<{
   tryNow: []
   measure: []
   rename: [name: string]
+  replace: []
 }>()
 
 const ROUTES: readonly DeviceRoute[] = ['automatic', 'direct', 'server']
@@ -351,12 +354,18 @@ async function revoke(): Promise<void> {
           {{ t('page.request') }}
         </Button>
       </SettingsRow>
+      <SettingsRow v-if="device?.ephemeral" :label="t('page.lifecycle')">
+        <span class="text-chrome text-fg-muted">{{ t('page.ephemeralValue') }}</span>
+      </SettingsRow>
       <SettingsRow v-if="device" :label="t('page.paired')">
         <span class="text-chrome text-fg-muted">{{ formatDay(device.pairedAt) }}</span>
       </SettingsRow>
     </SettingsGroup>
 
     <SettingsGroup v-if="device">
+      <SettingsRow :label="t('page.replaceThis')">
+        <Button size="sm" data-replace-device :disabled="!canReplace" @click="emit('replace')">{{ t('page.replace') }}</Button>
+      </SettingsRow>
       <SettingsRow :label="t('page.revokeThis')">
         <Button size="sm" variant="danger" :operation="revoking" @click="revokeOpen = true">{{ t('page.revoke') }}</Button>
       </SettingsRow>

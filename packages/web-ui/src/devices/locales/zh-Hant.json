@@ -85,7 +85,12 @@
     "notReported": "尚未回報",
     "runner": "執行器",
     "runnerUpdates": "它會在下次連線時自行更新。",
+    "lifecycle": "生命週期",
+    "ephemeral": "暫時裝置",
+    "ephemeralValue": "暫時裝置 · 離線 10 分鐘後自動撤銷",
     "paired": "配對日期",
+    "replaceThis": "取代此裝置",
+    "replace": "取代…",
     "revokeThis": "撤銷此裝置",
     "revoke": "撤銷…",
     "lastSeen": "最後上線",
@@ -141,7 +146,13 @@
     "pair": "配對裝置",
     "invalidCode": "此代碼不可用。請貼上執行器的最新代碼。",
     "rateLimited": "嘗試次數過多。請等待一分鐘後重試。",
-    "unavailable": "無法連線到 Jush。請檢查網路連線後重試。"
+    "deviceUnavailable": "此裝置已無法取代。",
+    "unavailable": "無法連線到 Jush。請檢查網路連線後重試。",
+    "replaceTitle": "取代「{device}」",
+    "replaceSetupHint": "在新裝置上啟動執行器以取代「{device}」。裝置名稱、專案與對話都會保留，若原執行器仍線上，它會自行移除。",
+    "replaceCodeHint": "輸入新執行器顯示的配對碼。",
+    "replaceDoneHint": "新裝置已接替「{device}」，現在可以使用了。",
+    "replaceAction": "取代裝置"
   },
   "revoke": {
     "title": "撤銷此裝置？",

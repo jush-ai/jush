@@ -248,6 +248,8 @@ export interface Device extends DeviceReport {
   elevation: Elevation | null
   /** Whether a prompt to elevate shows on its desktop now. */
   elevationPrompt: boolean
+  /** Whether this paired device is revoked automatically after staying offline for 10 minutes. */
+  ephemeral: boolean
   /** Its mark, with the number it shows (`deviceMarkOf`); null for the Cloud. */
   mark: DeviceMark | null
 }

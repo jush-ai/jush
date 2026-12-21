@@ -23,7 +23,7 @@ pub(crate) mod media_jobs;
 pub mod lent_media;
 pub(crate) mod provider_commands;
 
-pub use self::adoption::KeptJobs;
+pub use self::adoption::{EPHEMERAL_OFFLINE_GRACE, KeptJobs, start_ephemeral_expiry};
 pub use self::media_jobs::start_media_followers;
 mod plugins;
 
@@ -51,7 +51,7 @@ use jush_runner_client::{ARRIVAL, CommandCatalog, Pipes};
 use jush_backend_runners::devices::Devices;
 use jush_backend_runners::router::CommandRouter;
 use jush_shared_gates::{KeyedSerialGate, SerialGate};
-use jush_web_api_protocol::ids::UserId;
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 use futures_util::future::LocalBoxFuture;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -189,6 +189,11 @@ pub struct Shard {
     lent_jobs: lent_media::LentJobs,
     /// The media jobs the user's calls asked for, while they run.
     media_jobs: media_jobs::MediaJobs,
+    /// Pending auto-revocation timers for offline ephemeral paired devices.
+    ephemeral_expiry: adoption::EphemeralExpiry,
+    /// Per-device lifecycle serialization across runner reconnect, in-place
+    /// replacement, revocation, and ephemeral auto-revocation.
+    device_gates: KeyedSerialGate<DeviceId>,
 }
 
 impl Shard {
@@ -285,6 +290,8 @@ impl Shard {
             shown_turns: crate::acp::ShownTurns::default(),
             lent_jobs: lent_media::LentJobs::default(),
             media_jobs: media_jobs::MediaJobs::default(),
+            ephemeral_expiry: adoption::EphemeralExpiry::default(),
+            device_gates: KeyedSerialGate::new(),
         }
     }
 
@@ -319,6 +326,14 @@ impl Shard {
 
     pub(crate) fn idle_compactions(&self) -> &IdleCompactions {
         &self.idle_compactions
+    }
+
+    pub(crate) fn ephemeral_expiry(&self) -> &adoption::EphemeralExpiry {
+        &self.ephemeral_expiry
+    }
+
+    pub(crate) fn device_gates(&self) -> &KeyedSerialGate<DeviceId> {
+        &self.device_gates
     }
 
     pub(crate) fn idle_watches(&self) -> &ConversationWatches {
@@ -460,6 +475,7 @@ impl Shard {
         self.stop_idle_watches();
         self.retry_resumes.clear();
         self.idle_compactions.clear();
+        self.ephemeral_expiry.clear();
         self.cloud.stop();
         self.titles.abort_all();
         self.suggested_replies.abort_all();
@@ -944,6 +960,12 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         shard
                             .tasks
                             .spawn_local(shard.clone().follow_media_jobs());
+                        // And any offline ephemeral paired devices left over
+                        // from an earlier run, which are revoked once their
+                        // grace window runs out.
+                        shard
+                            .tasks
+                            .spawn_local(shard.clone().reconcile_ephemeral_devices());
                         shard
                     })
                     .clone();

@@ -393,7 +393,7 @@ const modelSearches: { variant: string; startText?: string; adding?: boolean; er
   { variant: 'adding the model chosen', adding: true },
   { variant: 'refused', error: requestFailure('The provider is busy. Try again in a moment.') },
 ]
-const pairingPhases: { variant: string; phase: PairingPhase; installCommands?: DeviceInstallCommands }[] = [
+const pairingPhases: { variant: string; phase: PairingPhase; replacing?: string; installCommands?: DeviceInstallCommands }[] = [
   { variant: 'start the runner', phase: { kind: 'setup' } },
   {
     variant: 'start the runner · development backend over http',
@@ -403,6 +403,8 @@ const pairingPhases: { variant: string; phase: PairingPhase; installCommands?: D
   { variant: 'enter the code', phase: { kind: 'code' } },
   { variant: 'pairing', phase: { kind: 'pairing' } },
   { variant: 'connected', phase: { kind: 'done', device: { id: 'demo-device', name: 'alex-mbp' } } },
+  { variant: 'replace device · start the runner', phase: { kind: 'setup' }, replacing: 'build-01' },
+  { variant: 'replace device · connected', phase: { kind: 'done', device: { id: 'build', name: 'build-01' } }, replacing: 'build-01' },
 ]
 /** Each pairing specimen's phase: Next and Back move it, as the product's do; Open puts it back. */
 const pairingShown = ref(pairingPhases.map((item) => item.phase))
@@ -791,10 +793,11 @@ const resetPhases: {
                 :overlay-store="appOverlayStore"
                 :install-commands="item.installCommands ?? demoInstallCommands"
                 :phase="pairingShown[index]!"
+                :replacing="item.replacing ?? null"
                 @close="close"
                 @next="pairingShown[index] = { kind: 'code' }"
                 @back="pairingShown[index] = { kind: 'setup' }"
-                @submit="(code) => productWould(`Pair the device with Code ${code}`)"
+                @submit="(code) => productWould(item.replacing ? `Replace ${item.replacing} with Code ${code}` : `Pair the device with Code ${code}`)"
               />
             </GalleryDialogFrame>
           </GallerySpecimen>

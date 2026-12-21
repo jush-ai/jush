@@ -85,7 +85,12 @@
     "notReported": "まだ報告されていません",
     "runner": "ランナー",
     "runnerUpdates": "次回の接続時に自動で更新されます。",
+    "lifecycle": "ライフサイクル",
+    "ephemeral": "一時的",
+    "ephemeralValue": "一時的 · オフラインが 10 分続くと自動的に取り消されます",
     "paired": "ペアリング日",
+    "replaceThis": "このデバイスを置き換える",
+    "replace": "置き換える…",
     "revokeThis": "このデバイスのアクセスを取り消す",
     "revoke": "アクセスを取り消す…",
     "lastSeen": "最終確認",
@@ -141,7 +146,13 @@
     "pair": "デバイスをペアリング",
     "invalidCode": "このコードは使えません。ランナーの最新のコードを貼り付けてください。",
     "rateLimited": "試行回数が多すぎます。1 分待ってからやり直してください。",
-    "unavailable": "Jush に接続できませんでした。接続を確認して、もう一度お試しください。"
+    "deviceUnavailable": "このデバイスは置き換えられなくなりました。",
+    "unavailable": "Jush に接続できませんでした。接続を確認して、もう一度お試しください。",
+    "replaceTitle": "「{device}」を置き換える",
+    "replaceSetupHint": "新しいデバイスでランナーを起動し、「{device}」を置き換えます。名前・プロジェクト・会話は引き継がれ、以前のランナーが接続されている場合は自動的に削除されます。",
+    "replaceCodeHint": "新しいランナーに表示されたペアリングコードを入力します。",
+    "replaceDoneHint": "新しいデバイスが「{device}」を引き継ぎ、使用できるようになりました。",
+    "replaceAction": "デバイスを置き換える"
   },
   "revoke": {
     "title": "このデバイスのアクセスを取り消しますか？",

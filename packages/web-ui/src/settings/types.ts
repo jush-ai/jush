@@ -192,6 +192,8 @@ export interface SettingsDevice extends DeviceReport {
   pairedAt: string
   /** How this page reaches it (`packages/web-ui/src/devices/direct.ts`). */
   direct: DirectStatus
+  /** Whether this paired device is revoked automatically after staying offline for 10 minutes. */
+  ephemeral?: boolean
   /** Its mark, with the number it shows (`shownMark`); null draws the plain computer. */
   mark: DeviceMark | null
 }

@@ -85,7 +85,12 @@
     "notReported": "Noch nicht gemeldet",
     "runner": "Runner",
     "runnerUpdates": "Er aktualisiert sich bei der nächsten Verbindung selbst.",
+    "lifecycle": "Lebensdauer",
+    "ephemeral": "Temporär",
+    "ephemeralValue": "Temporär · Wird nach 10 Min. offline entkoppelt",
     "paired": "Gekoppelt",
+    "replaceThis": "Dieses Gerät ersetzen",
+    "replace": "Ersetzen …",
     "revokeThis": "Dieses Gerät entkoppeln",
     "revoke": "Entkoppeln …",
     "lastSeen": "Zuletzt gesehen",
@@ -141,7 +146,13 @@
     "pair": "Gerät koppeln",
     "invalidCode": "Dieser Code ist nicht verfügbar. Setze den neuesten Code des Runners ein.",
     "rateLimited": "Zu viele Versuche. Warte eine Minute, bevor du es erneut versuchst.",
-    "unavailable": "Jush ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut."
+    "deviceUnavailable": "Dieses Gerät kann nicht mehr ersetzt werden.",
+    "unavailable": "Jush ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut.",
+    "replaceTitle": "„{device}“ ersetzen",
+    "replaceSetupHint": "Starte den Runner auf dem neuen Gerät, um „{device}“ zu ersetzen. Name, Projekte und Konversationen bleiben erhalten; der bisherige Runner entfernt sich selbst, falls er verbunden ist.",
+    "replaceCodeHint": "Gib den Kopplungscode ein, den der neue Runner ausgegeben hat.",
+    "replaceDoneHint": "Das neue Gerät hat den Platz von „{device}“ übernommen und ist einsatzbereit.",
+    "replaceAction": "Gerät ersetzen"
   },
   "revoke": {
     "title": "Dieses Gerät entkoppeln?",

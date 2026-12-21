@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { t } from './locales/text'
+import { t as devicesText } from '../devices/locales/text'
 import type { ShownError } from '../infra/errors'
 import { computed } from 'vue'
 import AsyncRegion from '../ui/AsyncRegion.vue'
@@ -11,7 +12,7 @@ import type { CloudState } from '../cloud/types'
 import DevicePairingDialog from '../devices/DevicePairingDialog.vue'
 import { connectedVia, type DeviceRoute } from '../devices/direct'
 import type { DeviceInstallCommands } from '../devices/installation'
-import { useDevicePairing, type PairingResult } from '../devices/pairing'
+import { useDevicePairing, type PairingClaimOptions, type PairingResult } from '../devices/pairing'
 import DeviceIcon from '../devices/DeviceIcon.vue'
 import { deviceStatusLabel } from '../devices/state'
 import type { OverlayStore } from '../overlay/overlayStore'
@@ -44,7 +45,7 @@ const props = defineProps<{
   overlayStore: OverlayStore
   /** The backend's install commands; null until the host has them. */
   installCommands: DeviceInstallCommands | null
-  claimDevice: (code: string, signal?: AbortSignal) => Promise<PairingResult>
+  claimDevice: (code: string, options?: PairingClaimOptions) => Promise<PairingResult>
   /** Revokes a device; its page works until it settles. */
   onRevoke?: Action<[id: string]>
   /** Asks a device's Windows runner to run elevated. */
@@ -69,8 +70,8 @@ function reachedAs(device: SettingsDevice): SentenceText {
   return connectedVia(device.direct)
 }
 
-const { isOpen, phase, open, close, submit } = useDevicePairing(
-  (code, signal) => props.claimDevice(code, signal),
+const { isOpen, phase, replacing, open, openReplace, close, submit } = useDevicePairing(
+  (code, options) => props.claimDevice(code, options),
 )
 
 /** The page shown in the list's place: a paired device's, the Cloud's, or none. */
@@ -103,11 +104,13 @@ const pageProjects = computed(() =>
     :runner-release="runnerRelease"
     :projects="pageProjects"
     :overlay-store="overlayStore"
+    :can-replace="Boolean(installCommands)"
     @back="emit('show', null)"
     @set-route="emit('setRoute', shown!, $event)"
     @try-now="emit('tryNow', shown!)"
     @measure="emit('measure', shown!)"
     @rename="emit('rename', shown!, $event)"
+    @replace="page.kind === 'device' && openReplace({ id: page.device.id, name: page.device.name })"
     @revoke="onRevoke?.(shown!)"
     @elevate="onElevate?.(shown!)"
   />
@@ -142,7 +145,7 @@ const pageProjects = computed(() =>
           @click="emit('show', device.id)"
         >
           <template #description>
-            <template v-if="device.os">{{ device.os.name }} · </template>{{ reachedAs(device) }}<template v-if="device.state === 'offline' && device.seen"> · {{ t('devices.lastSeen') }} <RelativeTime :timestamp="device.seen" /></template>
+            <template v-if="device.os">{{ device.os.name }} · </template><template v-if="device.ephemeral">{{ devicesText('page.ephemeral') }} · </template>{{ reachedAs(device) }}<template v-if="device.state === 'offline' && device.seen"> · {{ t('devices.lastSeen') }} <RelativeTime :timestamp="device.seen" /></template>
           </template>
           <template #leading>
             <DeviceIcon :state="device.state" :mark="device.mark" />
@@ -156,16 +159,17 @@ const pageProjects = computed(() =>
         </div>
       </AsyncRegion>
     </SettingsGroup>
-    <DevicePairingDialog
-      v-if="installCommands"
-      :is-open="isOpen"
-      :overlay-store="overlayStore"
-      :install-commands="installCommands"
-      :phase="phase"
-      @close="close"
-      @next="phase = { kind: 'code' }"
-      @back="phase = { kind: 'setup' }"
-      @submit="submit"
-    />
   </SettingsPage>
+  <DevicePairingDialog
+    v-if="installCommands"
+    :is-open="isOpen"
+    :overlay-store="overlayStore"
+    :install-commands="installCommands"
+    :phase="phase"
+    :replacing="replacing?.name ?? null"
+    @close="close"
+    @next="phase = { kind: 'code' }"
+    @back="phase = { kind: 'setup' }"
+    @submit="submit"
+  />
 </template>

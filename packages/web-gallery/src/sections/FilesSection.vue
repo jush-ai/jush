@@ -9,7 +9,7 @@ import FileBrowserAddressBar from '@jush-ai/web-ui/files/FileBrowserAddressBar.v
 import FileBrowserDialog from '@jush-ai/web-ui/files/FileBrowserDialog.vue'
 import ProjectDialog from '@jush-ai/web-ui/targets/ProjectDialog.vue'
 import DevicePairingDialog from '@jush-ai/web-ui/devices/DevicePairingDialog.vue'
-import { useDevicePairing, type PairingResult } from '@jush-ai/web-ui/devices/pairing'
+import { useDevicePairing, type PairingClaimOptions, type PairingResult } from '@jush-ai/web-ui/devices/pairing'
 import { baseName, delay } from '@jush-ai/utils'
 import { demoInstallCommands } from '../fixtures/device-installation'
 import type { ProjectDevice, ProjectDraft, ProjectDeviceChoice, ProjectProject } from '@jush-ai/web-ui/targets/project'
@@ -104,9 +104,9 @@ const projectPairing = useDevicePairing(claimProjectDevice)
 /** Ends the list's late update when the section goes away. */
 const projectSync = new AbortController()
 onBeforeUnmount(() => projectSync.abort())
-async function claimProjectDevice(_code: string, signal?: AbortSignal): Promise<PairingResult> {
-  await delay(900, signal)
-  signal?.throwIfAborted()
+async function claimProjectDevice(_code: string, options?: PairingClaimOptions): Promise<PairingResult> {
+  await delay(900, options?.signal)
+  options?.signal?.throwIfAborted()
   // A Mac, which takes the next Apple number, as the backend gives it.
   const apple = projectDevices.value.filter((device) => device.mark?.logo === 'apple')
   const device: ProjectDevice = {

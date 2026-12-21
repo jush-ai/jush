@@ -13,7 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use jush_backend_database::devices::{DeviceChange, DeviceRecord};
 use jush_web_api_protocol::text::Trimmed;
-use jush_backend_runners::claims::ClaimRefusal;
+use jush_backend_runners::claims::{ClaimOptions, ClaimRefusal};
 use jush_backend_runners::files::browse_directory;
 use jush_device_interface::{DeviceError, DeviceErrorKind, MkdirOptions};
 use jush_web_api_protocol::devices::{
@@ -56,11 +56,25 @@ pub(super) async fn list(
 pub(super) async fn claim(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    JsonBody(Claim { code }): JsonBody<Claim>,
+    JsonBody(Claim {
+        code,
+        replace,
+        ephemeral,
+    }): JsonBody<Claim>,
 ) -> Result<(StatusCode, Json<DeviceAnswer>), ApiError> {
     let services = &state.services;
-    match services.claims.claim(&services.control, &user.id, &code).await {
-        Ok(device) => Ok((StatusCode::CREATED, Json(DeviceAnswer { device }))),
+    let status = if replace.is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    let options = ClaimOptions { replace, ephemeral };
+    match services
+        .claims
+        .claim(&services.control, &user.id, &code, options)
+        .await
+    {
+        Ok(device) => Ok((status, Json(DeviceAnswer { device }))),
         Err(ClaimRefusal::TooManyAttempts) => Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
@@ -70,6 +84,12 @@ pub(super) async fn claim(
             StatusCode::NOT_FOUND,
             ErrorCode::InvalidCode,
             "Unknown or expired pairing code",
+        )),
+        Err(ClaimRefusal::DeviceNotFound) => Err(device_not_found()),
+        Err(ClaimRefusal::DeviceManaged) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::DeviceManaged,
+            "The Cloud cannot be replaced by pairing",
         )),
         Err(ClaimRefusal::Storage(error)) => Err(error.into()),
     }

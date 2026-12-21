@@ -640,6 +640,14 @@ impl Backend {
         update.ready();
         let _ = std::fs::remove_file(config.data_dir.join(UPDATE_RECORD));
         let edge = listening.open(runner_socket, manage_socket, state, config.web_directory);
+        // Offline ephemeral paired devices left from an earlier run expire
+        // once their grace window passes, started only after the listener is
+        // accepting reconnecting runners.
+        start_step(
+            "ephemeral_devices",
+            jush_backend_user_shard::shard::start_ephemeral_expiry(&services.control, &shards.shards()),
+        )
+        .await;
         // The machine manager settles what an earlier backend left in the
         // background: no page waits for it, and a manager that starts late is
         // tried until it answers.
