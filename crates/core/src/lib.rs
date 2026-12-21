@@ -149,7 +149,7 @@ use jush_runner_client::{ARRIVAL, CommandCatalog, Pipes};
 use jush_core_devices::devices::Devices;
 use jush_core_devices::router::CommandRouter;
 use jush_shared_gates::{KeyedSerialGate, SerialGate};
-use jush_web_api_protocol::ids::UserId;
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -266,6 +266,11 @@ pub struct Core {
     extensions: Extensions,
     /// The media jobs the user's calls asked for, while they run.
     media_jobs: media_jobs::MediaJobs,
+    /// The expiries of the ephemeral devices that are offline.
+    ephemeral_expiry: adoption::EphemeralExpiry,
+    /// One gate per device, which orders its runner's reconnection, its
+    /// replacement, its revocation and its expiry.
+    device_gates: KeyedSerialGate<DeviceId>,
 }
 
 impl Core {
@@ -338,6 +343,11 @@ impl Core {
         core
             .tasks
             .spawn_local(core.clone().follow_media_jobs());
+        // And the ephemeral devices left offline, which are revoked once
+        // their grace window runs out.
+        core
+            .tasks
+            .spawn_local(core.clone().reconcile_ephemeral_devices());
         core
     }
 
@@ -418,6 +428,8 @@ impl Core {
             shown_turns: crate::acp::ShownTurns::default(),
             extensions,
             media_jobs: media_jobs::MediaJobs::default(),
+            ephemeral_expiry: adoption::EphemeralExpiry::default(),
+            device_gates: KeyedSerialGate::new(),
         }
     }
 
@@ -571,6 +583,14 @@ impl Core {
         &self.seeded_creations
     }
 
+    pub(crate) fn ephemeral_expiry(&self) -> &adoption::EphemeralExpiry {
+        &self.ephemeral_expiry
+    }
+
+    pub(crate) fn device_gates(&self) -> &KeyedSerialGate<DeviceId> {
+        &self.device_gates
+    }
+
     pub(crate) fn lifecycle(&self) -> &SerialGate {
         &self.lifecycle
     }
@@ -614,6 +634,7 @@ impl Core {
         self.stop_idle_watches();
         self.retry_resumes.clear();
         self.idle_compactions.clear();
+        self.ephemeral_expiry.clear();
         let cloud = self.starter.cloud();
         if let Some(cloud) = &cloud {
             cloud.stop();

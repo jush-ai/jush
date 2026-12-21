@@ -19,7 +19,7 @@ use jush_backend_database::core_stores::CoreStores;
 use jush_backend_database::server_log::ServerLog;
 use jush_web_api_protocol::ids::{DeviceId, ProxyId, UserId};
 use jush_backend_database::schema::ControlSteps;
-use jush_core_store::devices::DeviceRecord;
+use jush_core_store::devices::{DeviceRecord, ReplaceDeviceRefusal};
 use jush_core_store::tokens::TokenHash;
 use jush_runner_protocol::wire::RunnerInfo;
 use jush_core_providers::vault::entries::{SeededAccount, VaultReseal, VaultStores};
@@ -29,7 +29,7 @@ use jush_web_api_protocol::ids::ProviderId;
 use jush_web_api_protocol::settings::{InstanceMode, SubscriptionMachines};
 use futures_util::future::BoxFuture;
 use jush_core_store::seal::VaultKey;
-use jush_core_devices::claims::{DeviceTokens, PendingClaims};
+use jush_core_devices::claims::{DeviceTokens, PendingClaims, Replaced};
 use jush_backend_runners::native::NativeCatalog;
 use jush_backend_runners::install::RunnerReleases;
 use jush_backend_runners::prefetch::Prefetches;
@@ -446,12 +446,13 @@ impl DeviceTokens for ControlTokens {
         id: DeviceId,
         runner: &'a RunnerInfo,
         token: TokenHash,
+        ephemeral: bool,
     ) -> BoxFuture<'a, Result<DeviceRecord, StorageError>> {
         Box::pin(async move {
             // The routing row comes first: a device is never one no request
             // reaches.
             self.0.record_device_owner(id.clone(), owner.clone(), Some(token)).await?;
-            match store.create_device(id.clone(), runner.name.clone(), runner.platform, None).await {
+            match store.create_device(id.clone(), runner.name.clone(), runner.platform, None, ephemeral).await {
                 Ok(device) => Ok(device),
                 Err(error) => {
                     self.0.forget_device_owner(id).await?;
@@ -461,10 +462,59 @@ impl DeviceTokens for ControlTokens {
         })
     }
 
+    fn replace<'a>(
+        &'a self,
+        store: &'a CoreStore,
+        owner: &'a UserId,
+        id: DeviceId,
+        runner: &'a RunnerInfo,
+        token: TokenHash,
+        ephemeral: bool,
+    ) -> BoxFuture<'a, Result<Result<Replaced, ReplaceDeviceRefusal>, StorageError>> {
+        Box::pin(async move {
+            let earlier_token = self.0.device_token(id.clone()).await?;
+            let (device, rollback) = match store.replace_device(id.clone(), runner.platform, None, ephemeral).await? {
+                Ok(replaced) => replaced,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            // The earlier runner's token opens nothing once the new one's
+            // routes; a failure puts the record back.
+            if let Err(error) = self.0.rotate_device_token(id, owner.clone(), token.clone()).await {
+                store.restore_replaced_device(rollback, None).await?;
+                return Err(error);
+            }
+            Ok(Ok(Replaced {
+                device,
+                rollback,
+                earlier_token,
+                token,
+            }))
+        })
+    }
+
+    fn restore<'a>(
+        &'a self,
+        store: &'a CoreStore,
+        owner: &'a UserId,
+        replaced: Replaced,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let id = replaced.device.id.clone();
+            if let Some(earlier) = replaced.earlier_token {
+                self.0.rotate_device_token(id, owner.clone(), earlier).await?;
+            }
+            store.restore_replaced_device(replaced.rollback, None).await.map(|_| ())
+        })
+    }
+
     fn delete<'a>(&'a self, store: &'a CoreStore, id: DeviceId) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             store.delete_device(id.clone()).await?;
             self.0.forget_device_owner(id).await
         })
+    }
+
+    fn finds<'a>(&'a self, _: &'a CoreStore, id: &'a DeviceId, token: TokenHash) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async move { Ok(self.0.device_by_token(token).await?.is_some_and(|(found, _)| found == *id)) })
     }
 }

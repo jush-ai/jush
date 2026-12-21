@@ -16,7 +16,7 @@ use axum::extract::ws::{Message, WebSocket};
 use jush_core::pool::Shards;
 use jush_core::tuning::RunnerTuning;
 use jush_core::{Core, KeptJobs};
-use jush_core_devices::claims::{ClaimGrant, PendingClaims};
+use jush_core_devices::claims::{ClaimGrant, PendingClaims, PresentedToken};
 use jush_core_devices::codes::ClaimCode;
 use jush_core_devices::devices::{RunnerSocket, send};
 use jush_core_store::StorageError;
@@ -73,8 +73,9 @@ pub async fn accept<Found>(
         }
         return;
     };
+    let hash = TokenHash::of(token.expose());
     let found = tokio::select! {
-        found = find(TokenHash::of(token.expose())) => found,
+        found = find(hash.clone()) => found,
         // The runner went away during the lookup: its socket never becomes
         // online. A repeated hello says nothing new.
         () = closed(&mut socket) => return,
@@ -96,9 +97,13 @@ pub async fn accept<Found>(
             return;
         }
     };
+    let presented = PresentedToken {
+        tokens: claims.tokens(),
+        token: hash,
+    };
     let adopted = shards
         .of(&owner)
-        .adopt(move |core| async move { core.adopt_runner(device, runner, kept, socket).await })
+        .adopt(move |core| async move { core.adopt_runner(device, Some(presented), runner, kept, socket).await })
         .await;
     if adopted.is_err() {
         closing_refused("runner");
@@ -231,7 +236,7 @@ pub async fn accept_device(
         .of(&owner)
         .adopt(move |core: Rc<Core>| async move {
             match core.store().device(device).await {
-                Ok(Some(record)) => core.adopt_runner(record, runner, kept, socket).await,
+                Ok(Some(record)) => core.adopt_runner(record, None, runner, kept, socket).await,
                 Ok(None) => refuse(socket, &runner, HelloErrorCode::UnknownDevice, "unknown device").await,
                 Err(error) => {
                     tracing::error!(
@@ -304,8 +309,9 @@ async fn await_claim(
 }
 
 /// Moves the claimed runner's socket into the core it was claimed for,
-/// which gives the runner its token. A runner lost on the way leaves the grant
-/// unanswered, and the claim then deletes the device it made.
+/// which makes its device, or gives it the place of the one the claim names,
+/// and gives the runner its token. A core that closes leaves the grant
+/// unanswered, and the claim fails with no device made.
 async fn hand_over(
     shards: &Shards,
     socket: RunnerSocket,
@@ -313,17 +319,10 @@ async fn hand_over(
     instance: u64,
     grant: ClaimGrant,
 ) {
-    let ClaimGrant {
-        owner,
-        device,
-        token,
-        bound,
-    } = grant;
+    let owner = grant.owner.clone();
     let adopted = shards
         .of(&owner)
-        .adopt(move |core| async move {
-            core.adopt_claimed(device, runner, instance, token, socket, bound).await
-        })
+        .adopt(move |core| async move { core.adopt_claimed(runner, instance, grant, socket).await })
         .await;
     if adopted.is_err() {
         closing_refused("runner_claimed");

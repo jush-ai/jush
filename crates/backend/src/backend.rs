@@ -66,7 +66,7 @@ use jush_backend_database::update::Update;
 use jush_backend_http::{AppState, Edge, Listening, Site, WebBuildError, manage_socket, runner_socket, web_build};
 use jush_backend_cloud::user_core::CloudOfCore;
 use jush_backend_user_shard::server_starter::ServerOpener;
-use jush_core::start_passes::{start_step, take_up};
+use jush_core::start_passes::{open_for_ephemeral_devices, start_step, take_up};
 use jush_backend_user_shard::services::{
     CloseError, ServiceKeys, ServiceSettings, Services, ServicesError, Storage,
 };
@@ -599,6 +599,13 @@ impl Backend {
         update.ready();
         let _ = std::fs::remove_file(config.data_dir.join(UPDATE_RECORD));
         let edge = listening.open(runner_socket, manage_socket, state, config.web_directory);
+        // The cores with ephemeral devices open once runners can connect
+        // again, and expire those left offline.
+        start_step("ephemeral_devices", async {
+            let cores = services.stores.all(&services.control).await?;
+            open_for_ephemeral_devices(&cores, &shards.shards()).await
+        })
+        .await;
         // The machine manager settles what an earlier backend left in the
         // background: no page waits for it, and a manager that starts late is
         // tried until it answers.

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use jush_core::Core;
 use jush_core::starter::{Notified, Reach, Starter};
 use jush_core_device_access::cloud::CloudDevice;
-use jush_core_devices::claims::PendingClaims;
+use jush_core_devices::claims::{ClaimOptions, PendingClaims};
 use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
 use jush_core_sync::Part;
@@ -227,13 +227,13 @@ impl Starter for ProgramStarter {
         false
     }
 
-    fn pair<'a>(&'a self, code: &'a str) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
+    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
         Box::pin(async move {
             let Some(claims) = &self.claims else {
                 return Err("This core pairs no runner: its devices reach it over channels the program gives.".to_owned());
             };
             let core = self.core.upgrade().ok_or("the core is closing")?;
-            claims.pair(core.store(), &self.user, code).await
+            claims.pair(core.store(), &self.user, code, options).await
         })
     }
 

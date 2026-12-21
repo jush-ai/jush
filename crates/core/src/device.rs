@@ -22,7 +22,9 @@ use jush_core_device_access::DeviceCore;
 use jush_core_device_access::access::Conversations;
 use jush_core_device_access::plugin_files::{DirectorySets, PluginInstalls};
 use jush_runner_client::Pipes;
+use jush_core_devices::claims::ClaimOptions;
 use jush_core_devices::devices::Devices;
+use jush_core_store::devices::DeviceRemoval;
 use jush_core_devices::packages::Packages;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_core_devices::router::CommandRouter;
@@ -75,8 +77,13 @@ impl DeviceCore for Core {
         self.services.packages.as_ref()
     }
 
-    fn pair<'a>(&'a self, code: &'a str) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
-        self.starter().pair(code)
+    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
+        self.starter().pair(code, options)
+    }
+
+    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<DeviceRemoval, String>> {
+        let core = Core::this(self);
+        Box::pin(async move { core.revoke_device(device).await.map_err(|error| error.to_string()) })
     }
 
     fn install_commands(&self) -> Option<InstallCommands> {

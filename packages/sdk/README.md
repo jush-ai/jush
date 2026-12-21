@@ -120,7 +120,10 @@ A runner reaches a process of its own as it reaches a Jush server: start it
 anywhere with `jush-runner run --backend http://bot.example.com:4100`. It
 prints a pairing code and waits; pair it to a core with
 `core.devices.claim(code)`. The runner keeps its token, and connects again
-by itself after it or the process restarts.
+by itself after it or the process restarts. `claim(code, { replace: device.id })`
+gives the runner the place of a paired device, which keeps its id, name and
+conversations while its earlier runner removes itself; `{ ephemeral: true }`
+makes a device that is revoked once it has been offline for 10 minutes.
 
 ## Providers
 

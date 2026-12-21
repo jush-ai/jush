@@ -217,6 +217,44 @@ pub struct DeviceChange {
     pub route: Option<DeviceRoute>,
 }
 
+/// Why [`CoreStore::replace_device`] replaced no device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceDeviceRefusal {
+    /// The core holds no device of that id.
+    NotFound,
+    /// The device is managed, such as the Cloud, which no runner a person
+    /// installs takes the place of.
+    Managed,
+}
+
+/// A device's record as it was before a replacement, which puts it back when
+/// the new runner goes away before it holds its token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceReplaceRollback {
+    id: DeviceId,
+    token_hash: Option<String>,
+    platform: String,
+    claimed_at: i64,
+    last_seen_at: Option<i64>,
+    installed: String,
+    os: Option<String>,
+    runner_version: Option<String>,
+    runner_instance: Option<i64>,
+    mark_number: Option<i64>,
+    autostart_unavailable: Option<String>,
+    hardware: Option<String>,
+    elevation: Option<String>,
+    storage: Option<String>,
+    ephemeral: i64,
+}
+
+impl DeviceReplaceRollback {
+    /// Whether the device was ephemeral before the replacement.
+    pub fn was_ephemeral(&self) -> bool {
+        self.ephemeral != 0
+    }
+}
+
 const DEVICE_COLUMNS: &str =
     "id, kind, name, platform, claimed_at, last_seen_at, installed, os, runner_version, runner_instance, cloud_started_at, route, mark_number, machine, home, autostart_unavailable, hardware, elevation, proxy_id, ephemeral";
 
@@ -274,18 +312,20 @@ impl CoreStore {
         name: String,
         platform: RunnerPlatform,
         token: Option<TokenHash>,
+        ephemeral: bool,
     ) -> Result<DeviceRecord, StorageError> {
         self.call(move |connection, now| {
             connection.execute(
-                "INSERT INTO devices (id, kind, name, platform, claimed_at, last_seen_at, token_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                "INSERT INTO devices (id, kind, name, platform, claimed_at, last_seen_at, token_hash, ephemeral)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
                 params![
                     id.as_str(),
                     DeviceKind::User.to_string(),
                     name,
                     platform.to_string(),
                     now.as_millisecond(),
-                    token.as_ref().map(TokenHash::as_str)
+                    token.as_ref().map(TokenHash::as_str),
+                    i64::from(ephemeral)
                 ],
             )?;
             Ok(DeviceRecord {
@@ -308,8 +348,173 @@ impl CoreStore {
                 hardware: None,
                 elevation: None,
                 proxy: None,
-                ephemeral: false,
+                ephemeral,
             })
+        })
+        .await
+    }
+
+    /// Gives a new runner the place of the paired device `device`: its token
+    /// becomes `token` (none where the core keeps no token), what the earlier
+    /// runner reported of its machine and caches goes, and its platform and
+    /// whether it is ephemeral are the claim's. Its id, name, route, home,
+    /// projects, conversations and forwards stay. Answers the record now and
+    /// as it was.
+    pub async fn replace_device(
+        &self,
+        device: DeviceId,
+        platform: RunnerPlatform,
+        token: Option<TokenHash>,
+        ephemeral: bool,
+    ) -> Result<Result<(DeviceRecord, DeviceReplaceRollback), ReplaceDeviceRefusal>, StorageError> {
+        self.call(move |connection, now| {
+            let transaction = connection.transaction()?;
+            let existing = transaction
+                .prepare_cached(&format!("SELECT {DEVICE_COLUMNS}, token_hash, storage FROM devices WHERE id = ?1"))?
+                .query_row([device.as_str()], |row| {
+                    let rollback = DeviceReplaceRollback {
+                        id: device.clone(),
+                        token_hash: row.get("token_hash")?,
+                        platform: row.get("platform")?,
+                        claimed_at: row.get("claimed_at")?,
+                        last_seen_at: row.get("last_seen_at")?,
+                        installed: row.get("installed")?,
+                        os: row.get("os")?,
+                        runner_version: row.get("runner_version")?,
+                        runner_instance: row.get("runner_instance")?,
+                        mark_number: row.get("mark_number")?,
+                        autostart_unavailable: row.get("autostart_unavailable")?,
+                        hardware: row.get("hardware")?,
+                        elevation: row.get("elevation")?,
+                        storage: row.get("storage")?,
+                        ephemeral: row.get("ephemeral")?,
+                    };
+                    Ok((device_row(row), rollback))
+                })
+                .optional()?;
+            let Some((record, rollback)) = existing else {
+                return Ok(Err(ReplaceDeviceRefusal::NotFound));
+            };
+            let record = record?;
+            if record.kind != DeviceKind::User {
+                return Ok(Err(ReplaceDeviceRefusal::Managed));
+            }
+            // The badge number and the storage report go with the machine's
+            // facts: the new runner draws a number its system's logo does
+            // not share, and shows no disk usage of the machine it replaced.
+            transaction.execute(
+                "UPDATE devices
+                 SET token_hash = ?1, platform = ?2, claimed_at = ?3, last_seen_at = NULL,
+                     installed = '[]', os = NULL, runner_version = NULL, runner_instance = NULL,
+                     mark_number = NULL, autostart_unavailable = NULL, hardware = NULL,
+                     elevation = NULL, storage = NULL, ephemeral = ?4
+                 WHERE id = ?5",
+                params![
+                    token.as_ref().map(TokenHash::as_str),
+                    platform.to_string(),
+                    now.as_millisecond(),
+                    i64::from(ephemeral),
+                    device.as_str(),
+                ],
+            )?;
+            transaction.commit()?;
+            let replaced = DeviceRecord {
+                platform,
+                claimed_at: now,
+                last_seen_at: None,
+                installed: Vec::new(),
+                os: None,
+                runner_version: None,
+                runner_instance: None,
+                mark_number: None,
+                autostart_unavailable: None,
+                hardware: None,
+                elevation: None,
+                ephemeral,
+                ..record
+            };
+            Ok(Ok((replaced, rollback)))
+        })
+        .await
+    }
+
+    /// Puts back the record `rollback` kept, unless a later replacement gave
+    /// the device another token than `token`, the one this replacement gave.
+    /// Answers whether it did.
+    pub async fn restore_replaced_device(
+        &self,
+        rollback: DeviceReplaceRollback,
+        token: Option<TokenHash>,
+    ) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            let changed = connection.execute(
+                "UPDATE devices
+                 SET token_hash = ?1, platform = ?2, claimed_at = ?3, last_seen_at = ?4,
+                     installed = ?5, os = ?6, runner_version = ?7, runner_instance = ?8,
+                     mark_number = ?9, autostart_unavailable = ?10, hardware = ?11,
+                     elevation = ?12, storage = ?13, ephemeral = ?14
+                 WHERE id = ?15 AND token_hash IS ?16",
+                params![
+                    rollback.token_hash,
+                    rollback.platform,
+                    rollback.claimed_at,
+                    rollback.last_seen_at,
+                    rollback.installed,
+                    rollback.os,
+                    rollback.runner_version,
+                    rollback.runner_instance,
+                    rollback.mark_number,
+                    rollback.autostart_unavailable,
+                    rollback.hardware,
+                    rollback.elevation,
+                    rollback.storage,
+                    rollback.ephemeral,
+                    rollback.id.as_str(),
+                    token.as_ref().map(TokenHash::as_str),
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Forgets what the runner a replacement superseded left on `device`:
+    /// its running jobs, its workflows and its worktrees. Answers the
+    /// conversations whose commands ran there, which are lost.
+    pub async fn clear_replaced_device_state(&self, device: DeviceId) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            let transaction = connection.transaction()?;
+            let running = {
+                let mut statement = transaction
+                    .prepare_cached("SELECT DISTINCT conversation_id FROM running_jobs WHERE device_id = ?1")?;
+                let rows = statement.query_map([device.as_str()], |row| row.get::<_, String>(0))?;
+                let mut running = Vec::new();
+                for id in rows {
+                    running.push(decode("running_jobs", "conversation_id", ConversationId::try_from(id?))?);
+                }
+                running
+            };
+            transaction.execute("DELETE FROM running_jobs WHERE device_id = ?1", [device.as_str()])?;
+            transaction.execute("DELETE FROM device_workflows WHERE device_id = ?1", [device.as_str()])?;
+            transaction.execute("DELETE FROM directory_worktrees WHERE device_id = ?1", [device.as_str()])?;
+            transaction.commit()?;
+            Ok(running)
+        })
+        .await
+    }
+
+    /// The ephemeral paired devices, oldest first.
+    pub async fn ephemeral_devices(&self) -> Result<Vec<DeviceRecord>, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT {DEVICE_COLUMNS} FROM devices WHERE kind = 'user' AND ephemeral = 1 ORDER BY claimed_at ASC"
+            ))?;
+            let mut rows = statement.query([])?;
+            let mut devices = Vec::new();
+            while let Some(row) = rows.next()? {
+                devices.push(device_row(row)?);
+            }
+            Ok(devices)
         })
         .await
     }

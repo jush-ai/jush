@@ -786,10 +786,13 @@ export class Devices {
   /**
    * Pairs the runner that dialed a process on its own and waits under
    * `code`, the pairing code it printed: the device is made in this core,
-   * and the runner keeps its token.
+   * or with `replace` the runner takes the place of that paired device,
+   * which keeps its id, name and conversations; the runner keeps its token.
+   * An `ephemeral` device is revoked once it has been offline for 10
+   * minutes.
    */
-  async claim(code: string): Promise<Device> {
-    const { device } = await this.routes.json('POST', '/devices/claim', deviceAnswerSchema, { code })
+  async claim(code: string, options: { replace?: string; ephemeral?: boolean } = {}): Promise<Device> {
+    const { device } = await this.routes.json('POST', '/devices/claim', deviceAnswerSchema, { code, ...options })
     return this.of(device)
   }
 

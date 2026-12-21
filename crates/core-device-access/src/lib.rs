@@ -106,7 +106,9 @@ use jush_core_store::store::CoreStore;
 use jush_core_store::conversations::ConversationDb;
 use jush_core_store::projects::DirectoryNamed;
 use jush_runner_client::Pipes;
+use jush_core_devices::claims::ClaimOptions;
 use jush_core_devices::devices::Devices;
+use jush_core_store::devices::DeviceRemoval;
 use jush_core_devices::packages::Packages;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_core_devices::router::CommandRouter;
@@ -147,9 +149,12 @@ pub trait DeviceCore {
     fn packages(&self) -> &dyn Packages;
 
     /// Pairs the runner waiting under the pairing code `code` with the user,
-    /// as `jush device pair` asks; a refusal says why in the words the agent
-    /// reads.
-    fn pair<'a>(&'a self, code: &'a str) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
+    /// on a new device or in the place of the one `options` names, as `jush
+    /// device pair` asks; a refusal says why in the words the agent reads.
+    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
+    /// Revokes the paired device `device`, as `jush device revoke` asks: its
+    /// projects go, and its runner removes itself.
+    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<DeviceRemoval, String>>;
     /// The commands that install a runner that connects here, which
     /// `jush device install-command` prints; none while nothing serves the
     /// installers.

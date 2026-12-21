@@ -9,6 +9,7 @@
 use std::rc::Rc;
 
 use jush_core_device_access::cloud::CloudDevice;
+use jush_core_devices::claims::ClaimOptions;
 use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
 use jush_provider_registry::entry::ProviderEntry;
@@ -51,9 +52,10 @@ pub trait Starter {
     /// policy allows.
     fn cloud_network_limited(&self, device: &DeviceRecord) -> bool;
 
-    /// Pairs the runner waiting under the pairing code `code`; a refusal says
-    /// why in the words the agent reads.
-    fn pair<'a>(&'a self, code: &'a str) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
+    /// Pairs the runner waiting under the pairing code `code`, on a new
+    /// device or in the place of the one `options` names; a refusal says why
+    /// in the words the agent reads.
+    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
 
     /// The commands that install a runner that connects to the core; none
     /// while nothing serves the installers.

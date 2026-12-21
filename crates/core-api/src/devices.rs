@@ -25,7 +25,7 @@ use jush_core_store::devices::{DeviceChange, DeviceRecord};
 use jush_web_api_protocol::text::Trimmed;
 use jush_core_devices::files::browse_directory;
 use jush_device_interface::{DeviceError, DeviceErrorKind, MkdirOptions};
-use jush_core_devices::claims::ClaimRefusal;
+use jush_core_devices::claims::{ClaimOptions, ClaimRefusal};
 use jush_web_api_protocol::devices::{
     ChangeDevice, Claim, DeviceAnswer, DeviceElevation, DeviceExec, DeviceExecResult, DeviceKind,
     Devices, ExecOutput, RevokedDevice,
@@ -45,15 +45,22 @@ use crate::caller::Principal;
 use crate::query::QueryParams;
 
 /// `POST /devices/claim`: pairs the runner waiting under the code with the
-/// caller: the device is made, its token goes to that runner alone, and the
+/// caller: the device is made, or the runner takes the place of the paired
+/// device `replace` names, its token goes to that runner alone, and the
 /// runner's socket moves into the caller's core.
 pub(crate) async fn claim(
     State(state): State<Api>,
     Principal(user): Principal,
-    JsonBody(Claim { code, .. }): JsonBody<Claim>,
+    JsonBody(Claim {
+        code,
+        replace,
+        ephemeral,
+    }): JsonBody<Claim>,
 ) -> Result<(StatusCode, Json<DeviceAnswer>), ApiError> {
-    match state.claims.claim(&state.store(&user).await?, &user, &code).await {
-        Ok(device) => Ok((StatusCode::CREATED, Json(DeviceAnswer { device }))),
+    let status = if replace.is_some() { StatusCode::OK } else { StatusCode::CREATED };
+    let options = ClaimOptions { replace, ephemeral };
+    match state.claims.claim(&state.store(&user).await?, &user, &code, options).await {
+        Ok(device) => Ok((status, Json(DeviceAnswer { device }))),
         Err(ClaimRefusal::TooManyAttempts) => Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
@@ -63,6 +70,12 @@ pub(crate) async fn claim(
             StatusCode::NOT_FOUND,
             ErrorCode::InvalidCode,
             "Unknown or expired pairing code",
+        )),
+        Err(ClaimRefusal::DeviceNotFound) => Err(device_not_found()),
+        Err(ClaimRefusal::DeviceManaged) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::DeviceManaged,
+            "The Cloud cannot be replaced by pairing",
         )),
         Err(ClaimRefusal::Storage(error)) => Err(error.into()),
     }

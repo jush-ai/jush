@@ -57,6 +57,21 @@ impl ControlService {
         .await
     }
 
+    /// The hash of the token that finds `device`, if it has one.
+    pub async fn device_token(&self, device: DeviceId) -> Result<Option<TokenHash>, StorageError> {
+        self.call(move |connection, _| {
+            let token: Option<Option<String>> = connection
+                .query_row(
+                    "SELECT token_hash FROM device_owners WHERE device_id = ?1",
+                    [device.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(token.flatten().map(TokenHash::from_stored))
+        })
+        .await
+    }
+
     /// Whose core holds `device`.
     pub async fn device_owner(&self, device: DeviceId) -> Result<Option<UserId>, StorageError> {
         self.call(move |connection, _| {
@@ -82,8 +97,9 @@ impl ControlService {
         .await
     }
 
-    /// Replaces the token of `user`'s Cloud device with the one a boot minted:
-    /// the token of an earlier boot opens no connection any more.
+    /// Replaces the token of `user`'s device with the one a Cloud's boot or a
+    /// paired device's replacement minted: the earlier token opens no
+    /// connection any more.
     pub async fn rotate_device_token(
         &self,
         device: DeviceId,
