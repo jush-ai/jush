@@ -4,6 +4,8 @@
 //! The run's span carries:
 //!
 //! - whether it took a kept, a prepared or a new process;
+//! - whether the request's system prompt replaced Claude Code's own or came
+//!   after it (`crates/provider-claude-code/src/cli.rs`);
 //! - for a new or prepared one, the steps of its start;
 //! - counted from the request, when the process was ready for the request's
 //!   input and when the first content delta came.
@@ -55,13 +57,20 @@ pub(crate) struct StartTiming {
 
 /// The span of a run, with the fields its timing fills in. `node` is the
 /// session the run belongs to, which is its node's.
-pub(crate) fn run_span(provider: &str, node: &str, provider_request_id: &str, turn: &str) -> Span {
+pub(crate) fn run_span(
+    provider: &str,
+    node: &str,
+    provider_request_id: &str,
+    turn: &str,
+    system_prompt: &'static str,
+) -> Span {
     tracing::info_span!(
         "claude_code_run",
         provider = %provider,
         node = %node,
         provider_request_id = %provider_request_id,
         turn = %turn,
+        system_prompt,
         process = tracing::field::Empty,
         outcome = tracing::field::Empty,
         error_code = tracing::field::Empty,

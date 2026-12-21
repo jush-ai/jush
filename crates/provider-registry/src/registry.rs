@@ -664,6 +664,7 @@ impl ProviderRegistry {
             self.vendor_headers(entry),
             self.families.connects_through(&entry.family),
             self.families.forbids_third_party(&entry.family),
+            self.families.keeps_cli_system_prompt(&entry.family),
         );
         // An entry whose models its provider's directory lists, as a
         // borrowed one lists its lender's, is no compatible entry: neither
@@ -851,6 +852,7 @@ impl ProviderRegistry {
         );
         args.cache_ttl = entry.cache_ttl.clone();
         args.searches = entry.searches(self.offered_searches(entry));
+        args.cli_system_prompt = entry.cli_system_prompt;
         Ok(args)
     }
 
@@ -861,6 +863,7 @@ impl ProviderRegistry {
             credential,
             cache_ttl: None,
             searches: Searches::default(),
+            cli_system_prompt: false,
             http: self.http_of(entry, self.http.clone()),
             services_http: self.http.clone(),
             clock: self.clock.clone(),

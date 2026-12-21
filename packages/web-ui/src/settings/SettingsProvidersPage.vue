@@ -1850,6 +1850,19 @@ function endpointDescription(provider: SettingsProviderEntry): string | undefine
                   >{{ t('providers.cli.install') }}</Button
                 >
               </SettingsRow>
+              <SettingsRow
+                v-if="typeof selected.cliSystemPrompt === 'boolean'"
+                :label="t('providers.cli.systemPrompt')"
+                :description="t('providers.cli.systemPromptDescription')"
+              >
+                <Switch
+                  :model-value="selected.cliSystemPrompt"
+                  size="sm"
+                  :aria-label="t('providers.cli.systemPrompt')"
+                  :disabled="fieldsLocked(selected)"
+                  @update:model-value="emit('change', selected, { cliSystemPrompt: $event })"
+                />
+              </SettingsRow>
             </SettingsGroup>
 
             <!-- The vendor's own searches, one switch each, above the models they search for. -->

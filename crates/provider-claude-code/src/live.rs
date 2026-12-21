@@ -41,6 +41,7 @@ use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::cli::Prompt;
 use crate::input::{self, ControlRequest, ControlResponse, Input, MCP_SERVER, Manifest, McpReply};
 use crate::mcp::{Mcp, McpEvent};
 use crate::mirror::Mirror;
@@ -375,7 +376,8 @@ impl LiveCli {
             CliWork::Login => None,
         };
         let searches = shared.searches.with_web(request.web_search);
-        let args = cli::args(request, &file.id.to_string(), searches);
+        let prompt = Prompt::of(request, shared.cli_system_prompt);
+        let args = cli::args(request, &prompt, &file.id.to_string(), searches);
         let entrypoint = shared.entrypoint.clone();
         let start = Arc::new(move |site: &CliSite| {
             // The spawn request, its environment and arguments, is never
@@ -535,7 +537,7 @@ impl LiveCli {
         request: &InferenceRequest,
     ) -> Result<(), ProviderFailure> {
         let initializing = tokio::time::Instant::now();
-        self.initialize(&request.system_prompt).await?;
+        self.initialize(&Prompt::of(request, self.shared.cli_system_prompt)).await?;
         if let Some(started) = &mut self.started {
             started.initialize = Some(initializing.elapsed());
         }
@@ -551,7 +553,7 @@ impl LiveCli {
     /// the control channel meanwhile, so control requests are answered as they
     /// come. Any other line, such as the `system` line the CLI prints first, is
     /// kept for the run.
-    async fn initialize(&mut self, system_prompt: &str) -> Result<(), ProviderFailure> {
+    async fn initialize(&mut self, prompt: &Prompt) -> Result<(), ProviderFailure> {
         let protocol = self.shared.mcp_protocol();
         let manifest = match &mut self.mcp {
             Some(mcp) => Some(mcp.manifest(&protocol).await.map_err(failure)?),
@@ -561,6 +563,10 @@ impl LiveCli {
             Some(manifest) => (&[MCP_SERVER], BTreeMap::from([(MCP_SERVER, manifest)])),
             None => (&[], BTreeMap::new()),
         };
+        let (system_prompt, append_system_prompt) = match prompt {
+            Prompt::Replace(text) => (Some(text.as_str()), None),
+            Prompt::Append(text) => (None, Some(text.as_str())),
+        };
         let request_id = uuid::Uuid::new_v4().to_string();
         let request = Input::ControlRequest {
             request_id: &request_id,
@@ -568,6 +574,7 @@ impl LiveCli {
                 sdk_mcp_servers: servers,
                 sdk_mcp_server_manifests: manifests,
                 system_prompt,
+                append_system_prompt,
             },
         };
         self.write(input::line(&request)).await?;

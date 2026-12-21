@@ -59,8 +59,13 @@ pub(crate) enum ControlRequest<'a> {
             skip_serializing_if = "BTreeMap::is_empty"
         )]
         sdk_mcp_server_manifests: BTreeMap<&'a str, &'a Manifest>,
-        #[serde(rename = "systemPrompt")]
-        system_prompt: &'a str,
+        /// The prompt in place of the CLI's own; none beside
+        /// `append_system_prompt`.
+        #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<&'a str>,
+        /// The prompt after the CLI's own.
+        #[serde(rename = "appendSystemPrompt", skip_serializing_if = "Option::is_none")]
+        append_system_prompt: Option<&'a str>,
     },
     #[serde(rename = "initialize")]
     InitializeBare {},

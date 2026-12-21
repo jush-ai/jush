@@ -1039,7 +1039,9 @@
       "unreadable": "最新バージョンを読み取れませんでした",
       "installing": "インストール中…",
       "installFailed": "インストールできませんでした",
-      "install": "インストール"
+      "install": "インストール",
+      "systemPrompt": "Claude Codeのシステムプロンプト",
+      "systemPromptDescription": "モデルがJushの指示の前に、Claude Code独自の指示を読みます。"
     },
     "models": {
       "title": "モデル",

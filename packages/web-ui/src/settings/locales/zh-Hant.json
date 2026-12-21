@@ -1039,7 +1039,9 @@
       "unreadable": "無法讀取最新版本",
       "installing": "正在安裝…",
       "installFailed": "無法安裝",
-      "install": "安裝"
+      "install": "安裝",
+      "systemPrompt": "Claude Code 系統提示詞",
+      "systemPromptDescription": "模型先讀取 Claude Code 內建的指令，再讀取 Jush 的指令。"
     },
     "models": {
       "title": "模型",

@@ -78,6 +78,12 @@ pub trait ProviderFamily: Send + Sync + 'static {
         false
     }
 
+    /// Whether an entry of the family may have its models read its CLI's own
+    /// system prompt before Jush's, which otherwise replaces it.
+    fn keeps_cli_system_prompt(&self) -> bool {
+        false
+    }
+
     /// The ways an account of a subscription family signs in, the first
     /// the one a sign-in starts with: in a web browser, unless the family's
     /// login also takes a refresh token another app of its vendor's holds.
@@ -218,6 +224,8 @@ pub struct FamilyArgs {
     pub cache_ttl: Option<CacheTtl>,
     /// The vendor's searches the entry turned on.
     pub searches: Searches,
+    /// Whether the entry keeps its CLI's own system prompt.
+    pub cli_system_prompt: bool,
 }
 
 /// The credential a provider stands for.
@@ -350,6 +358,13 @@ impl FamilyRegistry {
     /// false for a family not registered.
     pub fn forbids_third_party(&self, name: &str) -> bool {
         self.get(name).is_some_and(|family| family.forbids_third_party())
+    }
+
+    /// Whether an entry of the family `name` may keep its CLI's own system
+    /// prompt ([`ProviderFamily::keeps_cli_system_prompt`]); false for a
+    /// family not registered.
+    pub fn keeps_cli_system_prompt(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|family| family.keeps_cli_system_prompt())
     }
 
     /// The ways an account of the family `name` signs in

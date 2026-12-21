@@ -53,6 +53,7 @@ use jush_shared_types::Model;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{self, Stream};
 
+use crate::cli::Prompt;
 use crate::{Shared, WEB_SEARCH};
 use crate::failure::read_failure;
 use crate::live::{LiveCli, Next, Written};
@@ -88,7 +89,14 @@ impl ClaudeCodeRuntime {
 
 impl ProviderRuntime for ClaudeCodeRuntime {
     fn run(&mut self, request: InferenceRequest) -> ProviderRun<'_> {
-        let span = timing::run_span(&self.shared.id, &request.session_id, &request.request_id, &request.turn_id);
+        let prompt = Prompt::of(&request, self.shared.cli_system_prompt);
+        let span = timing::run_span(
+            &self.shared.id,
+            &request.session_id,
+            &request.request_id,
+            &request.turn_id,
+            prompt.as_str(),
+        );
         let timing = RunTiming::new(span.clone());
         let outcome = timing.outcome();
         let shared = self.shared.clone();

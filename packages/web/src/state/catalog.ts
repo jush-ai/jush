@@ -254,6 +254,7 @@ export function providerView(
       audio: { ...entry.media.audio, models: entry.compatible ? undefined : catalog?.audioModels ?? [] },
     },
     search: entry.search,
+    cliSystemPrompt: entry.cliSystemPrompt,
     logo: providerLogo(entry),
   }
 }

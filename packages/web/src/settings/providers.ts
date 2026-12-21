@@ -396,6 +396,7 @@ export const useProviderSettings = defineStore('provider-settings', () => {
         const kept = { ...edits.value[provider.id] }
         delete kept.media
         delete kept.search
+        delete kept.cliSystemPrompt
         edits.value[provider.id] = kept
         throw error
       }
@@ -441,6 +442,7 @@ export const useProviderSettings = defineStore('provider-settings', () => {
         ...(changes.cacheTtl !== undefined ? { cacheTtl: changes.cacheTtl.value } : {}),
         ...(changes.media !== undefined ? { media: mediaPatch(changes.media) } : {}),
         ...(changes.search !== undefined ? { search: searchPatch(changes.search) } : {}),
+        ...(typeof changes.cliSystemPrompt === 'boolean' ? { cliSystemPrompt: changes.cliSystemPrompt } : {}),
         ...(changes.modelSource
           ? {
               models:

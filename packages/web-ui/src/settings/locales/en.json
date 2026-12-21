@@ -1039,7 +1039,9 @@
       "unreadable": "Couldn’t read the newest version",
       "installing": "Installing…",
       "installFailed": "Couldn’t install",
-      "install": "Install"
+      "install": "Install",
+      "systemPrompt": "Claude Code System Prompt",
+      "systemPromptDescription": "The model reads Claude Code’s own instructions before Jush’s."
     },
     "models": {
       "title": "Models",

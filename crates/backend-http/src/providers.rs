@@ -76,6 +76,7 @@ pub(super) fn refused(refusal: ProviderRefusal) -> ApiError {
         | ProviderRefusal::Key(_)
         | ProviderRefusal::MakesNo(..)
         | ProviderRefusal::SearchesNo(..)
+        | ProviderRefusal::NoCliPrompt(_)
         | ProviderRefusal::UnmadeKind { .. }
         | ProviderRefusal::CacheTtl { .. }
         | ProviderRefusal::Headers(_)

@@ -48,6 +48,9 @@ pub struct ProviderEntry {
     /// (`crates/backend-user-shard/src/shard/device_requests.rs`); none for
     /// the server.
     pub through_device: Option<DeviceId>,
+    /// Whether its models read its CLI's own system prompt before Jush's,
+    /// when its family has the choice: its Claude Code System Prompt switch.
+    pub cli_system_prompt: bool,
 }
 
 /// How an entry authenticates.
@@ -250,6 +253,8 @@ impl ProviderEntry {
     ///   device.
     /// - `forbids_third_party` is whether its vendor's terms forbid its
     ///   subscription through third-party software.
+    /// - `keeps_cli_system_prompt` is whether its family lets it keep its
+    ///   CLI's own system prompt.
     #[allow(clippy::too_many_arguments)]
     pub fn dto(
         &self,
@@ -261,6 +266,7 @@ impl ProviderEntry {
         vendor_headers: &[&str],
         connects_through: bool,
         forbids_third_party: bool,
+        keeps_cli_system_prompt: bool,
     ) -> ProviderDto {
         let config = match &self.credential {
             EntryCredential::ApiKey(config) => Some(config),
@@ -307,6 +313,7 @@ impl ProviderEntry {
             through_device: self.through_device.clone(),
             connects_through,
             forbids_third_party,
+            cli_system_prompt: keeps_cli_system_prompt.then_some(self.cli_system_prompt),
             headers: match config {
                 Some(config) if !config.is_compatible() => vendor_headers
                     .iter()

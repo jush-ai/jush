@@ -722,6 +722,7 @@ impl Vault {
             search_videos: row.search_videos,
             cache_ttl: row.cache_ttl,
             through_device: row.through_device,
+            cli_system_prompt: row.cli_system_prompt,
         })
     }
 

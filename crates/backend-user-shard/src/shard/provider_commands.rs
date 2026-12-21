@@ -1849,6 +1849,7 @@ impl ShownEntry {
                 entry.cache_ttl_presets.is_some().then(|| entry.cache_ttl.as_ref().map_or("unspecified", |ttl| ttl.as_str())),
             )
             .field("Searches", (!search.is_empty()).then(|| search.join(", ")))
+            .field("Claude Code system prompt", entry.cli_system_prompt.map(switch))
             .field("Status", state(&self.status))
             .field("Hidden", self.hidden)
             .field(

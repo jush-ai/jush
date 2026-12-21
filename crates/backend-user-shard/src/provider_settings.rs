@@ -126,6 +126,10 @@ pub enum ProviderRefusal {
     /// entry and what the search would search.
     #[error("{0} can’t search {1}.")]
     SearchesNo(String, &'static str),
+    /// The switch of a CLI's own system prompt for an entry whose family
+    /// has no such choice; it names the entry.
+    #[error("{0} has no system prompt of its own to keep.")]
+    NoCliPrompt(String),
     /// A shape for a vendor entry, whose shapes are its vendor's; it names
     /// the entry.
     #[error("{0} makes media as its vendor does; its shapes can’t be changed.")]
@@ -547,6 +551,7 @@ impl Services {
             x_search: search.x,
             search_images: search.images,
             search_videos: search.videos,
+            cli_system_prompt: patch.cli_system_prompt,
         };
         // A search switch belongs to a search the entry's vendor has.
         let offered = self.provider_registry.offered_searches(&entry);
@@ -561,6 +566,11 @@ impl Services {
         }
         if search.videos.is_some() && !offered.videos {
             return Err(ProviderRefusal::SearchesNo(entry.label.clone(), "videos"));
+        }
+        if patch.cli_system_prompt.is_some()
+            && !self.provider_registry.families().keeps_cli_system_prompt(&entry.family)
+        {
+            return Err(ProviderRefusal::NoCliPrompt(entry.label.clone()));
         }
         let shapes = match &config {
             Some(config) if config.is_compatible() => MediaShapes { image: None, video: None, audio: config.audio_shape },
@@ -621,6 +631,7 @@ impl Services {
             rotation: None,
             media: None,
             search: None,
+            cli_system_prompt: None,
             cache_ttl: None,
             through_device: None,
             headers: None,

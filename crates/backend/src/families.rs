@@ -546,6 +546,7 @@ impl ClaudeCodeFamily {
             self.state.clone(),
         );
         config.searches = args.searches;
+        config.cli_system_prompt = args.cli_system_prompt;
         config.entrypoint = self.entrypoint.clone();
         Ok(ClaudeCodeProvider::new(
             config,
@@ -573,6 +574,10 @@ impl ProviderFamily for ClaudeCodeFamily {
     /// The CLI makes the requests, on the Subscriptions machine.
     fn connects_through(&self) -> bool {
         false
+    }
+
+    fn keeps_cli_system_prompt(&self) -> bool {
+        true
     }
 
     fn cli(&self) -> Option<&'static Cli> {

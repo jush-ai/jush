@@ -122,10 +122,13 @@ pub struct ProviderRow {
     /// The owner's device an API-key entry's requests go out from; none for
     /// the server.
     pub through_device: Option<DeviceId>,
+    /// Whether the entry's models read its CLI's own system prompt, when its
+    /// family has the choice.
+    pub cli_system_prompt: bool,
 }
 
 /// The switches a change of an entry sets, each when given: each kind of
-/// media's, and its vendor's searches'.
+/// media's, its vendor's searches', and its CLI's system prompt's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EntrySwitches {
     pub image: Option<bool>,
@@ -135,6 +138,7 @@ pub struct EntrySwitches {
     pub x_search: Option<bool>,
     pub search_images: Option<bool>,
     pub search_videos: Option<bool>,
+    pub cli_system_prompt: Option<bool>,
 }
 
 /// An entry as it is first stored, with manual rotation.
@@ -190,7 +194,7 @@ pub struct CredentialWrite {
     pub machine: Option<DeviceId>,
 }
 
-const PROVIDER_COLUMNS: &str = "id, owner_user_id, provider_type, credential_kind, label, config, active_credential_id, created_at, rotation, image_generation, video_generation, audio_generation, cache_ttl, web_search, x_search, search_images, search_videos, through_device_id";
+const PROVIDER_COLUMNS: &str = "id, owner_user_id, provider_type, credential_kind, label, config, active_credential_id, created_at, rotation, image_generation, video_generation, audio_generation, cache_ttl, web_search, x_search, search_images, search_videos, through_device_id, cli_system_prompt";
 /// The columns a new entry stores; its rotation is the default, manual, its
 /// Image Generation is on, and it joins the end of its owner's list.
 const NEW_PROVIDER_COLUMNS: &str = "id, owner_user_id, provider_type, credential_kind, label, config, active_credential_id, created_at, cache_ttl, through_device_id, position";
@@ -374,6 +378,12 @@ impl ControlService {
             if let Some(on) = switches.search_videos {
                 transaction.execute(
                     "UPDATE providers SET search_videos = ?1 WHERE id = ?2",
+                    params![on, id.as_str()],
+                )?;
+            }
+            if let Some(on) = switches.cli_system_prompt {
+                transaction.execute(
+                    "UPDATE providers SET cli_system_prompt = ?1 WHERE id = ?2",
                     params![on, id.as_str()],
                 )?;
             }
@@ -990,6 +1000,7 @@ fn provider_row(row: &Row<'_>) -> Result<ProviderRow, StorageError> {
             .get::<_, Option<String>>("through_device_id")?
             .map(|device| decode("providers", "through_device_id", DeviceId::try_from(device)))
             .transpose()?,
+        cli_system_prompt: row.get("cli_system_prompt")?,
     })
 }
 

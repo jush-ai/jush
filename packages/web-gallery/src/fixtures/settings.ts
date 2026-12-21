@@ -272,6 +272,8 @@ export function provider(
     accounts: [],
     media: { image: { shape: null, enabled: true }, video: { shape: null, enabled: true }, audio: { shape: null, enabled: true } },
     search: gallerySearch(partial.family),
+    // Claude Code's alone, off as it starts.
+    cliSystemPrompt: partial.family === 'claude-code' ? false : null,
     logo: providerLogo({ kind: partial.kind, providerType: partial.family, vendorId: partial.vendorId ?? null }),
     // As the backend's families say: Claude Code's and Antigravity's CLIs make their requests
     // on another machine, and Antigravity's terms forbid it through third-party software.

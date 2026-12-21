@@ -573,6 +573,11 @@ export interface SettingsProviderEntry {
    * for Grok Build.
    */
   search: SettingsEntrySearch
+  /**
+   * Whether its models read its CLI's own system prompt before Jush's, for
+   * Claude Code; absent or null for any other, whose page has no such switch.
+   */
+  cliSystemPrompt?: boolean | null
   /** The vendor mark (`providerLogo`); null falls back to an initial. */
   logo: string | null
   /**

@@ -7,7 +7,8 @@
 //!   machine or the account adds to them;
 //! - the session the provider wrote, resumed and mirrored, with the system
 //!   prompt and tools of the request rather than those the session recorded;
-//! - the request's model, system prompt and effort;
+//! - the request's model, system prompt and effort, the prompt in place of the
+//!   CLI's own or after it ([`Prompt`]);
 //! - the thinking display;
 //! - stream-json in and out with partial messages, each user message printed
 //!   back as the CLI takes it;
@@ -27,13 +28,55 @@
 use std::collections::BTreeMap;
 
 use jush_device_interface::{SpawnEnv, SpawnRequest};
-use jush_provider_common::{InferenceRequest, Searches};
+use jush_provider_common::{InferenceRequest, RequestPurpose, Searches};
 use jush_provider_common::openai_request::reasoning_effort;
 use jush_shared_types::ThinkingConfig;
 
 use jush_provider_subscription_cli::{CliSite, CliStart};
 use crate::session::SessionFile;
 use crate::WEB_SEARCH;
+
+/// What a request's prompt is to the CLI's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Prompt {
+    /// The model reads the request's alone.
+    Replace(String),
+    /// The model reads Claude Code's, then this: [`NOTE`] and the request's.
+    Append(String),
+}
+
+/// What the model reads between Claude Code's system prompt and Jush's, which
+/// disagree on who the model is, how a reply shows, how a file is linked and
+/// which tools and machine it has.
+const NOTE: &str = "You run in Jush, through Claude Code. Keep the rules of conduct above; for your identity, interface, tools and environment, follow only what Jush says below.";
+
+impl Prompt {
+    /// The prompt of `request`, whose entry keeps Claude Code's own when
+    /// `keeps` is on.
+    ///
+    /// Only a session's requests read Claude Code's: its turns, and its
+    /// compactions, which read the prompt cache the turns wrote. A title or
+    /// suggested replies are one small answer, whose prompt says all of it.
+    pub(crate) fn of(request: &InferenceRequest, keeps: bool) -> Self {
+        let session = match request.purpose {
+            RequestPurpose::Turn | RequestPurpose::Compaction => true,
+            RequestPurpose::Title | RequestPurpose::SuggestedReplies => false,
+        };
+        if keeps && session {
+            Self::Append(format!("{NOTE}\n\n{}", request.system_prompt))
+        } else {
+            Self::Replace(request.system_prompt.clone())
+        }
+    }
+
+    /// How the log names it.
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Replace(_) => "replace",
+            Self::Append(_) => "append",
+        }
+    }
+}
 
 /// What starts a CLI process at `site` with `args`, a request's.
 ///
@@ -139,7 +182,12 @@ pub(crate) fn login_request(site: &CliSite) -> CliStart {
 /// The CLI's arguments for `request`'s model, system prompt, effort and
 /// thinking display, to resume the session `session`, with the CLI's own
 /// WebSearch when `searches` turns Anthropic's search on.
-pub(crate) fn args(request: &InferenceRequest, session: &str, searches: Searches) -> Vec<String> {
+pub(crate) fn args(
+    request: &InferenceRequest,
+    prompt: &Prompt,
+    session: &str,
+    searches: Searches,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "--print",
         "--output-format",
@@ -178,8 +226,12 @@ pub(crate) fn args(request: &InferenceRequest, session: &str, searches: Searches
     .map(String::from)
     .collect();
     args.push(request.model_id.clone());
-    args.push("--system-prompt".into());
-    args.push(request.system_prompt.clone());
+    let (flag, text) = match prompt {
+        Prompt::Replace(text) => ("--system-prompt", text),
+        Prompt::Append(text) => ("--append-system-prompt", text),
+    };
+    args.push(flag.into());
+    args.push(text.clone());
     // The CLI levels thinking by effort only; a token budget, thinking turned
     // off, or none leaves its default.
     if let Some(effort) = reasoning_effort(request.thinking.as_ref()) {
@@ -229,6 +281,11 @@ pub(crate) fn args(request: &InferenceRequest, session: &str, searches: Searches
 ///   as Claude Code; the count of tokens left it appends to results; another
 ///   model answering in the place of one that refused; and the `advisor` and
 ///   tool-search tools it would offer beside Jush's.
+/// - Thinking written under another system prompt is left out rather than
+///   refused. Claude 5.1 and later bind it to the prompt before it, which
+///   changes under an open conversation with the entry's switch, a CLI release
+///   that words its own prompt anew, and a Jush release. The variable is in no
+///   document of the vendor's.
 /// - `CLAUDECODE` is removed, so the CLI never takes itself for a session
 ///   inside another Claude Code.
 /// - The input the session ends with is answered at once.
@@ -258,6 +315,7 @@ fn environment(site: &CliSite, entrypoint: Option<&str>) -> BTreeMap<String, Opt
         ("CLAUDE_CODE_TOTAL_TOKENS_REMINDER".to_owned(), set("off")),
         ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK".to_owned(), set("1")),
         ("CLAUDE_CODE_DISABLE_ADVISOR_TOOL".to_owned(), set("1")),
+        ("CLAUDE_CODE_POLISHED_DEWDROP".to_owned(), set("drop")),
         ("ENABLE_TOOL_SEARCH".to_owned(), set("false")),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(), set("1")),
         ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF".to_owned(), set("1")),

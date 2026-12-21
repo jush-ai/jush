@@ -901,6 +901,9 @@ CREATE TABLE providers (
   -- requests fail until another is chosen. Which families may name one is
   -- theirs to say (crates/provider-registry/src/families.rs).
   through_device_id    TEXT,
+  -- Whether the entry's models read its CLI's own system prompt before
+  -- Jush's, when its family has the choice; off from the start.
+  cli_system_prompt    INTEGER NOT NULL DEFAULT 0 CHECK (cli_system_prompt IN (0, 1)),
   CHECK ((credential_kind = 'api_key') = (config IS NOT NULL)),
   CHECK (credential_kind = 'subscription' OR active_credential_id IS NULL)
 ) STRICT;

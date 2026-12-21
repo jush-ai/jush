@@ -131,6 +131,9 @@ pub struct ClaudeCodeConfig {
     pub state: Arc<MachineState>,
     /// The Anthropic search the entry turned on, which the CLI runs.
     pub searches: Searches,
+    /// Whether the model reads Claude Code's own system prompt before Jush's,
+    /// which otherwise replaces it (`crates/provider-claude-code/src/cli.rs`).
+    pub cli_system_prompt: bool,
     pub entrypoint: Option<String>,
 }
 
@@ -150,6 +153,7 @@ impl ClaudeCodeConfig {
             machine,
             state,
             searches: Searches::default(),
+            cli_system_prompt: false,
             entrypoint: None,
         }
     }
@@ -171,6 +175,8 @@ struct Shared {
     id: String,
     display_name: String,
     searches: Searches,
+    /// Whether the entry keeps Claude Code's own system prompt.
+    cli_system_prompt: bool,
     entrypoint: Option<String>,
     pool: Arc<dyn CredentialPool>,
     clock: Arc<dyn Clock>,
@@ -253,6 +259,7 @@ impl ClaudeCodeProvider {
                 id: config.id,
                 display_name: config.display_name,
                 searches: config.searches,
+                cli_system_prompt: config.cli_system_prompt,
                 entrypoint: config.entrypoint,
                 pool: pool.clone(),
                 clock: clock.clone(),

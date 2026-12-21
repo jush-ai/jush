@@ -1039,7 +1039,9 @@
       "unreadable": "Não foi possível ler a versão mais recente",
       "installing": "Instalando…",
       "installFailed": "Não foi possível instalar",
-      "install": "Instalar"
+      "install": "Instalar",
+      "systemPrompt": "Prompt do sistema do Claude Code",
+      "systemPromptDescription": "O modelo lê as instruções do próprio Claude Code antes das do Jush."
     },
     "models": {
       "title": "Modelos",

@@ -306,6 +306,12 @@ pub struct ProviderPatch {
     #[serde(default)]
     #[garde(skip)]
     pub search: Option<SearchPatch>,
+    /// Whether its models read its CLI's own system prompt before Jush's;
+    /// only an entry whose family has the choice takes it.
+    #[serde(default, with = "unwrap_or_skip")]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub cli_system_prompt: Option<bool>,
     /// The prompt cache lifetime its requests ask for, null for none; only
     /// an entry with presets takes one, and any lifetime besides them.
     #[serde(default, with = "double_option")]
@@ -546,6 +552,12 @@ pub struct ProviderDto {
     /// Whether its vendor's terms forbid its subscription through
     /// third-party software, which Settings says before an account is added.
     pub forbids_third_party: bool,
+    /// Whether its models read its CLI's own system prompt before Jush's;
+    /// null for an entry whose family has no such choice, which shows no
+    /// such setting.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<bool>")]
+    pub cli_system_prompt: Option<bool>,
     /// The headers every request of the entry carries: a compatible entry's
     /// in the user's order, and for a vendor entry each one its vendor
     /// documents, with an empty value when it sends none. Empty for a
