@@ -7,10 +7,8 @@
 import { resolve } from 'node:path'
 import {
   openedCoreSchema,
-  scheduleCallAnswerSchema,
   signInAnswerSchema,
   type ProgramAddresses,
-  type ScheduleCallAnswer,
   type SignInAnswer,
 } from '@jush-agent/protocol'
 import { binaries } from './binaries'
@@ -32,9 +30,8 @@ export interface JushOptions {
   pluginVersion?: string
   /**
    * Where the program's server takes the calls from outside, as URI
-   * templates whose `{name}`s Jush fills: a schedule's URL, and a
-   * plugin's sign-in return. Without one, a URL schedule has no address,
-   * and a plugin's sign-in is refused.
+   * templates whose `{name}`s Jush fills: a plugin's sign-in return.
+   * Without it, a plugin's sign-in is refused.
    */
   addresses?: ProgramAddresses
 }
@@ -66,17 +63,6 @@ export interface JushConnection {
   addresses?: ProgramAddresses
 }
 
-/** A schedule's URL, as the program's server takes its calls. */
-export interface JushSchedules {
-  /**
-   * Hands on `request`, a call of the URL of the schedule `id` that the
-   * program's server took at its `schedule` address, and answers what
-   * became of it: `taken`, kept for a run, or `refused` and why. The
-   * server writes the HTTP answer.
-   */
-  call(id: string, request: Request): Promise<ScheduleCallAnswer>
-}
-
 /** The return of a plugin's sign-in, which the vendor sends the browser to. */
 export interface SignInReturn {
   /** The core that started the sign-in, `core.id`. */
@@ -98,8 +84,6 @@ export interface JushPlugins {
 }
 
 export class Jush {
-  /** A schedule's URL, as the program's server takes its calls. */
-  readonly schedules: JushSchedules
   /** The plugins' sign-ins, as the program's server takes their returns. */
   readonly plugins: JushPlugins
 
@@ -116,7 +100,6 @@ export class Jush {
     /** Whether the process is the program's own, which ends with it. */
     private readonly owned: boolean,
   ) {
-    this.schedules = { call: (id, request) => this.callSchedule(id, request) }
     this.plugins = { completeSignIn: (signIn) => this.completeSignIn(signIn) }
   }
 
@@ -206,31 +189,6 @@ export class Jush {
     await this.process.close()
   }
 
-  /**
-   * The call `request` as one HTTP message (`message/http`, RFC 9112
-   * § 10.1): its head, then its body's bytes as they arrive, which a
-   * signature over them verifies.
-   */
-  private async callSchedule(id: string, request: Request): Promise<ScheduleCallAnswer> {
-    const url = new URL(request.url)
-    const lines = [`${request.method} ${url.pathname}${url.search} HTTP/1.1`]
-    request.headers.forEach((value, name) => lines.push(`${name}: ${value}`))
-    // A header's value is bytes, one to a character.
-    const head = Buffer.from(`${lines.join('\r\n')}\r\n\r\n`, 'latin1')
-    const path = `/schedules/calls?${new URLSearchParams({ id })}`
-    const sent: RequestInit & { duplex: 'half' } = {
-      method: 'POST',
-      body: request.body === null ? head : headed(head, request.body),
-      headers: { 'content-type': 'message/http' },
-      duplex: 'half',
-    }
-    const response = await this.process.fetch(new Request(PROCESS_ORIGIN + path, sent))
-    if (!response.ok) {
-      throw await refusal(response, `POST ${path}`)
-    }
-    return scheduleCallAnswerSchema.parse(await response.json())
-  }
-
   private async completeSignIn(signIn: SignInReturn): Promise<SignInAnswer> {
     const query = new URLSearchParams(signIn.query).toString()
     const response = await this.call('POST', '/sign-ins', { core: signIn.core, plugin: signIn.plugin, query })
@@ -275,29 +233,4 @@ export class Jush {
     }
     return response
   }
-}
-
-/**
- * `head`, then `body`'s bytes as they arrive; cancelling it, as the process
- * does once it answered, cancels `body`.
- */
-function headed(head: Uint8Array, body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-  const reader = body.getReader()
-  let sent = false
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (!sent) {
-        sent = true
-        controller.enqueue(head)
-        return
-      }
-      const read = await reader.read()
-      if (read.done) {
-        controller.close()
-      } else {
-        controller.enqueue(read.value)
-      }
-    },
-    cancel: (reason) => reader.cancel(reason),
-  })
 }

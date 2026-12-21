@@ -78,8 +78,6 @@ pub struct ConversationRecord {
     /// How many of those the user has not read yet: none has been
     /// acknowledged since it was raised (`mark_conversation_read`).
     pub unread_waits_for_user: u64,
-    /// Whether it has a schedule, so its entry reads its schedules only then.
-    pub scheduled: bool,
     /// The browser profile it names, whose Chrome its browser shares with
     /// every conversation that names it on the device; none for a profile
     /// of its own.
@@ -334,8 +332,7 @@ const CONVERSATION_COLUMNS: &str = "id, workspace_id, title, title_origin, archi
                             WHERE id = conversations.target_project_id AND saved_scope = 'project')) AS saved,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
      (SELECT count(*) FROM waits_for_user WHERE conversation_id = conversations.id) AS waits_for_user,
-     (SELECT count(*) FROM waits_for_user WHERE conversation_id = conversations.id AND NOT read) AS unread_waits_for_user,
-     EXISTS (SELECT 1 FROM schedules WHERE conversation_id = conversations.id) AS scheduled";
+     (SELECT count(*) FROM waits_for_user WHERE conversation_id = conversations.id AND NOT read) AS unread_waits_for_user";
 
 /// A selection as its typed columns: the kind and what the kind names.
 pub struct TargetColumns {
@@ -1135,7 +1132,6 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "read",
             u64::try_from(row.get::<_, i64>("unread_waits_for_user")?),
         )?,
-        scheduled: row.get("scheduled")?,
         browser_profile: row
             .get::<_, Option<String>>("browser_profile")?
             .map(|name| decode(TABLE, "browser_profile", BrowserProfileName::try_from(name)))
@@ -1453,19 +1449,8 @@ pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Time
 /// one whose project is gone moves back to its directory, into that
 /// directory's project, made again (`crates/core-store/src/selection.rs`);
 /// one whose device was revoked meanwhile keeps its directory there.
-///
-/// Its schedules count from now in the same step, as a schedule turned on
-/// does, so nothing its archive held back fires: no time it passed, and no
-/// change a watch's command shows since, whose next check only records its
-/// output again.
 fn restore_in(connection: &Connection, id: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
     connection.execute("UPDATE conversations SET archived_at = NULL WHERE id = ?1", [id.as_str()])?;
-    connection.execute(
-        "UPDATE schedules SET since = ?2, watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
-           watch_checked_at = NULL
-         WHERE conversation_id = ?1",
-        rusqlite::params![id.as_str(), now.as_millisecond()],
-    )?;
     let Some(record) = conversation_by_id(connection, id)? else {
         return Ok(());
     };

@@ -24,6 +24,7 @@ mod from_0_2_6247;
 mod from_0_2_6342;
 mod from_0_2_6346;
 mod from_0_2_6374;
+mod from_0_2_6483;
 
 pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
@@ -92,5 +93,9 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_2_6374.sql"),
         migration: from_0_2_6374::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_2_6483.sql"),
+        migration: from_0_2_6483::MIGRATION,
     },
 ];

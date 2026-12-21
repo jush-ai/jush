@@ -190,9 +190,10 @@ impl Plugin for Instance {
                 Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } | Request::SourceBlock { .. } => {
                     Err(PluginError::undeclared("reply blocks"))
                 }
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => {
+                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
+                Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::ConversationRunning {
                     conversation,
                     running,

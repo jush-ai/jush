@@ -7,7 +7,6 @@ use jush_backend_cloud::CloudSide;
 use jush_backend_cloud::user_core::UserCloud;
 use jush_core::extensions::Extensions;
 use jush_core::pool::Opener;
-use jush_core_api::schedules::ScheduleOwners;
 use jush_core_store::store::CoreStore;
 use jush_core_device_access::cloud::CloudDevice;
 use jush_core_store::StorageError;
@@ -15,7 +14,7 @@ use jush_core_store::devices::DeviceRecord;
 use jush_backend_runners::install::install_commands;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
-use jush_shared_types::ScheduleId;
+use jush_shared_types::SentBy;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::push::PushMessage;
@@ -49,14 +48,6 @@ impl Opener for ServerOpener {
     }
 }
 
-/// A schedule's URL reaches the core the server recorded as its owner when
-/// the schedule took a URL (`ServerStarter::schedule_called_at_url`).
-impl ScheduleOwners for Services {
-    fn owner<'a>(&'a self, id: &'a ScheduleId) -> BoxFuture<'a, Result<Option<UserId>, StorageError>> {
-        Box::pin(self.control.schedule_owner(id.clone()))
-    }
-}
-
 /// What the server gives one user's core.
 pub struct ServerStarter {
     user: UserId,
@@ -75,6 +66,34 @@ impl ServerStarter {
     fn below_public_url(&self, path: &str) -> Option<url::Url> {
         let public = self.services.public_url.get()?;
         format!("{}/{path}", public.url().as_str().trim_end_matches('/')).parse().ok()
+    }
+
+    /// What the server makes of a message of its schedules plugin: the
+    /// owner of a URL schedule recorded before the schedule is written, so
+    /// its first call finds its core, and forgotten with the schedule, with
+    /// the count of its calls; a URL's address, under the server's public
+    /// URL.
+    async fn schedules_message(&self, message: serde_json::Value) -> Result<serde_json::Value, String> {
+        use jush_plugin_schedules::ToServer;
+        let message: ToServer = serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
+        match message {
+            ToServer::Owns { schedule } => {
+                self.services
+                    .control
+                    .record_schedule_owner(schedule, self.user.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(serde_json::Value::Null)
+            }
+            ToServer::Deleted { schedule } => {
+                self.services.control.forget_schedule_owner(schedule.clone()).await.map_err(|error| error.to_string())?;
+                self.services.hook_limits.forget(&schedule);
+                Ok(serde_json::Value::Null)
+            }
+            ToServer::Address { schedule } => Ok(self
+                .below_public_url(&format!("hooks/{schedule}"))
+                .map_or(serde_json::Value::Null, |url| serde_json::Value::String(url.to_string()))),
+        }
     }
 }
 
@@ -136,10 +155,6 @@ impl Starter for ServerStarter {
         Some(install_commands(backend.url()))
     }
 
-    fn schedule_url(&self, id: &ScheduleId) -> Option<url::Url> {
-        self.below_public_url(&format!("hooks/{id}"))
-    }
-
     fn sign_in_return(&self, plugin: &str) -> Option<url::Url> {
         self.below_public_url(&format!("api/plugins/{plugin}/oauth/callback"))
     }
@@ -156,14 +171,6 @@ impl Starter for ServerStarter {
         Box::pin(self.services.control.forget_device_owner(device.clone()))
     }
 
-    fn schedule_called_at_url<'a>(&'a self, id: &'a ScheduleId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(self.services.control.record_schedule_owner(id.clone(), self.user.clone()))
-    }
-
-    fn schedule_deleted<'a>(&'a self, id: &'a ScheduleId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(self.services.control.forget_schedule_owner(id.clone()))
-    }
-
     fn conversation_deleted<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
         Box::pin(self.services.control.remove_shares_of(self.user.clone(), id.clone()))
     }
@@ -177,7 +184,10 @@ impl Starter for ServerStarter {
         })
     }
 
-    fn notify(&self, message: PushMessage) -> LocalBoxFuture<'_, Result<Notified, StorageError>> {
+    /// Sends `message`; an agent's that worked for a message of the
+    /// server's schedules plugin ends that run as notified
+    /// (`jush_plugin_schedules::FromServer::Notified`).
+    fn notify(&self, message: PushMessage, woken_by: Option<SentBy>) -> LocalBoxFuture<'_, Result<Notified, StorageError>> {
         Box::pin(async move {
             let Some(core) = self.core.upgrade() else {
                 return Ok(Notified::Nowhere);
@@ -191,15 +201,27 @@ impl Starter for ServerStarter {
                 (n, _) => Notified::Sending(n),
             };
             ServerSide::deliver(&core, message, recipients);
+            if let Some(woken_by) = woken_by
+                && woken_by.plugin == jush_plugin_schedules::PLUGIN
+            {
+                let told = jush_plugin_schedules::FromServer::Notified { facts: woken_by.facts };
+                let told = serde_json::to_value(told).expect("a message encodes as JSON");
+                if let Err(error) = core.plugins().starter_message(jush_plugin_schedules::PLUGIN, told).await {
+                    tracing::warn!(event = "schedule_run.notified_not_told", user = %self.user, %error, "a run whose agent notified the user was not marked");
+                }
+            }
             Ok(notified)
         })
     }
 
-    /// The server answers its own credentials plugin alone: each request it
-    /// tells of reaches the user as a notification
-    /// (`jush_plugin_credentials::Asked`).
+    /// The server answers its own plugins alone: the credentials plugin's
+    /// requests reach the user as notifications, and the schedules plugin
+    /// names the owners of its URLs and asks their addresses.
     fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
+            if plugin == jush_plugin_schedules::PLUGIN {
+                return self.schedules_message(message).await;
+            }
             if plugin != jush_plugin_credentials::PLUGIN {
                 return Err(format!("the server takes no message from the plugin \"{plugin}\""));
             }
@@ -221,7 +243,7 @@ impl Starter for ServerStarter {
                 request: asked.request,
                 name: asked.name,
             };
-            self.notify(message).await.map_err(|error| error.to_string())?;
+            self.notify(message, None).await.map_err(|error| error.to_string())?;
             Ok(serde_json::Value::Null)
         })
     }

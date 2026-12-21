@@ -260,8 +260,8 @@ pub(crate) enum StartInput {
 /// What a child that goes on takes first in its new round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FirstInput {
-    /// A message, as its parent's `jush agent send` or a schedule's run
-    /// queues one.
+    /// A message, as its parent's `jush agent send` or a plugin queues
+    /// one.
     Queued(QueuedMessage),
     /// An agent message: the notice that a message's work in another
     /// conversation ended, or a message from there.
@@ -1254,16 +1254,11 @@ impl<H: DeviceResolver> Tree<H> {
                 let id = node.id().clone();
                 let paths = self.paths.clone();
                 let running = Cell::new(node.session().phase() != SessionPhase::Idle);
-                let root = self.root.id().clone();
-                let phase_changed = self.server.upgrade().map(|server| server.deps.subagent_phase_changed.clone());
                 // A step's frames go to each page as one change.
                 move |step: &[SessionEvent]| agents.step(|| for event in step {
                     cut_path(&paths, event);
                     note_agent(&agents, &id, event);
                     note_running(&sink, &id, &running, event);
-                    if let (SessionEvent::PhaseChanged { .. }, Some(phase_changed)) = (event, &phase_changed) {
-                        phase_changed(&root);
-                    }
                     match event {
                         SessionEvent::TranscriptChanged { patches, version } => {
                             if let Some(child) = child.upgrade() {
@@ -1756,9 +1751,6 @@ impl<H: DeviceResolver> Tree<H> {
         }
         self.leaving.borrow_mut().remove(&record.id);
         child.closed.send_replace(true);
-        if let Some(server) = self.server.upgrade() {
-            (server.deps.subagent_phase_changed)(self.root.id());
-        }
     }
 
     /// Keeps the shells of the closed or closing child `record` while a
@@ -3031,7 +3023,7 @@ pub(super) fn queued(id: TurnId, content: Vec<UserContentBlock>, attribution: At
         comments: Vec::new(),
         id,
         content,
-        schedule: None,
+        sent_by: None,
         labels: attribution.labels,
         assignment_id: attribution.assignment_id,
     }

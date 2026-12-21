@@ -1,4 +1,4 @@
-//! The product's `jush schedule` group.
+//! The `jush schedule` group.
 //!
 //! The agent lists, shows, creates, changes and deletes the schedules of the
 //! conversation it works in, and runs one now. It acts on this conversation's
@@ -6,33 +6,26 @@
 //! wakes the agent that created it, as a command's end does; a side
 //! question's wakes the main agent, whose aside it is.
 
-use std::rc::{Rc, Weak};
-
-use jush_core_store::tree;
-use jush_core_device_access::device_commands::conversation_of;
-use jush_core_device_access::root_of;
-use jush_device_interface::{Call, GroupBuilder, JobCaller, LeafBuilder, RpcError, RpcInvocation, RpcPort, TypedRpc};
-use jush_shared_types::{
-    NodeId, ScheduleId, Timestamp,
-    output::{Cell, Fields, Table, warning},
-};
-use jush_web_api_protocol::schedules::{
-    AgentTurn, FirstOrLast, HolidayPlace, IfBusy, MonthDay, Repeat, RepeatUnit, RunState, ScheduleDto,
-    SchedulePatch, Task, Timing, Trigger, WeekOfMonth, Weekday,
-};
-use jush_web_api_protocol::ids::ConversationId;
-use jush_web_api_protocol::text::Trimmed;
 use garde::Validate;
 use jiff::civil::DateTime;
+use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
+use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name};
+use jush_shared_types::output::{Cell, Fields, Table, warning};
+use jush_shared_types::{NodeId, ScheduleId, Timestamp};
+use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::text::Trimmed;
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use jush_core_store::schedules::StoredSchedule;
-
-use super::ScheduleError;
-use crate::conversation::organize::{failed, verb};
-use crate::Core;
-use crate::provider_commands::json as print_json;
+use crate::protocol::{
+    AgentTurn, FirstOrLast, HolidayPlace, IfBusy, MonthDay, Repeat, RepeatUnit, RunState, ScheduleDto, SchedulePatch,
+    Task, Timing, Trigger, WeekOfMonth, Weekday,
+};
+use crate::scheduler::{ScheduleError, new_task};
+use crate::store::Record;
+use crate::{State, ToServer, now};
 
 const SUMMARY: &str = "This conversation's schedules, each of which wakes the agent that created it: once, on a repeating cycle with tasks in it, every interval, by cron, when a command's output changes, when a URL is called, or each time another conversation finishes working. List, show, create, change, run now and delete them.";
 
@@ -117,8 +110,12 @@ struct Shown {
     address: Option<String>,
 }
 
-/// The `schedule` group, whose handlers act in `core`.
-pub(crate) fn schedule_group(core: Weak<Core>) -> GroupBuilder {
+/// The plugin's commands: the `jush schedule` group.
+pub(crate) fn commands() -> CommandPlugin {
+    CommandPlugin::new(Placement::Jush, vec![schedule_group()]).expect("the schedule group is a valid declaration")
+}
+
+fn schedule_group() -> GroupBuilder {
     let parts = |leaf: LeafBuilder| {
         leaf.describe("name", "A line the user reads in the list, such as \"Failed payments every weekday\".")
             .describe("repeat", "A repeating cycle: day, week, month or year, or a count of them such as \"2 weeks\" or \"3 months\". Its tasks run in each cycle's first unit.")
@@ -147,7 +144,7 @@ pub(crate) fn schedule_group(core: Weak<Core>) -> GroupBuilder {
             LeafBuilder::rpc("list", LIST_SUMMARY)
                 .input::<NoArgs>()
                 .json_output::<Vec<ScheduleDto>>()
-                .bind(TypedRpc::new(verb(core.clone(), list))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("show", SHOW_SUMMARY)
@@ -155,12 +152,12 @@ pub(crate) fn schedule_group(core: Weak<Core>) -> GroupBuilder {
                 .describe("id", "The schedule's id, as `list` prints it.")
                 .positionals(["id"])
                 .json_output::<Shown>()
-                .bind(TypedRpc::new(verb(core.clone(), show))),
+                .bind(PortHandled),
         )
         .leaf(
             parts(LeafBuilder::rpc("create", CREATE_SUMMARY).input::<PartsArgs>())
                 .json_output::<Shown>()
-                .bind(TypedRpc::new(verb(core.clone(), create))),
+                .bind(PortHandled),
         )
         .leaf(
             parts(LeafBuilder::rpc("edit", EDIT_SUMMARY).input::<EditArgs>())
@@ -173,7 +170,7 @@ pub(crate) fn schedule_group(core: Weak<Core>) -> GroupBuilder {
                 .describe("new-secret", "Make a new secret for a URL trigger and print it once; the old one stops working at once.")
                 .positionals(["id"])
                 .json_output::<Shown>()
-                .bind(TypedRpc::new(verb(core.clone(), edit))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("run", RUN_SUMMARY)
@@ -181,22 +178,55 @@ pub(crate) fn schedule_group(core: Weak<Core>) -> GroupBuilder {
                 .describe("id", "The schedule's id.")
                 .describe("task", "The repeat's task to run, by its id as show prints it.")
                 .positionals(["id"])
-                .bind(TypedRpc::new(verb(core.clone(), run))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("delete", DELETE_SUMMARY)
                 .input::<IdArgs>()
                 .describe("id", "The schedule's id.")
                 .positionals(["id"])
-                .bind(TypedRpc::new(verb(core, delete))),
+                .bind(PortHandled),
         )
 }
 
-fn refused(error: ScheduleError) -> RpcError {
-    failed(error)
+/// Runs the leaf `invocation` names, which [`CommandPlugin::check`] passed.
+pub(crate) async fn run(state: &State, invocation: RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let leaf = invocation.path.last().cloned().unwrap_or_default();
+    match leaf.as_str() {
+        "list" => {
+            let NoArgs {} = args(&invocation)?;
+            list(state, &invocation, port).await
+        }
+        "show" => show(state, args(&invocation)?, &invocation, port).await,
+        "create" => create(state, args(&invocation)?, &invocation, port).await,
+        "edit" => edit(state, args(&invocation)?, &invocation, port).await,
+        "run" => run_now(state, args(&invocation)?, &invocation, port).await,
+        "delete" => delete(state, args(&invocation)?, &invocation, port).await,
+        leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
+    }
 }
 
-fn id_of(text: &str) -> Result<ScheduleId, RpcError> {
+fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
+    serde_json::from_value(Value::Object(invocation.args.clone()))
+        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
+}
+
+fn failed(message: impl ToString) -> PluginError {
+    PluginError::failed(message)
+}
+
+fn conversation_of(invocation: &RpcInvocation) -> Result<ConversationId, PluginError> {
+    ConversationId::try_from(invocation.context.conversation.as_str())
+        .map_err(|_| failed("the call names no conversation"))
+}
+
+async fn print_json(port: &PluginPort, value: &impl Serialize) -> Result<u8, PluginError> {
+    let text = serde_json::to_string(value).map_err(failed)?;
+    port.rpc().stdout(format!("{text}\n")).await?;
+    Ok(0)
+}
+
+fn id_of(text: &str) -> Result<ScheduleId, PluginError> {
     ScheduleId::try_from(text).map_err(|_| failed("give the schedule's id, as `list` prints it"))
 }
 
@@ -231,18 +261,21 @@ fn state_words(state: RunState) -> &'static str {
     }
 }
 
-fn address(core: &Core, schedule: &ScheduleDto) -> Option<String> {
+/// A URL trigger's address, as the server serves it; none for another
+/// trigger, and while no address serves the calls.
+async fn address(port: &PluginPort, schedule: &ScheduleDto) -> Result<Option<String>, PluginError> {
     if !matches!(schedule.trigger, Trigger::Url {}) {
-        return None;
+        return Ok(None);
     }
-    Some(core.starter().schedule_url(&schedule.id)?.to_string())
+    let asked = serde_json::to_value(ToServer::Address { schedule: schedule.id.clone() }).expect("a message encodes");
+    Ok(port.starter(asked).await?.as_str().map(str::to_owned))
 }
 
-async fn list(core: Rc<Core>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
-    let schedules = core.schedule_list(&conversation).await.map_err(failed)?;
-    if call.invocation.json {
-        return print_json(&port, &schedules).await;
+async fn list(state: &State, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let conversation = conversation_of(invocation)?;
+    let schedules = state.list(port, &conversation).await?;
+    if invocation.json {
+        return print_json(port, &schedules).await;
     }
     let mut table = Table::new(["id", "status", "trigger", "next run", "ends", "last run", "agent", "name"]);
     for schedule in &schedules {
@@ -257,32 +290,30 @@ async fn list(core: Rc<Core>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, R
             schedule.name.as_str().into(),
         ]);
     }
-    port.stdout(table.render()).await?;
+    port.rpc().stdout(table.render()).await?;
     Ok(0)
 }
 
 async fn print_shown(
-    core: &Core,
-    port: &RpcPort,
-    command: &str,
-    json: bool,
+    port: &PluginPort,
+    invocation: &RpcInvocation,
     schedule: ScheduleDto,
     secret: Option<String>,
-) -> Result<u8, RpcError> {
-    let address = address(core, &schedule);
+) -> Result<u8, PluginError> {
+    let address = address(port, &schedule).await?;
     if secret.is_some() {
-        port.stderr(warning(command, "the secret is printed once; edit --new-secret makes a new one"))
+        let command = invocation.path.join(" ");
+        port.rpc()
+            .stderr(warning(&command, "the secret is printed once; edit --new-secret makes a new one"))
             .await?;
     }
-    if json {
+    if invocation.json {
         return print_json(port, &Shown { schedule, secret, address }).await;
     }
     // The conversation a when-done trigger names, by its title now.
     let done_of = match &schedule.trigger {
-        Trigger::Done { conversation } => Some(match core.store().conversation(conversation.clone()).await {
-            Ok(Some(record)) => {
-                super::message::Finished::name_of(&record.id, record.title.as_deref())
-            }
+        Trigger::Done { conversation } => Some(match port.conversation(conversation.clone()).await {
+            Ok(Some(facts)) => conversation_name(conversation, facts.title.as_deref()),
             _ => format!("{conversation}, deleted"),
         }),
         _ => None,
@@ -356,23 +387,29 @@ async fn print_shown(
     } else {
         fields.table("Runs", &runs).text("Prompt", &schedule.prompt);
     }
-    port.stdout(fields.render()).await?;
+    port.rpc().stdout(fields.render()).await?;
     Ok(0)
 }
 
-async fn show(core: Rc<Core>, call: Call<IdArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let id = id_of(&call.args.id)?;
-    let conversation = conversation_of(&call.invocation)?;
-    let schedule = core.schedule(&conversation, &id).await.map_err(|error| match error {
+/// A refusal of the schedule `id`, its own words for one the conversation
+/// does not have.
+fn refused(id: &ScheduleId, error: ScheduleError) -> PluginError {
+    match error {
         ScheduleError::NotFound => failed(format!("{id}: this conversation has no schedule of that id")),
-        other => refused(other),
-    })?;
-    print_shown(&core, &port, &call.invocation.path.join(" "), call.invocation.json, schedule, None).await
+        other => other.into(),
+    }
+}
+
+async fn show(state: &State, args: IdArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let id = id_of(&args.id)?;
+    let conversation = conversation_of(invocation)?;
+    let schedule = state.show(port, &conversation, &id).await.map_err(|error| refused(&id, error))?;
+    print_shown(port, invocation, schedule, None).await
 }
 
 /// The local time `text` names in `zone`, as the option `option` gives it:
 /// `2026-10-18 08:00`, or an instant with its offset.
-fn moment(option: &str, text: &str, zone: &str) -> Result<Timestamp, RpcError> {
+fn moment(option: &str, text: &str, zone: &str) -> Result<Timestamp, PluginError> {
     if let Ok(at) = text.parse::<jiff::Timestamp>() {
         return Ok(Timestamp::truncate(at));
     }
@@ -380,14 +417,14 @@ fn moment(option: &str, text: &str, zone: &str) -> Result<Timestamp, RpcError> {
         .replacen(' ', "T", 1)
         .parse()
         .map_err(|_| failed(format!("{option} {text:?}: give a local time such as \"2026-10-18 08:00\"")))?;
-    let zone = super::plan::zone(zone).map_err(failed)?;
+    let zone = crate::plan::zone(zone).map_err(failed)?;
     let zoned = local.to_zoned(zone).map_err(failed)?;
     Ok(Timestamp::truncate(zoned.timestamp()))
 }
 
 /// `10m`, `2h`, `1d` or a number of minutes, in minutes, as the option
 /// `option` gives it.
-fn minutes(option: &str, text: &str) -> Result<u32, RpcError> {
+fn minutes(option: &str, text: &str) -> Result<u32, PluginError> {
     let usage = || failed(format!("{option} {text:?}: give an interval such as 10m, 2h or 1d"));
     let text = text.trim();
     let (number, unit) = match text.find(|character: char| !character.is_ascii_digit()) {
@@ -405,7 +442,7 @@ fn minutes(option: &str, text: &str) -> Result<u32, RpcError> {
 }
 
 /// A weekly task's days: `mon-fri`, `sat,sun` or `mon,wed,fri`.
-fn days(text: &str) -> Result<Vec<Weekday>, RpcError> {
+fn days(text: &str) -> Result<Vec<Weekday>, PluginError> {
     let usage = || failed(format!("--task-at {text:?}: give days such as mon-fri, sat,sun or mon,wed,fri"));
     let mut days = Vec::new();
     for part in text.split(',') {
@@ -444,13 +481,7 @@ impl TaskOps {
 
 /// What the options change, as a page's patch would, on `current` when
 /// they edit one.
-async fn patch(
-    core: &Core,
-    args: PartsArgs,
-    zone: String,
-    current: Option<&StoredSchedule>,
-    ops: TaskOps,
-) -> Result<SchedulePatch, RpcError> {
+fn patch(args: PartsArgs, zone: String, current: Option<&Record>, ops: TaskOps) -> Result<SchedulePatch, PluginError> {
     let creating = current.is_none();
     let zone = args.tz.clone().unwrap_or(zone);
     let mut prompt = args.prompt.map(|prompt| prompt.trim().to_owned()).filter(|prompt| !prompt.is_empty());
@@ -505,10 +536,10 @@ async fn patch(
     });
     let current_prompt = current.map(|schedule| schedule.prompt.clone()).unwrap_or_default();
     let today = || {
-        let zone = super::plan::zone(&zone).map_err(failed)?;
-        Ok::<_, RpcError>(core.store().now().to_jiff().to_zoned(zone).date().to_string())
+        let zone = crate::plan::zone(&zone).map_err(failed)?;
+        Ok::<_, PluginError>(now().to_jiff().to_zoned(zone).date().to_string())
     };
-    let start = |every: u32, kept: Option<&str>| -> Result<Option<String>, RpcError> {
+    let start = |every: u32, kept: Option<&str>| -> Result<Option<String>, PluginError> {
         match (&args.start, every > 1) {
             (Some(day), true) => {
                 let day = day.trim();
@@ -532,7 +563,7 @@ async fn patch(
         // A single trigger's message becomes the repeat's one task's.
         (Some((every, unit)), None) => Some((
             Repeat { every, unit, start: start(every, None)? },
-            vec![super::new_task(prompt.take().unwrap_or(current_prompt.clone()))],
+            vec![new_task(prompt.take().unwrap_or(current_prompt.clone()))],
         )),
         (None, Some((kept, tasks))) if chosen.is_empty() => {
             let repeat = match &args.start {
@@ -558,7 +589,7 @@ async fn patch(
                 tasks.retain(|task| task.id != *id);
             }
             let chosen_task = if ops.add {
-                let task = super::new_task(prompt.take().unwrap_or_default());
+                let task = new_task(prompt.take().unwrap_or_default());
                 let id = task.id.clone();
                 tasks.push(task);
                 Some(id)
@@ -628,7 +659,7 @@ async fn patch(
         (None, None, false) => None,
         (Some(span), None, false) => {
             let span = jiff::SignedDuration::from_mins(i64::from(minutes("--for", &span)?));
-            let end = core.store().now().to_jiff().checked_add(span).map_err(failed)?;
+            let end = now().to_jiff().checked_add(span).map_err(failed)?;
             Some(Some(Timestamp::truncate(end)))
         }
         (None, Some(until), false) => Some(Some(moment("--until", &until, &zone)?)),
@@ -652,7 +683,7 @@ async fn patch(
 }
 
 /// `week`, `month`, `2 weeks` or `3months`: a repeat's count and unit.
-fn cycle(text: &str) -> Result<(u32, RepeatUnit), RpcError> {
+fn cycle(text: &str) -> Result<(u32, RepeatUnit), PluginError> {
     let usage = || failed(format!("--repeat {text:?}: give day, week, month or year, or a count such as \"2 weeks\""));
     let text = text.trim().to_ascii_lowercase();
     let split = text.find(|character: char| !character.is_ascii_digit()).unwrap_or(text.len());
@@ -669,7 +700,7 @@ fn cycle(text: &str) -> Result<(u32, RepeatUnit), RpcError> {
 }
 
 /// Sets `task`'s moment from `--task-at`, as the repeat's `unit` reads one.
-fn task_at(task: &mut Task, text: &str, unit: RepeatUnit) -> Result<(), RpcError> {
+fn task_at(task: &mut Task, text: &str, unit: RepeatUnit) -> Result<(), PluginError> {
     let usage = || {
         failed(format!(
             "--task-at {text:?}: give {}",
@@ -755,7 +786,7 @@ fn task_at_text(task: &Task, unit: RepeatUnit) -> String {
 }
 
 /// `CN`, `DE/BY` or `none`.
-fn holidays(text: &str) -> Result<Option<HolidayPlace>, RpcError> {
+fn holidays(text: &str) -> Result<Option<HolidayPlace>, PluginError> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("none") {
         return Ok(None);
@@ -771,7 +802,7 @@ fn holidays(text: &str) -> Result<Option<HolidayPlace>, RpcError> {
 }
 
 /// `queue` or `steer`.
-fn if_busy(text: &str) -> Result<IfBusy, RpcError> {
+fn if_busy(text: &str) -> Result<IfBusy, PluginError> {
     match text.trim().to_ascii_lowercase().as_str() {
         "queue" => Ok(IfBusy::Queue),
         "steer" => Ok(IfBusy::Steer),
@@ -779,11 +810,14 @@ fn if_busy(text: &str) -> Result<IfBusy, RpcError> {
     }
 }
 
-async fn user_zone(core: &Core) -> Result<String, RpcError> {
-    let reported = jush_core_devices::command_context::reported(core.store())
-        .await
-        .map_err(failed)?;
-    Ok(reported.locale.time_zone)
+/// The user's time zone, as the command's context reports it; UTC for one
+/// this release does not know.
+fn user_zone(invocation: &RpcInvocation) -> String {
+    let zone = &invocation.context.locale.time_zone;
+    match crate::plan::zone(zone) {
+        Ok(_) => zone.clone(),
+        Err(_) => "UTC".into(),
+    }
 }
 
 /// The agent's turn whose command `invocation` is; none for a job no agent
@@ -796,78 +830,84 @@ fn agent_turn(invocation: &RpcInvocation) -> Option<AgentTurn> {
     })
 }
 
-async fn create(core: Rc<Core>, call: Call<PartsArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
-    let agent = schedule_agent(&core, &conversation, call.invocation.caller.as_ref().map(|caller| &caller.node)).await?;
-    let zone = user_zone(&core).await?;
-    let patch = patch(&core, call.args, zone, None, TaskOps::default()).await?;
+async fn create(state: &State, args: PartsArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let conversation = conversation_of(invocation)?;
+    let agent = schedule_agent(port, &conversation, invocation.caller.as_ref().map(|caller| &caller.node)).await?;
+    let zone = user_zone(invocation);
+    let patch = patch(args, zone.clone(), None, TaskOps::default())?;
     // The schedule's runs continue the work the turn that made it did.
-    let by = agent_turn(&call.invocation).zip(call.invocation.caller.as_ref().map(JobCaller::attribution));
-    let (schedule, secret) = core.create_schedule(&conversation, agent, patch, by).await.map_err(refused)?;
-    print_shown(&core, &port, &call.invocation.path.join(" "), call.invocation.json, schedule, secret).await
+    let by = agent_turn(invocation).zip(invocation.caller.as_ref().map(|caller| caller.attribution()));
+    let (schedule, secret) = state.create(port, &conversation, agent, patch, by, zone).await?;
+    print_shown(port, invocation, schedule, secret).await
 }
 
 /// The subagent a schedule the agent `caller` creates wakes: the caller
 /// itself; none for the main agent and for a side question, whose work is
-/// the main agent's.
+/// the main agent's and which no agent list names.
 async fn schedule_agent(
-    core: &Core,
+    port: &PluginPort,
     conversation: &ConversationId,
     caller: Option<&NodeId>,
-) -> Result<Option<NodeId>, RpcError> {
-    let Some(node) = caller.filter(|node| **node != root_of(conversation)).cloned() else {
+) -> Result<Option<NodeId>, PluginError> {
+    let Some(node) = caller else {
         return Ok(None);
     };
-    let read = node.clone();
-    let record = core
-        .store()
-        .databases()
-        .read(conversation, move |connection| tree::node_record(connection, &read))
-        .await
-        .map_err(failed)?
-        .flatten()
-        .ok_or_else(|| failed("the calling agent is not in this conversation"))?;
-    Ok(record.side.is_none().then_some(node))
+    let agents = port.agents(conversation.clone()).await?;
+    Ok(agents
+        .iter()
+        .skip(1)
+        .any(|agent| agent.id == *node)
+        .then(|| node.clone()))
 }
 
-async fn edit(core: Rc<Core>, call: Call<EditArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
-    let id = id_of(&call.args.id)?;
-    let current = core.stored_schedule(&conversation, &id).await.map_err(refused)?;
+async fn edit(state: &State, args: EditArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let conversation = conversation_of(invocation)?;
+    let id = id_of(&args.id)?;
+    let current = state.owned(port, &conversation, &id).await.map_err(|error| refused(&id, error))?;
     let ops = TaskOps {
-        task: call.args.task,
-        add: call.args.add_task == Some(true),
-        delete: call.args.delete_task,
+        task: args.task,
+        add: args.add_task == Some(true),
+        delete: args.delete_task,
     };
-    let mut patch = patch(&core, call.args.parts, current.time_zone.clone(), Some(&current), ops).await?;
-    patch.paused = match (call.args.paused == Some(true), call.args.on == Some(true)) {
+    let zone = current.record.time_zone.clone();
+    let mut patch = patch(args.parts, zone, Some(&current.record), ops)?;
+    patch.paused = match (args.paused == Some(true), args.on == Some(true)) {
         (true, true) => return Err(failed("--paused and --on contradict each other; give one")),
         (true, false) => Some(true),
         (false, true) => Some(false),
         (false, false) => None,
     };
-    let new_secret = call.args.new_secret == Some(true);
+    let new_secret = args.new_secret == Some(true);
     if patch == SchedulePatch::default() && !new_secret {
         return Err(failed("nothing to change: give an option, or the message on stdin"));
     }
-    let by = agent_turn(&call.invocation);
-    let (schedule, secret) = core.change_schedule(&conversation, &id, patch, new_secret, by).await.map_err(refused)?;
-    print_shown(&core, &port, &call.invocation.path.join(" "), call.invocation.json, schedule, secret).await
+    let by = agent_turn(invocation);
+    let (schedule, secret) = state
+        .edit(port, &conversation, &id, patch, new_secret, by)
+        .await
+        .map_err(|error| refused(&id, error))?;
+    print_shown(port, invocation, schedule, secret).await
 }
 
-async fn run(core: Rc<Core>, call: Call<RunArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
-    let id = id_of(&call.args.id)?;
-    let (schedule, _) = core.run_schedule_now(&conversation, &id, call.args.task).await.map_err(refused)?;
-    port.stdout(format!("Started a run of \u{201c}{}\u{201d}.\n", schedule.name)).await?;
+async fn run_now(state: &State, args: RunArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let conversation = conversation_of(invocation)?;
+    let id = id_of(&args.id)?;
+    let (schedule, _) = state
+        .run_now(port, &conversation, &id, args.task)
+        .await
+        .map_err(|error| refused(&id, error))?;
+    port.rpc()
+        .stdout(format!("Started a run of \u{201c}{}\u{201d}.\n", schedule.record.name))
+        .await?;
     Ok(0)
 }
 
-async fn delete(core: Rc<Core>, call: Call<IdArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
-    let id = id_of(&call.args.id)?;
-    let schedule = core.stored_schedule(&conversation, &id).await.map_err(refused)?;
-    core.delete_schedule(&conversation, &id).await.map_err(refused)?;
-    port.stdout(format!("Deleted the schedule \u{201c}{}\u{201d}.\n", schedule.name)).await?;
+async fn delete(state: &State, args: IdArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let conversation = conversation_of(invocation)?;
+    let id = id_of(&args.id)?;
+    let schedule = state.delete(port, &conversation, &id).await.map_err(|error| refused(&id, error))?;
+    port.rpc()
+        .stdout(format!("Deleted the schedule \u{201c}{}\u{201d}.\n", schedule.record.name))
+        .await?;
     Ok(0)
 }

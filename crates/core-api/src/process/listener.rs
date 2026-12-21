@@ -6,8 +6,7 @@
 //! | Who       | Routes                              | Credential           |
 //! | --------- | ----------------------------------- | -------------------- |
 //! | A program | `/plugins`, `/cores`, `/addresses`, | the process's token  |
-//! |           | `/schedules/calls`, `/sign-ins`,    |                      |
-//! |           | `/cores/{id}/api/...`               |                      |
+//! |           | `/sign-ins`, `/cores/{id}/api/...`  |                      |
 //! | A runner  | `/api/runner`, its pipes and the    | its device's token,  |
 //! |           | command packages' artifacts         | or none while it     |
 //! |           | (`runners.rs`)                      | waits to be paired   |

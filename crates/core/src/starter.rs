@@ -4,7 +4,7 @@
 //! The core decides; the starter delivers what only it can: a Cloud it wakes,
 //! the pairing of a runner, the browsers a notification goes to, and the
 //! records of its own that name what the core holds, such as which core a
-//! runner's token or a schedule's URL reaches.
+//! runner's token reaches.
 
 use std::rc::Rc;
 
@@ -13,7 +13,7 @@ use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
-use jush_shared_types::ScheduleId;
+use jush_shared_types::SentBy;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::push::PushMessage;
@@ -59,10 +59,6 @@ pub trait Starter {
     /// while nothing serves the installers.
     fn install_commands(&self) -> Option<InstallCommands>;
 
-    /// The URL of the schedule `id`, which another system calls to run it;
-    /// none while no address serves the schedules.
-    fn schedule_url(&self, id: &ScheduleId) -> Option<Url>;
-
     /// Where the vendor of the plugin `plugin` sends the browser back to
     /// once the user signed in, the OAuth redirect URI; none while no
     /// address serves the sign-ins.
@@ -74,21 +70,16 @@ pub trait Starter {
     /// The device `device` was removed: its token reaches nothing now.
     fn device_removed<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), StorageError>>;
 
-    /// The schedule `id` is called at its URL: the call reaches this core.
-    /// Said before the schedule is kept.
-    fn schedule_called_at_url<'a>(&'a self, id: &'a ScheduleId) -> LocalBoxFuture<'a, Result<(), StorageError>>;
-
-    /// The schedule `id` was deleted.
-    fn schedule_deleted<'a>(&'a self, id: &'a ScheduleId) -> LocalBoxFuture<'a, Result<(), StorageError>>;
-
     /// The conversation `id` was deleted: what the starter keeps of it goes.
     fn conversation_deleted<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>>;
 
     /// The provider entry `entry` was deleted.
     fn provider_deleted<'a>(&'a self, entry: &'a ProviderEntry) -> LocalBoxFuture<'a, Result<(), StorageError>>;
 
-    /// Sends `message` to the user, after the notifications before it.
-    fn notify(&self, message: PushMessage) -> LocalBoxFuture<'_, Result<Notified, StorageError>>;
+    /// Sends `message` to the user, after the notifications before it. An
+    /// agent's message names the plugin's message its turn works for in
+    /// `woken_by`, which the starter tells that plugin.
+    fn notify(&self, message: PushMessage, woken_by: Option<SentBy>) -> LocalBoxFuture<'_, Result<Notified, StorageError>>;
 
     /// What the starter makes of the message `message` of its plugin
     /// `plugin` (`PortMessage::Starter`); a refusal says why in words the

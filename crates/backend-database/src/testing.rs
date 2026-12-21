@@ -104,4 +104,12 @@ impl ControlSteps for NoSeals {
     fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
         Err(format!("no key opens the values of credential {id} here"))
     }
+
+    fn schedule_plugin_secret(&self, _: &str, id: &str, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err(format!("no key opens the secret of schedule {id} here"))
+    }
+
+    fn put_blob(&self, _: &str, _: Vec<u8>) -> Result<String, String> {
+        Err("no object store keeps a blob here".to_owned())
+    }
 }

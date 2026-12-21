@@ -4998,6 +4998,7 @@ dependencies = [
  "jush-plugin-credentials",
  "jush-plugin-image",
  "jush-plugin-interface",
+ "jush-plugin-schedules",
  "jush-provider-antigravity",
  "jush-provider-bytedance",
  "jush-provider-claude-code",
@@ -5163,6 +5164,7 @@ dependencies = [
  "jush-core-sync",
  "jush-machine-manager-protocol",
  "jush-plugin-host",
+ "jush-plugin-schedules",
  "jush-provider-common",
  "jush-provider-relay",
  "jush-runner-client",
@@ -5245,6 +5247,7 @@ dependencies = [
  "jush-plugin-credentials",
  "jush-plugin-host",
  "jush-plugin-interface",
+ "jush-plugin-schedules",
  "jush-provider-common",
  "jush-provider-registry",
  "jush-provider-relay",
@@ -5484,7 +5487,6 @@ dependencies = [
  "futures-util",
  "garde",
  "hex",
- "hmac 0.12.1",
  "http",
  "icu_locale",
  "icu_time",
@@ -5539,21 +5541,18 @@ dependencies = [
  "jush-shared-gates",
  "jush-shared-types",
  "jush-web-api-protocol",
- "rand 0.9.5",
  "reqwest",
  "rust-i18n",
  "schemars 1.2.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
  "tracing",
  "url",
  "uuid",
- "zstd 0.13.3",
 ]
 
 [[package]]
@@ -6182,6 +6181,35 @@ dependencies = [
  "serde_plain",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "jush-plugin-schedules"
+version = "0.1.65"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "garde",
+ "hex",
+ "hmac 0.12.1",
+ "jiff",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "rand 0.9.5",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]

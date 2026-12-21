@@ -8,14 +8,15 @@ use std::rc::Rc;
 
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceFile, DeviceRead, PortError, PortRequest, PortResponse, PortTransport, RpcPort};
-use jush_shared_types::{B64Bytes, BlobRef, MediaKind};
+use jush_shared_types::{B64Bytes, BlobRef, Labels, MediaKind, NodeId, TurnId};
 use jush_web_api_protocol::error::ErrorCode;
-use jush_web_api_protocol::ids::{DeviceId, WorkspaceId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
 use jush_web_api_protocol::work::{CreateWorkTab, Work};
 
 use crate::{
-    AskedVideo, AudioAsk, AudioVoices, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, PluginId, Scope, SecretName, StoredSecret,
-    VideoAsk, VideoStep, WebFailure, WebRequest, WebResponse,
+    AgentFacts, AskedVideo, AudioAsk, AudioVoices, CommandRun, ConversationFacts, ImageAsk, MadeAudio, MadeImage, MediaListing,
+    MediaRefusal, PluginId, Reach, Scope, ScratchFile, SecretName, StoredSecret, TurnStanding, VideoAsk, VideoStep, WebFailure,
+    WebRequest, WebResponse,
 };
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
@@ -218,6 +219,86 @@ pub enum PortMessage {
     Starter {
         message: Value,
     },
+    /// Sends a message to an agent of `conversation`, as the SDK's `send`,
+    /// `steer` and `sendToAgent` do: with `steer`, it goes to the agent's
+    /// running turn as the composer's Steer sends one, and otherwise it
+    /// waits behind that turn. The main agent takes it when `agent` names
+    /// none or a side question's node; a subagent that ended goes on with
+    /// it. The conversation takes a message under `id` once, and its turn
+    /// has that id. Its `user` block names the plugin, with `facts`
+    /// ([`jush_shared_types::SentBy`]), and the turn it opens is not one the
+    /// user asked for. Answers [`PortAnswer::Sent`] once the conversation
+    /// holds it.
+    Send {
+        conversation: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+        id: TurnId,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steer: bool,
+        /// The message's labels, as `send` takes them.
+        #[serde(default, skip_serializing_if = "Labels::is_empty")]
+        labels: Labels,
+        /// The earlier work it continues; none to open work of its own id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<TurnId>,
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        facts: Map<String, Value>,
+    },
+    /// Where the turn `turn` of `agent`, the main agent for none, stands.
+    Turn {
+        conversation: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+        turn: TurnId,
+    },
+    /// The agents of `conversation`, the main agent first.
+    Agents {
+        conversation: ConversationId,
+    },
+    /// Runs `command` where `agent`, the main agent for none, works: on its
+    /// device, in its directory, as its shell runs one, `jush` commands
+    /// included, whose work carries `labels` and `assignment`. It is stopped
+    /// after `timeoutMs` and when the plugin drops the call, and answers
+    /// [`PortAnswer::Ran`] with the last `tail` bytes of its output.
+    RunCommand {
+        conversation: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+        command: String,
+        #[schemars(range(min = 1, max = jush_shared_types::MAX_SAFE_INTEGER))]
+        timeout_ms: u64,
+        #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+        tail: u64,
+        #[serde(default, skip_serializing_if = "Labels::is_empty")]
+        labels: Labels,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<TurnId>,
+    },
+    /// Writes `files` into the conversation's scratch directory on the
+    /// device where `agent`, the main agent for none, works, never into its
+    /// project, and answers each file's path.
+    WriteScratch {
+        conversation: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+        files: Vec<ScratchFile>,
+    },
+    /// The id of `conversation` as it spells it, its title and whether it
+    /// is archived; none when it is gone. It leaves the port when the
+    /// conversation list leaves the core.
+    Conversation {
+        conversation: ConversationId,
+    },
+    /// Whether the device where `agent`, the main agent for none, works runs
+    /// commands now, answered once a device coming back returned or its
+    /// wait ended. It leaves the port when devices leave the core.
+    Reach {
+        conversation: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+    },
     /// The models of `kind` of the user's provider entries, each with the
     /// entries that offer it.
     MediaModels {
@@ -377,6 +458,33 @@ pub enum PortAnswer {
     Starter {
         answer: Value,
     },
+    /// The agent that took a message.
+    Sent {
+        agent: NodeId,
+    },
+    /// Where a turn stands; none when its message left the queue without
+    /// running, or the agent holds no turn of it.
+    Turn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnStanding>,
+    },
+    Agents {
+        agents: Vec<AgentFacts>,
+    },
+    Ran {
+        run: CommandRun,
+    },
+    /// Each written file's path, in the order of the files.
+    Paths {
+        paths: Vec<String>,
+    },
+    Conversation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<ConversationFacts>,
+    },
+    Reach {
+        reach: Reach,
+    },
     Refused {
         refusal: PortRefusal,
     },
@@ -416,6 +524,13 @@ impl PortAnswer {
             Self::Audio { .. } => "audio",
             Self::AudioVoices { .. } => "audio_voices",
             Self::Starter { .. } => "starter",
+            Self::Sent { .. } => "sent",
+            Self::Turn { .. } => "turn",
+            Self::Agents { .. } => "agents",
+            Self::Ran { .. } => "ran",
+            Self::Paths { .. } => "paths",
+            Self::Conversation { .. } => "conversation",
+            Self::Reach { .. } => "reach",
             Self::Refused { .. } => "refused",
         }
     }
@@ -699,6 +814,13 @@ pub enum PortRefusal {
     /// one, in its words.
     #[error("{message}")]
     Starter { message: String },
+    /// The user has no conversation of that id.
+    #[error("the user has no such conversation")]
+    NoSuchConversation,
+    /// The conversation did not take the message, or could not do what was
+    /// asked of it, in the core's words.
+    #[error("{message}")]
+    Conversation { message: String },
 }
 
 /// Why a typed port operation did not answer.
@@ -1107,6 +1229,98 @@ impl PluginPort {
         match self.ask(PortMessage::Starter { message }).await? {
             PortAnswer::Starter { answer } => Ok(answer),
             answer => Err(unexpected("starter", &answer)),
+        }
+    }
+
+    /// Sends a message to an agent of a conversation
+    /// ([`PortMessage::Send`]), and answers the agent that took it.
+    pub async fn send_message(
+        &self,
+        conversation: ConversationId,
+        agent: Option<NodeId>,
+        id: TurnId,
+        text: String,
+        steer: bool,
+        labels: Labels,
+        assignment: Option<TurnId>,
+        facts: Map<String, Value>,
+    ) -> Result<NodeId, PortFailure> {
+        let message = PortMessage::Send { conversation, agent, id, text, steer, labels, assignment, facts };
+        match self.ask(message).await? {
+            PortAnswer::Sent { agent } => Ok(agent),
+            answer => Err(unexpected("send", &answer)),
+        }
+    }
+
+    /// Where a turn stands ([`PortMessage::Turn`]); none when its message
+    /// left the queue without running.
+    pub async fn turn(
+        &self,
+        conversation: ConversationId,
+        agent: Option<NodeId>,
+        turn: TurnId,
+    ) -> Result<Option<TurnStanding>, PortFailure> {
+        match self.ask(PortMessage::Turn { conversation, agent, turn }).await? {
+            PortAnswer::Turn { turn } => Ok(turn),
+            answer => Err(unexpected("turn", &answer)),
+        }
+    }
+
+    /// The agents of a conversation, the main agent first.
+    pub async fn agents(&self, conversation: ConversationId) -> Result<Vec<AgentFacts>, PortFailure> {
+        match self.ask(PortMessage::Agents { conversation }).await? {
+            PortAnswer::Agents { agents } => Ok(agents),
+            answer => Err(unexpected("agents", &answer)),
+        }
+    }
+
+    /// Runs a command where an agent works ([`PortMessage::RunCommand`]).
+    pub async fn run_command(
+        &self,
+        conversation: ConversationId,
+        agent: Option<NodeId>,
+        command: String,
+        timeout: std::time::Duration,
+        tail: u64,
+        labels: Labels,
+        assignment: Option<TurnId>,
+    ) -> Result<CommandRun, PortFailure> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1);
+        let message = PortMessage::RunCommand { conversation, agent, command, timeout_ms, tail, labels, assignment };
+        match self.ask(message).await? {
+            PortAnswer::Ran { run } => Ok(run),
+            answer => Err(unexpected("run_command", &answer)),
+        }
+    }
+
+    /// Writes files into a conversation's scratch directory where an agent
+    /// works, and answers each one's path.
+    pub async fn write_scratch(
+        &self,
+        conversation: ConversationId,
+        agent: Option<NodeId>,
+        files: Vec<ScratchFile>,
+    ) -> Result<Vec<String>, PortFailure> {
+        match self.ask(PortMessage::WriteScratch { conversation, agent, files }).await? {
+            PortAnswer::Paths { paths } => Ok(paths),
+            answer => Err(unexpected("write_scratch", &answer)),
+        }
+    }
+
+    /// A conversation's id as it spells it, its title and whether it is
+    /// archived; none when it is gone.
+    pub async fn conversation(&self, conversation: ConversationId) -> Result<Option<ConversationFacts>, PortFailure> {
+        match self.ask(PortMessage::Conversation { conversation }).await? {
+            PortAnswer::Conversation { conversation } => Ok(conversation),
+            answer => Err(unexpected("conversation", &answer)),
+        }
+    }
+
+    /// Whether the device where an agent works runs commands now.
+    pub async fn reach(&self, conversation: ConversationId, agent: Option<NodeId>) -> Result<Reach, PortFailure> {
+        match self.ask(PortMessage::Reach { conversation, agent }).await? {
+            PortAnswer::Reach { reach } => Ok(reach),
+            answer => Err(unexpected("reach", &answer)),
         }
     }
 

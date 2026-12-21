@@ -786,7 +786,7 @@ async fn an_edit_gives_its_version_the_comments_it_carries_and_keeps_them_withou
             id: turn("t1"),
             content: Vec::new(),
             comments: vec![first, second.clone()],
-            schedule: None,
+            sent_by: None,
             labels: Labels::new(),
             assignment_id: None,
         })

@@ -1,5 +1,5 @@
 import { inject, provide, type InjectionKey } from 'vue'
-import type { ScheduleMark } from '@jush-agent/protocol'
+import type { SentBy } from '@jush-agent/protocol'
 import { shortMoment } from '../schedules/words'
 
 /**
@@ -30,15 +30,23 @@ export function provideScheduleOpener(open: ScheduleOpener): void {
   provide(scheduleOpenerKey, open)
 }
 
+/** The plugin whose facts name the schedule's run that sent a message. */
+const SCHEDULES = 'schedules'
+
 /**
- * The origin a message's schedule mark says, leading to the Schedules menu
- * where the page gave a way to open it and the schedule is still there; null
- * for a message the user wrote. It reads the schedules as it is called, so a
+ * The origin the plugin that sent a message says, a schedule's run, leading
+ * to the Schedules menu where the page gave a way to open it and the schedule
+ * is still there; null for a message the user wrote, and for one of a plugin
+ * the transcript does not name. It reads the schedules as it is called, so a
  * render that calls it follows them.
  */
-export function useMessageOrigin(): (mark: ScheduleMark | null | undefined) => MessageOrigin | null {
+export function useMessageOrigin(): (sentBy: SentBy | null | undefined) => MessageOrigin | null {
   const open = inject(scheduleOpenerKey, null)
-  return (mark) => mark
-    ? { name: mark.name, when: shortMoment(mark.at), go: open?.(mark.scheduleId) }
-    : null
+  return (sentBy) => {
+    const { scheduleId, name, at } = sentBy?.plugin === SCHEDULES ? sentBy.facts : {}
+    if (typeof scheduleId !== 'string' || typeof name !== 'string' || typeof at !== 'string') {
+      return null
+    }
+    return { name, when: shortMoment(at), go: open?.(scheduleId) }
+  }
 }

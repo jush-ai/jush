@@ -15,6 +15,7 @@ import ConversationComposer from './ConversationComposer.vue'
 import { useContextCard } from './context-card'
 import ProjectInfo from '../targets/ProjectInfo.vue'
 import { executionFor, primaryDeviceOf } from '../targets/execution'
+import { useSchedules } from './schedules'
 import { useConversations } from './store'
 import { onDraftStorageClosing } from './drafts'
 import { useConversationNavigation } from './navigation'
@@ -117,7 +118,8 @@ provideHistoryReading((node) => {
   return current ? store.history.reading(current, node) : { before: false, after: false }
 })
 /** The schedules that wake the conversation, which the taskbar's Schedules button lists. */
-const schedules = computed(() => conversation.value?.schedules ?? [])
+const conversationSchedules = useSchedules()
+const schedules = computed(() => (conversation.value ? conversationSchedules.of(conversation.value.id) : []))
 /** The conversation's workflow-defined task board; `undefined` until metadata loads, `null` when absent. */
 const board = computed(() => {
   const shown = conversation.value?.metadata.shown.value

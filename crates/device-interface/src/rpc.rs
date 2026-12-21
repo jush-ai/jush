@@ -91,6 +91,17 @@ pub struct RpcInvocation {
         with = "unwrap_or_skip"
     )]
     pub pipes: Option<RelayedPipes>,
+    /// The plugin's message the calling agent works for: its own latest
+    /// one, until it is written to again, or else the main agent's; none
+    /// when neither works for one, and for a job no agent started. The core
+    /// fills it as it dispatches the call.
+    #[schemars(with = "jush_shared_types::SentBy")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    pub woken_by: Option<jush_shared_types::SentBy>,
 }
 
 /// The ids of a call's relayed pipes.

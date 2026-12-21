@@ -424,8 +424,6 @@ pub enum ErrorCode {
     /// A message saved for later has the id already, with other content or in
     /// another conversation.
     IdTaken,
-    /// The caller has no schedule of that id.
-    ScheduleNotFound,
     /// The server has no proxy of that id.
     ProxyNotFound,
     /// Another proxy has the name.

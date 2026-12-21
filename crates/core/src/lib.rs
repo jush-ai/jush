@@ -5,7 +5,7 @@
 //! A core holds:
 //!
 //! - the conversations as the agent sees them, their agent trees, idle
-//!   watches, schedules, forks and lanes;
+//!   watches, forks and lanes;
 //! - the devices: the runners connected to it, with their jobs, files,
 //!   transfers and pipes;
 //! - the plugin host and the product port its plugins ask;
@@ -115,13 +115,13 @@ pub mod media;
 pub(crate) mod media_jobs;
 pub mod media_listings;
 pub(crate) mod notify_commands;
+mod plugin_conversations;
 mod plugins;
 mod policy;
 pub mod pool;
 pub mod port_forwards;
 pub(crate) mod provider_commands;
 pub mod provider_settings;
-pub mod schedules;
 pub mod services;
 pub mod settings;
 pub mod start_passes;
@@ -249,8 +249,8 @@ pub struct Core {
     /// What the user's runners were told of their projects, and the store of
     /// what they reported of their worktrees.
     worktrees: worktrees::WorktreesHeld,
-    /// The user's schedules' scheduler, change watches and URL calls.
-    schedules: crate::schedules::Schedules,
+    /// The commands the user's plugins run where agents work.
+    plugin_commands: plugin_conversations::PluginCommands,
     /// Each conversation's timer for the retry time of its root's failed
     /// turn.
     retry_resumes: RetryResumes,
@@ -290,7 +290,7 @@ impl Core {
 
     /// Starts the core of `user` over `store`: the starter `starter_of`
     /// makes for it, and what the starter keeps in it. The core follows its
-    /// changes, schedules and jobs until it closes.
+    /// changes and jobs until it closes.
     pub fn start(
         user: UserId,
         store: CoreStore,
@@ -327,11 +327,6 @@ impl Core {
         core.tasks.spawn_local(async move {
             opened.plugins().opened(opened.closing.clone()).await;
         });
-        // And the user's schedules, which fire what a
-        // backend that was down missed.
-        core
-            .tasks
-            .spawn_local(core.clone().follow_schedules());
         // And the notices of wakes an earlier start did not
         // deliver.
         let waking = core.clone();
@@ -415,7 +410,7 @@ impl Core {
             project_files,
             forwards: port_forwards::ForwardsHeld::default(),
             worktrees: worktrees::WorktreesHeld::default(),
-            schedules: crate::schedules::Schedules::default(),
+            plugin_commands: plugin_conversations::PluginCommands::default(),
             retry_resumes: RetryResumes::default(),
             restart_resumes: RestartResumes::default(),
             idle_compactions: IdleCompactions::default(),
@@ -441,10 +436,6 @@ impl Core {
 
     pub(crate) fn subscription_cli(&self) -> &SubscriptionCli {
         &self.subscription_cli
-    }
-
-    pub(crate) fn schedules(&self) -> &crate::schedules::Schedules {
-        &self.schedules
     }
 
     pub(crate) fn retry_resumes(&self) -> &RetryResumes {

@@ -248,7 +248,7 @@ fn cut_resume_point_still_preserves_executing_tool_call_on_disk() {
                 text: "run command".into(),
             }],
             preamble: None,
-            schedule: None,
+            sent_by: None,
             assignment_id: None,
             labels: Labels::new(),
             comments: Vec::new(),

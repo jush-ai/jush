@@ -439,6 +439,7 @@ async fn run(
             stdin: stdin.as_ref().map(|pipe| pipe.id().to_owned()),
             stdout: stdout.id().to_owned(),
         }),
+        woken_by: None,
     };
     let port = Rc::new(RelayPort {
         link: link.clone(),

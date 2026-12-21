@@ -126,11 +126,11 @@ impl LinkPolicy for CorePolicy {
             let Ok(conversation) = ConversationId::try_from(conversation) else {
                 return Ok(());
             };
-            let active_watch = job.caller.as_ref().is_some_and(|caller| {
+            let plugin_command = job.caller.as_ref().is_some_and(|caller| {
                 caller.turn.is_none()
-                    && core.watch_active_on(&conversation, &self.device, &caller.node, &caller.tool_use_id)
+                    && core.plugin_command_on(&conversation, &self.device, &caller.node, &caller.tool_use_id)
             });
-            if !active_watch
+            if !plugin_command
                 && let Ok(devices) = core.device_core().conversation_devices(&conversation).await
                 && !devices.iter().any(|each| each.device == self.device)
             {
@@ -140,24 +140,31 @@ impl LinkPolicy for CorePolicy {
         })
     }
 
-    /// Runs the call in its node's commands, once the command set checked it.
+    /// Runs the call in its node's commands, once the command set checked it,
+    /// with the plugin's message the calling agent works for.
     fn dispatch(
         &self,
         job: Rc<JobOrigin>,
-        invocation: RpcInvocation,
+        mut invocation: RpcInvocation,
         port: RpcPort,
     ) -> LocalBoxFuture<'static, Result<u8, RpcError>> {
         let core = self.core();
         Box::pin(async move {
             let core = core.map_err(RpcError::Failed)?;
             let commands = core.commands().commands_of(&job).map_err(RpcError::Failed)?;
+            let conversation = ConversationId::try_from(job.context.conversation.clone()).ok();
             if needs_live_tree(&invocation.path)
-                && let Ok(conversation) = ConversationId::try_from(job.context.conversation.clone())
+                && let Some(conversation) = &conversation
             {
                 core
-                    .ensure_tree_for_call(&conversation, &port)
+                    .ensure_tree_for_call(conversation, &port)
                     .await
                     .map_err(RpcError::Failed)?;
+            }
+            if let Some(conversation) = &conversation {
+                let root = root_of(conversation);
+                let node = invocation.caller.as_ref().map_or(&root, |caller| &caller.node);
+                invocation.woken_by = core.woken_by(conversation, node);
             }
             commands.dispatch(invocation, port).await
         })

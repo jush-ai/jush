@@ -238,8 +238,7 @@ impl Core {
                     self.mark(Part::Projects);
                 }
                 if restored.is_ok() {
-                    // Its schedules wake it again, counting from now.
-                    self.conversation_unarchived_schedules(&record.id);
+                    self.tell_archived(&record.id, false);
                 }
                 restored.map(|()| None)
             }
@@ -422,16 +421,22 @@ impl Core {
     }
 
     /// What follows the archive of the conversation `id`: its title and
-    /// suggested replies requests and its idle watch end.
+    /// suggested replies requests and its idle watch end, and the plugins
+    /// are told.
     fn archived(&self, id: &ConversationId) {
         self.titles().abort(id);
         self.suggested_replies().stop(id);
         self.stop_idle(id);
-        // Its schedules wake nothing now; what they had under way drops.
+        self.tell_archived(id, true);
+    }
+
+    /// Tells the plugins that follow it that the conversation `id` was
+    /// archived, or restored for `archived` false, in the background.
+    fn tell_archived(&self, id: &ConversationId, archived: bool) {
         let core = self.this();
         let id = id.clone();
         self.tasks().spawn_local(async move {
-            core.conversation_archived_schedules(&id).await;
+            core.plugins().conversation_archived(&id, archived).await;
         });
     }
 

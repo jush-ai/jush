@@ -1,4 +1,4 @@
-import type { ScheduleMark, MessageComment, QueuedMessage, UserContentBlock } from '@jush-agent/protocol'
+import type { MessageComment, QueuedMessage, SentBy, UserContentBlock } from '@jush-agent/protocol'
 
 export interface QueueDividerBlock {
   type: 'queue_divider'
@@ -13,8 +13,8 @@ export interface QueuedRenderBlock {
   content: UserContentBlock[]
   /** The comments it carries; absent with none. */
   comments?: MessageComment[]
-  /** The schedule's run that queued it; none for the user's own. */
-  schedule?: ScheduleMark
+  /** The plugin that queued it, such as a schedule's; none for the user's own. */
+  sentBy?: SentBy
 }
 
 /**
@@ -28,6 +28,6 @@ export function queuedMessagesToRenderBlocks(queue: readonly QueuedMessage[]): Q
     queueId: item.id,
     content: item.content,
     comments: item.comments,
-    schedule: item.schedule,
+    sentBy: item.sentBy,
   }))
 }

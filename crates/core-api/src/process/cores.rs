@@ -41,7 +41,6 @@ use jush_core_store::seal::{CoreSecret, VaultKey};
 use jush_core_store::store::{CORE_DATABASE, CoreStore};
 use jush_core_store::tokens::TokenHash;
 use jush_shared_artifacts::{Mode, Permissions, Publication};
-use jush_shared_types::ScheduleId;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ProxyId, UserId};
 use jush_web_api_protocol::settings::{InstanceMode, SubscriptionMachines};
@@ -52,7 +51,6 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use super::addresses::Addresses;
 use super::program::ProgramStarter;
 use crate::error::ApiError;
-use crate::schedules::ScheduleOwners;
 use crate::plugin_lanes::PluginLanes;
 use crate::starter_lane::StarterLane;
 
@@ -330,7 +328,7 @@ impl OpenCores {
         );
         services.vault.hold_core(id).await?;
         services.returning.take(std::slice::from_ref(&store)).await?;
-        take_up(&[(id.clone(), store)], shards).await?;
+        take_up(&[(id.clone(), store)], shards, services).await?;
         if let Some(Slot::Held { phase, .. }) = self.slots().get_mut(id) {
             *phase = Phase::Serving;
         }
@@ -540,23 +538,6 @@ impl VaultStores for OpenCores {
 
     fn proxy_key(&self) -> Option<&VaultKey> {
         None
-    }
-}
-
-/// A schedule's URL reaches the serving core that holds the schedule.
-impl ScheduleOwners for OpenCores {
-    fn owner<'a>(&'a self, id: &'a ScheduleId) -> BoxFuture<'a, Result<Option<UserId>, StorageError>> {
-        Box::pin(async move {
-            for core in self.all_serving() {
-                let Some(store) = self.store(&core) else {
-                    continue;
-                };
-                if store.schedule(id.clone()).await?.is_some() {
-                    return Ok(Some(core));
-                }
-            }
-            Ok(None)
-        })
     }
 }
 

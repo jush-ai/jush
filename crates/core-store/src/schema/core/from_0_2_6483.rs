@@ -8,6 +8,8 @@
 //! - A program's core keeps no credentials or credential requests, which
 //!   are a plugin of Jush's server now: they go. A plugin's call that waits
 //!   for the user is kept instead, and none waits as the core opens.
+//! - Nor does it keep schedules, their runs or their waiting calls, which
+//!   are a plugin of Jush's server now too: they go.
 
 use super::Migration;
 
@@ -22,6 +24,10 @@ ALTER TABLE providers ADD COLUMN cli_system_prompt INTEGER NOT NULL DEFAULT 0
 
 DROP TABLE credential_requests;
 DROP TABLE user_credentials;
+
+DROP TABLE schedule_calls;
+DROP TABLE schedule_runs;
+DROP TABLE schedules;
 
 CREATE TABLE waits_for_user (
   plugin          TEXT NOT NULL,

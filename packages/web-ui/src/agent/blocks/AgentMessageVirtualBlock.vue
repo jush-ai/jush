@@ -192,7 +192,7 @@ function shownComments(comments: readonly MessageComment[] | undefined): ShownCo
       v-bind="attrs"
       :content="block.content"
       :comments="shownComments(block.comments)"
-      :origin="originOf(block.schedule)"
+      :origin="originOf(block.sentBy)"
       :brief="block.comments?.length ? null : childBrief(transcript?.node ?? null, block.content)"
       :editable="editable"
       :versions="versions"
@@ -211,7 +211,7 @@ function shownComments(comments: readonly MessageComment[] | undefined): ShownCo
       v-bind="attrs"
       :content="block.message.content"
       :comments="shownComments(block.message.comments)"
-      :origin="originOf(block.message.schedule)"
+      :origin="originOf(block.message.sentBy)"
       :editable="false"
     />
     <UserBlock
@@ -239,7 +239,7 @@ function shownComments(comments: readonly MessageComment[] | undefined): ShownCo
       v-bind="attrs"
       :content="block.content"
       :comments="shownComments(block.comments)"
-      :origin="originOf(block.schedule)"
+      :origin="originOf(block.sentBy)"
       :pending="waitingAs(block)"
       :waiting-id="block.queueId"
       @recall="emit('recallQueued', block.queueId)"

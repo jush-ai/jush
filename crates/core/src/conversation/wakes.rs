@@ -36,7 +36,7 @@
 
 use std::collections::HashMap;
 
-use jush_agent_session::{AgentSession, EndedTurn, TurnOutcome};
+use jush_agent_session::AgentSession;
 use jush_core_store::tree;
 use jush_core_store::wakes::PendingWake;
 use jush_core_device_access::root_of;
@@ -46,8 +46,19 @@ use jush_shared_types::{
 };
 use jush_web_api_protocol::ids::ConversationId;
 
-use crate::schedules::message::{Finished, turn_end};
+use jush_plugin_interface::{EndedTurn, TurnError, conversation_name, turn_end_words};
+use jush_web_api_protocol::conversations::TurnOutcome;
+
 use crate::Core;
+
+/// Another conversation's turn that ended: the conversation, its title then,
+/// and the turn.
+#[derive(Debug, Clone)]
+struct Finished {
+    conversation: ConversationId,
+    title: Option<String>,
+    end: EndedTurn,
+}
 
 /// What a wake's notice tells.
 enum Told {
@@ -60,14 +71,14 @@ enum Told {
 }
 
 impl Core {
-    /// `conversation` rests after work, its last turn ended as `end`, a
-    /// failed one with `error`: each wake whose message came before settles,
-    /// and each notice not delivered yet is tried again.
-    pub(crate) fn settle_wakes_at_rest(&self, conversation: &ConversationId, end: EndedTurn, error: Option<String>) {
+    /// `conversation` rests after work, its last turn ended as `end`: each
+    /// wake whose message came before settles, and each notice not delivered
+    /// yet is tried again.
+    pub(crate) fn settle_wakes_at_rest(&self, conversation: &ConversationId, end: EndedTurn) {
         let core = self.this();
         let conversation = conversation.clone();
         self.tasks().spawn_local(async move {
-            core.settle_wakes(&conversation, &end, error).await;
+            core.settle_wakes(&conversation, &end).await;
             core.deliver_undelivered_wakes().await;
         });
     }
@@ -87,11 +98,10 @@ impl Core {
             return;
         }
         let session = tree.root().session();
-        let Some(end) = session.ended_turn_result() else {
+        let Some(end) = last_ended_turn(&session) else {
             return;
         };
-        let error = failure(&session, &end);
-        self.settle_wakes(&wake.recipient, &end, error).await;
+        self.settle_wakes(&wake.recipient, &end).await;
     }
 
     /// Delivers each notice of the user's wakes that is not delivered yet.
@@ -112,7 +122,7 @@ impl Core {
 
     /// Settles each open wake of `conversation` whose message comes before
     /// `end`, the end of its last turn.
-    async fn settle_wakes(&self, conversation: &ConversationId, end: &EndedTurn, error: Option<String>) {
+    async fn settle_wakes(&self, conversation: &ConversationId, end: &EndedTurn) {
         let control = &self.store();
         let wakes = match control.pending_wakes(conversation.clone()).await {
             Ok(wakes) => wakes,
@@ -133,7 +143,7 @@ impl Core {
         let session = tree.root().session();
         let round = tree.root().record().round;
         let title = control.conversation(conversation.clone()).await.ok().flatten().and_then(|record| record.title);
-        let finished = Finished { conversation: conversation.clone(), title, end: end.clone(), error };
+        let finished = Finished { conversation: conversation.clone(), title, end: end.clone() };
         let now = control.now();
         for wake in open {
             let told = match &wake.recipient_node {
@@ -178,9 +188,8 @@ impl Core {
         // The work ended when the tree rests after the message.
         let resting = tree.as_ref().filter(|tree| !tree.is_running()).map(|tree| tree.root().session());
         let rest = resting.as_ref().and_then(|session| {
-            let end = session.ended_turn_result()?;
-            let error = failure(session, &end);
-            Some((session, Finished { conversation: conversation.clone(), title: title.clone(), end, error }))
+            let end = last_ended_turn(session)?;
+            Some((session, Finished { conversation: conversation.clone(), title: title.clone(), end }))
         });
         let now = control.now();
         let mut named = Named::of(&wakes);
@@ -296,12 +305,19 @@ async fn told_at_rest(
     Ok(ended.then(|| Told::Ended(finished.clone())))
 }
 
-/// The error of `end`, the session's last turn, when it failed.
-fn failure(session: &AgentSession, end: &EndedTurn) -> Option<String> {
-    match end.outcome {
-        TurnOutcome::Failed => session.failed_turn().map(|failure| failure.message),
-        _ => None,
-    }
+/// `session`'s last ended turn, a failed one with its error's message, as a
+/// wake's notice and a plugin read it.
+pub(crate) fn last_ended_turn(session: &AgentSession) -> Option<EndedTurn> {
+    let end = session.ended_turn_result()?;
+    let (outcome, error) = match end.outcome {
+        jush_agent_session::TurnOutcome::Answered => (TurnOutcome::Finished, None),
+        jush_agent_session::TurnOutcome::Failed => (
+            TurnOutcome::Failed,
+            session.failed_turn().map(|failure| TurnError { message: failure.message, code: failure.code }),
+        ),
+        jush_agent_session::TurnOutcome::Stopped => (TurnOutcome::Stopped, None),
+    };
+    Some(EndedTurn { id: end.id, at: end.at, outcome, answer: end.answer, error })
 }
 
 /// The notice that wakes `wake`'s sender with `told`, from the root of the
@@ -309,7 +325,7 @@ fn failure(session: &AgentSession, end: &EndedTurn) -> Option<String> {
 /// no end is dated `now`.
 fn notice(wake: &PendingWake, title: Option<&str>, round: u64, told: &Told, now: Timestamp) -> AgentMessage {
     let root = root_of(&wake.recipient);
-    let name = Finished::name_of(&wake.recipient, title);
+    let name = conversation_name(&wake.recipient, title);
     let (end, at, outcome, content) = match told {
         Told::Ended(finished) => (
             finished.end.id.clone(),
@@ -317,7 +333,7 @@ fn notice(wake: &PendingWake, title: Option<&str>, round: u64, told: &Told, now:
             completion(&finished.end),
             format!(
                 "The work a message from this agent started in {name} ended; its last turn {}",
-                turn_end(finished)
+                turn_end_words(&finished.conversation, &finished.end)
             ),
         ),
         Told::Removed => (
@@ -387,7 +403,7 @@ fn attribution(notice: &AgentMessage) -> Attribution {
 /// How a turn's end reads as a completion.
 fn completion(end: &EndedTurn) -> CompletionOutcome {
     match end.outcome {
-        TurnOutcome::Answered => CompletionOutcome::Completed,
+        TurnOutcome::Finished => CompletionOutcome::Completed,
         TurnOutcome::Failed => CompletionOutcome::Failed,
         TurnOutcome::Stopped => CompletionOutcome::Aborted,
     }

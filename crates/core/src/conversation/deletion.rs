@@ -85,8 +85,6 @@ impl Core {
         {
             stopped = Some(tree.interrupt("the conversation is being deleted").await);
         }
-        // Its schedules go with its records; the core forgets them after.
-        let schedules = self.conversation_schedule_ids(&record.id).await;
         // Step 1: from this commit on, no request finds the conversation. A
         // fork of it under way finishes first, its plugins told
         // (`fork.rs`).
@@ -105,9 +103,6 @@ impl Core {
                 }
             });
         }
-        // What the core holds of its schedules stops.
-        self.conversation_deleted_schedules(&schedules);
-        self.tell_schedules_deleted(&schedules).await;
         self.agent().close_tree(&root).await;
         drop(stopped);
         self.titles().abort(&id);

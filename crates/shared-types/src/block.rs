@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::rust::unwrap_or_skip;
 
 use crate::{
-    AgentMessage, Labels, NO_LABELS, ScheduleId, ScheduleRunId, BlockId, CommandId, MAX_SAFE_INTEGER, MessageComment, ModelSelection, comments_content, Nullable, ProviderErrorDiagnostics,
+    AgentMessage, Labels, NO_LABELS, BlockId, CommandId, MAX_SAFE_INTEGER, MessageComment, ModelSelection, comments_content, Nullable, ProviderErrorDiagnostics,
     QuotaWindowName, Timestamp, TokenUsage, ToolResultContentBlock, ToolView, TurnId, UserContentBlock,
 };
 
@@ -474,28 +474,27 @@ pub struct UserBlock {
     #[schemars(with = "Nullable<String>")]
     #[garde(skip)]
     pub preamble: Option<String>,
-    /// The schedule's run that sent the message, which the transcript
-    /// names above it as a receipt names the agent that sent one; absent
-    /// for a message the user wrote.
+    /// The plugin that sent the message, which the transcript names above
+    /// it as a receipt names the agent that sent one; absent for a message
+    /// the user or a program wrote.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "unwrap_or_skip"
     )]
-    #[schemars(with = "ScheduleMark")]
+    #[schemars(with = "SentBy")]
     #[garde(dive)]
-    pub schedule: Option<ScheduleMark>,
+    pub sent_by: Option<SentBy>,
     /// The labels its program gave it, which its work carries
     /// (`crate::Labels`); omitted when there are none.
     #[serde(default, skip_serializing_if = "Labels::is_empty")]
     #[garde(custom(crate::check_labels))]
     pub labels: Labels,
     /// The assignment the message is part of, by the id of the message that
-    /// opened it: its own for one the program, the user or a schedule sent,
-    /// or the one the program named of earlier work it continues; the turn's
-    /// that made it for a run of a schedule an agent made, and its parent's
-    /// for a subagent's. Absent when it names none, as the work it continues
-    /// named none, and in a block written before assignments were kept.
+    /// opened it: its own for one that opens one, or the one its sender named
+    /// of earlier work it continues, and its parent's for a subagent's. Absent
+    /// when it names none, as the work it continues named none, and in a
+    /// block written before assignments were kept.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -529,22 +528,19 @@ impl UserBlock {
     }
 }
 
-/// The schedule's run a message came from: which schedule, as it was named
-/// when it fired, and when.
+/// The plugin a message came from, and what the plugin says of it, which a
+/// page draws above the message: a schedule's name and when it fired, for
+/// one. The model reads none of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ScheduleMark {
+pub struct SentBy {
+    /// The plugin's id.
+    #[garde(length(min = 1))]
+    pub plugin: String,
+    /// What the plugin says of the message, for the page that knows the
+    /// plugin to read.
     #[garde(skip)]
-    pub schedule_id: ScheduleId,
-    #[garde(skip)]
-    pub run_id: ScheduleRunId,
-    /// The schedule's name when the run started; the schedule may be
-    /// renamed or deleted since.
-    #[garde(length(chars, min = 1))]
-    pub name: String,
-    /// When its trigger fired.
-    #[garde(skip)]
-    pub at: Timestamp,
+    pub facts: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What one context source told the node before a request, which the model

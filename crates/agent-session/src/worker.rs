@@ -202,7 +202,7 @@ async fn execute(
     match kind {
         // The input is written before a recorded switch lands, so a switch
         // that fails or is stopped ends a turn that holds it.
-        ActionKind::Send { content, comments, schedule, labels, assignment_id } => {
+        ActionKind::Send { content, comments, sent_by, labels, assignment_id } => {
             let preamble = cancel.guard(s.runtime.preamble()).await?;
             s.update(|core| {
                 let turn = core.turn();
@@ -211,7 +211,7 @@ async fn execute(
                     content.clone(),
                     comments.clone(),
                     preamble,
-                    schedule.clone(),
+                    sent_by.clone(),
                     labels.clone(),
                     assignment_id.clone(),
                 );

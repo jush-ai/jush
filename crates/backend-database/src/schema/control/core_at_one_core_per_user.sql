@@ -230,57 +230,6 @@ CREATE TABLE plugin_oauth_clients (
   PRIMARY KEY (plugin, issuer)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE schedules (
-  id               TEXT PRIMARY KEY,
-  conversation_id  TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  name             TEXT NOT NULL,
-  trigger          TEXT NOT NULL,
-  time_zone        TEXT NOT NULL,
-  max_runs_per_day INTEGER CHECK (max_runs_per_day > 0),
-  if_busy          TEXT NOT NULL CHECK (if_busy IN ('queue', 'steer')),
-  prompt           TEXT NOT NULL,
-  paused           INTEGER NOT NULL CHECK (paused IN (0, 1)),
-  since            INTEGER NOT NULL,
-  secret           BLOB,
-  watch_stdout     BLOB,
-  watch_digest     BLOB,
-  watch_exit       INTEGER,
-  watch_checked_at INTEGER,
-  created_at       INTEGER NOT NULL,
-  updated_at       INTEGER NOT NULL,
-  created_node     TEXT,
-  created_turn     TEXT,
-  edited_node      TEXT,
-  edited_turn      TEXT,
-  -- The labels, a JSON object of the program's keys and values, and the
-  -- assignment of the work of the agent's turn that made it, which its
-  -- runs' messages continue; null for a program's, for none, and for one
-  -- made before schedules kept them.
-  created_labels        TEXT,
-  created_assignment_id TEXT,
-  agent_id         TEXT,
-  -- When it ends: nothing fires it after, and its end wakes its
-  -- conversation once; null for never.
-  ends_at               INTEGER
-) STRICT;
-
-CREATE INDEX schedules_by_conversation ON schedules (conversation_id, created_at);
-
-CREATE TABLE schedule_runs (
-  id          TEXT PRIMARY KEY,
-  schedule_id TEXT NOT NULL REFERENCES schedules (id) ON DELETE CASCADE,
-  cause       TEXT NOT NULL CHECK (cause IN ('time', 'change', 'url', 'done', 'now', 'end')),
-  at          INTEGER NOT NULL,
-  state       TEXT NOT NULL CHECK (state IN ('running', 'done', 'notified', 'skipped', 'failed')),
-  note        TEXT,
-  line        TEXT,
-  turn_id     TEXT,
-  notified    INTEGER NOT NULL CHECK (notified IN (0, 1)),
-  task_id     TEXT,
-  agent_id    TEXT
-) STRICT;
-
-CREATE INDEX schedule_runs_by_schedule ON schedule_runs (schedule_id, at);
 -- The wakes a message to another conversation asked for (`jush conversation
 -- send --wake-when-done`), each kept until its sender is woken: the
 -- recipient and the message's block there, the sending conversation and
@@ -303,23 +252,6 @@ CREATE TABLE pending_wakes (
   PRIMARY KEY (recipient_id, message_id)
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
-
-CREATE TABLE schedule_calls (
-  id          INTEGER PRIMARY KEY,
-  schedule_id TEXT NOT NULL REFERENCES schedules (id) ON DELETE CASCADE,
-  at          INTEGER NOT NULL,
-  delivery_id TEXT,
-  state       TEXT NOT NULL CHECK (state IN ('pending', 'taken', 'held')),
-  method      TEXT,
-  headers     TEXT,
-  body        BLOB,
-  CHECK ((state = 'pending') = (method IS NOT NULL AND headers IS NOT NULL AND body IS NOT NULL))
-) STRICT;
-
-CREATE INDEX schedule_calls_by_state ON schedule_calls (schedule_id, state, id);
-
-CREATE INDEX schedule_calls_by_delivery ON schedule_calls (schedule_id, delivery_id)
-  WHERE delivery_id IS NOT NULL;
 
 CREATE TABLE conversations (
   id                  TEXT PRIMARY KEY COLLATE NOCASE,

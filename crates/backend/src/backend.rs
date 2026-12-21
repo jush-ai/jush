@@ -540,7 +540,7 @@ impl Backend {
         // backend serves.
         let cores = services.stores.all(&services.control).await;
         let taken = match cores {
-            Ok(cores) => take_up(&cores, &shards.shards()).await,
+            Ok(cores) => take_up(&cores, &shards.shards(), &services).await,
             Err(error) => Err(error),
         };
         if let Err(error) = taken {
@@ -564,7 +564,6 @@ impl Backend {
                 sources: Arc::default(),
                 uploads: Arc::default(),
                 pages: config.pages,
-                schedule_owners: services.clone(),
                 claims: services.claims.clone(),
             },
             services: services.clone(),

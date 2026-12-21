@@ -21,17 +21,17 @@ use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::plugin_files::ReadFilesError;
 use jush_core_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
 use jush_core_device_access::device_commands::reachable;
-use jush_plugin_host::{Lost, MediaCall, ProductPort, ReadOn, VideoJob};
+use jush_plugin_host::{CommandToRun, Lost, MediaCall, ProductPort, ReadOn, VideoJob};
 use jush_core_store::seal::{Row, VaultKey};
 use jush_runner_client::ResidentCallError;
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceErrorKind, JobCaller, PortError};
 use jush_plugin_interface::{
-    AskedVideo, AudioAsk, AudioVoices, CallKind, ImageAsk, MadeAudio, MediaListing, MadeImage, PluginId,
-    PortFailure, PortRefusal, VideoAsk,
+    AgentFacts, AskedVideo, AudioAsk, AudioVoices, CallKind, CommandRun, ConversationFacts, ImageAsk, MadeAudio,
+    MediaListing, MadeImage, PluginId, PortFailure, PortRefusal, Reach, ScratchFile, TurnStanding, VideoAsk,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{B64Bytes, BlobRef, MediaKind, Timestamp};
+use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, QueuedMessage, Timestamp, TurnId};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use futures_util::future::LocalBoxFuture;
@@ -348,6 +348,65 @@ impl ProductPort for CorePort {
                 .map_err(|message| PortFailure::Refused(PortRefusal::Starter { message }))
         })
     }
+
+    fn send_message<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        steer: bool,
+        message: QueuedMessage,
+    ) -> LocalBoxFuture<'a, Result<NodeId, PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_send(conversation, agent, steer, message).await })
+    }
+
+    fn turn<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        turn: TurnId,
+    ) -> LocalBoxFuture<'a, Result<Option<TurnStanding>, PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_turn(conversation, agent, &turn).await })
+    }
+
+    fn agents<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, Result<Vec<AgentFacts>, PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_agents(conversation).await })
+    }
+
+    fn run_command<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        command: CommandToRun,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<CommandRun, PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_command(conversation, agent, command, cancel).await })
+    }
+
+    fn write_scratch<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        files: Vec<ScratchFile>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Vec<String>, PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_scratch(conversation, agent, files, cancel).await })
+    }
+
+    fn conversation_facts<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<Option<ConversationFacts>, PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_conversation(conversation).await })
+    }
+
+    fn reach<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Reach, PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_reach(conversation, agent, cancel).await })
+    }
 }
 
 /// The client of a shard thread's plugins' outbound requests
@@ -366,7 +425,7 @@ fn failed(error: impl ToString) -> PortFailure {
 }
 
 /// The conversation's device access refused, as its routes would answer.
-fn access_refusal(error: DeviceAccessError) -> PortFailure {
+pub(crate) fn access_refusal(error: DeviceAccessError) -> PortFailure {
     let (code, status) = error.code();
     PortFailure::Refused(PortRefusal::Device {
         code,

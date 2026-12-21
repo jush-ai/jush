@@ -2,9 +2,6 @@
 //! that reach its cores, and the routes it hands each call on to.
 //!
 //! ```text
-//! another system --> program's server --> POST /schedules/calls?id=
-//!   calls a schedule's   (its route,        the call as message/http:
-//!   URL                   its answer)       taken, or refused and why
 //! a vendor sends the --> program's server --> POST /sign-ins
 //!   browser back                            {core, plugin, query}:
 //!                                           signed in, or refused and why
@@ -12,51 +9,29 @@
 //!
 //! The program declares the addresses as URI templates (RFC 6570, its
 //! first level: `{name}` stands for a value), which a core fills each time
-//! it writes one: an agent's `jush schedule create --url` prints a
-//! schedule's, and a plugin's sign-in sends its return's to the vendor.
-//! The core writes them, not the program, which may be away from a process
-//! on its own as an agent works.
-//!
-//! The program's route decides what it takes, its methods among them, and
-//! its answer. A call that ends with no answer of the core's, as one whose
-//! body stopped coming, fails as its request does.
+//! it writes one: a plugin's sign-in sends its return's to the vendor. The
+//! core writes them, not the program, which may be away from a process on
+//! its own as an agent works.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::extract::State;
+use axum::http::StatusCode;
 use jush_core::cores::CoreUnavailable;
-use jush_core::schedules::{HookAnswer, HookCall};
 use jush_plugin_host::{Callback, CallbackError};
-use jush_shared_types::ScheduleId;
-use jush_web_api_protocol::cores::{
-    CompleteSignIn, ProgramAddresses, ScheduleCallAnswer, ScheduleCallRefusal, SignInAnswer, SignInRefusal,
-};
-use jush_web_api_protocol::error::ErrorCode;
+use jush_web_api_protocol::cores::{CompleteSignIn, ProgramAddresses, SignInAnswer, SignInRefusal};
 use jush_web_api_protocol::ids::UserId;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
 
 use super::{Authorized, Process};
-use crate::body::{JSON_BODY_LIMIT, JsonBody, read_within};
+use crate::body::JsonBody;
 use crate::error::ApiError;
-use crate::query::QueryParams;
-use crate::schedules::{self, Admission};
 
 /// What a template's value keeps as it is: RFC 3986's unreserved
 /// characters.
 const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
-
-/// The most a call's head, its request line and headers, takes: room for
-/// what the servers in front of a program take, 16 KiB in Node's and Bun's
-/// and 32 KiB in nginx's. Its body takes what the server's `/hooks/{id}`
-/// takes.
-pub(super) const HEAD_LIMIT: usize = 64 * 1024;
-
-/// The most a call takes, its head and its body.
-pub(super) const CALL_LIMIT: usize = HEAD_LIMIT + JSON_BODY_LIMIT;
 
 /// A URI template of RFC 6570's first level.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +112,6 @@ pub(super) struct Addresses(RwLock<Declared>);
 
 #[derive(Default)]
 struct Declared {
-    schedule: Option<Template>,
     sign_in_return: Option<Template>,
 }
 
@@ -150,7 +124,6 @@ impl Declared {
                 .map_err(|refusal| format!("{field}: {refusal}"))
         };
         Ok(Self {
-            schedule: read("schedule", &addresses.schedule, &["id"], &["id"])?,
             sign_in_return: read("signInReturn", &addresses.sign_in_return, &["core", "plugin"], &[])?,
         })
     }
@@ -160,11 +133,6 @@ impl Addresses {
     fn read(&self) -> RwLockReadGuard<'_, Declared> {
         // No section panics while it holds the lock.
         self.0.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The URL of the schedule `id`.
-    pub(super) fn schedule_url(&self, id: &ScheduleId) -> Option<Url> {
-        self.read().schedule.as_ref()?.fill(&[("id", id.as_str())])
     }
 
     /// Where the vendor of the plugin `plugin` sends the browser back to
@@ -188,95 +156,6 @@ pub(super) async fn declare(
     let declared = Declared::read(&addresses).map_err(ApiError::invalid_body)?;
     *process.addresses.0.write().unwrap_or_else(PoisonError::into_inner) = declared;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /schedules/calls?id=`: a call of the URL of the schedule `id`,
-/// which the program received at its own address and hands on whole, as an
-/// HTTP message (`message/http`, RFC 9112 § 10.1) whose bytes are the
-/// call's: a signature over its body verifies. The id is in the query,
-/// where no `.` or `..` is a path's step.
-pub(super) async fn schedule_call(
-    State(process): State<Arc<Process>>,
-    _: Authorized,
-    QueryParams(CallQuery { id }): QueryParams<CallQuery>,
-    request: Request,
-) -> Result<Json<ScheduleCallAnswer>, ApiError> {
-    let refused = |reason| Ok(Json(ScheduleCallAnswer::Refused { reason }));
-    let api = &process.api;
-    // The program's server limits the calls of unknown addresses.
-    let (id, owner) = match schedules::admit(api, id, |_| true).await? {
-        Admission::Known { id, owner } => (id, owner),
-        Admission::Unknown => return refused(ScheduleCallRefusal::Unknown),
-        Admission::TooMany => return refused(ScheduleCallRefusal::TooMany),
-    };
-    let message = match read_within(request, &(), CALL_LIMIT, too_large).await {
-        Ok(message) => message,
-        Err(error) if error.code() == ErrorCode::TooLarge => return refused(ScheduleCallRefusal::TooLarge),
-        Err(error) => return Err(error),
-    };
-    let call = match call_of(message)? {
-        Ok(call) => call,
-        Err(reason) => return refused(reason),
-    };
-    let reason = match schedules::take(api, &owner, id, call).await {
-        Ok(HookAnswer::Taken) => return Ok(Json(ScheduleCallAnswer::Taken)),
-        Ok(HookAnswer::Unknown) => ScheduleCallRefusal::Unknown,
-        Ok(HookAnswer::Secret) => ScheduleCallRefusal::Secret,
-        // A core that closed as the call came is open no longer.
-        Err(error) if error.code() == ErrorCode::BackendClosing => ScheduleCallRefusal::Unknown,
-        Err(error) => return Err(error),
-    };
-    refused(reason)
-}
-
-#[derive(serde::Deserialize)]
-pub(super) struct CallQuery {
-    id: String,
-}
-
-fn too_large() -> ApiError {
-    ApiError::new(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        ErrorCode::TooLarge,
-        format!("The call is over its {CALL_LIMIT}-byte limit"),
-    )
-}
-
-/// The call `message` carries, or why it is refused: a head or a body
-/// over its limit. A message that is no HTTP request is the program's
-/// mistake, 400.
-fn call_of(message: Bytes) -> Result<Result<HookCall, ScheduleCallRefusal>, ApiError> {
-    let no_message = || ApiError::invalid_body("The call is no HTTP request");
-    let searched = &message[..message.len().min(HEAD_LIMIT)];
-    let Some(end) = searched.windows(4).position(|four| four == b"\r\n\r\n").map(|at| at + 4) else {
-        return if message.len() >= HEAD_LIMIT {
-            Ok(Err(ScheduleCallRefusal::TooLarge))
-        } else {
-            Err(no_message())
-        };
-    };
-    if message.len() - end > JSON_BODY_LIMIT {
-        return Ok(Err(ScheduleCallRefusal::TooLarge));
-    }
-    let head = &message[..end];
-    let lines = head.windows(2).filter(|two| *two == b"\r\n").count();
-    let mut headers = vec![httparse::EMPTY_HEADER; lines];
-    let mut request = httparse::Request::new(&mut headers);
-    if !matches!(request.parse(head), Ok(httparse::Status::Complete(_))) {
-        return Err(no_message());
-    }
-    let method = request.method.unwrap_or_default().to_owned();
-    // A value that is no visible ASCII is left out, as the server's
-    // `/hooks/{id}` leaves it out.
-    let headers = request
-        .headers
-        .iter()
-        .filter_map(|header| {
-            let value = HeaderValue::from_bytes(header.value).ok()?;
-            Some((header.name.to_ascii_lowercase(), value.to_str().ok()?.to_owned()))
-        })
-        .collect();
-    Ok(Ok(HookCall { method, headers, body: message.slice(end..) }))
 }
 
 /// `POST /sign-ins`: the return of a plugin's sign-in, which the program

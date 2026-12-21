@@ -88,21 +88,6 @@ impl Core {
         let (status, facts) = self.standing(&record.id).await;
         let resolved = self.device_core().resolve_target(&record).await?;
         let archived = record.archived();
-        // Most conversations have none, which their record says without a
-        // read of their schedules.
-        let schedules = match record.scheduled {
-            true => self.conversation_schedules(&record.id).await.unwrap_or_else(|error| {
-                tracing::error!(
-                    event = "conversation_summary.read_failed",
-                    conversation = %record.id,
-                    what = "schedules",
-                    error = &error as &dyn std::error::Error,
-                    "a conversation's schedules could not be read for its entry"
-                );
-                Vec::new()
-            }),
-            false => Vec::new(),
-        };
         Ok(ConversationSummary {
             unread: record.unread_end().map(|end| if end.failed { UnreadEnd::Failed } else { UnreadEnd::Answered }),
             status,
@@ -120,7 +105,6 @@ impl Core {
             revision: facts.revision,
             waits_for_user: record.waits_for_user,
             unread_waits_for_user: record.unread_waits_for_user,
-            schedules,
             work,
         })
     }

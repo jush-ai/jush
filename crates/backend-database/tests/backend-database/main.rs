@@ -75,6 +75,14 @@ fn the_split_gives_each_user_a_core_and_moves_their_files_there() {
         fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
             Err(format!("credential {id} is read by no step here"))
         }
+
+        fn schedule_plugin_secret(&self, _: &str, id: &str, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+            Err(format!("schedule {id} is read by no step here"))
+        }
+
+        fn put_blob(&self, _: &str, _: Vec<u8>) -> Result<String, String> {
+            Err("no step here keeps a blob".to_owned())
+        }
     }
 
     let data = tempfile::tempdir().unwrap();
@@ -158,18 +166,18 @@ fn the_split_gives_each_user_a_core_and_moves_their_files_there() {
         "users/alex conversations Plan",
         "users/alex conversations draft",
         "users/alex devices laptop",
+        "users/alex plugin_values schedule.daily",
         "users/alex projects site",
         "users/alex providers codex",
         "users/alex saved_messages note",
         "users/alex saved_messages pinned",
-        "users/alex schedules daily",
         "users/alex usage_costs gone",
         "users/alex usage_ledger call-a",
         "users/alex workspaces home-a",
         "users/sam conversations budget",
         "users/sam devices desktop",
+        "users/sam plugin_values schedule.weekly",
         "users/sam providers claude",
-        "users/sam schedules weekly",
         "users/sam usage_costs budget",
         "users/sam usage_ledger call-s",
         "users/sam workspaces home-s",
@@ -401,6 +409,14 @@ fn each_configuration_of_format_2_is_sealed_again_in_format_3() {
         fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
             Err(format!("credential {id} is read by no later step here"))
         }
+
+        fn schedule_plugin_secret(&self, _: &str, id: &str, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+            Err(format!("schedule {id} is read by no later step here"))
+        }
+
+        fn put_blob(&self, _: &str, _: Vec<u8>) -> Result<String, String> {
+            Err("no later step here keeps a blob".to_owned())
+        }
     }
 
     let shipped = include_str!("../../src/schema/control/from_0_1_5979_reply_block_shares.sql");
@@ -462,7 +478,7 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
                 ("conversations", "id"),
                 ("conversation_deletions", "id"),
                 ("providers", "id"),
-                ("schedules", "id"),
+                ("plugin_values", "key"),
                 ("saved_messages", "id"),
                 ("usage_ledger", "id"),
                 ("usage_costs", "conversation_id"),

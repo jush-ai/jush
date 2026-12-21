@@ -9,8 +9,9 @@
 //! - what the server gives each core and keeps in it (`server_starter`);
 //! - what is the server's alone: the pages' product state and
 //!   synchronization channels, push notifications, conversation shares,
-//!   provider entries lent to other servers, runner downloads ahead, and
-//!   the server's upgrades.
+//!   provider entries lent to other servers, runner downloads ahead, the
+//!   limits on the calls of a schedule's URL (`hook_limits`), and the
+//!   server's upgrades.
 //!
 //! ```text
 //! edge: multi-threaded runtime (axum). HTTP routes, session gate, byte paths
@@ -40,6 +41,7 @@
 //! module. The crate serves no HTTP.
 
 pub mod cloud;
+pub mod hook_limits;
 pub mod lent_media;
 mod page_notifications;
 pub mod prefetch;

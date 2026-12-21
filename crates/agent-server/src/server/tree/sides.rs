@@ -152,7 +152,7 @@ fn first_message(id: TurnId, of: &SideOf, attribution: Attribution) -> QueuedMes
         assignment_id: opened_assignment(attribution.assignment_id, &id),
         id,
         content,
-        schedule: None,
+        sent_by: None,
         labels: attribution.labels,
     }
 }

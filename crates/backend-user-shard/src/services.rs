@@ -85,6 +85,8 @@ pub struct Services {
     pub prefetches: Prefetches,
     /// The server's updates, Settings › Updates.
     pub upgrades: Arc<crate::upgrades::Upgrades>,
+    /// The calls the schedules' URLs took this minute.
+    pub hook_limits: crate::hook_limits::HookLimits,
 }
 
 impl std::ops::Deref for Services {
@@ -151,11 +153,14 @@ pub struct Storage {
     pub blobs: BlobStores,
 }
 
-/// What the control database's migrations ask: the data directory, and the
-/// vault's key that seals a value again.
+/// What the control database's migrations ask: the data directory, the
+/// vault's key that seals a value again, and the object store that keeps a
+/// blob, on the runtime its writes run on.
 struct ServerReseal {
     vault: VaultReseal,
     data_directory: std::path::PathBuf,
+    blobs: BlobStores,
+    runtime: tokio::runtime::Handle,
 }
 
 impl ControlSteps for ServerReseal {
@@ -186,6 +191,20 @@ impl ControlSteps for ServerReseal {
 
     fn credential_values(&self, user: &str, name: &str, id: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
         self.vault.credential_values(user, name, id, sealed)
+    }
+
+    fn schedule_plugin_secret(&self, user: &str, id: &str, name: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        self.vault.schedule_plugin_secret(user, id, name, sealed)
+    }
+
+    fn put_blob(&self, user: &str, bytes: Vec<u8>) -> Result<String, String> {
+        let user = UserId::try_from(user).map_err(|error| error.to_string())?;
+        // A migration runs on its database's thread, outside the runtime,
+        // and its transaction waits for the write: it blocks on it there.
+        self.runtime
+            .block_on(self.blobs.for_user(&user).put(bytes.into()))
+            .map(|blob| blob.as_str().to_owned())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -272,18 +291,20 @@ impl Storage {
         objects: Arc<dyn ObjectStore>,
         vault: VaultKey,
     ) -> Result<Self, StorageError> {
+        let blobs = BlobStores::new(objects, clock.clone());
+        // The reads and writes of a migration run on the backend's runtime.
+        let runtime = tokio::runtime::Handle::current();
         let control = ControlService::open(
             &data_dir.join(CONTROL_DATABASE),
             clock.clone(),
             Arc::new(ServerReseal {
                 vault: VaultReseal::new(vault.clone()),
                 data_directory: data_dir.to_owned(),
+                blobs: blobs.clone(),
+                runtime: runtime.clone(),
             }),
         )
         .await?;
-        let blobs = BlobStores::new(objects, clock.clone());
-        // The reads of a migration run on the backend's runtime.
-        let runtime = tokio::runtime::Handle::current();
         let read = blobs.clone();
         let stores = CoreStores::new(
             data_dir.to_owned(),
@@ -392,6 +413,7 @@ impl Services {
             runner_releases: settings.runner_releases,
             prefetches: Prefetches::default(),
             upgrades,
+            hook_limits: crate::hook_limits::HookLimits::default(),
         })
     }
 

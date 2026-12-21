@@ -158,10 +158,32 @@ pub enum Request {
     /// waits for its commands. A plugin hears each change once, in order,
     /// and nothing of a conversation that ran before the backend started:
     /// what it keeps by them is lost with the backend.
+    ///
+    /// `last_turn` is the main agent's latest ended turn as the change
+    /// happened, none before it ended one: a turn that ended between a start
+    /// and a stop is told at the stop, however short it was.
     ConversationRunning {
         user: UserId,
         conversation: ConversationId,
         running: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_turn: Option<crate::EndedTurn>,
+    },
+    /// The user archived (`archived`) or restored `conversation`, for a
+    /// plugin that keeps something of a conversation
+    /// ([`crate::Manifest::conversations`]), on or off. It leaves the
+    /// contract when the conversation list leaves the core.
+    ConversationArchived {
+        user: UserId,
+        conversation: ConversationId,
+        archived: bool,
+    },
+    /// A message from whoever runs the core, the server or a program, to the
+    /// plugin, which answers [`Reply::Result`]: the reverse of
+    /// [`crate::PortMessage::Starter`]. What it says is for the two to agree.
+    Starter {
+        user: UserId,
+        message: Value,
     },
     /// The user's core opened, for a plugin that asks to hear it
     /// ([`crate::Manifest::opened`]) and the user has on: once each time it

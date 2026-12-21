@@ -46,6 +46,7 @@ import { useWorkspaces } from './state/workspaces'
 import { useWork } from './conversation/work'
 import { provideShownConversation, shownConversation, sidebarRow } from './conversation/shown'
 import { useResources } from './state/resources'
+import { useSchedules } from './conversation/schedules'
 import { useSession } from './auth/session'
 import { claimDevice, useInstallCommands } from './devices/pairing'
 import { useProduct } from './state/product'
@@ -79,6 +80,7 @@ watch(
 const session = useSession()
 const conversations = useConversations()
 const resources = useResources()
+const schedules = useSchedules()
 const passkeyOffer = usePasskeyOffer()
 /**
  * The sidebar's rows (`sidebarRow`). A row that says what it said stays the
@@ -89,7 +91,7 @@ const workspaces = useWorkspaces()
 const sidebarConversations = keptComputed(() =>
   conversations.listed
     .filter((conversation) => conversation.workspaceId === workspaces.current)
-    .map((conversation) => sidebarRow(conversation, resources)),
+    .map((conversation) => sidebarRow(conversation, resources, schedules)),
 )
 // The widths follow the dividers frame by frame; the preference takes them when a resize settles.
 const sidebarWidth = ref(resources.sidebarWidth)

@@ -1,0 +1,41 @@
+[package]
+name = "jush-plugin-schedules"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+jush-device-interface = { path = "../../device-interface" }
+jush-plugin-interface = { path = "../../plugin-interface" }
+jush-shared-types = { path = "../../shared-types" }
+jush-web-api-protocol = { path = "../../web-api-protocol" }
+base64.workspace = true
+futures-util.workspace = true
+garde.workspace = true
+hex = "0.4"
+hmac = "0.12"
+# A schedule's times are read in its own time zone wherever the server runs:
+# a container image carries no system time zone database, so the bundled one
+# answers then.
+jiff = { workspace = true, features = ["tz-system", "tzdb-bundle-platform", "tzdb-bundle-always"] }
+rand = "0.9"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+sha2 = "0.10"
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }
+# The public holidays a schedule's working days skip, kept compressed.
+zstd = { version = "0.13", default-features = false }

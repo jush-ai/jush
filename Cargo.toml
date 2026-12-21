@@ -47,6 +47,7 @@ members = [
   "crates/plugin-file/plugin",
   "crates/plugin-skills/plugin",
   "crates/plugin-credentials/plugin",
+  "crates/plugin-schedules/plugin",
   "crates/plugin-browser/plugin",
   "crates/command-protocol",
   "crates/command-sdk",

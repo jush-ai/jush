@@ -105,5 +105,17 @@ pub trait ControlSteps: Send + Sync {
     /// (`schema/control/from_0_1_65_one_core_per_user.rs`); an error, which
     /// never quotes the values, says why they cannot be opened.
     fn credential_values(&self, user: &str, name: &str, id: &str, sealed: &[u8]) -> Result<Vec<u8>, String>;
+
+    /// The URL secret `sealed` of the schedule `id` of `user`, opened and
+    /// sealed again as the schedules plugin's secret `name`
+    /// (`schema/control/from_0_1_65_one_core_per_user.rs`); an error, which
+    /// never quotes the secret, says why it cannot be opened.
+    fn schedule_plugin_secret(&self, user: &str, id: &str, name: &str, sealed: &[u8]) -> Result<Vec<u8>, String>;
+
+    /// Keeps `bytes` as a blob of `user`'s in the object store and answers
+    /// its name, which a value of a plugin's names
+    /// (`schema/control/from_0_1_65_one_core_per_user.rs`); an error says
+    /// why it cannot be kept.
+    fn put_blob(&self, user: &str, bytes: Vec<u8>) -> Result<String, String>;
 }
 

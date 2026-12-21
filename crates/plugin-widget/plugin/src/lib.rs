@@ -127,6 +127,7 @@ impl Plugin for Instance {
                 // conversation's for it: what the package says is not its.
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => Ok(Reply::Done),
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
+                Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::ConversationDeleted { conversation, .. } => {
                     store::deleted(&port, conversation.as_str()).await?;
@@ -136,6 +137,8 @@ impl Plugin for Instance {
                     store::forked(&port, from.as_str(), conversation.as_str()).await?;
                     Ok(Reply::Done)
                 }
+                // A widget stays while its conversation is archived.
+                Request::ConversationArchived { .. } => Ok(Reply::Done),
             }
         })
     }

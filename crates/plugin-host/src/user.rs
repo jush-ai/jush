@@ -38,13 +38,14 @@ use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
 use jush_plugin_interface::{
+    AgentFacts, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, TurnStanding,
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
     StoredReport, StoredValue, UserWorkspaces, DeviceName, GitTree, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, Timestamp, TurnId};
+use jush_shared_types::{B64Bytes, BlobRef, BlockId, Labels, MediaKind, NodeId, QueuedMessage, SentBy, Timestamp, TurnId, UserContentBlock, opened_assignment};
 use jush_web_api_protocol::conversations::PluginRevision;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -259,6 +260,76 @@ pub trait ProductPort {
     /// What whoever runs the core makes of the message `message` of the
     /// plugin `plugin` ([`PortMessage::Starter`]).
     fn starter<'a>(&'a self, plugin: &'a str, message: Value) -> LocalBoxFuture<'a, Result<Value, PortFailure>>;
+
+    /// Sends `message`, a plugin's, to `agent` of `conversation`, the main
+    /// agent for none, steering its running turn with `steer`
+    /// ([`PortMessage::Send`]); answers the agent that took it.
+    fn send_message<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        steer: bool,
+        message: QueuedMessage,
+    ) -> LocalBoxFuture<'a, Result<NodeId, PortFailure>>;
+
+    /// Where the turn `turn` of `agent` of `conversation` stands
+    /// ([`PortMessage::Turn`]).
+    fn turn<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        turn: TurnId,
+    ) -> LocalBoxFuture<'a, Result<Option<TurnStanding>, PortFailure>>;
+
+    /// The agents of `conversation`, the main agent first.
+    fn agents<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, Result<Vec<AgentFacts>, PortFailure>>;
+
+    /// Runs `command` where `agent` of `conversation` works
+    /// ([`PortMessage::RunCommand`]), until `cancel`.
+    fn run_command<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        command: CommandToRun,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<CommandRun, PortFailure>>;
+
+    /// Writes `files` into the scratch directory of `conversation` where
+    /// `agent` works ([`PortMessage::WriteScratch`]), until `cancel`.
+    fn write_scratch<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        files: Vec<ScratchFile>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Vec<String>, PortFailure>>;
+
+    /// The title of `conversation` and whether it is archived; none when it
+    /// is gone ([`PortMessage::Conversation`]).
+    fn conversation_facts<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<Option<ConversationFacts>, PortFailure>>;
+
+    /// Whether the device where `agent` of `conversation` works runs
+    /// commands now ([`PortMessage::Reach`]), until `cancel`.
+    fn reach<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Reach, PortFailure>>;
+}
+
+/// A command a plugin runs where an agent works ([`PortMessage::RunCommand`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandToRun {
+    pub command: String,
+    pub timeout: std::time::Duration,
+    /// How many bytes of the output's end it answers.
+    pub tail: u64,
+    pub labels: Labels,
+    pub assignment: Option<TurnId>,
 }
 
 /// Where a request's reads of files go (`crates/plugin-interface/src/lib.rs`).
@@ -444,6 +515,11 @@ pub(crate) struct Shared {
     /// The conversations that run, as the plugins that follow it were
     /// last told: `running` a moment ago, until the telling caught up.
     told_running: RefCell<HashSet<ConversationId>>,
+    /// Each conversation's main agent's latest ended turn, as the shard
+    /// last said.
+    last_turns: RefCell<HashMap<ConversationId, EndedTurn>>,
+    /// The latest ended turn each conversation's last told stop carried.
+    told_ends: RefCell<HashMap<ConversationId, BlockId>>,
 }
 
 impl Shared {
@@ -534,14 +610,17 @@ impl Shared {
                 .cloned(),
             _ => None,
         };
-        // A conversation's deletion or fork reaches a plugin that is off too,
-        // through an instance made for it alone, so what it keeps of the
-        // conversation follows the conversation whatever the switch says; so
-        // does a read of its reply blocks' facts, as a block keeps its room
-        // while its plugin is off.
+        // A conversation's deletion, fork, archive or restore reaches a
+        // plugin that is off too, through an instance made for it alone, so
+        // what it keeps of the conversation follows the conversation
+        // whatever the switch says; so does a read of its reply blocks'
+        // facts, as a block keeps its room while its plugin is off.
         let lifecycle = matches!(
             request,
-            Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ReplyBlocks { .. }
+            Request::ConversationDeleted { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationArchived { .. }
+                | Request::ReplyBlocks { .. }
         );
         let live = match self.live(&registry, plugin, version.as_deref(), &enabled) {
             Some(live) => live,
@@ -887,23 +966,32 @@ impl UserPlugins {
             revisions: RefCell::new(HashMap::new()),
             running: RefCell::default(),
             told_running: RefCell::default(),
+            last_turns: RefCell::default(),
+            told_ends: RefCell::default(),
         }))
     }
 
     /// Whether `conversation` runs now, which the shard says at each change
-    /// of its tree's status: each plugin that follows it and that the user
-    /// has on is told when it changed (`Request::ConversationRunning`).
+    /// of its tree's status with the main agent's latest ended turn: each
+    /// plugin that follows it and that the user has on is told when it
+    /// changed (`Request::ConversationRunning`).
     ///
     /// What is told is read after the plugins are, so a start and a stop
     /// close together never reach a plugin in the wrong order: the telling
-    /// that comes last finds nothing left to tell.
-    pub fn conversation_running(&self, conversation: &ConversationId, running: bool) {
+    /// that comes last finds nothing left to tell. A stop is told again when
+    /// a turn ended since the last stop told, so the end of a turn whose
+    /// start and stop came too close to tell apart still reaches it.
+    pub fn conversation_running(&self, conversation: &ConversationId, running: bool, last_turn: Option<EndedTurn>) {
         let changed = if running {
             self.0.running.borrow_mut().insert(conversation.clone())
         } else {
             self.0.running.borrow_mut().remove(conversation)
         };
-        if !changed {
+        let ended = last_turn.is_some_and(|turn| {
+            let id = turn.id.clone();
+            self.0.last_turns.borrow_mut().insert(conversation.clone(), turn).map(|before| before.id) != Some(id)
+        });
+        if !changed && !ended {
             return;
         }
         let this = Self(self.0.clone());
@@ -918,19 +1006,28 @@ impl UserPlugins {
                 })
                 .await;
             let running = this.0.running.borrow().contains(&conversation);
+            let last_turn = this.0.last_turns.borrow().get(&conversation).cloned();
             let told = if running {
                 this.0.told_running.borrow_mut().insert(conversation.clone())
             } else {
                 this.0.told_running.borrow_mut().remove(&conversation)
             };
-            if !told {
+            let ended_untold = !running
+                && last_turn
+                    .as_ref()
+                    .is_some_and(|turn| this.0.told_ends.borrow().get(&conversation) != Some(&turn.id));
+            if !told && !ended_untold {
                 return;
+            }
+            if !running && let Some(turn) = &last_turn {
+                this.0.told_ends.borrow_mut().insert(conversation.clone(), turn.id.clone());
             }
             for plugin in plugins {
                 let request = Request::ConversationRunning {
                     user: this.0.user.clone(),
                     conversation: conversation.clone(),
                     running,
+                    last_turn: last_turn.clone(),
                 };
                 this.0.spawn_request(plugin, request, conversation.clone());
             }
@@ -1676,6 +1773,49 @@ impl UserPlugins {
         Ok(())
     }
 
+    /// The user archived or restored `conversation`: each plugin that keeps
+    /// something of a conversation, on or off, is told
+    /// (`Request::ConversationArchived`), and the answer waits for every one.
+    /// A failure is logged: the archive stands whatever a plugin answers.
+    pub async fn conversation_archived(&self, conversation: &ConversationId, archived: bool) {
+        let keepers = self.keepers();
+        let requests = keepers.iter().map(|&plugin| {
+            let request = Request::ConversationArchived {
+                user: self.0.user.clone(),
+                conversation: conversation.clone(),
+                archived,
+            };
+            self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new())
+        });
+        let replies = futures_util::future::join_all(requests).await;
+        for (plugin, reply) in keepers.into_iter().zip(replies) {
+            if let Err(error) = reply {
+                tracing::warn!(
+                    event = "plugin_archived.failed",
+                    plugin = self.0.plugin_id(plugin),
+                    %conversation,
+                    %error,
+                    "a plugin was not told that a conversation was archived or restored"
+                );
+            }
+        }
+    }
+
+    /// What the plugin `plugin` answers whoever runs the core's message
+    /// `message` (`Request::Starter`); [`PluginError::Ended`] for a plugin
+    /// the program does not have or the user has off.
+    pub async fn starter_message(&self, plugin: &str, message: Value) -> Result<Value, PluginError> {
+        let registry = self.0.registry();
+        let Some((index, _)) = registry.plugin(plugin) else {
+            return Err(PluginError::Ended { message: format!("No program declared the plugin \"{plugin}\"") });
+        };
+        let request = Request::Starter { user: self.0.user.clone(), message };
+        match self.0.request(index, request, None, None, CancellationToken::new()).await? {
+            Reply::Result { result } => Ok(result),
+            reply => Err(PluginError::failed(format!("the plugin answered a starter's message with {reply:?}"))),
+        }
+    }
+
     /// The user forked `from` into `conversation`: each plugin that keeps
     /// something of a conversation, on or off, is told
     /// (`Request::ConversationForked`), and the answer waits for every one.
@@ -2409,6 +2549,46 @@ impl RequestPort {
                     answer: product.starter(&plugin, message).await?,
                 }
             }
+            PortMessage::Send { conversation, agent, id, text, steer, labels, assignment, facts } => {
+                let message = QueuedMessage {
+                    assignment_id: opened_assignment(assignment, &id),
+                    id,
+                    content: vec![UserContentBlock::Text { text }],
+                    comments: Vec::new(),
+                    sent_by: Some(SentBy { plugin: shared.plugin_id(self.plugin), facts }),
+                    labels,
+                };
+                PortAnswer::Sent {
+                    agent: product.send_message(&conversation, agent, steer, message).await?,
+                }
+            }
+            PortMessage::Turn { conversation, agent, turn } => PortAnswer::Turn {
+                turn: product.turn(&conversation, agent, turn).await?,
+            },
+            PortMessage::Agents { conversation } => PortAnswer::Agents {
+                agents: product.agents(&conversation).await?,
+            },
+            PortMessage::RunCommand { conversation, agent, command, timeout_ms, tail, labels, assignment } => {
+                let command = CommandToRun {
+                    command,
+                    timeout: std::time::Duration::from_millis(timeout_ms),
+                    tail,
+                    labels,
+                    assignment,
+                };
+                PortAnswer::Ran {
+                    run: product.run_command(&conversation, agent, command, &self.cancel).await?,
+                }
+            }
+            PortMessage::WriteScratch { conversation, agent, files } => PortAnswer::Paths {
+                paths: product.write_scratch(&conversation, agent, files, &self.cancel).await?,
+            },
+            PortMessage::Conversation { conversation } => PortAnswer::Conversation {
+                conversation: product.conversation_facts(&conversation).await?,
+            },
+            PortMessage::Reach { conversation, agent } => PortAnswer::Reach {
+                reach: product.reach(&conversation, agent, &self.cancel).await?,
+            },
             PortMessage::MediaModels { kind } => PortAnswer::MediaModels {
                 listing: product.media_models(kind).await?,
             },

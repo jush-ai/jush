@@ -148,7 +148,7 @@ enum Needs {
 use Needs::{Operation, Plugin, PluginState, Reading};
 use PageOperation::{
     Ask, Attach, Changes, ChooseDevice, ChooseModel, Delete, Files, Fork,
-    MessageAgents, Pins, Schedules, Send, WriteFiles,
+    MessageAgents, Pins, Send, WriteFiles,
 };
 
 /// The routes a page reaches, by method and route, and what each needs; a
@@ -195,12 +195,6 @@ const ROUTES: &[(Option<Method>, &str, Needs)] = &[
     (Some(Method::POST), "/conversations/{id}/plugins/{plugin}/calls/{method}", Plugin),
     (Some(Method::GET), "/conversations/{id}/plugins/{plugin}/state", PluginState),
     (Some(Method::DELETE), "/conversations/{id}/pins/{pin}", Operation(Pins)),
-    (Some(Method::POST), "/conversations/{id}/schedules", Operation(Schedules)),
-    (Some(Method::GET), "/conversations/{id}/schedules/{schedule}", Operation(Schedules)),
-    (Some(Method::PATCH), "/conversations/{id}/schedules/{schedule}", Operation(Schedules)),
-    (Some(Method::DELETE), "/conversations/{id}/schedules/{schedule}", Operation(Schedules)),
-    (Some(Method::GET), "/conversations/{id}/schedules/{schedule}/runs", Operation(Schedules)),
-    (Some(Method::POST), "/conversations/{id}/schedules/{schedule}/runs", Operation(Schedules)),
     (Some(Method::GET), "/conversations/{id}/fs", Operation(Files)),
     (Some(Method::POST), "/conversations/{id}/fs", Operation(WriteFiles)),
     (Some(Method::DELETE), "/conversations/{id}/fs", Operation(WriteFiles)),

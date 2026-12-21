@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-use jush_web_api_protocol::schedules::HolidayPlace;
+use crate::protocol::HolidayPlace;
 use jiff::ToSpan;
 use jiff::civil::{Date, date};
 

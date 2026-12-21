@@ -222,10 +222,6 @@ pub struct ServerDeps<H: DeviceResolver> {
     /// root's phase changed, or that was disposed: a product that shows each
     /// conversation's status reads it again.
     pub status_changed: Rc<dyn Fn(&NodeId)>,
-    /// Told the root of a live tree one of whose subagents started or ended
-    /// a turn, or closed: a product that waits for a subagent's turn, such
-    /// as a schedule's run, reads it again.
-    pub subagent_phase_changed: Rc<dyn Fn(&NodeId)>,
     /// Told when the root of a live tree compacts while idle changed
     /// (`SessionEvent::IdleCompactionDue`): the product keeps the time, starts
     /// the pass at it and reopens the tree for it.

@@ -1,7 +1,8 @@
-//! Schedules: what a conversation's Schedules menu lists, and the rules each
-//! part of a schedule follows wherever it arrives, an agent's `jush schedule`
-//! alike. The backend's scheduler reads the timing; this crate only carries
-//! it.
+//! The plugin's contract with the web app: what a conversation's Schedules
+//! menu and the sidebar read, the menu's calls, and the parts of a schedule
+//! with the rules each follows, which `jush schedule` takes too.
+
+use std::collections::BTreeMap;
 
 use jush_shared_types::{MAX_SAFE_INTEGER, NodeId, Nullable, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use garde::Validate;
@@ -9,15 +10,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::{double_option, unwrap_or_skip};
 
-use crate::ids::ConversationId;
-use crate::text::Trimmed;
+use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::text::Trimmed;
 
-/// The runs `jush schedule show` lists, newest first, and a page of a
-/// schedule's runs holds; older ones are kept until the schedule is deleted.
+/// The runs a schedule keeps, newest first, which `jush schedule show
+/// --json` lists; an older one is forgotten as a new one comes.
 ///
-/// Bounded because the list goes into the agent's context window, and a
-/// schedule's runs have no end.
-pub const RUNS_SHOWN: usize = 50;
+/// Bounded because a schedule's runs have no end and the schedule is one
+/// value, which each change writes whole; nothing shows more.
+pub const RUNS_KEPT: usize = 50;
 /// The name a new schedule starts with.
 pub const NEW_NAME: &str = "New Schedule";
 
@@ -278,13 +279,12 @@ pub enum Trigger {
     /// When the output of `command`, run every `everyMinutes` on the
     /// conversation's device in its directory, changes.
     Change {
-        #[garde(length(min = 1), custom(crate::not_blank))]
+        #[garde(length(min = 1), custom(not_blank))]
         command: String,
         #[garde(range(min = 1))]
         every_minutes: u32,
     },
-    /// When its URL is called with its secret: `<server>/hooks/<id>` on a
-    /// server, the address its program serves for a program's core.
+    /// When its URL, `<server>/hooks/<id>`, is called with its secret.
     Url {},
     /// When another conversation of the user finishes working: it rests
     /// after work that ended a turn.
@@ -323,7 +323,7 @@ pub enum RunCause {
     Url,
     /// Another conversation finished working.
     Done,
-    /// A run now that an agent's `jush schedule run` or a program asked for.
+    /// A run now that an agent's `jush schedule run` asked for.
     Now,
     /// Its end came: the run tells the conversation it ended.
     End,
@@ -441,18 +441,18 @@ pub struct ScheduleDto {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<ScheduleAgent>")]
     pub agent: Option<ScheduleAgent>,
-    /// The agent's turn whose `jush schedule create` made it; null for one a
-    /// program made.
+    /// The agent's turn whose `jush schedule create` made it; null for one
+    /// made before schedules kept it.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<AgentTurn>")]
     pub created_in: Option<AgentTurn>,
     /// The agent's turn whose `jush schedule edit` last changed what it
     /// does, anything but whether it is on; null when no agent changed it
-    /// since it was made, or a program changed it last.
+    /// since it was made.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<AgentTurn>")]
     pub edited_in: Option<AgentTurn>,
-    /// Its latest runs, newest first, [`RUNS_SHOWN`] at most.
+    /// Its latest runs, newest first, [`RUNS_KEPT`] at most.
     pub runs: Vec<ScheduleRunDto>,
 }
 
@@ -468,50 +468,7 @@ pub struct ScheduleAgent {
     pub description: String,
 }
 
-/// A schedule a program made or changed, with a URL trigger's secret when
-/// the change made one: the only time the secret is shown.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleAnswer {
-    pub schedule: ScheduleDto,
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<String>")]
-    pub secret: Option<String>,
-}
-
-/// `POST /conversations/:id/schedules/:schedule/runs`: a run now, as `jush
-/// schedule run` starts one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NewScheduleRun {
-    /// The repeat's task it runs, which may be left out when the repeat has
-    /// one; none for a single trigger.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
-    #[schemars(with = "String")]
-    #[garde(inner(length(min = 1)))]
-    pub task: Option<String>,
-}
-
-/// `GET /conversations/:id/schedules/:schedule/runs`: a page of its runs,
-/// newest first, [`RUNS_SHOWN`] at most.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleRuns {
-    pub runs: Vec<ScheduleRunDto>,
-}
-
-/// `?before=` of `GET /conversations/:id/schedules/:schedule/runs`: the
-/// runs before the run `before`; the latest without it. Queries are the
-/// backend's alone and are not emitted.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScheduleRunsQuery {
-    #[serde(default)]
-    pub before: Option<ScheduleRunId>,
-}
-
-/// What `jush schedule create` and `edit`, and a program's
-/// `POST /conversations/:id/schedules` and `PATCH` of one, change; a new
+/// What `jush schedule create` and `edit` change; a new
 /// schedule starts from its defaults, *New Schedule*, every day with one task
 /// at 09:00 and no message, which waits if the conversation is busy, and
 /// takes these over them. It is on unless the patch pauses it.
@@ -556,7 +513,7 @@ pub struct SchedulePatch {
 
 /// A schedule of a conversation as its Schedules menu lists it: what wakes
 /// the conversation, when it next will, and how it last did. The user pauses,
-/// resumes and deletes it there; the agent and a program do the rest.
+/// resumes and deletes it there; the agent does the rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSchedule {
@@ -598,4 +555,56 @@ pub struct LastRun {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<RunNote>")]
     pub note: Option<RunNote>,
+}
+
+/// The plugin's user state: the schedules of each conversation that has
+/// any, by the conversation's id, newest first. The sidebar marks those
+/// conversations, and each one's Schedules menu lists its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SchedulesState {
+    #[schemars(with = "BTreeMap<String, Vec<ConversationSchedule>>")]
+    pub conversations: BTreeMap<ConversationId, Vec<ConversationSchedule>>,
+}
+
+/// `update`: the menu's switch turns the conversation's schedule `id` off
+/// or on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSchedule {
+    pub id: ScheduleId,
+    pub paused: bool,
+}
+
+/// `delete`: the menu's Delete removes the conversation's schedule `id`
+/// with its runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSchedule {
+    pub id: ScheduleId,
+}
+
+/// Why the plugin refused a page's call. Its message is in words for the
+/// user, in English; the web app words each reason itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulesReason {
+    /// The conversation has no schedule of that id: it was deleted, or its
+    /// end came.
+    NotFound,
+}
+
+impl SchedulesReason {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+        }
+    }
+}
+
+fn not_blank(text: &str, _: &()) -> garde::Result {
+    if jush_shared_types::is_blank(text) {
+        Err(garde::Error::new("is blank"))
+    } else {
+        Ok(())
+    }
 }

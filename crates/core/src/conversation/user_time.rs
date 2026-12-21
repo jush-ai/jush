@@ -2,7 +2,7 @@
 //! after the turn resumes, starts with: the model has no clock of its own, and
 //! a device's clock tells that device's zone, not the user's.
 //!
-//! The zone is the one commands run in, which schedules and history searches
+//! The zone is the one commands run in, which plugins and history searches
 //! read too: the one a program set, else the one the user's page last
 //! reported. The minute is the core's clock. With neither, or with a zone
 //! this build does not know, the block gives UTC and says the user's zone is
@@ -20,7 +20,6 @@ use jush_shared_types::{PERSISTENT_EFFORT, Timestamp, TurnId, USER_TIME_SOURCE};
 use jush_core_devices::command_context::known_locale;
 
 use crate::Core;
-use crate::schedules::plan;
 
 /// Interval between periodic time reminders during a long-running persistent
 /// turn, keeping the model aware of elapsed time against its deadline without
@@ -74,7 +73,7 @@ impl ContextSource for UserTime {
 /// The block's text for `now` in `zone`, the IANA zone commands run in; UTC
 /// when the zone is not known.
 fn user_time(now: Timestamp, zone: Option<&str>) -> String {
-    let Some((name, found)) = zone.and_then(|name| Some((name, plan::zone(name).ok()?))) else {
+    let Some((name, found)) = zone.and_then(|name| Some((name, TimeZone::get(name).ok()?))) else {
         let utc = now.to_jiff().to_zoned(TimeZone::UTC);
         return format!(
             "Now: {} UTC; the user's time zone is not known.",

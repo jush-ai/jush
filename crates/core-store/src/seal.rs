@@ -141,7 +141,9 @@ pub enum Row<'a> {
     /// split, which seals them again as the credentials plugin's secret,
     /// opens it.
     Credential { user: &'a UserId, name: &'a str },
-    /// A schedule's URL secret, by the schedule's id.
+    /// A schedule's URL secret, by the schedule's id, as a server's control
+    /// database sealed it before its split. Only the split, which seals it
+    /// again as the schedules plugin's secret, opens it.
     ScheduleSecret(&'a str),
     /// A URL secret as releases before schedules sealed it, by the id its
     /// automation had, which the schedule keeps. Only the migration that

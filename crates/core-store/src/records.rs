@@ -46,8 +46,12 @@ use super::columns::{json, to_json};
 use super::contents::{self, Hash, LEVEL};
 
 /// The format of the blocks records hold (`blocks.body: transcript block
-/// format 24` in the schema). A release reads each format it knows:
+/// format 25` in the schema). A release reads each format it knows:
 ///
+/// - format 24 is format 25 whose `user` blocks name the schedule's run that
+///   sent them as `schedule`, where format 25 names the plugin that sent
+///   them as `sentBy`: the run reads as the schedules plugin's facts
+///   ([`schedules_sent`]);
 /// - format 23 is format 24 whose work names, in place of its labels, the
 ///   id its program gave its sender, which is dropped: the work reads as
 ///   naming no labels ([`senders_dropped`]);
@@ -74,7 +78,7 @@ use super::contents::{self, Hash, LEVEL};
 /// with comments as format 20 holds them. A block of any of them reads its
 /// assignments and labels as they are, its senders dropped and its comments
 /// as format 20's.
-pub(crate) const FORMAT: i64 = 24;
+pub(crate) const FORMAT: i64 = 25;
 
 /// A value of at least this many bytes is a content. A shorter one costs
 /// less inline than its marker and the lookup of its bytes.
@@ -415,6 +419,9 @@ impl<'c> Codec<'c> {
             comments_placed(&mut value);
             senders_dropped(&mut value);
         }
+        if stored.format <= 24 {
+            schedules_sent(&mut value);
+        }
         Ok(value)
     }
 
@@ -437,6 +444,20 @@ fn times_unkept(block: &mut Value) {
         for field in unkept {
             fields.insert((*field).to_owned(), Value::Null);
         }
+    }
+}
+
+/// A block of format 24 or earlier as format 25 reads it: a `user` block's
+/// schedule run, its id, its schedule's id and name and when it fired, are
+/// the facts of the schedules plugin that sent it.
+fn schedules_sent(block: &mut Value) {
+    if block.get("type").and_then(Value::as_str) != Some("user") {
+        return;
+    }
+    if let Value::Object(fields) = block
+        && let Some(run) = fields.remove("schedule")
+    {
+        fields.insert("sentBy".to_owned(), serde_json::json!({ "plugin": "schedules", "facts": run }));
     }
 }
 

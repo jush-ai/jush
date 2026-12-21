@@ -1,0 +1,182 @@
+//! What a plugin reads of the user's conversations and does in them outside
+//! a turn: it sends an agent a message, follows that message's turn, runs a
+//! command where an agent works and hands it files, as Jush's schedules do.
+
+use jush_shared_types::{B64Bytes, BlobRef, BlockId, NodeId, Timestamp};
+use jush_web_api_protocol::conversations::TurnOutcome;
+use jush_web_api_protocol::ids::ConversationId;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Where a turn stands, by the id of the message that started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum TurnStanding {
+    /// Its message waits in the agent's queue.
+    Queued,
+    Running,
+    /// It ended with an answer, the agent's last text, or an error; a turn
+    /// the user stopped tells what the agent wrote before the Stop.
+    Ended {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<TurnError>,
+    },
+}
+
+/// The error that ended a turn, as its `error` block says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnError {
+    pub message: String,
+    /// Its code, such as `overloaded`; none when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// A turn of a conversation's main agent that ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EndedTurn {
+    /// The block that ended it, and when.
+    pub id: BlockId,
+    pub at: Timestamp,
+    pub outcome: TurnOutcome,
+    /// The agent's last text; none for a turn that wrote none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The error a failed turn ended with; none for another, and for a
+    /// failed one whose error was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<TurnError>,
+}
+
+/// The most of an answer a message to an agent carries, for the agent's
+/// context window, which the vendor limits.
+pub const ANSWER_BYTES: usize = 16 * 1024;
+
+/// `conversation`, titled `title`, as a message to an agent names it: its
+/// title in quotes and its id, or its id alone while it has no title.
+pub fn conversation_name(conversation: &ConversationId, title: Option<&str>) -> String {
+    match title {
+        Some(title) => format!("conversation \u{201c}{title}\u{201d} ({conversation})"),
+        None => format!("conversation {conversation}"),
+    }
+}
+
+/// How `turn` of `conversation` ended, as a message to an agent says it
+/// after its subject: "ended with an answer:" and the answer's first 16 KB,
+/// with where the rest is read when it is longer; "failed: " and the error;
+/// or "was stopped by the user.".
+pub fn turn_end_words(conversation: &ConversationId, turn: &EndedTurn) -> String {
+    match turn.outcome {
+        TurnOutcome::Finished => match &turn.answer {
+            Some(answer) => {
+                let (shown, cut) = first_bytes(answer, ANSWER_BYTES);
+                let mut text = format!("ended with an answer:\n\n{}", shown.trim_end());
+                if cut {
+                    text.push_str(&format!(
+                        "\n\n(Its first 16 KB; `jush conversation history --conversation {conversation}` reads the rest.)"
+                    ));
+                }
+                text
+            }
+            None => "ended without a written answer.".to_owned(),
+        },
+        TurnOutcome::Failed => format!(
+            "failed: {}",
+            turn.error.as_ref().map_or("no reason was recorded", |error| error.message.as_str())
+        ),
+        TurnOutcome::Stopped => "was stopped by the user.".to_owned(),
+    }
+}
+
+/// The first `limit` bytes of `text`, to a whole character, and whether
+/// any were left out.
+pub fn first_bytes(text: &str, limit: usize) -> (&str, bool) {
+    if text.len() <= limit {
+        return (text, false);
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+/// An agent of a conversation: the main agent, numbered 0, or a subagent. A
+/// side question's node is none, as its work is the main agent's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentFacts {
+    pub id: NodeId,
+    /// Its number in the conversation, as the Agents window names it.
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub number: u64,
+    /// What it was started to do; empty for the main agent and for a
+    /// subagent started without a description.
+    pub description: String,
+}
+
+/// How a command a plugin ran where an agent works ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CommandRun {
+    /// It exited: its status, the SHA-256 of its whole standard output in
+    /// hexadecimal, and the output's last bytes, as many as asked.
+    Exited { status: i32, digest: String, tail: B64Bytes },
+    /// It ran past its time and was stopped.
+    TimedOut,
+    /// The device where the agent works is offline.
+    Offline { device: String },
+    /// It could not run, or the device lost it, for this reason.
+    Failed { message: String },
+}
+
+/// A file for an agent's scratch directory, from a blob of the user's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScratchFile {
+    /// Its name, which a taken one changes.
+    pub name: String,
+    pub blob: BlobRef,
+}
+
+/// What a plugin reads of a conversation that the core still keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationFacts {
+    /// Its id as the conversation spells it, which an id asked in another
+    /// case finds.
+    pub id: ConversationId,
+    /// Its title; none before it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub archived: bool,
+}
+
+/// Whether the device where an agent works runs its commands now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Reach {
+    /// It is online, or it is the Cloud, which a message wakes.
+    Online,
+    /// It is a paired device whose runner did not come back, by its name.
+    Offline { device: String },
+}

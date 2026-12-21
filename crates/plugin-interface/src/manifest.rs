@@ -131,8 +131,10 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_search: Option<String>,
     /// Whether it keeps something of a conversation, and so is told when the
-    /// user deletes or forks one ([`Request::ConversationDeleted`](crate::Request::ConversationDeleted),
-    /// [`Request::ConversationForked`](crate::Request::ConversationForked)).
+    /// user deletes, forks, archives or restores one
+    /// ([`Request::ConversationDeleted`](crate::Request::ConversationDeleted),
+    /// [`Request::ConversationForked`](crate::Request::ConversationForked),
+    /// [`Request::ConversationArchived`](crate::Request::ConversationArchived)).
     pub conversations: bool,
     /// Whether it follows whether each conversation runs, and so is told
     /// each time one starts or stops running

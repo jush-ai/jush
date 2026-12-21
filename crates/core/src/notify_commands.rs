@@ -12,7 +12,6 @@
 use std::rc::{Rc, Weak};
 
 use jush_core_device_access::device_commands::conversation_of;
-use jush_core_device_access::root_of;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{Fields, warning};
 use jush_web_api_protocol::ids::ConversationId;
@@ -103,17 +102,10 @@ async fn send(core: Rc<Core>, call: Call<SendArgs>, port: RpcPort) -> Result<u8,
         title,
         body: body.map(|body| body.trim().to_owned()).unwrap_or_default(),
     };
-    // The run whose message this turn works for notified: it ends Notified.
-    let node = call.invocation.caller.as_ref().map_or_else(|| root_of(&conversation), |caller| caller.node.clone());
-    if let Some((mark, _)) = core.schedule_input(&conversation, &node)
-        && core.store().notify_run(mark.run_id).await.map_err(failed)?
-    {
-        core.mark(jush_core_sync::Part::Conversation(conversation.clone()));
-    }
     // Counted now, so the agent is told at once; delivery goes on in the
     // background, and a browser its push service no longer knows is
     // dropped then.
-    match core.starter().notify(message).await.map_err(failed)? {
+    match core.starter().notify(message, call.invocation.woken_by.clone()).await.map_err(failed)? {
         Notified::Nowhere => {
             ask_to_turn_on(&core, &conversation).await?;
             let what = format!("no browser of the user takes the agent's notifications now; {CARD}");

@@ -109,7 +109,7 @@ use jush_conversation_lane_protocol::{AbortResult, AgentCode, Refusal, RequestOu
 use jush_provider_common::{Ahead, ProviderFailure, ProviderRuntime, RequestLimits};
 use jush_shared_gates::SerialGate;
 use jush_shared_types::{Attribution, Labels, MessageComment,
-    AgentMessage, ScheduleMark, Block, BlockId, Clock, ContextUsage, ErrorBlock, ModelSelection, NodeId, PendingCall,
+    AgentMessage, SentBy, Block, BlockId, Clock, ContextUsage, ErrorBlock, ModelSelection, NodeId, PendingCall,
     PendingSteer, PictureCopy, ProviderErrorDiagnostics, QueuedMessage, SessionPhase, ShellToolView, ShellViewStatus,
     TextBlock, Timestamp, ToolResultContentBlock, ToolView, TurnId, UserContentBlock,
 };
@@ -1034,13 +1034,13 @@ impl AgentSession {
         window::latest(&self.shared, count)
     }
 
-    /// The schedule's run whose message is the latest the user or an
-    /// schedule sent this agent, with when it came.
+    /// The plugin whose message is the latest the user or a plugin sent this
+    /// agent, as the message names it.
     ///
-    /// Every turn it starts or that continues from it works for that run, until
-    /// the user writes again, in a message or a steer. None when the user's own
-    /// is the latest, or neither came.
-    pub fn schedule_input(&self) -> Option<(ScheduleMark, Timestamp)> {
+    /// Every turn it starts or that continues from it works for that message,
+    /// until the user writes again, in a message or a steer. None when the
+    /// user's own is the latest, or neither came.
+    pub fn plugin_input(&self) -> Option<SentBy> {
         self.shared.read(|core| core.transcript.user_input().flatten())
     }
 
@@ -1125,7 +1125,7 @@ impl AgentSession {
     ///
     /// The user asked for a turn that their own message or steer started or
     /// joined, or that continues work they last asked for; not one a
-    /// schedule's message or another conversation's started, nor one that
+    /// plugin's message or another conversation's started, nor one that
     /// continues it, until the user writes again. Each turn is judged as its
     /// inputs and its end arrive, so a compaction or a retry since changes
     /// nothing.
@@ -1179,12 +1179,12 @@ impl AgentSession {
             id,
             content,
             comments: Vec::new(),
-            schedule: None,
+            sent_by: None,
             labels: Labels::new(),
         })
     }
 
-    /// Submits a message, which may be a schedule's run's.
+    /// Submits a message, which may be a plugin's.
     pub fn send_message(&self, message: QueuedMessage) -> Result<ActionHandle, AdmissionError> {
         self.shared.update(|core| core.admit_send(message))
     }

@@ -91,6 +91,18 @@
         "typescript": "^6.0.3",
       },
     },
+    "crates/plugin-schedules/page": {
+      "name": "@jush-agent/plugin-schedules",
+      "version": "0.0.0",
+      "dependencies": {
+        "@jush-agent/plugin-sdk": "workspace:^",
+        "zod": "^4.0.0",
+      },
+      "devDependencies": {
+        "@vue/tsconfig": "^0.9.1",
+        "typescript": "^6.0.3",
+      },
+    },
     "crates/plugin-skills/page": {
       "name": "@jush-agent/plugin-skills",
       "version": "0.0.0",
@@ -220,6 +232,7 @@
         "@jush-agent/plugin-credentials": "workspace:^",
         "@jush-agent/plugin-file-browser": "workspace:^",
         "@jush-agent/plugin-mobile": "workspace:^",
+        "@jush-agent/plugin-schedules": "workspace:^",
         "@jush-agent/plugin-sdk": "workspace:^",
         "@jush-agent/plugin-skills": "workspace:^",
         "@jush-agent/plugin-web": "workspace:^",
@@ -264,6 +277,7 @@
         "@jush-agent/plugin-credentials": "workspace:^",
         "@jush-agent/plugin-file-browser": "workspace:^",
         "@jush-agent/plugin-mobile": "workspace:^",
+        "@jush-agent/plugin-schedules": "workspace:^",
         "@jush-agent/plugin-sdk": "workspace:^",
         "@jush-agent/plugin-skills": "workspace:^",
         "@jush-agent/plugin-web": "workspace:^",
@@ -623,6 +637,8 @@
     "@jush-agent/plugin-file-browser": ["@jush-agent/plugin-file-browser@workspace:crates/plugin-file-browser/page"],
 
     "@jush-agent/plugin-mobile": ["@jush-agent/plugin-mobile@workspace:crates/plugin-mobile/page"],
+
+    "@jush-agent/plugin-schedules": ["@jush-agent/plugin-schedules@workspace:crates/plugin-schedules/page"],
 
     "@jush-agent/plugin-sdk": ["@jush-agent/plugin-sdk@workspace:packages/plugin-sdk"],
 

@@ -162,13 +162,13 @@ pub fn suggestion_request(blocks: &[Block], answer: &BlockId) -> Option<SmallReq
 
 /// The user's messages and the agent's answers to them, in order: each run
 /// of the agent's texts is its last, the one the user replied to. A message
-/// a schedule sent is not the user's.
+/// a plugin sent is not the user's.
 fn conversation(blocks: &[Block]) -> Vec<Said<'_>> {
     let mut said = Vec::new();
     let mut answer: Option<&str> = None;
     for block in blocks {
         let user = match block {
-            Block::User(user) if user.schedule.is_none() => Some(text_of(&user.content)),
+            Block::User(user) if user.sent_by.is_none() => Some(text_of(&user.content)),
             Block::Steer(steer) => Some(text_of(&steer.content)),
             Block::Text(text) if !is_blank(&text.text) => {
                 answer = Some(&text.text);

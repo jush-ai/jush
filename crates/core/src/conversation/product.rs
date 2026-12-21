@@ -52,7 +52,6 @@ use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use crate::Core;
-use crate::schedules::commands::schedule_group;
 use crate::notify_commands::notify_group;
 
 /// The product's instructions, the identity that opens every node's system
@@ -186,7 +185,6 @@ impl ToolsetSource for CoreToolsets {
                     conversation_group(self.core.clone()),
                     board_group(self.core.clone()),
                     pin_group(self.core.clone()),
-                    schedule_group(self.core.clone()),
                     providers_group(self.core.clone()),
                     notify_group(self.core.clone()),
                 ], named.as_ref(), &versions)

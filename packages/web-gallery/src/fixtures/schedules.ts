@@ -184,7 +184,7 @@ export function wokenConversationBlocks(id: string, schedule: ConversationSchedu
     {
       type: 'user', id: `${id}-message`, turnId: `${id}-turn`, createdAt: at, model: demoModel,
       content: [{ type: 'text', text: [head, '', 'Compare with the last time and tell me what changed.', ...extra].join('\n') }], preamble: null,
-      schedule: { scheduleId: schedule.id, runId: `${schedule.id}-run`, name: schedule.name, at },
+      sentBy: { plugin: 'schedules', facts: { scheduleId: schedule.id, runId: `${schedule.id}-run`, name: schedule.name, at } },
     },
     { type: 'text', id: `${id}-answer`, createdAt: ago(40 * MINUTE - 40_000), endedAt: ago(40 * MINUTE - 40_000), model: demoModel, text: 'Nothing new since the last check; the count went from 1349 to 1329.' },
   ])

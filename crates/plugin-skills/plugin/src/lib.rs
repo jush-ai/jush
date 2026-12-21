@@ -422,8 +422,9 @@ impl Plugin for Instance {
                     Err(PluginError::undeclared("reply blocks"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
+                Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => {
+                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {

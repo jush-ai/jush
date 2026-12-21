@@ -913,6 +913,22 @@ impl VaultReseal {
         Ok(self.key.seal(seal::Row::ScheduleSecret(id), &secret))
     }
 
+    pub fn schedule_plugin_secret(&self, user: &str, id: &str, name: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        let user = UserId::try_from(user).map_err(|error| error.to_string())?;
+        let secret = self
+            .key
+            .open(seal::Row::ScheduleSecret(id), sealed)
+            .map_err(|error| error.to_string())?;
+        Ok(self.key.seal(
+            seal::Row::PluginSecret {
+                plugin: "schedules",
+                user: &user,
+                name,
+            },
+            &secret,
+        ))
+    }
+
     pub fn credential_values(&self, user: &str, name: &str, id: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
         let user = UserId::try_from(user).map_err(|error| error.to_string())?;
         let values = self

@@ -11,6 +11,11 @@
 //! credentials plugin, each one's values sealed again for the plugin's
 //! secret; their requests, whose commands ended with the server, go.
 //!
+//! The user's schedules become the values and secrets of the server's
+//! schedules plugin: each one with its latest runs and the counts its next
+//! run reads, the calls of its URL that wait for a run, their bodies kept as
+//! blobs, and its URL's secret, sealed again for the plugin's secret.
+//!
 //! A core's database is written under another name and takes its own name when
 //! it is whole. The control database commits last, so a start that stops
 //! anywhere runs the step again: it writes each core's database anew and moves
@@ -18,6 +23,7 @@
 
 use std::path::Path;
 
+use base64::Engine as _;
 use jush_shared_types::Timestamp;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Transaction, params, params_from_iter};
@@ -35,9 +41,6 @@ const OF_CONVERSATIONS: &str = "conversation_id IN (SELECT id FROM conversations
 const OF_PROVIDERS: &str = "provider_id IN (SELECT id FROM providers WHERE owner_user_id = ?1)";
 /// A device of the user, in a condition on a table's `device_id`.
 const OF_DEVICES: &str = "device_id IN (SELECT id FROM devices WHERE user_id = ?1)";
-/// A schedule of the user, in a condition on a table's `schedule_id`.
-const OF_SCHEDULES: &str =
-    "schedule_id IN (SELECT id FROM schedules WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1))";
 /// The row of the user, in a condition on a table's `user_id`.
 const OF_USER: &str = "user_id = ?1";
 
@@ -62,9 +65,6 @@ const TABLES: &[(&str, &str)] = &[
     // A client an issuer gave the whole server: each core keeps using it.
     ("plugin_oauth_clients", "?1 = ?1"),
     ("conversations", OF_USER),
-    ("schedules", OF_CONVERSATIONS),
-    ("schedule_runs", OF_SCHEDULES),
-    ("schedule_calls", OF_SCHEDULES),
     ("pending_wakes", "recipient_id IN (SELECT id FROM conversations WHERE user_id = ?1)"),
     ("running_jobs", OF_CONVERSATIONS),
     ("conversation_devices", OF_CONVERSATIONS),
@@ -133,6 +133,7 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
         }
     }
     transaction.execute_batch(CONTROL_RECORDS)?;
+    transaction.execute_batch("DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;")?;
     for (table, _) in TABLES.iter().rev() {
         transaction.execute_batch(&format!("DROP TABLE {table};"))?;
     }
@@ -227,6 +228,7 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
         copy_rows(transaction, &written, user, table, condition)?;
     }
     copy_credentials(transaction, &written, user, steps)?;
+    copy_schedules(transaction, &written, user, steps)?;
     // A usage row a media job keeps for its end named its user.
     written.execute_batch("UPDATE media_jobs SET usage = json_remove(usage, '$.user');")?;
     written.pragma_update(None, "user_version", version)?;
@@ -286,6 +288,226 @@ fn copy_credentials(from: &Connection, to: &Connection, user: &str, steps: &dyn 
         )?;
     }
     Ok(())
+}
+
+/// The plugin the server keeps its users' schedules in.
+const SCHEDULES_PLUGIN: &str = "schedules";
+
+/// The runs a schedule's value keeps, its latest, as the schedules plugin
+/// keeps them: each change writes the value whole.
+const RUNS_KEPT: usize = 50;
+
+/// A run of a schedule as the schedule's value keeps it, and what its
+/// counts read.
+struct ScheduleRun {
+    at: i64,
+    cause: String,
+    state: String,
+    turn: Option<String>,
+    document: serde_json::Value,
+}
+
+/// Writes the schedules of `user` as the schedules plugin keeps them
+/// (`crates/plugin-schedules/plugin/src/store.rs`): each one, with its
+/// latest runs and the counts its next run reads, as the value
+/// `schedule.<id>`; each call of its URL that waits for a run as the value
+/// `call.<id>.<at>-<number>`, its body a blob; and its URL's secret, sealed
+/// again, as the secret its id in lowercase names.
+fn copy_schedules(from: &Connection, to: &Connection, user: &str, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(
+        "SELECT id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy, prompt, paused, since,
+                secret, watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id,
+                (SELECT archived_at IS NOT NULL FROM conversations WHERE id = schedules.conversation_id) AS archived
+           FROM schedules WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)",
+    )?;
+    let mut rows = rows.query([user])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get("id")?;
+        let time_zone: String = row.get("time_zone")?;
+        let runs = schedule_runs(from, &id)?;
+        let woke: Vec<i64> = runs
+            .iter()
+            .filter(|run| run.turn.is_some() && run.cause != "end")
+            .map(|run| run.at)
+            .collect();
+        let latest = |cause: &str| runs.iter().filter(|run| run.cause == cause).map(|run| run.at).max();
+        let watch = match (
+            row.get::<_, Option<Vec<u8>>>("watch_stdout")?,
+            row.get::<_, Option<Vec<u8>>>("watch_digest")?,
+            row.get::<_, Option<i64>>("watch_exit")?,
+            row.get::<_, Option<i64>>("watch_checked_at")?,
+        ) {
+            (Some(stdout), Some(digest), Some(exit), Some(checked)) => serde_json::json!({
+                "stdout": base64::engine::general_purpose::STANDARD.encode(stdout),
+                "digest": hex::encode(digest),
+                "exit": exit,
+                "checkedAt": time(checked)?,
+            }),
+            _ => serde_json::Value::Null,
+        };
+        let deliveries = copy_calls(from, to, user, &id, steps)?;
+        let trigger: serde_json::Value = serde_json::from_str(&row.get::<_, String>("trigger")?).map_err(corrupt)?;
+        let mut record = serde_json::Map::new();
+        let mut put = |key: &str, value: serde_json::Value| record.insert(key.to_owned(), value);
+        put("conversation", row.get::<_, String>("conversation_id")?.into());
+        put("agent", row.get::<_, Option<String>>("agent_id")?.into());
+        put("name", row.get::<_, String>("name")?.into());
+        put("trigger", trigger);
+        put("timeZone", time_zone.clone().into());
+        put("maxRunsPerDay", row.get::<_, Option<i64>>("max_runs_per_day")?.into());
+        put("ifBusy", row.get::<_, String>("if_busy")?.into());
+        put("prompt", row.get::<_, String>("prompt")?.into());
+        put("paused", (row.get::<_, i64>("paused")? != 0).into());
+        put("archived", (row.get::<_, i64>("archived")? != 0).into());
+        put("since", time(row.get("since")?)?);
+        put("watch", watch);
+        put("createdAt", time(row.get("created_at")?)?);
+        put("updatedAt", time(row.get("updated_at")?)?);
+        put("createdIn", serde_json::Value::Null);
+        put("labels", serde_json::json!({}));
+        put("assignment", serde_json::Value::Null);
+        put("editedIn", serde_json::Value::Null);
+        put("endsAt", serde_json::Value::Null);
+        put("ended", false.into());
+        put("woke", woke.len().into());
+        put("lastWoke", woke.iter().max().copied().map(time).transpose()?.into());
+        put("day", day_count(&runs, &time_zone)?);
+        put("lastTime", latest("time").map(time).transpose()?.into());
+        put("lastDone", latest("done").map(time).transpose()?.into());
+        put("deliveries", deliveries.into());
+        put(
+            "runs",
+            runs.into_iter().take(RUNS_KEPT).map(|run| run.document).collect::<Vec<_>>().into(),
+        );
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
+            params![SCHEDULES_PLUGIN, format!("schedule.{id}"), serde_json::Value::Object(record).to_string()],
+        )?;
+        if let Some(sealed) = row.get::<_, Option<Vec<u8>>>("secret")? {
+            let name = id.to_ascii_lowercase();
+            let sealed = steps
+                .schedule_plugin_secret(user, &id, &name, &sealed)
+                .map_err(|error| corrupt_text(&error))?;
+            to.execute(
+                "INSERT INTO plugin_secrets (plugin, name, sealed, revision) VALUES (?1, ?2, ?3, 1)",
+                params![SCHEDULES_PLUGIN, name, sealed],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The runs of the schedule `id`, newest first.
+fn schedule_runs(from: &Connection, id: &str) -> rusqlite::Result<Vec<ScheduleRun>> {
+    let mut rows = from.prepare(
+        "SELECT id, cause, at, task_id, state, note, line, turn_id, agent_id, notified
+           FROM schedule_runs WHERE schedule_id = ?1 ORDER BY at DESC, rowid DESC",
+    )?;
+    let mut rows = rows.query([id])?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let at: i64 = row.get("at")?;
+        let cause: String = row.get("cause")?;
+        let state: String = row.get("state")?;
+        let turn: Option<String> = row.get("turn_id")?;
+        let note = row
+            .get::<_, Option<String>>("note")?
+            .map(|note| serde_json::from_str::<serde_json::Value>(&note).map_err(corrupt))
+            .transpose()?;
+        let document = serde_json::json!({
+            "id": row.get::<_, String>("id")?,
+            "cause": cause,
+            "at": time(at)?,
+            "task": row.get::<_, Option<String>>("task_id")?,
+            "state": state,
+            "note": note,
+            "line": row.get::<_, Option<String>>("line")?,
+            "turn": turn,
+            "agent": row.get::<_, Option<String>>("agent_id")?,
+            "notified": row.get::<_, i64>("notified")? != 0,
+        });
+        runs.push(ScheduleRun { at, cause, state, turn, document });
+    }
+    Ok(runs)
+}
+
+/// The count a schedule's daily limit reads: its runs not skipped since
+/// the start of the day of the latest of them, in its time zone `zone`;
+/// none without such a run, or for a zone this release does not know.
+fn day_count(runs: &[ScheduleRun], zone: &str) -> rusqlite::Result<serde_json::Value> {
+    let counted = |run: &&ScheduleRun| run.state != "skipped";
+    let (Ok(zone), Some(latest)) = (jiff::tz::TimeZone::get(zone), runs.iter().find(counted)) else {
+        return Ok(serde_json::Value::Null);
+    };
+    let date = jiff::Timestamp::from_millisecond(latest.at)
+        .map_err(corrupt)?
+        .to_zoned(zone.clone())
+        .date();
+    let Ok(start) = zone.to_ambiguous_zoned(date.to_datetime(jiff::civil::Time::midnight())).compatible() else {
+        return Ok(serde_json::Value::Null);
+    };
+    let start = start.timestamp().as_millisecond();
+    let ran = runs.iter().filter(counted).filter(|run| run.at >= start).count();
+    Ok(serde_json::json!({ "start": time(start)?, "ran": ran }))
+}
+
+/// Writes each call of the schedule `id`'s URL that waits for a run as the
+/// schedules plugin keeps it, its body a blob of `user`'s, and answers the
+/// delivery IDs its calls carried, with when each came, oldest first.
+fn copy_calls(
+    from: &Connection,
+    to: &Connection,
+    user: &str,
+    id: &str,
+    steps: &dyn ControlSteps,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let mut rows = from.prepare(
+        "SELECT id, at, delivery_id, state, method, headers, body FROM schedule_calls
+          WHERE schedule_id = ?1 ORDER BY id",
+    )?;
+    let mut rows = rows.query([id])?;
+    let mut deliveries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let number: i64 = row.get("id")?;
+        let at: i64 = row.get("at")?;
+        if let Some(delivery) = row.get::<_, Option<String>>("delivery_id")? {
+            deliveries.push(serde_json::json!({ "id": delivery, "at": time(at)? }));
+        }
+        if row.get::<_, String>("state")? != "pending" {
+            continue;
+        }
+        let headers: serde_json::Value = serde_json::from_str(&row.get::<_, String>("headers")?).map_err(corrupt)?;
+        let body: Vec<u8> = row.get("body")?;
+        let body = match body.is_empty() {
+            true => None,
+            false => Some(steps.put_blob(user, body).map_err(|error| corrupt_text(&error))?),
+        };
+        let blobs = serde_json::json!(body.iter().collect::<Vec<_>>()).to_string();
+        let document = serde_json::json!({
+            "at": time(at)?,
+            "method": row.get::<_, String>("method")?,
+            "headers": headers,
+            "body": body,
+        });
+        // The time first, its digits padded, so the keys sort in the order
+        // the calls came.
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, ?4)",
+            params![
+                SCHEDULES_PLUGIN,
+                format!("call.{id}.{:015}-{number:08x}", at.max(0)),
+                document.to_string(),
+                blobs
+            ],
+        )?;
+    }
+    Ok(deliveries)
+}
+
+/// The time `millisecond` names, as a value of a plugin's holds it.
+fn time(millisecond: i64) -> rusqlite::Result<serde_json::Value> {
+    let time = Timestamp::from_millisecond(millisecond).map_err(corrupt)?;
+    serde_json::to_value(time).map_err(corrupt)
 }
 
 /// Copies `table`'s rows that `condition` picks for `user`, in the columns the

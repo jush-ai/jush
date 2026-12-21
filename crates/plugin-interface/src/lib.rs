@@ -46,6 +46,7 @@
 //! This crate must not implement a plugin or a transport to a process, depend
 //! on the agent's crates, or carry a live object in any message.
 
+mod conversations;
 mod manifest;
 mod plugin;
 mod port;
@@ -61,6 +62,10 @@ pub use manifest::{
 pub use web::{
     SecretName, SecretNameError, StoredSecret, WebFailure, WebHeader, WebMethod, WebRequest,
     WebResponse,
+};
+pub use conversations::{
+    AgentFacts, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, TurnError, TurnStanding,
+    conversation_name, first_bytes, turn_end_words,
 };
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled};
 pub use port::{

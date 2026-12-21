@@ -112,7 +112,7 @@ const core = await jush.open('/srv/bot/data/team-a')
   addresses and plugins and opens its cores again, and goes on.
 
 The process answers only your services and its runners. A call from
-outside, such as one of a schedule's URL, reaches your server at an
+outside, such as a plugin's sign-in return, reaches your server at an
 address of yours, which hands it on: see
 [Your server's addresses](#your-servers-addresses).
 
@@ -233,9 +233,9 @@ the commands with the runner, and so does revoking the device.
 Commands run in the time zone and languages of the browser that last
 showed the core's pages, and in `en-US` and UTC before one did. A
 conversation's browser starts in them: a site shows its text in that
-language, and a page its times in that zone. A new schedule counts in that
-zone too, and each turn tells the model the time in it. Set them for the
-core's work with `commandLocale`, which no page changes:
+language, and a page its times in that zone. Each turn tells the model the
+time in that zone. Set them for the core's work with `commandLocale`, which
+no page changes:
 
 ```ts
 await core.updatePreferences({ commandLocale: { timeZone: 'Asia/Shanghai', languages: ['zh-CN'] } })
@@ -378,10 +378,10 @@ const desk = await core.conversations.create({
   model,
   target,
   systemPrompt: "You are the help desk's assistant. You answer the team's questions about their accounts, in the team's chat: plain text, no links.",
-  commands: ['browser', 'schedule', 'tickets'],
+  commands: ['browser', 'web', 'tickets'],
 })
 // Try the next version of the commands in this conversation alone:
-await desk.update({ commands: ['browser', 'schedule', 'tickets-next'] })
+await desk.update({ commands: ['browser', 'web', 'tickets-next'] })
 ```
 
 A core an earlier release made kept a list of plugin ids, `plugins`, which
@@ -407,7 +407,7 @@ const desk = await core.conversations.create({
   model,
   target,
   systemPrompt: "You are the help desk's assistant. …",
-  commands: ['schedule', 'tickets'],
+  commands: ['web', 'tickets'],
   projectInstructions: false,
 })
 ```
@@ -439,7 +439,7 @@ A model request that fails in a way waiting can fix, such as a gateway that
 refuses connections while it restarts, an HTTP 5xx or throttling, is sent
 again until it has spent 3 minutes failing, after random waits below a cap
 that doubles from 1 second to 30. A service still away then fails the turn,
-also one a schedule or another conversation woke: the conversation's
+also one another conversation woke: the conversation's
 `status` in `core.state` becomes `error`, its `error` block's `code` says
 why, such as `overloaded`, and `resume()` finishes the turn once the
 service is back.
@@ -628,69 +628,6 @@ naming its place in the history and why:
   text: read it whole with `history.block`;
 - two files under one attachment number.
 
-## Schedules
-
-A schedule wakes its conversation with a message: at set times, when a
-command's output changes, when its URL is called, or when another
-conversation finishes. The conversation's agent makes one with
-`jush schedule`; your program makes, changes, runs and removes any
-conversation's schedules with `conversation.schedules`, which takes the same
-fields:
-
-```ts
-const { schedule } = await conversation.schedules.create({
-  name: 'Daily report',
-  trigger: { kind: 'time', timing: { kind: 'cron', expression: '0 10 * * 1-5' } },
-  timeZone: 'America/New_York',
-  prompt: 'Post the daily report.',
-})
-await conversation.schedules.update(schedule.id, { paused: true })
-await conversation.schedules.run(schedule.id)
-const runs = await conversation.schedules.runs(schedule.id)
-await conversation.schedules.remove(schedule.id)
-```
-
-A schedule may end: `endsAt` stops it at that time, and its end wakes the
-conversation once with a message that says it ended, how often it woke the
-conversation and what it waited for, then deletes it, so a wait such as
-"until the document is readable, at most 7 days" needs no second schedule
-to remove the first:
-
-```ts
-await conversation.schedules.create({
-  name: 'Design doc readable',
-  trigger: { kind: 'change', command: './can-read.sh', everyMinutes: 1 },
-  prompt: 'The design doc is readable now; go on with the review.',
-  endsAt: new Date(Date.now() + 7 * 24 * 3_600_000).toISOString(),
-})
-```
-
-Until its end, the schedule fires as one without an end does. A schedule
-that is off at its end, paused or of an archived conversation, is deleted
-without waking it, and a once schedule takes no end. `update(id, { endsAt })`
-sets a new end, and `endsAt: null` removes it. The end's run has
-`cause: 'end'`.
-
-A new schedule starts from the defaults of `jush schedule create`, every day
-at 09:00, and is on unless the patch says `paused: true`. `create` and
-`update` answer the schedule with `secret`, a URL trigger's secret when the
-call made one, and null otherwise: it is the only time the secret is shown.
-A URL trigger's address is your server's, which hands its calls to
-`jush.schedules.call`: see [Your server's addresses](#your-servers-addresses).
-
-`runs(id, before?)` answers 50 runs at most, newest first; pass the last
-one's id as `before` for the 50 before it. Each run says what fired it
-(`cause`) and the turn its message started (`turn`), whose id is the
-message's: null until the message goes, such as in the answer of `run`,
-and for a run skipped before it went. A schedule's `createdIn` and
-`editedIn` name the agent's turn that made it and that last changed what it
-does; both are null when your program did. Its `agent` is the subagent it
-wakes, the one that made it; null for the main agent, which wakes for a
-schedule your program made.
-
-Each conversation in `core.state` lists its schedules with their next time
-and last run, and `core.on('state')` hears of each change and each run.
-
 ## Plugins
 
 A plugin gives the agents commands that your program runs. The following
@@ -767,7 +704,9 @@ commands: {
 
 A plugin can also add a context block before each request (`context`),
 search a conversation's project (`projectSearch`), follow conversations
-being deleted or forked, and work while a core runs: `opened` is called
+being deleted, forked, archived or restored, hear a conversation start or
+stop running with its latest ended turn (`onConversationRunning`), and
+work while a core runs: `opened` is called
 each time a core opens, and its `port.signal` aborts as the core closes.
 `fixed: true` keeps a plugin on for everyone, with no switch to turn it off.
 A command that waits for the user says so with
@@ -927,21 +866,19 @@ those of the work whose end opened its turn.
   work, or another conversation her turn sent a message to with
   `--wake-when-done`. What ends while Bob's turn runs joins that turn,
   which keeps Bob's.
-- A schedule the agent makes during Alice's work runs with her labels.
 
-After a message that names no labels, as one from the app or from a
-schedule your program or the user made, the calls carry none, and neither
-does a turn that the end of work it started opens. Nor do the calls
+After a message that names no labels, as one from the app, the calls carry
+none, and neither does a turn that the end of work it started opens. Nor
+do the calls
 outside an agent's work, such as a title's or the suggested replies after
 a turn.
 
 A call's `assignment` is the id of the message that handed its agent the
 work: the id you sent the message under, a side question's or its
-follow-up's (`sideQuestions.followUp(side, input, messageId)`), or a
-schedule run's `turn`. The turns that continue that work share it, as they
-share its labels: those a background command's end, a subagent's end or
-another conversation's end opens, a retry, a resume or a compaction, and
-the runs of a schedule the agent made then. A steer joins the running
+follow-up's (`sideQuestions.followUp(side, input, messageId)`). The turns
+that continue that work share it, as they share its labels: those a
+background command's end, a subagent's end or another conversation's end
+opens, a retry, a resume or a compaction. A steer joins the running
 turn's assignment. What continues work that names no assignment, such as
 work begun before assignments were kept, names none either. So a report
 grouped by `assignment` sums each piece of work, and a program that names
@@ -1009,8 +946,7 @@ core, is refused.
 A row can be read a moment before `conversation.history.commandOutput` has
 its command's output. A conversation's deletion removes its rows, which
 hold its scripts. Commands that ended before the core kept the history
-have none, and so do `device.exec` and a schedule's watch command, which
-no agent ran.
+have none, and so does `device.exec`, which no agent ran.
 
 ## Searching every conversation's history
 
@@ -1130,9 +1066,9 @@ async function answer(request: Request): Promise<Response> {
 - `allow` lists what the page may do beyond reading, each a
   `PageOperation`: `send`, `attach`, `steer`, `edit`, `stop`, `retry`,
   `compact`, `clear`, `ask`, `messageAgents`, `fork`, `delete`,
-  `rename`, `chooseModel`, `chooseDevice`, `chooseWorkflow`, `pins`,
-  `schedules`, and the windows `files`, `writeFiles`, `changes`, `browser`,
-  `simulators`, `plugins`. The page shows no control of the rest, and the
+  `rename`, `chooseModel`, `chooseDevice`, `chooseWorkflow`, `pins`, and
+  the windows `files`, `writeFiles`, `changes`, `browser`, `simulators`,
+  `plugins`. The page shows no control of the rest, and the
   core refuses it. An operation a later version adds is on no page until you
   name it.
 - `page.accept` takes a WebSocket of the standard interface, as Deno's
@@ -1147,35 +1083,28 @@ async function answer(request: Request): Promise<Response> {
 
 ## Your server's addresses
 
-Two kinds of call come from outside, and reach your server, not Jush: a
-system that calls a schedule's URL, and a plugin's vendor that sends the
-browser back once the user signed in, such as Exa for the `web` plugin's
-search. Tell Jush where your server takes each, as URI templates whose
-`{name}`s Jush fills:
+One kind of call comes from outside, and reaches your server, not Jush: a
+plugin's vendor that sends the browser back once the user signed in, such
+as Exa for the `web` plugin's search. Tell Jush where your server takes it,
+as a URI template whose `{name}`s Jush fills:
 
 ```ts
 const jush = await Jush.start({
   plugins: [chat],
   addresses: {
-    schedule: 'https://bot.example.com/hooks/{id}',
     signInReturn: 'https://bot.example.com/sign-in/{core}/{plugin}',
   },
 })
 ```
 
-- `schedule` holds `{id}`, the schedule's id. `jush schedule create --url`
-  and `jush schedule show` print the address filled.
 - `signInReturn` may hold `{core}`, the core's id (`core.id`), and
   `{plugin}`, the plugin's: leave out what your server knows from its own
   session. The core registers the address with the vendor itself.
 - A template that holds another name or a fragment (`#…`), or that is no
   `http` or `https` URL once filled, fails `Jush.start` and
-  `Jush.connect`. Without `schedule`, a URL schedule has no address;
-  without `signInReturn`, a plugin's sign-in is refused.
-- Jush fills a template each time it writes the address: change it, and
-  the address of every URL schedule changes with it, its secret kept.
+  `Jush.connect`. Without `signInReturn`, a plugin's sign-in is refused.
 
-Your server answers each call at its route, and hands it to Jush. With
+Your server answers the call at its route, and hands it to Jush. With
 `Bun.serve`, as with any server that gives a standard `Request`:
 
 ```ts
@@ -1183,17 +1112,6 @@ const text = (body: string) => new Response(body, { headers: { 'content-type': '
 
 Bun.serve({
   routes: {
-    '/hooks/:id': {
-      POST: async (request) => {
-        const called = await jush.schedules.call(request.params.id, request)
-        if (called.type === 'taken') {
-          return new Response(null, { status: 202 })
-        }
-        console.info('A schedule call was refused', request.params.id, called.reason)
-        const status = { unknown: 404, secret: 404, tooMany: 429, tooLarge: 413 }[called.reason]
-        return new Response(null, { status })
-      },
-    },
     '/sign-in/:core/:plugin': async (request) => {
       const { core, plugin } = request.params
       const query = new URL(request.url).searchParams
@@ -1203,33 +1121,6 @@ Bun.serve({
   },
 })
 ```
-
-`jush.schedules.call(id, request)` passes the call to the open core that
-holds the schedule as it came, so a GitHub signature over its body
-verifies. It answers `{ type: 'taken' }` or `{ type: 'refused', reason }`:
-
-| `reason` | When |
-| --- | --- |
-| `unknown` | No open core holds a URL schedule of the id. |
-| `secret` | The call carries the secret neither as `Authorization: Bearer` nor in GitHub's `X-Hub-Signature-256`. |
-| `tooMany` | The schedule took 30 calls in the last minute. |
-| `tooLarge` | The body is over 1 MiB, or the headers are over 64 KiB. |
-
-- `taken` means the schedule keeps the call, not that a run started: a run
-  starts 30 seconds after the last call of a burst, or 2 minutes after its
-  first; a call whose `X-GitHub-Delivery` or `Idempotency-Key` came in the
-  last hour is answered as the first; a paused schedule keeps its calls.
-  The runs are in `conversation.schedules.runs(id)`.
-- Answer `unknown` and `secret` alike, as above, so a caller cannot tell
-  which addresses exist. Limit how often one caller may call addresses
-  that are none, as you limit your other routes: Jush does not see the
-  caller's address.
-- Your route decides which methods it takes: Jush checks a call whatever
-  its method.
-- A call whose body breaks off, as when its sender goes away, fails with
-  the body's error, as reading the request would; one whose body stops
-  coming for a minute fails with a `JushError` whose `code` is
-  `transfer_stalled`.
 
 `jush.plugins.completeSignIn({ core, plugin, query })` takes the query the
 browser came back with, as `URLSearchParams`, a string or a record. It

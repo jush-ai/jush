@@ -27,8 +27,6 @@
 //!                         PUT /addresses {templates}    where the program
 //!                                                       serves the calls
 //!                                                       from outside
-//!                         POST /schedules/calls?id=     a call of a
-//!                                                       schedule's URL
 //!                         POST /sign-ins                a sign-in's return
 //! ```
 //!
@@ -283,7 +281,6 @@ impl Process {
             sources: Arc::default(),
             uploads: Arc::default(),
             pages: PageTuning::default(),
-            schedule_owners: cores.clone(),
             claims,
         };
         let closing = CancellationToken::new();
@@ -366,10 +363,6 @@ fn routes(process: Arc<Process>) -> Router {
         .route("/cores", post(open))
         .route("/cores/{id}", delete(close))
         .route("/addresses", put(addresses::declare))
-        .route(
-            "/schedules/calls",
-            post(addresses::schedule_call).layer(axum::extract::DefaultBodyLimit::max(addresses::CALL_LIMIT)),
-        )
         .route("/sign-ins", post(addresses::complete_sign_in))
         // A route with parameters would give them to the core's routes too.
         .fallback(core_call)

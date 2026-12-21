@@ -109,7 +109,6 @@ import {
   type ProductState,
   type ReadRequest,
   type SidebarReorder,
-  type SchedulePatch,
   type SuggestedReplyUse,
 } from '@jush-agent/protocol'
 import type { WorkflowChoice } from '@jush-agent/protocol'
@@ -128,6 +127,9 @@ import type { PendingSubmissionState } from '@jush-agent/web-ui/agent/types'
 import { applyConversationEvent, describeAttachments, describeReplyBlocks, takeAgents, updateLiveStatus } from './activity'
 import { composerWriting, createRecordSync, draftFile, editedMessage, newRecord, wholeListed, type Message, type Writing } from './record'
 import { createConversationHistoryReads } from './history'
+import { SCHEDULES, withSchedules } from './schedules'
+import type { DeleteSchedule, UpdateSchedule } from '@jush-agent/plugin-schedules'
+import { callPlugin } from '../plugins/host'
 import type { SideWriting } from './side-questions'
 import { createConversationCopies } from './offline'
 import { readConversationCopy, readNodeCopy } from '../state/offline'
@@ -437,7 +439,6 @@ export const useConversations = defineStore('conversations', () => {
       | 'pinned'
       | 'archived'
       | 'archivedAt'
-      | 'schedules'
       | 'target'
       | 'worktree'
       | 'revision'
@@ -455,7 +456,6 @@ export const useConversations = defineStore('conversations', () => {
       pinned: record.pinned,
       archived: record.archived,
       archivedAt: record.archivedAt,
-      schedules: record.schedules,
       target: record.target,
       projectId:
         record.target.kind === 'project' ? record.target.projectId : null,
@@ -947,7 +947,6 @@ export const useConversations = defineStore('conversations', () => {
           workspaceId: draft.local.conversation.workspaceId ?? useWorkspaces().current ?? '',
           // A draft is created where the page chose, never in a worktree.
           worktree: null,
-          schedules: [],
           waitsForUser: 0,
           unreadWaitsForUser: 0,
           status: 'idle',
@@ -2906,7 +2905,6 @@ export const useConversations = defineStore('conversations', () => {
       pinned: false,
       archived: false,
       archivedAt: null,
-      schedules: [],
       target: projectId
         ? { kind: 'project', projectId: projectId }
         : { kind: 'cloud' },
@@ -3356,23 +3354,17 @@ export const useConversations = defineStore('conversations', () => {
     if (!conversation || conversation.persistence !== 'synced') {
       return
     }
-    const change = product.change(`conversation:${id}`, (state) =>
-      withConversation(state, id, (record) => ({
-        ...record,
-        schedules: record.schedules.map((each) => (each.id === schedule
-          ? { ...each, paused, nextAt: paused ? null : each.nextAt }
-          : each)),
-      })))
+    const change = product.change(`plugin:${SCHEDULES}`, (state) =>
+      withSchedules(state, id, (schedules) => schedules.map((each) => (each.id === schedule
+        ? { ...each, paused, nextAt: paused ? null : each.nextAt }
+        : each))))
     const signal = lifetime.signal
     await writes
       .run(id, async () => {
         signal.throwIfAborted()
         change.send()
-        await apiRequest(`/conversations/${encodeURIComponent(id)}/schedules/${encodeURIComponent(schedule)}`, {
-          method: 'PATCH',
-          signal,
-          ...jsonBody({ paused } satisfies SchedulePatch),
-        })
+        const params: UpdateSchedule = { id: schedule, paused }
+        await callPlugin(SCHEDULES, 'update', params, { conversation: id, device: null }, { signal })
         change.land()
       })
       .catch((error) => {
@@ -3390,20 +3382,15 @@ export const useConversations = defineStore('conversations', () => {
     if (!conversation || conversation.persistence !== 'synced') {
       return
     }
-    const change = product.change(`conversation:${id}`, (state) =>
-      withConversation(state, id, (record) => ({
-        ...record,
-        schedules: record.schedules.filter((each) => each.id !== schedule),
-      })))
+    const change = product.change(`plugin:${SCHEDULES}`, (state) =>
+      withSchedules(state, id, (schedules) => schedules.filter((each) => each.id !== schedule)))
     const signal = lifetime.signal
     await writes
       .run(id, async () => {
         signal.throwIfAborted()
         change.send()
-        await apiRequest(`/conversations/${encodeURIComponent(id)}/schedules/${encodeURIComponent(schedule)}`, {
-          method: 'DELETE',
-          signal,
-        })
+        const params: DeleteSchedule = { id: schedule }
+        await callPlugin(SCHEDULES, 'delete', params, { conversation: id, device: null }, { signal })
         change.land()
       })
       .catch((error) => {

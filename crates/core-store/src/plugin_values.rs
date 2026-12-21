@@ -120,6 +120,20 @@ impl CoreStore {
         .await
     }
 
+    /// Whether any of `plugins` keeps a value.
+    pub async fn keeps_values_of(&self, plugins: Vec<String>) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached("SELECT 1 FROM plugin_values WHERE plugin = ?1 LIMIT 1")?;
+            for plugin in &plugins {
+                if statement.exists(params![plugin])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
     /// Every value of `plugin`'s for `user`, by key.
     pub async fn plugin_values(
         &self,

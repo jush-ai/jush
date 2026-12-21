@@ -1056,6 +1056,7 @@ async fn run_plugin(
         call_id: "call-1".to_owned(),
         resumed: false,
         pipes: None,
+        woken_by: None,
     };
     let port = PluginPort::new(transport.clone(), CancellationToken::new());
     let user: UserId = serde_json::from_value(json!("user-1")).expect("user id");

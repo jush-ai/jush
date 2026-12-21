@@ -16,7 +16,6 @@ use crate::connection::PageTuning;
 use crate::debug::DebugLinks;
 use crate::html_view::HtmlGrants;
 use crate::page::PageUploads;
-use crate::schedules::ScheduleOwners;
 use crate::sources::SourceDocuments;
 
 /// What the routes reach. Cloning it is cheap.
@@ -37,8 +36,6 @@ pub struct Api {
     pub uploads: Arc<AttachmentUploads>,
     /// How a page's connection is timed.
     pub pages: PageTuning,
-    /// Which core holds a schedule whose URL is called.
-    pub schedule_owners: Arc<dyn ScheduleOwners>,
     /// The runners waiting to be paired.
     pub claims: Arc<PendingClaims>,
 }

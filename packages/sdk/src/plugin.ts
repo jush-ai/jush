@@ -96,6 +96,13 @@ export interface PluginDefinition {
   projectSearch?(request: Extract<PluginRequest, { type: 'project_search' }>, port: PluginPort): Promise<Extract<Reply, { type: 'project' }>>
   onConversationDeleted?(request: Extract<PluginRequest, { type: 'conversation_deleted' }>, port: PluginPort): Promise<void>
   onConversationForked?(request: Extract<PluginRequest, { type: 'conversation_forked' }>, port: PluginPort): Promise<void>
+  /** The user archived or restored a conversation. */
+  onConversationArchived?(request: Extract<PluginRequest, { type: 'conversation_archived' }>, port: PluginPort): Promise<void>
+  /**
+   * A conversation started or stopped running, with the main agent's latest
+   * ended turn.
+   */
+  onConversationRunning?(request: Extract<PluginRequest, { type: 'conversation_running' }>, port: PluginPort): Promise<void>
   /**
    * Called once each time a core opens, for work the plugin does
    * while the core runs, such as a timer: `port.signal` aborts as the core
@@ -127,7 +134,10 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     features: [],
     context: definition.context !== undefined,
     projectSearch: definition.projectSearch !== undefined,
-    conversations: definition.onConversationDeleted !== undefined || definition.onConversationForked !== undefined,
+    conversations: definition.onConversationDeleted !== undefined
+      || definition.onConversationForked !== undefined
+      || definition.onConversationArchived !== undefined,
+    running: definition.onConversationRunning !== undefined,
     streams: [],
     fixed: definition.fixed === true,
     opened: definition.opened !== undefined,
@@ -416,6 +426,12 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
       return { type: 'done' }
     case 'conversation_forked':
       await definition.onConversationForked?.(call, port)
+      return { type: 'done' }
+    case 'conversation_archived':
+      await definition.onConversationArchived?.(call, port)
+      return { type: 'done' }
+    case 'conversation_running':
+      await definition.onConversationRunning?.(call, port)
       return { type: 'done' }
     case 'opened':
       await definition.opened?.(call, port)

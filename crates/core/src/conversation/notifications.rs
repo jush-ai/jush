@@ -9,11 +9,12 @@
 //! The core decides what notifies; its starter decides where each goes and
 //! delivers it, and says whether a page already showed it.
 //!
-//! A turn notifies only when the user asked for it: one a schedule's message
+//! A turn notifies only when the user asked for it: one a plugin's message
 //! or another conversation's started notifies nothing
 //! (`jush_agent_session::AgentSession::take_turn_ends_asked_by_user`), and its
-//! agent tells what is worth telling with `jush notify send`. A schedule's
-//! run queued behind the user's turn never hides it (§ Telling turns apart).
+//! agent tells what is worth telling with `jush notify send`. A plugin's
+//! message queued behind the user's turn never hides it (§ Telling turns
+//! apart).
 //! The same end, kept on the conversation's row, is what alone marks the
 //! conversation unread in the sidebar, so a dot and a notification never
 //! disagree.
@@ -49,6 +50,7 @@ use jush_shared_types::BlockId;
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::push::{ANSWER_START_CHARS, PushMessage};
 
+use super::wakes::last_ended_turn;
 use crate::Core;
 
 /// What the core keeps for the notifications of its conversations.
@@ -68,10 +70,10 @@ impl Core {
 
     /// Follows the conversation's status: as its tree starts to run, notes
     /// the turn that had ended last; as it rests after work that ended a
-    /// turn, runs the schedules that wait for it to finish
-    /// (`Core::fire_done`), and notifies of the latest turn the user asked
-    /// for that ended since and no ACP client shows, unless the user stopped
-    /// the last one. Called on each change of the tree's status.
+    /// turn, settles the wakes that wait for it, and notifies of the latest
+    /// turn the user asked for that ended since and no ACP client shows,
+    /// unless the user stopped the last one. Called on each change of the
+    /// tree's status.
     pub(crate) fn follow_turn_end(&self, conversation: &ConversationId) {
         if self.is_closing() {
             return;
@@ -103,20 +105,16 @@ impl Core {
                 let Some(before) = working.remove(conversation) else {
                     return;
                 };
-                let Some(last) = session.ended_turn_result() else {
+                let Some(last) = last_ended_turn(&session) else {
                     return;
                 };
                 if before.as_ref() == Some(&last.id) {
                     return;
                 }
-                let error = match last.outcome {
-                    TurnOutcome::Failed => session.failed_turn().map(|failure| failure.message),
-                    _ => None,
-                };
-                self.fire_done(conversation, last.clone(), error.clone());
-                self.settle_wakes_at_rest(conversation, last.clone(), error);
+                let stopped = last.outcome == jush_web_api_protocol::conversations::TurnOutcome::Stopped;
+                self.settle_wakes_at_rest(conversation, last);
                 // A turn the user stopped last says the user was there.
-                if last.outcome == TurnOutcome::Stopped {
+                if stopped {
                     return;
                 }
                 let Some(ended) = asked.map(|asked| asked.end) else {
@@ -180,7 +178,7 @@ impl Core {
 
     /// Sends `message` to the user through the starter; a failure is logged.
     async fn notify(&self, message: PushMessage) {
-        if let Err(error) = self.starter().notify(message).await {
+        if let Err(error) = self.starter().notify(message, None).await {
             tracing::warn!(event = "notification.failed", user = %self.user(), error = &error as &dyn std::error::Error, "a notification was not sent");
         }
     }

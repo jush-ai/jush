@@ -13,7 +13,7 @@ use jush_core_store::devices::DeviceRecord;
 use jush_core_sync::Part;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
-use jush_shared_types::ScheduleId;
+use jush_shared_types::SentBy;
 use jush_web_api_protocol::connection::LaneTarget;
 use jush_web_api_protocol::conversations::ConversationShares;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
@@ -241,10 +241,6 @@ impl Starter for ProgramStarter {
         None
     }
 
-    fn schedule_url(&self, id: &ScheduleId) -> Option<Url> {
-        self.addresses.schedule_url(id)
-    }
-
     fn sign_in_return(&self, plugin: &str) -> Option<Url> {
         self.addresses.sign_in_return(&self.user, plugin)
     }
@@ -257,16 +253,6 @@ impl Starter for ProgramStarter {
         Box::pin(async { Ok(()) })
     }
 
-    /// The process finds the schedule among its cores when its program
-    /// hands on a call of its URL.
-    fn schedule_called_at_url<'a>(&'a self, _: &'a ScheduleId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn schedule_deleted<'a>(&'a self, _: &'a ScheduleId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async { Ok(()) })
-    }
-
     fn conversation_deleted<'a>(&'a self, _: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async { Ok(()) })
     }
@@ -275,7 +261,10 @@ impl Starter for ProgramStarter {
         Box::pin(async { Ok(()) })
     }
 
-    fn notify(&self, message: PushMessage) -> LocalBoxFuture<'_, Result<Notified, StorageError>> {
+    /// A program's process sends its plugins no message (`Request::Starter`),
+    /// so `woken_by` goes nowhere: a program's own plugin reads it on the
+    /// command it serves.
+    fn notify(&self, message: PushMessage, _: Option<SentBy>) -> LocalBoxFuture<'_, Result<Notified, StorageError>> {
         Box::pin(async move { Ok(self.starter_lane.notify(message).await) })
     }
 

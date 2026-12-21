@@ -19,6 +19,7 @@
     "crates/plugin-web/page",
     "crates/plugin-widget/page",
     "crates/plugin-credentials/page",
+    "crates/plugin-schedules/page",
     "packages/web-gallery",
     "packages/web",
     "packages/site",

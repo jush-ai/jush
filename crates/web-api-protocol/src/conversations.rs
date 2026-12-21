@@ -264,7 +264,7 @@ pub struct ConversationSummary {
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub revision: u64,
     /// How the latest turn the user asked for ended, while the user has not
-    /// read it; null otherwise. A turn another conversation or a schedule
+    /// read it; null otherwise. A turn another conversation or a plugin
     /// started marks nothing.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<UnreadEnd>")]
@@ -279,11 +279,6 @@ pub struct ConversationSummary {
     /// them with the output.
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub unread_waits_for_user: u64,
-    /// The schedules that wake the conversation, newest first: the sidebar
-    /// marks a conversation that has one with an alarm clock, and its
-    /// Schedules menu lists them.
-    #[garde(skip)]
-    pub schedules: Vec<crate::schedules::ConversationSchedule>,
     /// The conversation's work: its tabs under the revision that counts
     /// its changes. The page draws the work's frame and tabs from it as soon
     /// as the conversation is listed.

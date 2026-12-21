@@ -22,7 +22,7 @@
 //! No crate the project uses reads cron expressions over `jiff`'s time zones,
 //! so the five fields are read here.
 
-use jush_web_api_protocol::schedules::{FirstOrLast, MonthDay, Repeat, RepeatUnit, Timing, Task, WeekOfMonth, Weekday};
+use crate::protocol::{FirstOrLast, MonthDay, Repeat, RepeatUnit, Timing, Task, WeekOfMonth, Weekday};
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{Timestamp, ToSpan};
@@ -75,7 +75,7 @@ struct TaskPlan {
     days: u8,
     day: MonthDay,
     month: i8,
-    calendar: Option<super::holidays::Calendar>,
+    calendar: Option<crate::holidays::Calendar>,
 }
 
 /// Why a schedule cannot be read.
@@ -270,7 +270,7 @@ impl TaskPlan {
         let working = matches!(task.day, MonthDay::WorkingDay { .. })
             && matches!(repeat.unit, RepeatUnit::Months | RepeatUnit::Years);
         let calendar = match (&task.holidays, working) {
-            (Some(place), true) => Some(super::holidays::calendar(place).ok_or_else(|| {
+            (Some(place), true) => Some(crate::holidays::calendar(place).ok_or_else(|| {
                 PlanError::Holidays(match &place.region {
                     Some(region) => format!("{} {region}", place.country),
                     None => place.country.clone(),
@@ -362,7 +362,7 @@ impl TaskPlan {
                 first.nth_weekday_of_month(nth, wanted).ok()
             }
             MonthDay::WorkingDay { which } => {
-                let weekdays = super::holidays::Calendar::weekdays();
+                let weekdays = crate::holidays::Calendar::weekdays();
                 let calendar = self.calendar.as_ref().unwrap_or(&weekdays);
                 let mut days = first.series(1.day()).take_while(|day| *day <= last);
                 match which {

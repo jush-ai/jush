@@ -631,7 +631,7 @@ impl<H: DeviceResolver> Connection<H> {
                     id: message_id.clone(),
                     content,
                     comments,
-                    schedule: None,
+                    sent_by: None,
                     labels,
                     assignment_id: opened_assignment(assignment_id, &message_id),
                 };

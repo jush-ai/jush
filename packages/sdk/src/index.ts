@@ -38,7 +38,6 @@ export {
   type JushConnection,
   type JushOptions,
   type JushPlugins,
-  type JushSchedules,
   type SignInReturn,
 } from './jush'
 export {
@@ -62,7 +61,6 @@ export {
   Conversation,
   type ConversationEvent,
   type ConversationPlugins,
-  type ConversationSchedules,
   type ForkOptions,
   type Turn,
 } from './conversation'

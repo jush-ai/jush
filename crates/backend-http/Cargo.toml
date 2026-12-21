@@ -27,6 +27,7 @@ jush-backend-database = { path = "../backend-database" }
 jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
 jush-plugin-host = { path = "../plugin-host" }
+jush-plugin-schedules = { path = "../plugin-schedules/plugin" }
 jush-command-protocol = { path = "../command-protocol" }
 jush-shared-types = { path = "../shared-types" }
 jush-runner-client = { path = "../runner-client", features = ["edge"] }

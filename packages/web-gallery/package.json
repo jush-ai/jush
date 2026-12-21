@@ -14,6 +14,7 @@
     "@jush-agent/plugin-mobile": "workspace:^",
     "@jush-agent/plugin-changes": "workspace:^",
     "@jush-agent/plugin-credentials": "workspace:^",
+    "@jush-agent/plugin-schedules": "workspace:^",
     "@jush-agent/plugin-file-browser": "workspace:^",
     "@jush-agent/plugin-sdk": "workspace:^",
     "@jush-agent/plugin-skills": "workspace:^",

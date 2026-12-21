@@ -19,6 +19,7 @@ import { useResources } from '../state/resources'
 import type { Conversation } from '../state/types'
 import { useWorkspaces } from '../state/workspaces'
 import { useConversationNavigation } from './navigation'
+import { useSchedules } from './schedules'
 import { useConversations } from './store'
 import { useWork } from './work'
 
@@ -26,14 +27,15 @@ import { useWork } from './work'
 const RECENT_CONVERSATIONS = 20
 
 /**
- * The sidebar's row of `conversation`: its own fields and the device it runs
- * on. Every field is named, so a field the row type gains fails to compile
- * here, and a row reads none of the conversation's other state, which
- * changes as it streams.
+ * The sidebar's row of `conversation`: its own fields, the device it runs
+ * on and whether schedules wake it. Every field is named, so a field the row
+ * type gains fails to compile here, and a row reads none of the
+ * conversation's other state, which changes as it streams.
  */
 export function sidebarRow(
   conversation: Conversation,
   resources: ReturnType<typeof useResources>,
+  schedules: ReturnType<typeof useSchedules>,
 ): { [Field in keyof Required<SidebarConversation>]: SidebarConversation[Field] } {
   return {
     id: conversation.id,
@@ -45,7 +47,7 @@ export function sidebarRow(
     unread: conversation.unread,
     needsYou: conversation.needsYou,
     device: resources.conversationDevice(conversation.target),
-    scheduled: conversation.schedules.length > 0,
+    scheduled: schedules.of(conversation.id).length > 0,
     worktree: conversation.worktree,
   }
 }
@@ -66,6 +68,7 @@ export function shownConversation(activeId: Ref<string | null>, router: Router) 
   const product = useProduct()
   const conversations = useConversations()
   const resources = useResources()
+  const schedules = useSchedules()
   const workspaces = useWorkspaces()
   const work = useWork()
   const { open, create } = useConversationNavigation(router)
@@ -109,7 +112,7 @@ export function shownConversation(activeId: Ref<string | null>, router: Router) 
         return null
       return {
         title: conversation.title,
-        status: sidebarRow(conversation, resources),
+        status: sidebarRow(conversation, resources, schedules),
         project: resources.projects.find((project) => project.id === conversation.projectId)?.name ?? null,
       }
     },

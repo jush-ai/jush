@@ -31,10 +31,6 @@ import {
   messageResultsSchema,
   pluginStateAnswerSchema,
   recentCostSchema,
-  scheduleAnswerSchema,
-  scheduleDtoSchema,
-  scheduleRunDtoSchema,
-  scheduleRunsSchema,
   subagentMessageAnswerSchema,
   transcriptPageSchema,
   turnStateSchema,
@@ -50,10 +46,6 @@ import {
   type MessageResults,
   type PluginStateAnswer,
   type RecentCost,
-  type ScheduleAnswer,
-  type ScheduleDto,
-  type SchedulePatch,
-  type ScheduleRunDto,
   type TurnOutcome,
   type TurnState,
 } from '@jush-agent/protocol'
@@ -100,24 +92,6 @@ export type ForkOptions =
   | { through: string; before?: undefined; id?: string }
   | { before: string; through?: undefined; id?: string }
 
-/**
- * A conversation's schedules, as `jush schedule` acts on them; each call is
- * one of the core's routes, and opens no lane.
- */
-export interface ConversationSchedules {
-  /** Makes one from the patch over the defaults `jush schedule create` takes; it is on unless the patch pauses it. */
-  create(patch: SchedulePatch): Promise<ScheduleAnswer>
-  get(id: string): Promise<ScheduleDto>
-  /** Changes what the patch names. */
-  update(id: string, patch: SchedulePatch): Promise<ScheduleAnswer>
-  /** Removes it and its runs' records. */
-  remove(id: string): Promise<void>
-  /** Runs it now, of the repeat's task `task`; resolves with the run as it started, before its message names a turn. */
-  run(id: string, task?: string): Promise<ScheduleRunDto>
-  /** Its runs before the run `before`, newest first, 50 at most; the latest without it. */
-  runs(id: string, before?: string): Promise<ScheduleRunDto[]>
-}
-
 export class Conversation {
   private client: ConversationClient | null = null
   private opening: Promise<ConversationClient> | null = null
@@ -132,7 +106,6 @@ export class Conversation {
   /** Whether the lane dropped again while it was being opened again. */
   private droppedAgain = false
 
-  readonly schedules: ConversationSchedules
   /** Any agent's transcript by pages, and the turns and commands it names. */
   readonly history: ConversationHistory
   readonly sideQuestions: SideQuestions
@@ -161,18 +134,6 @@ export class Conversation {
         z.unknown(),
         input,
       ),
-    }
-    const path = `/conversations/${segment(id)}/schedules`
-    const one = (schedule: string) => `${path}/${segment(schedule)}`
-    this.schedules = {
-      create: (patch) => routes.json('POST', path, scheduleAnswerSchema, patch),
-      get: (schedule) => routes.json('GET', one(schedule), scheduleDtoSchema),
-      update: (schedule, patch) => routes.json('PATCH', one(schedule), scheduleAnswerSchema, patch),
-      remove: (schedule) => routes.send('DELETE', one(schedule)),
-      run: (schedule, task) => routes.json('POST', `${one(schedule)}/runs`, scheduleRunDtoSchema, task === undefined ? {} : { task }),
-      runs: async (schedule, before) => {
-        return (await routes.json('GET', `${one(schedule)}/runs${query({ before })}`, scheduleRunsSchema)).runs
-      },
     }
   }
 

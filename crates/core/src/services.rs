@@ -138,8 +138,6 @@ pub struct CoreServices {
     pub subscriptions_machine: MachineSlot,
     pub operations: Arc<ProviderOperations>,
     pub logins: Arc<LoginFlows>,
-    /// The calls the schedules' URLs took this minute.
-    pub hook_limits: crate::schedules::HookLimits,
     pub runners: RunnerTuning,
     pub conversation_tuning: ConversationTuning,
     /// How a video's job is waited for.
@@ -296,7 +294,6 @@ impl CoreServices {
             subscriptions_machine,
             operations,
             logins,
-            hook_limits: crate::schedules::HookLimits::default(),
             runners,
             conversation_tuning: conversations,
             media_tuning,

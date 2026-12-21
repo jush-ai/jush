@@ -35,7 +35,7 @@ use jush_provider_common::{
     Ahead, EntriesOf, InferenceRequest, PromptCache, ProviderEvent, ProviderFailure,
     ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits, RequestPurpose, ToolDefinition,
 };
-use jush_shared_types::{Attribution, Labels, opened_assignment, ScheduleMark, MessageComment,
+use jush_shared_types::{Attribution, Labels, opened_assignment, SentBy, MessageComment,
     AgentAccount, AgentMessage, BlobRef, Block, BlockId, Clock, CommandId, CommandReport, FailureSource, ReportEvent,
     ModelSelection, NodeId, PendingCall, PendingSteer, ProviderErrorDiagnostics, QueuedMessage, SessionPhase,
     ShellToolView, ShellViewStatus, Timestamp, ToolResultContentBlock, ToolView, TurnId, UserContentBlock,
@@ -464,8 +464,8 @@ pub(super) enum ActionKind {
         content: Vec<UserContentBlock>,
         /// The comments sent with it, which its `user` block keeps.
         comments: Vec<MessageComment>,
-        /// The schedule's run that sent it, which its `user` block keeps.
-        schedule: Option<ScheduleMark>,
+        /// The plugin that sent it, which its `user` block keeps.
+        sent_by: Option<SentBy>,
         /// The labels its program gave it, which its `user` block keeps.
         labels: Labels,
         /// The assignment it continues, which its `user` block keeps; none for one
@@ -1060,7 +1060,7 @@ impl SessionCore {
         message: QueuedMessage,
     ) -> Result<ActionHandle, AdmissionError> {
         self.refuse_admission()?;
-        let QueuedMessage { id, content, comments, schedule, labels, assignment_id } = message;
+        let QueuedMessage { id, content, comments, sent_by, labels, assignment_id } = message;
         if self.took(&BlockId::try_from(id.as_str().to_owned()).expect("a turn id is not empty")) {
             return Ok(ActionHandle::ended(ActionEnd::Duplicate));
         }
@@ -1081,7 +1081,7 @@ impl SessionCore {
             queued_ahead = self.pending.len(),
             "a message was admitted"
         );
-        Ok(self.push_action(ActionKind::Send { content, comments, schedule, labels, assignment_id }, id))
+        Ok(self.push_action(ActionKind::Send { content, comments, sent_by, labels, assignment_id }, id))
     }
 
     /// Admits a retry, a resume or a compaction pass.
@@ -1173,7 +1173,7 @@ impl SessionCore {
             let kind = ActionKind::Send {
                 content: steer.content,
                 comments: steer.comments,
-                schedule: None,
+                sent_by: None,
                 labels: steer.labels,
                 assignment_id: opened_assignment(steer.assignment_id, &turn),
             };
@@ -1210,11 +1210,11 @@ impl SessionCore {
         let cancel = TurnCancel::new();
         self.held = false;
         let unwritten = match &kind {
-            ActionKind::Send { content, comments, schedule, labels, assignment_id } => Some(QueuedMessage {
+            ActionKind::Send { content, comments, sent_by, labels, assignment_id } => Some(QueuedMessage {
                 id: turn.clone(),
                 content: content.clone(),
                 comments: comments.clone(),
-                schedule: schedule.clone(),
+                sent_by: sent_by.clone(),
                 labels: labels.clone(),
                 assignment_id: assignment_id.clone(),
             }),
@@ -1590,9 +1590,9 @@ impl SessionCore {
         if began {
             self.record_stop(CancelReason::Shutdown);
             self.log_turn_ended("interrupted", None);
-        } else if let ActionKind::Send { content, comments, schedule, labels, assignment_id } = kind {
+        } else if let ActionKind::Send { content, comments, sent_by, labels, assignment_id } = kind {
             self.pending.push_front(PendingAction {
-                kind: ActionKind::Send { content, comments, schedule, labels, assignment_id },
+                kind: ActionKind::Send { content, comments, sent_by, labels, assignment_id },
                 turn: turn.clone(),
                 reply: None,
                 admitted_at: self.clock.now(),
@@ -1616,7 +1616,7 @@ impl SessionCore {
                 kind: ActionKind::Send {
                     content: steer.content,
                     comments: steer.comments,
-                    schedule: None,
+                    sent_by: None,
                     labels: steer.labels,
                     assignment_id: opened_assignment(steer.assignment_id, &turn),
                 },
@@ -1744,11 +1744,11 @@ impl SessionCore {
             _ => None,
         };
         if let Some((turn, message)) = unwritten {
-            let QueuedMessage { content, comments, schedule, labels, assignment_id, .. } = message;
+            let QueuedMessage { content, comments, sent_by, labels, assignment_id, .. } = message;
             match reason {
-                CancelReason::Stop => self.push_user(turn, content, comments, None, schedule, labels, assignment_id),
+                CancelReason::Stop => self.push_user(turn, content, comments, None, sent_by, labels, assignment_id),
                 CancelReason::Hold(_) => self.pending.push_front(PendingAction {
-                    kind: ActionKind::Send { content, comments, schedule, labels, assignment_id },
+                    kind: ActionKind::Send { content, comments, sent_by, labels, assignment_id },
                     turn,
                     reply: None,
                     admitted_at: self.clock.now(),
@@ -1816,7 +1816,7 @@ impl SessionCore {
             return false;
         }
         if let Some(message) = &run.unwritten {
-            return message.schedule.is_none();
+            return message.sent_by.is_none();
         }
         let blocks = self.transcript.blocks();
         let Some(at) = blocks
@@ -1828,7 +1828,7 @@ impl SessionCore {
         let Block::User(user) = &blocks[at] else {
             return false;
         };
-        user.schedule.is_none()
+        user.sent_by.is_none()
             && blocks[at + 1..]
                 .iter()
                 .all(|block| matches!(block, Block::Context(_) | Block::ReasoningUpdate(_)))
@@ -1861,7 +1861,7 @@ impl SessionCore {
             id: turn,
             content: user.content.clone(),
             comments: user.comments.clone(),
-            schedule: None,
+            sent_by: None,
             labels: user.labels.clone(),
             assignment_id: user.assignment_id.clone(),
         };
@@ -2096,11 +2096,11 @@ impl SessionCore {
         self.pending
             .iter()
             .filter_map(|action| match &action.kind {
-                ActionKind::Send { content, comments, schedule, labels, assignment_id } => Some(QueuedMessage {
+                ActionKind::Send { content, comments, sent_by, labels, assignment_id } => Some(QueuedMessage {
                     id: action.turn.clone(),
                     content: content.clone(),
                     comments: comments.clone(),
-                    schedule: schedule.clone(),
+                    sent_by: sent_by.clone(),
                     labels: labels.clone(),
                     assignment_id: assignment_id.clone(),
                 }),
@@ -2154,7 +2154,7 @@ impl SessionCore {
                 "a steer was admitted while nothing ran, and starts the turn"
             );
             let assignment_id = opened_assignment(assignment_id, &own_turn);
-            drop(self.push_action(ActionKind::Send { content, comments, schedule: None, labels, assignment_id }, own_turn));
+            drop(self.push_action(ActionKind::Send { content, comments, sent_by: None, labels, assignment_id }, own_turn));
             return Ok(());
         }
         // A steer no running turn will take, as one sent after a Stop, names
@@ -2698,7 +2698,7 @@ impl SessionCore {
         content: Vec<UserContentBlock>,
         comments: Vec<MessageComment>,
         preamble: Option<String>,
-        schedule: Option<ScheduleMark>,
+        sent_by: Option<SentBy>,
         labels: Labels,
         assignment_id: Option<TurnId>,
     ) {
@@ -2718,7 +2718,7 @@ impl SessionCore {
             "a message was written into its turn"
         );
         self.transcript
-            .push_user(turn, &self.model, content, comments, preamble, schedule, labels, assignment_id);
+            .push_user(turn, &self.model, content, comments, preamble, sent_by, labels, assignment_id);
         if let Activity::Running(run) = &mut self.activity {
             run.unwritten = None;
         }

@@ -14,12 +14,13 @@ use crate::Core;
 use crate::conversation::earlier_history::discard_history_creations;
 use crate::conversation::recover_forks;
 use crate::pool::Shards;
+use crate::services::CoreServices;
 
 /// Takes up what an earlier run left in the stores `cores`, before their
 /// cores serve. Only the forks' recovery and the discard of the creations
 /// with a history fail it: a pass that fails after them is logged, the work
 /// it missed waits for the next run, and the rest go on.
-pub async fn take_up(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(), StorageError> {
+pub async fn take_up(cores: &[(UserId, CoreStore)], shards: &Shards, services: &CoreServices) -> Result<(), StorageError> {
     // Fork destinations whose root committed before their publication are
     // published before the cores serve.
     recover_forks(cores).await?;
@@ -45,10 +46,10 @@ pub async fn take_up(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(
     // a stop keeps. A failure does not stop the start: the next answered
     // request sets its conversation's time again.
     start_step("idle_compactions", arm_idle_compactions(cores, shards)).await;
-    // The schedules fire what they missed while the core was not running,
-    // and wait for their next times. A failure does not stop the start: the
-    // core's next call starts them.
-    start_step("schedule_users", start_schedulers(cores, shards)).await;
+    // The plugins asked as a core opens do what came due while it was
+    // closed, such as a schedule's time, and wait for what comes next. A
+    // failure does not stop the start: the core's next call opens it.
+    start_step("opened_plugins", open_for_plugins(cores, shards, services)).await;
     // Each media job a vendor took before the stop is followed to its end,
     // whether or not its call comes back. A failure does not stop the start:
     // the core's next call follows them.
@@ -154,21 +155,26 @@ async fn index_at_start(cores: &[(UserId, CoreStore)], shards: &Shards) -> Resul
     Ok(())
 }
 
-/// Opens the core of every user who has a schedule, whose scheduler
-/// then fires what a backend that was down missed and waits for the next
-/// times.
-async fn start_schedulers(
+/// Opens the core of every user for whom a plugin asked as a core opens
+/// keeps a value, which it may have work of: the plugin then does what a
+/// backend that was down missed.
+async fn open_for_plugins(
     cores: &[(UserId, CoreStore)],
     shards: &Shards,
+    services: &CoreServices,
 ) -> Result<(), StorageError> {
+    let plugins: Vec<String> = services.plugins.current().opened().iter().map(ToString::to_string).collect();
+    if plugins.is_empty() {
+        return Ok(());
+    }
     for (user, store) in cores {
-        if !store.has_schedules().await? {
+        if !store.keeps_values_of(plugins.clone()).await? {
             continue;
         }
-        // The core's first call starts its scheduler; a core that cannot
-        // be reached starts it on its next call.
+        // The core's first call opens it; a core that cannot be reached
+        // opens on its next call.
         if let Err(error) = shards.of(user).call(|_, _| async {}).await {
-            tracing::warn!(event = "schedule_scheduler.start_failed", %user, %error, "the schedules' scheduler did not start");
+            tracing::warn!(event = "opened_plugins.start_failed", %user, %error, "a core whose plugins have work at its opening did not open");
         }
     }
     Ok(())

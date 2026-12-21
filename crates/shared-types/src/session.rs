@@ -140,16 +140,16 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(dive)]
     pub comments: Vec<crate::MessageComment>,
-    /// The schedule's run that sent it, which its `user` block keeps;
-    /// absent for a message the user wrote.
+    /// The plugin that sent it, which its `user` block keeps; absent for a
+    /// message the user or a program wrote.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "serde_with::rust::unwrap_or_skip"
     )]
-    #[schemars(with = "crate::ScheduleMark")]
+    #[schemars(with = "crate::SentBy")]
     #[garde(dive)]
-    pub schedule: Option<crate::ScheduleMark>,
+    pub sent_by: Option<crate::SentBy>,
     /// The labels its program gave it, which its `user` block keeps; omitted
     /// when there are none.
     #[serde(default, skip_serializing_if = "crate::Labels::is_empty")]

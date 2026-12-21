@@ -3,8 +3,7 @@
 //! - `POST /cores` opens a core in a directory, `DELETE /cores/{id}` closes
 //!   it.
 //! - `PUT /addresses` declares where the program serves the calls from
-//!   outside; `POST /schedules/calls?id=` and `POST /sign-ins` hand on the
-//!   calls it received there.
+//!   outside; `POST /sign-ins` hands on the calls it received there.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -34,43 +33,12 @@ pub struct OpenedCore {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProgramAddresses {
-    /// A schedule's URL, with `{id}`, the schedule's id, such as
-    /// `https://bot.example.com/hooks/{id}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[garde(skip)]
-    pub schedule: Option<String>,
     /// Where a plugin's sign-in sends the browser back to, with `{core}`,
     /// the core's id, and `{plugin}`, the plugin's, as the program needs
     /// them, such as `https://bot.example.com/sign-in/{core}/{plugin}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub sign_in_return: Option<String>,
-}
-
-/// What became of a call of a schedule's URL that the program handed on
-/// (`POST /schedules/calls?id=`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-pub enum ScheduleCallAnswer {
-    /// The schedule keeps the call, for a run that may start later or not
-    /// at all, as a burst, a delivery sent again and a pause decide.
-    Taken,
-    Refused { reason: ScheduleCallRefusal },
-}
-
-/// Why a schedule refused a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum ScheduleCallRefusal {
-    /// No open core holds a URL schedule of the id.
-    Unknown,
-    /// The call carries the secret neither as a bearer token nor in a
-    /// GitHub signature.
-    Secret,
-    /// The schedule's calls in the last minute are over its limit.
-    TooMany,
-    /// The call's body, or its headers, are over their limit.
-    TooLarge,
 }
 
 /// `POST /sign-ins`: the return of a plugin's sign-in, which the vendor

@@ -193,6 +193,17 @@ impl Registry {
             .collect()
     }
 
+    /// The current plugins asked as each core opens
+    /// ([`Manifest::opened`](jush_plugin_interface::Manifest::opened)), in
+    /// registration order.
+    pub fn opened(&self) -> Vec<PluginId> {
+        self.plugins
+            .iter()
+            .filter(|registered| registered.current && registered.factory.manifest().opened)
+            .map(|registered| registered.id().clone())
+            .collect()
+    }
+
     /// The registry of `factories`, in their order. What binds an operation
     /// `serves` refuses is left out, and logged; a manifest that breaks a
     /// rule stops the start.

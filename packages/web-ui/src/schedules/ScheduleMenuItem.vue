@@ -9,7 +9,6 @@ import { useSendTargets } from '../agent/send-to-conversation'
 import { agentName } from '../agent/subagents'
 import { usePhone } from '../ui/phone'
 import { t } from './locales/text'
-import { may } from '../agent/page-operations'
 import { REVEAL_PX, useSwipeDelete } from './swipe-delete'
 import { triggerIcon } from './trigger-icon'
 import type { ConversationSchedule } from './types'
@@ -34,8 +33,6 @@ import { lastWakeReason, triggerWords, wakeWords } from './words'
  * - In an archived conversation, whose schedules wake nothing, every row is
  *   faded, with no time, its switch disabled and no Delete: the menu only lists
  *   them.
- * - On a program's page that may not change them, the switch is disabled and
- *   there is no Delete.
  */
 const props = defineProps<{
   schedule: ConversationSchedule
@@ -62,7 +59,7 @@ const wake = computed(() => (props.archived ? null : wakeWords(props.schedule, p
 const reason = computed(() => lastWakeReason(props.schedule))
 const { offset, dragging, start, tap } = useSwipeDelete()
 /** The row lists the schedule alone, with no Delete and its switch disabled. */
-const fixed = computed(() => props.archived || !may('schedules'))
+const fixed = computed(() => props.archived)
 </script>
 
 <template>

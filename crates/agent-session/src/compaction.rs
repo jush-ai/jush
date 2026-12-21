@@ -1106,7 +1106,7 @@ async fn ask_copy(
             id: turn,
             content: instruction,
             comments: Vec::new(),
-            schedule: None,
+            sent_by: None,
             labels: s.read(SessionCore::labels),
             assignment_id: s.read(SessionCore::assignment_id),
         })

@@ -87,6 +87,7 @@ pub use self::announcement::AgentsError;
 pub use self::lane::LaneGate;
 pub(crate) use self::lane::{ConversationFiles, LaneAnswer, TreeRefusal};
 pub(crate) use self::product::CoreDevices;
+use self::wakes::last_ended_turn;
 pub use self::providers::{lent_limits, lent_runtime};
 use self::product::{
     ExecutionContext, PluginContext, CoreAgents, CorePrompts, CoreReplyFiles, CoreSubagents, CoreToolsets,
@@ -202,14 +203,14 @@ pub(crate) fn conversation_parts(
             Rc::new(move |root: &NodeId| {
                 let conversation = conversation_of(root);
                 if let Some(core) = core.upgrade() {
-                    core.follow_runs(&conversation);
                     core.follow_failed_turn(&conversation);
                     core.follow_turn_end(&conversation);
                     core.follow_suggested_replies(&conversation);
                     let tree = core.agent().tree(root);
                     // A conversation no longer loaded runs no more.
                     let running = tree.as_ref().is_some_and(|tree| tree.is_running());
-                    core.plugins().conversation_running(&conversation, running);
+                    let last_turn = tree.as_ref().and_then(|tree| last_ended_turn(&tree.root().session()));
+                    core.plugins().conversation_running(&conversation, running, last_turn);
                     // A conversation no longer loaded keeps no project files.
                     if tree.is_none() {
                         core.project_files().release(&conversation);
@@ -223,15 +224,6 @@ pub(crate) fn conversation_parts(
                     });
                 }
                 marks.mark(Part::Conversation(conversation));
-            })
-        },
-        subagent_phase_changed: {
-            let core = core.clone();
-            // A schedule's run that woke a subagent ends with its turn.
-            Rc::new(move |root: &NodeId| {
-                if let Some(core) = core.upgrade() {
-                    core.follow_runs(&conversation_of(root));
-                }
             })
         },
         agents: Rc::new(CoreAgents { core: core.clone() }),

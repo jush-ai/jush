@@ -6,8 +6,8 @@
 //! The crate holds:
 //!
 //! - [`store::CoreStore`], the core's database: its workspaces, projects,
-//!   devices, conversations' records, providers, schedules, preferences,
-//!   usage ledger, plugins' values and what plugins wait for the user for;
+//!   devices, conversations' records, providers, preferences, usage
+//!   ledger, plugins' values and what plugins wait for the user for;
 //! - each conversation's database with the tree store over it, its records
 //!   of commands' outputs and of the conversation's attachments, and the
 //!   lists of its shares;
@@ -118,7 +118,6 @@ pub mod references;
 pub mod running;
 pub mod running_jobs;
 pub mod saved;
-pub mod schedules;
 pub mod schema;
 pub mod seal;
 pub mod search;

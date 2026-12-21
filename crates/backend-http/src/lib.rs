@@ -33,6 +33,7 @@ mod cloud;
 mod cookies;
 mod diagnostics;
 mod gate;
+mod hooks;
 mod install;
 mod lending;
 mod listener;
@@ -567,7 +568,7 @@ fn public_shares() -> Router<AppState> {
 /// from, since another system calls them; the id and the secret are their only
 /// keys.
 fn hooks() -> Router<AppState> {
-    Router::new().route("/hooks/{id}", axum::routing::any(jush_core_api::schedules::hook))
+    Router::new().route("/hooks/{id}", axum::routing::any(hooks::hook))
 }
 
 /// What a server that borrows an entry of this one's calls: no session gate

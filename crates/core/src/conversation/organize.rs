@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use super::cost_report::{ConversationCost, CostArgs, cost};
 use super::history::{history_group, shell_word};
 use super::search::{ListScope, search_records};
-use crate::schedules::message::Finished;
+use jush_plugin_interface::conversation_name;
 use crate::Core;
 
 const SUMMARY: &str = "This conversation in the user's sidebar: rename it, and list the user's projects and conversations; send a message to another conversation, or start a new one; what a conversation's calls to the model cost; and transcripts, which history searches and reads: an agent's of this conversation, or of another conversation of the user.";
@@ -237,7 +237,7 @@ async fn send(core: Rc<Core>, call: Call<SendArgs>, port: RpcPort) -> Result<u8,
         .ok_or_else(|| failed("the sending conversation is gone"))?;
     let wakes = call.args.wake_when_done == Some(true);
     let sender = sender_of(&core, &call, &sending, wakes, &port).await?;
-    let name = Finished::name_of(&recipient.id, recipient.title.as_deref());
+    let name = conversation_name(&recipient.id, recipient.title.as_deref());
     let root = root_of(&recipient.id);
     let conversations = &core.store().databases();
     // The main agent is agent 0.
@@ -525,7 +525,7 @@ async fn new(core: Rc<Core>, call: Call<NewArgs>, port: RpcPort) -> Result<u8, R
         Some(title) => Some(title.to_owned()),
         None => store.conversation(record.id.clone()).await.ok().flatten().and_then(|record| record.title),
     };
-    let name = Finished::name_of(&record.id, shown.as_deref());
+    let name = conversation_name(&record.id, shown.as_deref());
     port.stdout(format!("Started {name}.{}\n", woken(wakes))).await?;
     Ok(0)
 }

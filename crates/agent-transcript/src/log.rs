@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use jush_conversation_lane_protocol::{TranscriptPatch, Version, Versions};
 use jush_provider_common::{AccountSwitch, OpaqueStep, ToolCall};
-use jush_shared_types::{ScheduleMark, CodeFile, MessageComment, PictureCopy, ReplyPicture, 
+use jush_shared_types::{SentBy, CodeFile, MessageComment, PictureCopy, ReplyPicture, 
     AbortBlock, AccountSwitchBlock, Labels, AgentMessage, AgentMessageBlock, Block, BlockId, ClearBlock, Clock, CompactionBoundaryBlock,
     CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, InstructionEntry, KeptMessage, ModelSelection, ProviderErrorDiagnostics, ReasoningUpdateBlock,
     OpaqueBlock, OpaqueStatus, ResponseBlock, ResumeBlock, SteerBlock, TextBlock, ThinkingBlock,
@@ -173,8 +173,8 @@ impl TranscriptLog {
         crate::last_turn(&self.blocks).or(self.earlier.last_turn())
     }
 
-    /// The latest message the user or a schedule wrote, when there is
-    /// one: the schedule's run and when it came for a run's message.
+    /// The latest message the user or a plugin wrote, when there is
+    /// one: the plugin that sent it for a plugin's message.
     pub fn user_input(&self) -> Option<crate::UserInput> {
         self.blocks
             .iter()
@@ -270,7 +270,7 @@ impl TranscriptLog {
         content: Vec<UserContentBlock>,
         comments: Vec<MessageComment>,
         preamble: Option<String>,
-        schedule: Option<ScheduleMark>,
+        sent_by: Option<SentBy>,
         labels: Labels,
         assignment_id: Option<TurnId>,
     ) {
@@ -284,7 +284,7 @@ impl TranscriptLog {
             content,
             comments,
             preamble,
-            schedule,
+            sent_by,
             labels,
             assignment_id,
             entries: Vec::new(),
@@ -1208,16 +1208,16 @@ pub fn kept(old: &[Block], new: &[Block]) -> usize {
 }
 
 /// Whether the user asked for the turn `block`, its first input, opens: the
-/// user's own message or steer did, a schedule's message or another
+/// user's own message or steer did, a plugin's message or another
 /// conversation's did not, and any other input, a command's report, a
 /// subagent's message, another conversation's notice that the work this one
 /// asked of it ended, a resume, opens a turn of the work it continues, which
 /// `continues_users` tells: whether the latest message of the user or a
-/// schedule before it is the user's.
+/// plugin before it is the user's.
 fn opens_asked(block: &Block, continues_users: impl FnOnce() -> bool) -> bool {
     match block {
         Block::Steer(_) => true,
-        Block::User(user) => user.schedule.is_none(),
+        Block::User(user) => user.sent_by.is_none(),
         Block::AgentMessage(message)
             if from_another_conversation(message)
                 && !matches!(message.message.event, jush_shared_types::AgentMessageEvent::Completion { .. }) =>

@@ -187,10 +187,11 @@ impl Plugin for CommandPlugin {
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => {
+                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
+                Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {
                     Err(PluginError::undeclared("package messages"))
@@ -222,8 +223,11 @@ impl Plugin for NoRequests {
             Request::Context { .. } => "context source",
             Request::ProjectSearch { .. } => "project search",
             Request::HomeSearch { .. } => "home search",
-            Request::ConversationDeleted { .. } | Request::ConversationForked { .. } => "conversations",
+            Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
+                "conversations"
+            }
             Request::ConversationRunning { .. } => "running",
+            Request::Starter { .. } => "starter messages",
             Request::Opened { .. } => "opened",
             Request::PackageMessage { .. } | Request::PackageLost { .. } => "package messages",
         };

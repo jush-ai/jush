@@ -51,8 +51,6 @@ pub enum PageOperation {
     ChooseWorkflow,
     /// Unpins a pinned document.
     Pins,
-    /// Creates, changes, runs and deletes its schedules.
-    Schedules,
     /// The Files window: browses the conversation's devices, searches,
     /// previews.
     Files,

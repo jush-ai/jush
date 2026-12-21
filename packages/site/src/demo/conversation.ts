@@ -211,7 +211,8 @@ export class Conversation {
    */
   async fired(text: string, schedule: { id: string; name: string }): Promise<void> {
     const block = this.userBlock([{ type: 'text', text }])
-    this.append({ ...block, schedule: { scheduleId: schedule.id, runId: this.id('run'), name: schedule.name, at: this.now() } } as Block)
+    const facts = { scheduleId: schedule.id, runId: this.id('run'), name: schedule.name, at: this.now() }
+    this.append({ ...block, sentBy: { plugin: 'schedules', facts } } as Block)
     this.state.phase = 'running'
     this.state.waitingSince = Date.now()
     await this.wait(600)
