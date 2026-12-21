@@ -87,6 +87,12 @@ pub struct ForkMetadata {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[garde(skip)]
     pub plugin_versions: BTreeMap<String, String>,
+    /// Whether the source's agents read their instruction files, which the
+    /// destination keeps as it keeps the commands; absent for reading them,
+    /// as a Fork recorded before the setting does.
+    #[serde(default = "reads", skip_serializing_if = "is_read")]
+    #[garde(skip)]
+    pub project_instructions: bool,
     #[garde(skip)]
     pub created_at: Timestamp,
     #[garde(dive)]
@@ -113,6 +119,17 @@ impl ForkOperation {
 /// Conversation ids compare without case.
 fn same_id(one: &ConversationId, other: &ConversationId) -> bool {
     one.as_str().eq_ignore_ascii_case(other.as_str())
+}
+
+/// A Fork's `project_instructions` when its metadata names none.
+fn reads() -> bool {
+    true
+}
+
+/// Whether a Fork's `project_instructions` is the value its metadata leaves
+/// out.
+fn is_read(read: &bool) -> bool {
+    *read
 }
 
 const OPERATION_COLUMNS: &str = "id, source_id, block_id, before_turn, metadata";
@@ -243,6 +260,7 @@ impl CoreStore {
                     system_prompt: metadata.system_prompt.as_deref(),
                     commands: metadata.commands.as_deref(),
                     plugin_versions: &metadata.plugin_versions,
+                    project_instructions: metadata.project_instructions,
                     context_version: metadata.context_version,
                     at: metadata.created_at,
                 },

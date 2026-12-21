@@ -160,6 +160,7 @@ impl Core {
                 // The commands it names, or the versions of the plugins they
                 // come from.
                 let renews_commands = matches!(change, RecordChange::Commands(_) | RecordChange::PluginVersions(_));
+                let stops_instruction_files = matches!(change, RecordChange::ProjectInstructions(false));
                 if let RecordChange::PluginVersions(versions) = &change {
                     self.plugins()
                         .check_versions(versions)
@@ -181,6 +182,9 @@ impl Core {
                         }
                     }
                     access.commit(&record.id, change).await?;
+                }
+                if stops_instruction_files {
+                    self.project_files().release_instructions(&record.id);
                 }
                 // The record holds the change, which a tree that opens later
                 // reads; a live tree takes it from its agents' next requests.
@@ -632,6 +636,12 @@ impl Core {
             changes.push((
                 vec![PatchField::PluginVersions],
                 RecordChange::PluginVersions(versions).into(),
+            ));
+        }
+        if let Some(read) = patch.project_instructions {
+            changes.push((
+                vec![PatchField::ProjectInstructions],
+                RecordChange::ProjectInstructions(read).into(),
             ));
         }
         if let Some(target) = patch.target {

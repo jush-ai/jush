@@ -5,7 +5,9 @@
 //!
 //! - the user's personal instructions;
 //! - the project's instruction files, which the core keeps for each working
-//!   directory and reads again when a runner's watch reports a change;
+//!   directory and reads again when a runner's watch reports a change, unless
+//!   the conversation's agents read none, when it neither searches nor
+//!   watches the device for them;
 //! - for the root, the workflow the conversation chose
 //!   (`crates/core/src/conversation/workflows.rs`): its
 //!   instructions, and its profiles as the only subagents the root can spawn,
@@ -134,16 +136,18 @@ impl ContextSource for Instructions {
                 .await
                 .map_err(|error| format!("the working directory cannot be read: {error}"))?;
             let conversation = conversation_of(node.root);
+            let record = core
+                .store()
+                .conversation(conversation.clone())
+                .await
+                .map_err(|error| format!("the conversation cannot be read: {error}"))?
+                .ok_or("the conversation is gone")?;
             // The workflow's element is the root's alone. Its
             // discovery and the files' start together, so their first
             // searches share one hold.
-            let chosen = if node.node == node.root {
-                match core.workflow_choice(&conversation).await? {
-                    WorkflowChoice::Workflow { id, worktree } => Some((id, worktree)),
-                    WorkflowChoice::Default | WorkflowChoice::None => None,
-                }
-            } else {
-                None
+            let chosen = match record.workflow {
+                WorkflowChoice::Workflow { id, worktree } if node.node == node.root => Some((id, worktree)),
+                _ => None,
             };
             let workflow = async {
                 match &chosen {
@@ -162,7 +166,17 @@ impl ContextSource for Instructions {
                     None => None,
                 }
             };
-            let (files, workflow) = futures_util::join!(core.kept_instructions(&conversation, &placement), workflow);
+            let files = async {
+                if record.project_instructions {
+                    core.kept_instructions(&conversation, &placement).await
+                } else {
+                    // A request that read the setting before it was turned
+                    // off may have kept the files again since.
+                    core.project_files().release_instructions(&conversation);
+                    Rc::from([])
+                }
+            };
+            let (files, workflow) = futures_util::join!(files, workflow);
             let answer = match render(
                 &personal,
                 &files,

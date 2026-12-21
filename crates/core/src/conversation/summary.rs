@@ -165,6 +165,7 @@ impl Core {
             system_prompt: record.system_prompt,
             commands: record.commands,
             plugin_versions: record.plugin_versions,
+            project_instructions: record.project_instructions,
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,

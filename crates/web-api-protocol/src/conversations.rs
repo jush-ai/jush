@@ -174,6 +174,16 @@ pub struct CreateConversation {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[garde(custom(crate::plugin_versions))]
     pub plugin_versions: BTreeMap<String, String>,
+    /// Whether its agents read the instruction files of their working
+    /// directories, such as `AGENTS.md`; they do when absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub project_instructions: Option<bool>,
     /// The message the conversation starts with, as the socket's `send`
     /// frame carries it.
     #[serde(
@@ -318,6 +328,9 @@ pub struct ConversationMetadata {
     /// The versions it runs on of the program's plugins, each by its
     /// plugin's id; the current one of a plugin it names none of.
     pub plugin_versions: BTreeMap<String, String>,
+    /// Whether its agents read the instruction files of their working
+    /// directories, such as `AGENTS.md`.
+    pub project_instructions: bool,
     /// The directory the conversation's work runs in, resolved by the backend
     /// for every kind of target, so the web app never derives it.
     pub cwd: String,
@@ -968,6 +981,12 @@ pub struct ConversationPatch {
     #[schemars(with = "BTreeMap<String, String>")]
     #[garde(inner(custom(crate::plugin_versions)))]
     pub plugin_versions: Option<BTreeMap<String, String>>,
+    /// Whether its agents read the instruction files of their working
+    /// directories, from each agent's next request.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub project_instructions: Option<bool>,
     /// A switch of the conversation's execution target.
     #[serde(
         default,
@@ -1004,6 +1023,7 @@ pub enum PatchField {
     SystemPrompt,
     Commands,
     PluginVersions,
+    ProjectInstructions,
     Target,
 }
 

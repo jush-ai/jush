@@ -195,12 +195,14 @@ impl Core {
                         // settings, the selection its record holds.
                         model: source.model.clone(),
                         // And its workflow, browser profile, system prompt,
-                        // the commands it names and the plugins' versions.
+                        // the commands it names, the plugins' versions and
+                        // whether its agents read their instruction files.
                         workflow: source.workflow.clone(),
                         browser_profile: source.browser_profile.clone(),
                         system_prompt: source.system_prompt.clone(),
                         commands: source.commands.clone(),
                         plugin_versions: source.plugin_versions.clone(),
+                        project_instructions: source.project_instructions,
                         created_at: services.clock.now(),
                         attached_devices: store.attached_devices(source.id.clone())
                             .await?

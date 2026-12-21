@@ -391,6 +391,27 @@ conversation's `identity`, which opened Jush's system prompt, opens as the
 `systemPrompt` its agents read then: the identity, and Jush's rules for
 running commands and replying after it.
 
+Apart from the system prompt, each agent reads the instruction files of its
+working directory on the device, as a context block: the `AGENTS.md`, or
+else `CLAUDE.md`, and `.jush/instructions.md` of each directory from the
+repository's root down to it, or of the working directory alone outside a
+repository. `projectInstructions: false` turns them off for every agent of
+the conversation, and Jush then neither reads nor watches them; the
+instructions you set with `core.instructions` still come, and so do a
+workflow's when the conversation chose one. A change made with `update`
+reaches each agent from its next request. A fork, and a conversation an
+agent starts, keep the setting of the one they come from.
+
+```ts
+const desk = await core.conversations.create({
+  model,
+  target,
+  systemPrompt: "You are the help desk's assistant. …",
+  commands: ['schedule', 'tickets'],
+  projectInstructions: false,
+})
+```
+
 `conversation.run(input, options?)` sends a message and resolves once the
 turn it starts ended, with that turn's blocks and outcome, also when your
 program's connection to the process dropped while the turn ended. It fails

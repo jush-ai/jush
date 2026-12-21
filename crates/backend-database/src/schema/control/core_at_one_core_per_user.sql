@@ -413,6 +413,9 @@ CREATE TABLE conversations (
   -- version by its plugin's id; null for none, each plugin on its current
   -- version.
   plugin_versions TEXT,
+  -- Whether its agents read the instruction files of their working
+  -- directories.
+  project_instructions INTEGER NOT NULL DEFAULT 1 CHECK (project_instructions IN (0, 1)),
   CHECK (
     (target_kind = 'cloud'
       AND target_device_id IS NULL AND target_project_id IS NULL)

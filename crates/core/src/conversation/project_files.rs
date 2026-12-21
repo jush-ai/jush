@@ -151,6 +151,13 @@ impl ProjectFiles {
         self.plugins.online(device);
     }
 
+    /// The conversation's agents read no instruction files now: it keeps
+    /// none, and their searches and subscriptions end unless another
+    /// conversation uses them.
+    pub(crate) fn release_instructions(&self, conversation: &ConversationId) {
+        self.instructions.release(conversation);
+    }
+
     /// The conversation's tree closed: it no longer keeps anything.
     pub(crate) fn release(&self, conversation: &ConversationId) {
         self.instructions.release(conversation);

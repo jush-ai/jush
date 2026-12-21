@@ -167,6 +167,7 @@ impl Core {
             system_prompt: request.system_prompt,
             commands: request.commands,
             plugin_versions: request.plugin_versions,
+            project_instructions: request.project_instructions.unwrap_or(true),
         })
     }
 }
