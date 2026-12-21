@@ -162,6 +162,7 @@ fn build_steps(
                 items: index..index + 1,
                 entries: Vec::new(),
                 kept_past_summary: false,
+                context: None,
             })
             .collect();
         &alone

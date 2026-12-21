@@ -46,15 +46,15 @@ use std::task::Poll;
 use async_stream::stream;
 use jush_provider_common::credentials::{AuthFailure, AuthReason};
 use jush_provider_common::{
-    Ahead, CallEvent, CallOutcome, EarlyEnd, ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun,
+    Ahead, CallEvent, CallOutcome, EarlyEnd, EntriesOf, ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun,
     ProviderRuntime, RequestLimits, MediaKinds, Searches, offers, quota::Observation,
 };
-use jush_shared_types::Model;
+use jush_shared_types::{Entry, Model};
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{self, Stream};
 
 use crate::cli::Prompt;
-use crate::{Shared, WEB_SEARCH};
+use crate::{RECORD_OWNER, Shared, WEB_SEARCH, session};
 use crate::failure::read_failure;
 use crate::live::{LiveCli, Next, Written};
 use crate::output::{self, Answered, ContentBlock, Line, Printed, StreamEvent, Streaming, TurnEnd};
@@ -332,6 +332,15 @@ fn run(
                             timing.ready();
                             // A new process mirrored nothing yet.
                             live.mirror.begin(&request);
+                            for item in session::unmarked_opening(&request.items, &request.blocks) {
+                                yield ProviderEvent::Entries {
+                                    of: EntriesOf::Item(item),
+                                    entries: vec![
+                                        Entry::new(RECORD_OWNER, &session::opening())
+                                            .expect("a JSON value serializes"),
+                                    ],
+                                };
+                            }
                             live
                         }
                     }

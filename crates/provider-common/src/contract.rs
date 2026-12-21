@@ -730,6 +730,22 @@ pub struct RequestBlock {
     /// such as the reasoning the vendor checks against it or the size of the
     /// call that wrote it, no longer holds.
     pub kept_past_summary: bool,
+    /// Whose words the block's one item is, when Jush added the block to the
+    /// conversation as context; none for every other block.
+    #[serde(default)]
+    pub context: Option<ContextAuthor>,
+}
+
+/// Whose words a context block holds, for a provider whose vendor gives the
+/// harness a voice of its own beside the user's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextAuthor {
+    /// The user's or their project's: instructions, pinned documents and what
+    /// they asked aside.
+    User,
+    /// Jush's own: the machine, the capabilities, the skills and the time.
+    Harness,
 }
 
 /// One entry of the transcript as a provider replays it. Its media hold

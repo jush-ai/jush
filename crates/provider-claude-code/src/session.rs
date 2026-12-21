@@ -24,6 +24,23 @@
 //! again on another account) leaves the blocks as they were before it, so no
 //! entry is twice and the model never reads a failure as its own words.
 //!
+//! The context Jush opens a conversation with goes where the CLI puts its own,
+//! in attachments:
+//!
+//! ```text
+//! user    <system-reminder> the user's instructions </system-reminder>
+//!         the user's message
+//! system  the device, the capabilities, the skills, the time
+//! ```
+//!
+//! While it was the user's text, a long list of skills right before the message,
+//! about one first answer in six of Claude Opus 5.5 began in the wrong place,
+//! with its reasoning or a tool call as text; the CLI's own requests, of this
+//! shape, showed none. Context that comes after an answer is the user's text, as
+//! a kept process is given it. A conversation opened before this layout keeps its
+//! own, since the vendor checks the reasoning against what came before it: the
+//! blocks written this way carry a mark ([`OPENING`]).
+//!
 //! The provider writes the `environment` entry itself, with a single space as
 //! its text, because the CLI's own would describe the machine it runs on and
 //! not the conversation's device.
@@ -38,7 +55,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use jush_provider_common::{
-    InferenceItem, MediaBytes, Medium, RequestBlock, ResultPart, UserPart, wire::messages,
+    ContextAuthor, InferenceItem, MediaBytes, Medium, RequestBlock, ResultPart, UserPart,
+    wire::messages,
 };
 use jush_shared_types::{B64Bytes, BlobRef};
 use serde_json::{Map, Value, json};
@@ -169,22 +187,17 @@ fn derived(name: &[u8]) -> Uuid {
 
 /// The environment as the CLI describes its machine: the run directory,
 /// neither a git repository nor a worktree, with no other directories, and
-/// the platform, shell and kernel as the CLI names them.
+/// the platform and kernel as the CLI names them, with the shell its process
+/// is given ([`crate::cli::SHELL`]).
 fn snapshot(system: &CliSystem) -> Value {
     let platform = system.kernel.to_lowercase();
-    let shell = match system.shell.as_deref() {
-        None | Some("") => "unknown",
-        Some(shell) if shell.contains("zsh") => "zsh",
-        Some(shell) if shell.contains("bash") => "bash",
-        Some(shell) => shell,
-    };
     json!({
         "workingDirectory": system.working_directory,
         "isWorktree": false,
         "isGitRepo": false,
         "additionalWorkingDirectories": [],
         "platform": platform,
-        "shell": shell,
+        "shell": "bash",
         "osVersion": format!("{} {}", system.kernel, system.release),
     })
 }
@@ -203,9 +216,114 @@ pub(crate) fn left_out() -> Value {
     json!({ "type": LEFT_OUT })
 }
 
-/// The session's entries, unchained: each block's, with the calls of one
-/// response before their results, as the CLI writes a batch; then each entry of
-/// another session, as a fork's blocks hold, under an id of this one's.
+/// The type of the entry the provider keeps on a context block it wrote as an
+/// attachment, so that every later session has it there too. It is never
+/// written to a session.
+const OPENING: &str = "jush_opening";
+
+/// The entry that marks a context block written as an attachment.
+pub(crate) fn opening() -> Value {
+    json!({ "type": OPENING })
+}
+
+/// Whether a block carries the mark [`opening`] gives.
+fn is_marked(block: &RequestBlock) -> bool {
+    block
+        .entries
+        .iter()
+        .filter(|entry| entry.owner() == RECORD_OWNER)
+        .filter_map(|entry| entry.decode::<Value>().ok())
+        .any(|entry| entry["type"] == OPENING)
+}
+
+/// The context blocks the session holds as attachments, by their index: those
+/// before its first answer, which all are while it has none, and of an answered
+/// session the marked ones.
+fn opening_context(items: &[InferenceItem], blocks: &[RequestBlock]) -> Vec<usize> {
+    let first_answer = blocks
+        .iter()
+        .position(|block| items[block.items.clone()].iter().any(is_output));
+    let end = first_answer.unwrap_or(blocks.len());
+    blocks[..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| {
+            block.context.is_some() && (first_answer.is_none() || is_marked(block))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The items of the context blocks a new session holds as attachments that
+/// carry no mark yet.
+pub(crate) fn unmarked_opening(items: &[InferenceItem], blocks: &[RequestBlock]) -> Vec<usize> {
+    opening_context(items, blocks)
+        .into_iter()
+        .map(|index| &blocks[index])
+        .filter(|block| !is_marked(block))
+        .map(|block| block.items.start)
+        .collect()
+}
+
+/// Whether an item is the model's or a tool's output rather than input.
+fn is_output(item: &InferenceItem) -> bool {
+    match item {
+        InferenceItem::UserMessage { .. }
+        | InferenceItem::UserSteer { .. }
+        | InferenceItem::DeveloperContext { .. }
+        | InferenceItem::ReasoningUpdate { .. } => false,
+        InferenceItem::AssistantText { .. }
+        | InferenceItem::AssistantThinking { .. }
+        | InferenceItem::Opaque { .. }
+        | InferenceItem::ToolUse { .. }
+        | InferenceItem::ToolResult { .. } => true,
+    }
+}
+
+/// A context block as an attachment, and what a summary request joined to it,
+/// its instruction, as the user message it is.
+///
+/// The CLI sends an attachment's text as it is written: `user` ones before the
+/// user's message, and `system` ones, without the reminder's tags, in one
+/// system message after it (Claude Code 2.1.348).
+fn attached(items: &[InferenceItem], block: &RequestBlock) -> (Value, Option<Value>) {
+    let content: Vec<UserPart> = items[block.items.clone()]
+        .iter()
+        .flat_map(|item| match item {
+            InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
+                content.clone()
+            }
+            InferenceItem::DeveloperContext { text } => vec![UserPart::Text(text.clone())],
+            _ => Vec::new(),
+        })
+        .collect();
+    let (text, joined) = match content.split_first() {
+        Some((UserPart::Text(text), joined)) => (text.as_str(), joined),
+        _ => ("", content.as_slice()),
+    };
+    let role = match block.context {
+        Some(ContextAuthor::User) => "user",
+        Some(ContextAuthor::Harness) | None => "system",
+    };
+    let entry = json!({
+        "type": "attachment",
+        "uuid": Uuid::new_v4().to_string(),
+        "isSidechain": false,
+        "attachment": { "type": "jush_context" },
+        "rendered": [{
+            "content": format!("<system-reminder>\n{text}\n</system-reminder>"),
+        }],
+        "renderedRole": role,
+    });
+    let joined = (!joined.is_empty()).then(|| user_entry(joined));
+    (entry, joined)
+}
+
+/// The session's entries, unchained: the opening's context, so that the session
+/// ends with the user's message, which the CLI answers; each other block's, with
+/// the calls of one response before their results, as the CLI writes a batch;
+/// then each entry of another session, as a fork's blocks hold, under an id of
+/// this one's.
 ///
 /// Adjacent tool-call blocks are one batch only while their calls belong to one
 /// assistant message: a call whose entry names another message than the batch's
@@ -223,15 +341,28 @@ fn entries(items: &[InferenceItem], blocks: &[RequestBlock], session: &Uuid) -> 
                 items: index..index + 1,
                 entries: Vec::new(),
                 kept_past_summary: false,
+                context: None,
             })
             .collect();
         alone.as_slice()
     } else {
         blocks
     };
+    let opening = opening_context(items, blocks);
     let mut written = Vec::new();
+    let mut joined = HashMap::new();
+    for &index in &opening {
+        let (entry, instruction) = attached(items, &blocks[index]);
+        written.push(entry);
+        joined.insert(index, instruction);
+    }
     let mut index = 0;
     while index < blocks.len() {
+        if let Some(instruction) = joined.remove(&index) {
+            written.extend(instruction);
+            index += 1;
+            continue;
+        }
         let mut message = None;
         let calls = blocks[index..]
             .iter()
@@ -340,6 +471,7 @@ pub(crate) fn without_web_searches(blocks: &[RequestBlock]) -> Vec<RequestBlock>
             items: block.items.clone(),
             entries: block.entries.iter().filter(|entry| !of_search(entry)).cloned().collect(),
             kept_past_summary: block.kept_past_summary,
+            context: block.context,
         })
         .collect()
 }
@@ -371,6 +503,7 @@ fn block_entries(
         .iter()
         .filter(|entry| entry.owner() == RECORD_OWNER)
         .map(|entry| entry.decode::<Value>().expect("a held entry is JSON"))
+        .filter(|entry| entry["type"] != OPENING)
         .partition(|entry| entry["type"] == LEFT_OUT);
     let mut kept = restored(&entries, &media(block_items)).unwrap_or_default();
     if block.kept_past_summary {
@@ -532,6 +665,19 @@ fn covered<'a>(
     }
 }
 
+/// The `user` entry of a message Jush writes, with the marks the CLI gives one
+/// it was given on its input.
+fn user_entry(content: &[UserPart]) -> Value {
+    json!({
+        "type": "user",
+        "uuid": Uuid::new_v4().to_string(),
+        "isSidechain": false,
+        "message": serde_json::to_value(Message::user(content)).expect("a message serializes"),
+        "queueSkipAttachments": true,
+        "queueSkipSlashCommands": true,
+    })
+}
+
 /// `item` as an entry in the CLI's format, as the CLI would have written it had
 /// the item come from it.
 ///
@@ -570,21 +716,10 @@ fn written_as(item: &InferenceItem, written: &[Value], pending: &[Value]) -> Opt
     };
     match item {
         InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
-            let message = serde_json::to_value(Message::user(content))
-                .expect("a message serializes");
-            let mut entry = user(message);
-            entry["queueSkipAttachments"] = Value::Bool(true);
-            entry["queueSkipSlashCommands"] = Value::Bool(true);
-            Some(entry)
+            Some(user_entry(content))
         }
         InferenceItem::DeveloperContext { text } => {
-            let content = [UserPart::Text(text.clone())];
-            let message = serde_json::to_value(Message::user(&content))
-                .expect("a message serializes");
-            let mut entry = user(message);
-            entry["queueSkipAttachments"] = Value::Bool(true);
-            entry["queueSkipSlashCommands"] = Value::Bool(true);
-            Some(entry)
+            Some(user_entry(&[UserPart::Text(text.clone())]))
         }
         InferenceItem::AssistantText { model_id, text } if !text.is_empty() => Some(assistant(
             model_id,

@@ -3209,6 +3209,7 @@ impl SessionCore {
                 items: block.items,
                 entries: block.entries,
                 kept_past_summary: block.kept_past_summary,
+                context: block.context,
             });
         }
         self.request_blocks = RequestBlocks {
@@ -3319,6 +3320,7 @@ impl SessionCore {
                 items: block.items,
                 entries: block.entries,
                 kept_past_summary: block.kept_past_summary,
+                context: block.context,
             })
             .collect::<Vec<_>>();
         InferenceRequest {

@@ -600,6 +600,14 @@ pub fn is_developer_context(source: &str) -> bool {
         || source == NODE_CAPABILITIES_SOURCE
 }
 
+/// Whether a context block of `source` holds what the user or their project
+/// wrote, rather than what Jush says of itself, the machine and the time.
+pub fn is_user_context(source: &str) -> bool {
+    source == INSTRUCTIONS_SOURCE
+        || source == PINNED_DOCUMENTS_SOURCE
+        || source == SIDE_QUESTIONS_SOURCE
+}
+
 /// Whether `source` belongs to the leading user-wide prefix placed ahead of
 /// node-scoped context so explicit cache breakpoints align across sibling
 /// nodes (`capabilities`, `instructions`, `execution`).

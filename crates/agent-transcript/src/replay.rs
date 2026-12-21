@@ -27,11 +27,11 @@ use std::ops::Range;
 
 use jush_agent_store::media::{Held, ModelView, missing_text};
 use jush_provider_common::{
-    AudioLimits, InferenceItem, MediaBytes, Medium, ReasoningReplay, RequestLimits, ResultPart,
+    AudioLimits, ContextAuthor, InferenceItem, MediaBytes, Medium, ReasoningReplay, RequestLimits, ResultPart,
     ToolDefinition, MediaKinds, UserPart,
 };
 use jush_shared_types::{
-    comments_content, is_developer_context, is_shared_prefix_source, sent_whole,
+    comments_content, is_developer_context, is_shared_prefix_source, is_user_context, sent_whole,
     AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
     DocumentSource, OpaqueView, PermissionOutcome, Sender, SenderConversation,
     FileExtension, MediaSource, Model, ModelMediaKind, ThinkingConfig, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
@@ -185,6 +185,8 @@ pub struct ReplayedBlock {
     pub entries: Vec<jush_shared_types::Entry>,
     /// As for [`jush_provider_common::RequestBlock::kept_past_summary`].
     pub kept_past_summary: bool,
+    /// As for [`jush_provider_common::RequestBlock::context`].
+    pub context: Option<ContextAuthor>,
 }
 
 /// The block indices in `start..blocks.len()` in wire replay order, together
@@ -531,6 +533,13 @@ pub fn replay(request: &RequestView) -> Replay {
                 items: first..items.len(),
                 entries,
                 kept_past_summary,
+                context: match block {
+                    Block::Context(context) if is_user_context(&context.source) => {
+                        Some(ContextAuthor::User)
+                    }
+                    Block::Context(_) => Some(ContextAuthor::Harness),
+                    _ => None,
+                },
             });
         }
         if Some(index) == shared_marker_block {

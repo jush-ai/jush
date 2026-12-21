@@ -36,6 +36,12 @@ use jush_provider_subscription_cli::{CliSite, CliStart};
 use crate::session::SessionFile;
 use crate::WEB_SEARCH;
 
+/// The shell a process is told of. The CLI's own Bash tool is off, so only its
+/// description of the machine reads it, which
+/// `crates/provider-claude-code/src/session.rs` has to match to keep it out of
+/// the request.
+pub(crate) const SHELL: &str = "/bin/bash";
+
 /// What a request's prompt is to the CLI's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Prompt {
@@ -286,6 +292,8 @@ pub(crate) fn args(
 ///   changes under an open conversation with the entry's switch, a CLI release
 ///   that words its own prompt anew, and a Jush release. The variable is in no
 ///   document of the vendor's.
+/// - `SHELL` is one name everywhere, so the session's `environment` entry can
+///   name it without asking the machine ([`SHELL`]).
 /// - `CLAUDECODE` is removed, so the CLI never takes itself for a session
 ///   inside another Claude Code.
 /// - The input the session ends with is answered at once.
@@ -307,6 +315,7 @@ fn environment(site: &CliSite, entrypoint: Option<&str>) -> BTreeMap<String, Opt
         ("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".to_owned(), set("1")),
         ("DISABLE_AUTOUPDATER".to_owned(), set("1")),
         ("IS_SANDBOX".to_owned(), set("1")),
+        ("SHELL".to_owned(), set(SHELL)),
         ("DISABLE_AUTO_COMPACT".to_owned(), set("1")),
         ("MAX_MCP_OUTPUT_TOKENS".to_owned(), set("1000000")),
         ("CLAUDE_CODE_SILENT_TURN_REMINDER".to_owned(), set("0")),

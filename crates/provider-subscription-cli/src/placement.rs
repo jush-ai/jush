@@ -86,8 +86,6 @@ pub struct CliSystem {
     pub kernel: String,
     /// The kernel's release, as `uname -r` prints it.
     pub release: String,
-    /// The machine's `SHELL`; none when it names none.
-    pub shell: Option<String>,
     /// The run directory as a process there sees it, its links resolved.
     pub working_directory: String,
 }

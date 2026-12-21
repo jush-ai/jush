@@ -2082,9 +2082,9 @@ impl Shard {
     /// What the machine `access` holds tells a process in `run_dir` of itself, as
     /// a CLI reads it to describe its environment.
     ///
-    /// It gives the kernel and the `SHELL` its runner reported in its hello, and
-    /// the directory with its links resolved, once per runner connection. No
-    /// process starts for them.
+    /// It gives the kernel its runner reported in its hello, and the directory
+    /// with its links resolved, once per runner connection. No process starts
+    /// for them.
     async fn cli_system(&self, access: &MachineAccess, run_dir: &str) -> Result<CliSystem, String> {
         let link = self
             .devices()
@@ -2127,7 +2127,6 @@ impl Shard {
         Ok(CliSystem {
             kernel: kernel.name,
             release: kernel.release,
-            shell: link.shell().map(str::to_owned),
             working_directory,
         })
     }
