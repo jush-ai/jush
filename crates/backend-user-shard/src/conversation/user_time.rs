@@ -48,7 +48,7 @@ impl ContextSource for UserTime {
             };
             let now = shard.services().clock.now();
             if let Some(latest) = seen.iter().rev().find(|block| block.current) {
-                let persistent = node.thinking_effort == Some(PERSISTENT_EFFORT);
+                let persistent = !node.is_side && node.thinking_effort == Some(PERSISTENT_EFFORT);
                 let elapsed = now
                     .to_jiff()
                     .duration_since(latest.created_at.to_jiff())

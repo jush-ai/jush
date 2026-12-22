@@ -476,6 +476,8 @@ pub struct NodeContext<'a> {
     pub persistent_budget_seconds: Option<u32>,
     /// When the active turn began (`None` outside context collection).
     pub turn_started_at: Option<jush_shared_types::Timestamp>,
+    /// Whether this node is a brief read-only side question forked from the root.
+    pub is_side: bool,
 }
 
 /// Where a conversation's nodes run. Its futures run on the user's shard, so

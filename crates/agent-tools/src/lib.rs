@@ -311,6 +311,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             thinking_effort: None,
             persistent_budget_seconds: None,
             turn_started_at: None,
+            is_side: false,
         };
         let device = if adopting {
             self.devices.adopted_device(context).await
@@ -432,6 +433,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
                     thinking_effort: None,
                     persistent_budget_seconds: None,
                     turn_started_at: None,
+                    is_side: false,
                 };
                 match self.devices.named_device(context, &device.0).await {
                     Ok(named) => named,
@@ -571,6 +573,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             thinking_effort: None,
             persistent_budget_seconds: None,
             turn_started_at: None,
+            is_side: false,
         };
         // A command a call ran on a device it named is taken up there.
         let named = self

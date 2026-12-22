@@ -716,6 +716,7 @@ impl<H: DeviceResolver> NodeRuntime<H> {
             thinking_effort: None,
             persistent_budget_seconds: None,
             turn_started_at: None,
+            is_side: self.record.borrow().side.is_some(),
         }
     }
 

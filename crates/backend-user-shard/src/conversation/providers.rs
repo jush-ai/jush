@@ -263,7 +263,6 @@ impl ProviderResolver for ConversationProviders {
             shard
                 .chosen_selection(&chosen)
                 .await
-                .map(ModelSelection::without_persistent)
                 .map_err(|refusal| missing(&model.model_id, refusal))
         })
     }

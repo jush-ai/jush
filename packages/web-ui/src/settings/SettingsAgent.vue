@@ -189,7 +189,6 @@ const enterOnPhoneOptions = computed<readonly SegmentedOption<EnterOnPhone>[]>((
               :stand-in="automaticChoice"
               without-context
               without-fast
-              without-persistent
               @stand-in="chooseAutomatic"
               @change="change"
             />

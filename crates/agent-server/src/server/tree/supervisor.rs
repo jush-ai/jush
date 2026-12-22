@@ -647,8 +647,7 @@ impl<H: DeviceResolver> Tree<H> {
         from: &ModelSelection,
         to: &ModelSelection,
     ) -> Result<(Box<dyn ProviderRuntime>, Option<ModelSwitch>), RuntimeError> {
-        let to = to.clone().without_persistent();
-        if &to == from {
+        if to == from {
             return Ok((self.child_runtime(server, owner, from).await?, None));
         }
         let landing = |runtime| ModelSwitch {
@@ -660,7 +659,7 @@ impl<H: DeviceResolver> Tree<H> {
             return Ok((runtime, Some(landing(None))));
         }
         match self.child_runtime(server, owner, from).await {
-            Ok(mut old) => match self.child_runtime(server, owner, &to).await {
+            Ok(mut old) => match self.child_runtime(server, owner, to).await {
                 Ok(new) => Ok((old, Some(landing(Some(new))))),
                 Err(error) => {
                     old.close().await;
@@ -675,8 +674,8 @@ impl<H: DeviceResolver> Tree<H> {
     /// (`crates/agent-server/src/node/mod.rs`).
     ///
     /// It is a fork of the owner's runtime when that serves the model's
-    /// provider entry, else one the product builds for the entry. Either way
-    /// the runtime is the child's own, and its session closes it.
+    /// provider entry and model, else one the product builds for the entry.
+    /// Either way the runtime is the child's own, and its session closes it.
     pub(super) async fn child_runtime(
         &self,
         server: &AgentServer<H>,
@@ -685,7 +684,7 @@ impl<H: DeviceResolver> Tree<H> {
     ) -> Result<Box<dyn ProviderRuntime>, RuntimeError> {
         let fork = owner
             .session()
-            .fork_runtime_for(&model.provider_id)
+            .fork_runtime_for(&model.provider_id, &model.model.id)
             .await
             .map_err(|_| RuntimeError::OwnerClosing)?;
         match fork {

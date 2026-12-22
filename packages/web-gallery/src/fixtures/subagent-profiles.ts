@@ -6,6 +6,7 @@ import type { LimitValue } from '@jush-ai/web-ui/ui/limit-field'
  * A user's profiles, one of each kind the section shows:
  *
  * - On another provider's model with instructions of its own and no spawning.
+ * - On a model with Persistent reasoning.
  * - Inheriting the parent.
  * - Unavailable because its model no longer offers its effort.
  * - With a Context of its own.
@@ -33,6 +34,17 @@ export function demoSubagentProfiles(): SettingsSubagentProfile[] {
       instructions: 'Find code and report where it is, with paths and line numbers.\nChange nothing.',
       canSpawn: false,
       webSearch: false,
+      enabled: true,
+    },
+    {
+      id: 'auditor',
+      name: 'auditor',
+      description: 'Use for deep multi-hour audits across a whole package.',
+      model: { providerId: 'openai', modelId: 'gpt-6-astra', thinkingEffort: 'persistent', serviceTierId: null },
+      contextLimit: null,
+      instructions: null,
+      canSpawn: false,
+      webSearch: true,
       enabled: true,
     },
     {

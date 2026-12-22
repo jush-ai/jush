@@ -5,7 +5,7 @@ import { fastServiceTier, isFastMode } from './fast-mode'
 /** The thinking effort that turns thinking off. */
 export const THINKING_OFF = 'disabled'
 
-/** The catalog effort identifier that enables Persistent Mode on root turns. */
+/** The catalog effort identifier that enables Persistent Mode. */
 export const PERSISTENT_EFFORT = 'persistent'
 
 /**
@@ -78,31 +78,11 @@ export function offersPersistent(model: ModelInfo | null | undefined): boolean {
 }
 
 /**
- * The fixed (non-persistent) effort a non-root caller (subagent profile or
- * small model) clamps a legacy `persistent` selection to: `xhigh` when
- * offered, else the last non-persistent effort, matching the backend's
- * `ModelSelection::without_persistent()`.
- */
-export function nonPersistentEffort(model: ModelInfo | null | undefined): string | null {
-  const efforts = model?.reasoning?.efforts
-  if (!efforts?.length)
-    return null
-  const fixed = efforts.filter((effort) => effort !== PERSISTENT_EFFORT)
-  if (fixed.includes('xhigh'))
-    return 'xhigh'
-  return fixed[fixed.length - 1] ?? null
-}
-
-/**
- * The effort a model's settings hold when no change names one: the first
- * fixed (non-persistent) effort the model lists, falling back to its first
- * effort, or null when it lists none.
+ * The effort a model's settings hold when no change names one: the first the
+ * model lists, or null when it lists none.
  */
 export function firstEffort(model: ModelInfo): string | null {
-  const efforts = model.reasoning?.efforts
-  if (!efforts?.length)
-    return null
-  return efforts.find((effort) => effort !== PERSISTENT_EFFORT) ?? efforts[0] ?? null
+  return model.reasoning?.efforts[0] ?? null
 }
 
 /**
@@ -136,13 +116,9 @@ export function modelSwitch(
   current: ModelInfo | null | undefined,
   providerId: string,
   next: ModelInfo,
-  options?: { withoutPersistent?: boolean },
 ): ModelSettingsChange {
   const change: ModelSettingsChange = { model: { providerId, modelId: next.id } }
-  const carried = options?.withoutPersistent && settings?.thinkingEffort === PERSISTENT_EFFORT
-    ? null
-    : settings?.thinkingEffort ?? null
-  const effort = offeredEffort(carried, next)
+  const effort = offeredEffort(settings?.thinkingEffort ?? null, next)
   if (effort !== null) {
     change.thinkingEffort = effort
   }

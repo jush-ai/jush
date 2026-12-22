@@ -2,11 +2,14 @@
 //! append-only developer context block (`PERSISTENT_MODE_SOURCE`) so toggling
 //! Persistent mode mid-conversation never mutates the leading system prompt.
 //!
-//! Only root nodes receive persistent-mode context; subagents never inherit or
-//! run persistent turns. Within a single persistent turn, compaction resets
-//! `seen`, and this source re-emits the guidance with the same original
-//! `turn_started_at + budget_seconds` deadline so compaction neither drops the
-//! mode nor silently extends the budget.
+//! Root and subagent nodes running with `thinking_effort = "persistent"`
+//! receive this context. Brief read-only side questions forked from a
+//! persistent root retire the inherited instructions append-only so they stay
+//! scoped to the aside while keeping the forked prefix cacheable. Within a
+//! single persistent turn, compaction resets `seen`, and this source re-emits
+//! the guidance with the same original `turn_started_at + budget_seconds`
+//! deadline so compaction neither drops the mode nor silently extends the
+//! budget.
 
 use futures_util::future::LocalBoxFuture;
 use jiff::{SignedDuration, tz::TimeZone};
@@ -33,8 +36,8 @@ When the only remaining work is waiting on a running background command, a subag
 </persistent_mode>";
 
 /// The `persistent_mode` context source: emits append-only developer
-/// instructions and turn deadlines on root persistent turns, and a short
-/// retirement notice when persistent mode is turned off mid-window.
+/// instructions and turn deadlines on persistent turns, and a short retirement
+/// notice when persistent mode is turned off mid-window.
 pub(crate) struct PersistentMode;
 
 impl ContextSource for PersistentMode {
@@ -49,11 +52,7 @@ impl ContextSource for PersistentMode {
         seen: &'a [SeenBlock<'a>],
     ) -> LocalBoxFuture<'a, Result<Option<ContextAnswer>, String>> {
         Box::pin(async move {
-            // Only root nodes may run persistent mode; non-root nodes (such as
-            // side questions forked from a persistent root) have `active = false`
-            // so any inherited active guidance receives a retirement notice
-            // while fresh subagents (empty `seen`) emit nothing.
-            let active = node.node == node.root && node.thinking_effort == Some(PERSISTENT_EFFORT);
+            let active = !node.is_side && node.thinking_effort == Some(PERSISTENT_EFFORT);
             let latest = seen.last();
             let was_active = latest.is_some_and(|block| is_active(block.text));
             let instructions_visible = seen

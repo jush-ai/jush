@@ -44,11 +44,6 @@ const props = defineProps<{
    * the default tier.
    */
   withoutFast?: boolean
-  /**
-   * Leaves out Persistent from the Reasoning submenu, as subagent profiles and
-   * the small model do: persistent turns run on the root conversation only.
-   */
-  withoutPersistent?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -63,13 +58,7 @@ const emit = defineEmits<{
   contextLimit: [change: ContextLimitChange]
 }>()
 
-const rows = computed(() => modelMenuRows(
-  props.providers,
-  props.models,
-  props.settings,
-  props.standIn !== undefined,
-  { withoutPersistent: props.withoutPersistent },
-))
+const rows = computed(() => modelMenuRows(props.providers, props.models, props.settings, props.standIn !== undefined))
 const context = computed(() => (props.withoutContext ? null : rows.value.context))
 const fast = computed(() => (props.withoutFast ? null : rows.value.fast))
 
@@ -96,13 +85,7 @@ function setContextLimit(tokens: number | null) {
 function selectModel(providerId: string, model: ModelInfo, selected: boolean) {
   if (selected)
     return
-  emit('change', modelSwitch(
-    props.settings,
-    rows.value.selected?.model,
-    providerId,
-    model,
-    { withoutPersistent: props.withoutPersistent },
-  ))
+  emit('change', modelSwitch(props.settings, rows.value.selected?.model, providerId, model))
 }
 
 function selectStandIn() {
