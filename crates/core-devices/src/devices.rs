@@ -54,6 +54,7 @@ use futures_util::future::ready;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::file_gate::FileLease;
@@ -146,6 +147,9 @@ pub struct Devices {
     wait: Duration,
     /// The owner's pages, which hear when a device stops returning.
     marks: UserMarks,
+    /// Cancelled once the shutdown began, when no operation waits for a
+    /// returning device any longer.
+    shutting_down: CancellationToken,
 }
 
 /// A device's wait for its runner: until `until`, whose end `_expiry`
@@ -408,6 +412,7 @@ impl Devices {
             returning,
             wait,
             marks,
+            shutting_down: CancellationToken::new(),
         }
     }
 
@@ -637,12 +642,16 @@ impl Devices {
         self.slot(device).rest()
     }
 
-    /// Resolves once `device`'s runner is connected, or after `rest`, the
-    /// rest of the wait `returning` answered, whichever comes first.
+    /// Resolves once `device`'s runner is connected, after `rest`, the rest
+    /// of the wait `returning` answered, or once the shutdown began, whichever
+    /// comes first.
     pub async fn returned(&self, device: &DeviceId, rest: Duration) {
-        // A runner still not back after the wait: the operation answers as
-        // it does for any device that is away.
-        let _ = tokio::time::timeout(rest, self.until_online(device)).await;
+        // A runner still not back: the operation answers as it does for any
+        // device that is away.
+        tokio::select! {
+            _ = tokio::time::timeout(rest, self.until_online(device)) => {}
+            () = self.shutting_down.cancelled() => {}
+        }
     }
 
     /// Whether the device's runner is connected, once a returning device's
@@ -929,6 +938,7 @@ impl Devices {
     /// devices whose connections it ended: their runners connect again by
     /// themselves, and the next start waits for them (`crates/runner-client/src/device_jobs.rs`).
     pub async fn shut_down(&self, store: &CoreStore) {
+        self.shutting_down.cancel();
         let links: Vec<(DeviceId, Link)> = self
             .slots
             .borrow()
