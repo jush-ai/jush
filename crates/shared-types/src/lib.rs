@@ -114,8 +114,8 @@ pub use board::{
 };
 pub use block::{
     AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, SentBy, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,
-    CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, SKILLS_SOURCE, INSTRUCTIONS_SOURCE, InstructionEntry, NODE_CAPABILITIES_SOURCE, PERSISTENT_MODE_SOURCE, PINNED_DOCUMENTS_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
-    WORKING_DIRECTORY_SOURCE, PictureCopy, PictureFailure, ReplyPicture, is_developer_context, is_shared_prefix_source, is_user_context, sent_whole,
+    CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, ContextBlockKind, ContextFacts, ContextPlace, ContextRole, NODE_CAPABILITIES_SOURCE, WORKFLOWS_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, SourceFacts, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
+    WORKING_DIRECTORY_SOURCE, PictureCopy, PictureFailure, ReplyPicture,
     TextBlock, ThinkingBlock, ToolCallBlock, ToolCallStatus, UserBlock, WakeupBlock, client_block,
     client_blocks, WakeupPlacement,
 };

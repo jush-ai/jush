@@ -15,7 +15,7 @@ use jush_conversation_lane_protocol::JobModel;
 use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
-    BoardSchema, CapabilityRecord, ContextChoice, InstructionEntry, ModelSelection, NodeId,
+    BoardSchema, CapabilityRecord, ContextBlockKind, ContextChoice, ModelSelection, NodeId,
     ProviderModel, THINKING_OFF, TurnId, WorkflowChoice,
 };
 use futures_util::future::LocalBoxFuture;
@@ -465,6 +465,9 @@ pub struct NodeContext<'a> {
     /// The conversation's root node, which works on the conversation's
     /// execution target.
     pub root: &'a NodeId,
+    /// Whether the node answers a side question, for a context source; false
+    /// for a tool call.
+    pub side: bool,
     /// The placement the question is about, a device and a directory there: a
     /// child's own now (`crates/agent-server/src/node/mod.rs`), or one its
     /// caller read; none for where the conversation works now, as for the
@@ -559,21 +562,30 @@ pub trait DeviceResolver: 'static {
     }
 }
 
-/// What a context source tells the node: its block's text, for the
-/// instructions source what the text holds, and for capability sources the
+/// What a context source tells the node: its block's text, how a request
+/// sends it, what the page is told of it, and for capability sources the
 /// active capability snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextAnswer {
     pub text: String,
-    pub instructions: Vec<InstructionEntry>,
+    pub kind: ContextBlockKind,
+    pub facts: Option<jush_shared_types::SourceFacts>,
     pub capabilities: Option<Vec<CapabilityRecord>>,
+}
+
+impl ContextAnswer {
+    /// `text`, sent as `kind` says.
+    pub fn of(text: String, kind: ContextBlockKind) -> Self {
+        Self { kind, ..Self::from(text) }
+    }
 }
 
 impl From<String> for ContextAnswer {
     fn from(text: String) -> Self {
         Self {
             text,
-            instructions: Vec::new(),
+            kind: ContextBlockKind::default(),
+            facts: None,
             capabilities: None,
         }
     }
@@ -583,9 +595,8 @@ impl From<String> for ContextAnswer {
 #[derive(Debug, Clone, Copy)]
 pub struct SeenBlock<'a> {
     pub text: &'a str,
-    /// What an instructions block's text holds, in order; empty for other
-    /// sources.
-    pub instructions: &'a [InstructionEntry],
+    /// What the source told the page of the block.
+    pub facts: Option<&'a jush_shared_types::SourceFacts>,
     /// Written by the node's running action: since its turn started, or
     /// since the turn last resumed, was retried or ran again.
     pub current: bool,
@@ -610,16 +621,18 @@ pub trait ContextSources {
 /// a laptop, the execution context source answers the new device before the
 /// node's next request.
 ///
-/// The session asks each source before every request, in the product's order,
-/// appends each answer as one block that names its source and saves it at once,
-/// so a request never carries a context its transcript does not hold.
+/// The session asks each source before every request and appends each answer
+/// as one block that names its source, by the answers' places
+/// ([`jush_shared_types::ContextPlace`]) and then in the product's order. It
+/// saves them at once, so a request never carries a context its transcript
+/// does not hold.
 ///
 /// A source sees only the blocks the model still receives, those from the last
 /// compaction boundary on, so after a compaction it tells the model again what
 /// the summary may have left out.
 pub trait ContextSource {
-    /// The name its blocks record: `user_time`, `execution`, `instructions`,
-    /// `side_questions`, `pinned_documents`, or a plugin's id.
+    /// The name its blocks record: `user_time`, `execution`,
+    /// `side_questions`, or a plugin's id.
     fn name(&self) -> &str;
 
     /// What the node must learn now, or nothing.

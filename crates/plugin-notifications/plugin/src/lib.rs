@@ -252,6 +252,7 @@ impl Plugin for Instance {
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
+                Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),
                 Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } | Request::SourceBlock { .. } => {

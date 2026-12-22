@@ -21,7 +21,7 @@ use jush_core_store::StorageError;
 use jush_core_store::{tree::{self, BlockRead, Entry, PageQuery, PageRead, Transcript}};
 use jush_core::conversation::{attachment_facts, failure_facts, named_blocks, replies, reply_block_facts};
 use jush_conversation_lane_protocol::{PAGE_BLOCKS, STORED_EPOCH, Version, index_u32, light};
-use jush_shared_types::{Block, BlockId, CommandId, NodeId, TurnId};
+use jush_shared_types::{Block, BlockId, CommandId, ContextFacts, NodeId, TurnId};
 use jush_web_api_protocol::conversations::{
     CommandOrigin, EndedOutput, TranscriptPage, TranscriptQuery, TurnState, WholeBlock,
 };
@@ -202,7 +202,7 @@ pub(crate) fn page_answer(
             length: 0,
             blocks: Vec::new(),
             failures: None,
-            instructions: Vec::new(),
+            context_facts: ContextFacts::new(),
             summaries: Vec::new(),
             versions: Vec::new(),
             attachments: Vec::new(),
@@ -216,7 +216,7 @@ pub(crate) fn page_answer(
             start,
             length,
             blocks,
-            instructions,
+            context_facts,
             summaries,
             versions,
         }) => {
@@ -236,7 +236,7 @@ pub(crate) fn page_answer(
                 length: index_u32(length),
                 blocks: light(&blocks),
                 failures: None,
-                instructions,
+                context_facts,
                 summaries,
                 versions,
                 attachments: Vec::new(),

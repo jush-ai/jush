@@ -359,11 +359,6 @@ export class Conversation {
     return this.routes.json('GET', `/conversations/${segment(this.id)}/workflows`, conversationWorkflowListSchema)
   }
 
-  /** Takes the pinned document `pin`, one of the metadata's `pins`, back from the conversation's agents. */
-  unpin(pin: number): Promise<void> {
-    return this.routes.send('DELETE', `/conversations/${segment(this.id)}/pins/${pin}`)
-  }
-
   /** Detaches the device `device` the conversation brought in. */
   detach(device: string): Promise<void> {
     return this.routes.send('DELETE', `/conversations/${segment(this.id)}/devices/${segment(device)}`)

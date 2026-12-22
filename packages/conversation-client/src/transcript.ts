@@ -3,11 +3,11 @@ import type {
   BlockVersions,
   CacheChart,
   ConversationAttachment,
-  InstructionEntry,
   ProviderFailureFacts,
   ReplyBlockFacts,
   RequestOutput,
   ShellStatus,
+  TranscriptPage,
   TranscriptPatch,
   Version,
   Versions,
@@ -26,7 +26,7 @@ export interface TranscriptRead {
   failures?: Record<string, ProviderFailureFacts>
   attachments?: ConversationAttachment[]
   replyBlocks?: ReplyBlockFacts[]
-  instructions?: InstructionEntry[]
+  contextFacts?: TranscriptPage['contextFacts']
   summaries?: { marker: string; summaryTokens: number }[]
   version: Version
   commands?: ShellStatus[]

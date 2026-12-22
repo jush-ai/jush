@@ -1,5 +1,5 @@
-import type { InstructionEntry } from '@jush-agent/protocol'
 import type { UsageLimits } from '@jush-agent/web-ui/agent/context-usage'
+import type { InstructionEntry } from '@jush-agent/web-ui/agent/instructions'
 import type { MessageFileTarget } from '@jush-agent/web-ui/markdown/types'
 import { useResources } from '../state/resources'
 import { useSettingsAddress } from '../settings/address'

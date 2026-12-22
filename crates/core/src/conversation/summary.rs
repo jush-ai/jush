@@ -6,7 +6,7 @@
 //! work runs in, its root's latest ended turn, from that same checkpoint, the
 //! cost of its rows of no agent, and each list its view shows whole under its
 //! revision: its messages saved for later as the composer lists them, the
-//! states plugins hold for its work's tabs, its attached devices, its
+//! states plugins hold for it, its attached devices, its
 //! directory's workflows and the commands its calls left running that
 //! ended. Each is read with an indexed query that
 //! touches no transcript row. The work's tabs are the
@@ -125,9 +125,9 @@ impl Core {
                 attached_at,
             })
             .collect();
-        let tab_states = self
+        let held_states = self
             .plugins()
-            .tab_states(record.id.clone(), CancellationToken::new())
+            .held_states(record.id.clone(), CancellationToken::new())
             .await
             .map_err(StorageError::from)?;
         let other_cost = self.store().conversation_costs(record.id.clone())
@@ -138,7 +138,6 @@ impl Core {
             .unwrap_or_default();
         let first_call_at = self.store().conversation_first_call(record.id.clone()).await?;
         let ended_commands = self.ended_commands(&record.id).await;
-        let pins = self.conversation_pins(&record.id).await?;
         let board = self.conversation_board(&record.id, &record.workflow).await?;
         Ok(ConversationMetadata {
             model: record.model.as_ref().map(settings).transpose()?,
@@ -147,7 +146,6 @@ impl Core {
             system_prompt: record.system_prompt,
             commands: record.commands,
             plugin_versions: record.plugin_versions,
-            project_instructions: record.project_instructions,
             context_limit: record.context_limit,
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),
@@ -155,12 +153,11 @@ impl Core {
             suggested_replies: self.store().suggested_replies(record.id.clone()).await?,
             other_cost,
             first_call_at,
-            tab_states,
+            held_states,
             devices: ConversationDevices {
                 revision: record.devices_revision,
                 devices,
             },
-            pins,
             last_attachment: facts.last_attachment,
             plugin_revisions: self.plugins().plugin_revisions(&record.id),
             board,

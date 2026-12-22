@@ -23,7 +23,6 @@ import {
  */
 export const heldListsShape = {
   subagents: subagentSettingsSchema.optional(),
-  instructions: z.string().optional(),
   passkeys: passkeyListSchema.optional(),
   sessions: z.array(sessionDtoSchema).optional(),
   users: usersSchema.optional(),
@@ -158,8 +157,6 @@ export function partEvent(state: PageState, part: Part): PartEvent {
       return { type: 'logins', logins: known(state.logins, part) }
     case 'subagents':
       return { type: 'subagents', subagents: known(state.subagents, part) }
-    case 'instructions':
-      return { type: 'instructions', instructions: known(state.instructions, part) }
     case 'passkeys':
       return { type: 'passkeys', ...known(state.passkeys, part) }
     case 'sessions':
@@ -228,8 +225,6 @@ export function withPart<State extends PageState>(
       return { ...state, logins: event.logins }
     case 'subagents':
       return { ...state, subagents: event.subagents }
-    case 'instructions':
-      return { ...state, instructions: event.instructions }
     case 'passkeys':
       return { ...state, passkeys: { passkeys: event.passkeys, userHandle: event.userHandle } }
     case 'sessions':

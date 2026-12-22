@@ -167,7 +167,7 @@ function changeEdit(change: Parameters<typeof changeEditComments>[1]): void {
 }
 
 /** What the model holds of the user's and the project's instructions, which the context card lists. */
-const instructions = computed(() => loadedInstructions(latestBlocks(props.conversation.history), props.conversation.instructions))
+const instructions = computed(() => loadedInstructions(latestBlocks(props.conversation.history), props.conversation.contextFacts))
 /** The unfinished turn failed for its size: Compact is offered at any share. */
 const sizeRefused = computed(() => refusedForSize(latestBlocks(props.conversation.history)))
 /** Nothing was written since the last clear: Clear has nothing to do. */

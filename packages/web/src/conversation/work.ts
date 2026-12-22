@@ -574,10 +574,10 @@ export const useWork = defineStore('work', () => {
     },
     { immediate: true, flush: 'sync' },
   )
-  // The states the plugins hold for the tabs come with the conversation's
+  // The states the plugins hold come with the conversation's
   // metadata, the disk's copy or the lane's opening, under their revisions.
   watch(
-    () => conversations.items.map((item) => [item.id, item.metadata.shown.value?.tabStates] as const),
+    () => conversations.items.map((item) => [item.id, item.metadata.shown.value?.heldStates] as const),
     (followed) => {
       for (const [id, held] of followed) {
         for (const { plugin, revision, state } of held ?? []) {

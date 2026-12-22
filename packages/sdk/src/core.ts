@@ -77,10 +77,8 @@ import type { Process } from './process'
 import { CoreRoutes, JsonLines, query, segment } from './routes'
 import {
   corePlugins,
-  instructions,
   subagents,
   type CorePlugins,
-  type Instructions,
   type Subagents,
 } from './settings'
 import { StreamSocket } from './socket'
@@ -116,7 +114,6 @@ export class Core {
   readonly conversations: Conversations
   readonly providers: Providers
   readonly devices: Devices
-  readonly instructions: Instructions
   readonly subagents: Subagents
   readonly plugins: CorePlugins
   readonly models: Models
@@ -147,7 +144,6 @@ export class Core {
     this.conversations = new Conversations(this.routes, () => this.stateRead)
     this.providers = new Providers(this.routes)
     this.devices = new Devices(this.routes, opening.process, opening.runner, opening.dir, (id, ended) => this.online(id, ended))
-    this.instructions = instructions(this.routes)
     this.subagents = subagents(this.routes)
     this.plugins = corePlugins(this.routes)
     this.models = models(this.routes)

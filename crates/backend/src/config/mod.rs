@@ -90,9 +90,13 @@ use self::secret::InstanceSecret;
 
 /// The plugins the server registers, whose data is under `data_dir`: the
 /// built-in ones, then the server's own, which a program's process leaves to
-/// its program, such as the user's credentials, schedules and notifications.
+/// its program, such as the user's instructions, credentials and schedules.
+/// The context sources among them are asked in this order.
 pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
     let mut plugins = jush_core::builtins::plugins(data_dir);
+    plugins.push(Box::new(jush_plugin_instructions::Instructions::new()));
+    plugins.push(Box::new(jush_plugin_pins::Pins::new()));
+    plugins.push(Box::new(jush_plugin_persistent_mode::PersistentMode::new()));
     plugins.push(Box::new(jush_plugin_credentials::Credentials::new()));
     plugins.push(Box::new(jush_plugin_schedules::Schedules::new()));
     plugins.push(Box::new(jush_plugin_notifications::Notifications::new()));

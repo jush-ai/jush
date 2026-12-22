@@ -108,7 +108,6 @@ pub mod device_requests;
 pub mod extensions;
 pub mod holds;
 mod device;
-pub mod instructions;
 pub mod lane;
 pub mod lifecycle;
 pub mod media;

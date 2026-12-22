@@ -131,7 +131,6 @@ pub enum SyncFollowed {
     /// The product state `GET /state` answers, held at its version
     /// (`Held::Version`).
     State,
-    Instructions,
     Subagents,
     PortForwards,
     Passkeys,
@@ -275,12 +274,6 @@ pub enum SyncEvent {
     /// disabled or deleted a profile.
     Subagents {
         subagents: SubagentSettings,
-        /// The entity tag of the list's route's answer; empty when it has none.
-        etag: String,
-    },
-    /// The user saved their personal instructions.
-    Instructions {
-        instructions: String,
         /// The entity tag of the list's route's answer; empty when it has none.
         etag: String,
     },

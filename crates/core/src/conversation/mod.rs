@@ -29,13 +29,10 @@ pub(crate) mod asked_ends;
 mod history;
 pub(crate) mod idle_compaction;
 mod fork;
-mod instructions;
 mod live_reads;
 pub(crate) mod project_files;
 pub(crate) mod organize;
-mod persistent_mode;
 pub(crate) mod board;
-pub(crate) mod pins;
 pub(crate) mod product;
 pub mod providers;
 pub(crate) mod restart_resume;
@@ -56,6 +53,7 @@ pub(crate) mod small_requests;
 pub(crate) mod suggested_replies;
 pub(crate) mod titles;
 pub mod transition;
+mod workflow_text;
 pub mod workflows;
 
 use jush_core_store::store::CoreStore;
@@ -67,7 +65,7 @@ use jush_agent_store::AgentTreeStore;
 use jush_agent_tools::{ContextSource, ContextSources};
 use jush_plugin_host::{Plugins, Registry};
 use std::cell::RefCell;
-use instructions::Instructions;
+use workflow_text::WorkflowSource;
 use jush_agent_transcript::RandomIds;
 use jush_agent_store::media::BlobStore;
 use jush_core_store::search::TranscriptChange;
@@ -244,15 +242,11 @@ pub(crate) fn conversation_parts(
 fn context_sources(core: &Weak<Core>, services: &CoreServices) -> Rc<dyn ContextSources> {
     Rc::new(CoreContexts {
         core: core.clone(),
-        stable: [
-            Rc::new(UserCapabilities { core: core.clone() }),
-            Rc::new(Instructions::new(core.clone())),
+        capabilities: Rc::new(UserCapabilities { core: core.clone() }),
+        own: [
             Rc::new(ExecutionContext { core: core.clone() }),
-            Rc::new(pins::Pins { core: core.clone() }),
+            Rc::new(WorkflowSource { core: core.clone() }),
             Rc::new(side_questions::Told::new(core.clone())),
-        ],
-        volatile: [
-            Rc::new(persistent_mode::PersistentMode),
             Rc::new(user_time::UserTime { core: core.clone() }),
         ],
         plugins: services.plugins.clone(),
@@ -260,15 +254,16 @@ fn context_sources(core: &Weak<Core>, services: &CoreServices) -> Rc<dyn Context
     })
 }
 
-/// The context sources, ordered from most stable to most volatile so shared
-/// prefixes stay cacheable: the user's capabilities, the instructions, the
-/// product's execution context, the pinned documents, the side questions,
-/// then each plugin that is one, in registration order, as the program's
-/// plugins are now, then persistent mode and the user's time last.
+/// The context sources. A node orders their blocks by their places
+/// ([`jush_shared_types::ContextPlace`]), from what every agent shares to
+/// what is the turn's, so that shared prefixes stay cacheable, and within a
+/// place by the order here: the user's capabilities; each plugin that is a
+/// source, in registration order, as the program's plugins are now; then the
+/// core's own, with the user's time last.
 struct CoreContexts {
     core: Weak<Core>,
-    stable: [Rc<dyn ContextSource>; 5],
-    volatile: [Rc<dyn ContextSource>; 2],
+    capabilities: Rc<dyn ContextSource>,
+    own: [Rc<dyn ContextSource>; 4],
     plugins: Arc<Plugins>,
     /// The sources of the registry they were made of last.
     made: RefCell<Option<(Arc<Registry>, Rc<[Rc<dyn ContextSource>]>)>>,
@@ -288,12 +283,9 @@ impl ContextSources for CoreContexts {
                 plugin,
             }) as Rc<dyn ContextSource>
         });
-        let sources: Rc<[Rc<dyn ContextSource>]> = self
-            .stable
-            .iter()
-            .cloned()
+        let sources: Rc<[Rc<dyn ContextSource>]> = std::iter::once(self.capabilities.clone())
             .chain(plugins)
-            .chain(self.volatile.iter().cloned())
+            .chain(self.own.iter().cloned())
             .collect();
         self.made.replace(Some((registry, sources.clone())));
         sources

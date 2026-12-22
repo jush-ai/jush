@@ -203,7 +203,6 @@ impl Core {
                         system_prompt: source.system_prompt.clone(),
                         commands: source.commands.clone(),
                         plugin_versions: source.plugin_versions.clone(),
-                        project_instructions: source.project_instructions,
                         context_limit: source.context_limit,
                         created_at: services.clock.now(),
                         attached_devices: store.attached_devices(source.id.clone())
@@ -212,7 +211,6 @@ impl Core {
                             .map(AttachedDevice::record)
                             .collect(),
                         context_version: source.context_version,
-                        pins: store.pin_copies(source.id.clone()).await?,
                     },
                 };
                 store.reserve_fork(operation)

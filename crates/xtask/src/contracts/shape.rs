@@ -208,6 +208,8 @@ fn count(schema: &Map<String, Value>, key: &str, at: &str) -> Result<Option<u64>
 pub fn read(schema: &Value, at: &str) -> Result<Shape, Unsupported> {
     match schema {
         Value::Bool(true) => Ok(Shape::Json),
+        // `true`, described.
+        Value::Object(map) if map.keys().all(|key| ANNOTATIONS.contains(&key.as_str())) => Ok(Shape::Json),
         Value::Object(map) => read_map(map, at),
         other => Err(unsupported(at, format!("the schema {other}"))),
     }

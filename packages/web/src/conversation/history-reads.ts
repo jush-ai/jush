@@ -12,6 +12,7 @@ import {
 } from '@jush-agent/web-ui/transport/protocol'
 import { boundedHistory, pageBeside, shownWindow } from '@jush-agent/web-ui/agent/history'
 import type { HistoryReading } from '@jush-agent/web-ui/agent/history-reading'
+import type { ContextFacts } from '@jush-agent/web-ui/agent/instructions'
 import { oneRunPerKey } from '@jush-agent/utils'
 import { ApiError, apiRequest, logReadAnswered, logReadFailed, readResponse, readSizedResponse } from '../api/client'
 import { createReading } from './reading'
@@ -22,7 +23,6 @@ import {
   type Block,
   type CacheChart,
   type ConversationAttachment,
-  type InstructionEntry,
   type ProviderFailureFacts,
 } from '@jush-agent/protocol'
 import { describeAttachments, describeReplyBlocks } from './activity'
@@ -68,6 +68,8 @@ export interface HistoryAgent {
   /** How many blocks lie within the view's reach around it (`ShownView`). */
   shownWithin?: number
   failures: Record<string, ProviderFailureFacts>
+  /** A subagent's, which its context card reads. */
+  contextFacts?: ContextFacts
 }
 
 /**
@@ -79,7 +81,7 @@ export interface HistoryHolder {
   id: string
   history: HeldTranscript
   failures: Record<string, ProviderFailureFacts>
-  instructions: InstructionEntry[]
+  contextFacts: ContextFacts
   summaries: Record<string, number>
   /** A conversation's cache charts by node, which the latest page of a node brings; a share has none. */
   charts?: Record<string, CacheChart>
@@ -270,7 +272,7 @@ export function createHistoryReads<T extends HistoryHolder>(
     if (node === null) {
       holder.history = boundedHistory(addPage(holder.history, page, live(holder, null)), holder, pageRange)
       holder.failures = withAdded(holder.failures, failures)
-      holder.instructions = page.instructions
+      holder.contextFacts = page.contextFacts
       holder.summaries = withAdded(holder.summaries, Object.fromEntries(page.summaries.map((summary) => [summary.marker, summary.summaryTokens])))
       return
     }
@@ -278,6 +280,7 @@ export function createHistoryReads<T extends HistoryHolder>(
     if (agent) {
       agent.history = boundedHistory(addPage(agent.history, page, live(holder, node)), agent, pageRange)
       agent.failures = withAdded(agent.failures, failures)
+      agent.contextFacts = page.contextFacts
     }
   }
 

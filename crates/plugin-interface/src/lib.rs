@@ -55,6 +55,7 @@ mod request;
 mod web;
 pub mod wire;
 
+pub use jush_shared_types::{ContextBlockKind, ContextPlace, ContextRole};
 pub use manifest::{
     Commands, Constant, JUSH_ROOT, JUSH_SUMMARY, EXECUTION_SOURCE, Feature, Manifest, Method, OAuth, Page,
     Placement, PluginId, PluginIdError, ReplyBlock, Scope, State, Stream,
@@ -70,7 +71,7 @@ pub use conversations::{
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled};
 pub use port::{
     CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
-    WorkspaceName, UserWorkspaces, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,
+    WorkspaceName, UserWorkspaces, DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,
     DeviceReport, StoredReport, StoredValue,
 };
 pub use providers::{

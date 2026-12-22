@@ -31,7 +31,7 @@ use jush_provider_common::{
     ToolDefinition, MediaKinds, UserPart,
 };
 use jush_shared_types::{
-    comments_content, is_developer_context, is_shared_prefix_source, is_user_context, sent_whole,
+    comments_content, ContextPlace, ContextRole,
     AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
     DocumentSource, OpaqueView, PermissionOutcome, Sender, SenderConversation,
     FileExtension, MediaSource, Model, ModelMediaKind, ThinkingConfig, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
@@ -250,18 +250,17 @@ fn replay_order(blocks: &[Block], start: usize) -> (Vec<usize>, Option<usize>) {
     (order, shared_marker_block)
 }
 
-/// The last block of the leading contiguous prefix whose sources are shared
-/// across nodes (`capabilities`, `instructions`, `execution`). Node-scoped
-/// capabilities (`node_capabilities`), root-only sources (`pinned_documents`),
-/// `side_questions`, plugins, and per-directory `working_directory` follow it
-/// so explicit cache breakpoints align between root, subagents, and worktrees.
+/// The last block of the leading contiguous prefix that is shared across
+/// nodes ([`ContextPlace::Shared`]), such as the capabilities and the
+/// execution context. What is a node's own follows it, so explicit cache
+/// breakpoints align between root, subagents, and worktrees.
 fn leading_shared_breakpoint(blocks: &[Block], leading: &[usize]) -> Option<usize> {
     let mut last = None;
     for &index in leading {
         let Block::Context(context) = &blocks[index] else {
             break;
         };
-        if is_shared_prefix_source(&context.source) {
+        if context.kind.place == ContextPlace::Shared {
             last = Some(index);
         } else {
             break;
@@ -372,13 +371,17 @@ pub fn replay(request: &RequestView) -> Replay {
                     .collect();
                 items.push(InferenceItem::UserMessage { content });
             }
-            Block::Context(context) if is_developer_context(&context.source) => {
+            Block::Context(context) if context.kind.role == ContextRole::Developer => {
                 items.push(InferenceItem::DeveloperContext {
-                    text: context.text.clone(),
+                    text: if context.kind.whole {
+                        context.text.clone()
+                    } else {
+                        bound_text(&context.text).into_owned()
+                    },
                 });
             }
             Block::Context(context) => items.push(InferenceItem::UserMessage {
-                content: vec![if sent_whole(&context.source) {
+                content: vec![if context.kind.whole {
                     UserPart::Text(context.text.clone())
                 } else {
                     bounded(&context.text)
@@ -534,7 +537,7 @@ pub fn replay(request: &RequestView) -> Replay {
                 entries,
                 kept_past_summary,
                 context: match block {
-                    Block::Context(context) if is_user_context(&context.source) => {
+                    Block::Context(context) if context.kind.role == ContextRole::User => {
                         Some(ContextAuthor::User)
                     }
                     Block::Context(_) => Some(ContextAuthor::Harness),

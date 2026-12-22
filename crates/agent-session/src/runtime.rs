@@ -16,7 +16,7 @@ use jush_agent_transcript::TextBudget;
 use jush_provider_common::{RequestLimits, ResultPart, ToolDefinition};
 use jush_shared_gates::{GateLease, Reservation};
 use jush_shared_types::{
-    CapabilityRecord, CommandId, CommandReport, InstructionEntry, Labels, ModelSelection, NodeId,
+    CapabilityRecord, CommandId, CommandReport, ContextBlockKind, Labels, ModelSelection, NodeId,
     ShellToolView, ToolView, TurnId,
 };
 use futures_util::{future::LocalBoxFuture, stream::LocalBoxStream};
@@ -319,9 +319,8 @@ pub struct ContextMeta<'a> {
 pub struct SeenContext<'a> {
     pub source: &'a str,
     pub text: &'a str,
-    /// What an instructions block's text holds, in order; empty for other
-    /// sources.
-    pub instructions: &'a [InstructionEntry],
+    /// What the source told the page of the block.
+    pub facts: Option<&'a jush_shared_types::SourceFacts>,
     /// Written by the running action: since the turn started, or since it
     /// last resumed, was retried or ran again.
     pub current: bool,
@@ -331,15 +330,16 @@ pub struct SeenContext<'a> {
     pub capabilities: Option<&'a [CapabilityRecord]>,
 }
 
-/// What one context source answered: a new block's source and text, for
-/// the instructions source what the text holds, for the working directory
+/// What one context source answered: a new block's source and text, how a
+/// request sends it, what the page is told of it, for the working directory
 /// source the directory it names, and for capability sources the active
 /// capability snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewContext {
     pub source: String,
     pub text: String,
-    pub instructions: Vec<InstructionEntry>,
+    pub kind: ContextBlockKind,
+    pub facts: Option<jush_shared_types::SourceFacts>,
     pub cwd: Option<String>,
     pub capabilities: Option<Vec<CapabilityRecord>>,
 }

@@ -1,9 +1,8 @@
 /**
- * A core's settings a program manages: the instructions every agent reads,
- * subagents and their profiles, and plugins.
+ * A core's settings a program manages: subagents and their profiles, and
+ * plugins.
  */
 import {
-  instructionsAnswerSchema,
   profileAnswerSchema,
   subagentSettingsSchema,
   type NewProfile,
@@ -14,19 +13,6 @@ import {
 } from '@jush-agent/protocol'
 import { z } from 'zod'
 import { segment, type CoreRoutes } from './routes'
-
-/** The instructions every agent of the core reads, as Settings › Instructions keeps them. */
-export interface Instructions {
-  get(): Promise<string>
-  set(text: string): Promise<void>
-}
-
-export function instructions(routes: CoreRoutes): Instructions {
-  return {
-    get: async () => (await routes.json('GET', '/settings/instructions', instructionsAnswerSchema)).instructions,
-    set: (text) => routes.send('PUT', '/instructions', { text }),
-  }
-}
 
 export interface Subagents {
   /** Whether agents start subagents, their limits and their profiles. */

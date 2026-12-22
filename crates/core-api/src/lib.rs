@@ -40,7 +40,6 @@ mod file_watch;
 mod files;
 pub mod history;
 pub mod html_view;
-mod instructions;
 mod models;
 pub mod oauth;
 pub mod page;
@@ -48,7 +47,6 @@ pub mod page_client;
 pub mod peer;
 mod pipe_connection;
 pub mod process;
-mod pins;
 pub mod plugin_lanes;
 pub mod plugins;
 mod port_forwards;
@@ -89,7 +87,6 @@ use crate::api::Api;
 /// ([`state::read`], [`connection::connect`]).
 pub fn routes() -> Router<Api> {
     Router::new()
-        .route("/settings/instructions", get(instructions::read))
         .route("/settings/subagents", get(subagents::read))
         .route(
             "/settings/preferences",
@@ -190,8 +187,6 @@ pub fn routes() -> Router<Api> {
         .route("/source-blocks", post(sources::read))
         .route("/plugins/{plugin}", put(plugins::switch))
         .route("/plugins/{plugin}/features/{feature}", put(plugins::switch_feature))
-        .route("/instructions", put(instructions::replace))
-        .route("/conversations/{id}/pins/{pin}", delete(pins::unpin))
         .route("/port-forwards", get(port_forwards::list).post(port_forwards::create))
         .route("/port-forwards/{id}", patch(port_forwards::patch).delete(port_forwards::delete))
         .route("/port-forwards/{id}/retry", post(port_forwards::retry))

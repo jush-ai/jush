@@ -394,26 +394,11 @@ conversation's `identity`, which opened Jush's system prompt, opens as the
 `systemPrompt` its agents read then: the identity, and Jush's rules for
 running commands and replying after it.
 
-Apart from the system prompt, each agent reads the instruction files of its
-working directory on the device, as a context block: the `AGENTS.md`, or
-else `CLAUDE.md`, and `.jush/instructions.md` of each directory from the
-repository's root down to it, or of the working directory alone outside a
-repository. `projectInstructions: false` turns them off for every agent of
-the conversation, and Jush then neither reads nor watches them; the
-instructions you set with `core.instructions` still come, and so do a
-workflow's when the conversation chose one. A change made with `update`
-reaches each agent from its next request. A fork, and a conversation an
-agent starts, keep the setting of the one they come from.
-
-```ts
-const desk = await core.conversations.create({
-  model,
-  target,
-  systemPrompt: "You are the help desk's assistant. …",
-  commands: ['web', 'tickets'],
-  projectInstructions: false,
-})
-```
+A core reads no instruction files, such as `AGENTS.md`: what your agents read
+apart from the system prompt, a plugin of yours gives them ([Context
+blocks](#context-blocks)). A core an earlier release made kept instructions,
+pinned documents and `projectInstructions`; it drops them when it opens, so
+read the instructions first, with `core.instructions.get()` of that release.
 
 `contextLimit` is the size of the context window, in tokens, that the
 conversation's agents use: Jush compacts the history as it nears that size,
@@ -725,13 +710,13 @@ commands: {
 },
 ```
 
-A plugin can also add a context block before each request (`context`),
-search a conversation's project (`projectSearch`), follow conversations
-being deleted, forked, archived or restored, hear a conversation start or
-stop running with its latest ended turn (`onConversationRunning`), and
-work while a core runs: `opened` is called
-each time a core opens, and its `port.signal` aborts as the core closes.
-`fixed: true` keeps a plugin on for everyone, with no switch to turn it off.
+A plugin can also add context blocks to the agents' requests (`context`,
+[Context blocks](#context-blocks)), follow conversations being deleted,
+forked, archived or restored, hear a conversation start or stop running with
+its latest ended turn (`onConversationRunning`), and work while a core runs:
+`opened` is called each time a core opens, and its `port.signal` aborts as
+the core closes. `fixed: true` keeps a plugin on for everyone, with no switch
+to turn it off.
 A command that waits for the user says so with
 `call.ask({ type: 'wait_for_user', title: 'Approve the deploy' })`: the
 conversation's summary counts it in `waitsForUser` until the command ends
@@ -766,6 +751,58 @@ again. While no program serves the plugin, a new command waits 10 seconds
 for one, and then fails, telling the agent that the plugin's program is
 unreachable. A `context` call does not wait: when your program stops
 during one, the agent goes on without its block.
+
+### Context blocks
+
+A plugin with `context` is asked before each request of an agent, and adds a
+text the agent reads from then on. The following plugin gives each agent the
+`RULES.md` of the directory it works in:
+
+```ts
+const rules = definePlugin({
+  id: 'rules',
+  name: 'Team Rules',
+  description: 'Gives each agent the RULES.md of the directory it works in.',
+  fixed: true,
+  contextBlock: { role: 'user', whole: true, place: 'shared' },
+  async workingDirectorySearch({ directory }, port) {
+    const path = `${directory}/RULES.md`
+    const answer = await port.ask({ type: 'read_device_files', reads: [{ path, limit: 64 * 1024 }] })
+    const file = answer.type === 'device_files' ? answer.files[0] : undefined
+    return {
+      type: 'search',
+      found: file?.type === 'file' ? new TextDecoder().decode(file.bytes) : null,
+      watch: [{ kind: 'file', path }],
+    }
+  },
+  async context({ workingDirectory, seen }) {
+    const text = typeof workingDirectory === 'string' ? workingDirectory : 'This directory has no team rules.'
+    return text === seen.at(-1) ? undefined : text
+  },
+})
+```
+
+- `context` answers a text, or nothing to add none. A block stays in the
+  history, so answer one only when it says something new: `seen` holds the
+  plugin's blocks the agent has already, oldest first, and is empty again
+  after a compaction.
+- `contextBlock` says how a request sends the plugin's blocks. `role` is who
+  speaks: `user`, `product`, which it is unless you say, or `developer`, a
+  developer message where the provider has one. `whole: true` sends a long
+  text whole, where only its start and its end go otherwise. `place` orders a
+  request's new blocks: `shared` first, for a text that is the same for every
+  agent of a conversation, then `agent`, which it is unless you say, then
+  `turn`, for a text of one turn. A block keeps what it was written with.
+- The request names the `agent` as `beforeCommand` does, and gives its
+  `turnStartedAt`, its `thinkingEffort`, and `side` for a side question.
+- `workingDirectorySearch` is called for each directory an agent works in, on
+  the device it works on, and again once something in `watch` changes; the
+  agent's `context` requests carry what it `found` as `workingDirectory`.
+  `projectSearch` does the same for the conversation's project on its primary
+  device, as `project`. Until a search answered, the field is absent.
+- An answer `{ text, facts }` also tells the page of the block: a transcript
+  page's `contextFacts` holds the facts of each plugin's newest block, which
+  the agent does not see.
 
 ### Deciding whether a command runs
 
@@ -1092,13 +1129,13 @@ input and answer types are exported from `@jush-agent/sdk`:
 // The root agent's transcript, whose id is the conversation's.
 const page = await conversation.history.transcript(conversation.id, { latest: true })
 const changed = await conversation.changes.status()
-await core.instructions.set('Answer in short paragraphs.')
+await core.subagents.update({ enabled: false })
 ```
 
 | Object | Methods |
 | --- | --- |
 | `core.conversations` | `list({ archived })`, `get(id)`, `create`, `open`, `remove(id)`, `updateMany(items)` |
-| `conversation` | `get()`, `update`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')`, `workflows()`, `unpin(pin)`, `detach(device)` |
+| `conversation` | `get()`, `update`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')`, `workflows()`, `detach(device)` |
 | `conversation.history` | `transcript(node, page)`, `block(node, id)`, `turn(id)`, `commandOrigin(id)`, `commandOutput(id)` |
 | `conversation.sideQuestions` | `ask`, `followUp`, `retry`, `stop`, `fold`, `remove` |
 | `conversation.files` | `list`, `drives`, `lists`, `read`, `readBytes`, `write`, `makeDirectory`, `remove`, `search` |
@@ -1110,7 +1147,6 @@ await core.instructions.set('Answer in short paragraphs.')
 | `core.history` | `search(text, options)` |
 | `core.models` | `search(text)`, `refresh()` |
 | `core.providers` | `list`, `create`, `update`, `remove`, `catalog`, `order`, `status`, `quota`, `test`, `cli`, `installCli`, `accounts(id)`, `signIn` |
-| `core.instructions` | `get()`, `set(text)` |
 | `core.subagents` | `get()`, `update(patch)`, `profiles.create`, `profiles.update`, `profiles.remove` |
 | `core.plugins` | `enable(plugin, on)`, `enableFeature(plugin, feature, on)`, `call(plugin, method, input)` |
 | `core.workspaces` | `list`, `create`, `update`, `remove`, `order`, `move` |
@@ -1150,11 +1186,10 @@ async function answer(request: Request): Promise<Response> {
 - `allow` lists what the page may do beyond reading, each a
   `PageOperation`: `send`, `attach`, `steer`, `edit`, `stop`, `retry`,
   `compact`, `clear`, `ask`, `messageAgents`, `fork`, `delete`,
-  `rename`, `chooseModel`, `chooseDevice`, `chooseWorkflow`, `pins`, and
-  the windows `files`, `writeFiles`, `changes`, `browser`, `simulators`,
-  `plugins`. The page shows no control of the rest, and the
-  core refuses it. An operation a later version adds is on no page until you
-  name it.
+  `rename`, `chooseModel`, `chooseDevice`, `chooseWorkflow`, and the windows
+  `files`, `writeFiles`, `changes`, `browser`, `simulators`, `plugins`. The
+  page shows no control of the rest, and the core refuses it. An operation a
+  later version adds is on no page until you name it.
 - `page.accept` takes a WebSocket of the standard interface, as Deno's
   `upgradeWebSocket` and the `ws` package give. Make a page for each
   request: it holds nothing, so each viewer's can name other operations. A

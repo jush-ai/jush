@@ -170,6 +170,22 @@ impl dyn DeviceCore + '_ {
         Ok(found.map_err(DeviceAccessError::Device)?.0)
     }
 
+    /// Reads `reads`, by absolute paths, on `device`, one the conversation
+    /// reaches, an attached one included, admitted as
+    /// [`read_files`](Self::read_files) is.
+    pub async fn read_reached_files(
+        &self,
+        id: &ConversationId,
+        device: &DeviceId,
+        reads: &[DeviceRead],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<DeviceFile>, ReadFilesError> {
+        let access = self.admit_stream(id, Some(device), Attention::Looks, cancel).await?;
+        let waits = Waits::until_ended(cancel, &access.open.ended);
+        let found = waits.wait(read_device_files(&access.admitted.device, &self.blobs(), reads)).await?;
+        Ok(found.map_err(DeviceAccessError::Device)?.0)
+    }
+
     /// A holder of subscriptions on the device of `device`
     /// (`crates/runner-device/src/subscriptions.rs`), the conversation's primary
     /// one or one a live subagent works on, admitted as

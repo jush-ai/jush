@@ -79,8 +79,6 @@ pub enum Part {
     Cloud,
     /// The Subagents switch, the limits and the subagent profiles.
     Subagents,
-    /// The personal instructions.
-    Instructions,
     /// The user's port forwards with what their runners announced.
     PortForwards,
     /// The user's passkeys.

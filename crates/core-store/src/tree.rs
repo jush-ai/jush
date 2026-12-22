@@ -34,8 +34,7 @@ use jush_runner_client::decode_output;
 use jush_conversation_lane_protocol::{BlockVersions, PAGE_BLOCKS, PageAt, TurnSpeed, page};
 use jush_web_api_protocol::conversations::{CompactionSummary, EndedCommand, TranscriptQuery};
 use jush_shared_types::{
-    Block, BlockId, CommandEnd, CommandId, CompletionId, INSTRUCTIONS_SOURCE, InstructionEntry,
-    ModelSelection, NodeId, QueuedMessage, Sequence, SessionPhase, Timestamp, ToolCallBlock, TurnId, is_blank,
+    Block, BlockId, CommandEnd, CommandId, CompletionId, ContextFacts, ModelSelection, NodeId, QueuedMessage, Sequence, SessionPhase, Timestamp, ToolCallBlock, TurnId, is_blank,
 };
 use futures_util::future::LocalBoxFuture;
 use jush_web_api_protocol::ids::{ConversationId, ShareToken};
@@ -2534,38 +2533,41 @@ impl Transcript {
             .transpose()
     }
 
-    /// The entries of the newest instructions block among its first
-    /// `length` blocks, which the context card lists; none before the
-    /// first, and none in a share, which shows no `context` block.
-    pub fn newest_instructions(
+    /// The facts of each source's newest context block among its first
+    /// `length` blocks, by source, for the sources whose newest block has
+    /// some; none in a share, which shows no `context` block.
+    pub fn context_facts(
         &self,
         connection: &Connection,
         length: usize,
-    ) -> Result<Vec<InstructionEntry>, StorageError> {
+    ) -> Result<ContextFacts, StorageError> {
         let Self::Agent(node) = self else {
-            return Ok(Vec::new());
+            return Ok(ContextFacts::new());
         };
-        let stored = connection
-            .query_row(
-                &format!(
-                    "SELECT {} FROM path_runs AS run CROSS JOIN blocks INDEXED BY blocks_by_type
-                       ON blocks.node_id = {RUN_NODE} AND blocks.type = 'context'
-                         AND blocks.idx >= run.first AND blocks.idx < run.first + run.length
-                     WHERE run.node_id = ?1 AND {POSITION} < ?2 AND blocks.source = ?3
-                     ORDER BY {POSITION} DESC LIMIT 1",
-                    record_of("blocks")
-                ),
-                params![node.as_str(), count(length), INSTRUCTIONS_SOURCE],
-                |row| Stored::of(row, 0),
-            )
-            .optional()?;
-        let Some(stored) = stored else {
-            return Ok(Vec::new());
-        };
-        match Codec::new(connection).block("blocks", &stored)? {
-            Block::Context(context) => Ok(context.instructions),
-            _ => unreachable!("the query selects a context block"),
+        let codec = Codec::new(connection);
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT {}, max({POSITION}) FROM path_runs AS run CROSS JOIN blocks INDEXED BY blocks_by_type
+               ON blocks.node_id = {RUN_NODE} AND blocks.type = 'context'
+                 AND blocks.idx >= run.first AND blocks.idx < run.first + run.length
+             WHERE run.node_id = ?1 AND {POSITION} < ?2
+             GROUP BY blocks.source",
+            record_of("blocks")
+        ))?;
+        let newest = statement
+            .query_map(params![node.as_str(), count(length)], |row| Stored::of(row, 0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut facts = ContextFacts::new();
+        for stored in &newest {
+            match codec.block("blocks", stored)? {
+                Block::Context(context) => {
+                    if let Some(told) = context.facts {
+                        facts.insert(context.source, told);
+                    }
+                }
+                _ => unreachable!("the query selects context blocks"),
+            }
         }
+        Ok(facts)
     }
 
     fn table(&self) -> &'static str {
@@ -2590,13 +2592,13 @@ impl Transcript {
 /// What a page read found.
 pub enum PageRead {
     /// The page: its first block's index, the transcript's length, its
-    /// blocks whole, the entries of the newest instructions block, and the
+    /// blocks whole, the facts of each context source, and the
     /// summary size of each compaction marker's boundary.
     Page {
         start: usize,
         length: usize,
         blocks: Vec<Entry>,
-        instructions: Vec<InstructionEntry>,
+        context_facts: ContextFacts,
         summaries: Vec<CompactionSummary>,
         /// The versions of the page's blocks that have others; none in a
         /// share, which shows one path.
@@ -2714,7 +2716,7 @@ pub fn read_page(
         start: range.start,
         length,
         blocks,
-        instructions: transcript.newest_instructions(connection, length)?,
+        context_facts: transcript.context_facts(connection, length)?,
         summaries,
         versions,
     })
@@ -2756,19 +2758,19 @@ fn summaries_of<'a>(
 }
 
 /// What a page of `blocks` of `transcript` carries beside them, read from the
-/// store alone: the entries of the transcript's newest instructions block and
+/// store alone: the facts of each context source ([`Transcript::context_facts`]) and
 /// the summary size of each compaction marker's boundary among `blocks`. It is
 /// what a page read from a live window lacks.
 pub fn read_context(
     connection: &Connection,
     transcript: &Transcript,
     blocks: &[Block],
-) -> Result<(Vec<InstructionEntry>, Vec<CompactionSummary>), StorageError> {
+) -> Result<(ContextFacts, Vec<CompactionSummary>), StorageError> {
     let Some(length) = transcript.length(connection)? else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((ContextFacts::new(), Vec::new()));
     };
     Ok((
-        transcript.newest_instructions(connection, length)?,
+        transcript.context_facts(connection, length)?,
         summaries_of(connection, transcript, length, blocks)?,
     ))
 }

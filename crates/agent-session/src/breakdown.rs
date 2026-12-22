@@ -9,8 +9,7 @@ use std::collections::HashSet;
 use jush_agent_store::media::{ModelView, references};
 use jush_agent_transcript::estimate::{block_tokens, prompt_tokens, text_tokens};
 use jush_shared_types::{
-    Block, CAPABILITIES_SOURCE, ContextRow, ContextRowKind, INSTRUCTIONS_SOURCE,
-    NODE_CAPABILITIES_SOURCE, SKILLS_SOURCE,
+    Block, CAPABILITIES_SOURCE, ContextRow, ContextRowKind, NODE_CAPABILITIES_SOURCE,
 };
 
 use super::{
@@ -84,9 +83,9 @@ struct Fill {
     static_commands: u64,
     /// Dynamic capability context blocks (`capabilities`, `node_capabilities`).
     dynamic_commands: u64,
-    instructions: u64,
-    skills: u64,
-    other_context: u64,
+    /// The other context blocks', by source, in the order their first blocks
+    /// come.
+    sources: Vec<(String, u64)>,
     summary: u64,
 }
 
@@ -101,11 +100,10 @@ impl Fill {
             {
                 self.dynamic_commands += tokens;
             }
-            Block::Context(context) if context.source == INSTRUCTIONS_SOURCE => {
-                self.instructions += tokens;
-            }
-            Block::Context(context) if context.source == SKILLS_SOURCE => self.skills += tokens,
-            Block::Context(_) => self.other_context += tokens,
+            Block::Context(context) => match self.sources.iter_mut().find(|(source, _)| *source == context.source) {
+                Some((_, counted)) => *counted += tokens,
+                None => self.sources.push((context.source.clone(), tokens)),
+            },
             Block::CompactionBoundary(_) => self.summary += tokens,
             _ => {}
         }
@@ -114,29 +112,33 @@ impl Fill {
     /// The rows for an estimate of `estimate`, in a window in use with the
     /// output limit of its model, when it has one.
     fn rows(self, estimate: u64, window: Option<(u64, Option<u32>)>) -> Vec<ContextRow> {
-        let carried = [
-            (
-                ContextRowKind::SystemPrompt,
-                self.prompt_tokens.saturating_sub(self.static_commands),
-            ),
-            (
-                ContextRowKind::Commands,
-                self.static_commands + self.dynamic_commands,
-            ),
-            (ContextRowKind::Instructions, self.instructions),
-            (ContextRowKind::Skills, self.skills),
-            (ContextRowKind::OtherContext, self.other_context),
-            (ContextRowKind::Summary, self.summary),
-        ];
-        let above: u64 = carried.iter().map(|(_, tokens)| tokens).sum();
-        let messages = estimate.saturating_sub(above);
         let row = |kind, tokens, estimated| ContextRow {
             kind,
+            source: None,
             tokens,
             estimated,
         };
+        let mut carried = vec![
+            row(
+                ContextRowKind::SystemPrompt,
+                self.prompt_tokens.saturating_sub(self.static_commands),
+                true,
+            ),
+            row(
+                ContextRowKind::Commands,
+                self.static_commands + self.dynamic_commands,
+                true,
+            ),
+        ];
+        carried.extend(self.sources.into_iter().map(|(source, tokens)| ContextRow {
+            source: Some(source),
+            ..row(ContextRowKind::Context, tokens, true)
+        }));
+        carried.push(row(ContextRowKind::Summary, self.summary, true));
+        let above: u64 = carried.iter().map(|row| row.tokens).sum();
+        let messages = estimate.saturating_sub(above);
         let mut rows = vec![row(ContextRowKind::Messages, messages, true)];
-        rows.extend(carried.map(|(kind, tokens)| row(kind, tokens, true)));
+        rows.extend(carried);
         if let Some((window, output_limit)) = window {
             let buffer = window - token_threshold(window, output_limit);
             let filled = above + messages;

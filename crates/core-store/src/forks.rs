@@ -20,7 +20,6 @@ use super::StorageError;
 use super::columns::{decode, json, to_json};
 use super::store::CoreStore;
 use super::selection::{Selected, Selection, select};
-use super::pins::{PinCopy, copy_pins};
 use super::projects::ProjectRecord;
 use super::conversation_index::{
     AttachedDeviceRecord, ConversationRecord, NewConversation, conversation_by_id,
@@ -87,12 +86,6 @@ pub struct ForkMetadata {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[garde(skip)]
     pub plugin_versions: BTreeMap<String, String>,
-    /// Whether the source's agents read their instruction files, which the
-    /// destination keeps as it keeps the commands; absent for reading them,
-    /// as a Fork recorded before the setting does.
-    #[serde(default = "reads", skip_serializing_if = "is_read")]
-    #[garde(skip)]
-    pub project_instructions: bool,
     /// The source's context limit, which the destination keeps as it keeps
     /// the model; absent for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,11 +100,6 @@ pub struct ForkMetadata {
     /// than any it is announced.
     #[garde(skip)]
     pub context_version: u64,
-    /// The source's pinned documents, unpinned ones included, whose ids its
-    /// copied transcript names.
-    #[serde(default)]
-    #[garde(skip)]
-    pub pins: Vec<PinCopy>,
 }
 
 impl ForkOperation {
@@ -124,17 +112,6 @@ impl ForkOperation {
 /// Conversation ids compare without case.
 fn same_id(one: &ConversationId, other: &ConversationId) -> bool {
     one.as_str().eq_ignore_ascii_case(other.as_str())
-}
-
-/// A Fork's `project_instructions` when its metadata names none.
-fn reads() -> bool {
-    true
-}
-
-/// Whether a Fork's `project_instructions` is the value its metadata leaves
-/// out.
-fn is_read(read: &bool) -> bool {
-    *read
 }
 
 const OPERATION_COLUMNS: &str = "id, source_id, block_id, before_turn, metadata";
@@ -265,7 +242,6 @@ impl CoreStore {
                     system_prompt: metadata.system_prompt.as_deref(),
                     commands: metadata.commands.as_deref(),
                     plugin_versions: &metadata.plugin_versions,
-                    project_instructions: metadata.project_instructions,
                     context_limit: metadata.context_limit,
                     context_version: metadata.context_version,
                     at: metadata.created_at,
@@ -275,7 +251,6 @@ impl CoreStore {
                 for attached in &metadata.attached_devices {
                     insert_attached_device(&transaction, &operation.id, attached, metadata.created_at)?;
                 }
-                copy_pins(&transaction, &operation.id, &metadata.pins)?;
             }
             let record = conversation_by_id(&transaction, &operation.id)?
                 .ok_or_else(|| StorageError::Corrupt {

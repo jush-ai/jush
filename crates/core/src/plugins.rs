@@ -15,7 +15,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_core_device_access::DeviceCore;
 use jush_core_device_access::device_git::DeviceGitError;
-use jush_plugin_interface::{DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
+use jush_plugin_interface::{DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::plugin_files::ReadFilesError;
@@ -122,10 +122,11 @@ impl ProductPort for CorePort {
             let devices = core.device_core();
             let read = match on {
                 ReadOn::Primary => devices.read_files_on(conversation, None, &reads, cancel).await.map(|(files, _)| files),
-                ReadOn::PrimaryOf(device) => devices
+                ReadOn::Searched(device) => devices
                     .read_files_on(conversation, Some(device), &reads, cancel)
                     .await
                     .map(|(files, _)| files),
+                ReadOn::Named(device) => devices.read_reached_files(conversation, device, &reads, cancel).await,
                 ReadOn::Job { device, directory } => {
                     devices.read_job_files(conversation, device, directory, &reads, cancel).await
                 }
@@ -186,6 +187,21 @@ impl ProductPort for CorePort {
                     name: record.name,
                 })
                 .collect())
+        })
+    }
+
+    fn describe_device<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<DeviceFacts, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let record = core
+                .store()
+                .device(device.clone())
+                .await
+                .map_err(|error| failed(format!("the device cannot be read: {error}")))?;
+            Ok(DeviceFacts {
+                name: core.device_name(device).await,
+                paths: record.map(|record| record.platform.paths()),
+            })
         })
     }
 

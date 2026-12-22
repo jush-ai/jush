@@ -192,7 +192,7 @@ impl Registry {
         self.plugins
             .iter()
             .filter(|registered| {
-                let context = |registered: &Registered| registered.factory.manifest().context;
+                let context = |registered: &Registered| registered.factory.manifest().context.is_some();
                 (registered.current && context(registered)) || registered.versions.values().any(context)
             })
             .map(|registered| registered.id().clone())

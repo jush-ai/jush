@@ -303,7 +303,7 @@ impl jush_agent_tools::ContextSource for Told {
                 .side_questions_context(node.node, &seen)
                 .await
                 .map_err(|error| error.to_string())?
-                .map(jush_agent_tools::ContextAnswer::from))
+                .map(|text| jush_agent_tools::ContextAnswer::of(text, jush_shared_types::ContextBlockKind::SIDE_QUESTIONS)))
         })
     }
 }

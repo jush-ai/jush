@@ -254,7 +254,7 @@ pub(super) async fn attachment(
 
 /// `GET /shares/:token/transcript`: a page of what the share holds, as a
 /// conversation's page is answered, without failure facts, which are read
-/// live, and with no instructions, which a share does not hold.
+/// live, and with no context facts, which a share does not hold.
 pub(super) async fn transcript(
     State(state): State<AppState>,
     Path(token): Path<String>,
@@ -279,7 +279,7 @@ pub(super) async fn transcript(
         start,
         length,
         blocks: entries,
-        instructions,
+        context_facts,
         summaries,
         // A share holds one version of each message, the one it was made with.
         versions: _,
@@ -321,7 +321,7 @@ pub(super) async fn transcript(
         start: index_u32(start),
         length: index_u32(length),
         blocks: entries,
-        instructions,
+        context_facts,
         summaries,
         reply_blocks,
     }))

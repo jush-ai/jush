@@ -1,11 +1,12 @@
 import type { Ref } from 'vue'
 import type { ShownError } from '../infra/errors'
 import { useLocalStorage } from '@vueuse/core'
-import type { ContextRowKind, ContextUsage } from '@jush-agent/protocol'
+import type { ContextRow, ContextRowKind, ContextUsage } from '@jush-agent/protocol'
 import type { SettingsQuotaWindow } from '../settings/types'
 import { pageLanguage } from '../i18n/text'
 import { formatPercent } from '../ui/percent'
 import { formatTokens } from '../ui/token-count'
+import { INSTRUCTIONS, WORKFLOWS } from './instructions'
 import { t } from './locales/text'
 
 /**
@@ -51,14 +52,27 @@ export function compactionRefusal(usage: ContextUsage | null, sizeRefused = fals
   return t('context.availableFrom', { from, now: formatPercent(usage.tokens, usage.window) })
 }
 
-/** What a row of the context card is called. */
-function rowLabel(kind: ContextRowKind): string {
-  return t(`context.row.${kind}`)
+/**
+ * What a row of the context card counts: a kind the usage tells, and of the
+ * context blocks, those of the instructions, of the skills and of every other
+ * source.
+ */
+export type ContextCardRowKind = Exclude<ContextRowKind, 'context'> | 'instructions' | 'skills' | 'otherContext'
+
+/** The sources whose blocks the card counts in a row of their own. */
+const SOURCE_ROWS: Readonly<Record<string, ContextCardRowKind>> = {
+  [INSTRUCTIONS]: 'instructions',
+  [WORKFLOWS]: 'instructions',
+  skills: 'skills',
+}
+
+function cardRowKind(row: ContextRow): ContextCardRowKind {
+  return row.kind === 'context' ? SOURCE_ROWS[row.source ?? ''] ?? 'otherContext' : row.kind
 }
 
 /** One row of the context card, one figure. */
 export interface ContextCardRow {
-  kind: ContextRowKind
+  kind: ContextCardRowKind
   label: string
   tokens: number
   estimated: boolean
@@ -95,15 +109,26 @@ export function contextTip(usage: ContextUsage | null): string | undefined {
 }
 
 /** The rows that stand after what the request carries, in this order. */
-const TRAILING_ROWS: readonly ContextRowKind[] = ['compactionBuffer', 'freeSpace']
+const TRAILING_ROWS: readonly ContextCardRowKind[] = ['compactionBuffer', 'freeSpace']
 
 /**
- * The context card's rows for `usage`: what the request carries largest
- * first, equal sizes in the frame's order, then Compaction buffer, then Free
- * space.
+ * The context card's rows for `usage`, the sources that share a row added
+ * up: what the request carries largest first, equal sizes in the frame's
+ * order, then Compaction buffer, then Free space.
  */
 export function contextCardRows(usage: ContextUsage): ContextCardRow[] {
-  const rows = usage.rows.map((row) => ({ ...row, label: rowLabel(row.kind) }))
+  const byKind = new Map<ContextCardRowKind, ContextCardRow>()
+  for (const row of usage.rows) {
+    const kind = cardRowKind(row)
+    const held = byKind.get(kind)
+    byKind.set(kind, {
+      kind,
+      label: t(`context.row.${kind}`),
+      tokens: (held?.tokens ?? 0) + row.tokens,
+      estimated: (held?.estimated ?? false) || row.estimated,
+    })
+  }
+  const rows = [...byKind.values()]
   const carried = rows.filter((row) => !TRAILING_ROWS.includes(row.kind)).toSorted((a, b) => b.tokens - a.tokens)
   const trailing = TRAILING_ROWS.flatMap((kind) => rows.filter((row) => row.kind === kind))
   return [...carried, ...trailing]

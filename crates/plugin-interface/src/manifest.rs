@@ -14,7 +14,7 @@ use std::fmt;
 
 use jush_command_declarations::{NativeOperation, Node, Schema};
 pub use jush_shared_types::EXECUTION_SOURCE;
-use jush_shared_types::{CAPABILITIES_SOURCE, INSTRUCTIONS_SOURCE};
+use jush_shared_types::{CAPABILITIES_SOURCE, ContextBlockKind, WORKFLOWS_SOURCE};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +37,7 @@ pub struct PluginId(String);
 /// Why a text is not a plugin's id.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "\"{0}\" is not a plugin id: 1 to 32 lowercase letters, digits and hyphens, not \"{EXECUTION_SOURCE}\", \"{INSTRUCTIONS_SOURCE}\" or \"{CAPABILITIES_SOURCE}\""
+    "\"{0}\" is not a plugin id: 1 to 32 lowercase letters, digits and hyphens, not \"{EXECUTION_SOURCE}\", \"{WORKFLOWS_SOURCE}\" or \"{CAPABILITIES_SOURCE}\""
 )]
 pub struct PluginIdError(String);
 
@@ -56,7 +56,7 @@ impl TryFrom<String> for PluginId {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
             && id != EXECUTION_SOURCE
-            && id != INSTRUCTIONS_SOURCE
+            && id != WORKFLOWS_SOURCE
             && id != CAPABILITIES_SOURCE;
         if valid {
             Ok(Self(id))
@@ -107,21 +107,29 @@ pub struct Manifest {
     /// the plugin is on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<Feature>,
-    /// Whether the plugin is a context source, asked before each provider
-    /// request of a node while its user has it on.
+    /// How a request sends the plugin's context blocks, for a plugin that is
+    /// a context source, asked before each provider request of an agent while
+    /// its user has it on; none for another plugin.
     ///
     /// A plugin adds nothing to the static system prompt: its command index
     /// entries reach the model through appended `capabilities` context blocks,
     /// and any further plugin-specific state that differs by user or
     /// conversation or changes while one lives reaches it as the plugin's own
     /// `context` block.
-    #[serde(default)]
-    pub context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextBlockKind>,
     /// Whether it searches each conversation's project directory
     /// ([`Request::ProjectSearch`](crate::Request::ProjectSearch)), which the
     /// backend keeps current and gives to its context requests.
     #[serde(default)]
     pub project_search: bool,
+    /// Whether it searches each directory an agent works in, on the device
+    /// the agent works on
+    /// ([`Request::WorkingDirectorySearch`](crate::Request::WorkingDirectorySearch)),
+    /// which the backend keeps current and gives to that agent's context
+    /// requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working_directory_search: bool,
     /// Whether it searches the home of each conversation's primary device
     /// ([`Request::HomeSearch`](crate::Request::HomeSearch)), which the
     /// backend keeps current and gives to its context requests: the key of
@@ -176,8 +184,9 @@ impl Manifest {
             description: description.into(),
             commands: Vec::new(),
             features: Vec::new(),
-            context: false,
+            context: None,
             project_search: false,
+            working_directory_search: false,
             home_search: None,
             conversations: false,
             running: false,
@@ -287,6 +296,10 @@ pub struct Page {
     pub conversation: Option<State>,
     #[serde(default)]
     pub methods: Vec<Method>,
+    /// What the plugin tells the page of its context blocks
+    /// ([`crate::Reply::Context`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<Schema>,
     /// The tab kinds whose tabs the backend keeps and the plugin
     /// takes part in (`crates/core-api/src/work.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -329,6 +342,7 @@ impl Page {
             package: package.into(),
             user: None,
             conversation: None,
+            facts: None,
             methods: Vec::new(),
             tab_kinds: Vec::new(),
             reasons: None,
@@ -365,6 +379,12 @@ impl Page {
     /// closed set of strings.
     pub fn reasons<R: JsonSchema>(mut self) -> Self {
         self.reasons = Some(schema_of::<R>(Direction::Serializes));
+        self
+    }
+
+    /// The plugin tells the page `F` of its context blocks.
+    pub fn facts<F: JsonSchema>(mut self) -> Self {
+        self.facts = Some(schema_of::<F>(Direction::Serializes));
         self
     }
 
@@ -409,11 +429,10 @@ pub struct State {
     /// as a method is.
     #[serde(default)]
     pub operations: Vec<NativeOperation>,
-    /// The plugin holds this state between reads and keeps it as its device says
-    /// it changes, so the backend sends what it holds with the conversation's
-    /// work (`crates/core-api/src/work.rs`) and the page shows both
-    /// at once, with no read of its own by the page. A plugin that holds none
-    /// reads it only for a conversation whose work has tabs of its kind.
+    /// The plugin has this state at hand, kept as a device says it changes or
+    /// read from its values, so the backend sends it with the conversation's
+    /// metadata and the page shows both at once, with no read of its own. One
+    /// that is not held is read by the page that shows it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
 }

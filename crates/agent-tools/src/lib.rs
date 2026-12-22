@@ -336,7 +336,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
         let context = NodeContext {
             node: self.node,
             root: self.root,
-            placement,
+            side: false,            placement,
             thinking_effort: None,
             persistent_budget_seconds: None,
             turn_started_at: None,
@@ -492,7 +492,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
                 let context = NodeContext {
                     node: self.node,
                     root: self.root,
-                    placement: placement.as_ref(),
+                    side: false,                    placement: placement.as_ref(),
                     thinking_effort: None,
                     persistent_budget_seconds: None,
                     turn_started_at: None,
@@ -633,7 +633,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
         let context = NodeContext {
             node: self.node,
             root: self.root,
-            placement: placement.as_ref(),
+            side: false,            placement: placement.as_ref(),
             thinking_effort: None,
             persistent_budget_seconds: None,
             turn_started_at: None,

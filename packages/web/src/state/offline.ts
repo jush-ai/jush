@@ -4,7 +4,6 @@ import {
   agentEntrySchema,
   blockSchema,
   conversationAttachmentSchema,
-  instructionEntrySchema,
   PAGE_BLOCKS,
   providerFailureFactsSchema,
   schemaRefusal,
@@ -181,8 +180,8 @@ const nodeRecordSchema = z.object({
   /** The version its latest run is current at; absent when that run lacks blocks still streaming. */
   version: versionSchema.optional(),
   runs: z.array(runSchema),
-  /** The root's newest instructions and its compaction summaries, as pages named them. */
-  instructions: z.array(instructionEntrySchema),
+  /** What the node's context sources told of their newest blocks, and the root's compaction summaries, as pages named them. */
+  contextFacts: z.record(z.string(), z.unknown()),
   summaries: z.record(z.string(), z.int().nonnegative()),
   viewedAt: z.number(),
 })
@@ -258,7 +257,7 @@ type Run = z.infer<typeof runSchema>
 export interface NodeCopy {
   transcript: HeldTranscript
   failures: Record<string, ProviderFailureFacts>
-  instructions: NodeRecord['instructions']
+  contextFacts: NodeRecord['contextFacts']
   summaries: NodeRecord['summaries']
 }
 
@@ -268,7 +267,7 @@ export interface NodeWrite {
   length: number
   version?: Version
   runs: Run[]
-  instructions: NodeRecord['instructions']
+  contextFacts: NodeRecord['contextFacts']
   summaries: NodeRecord['summaries']
   /** The blocks to write, by index, each with its failure's facts. */
   blocks: { index: number, block: HeldBlock, failure?: ProviderFailureFacts }[]
@@ -423,7 +422,7 @@ export async function readConversationCopy(userId: string, id: string): Promise<
       return null
     }
     const { format: _format, userId: _user, statesBuild, ...copy } = record
-    return statesBuild === pageBuild() ? copy : { ...copy, metadata: { ...copy.metadata, tabStates: [] } }
+    return statesBuild === pageBuild() ? copy : { ...copy, metadata: { ...copy.metadata, heldStates: [] } }
   } catch (error) {
     reportError(t('failures.readOffline'), error, { site: 'failures.readOffline' })
     return null
@@ -496,7 +495,7 @@ export async function readNodeCopy(
     return {
       transcript,
       failures: window.failures,
-      instructions: record.instructions,
+      contextFacts: record.contextFacts,
       summaries: record.summaries,
     }
   } catch (error) {
@@ -609,7 +608,7 @@ export async function writeNode(userId: string, node: string, write: NodeWrite):
           length: write.length,
           ...(write.version ? { version: write.version } : {}),
           runs: joinedRuns(write.replaceRuns ? [] : before?.runs ?? [], write),
-          instructions: write.instructions,
+          contextFacts: write.contextFacts,
           summaries: write.summaries,
           viewedAt: before?.viewedAt ?? Date.now(),
         } satisfies NodeRecord, node)

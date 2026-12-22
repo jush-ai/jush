@@ -3,7 +3,7 @@
 
 use jush_device_interface::{PortError, RpcError, RpcInvocation};
 use jush_device_paths::DevicePaths;
-use jush_shared_types::{Labels, NodeId, TurnId};
+use jush_shared_types::{Labels, SourceFacts, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::work::WorkTab;
 use jush_web_api_protocol::workflows::WatchSubject;
@@ -52,29 +52,52 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assignment_id: Option<TurnId>,
     },
-    /// A node is about to send a provider request, and the plugin, a context
-    /// source, may add a context block.
+    /// An agent is about to send a provider request, and the plugin, a
+    /// context source, may add a context block, which is sent as its manifest
+    /// says ([`crate::Manifest::context`]).
     ///
     /// The request carries:
     ///
+    /// - `agent`: the agent that asks; the main agent for a side question,
+    ///   when `side` is true.
+    /// - `thinking_effort`: the effort of its model, none for a model without
+    ///   one.
+    /// - `turn_started_at`: when its turn started, which a compaction and a
+    ///   resume keep.
+    /// - `turn_budget_seconds`: the time the model's catalog gives a turn, for
+    ///   a model whose catalog gives one.
     /// - `seen`: the text of its own blocks the model receives, oldest first.
-    /// - `cwd`: the node's working directory.
+    /// - `facts`: what it told the page of the newest of them, if anything.
+    /// - `cwd`: the agent's working directory.
     /// - `paths`: how its device writes paths (`crates/runner-shell/src/lib.rs`).
     /// - `project`: what the plugin's project search last found in the
     ///   conversation's project directory, for a plugin that declares one; none
     ///   until a search answered.
+    /// - `working_directory`: what the plugin's search of the agent's working
+    ///   directory last found, likewise.
     /// - `home`: what the plugin's home search last found in the home of the
     ///   conversation's primary device, likewise.
     Context {
         user: UserId,
         conversation: ConversationId,
-        node: NodeId,
+        agent: CallingAgent,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        side: bool,
         cwd: String,
         paths: DevicePaths,
         turn: TurnId,
+        turn_started_at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_budget_seconds: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_effort: Option<String>,
         seen: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        facts: Option<SourceFacts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_directory: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         home: Option<Value>,
     },
@@ -87,6 +110,16 @@ pub enum Request {
     /// holds to each context request
     /// (`crates/core-device-access/src/plugin_files.rs`).
     ProjectSearch {
+        user: UserId,
+        conversation: ConversationId,
+        directory: String,
+        paths: DevicePaths,
+    },
+    /// The plugin declares a working directory search: it searches
+    /// `directory`, one an agent of the conversation works in, on the device
+    /// the agent works on, which the port's reads go to, as a project search
+    /// searches a project's. The backend keeps the answer the same way.
+    WorkingDirectorySearch {
         user: UserId,
         conversation: ConversationId,
         directory: String,
@@ -272,10 +305,15 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refusal: Option<String>,
     },
-    /// A context request's new block; none to add nothing.
+    /// A context request's new block; none to add nothing. `facts` are what
+    /// the page is told of it, in a form of the plugin's own, which the model
+    /// never sees; a page has those of the plugin's newest block for each
+    /// agent.
     Context {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facts: Option<SourceFacts>,
     },
     /// The page state, valid against its scope's declared schema.
     State { state: Value },
@@ -283,7 +321,7 @@ pub enum Reply {
     Result { result: Value },
     /// A request that answers nothing, such as a `tab_closed` or a `topic`.
     Done,
-    /// A project or home search's result, and the files and folders whose
+    /// A search's result, and the files and folders whose
     /// change changes it.
     Search {
         found: Value,

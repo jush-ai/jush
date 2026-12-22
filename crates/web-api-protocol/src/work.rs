@@ -61,7 +61,7 @@ impl Work {
 
 /// A plugin's conversation state as the plugin holds it, with the revision it
 /// was held at (`PluginStateAnswer`). A conversation's metadata carries the
-/// states of the plugins that declare theirs held, so a kind's content has
+/// states of the plugins that declare theirs held, so what shows them has
 /// them when the page reads it, never a read of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields)]

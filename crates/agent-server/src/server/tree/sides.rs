@@ -226,8 +226,9 @@ impl<H: DeviceResolver> Tree<H> {
                 .await
                 .map_err(|error| AskError::Target(error.to_string()))?;
             // Side questions are brief root-forked queries and never inherit
-            // persistent mode; clamping here plus the retirement notice from
-            // `persistent_mode` keeps the forked prefix cacheable.
+            // persistent mode; clamping here, with the notice of a plugin that
+            // guides the effort (`side` in its context request), keeps the
+            // forked prefix cacheable.
             seed.checkpoint.state.model = seed.checkpoint.state.model.without_persistent();
             // Its first message's turn is the side question's own id, which
             // names that message to a page whatever pages it holds.

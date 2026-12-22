@@ -163,7 +163,7 @@ export function applyConversationEvent(
     if (event.type === 'transcript_reset' && event.node === conversation.id) {
       // The root's page brings what its context card and its compaction
       // dividers tell; its messages are the runtime's.
-      conversation.instructions = event.instructions
+      conversation.contextFacts = event.contextFacts
       conversation.summaries = withAdded(conversation.summaries, Object.fromEntries(event.summaries.map((summary) => [summary.marker, summary.summaryTokens])))
     }
     // The root's messages are the runtime's.
@@ -176,6 +176,9 @@ export function applyConversationEvent(
         record,
       )
       record.failures = withAdded(record.failures, event.failures)
+      if (event.type === 'transcript_reset') {
+        record.contextFacts = event.contextFacts
+      }
       if ('sent' in record) {
         settleSent(record)
       }

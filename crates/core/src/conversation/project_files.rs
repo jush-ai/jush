@@ -1,12 +1,11 @@
 //! What the core keeps of its conversations' project files
 //! (`crates/core/src/conversation/workflows.rs`).
 //!
-//! The core keeps four things, per device and directory:
+//! The core keeps, per device and directory:
 //!
-//! - the instruction files of each node's working directory;
 //! - the workflows of each conversation's directory;
-//! - each plugin's project search of it, and its home search of the
-//!   device's home.
+//! - each plugin's searches: of that directory, of the directories the
+//!   conversation's agents work in, and of the device's home.
 //!
 //! The runner's file watch keeps them current through device access ([`Kept`]). An
 //! agent's request takes what is held; only a directory's first search holds
@@ -16,7 +15,6 @@
 
 use std::rc::{Rc, Weak};
 
-use jush_agent_server::instructions::ProjectFile;
 use jush_agent_store::Placement;
 use jush_core_store::Selection;
 use jush_core_store::conversation_index::ExecutionTarget;
@@ -24,6 +22,7 @@ use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::conversation_of;
 use jush_core_device_access::kept::{Found, Kept, SearchError, Shown, Subscribe};
 use jush_core_sync::Part;
+use jush_plugin_host::{Found as PluginFound, Searches};
 use jush_plugin_interface::{PluginId, WatchSubject};
 use jush_runner_protocol::files::Subject;
 use jush_shared_types::{NodeId, WorkflowChoice};
@@ -32,47 +31,32 @@ use jush_web_api_protocol::workflows::{ConversationWorkflowList, ConversationWor
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::instructions::search_instructions;
 use super::workflows::{ProjectWorkflows, search_conversation_workflows};
 use crate::Core;
 
 pub(crate) struct ProjectFiles {
-    /// The instruction files of each working directory.
-    pub(crate) instructions: Kept<String, Rc<[ProjectFile]>>,
     /// The workflows of each conversation directory.
     pub(crate) workflows: Kept<String, Rc<ProjectWorkflows>>,
-    /// What each plugin's searches found: of each conversation directory,
-    /// and of each device's home, which the conversations on it share.
+    /// What each plugin's searches found: of each conversation directory, of
+    /// each directory an agent works in, and of each device's home, which
+    /// the conversations on it share.
     pub(crate) plugins: Kept<(PluginId, Searched), Value>,
 }
 
-/// What a plugin's search reads on a conversation's primary device.
+/// What a plugin's search reads on a device: a conversation's primary one,
+/// or for a working directory the one its agent works on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Searched {
     /// The conversation's project directory.
     Project(String),
+    /// A directory an agent works in.
+    WorkingDirectory(String),
     /// The device's home.
     Home,
 }
 
 impl ProjectFiles {
     pub(crate) fn new(core: &Weak<Core>) -> Self {
-        let instructions = {
-            let searcher = core.clone();
-            Kept::new(
-                "instruction files",
-                Box::new(move |conversation: ConversationId, device: DeviceId, cwd: String| {
-                    let core = searcher.clone();
-                    Box::pin(async move {
-                        let core = core.upgrade().ok_or_else(closing)?;
-                        let found = search_instructions(&core, &conversation, &device, &cwd, &CancellationToken::new()).await?;
-                        Ok(found)
-                    })
-                }),
-                subscribe(core.clone()),
-                None,
-            )
-        };
         let workflows = {
             let searcher = core.clone();
             Kept::new(
@@ -100,15 +84,19 @@ impl ProjectFiles {
                     let core = searcher.clone();
                     Box::pin(async move {
                         let core = core.upgrade().ok_or_else(closing)?;
-                        let paths = core
-                            .primary_device_paths(&conversation)
-                            .await
-                            .map_err(|error| SearchError::Failed(error.to_string()))?;
+                        let paths = match &searched {
+                            Searched::Project(_) | Searched::Home => core.primary_device_paths(&conversation).await,
+                            Searched::WorkingDirectory(_) => core.device_paths(&device).await,
+                        }
+                        .map_err(|error| SearchError::Failed(error.to_string()))?;
                         let plugins = core.plugins();
                         let cancel = CancellationToken::new();
                         let found = match searched {
                             Searched::Project(directory) => {
                                 plugins.project_search(&plugin, &conversation, &device, directory, paths, cancel).await
+                            }
+                            Searched::WorkingDirectory(directory) => {
+                                plugins.working_directory_search(&plugin, &conversation, &device, directory, paths, cancel).await
                             }
                             Searched::Home => {
                                 // Known while the device's runner is connected;
@@ -138,7 +126,6 @@ impl ProjectFiles {
             )
         };
         Self {
-            instructions,
             workflows,
             plugins,
         }
@@ -146,21 +133,12 @@ impl ProjectFiles {
 
     /// The device of `device` came online again.
     pub(crate) fn online(&self, device: &DeviceId) {
-        self.instructions.online(device);
         self.workflows.online(device);
         self.plugins.online(device);
     }
 
-    /// The conversation's agents read no instruction files now: it keeps
-    /// none, and their searches and subscriptions end unless another
-    /// conversation uses them.
-    pub(crate) fn release_instructions(&self, conversation: &ConversationId) {
-        self.instructions.release(conversation);
-    }
-
     /// The conversation's tree closed: it no longer keeps anything.
     pub(crate) fn release(&self, conversation: &ConversationId) {
-        self.instructions.release(conversation);
         self.workflows.release(conversation);
         self.plugins.release(conversation);
     }
@@ -217,35 +195,6 @@ impl Core {
         })
     }
 
-    /// The instruction files of the directory `placement` names, on its device
-    /// or else the conversation `id`'s.
-    pub(crate) async fn kept_instructions(&self, id: &ConversationId, placement: &Placement) -> Rc<[ProjectFile]> {
-        let at = match self.kept_at(id).await {
-            Ok(at) => at,
-            Err(error) => {
-                tracing::warn!(event = "project_instructions.read_failed", conversation = %id, %error, "the project's instruction files were not taken");
-                return Rc::from([]);
-            }
-        };
-        // A subagent's own device, or the conversation's.
-        let device = match placement.device.as_deref().map(|device| DeviceId::try_from(device.to_owned())) {
-            Some(Ok(device)) => device,
-            Some(Err(_)) => return Rc::from([]),
-            None => match at.device {
-                Some(device) => device,
-                None => return Rc::from([]),
-            },
-        };
-        self.project_files()
-            .instructions
-            .get(id, &device, placement.directory.clone(), at.loaded)
-            .await
-            // A refusal is logged where the search met it.
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Rc::from([]))
-    }
-
     /// Whether the conversation `id` works in a linked worktree of its
     /// project's repository; not when it cannot be read.
     pub(crate) async fn works_in_worktree(&self, id: &ConversationId) -> bool {
@@ -273,9 +222,8 @@ impl Core {
         })
     }
 
-    /// What `plugin`'s searches hold for the conversation of `root`, the
-    /// project search's when `project` and the home search's when `home`,
-    /// waited for together.
+    /// What `plugin`'s `searches` hold for an agent of the conversation of
+    /// `root` that works at `placement`, waited for together.
     ///
     /// The project search's is none outside a project, whatever its
     /// directory, which is then neither searched nor watched: a conversation
@@ -283,47 +231,63 @@ impl Core {
     /// skills for a project's. A move into or out of a project releases what
     /// was kept, so the next request starts or skips the search. The home
     /// search's is of the home of its primary device, wherever on it the
-    /// conversation works.
+    /// conversation works. The working directory's is on the agent's own
+    /// device, or the conversation's.
     pub(crate) async fn kept_plugin_searches(
         &self,
         plugin: &PluginId,
         root: &NodeId,
-        project: bool,
-        home: bool,
-    ) -> (Option<Value>, Option<Value>) {
+        placement: &Placement,
+        searches: Searches,
+    ) -> PluginFound {
+        if searches == Searches::default() {
+            return PluginFound::default();
+        }
         let id = conversation_of(root);
         let at = match self.kept_at(&id).await {
             Ok(at) => at,
             Err(error) => {
                 tracing::warn!(event = "project_search.read_failed", conversation = %id, %plugin, %error, "a plugin's searches were not taken");
-                return (None, None);
+                return PluginFound::default();
             }
         };
-        let Some(device) = at.device.clone() else {
-            return (None, None);
+        let Some(primary) = at.device.clone() else {
+            return PluginFound::default();
+        };
+        let own = placement.device.as_deref().map(|device| DeviceId::try_from(device.to_owned()));
+        let own = match own {
+            Some(own) => own.ok(),
+            None => Some(primary.clone()),
         };
         let kept = &self.project_files().plugins;
-        let held = |searched: Searched| {
+        let held = |device: DeviceId, searched: Searched| {
             let key = (plugin.clone(), searched);
-            let (id, device) = (&id, &device);
+            let id = &id;
             async move {
                 // A refusal is logged where the search met it.
-                kept.get(id, device, key, at.loaded).await.ok().flatten()
+                kept.get(id, &device, key, at.loaded).await.ok().flatten()
             }
         };
         let project = async {
-            match (project && at.in_project).then(|| at.directory.clone()) {
-                Some(directory) => held(Searched::Project(directory)).await,
+            match (searches.project && at.in_project).then(|| at.directory.clone()) {
+                Some(directory) => held(primary.clone(), Searched::Project(directory)).await,
                 None => None,
             }
         };
         let home = async {
-            match home {
-                true => held(Searched::Home).await,
+            match searches.home {
+                true => held(primary.clone(), Searched::Home).await,
                 false => None,
             }
         };
-        futures_util::join!(project, home)
+        let working_directory = async {
+            match own.filter(|_| searches.working_directory) {
+                Some(device) => held(device, Searched::WorkingDirectory(placement.directory.clone())).await,
+                None => None,
+            }
+        };
+        let (project, working_directory, home) = futures_util::join!(project, working_directory, home);
+        PluginFound { project, working_directory, home }
     }
 }
 

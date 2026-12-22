@@ -231,7 +231,6 @@ impl Follows {
 /// The settings list a part is the change of, if it is one.
 fn list_of(part: &Part) -> Option<SyncFollowed> {
     Some(match part {
-        Part::Instructions => SyncFollowed::Instructions,
         Part::Subagents => SyncFollowed::Subagents,
         Part::PortForwards => SyncFollowed::PortForwards,
         Part::Passkeys => SyncFollowed::Passkeys,
@@ -246,7 +245,6 @@ fn list_of(part: &Part) -> Option<SyncFollowed> {
 fn part_of(list: SyncFollowed) -> Option<Part> {
     Some(match list {
         SyncFollowed::State => return None,
-        SyncFollowed::Instructions => Part::Instructions,
         SyncFollowed::Subagents => Part::Subagents,
         SyncFollowed::PortForwards => Part::PortForwards,
         SyncFollowed::Passkeys => Part::Passkeys,
@@ -422,7 +420,6 @@ impl Channel<'_> {
     /// sent again.
     fn followed(&self, event: SyncEvent, only: bool) -> Option<SyncEvent> {
         let (list, tag) = match &event {
-            SyncEvent::Instructions { etag, .. } => (SyncFollowed::Instructions, etag),
             SyncEvent::Subagents { etag, .. } => (SyncFollowed::Subagents, etag),
             SyncEvent::PortForwards { etag, .. } => (SyncFollowed::PortForwards, etag),
             SyncEvent::Passkeys { etag, .. } => (SyncFollowed::Passkeys, etag),
@@ -523,7 +520,6 @@ fn part_name(part: &Part) -> (&'static str, Option<&ConversationId>, Option<&str
         Part::Logins => ("logins", None, None),
         Part::Cloud => ("cloud", None, None),
         Part::Subagents => ("subagents", None, None),
-        Part::Instructions => ("instructions", None, None),
         Part::PortForwards => ("port_forwards", None, None),
         Part::Passkeys => ("passkeys", None, None),
         Part::Sessions => ("sessions", None, None),

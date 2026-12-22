@@ -69,6 +69,11 @@
 //! ```text
 //! jush-backend (configuration, composition)
 //!   |-- core-providers (the credential vault)
+//!   |-- plugin-instructions (the user's and their projects' instructions,
+//!   |                         the server's plugin)
+//!   |-- plugin-pins (the documents an agent pins, the server's plugin)
+//!   |-- plugin-persistent-mode (what Persistent mode asks of an agent, the
+//!   |                           server's plugin)
 //!   |-- plugin-credentials (the user's credentials, the server's plugin)
 //!   |-- plugin-schedules (what wakes an agent on its own, the server's
 //!   |                     plugin)

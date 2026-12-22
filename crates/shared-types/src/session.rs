@@ -4,6 +4,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_with::rust::unwrap_or_skip;
 
 use crate::{
     BlockId, MAX_SAFE_INTEGER, ModelSelection, Nullable, TurnId, UserContentBlock,
@@ -66,6 +67,16 @@ pub struct ContextUsage {
 pub struct ContextRow {
     #[garde(skip)]
     pub kind: ContextRowKind,
+    /// The source whose blocks a `context` row counts, such as a plugin's
+    /// id; absent on another row.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "String")]
+    #[garde(skip)]
+    pub source: Option<String>,
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub tokens: u64,
     /// Whether the row is counted from text, which the card says with `~`;
@@ -86,13 +97,8 @@ pub enum ContextRowKind {
     SystemPrompt,
     /// The capability index.
     Commands,
-    /// The instructions blocks replayed; the card opens it into the files
-    /// the newest block lists.
-    Instructions,
-    /// The skills catalog's block.
-    Skills,
-    /// Every other context block replayed.
-    OtherContext,
+    /// The context blocks replayed of one source, which the row names.
+    Context,
     /// The replayed summary of the last compaction.
     Summary,
     /// The room the token threshold keeps: the window less the threshold.

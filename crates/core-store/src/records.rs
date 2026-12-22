@@ -37,7 +37,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use jush_shared_types::Block;
+use jush_shared_types::{
+    Block, CAPABILITIES_SOURCE, ContextBlockKind, ContextPlace, ContextRole, EXECUTION_SOURCE, NODE_CAPABILITIES_SOURCE,
+    SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::Value;
 
@@ -46,8 +49,12 @@ use super::columns::{json, to_json};
 use super::contents::{self, Hash, LEVEL};
 
 /// The format of the blocks records hold (`blocks.body: transcript block
-/// format 25` in the schema). A release reads each format it knows:
+/// format 26` in the schema). A release reads each format it knows:
 ///
+/// - format 25 is format 26 whose `context` blocks do not say how a request
+///   sends them, which the names of their sources said, and hold what an
+///   instructions block's text holds as `instructions`, where format 26 holds
+///   it as `facts` ([`contexts_declared`]);
 /// - format 24 is format 25 whose `user` blocks name the schedule's run that
 ///   sent them as `schedule`, where format 25 names the plugin that sent
 ///   them as `sentBy`: the run reads as the schedules plugin's facts
@@ -78,7 +85,7 @@ use super::contents::{self, Hash, LEVEL};
 /// with comments as format 20 holds them. A block of any of them reads its
 /// assignments and labels as they are, its senders dropped and its comments
 /// as format 20's.
-pub(crate) const FORMAT: i64 = 25;
+pub(crate) const FORMAT: i64 = 26;
 
 /// A value of at least this many bytes is a content. A shorter one costs
 /// less inline than its marker and the lookup of its bytes.
@@ -422,6 +429,9 @@ impl<'c> Codec<'c> {
         if stored.format <= 24 {
             schedules_sent(&mut value);
         }
+        if stored.format <= 25 {
+            contexts_declared(&mut value);
+        }
         Ok(value)
     }
 
@@ -445,6 +455,40 @@ fn times_unkept(block: &mut Value) {
             fields.insert((*field).to_owned(), Value::Null);
         }
     }
+}
+
+/// A block of format 25 or earlier as format 26 reads it: a `context` block
+/// says how a request sends it, as its source's name said, and what an
+/// instructions block's text holds is its facts. The pinned documents and
+/// Persistent mode's guidance were sources of the core, and are the plugins
+/// `pins` and `persistent-mode`.
+fn contexts_declared(block: &mut Value) {
+    if block["type"] != "context" {
+        return;
+    }
+    let Value::Object(fields) = block else {
+        return;
+    };
+    if let Some(entries) = fields.remove("instructions") {
+        fields.insert("facts".to_owned(), serde_json::json!({ "entries": entries }));
+    }
+    let kind = |role, whole, place| ContextBlockKind { role, whole, place };
+    let source = fields.get("source").and_then(Value::as_str).unwrap_or_default();
+    let (renamed, kind) = match source {
+        CAPABILITIES_SOURCE => (None, ContextBlockKind::CAPABILITIES),
+        NODE_CAPABILITIES_SOURCE => (None, ContextBlockKind::NODE_CAPABILITIES),
+        EXECUTION_SOURCE => (None, ContextBlockKind::EXECUTION),
+        SIDE_QUESTIONS_SOURCE => (None, ContextBlockKind::SIDE_QUESTIONS),
+        USER_TIME_SOURCE => (None, ContextBlockKind::USER_TIME),
+        "instructions" => (None, kind(ContextRole::User, true, ContextPlace::Shared)),
+        "pinned_documents" => (Some("pins"), kind(ContextRole::User, true, ContextPlace::Agent)),
+        "persistent_mode" => (Some("persistent-mode"), kind(ContextRole::Developer, true, ContextPlace::Turn)),
+        _ => return,
+    };
+    if let Some(renamed) = renamed {
+        fields.insert("source".to_owned(), renamed.into());
+    }
+    fields.insert("kind".to_owned(), serde_json::json!(kind));
 }
 
 /// A block of format 24 or earlier as format 25 reads it: a `user` block's

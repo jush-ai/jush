@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use jush_shared_types::{BlobHasher, CapabilityRecord};
+use jush_shared_types::{BlobHasher, CapabilityRecord, ContextBlockKind};
 
 use crate::{ContextAnswer, SeenBlock};
 
@@ -61,6 +61,7 @@ const DISABLED_HEADER: &str =
 pub fn diff_capabilities(
     current: &[CapabilityEntry],
     seen: &[SeenBlock<'_>],
+    kind: ContextBlockKind,
 ) -> Option<ContextAnswer> {
     let records: Vec<CapabilityRecord> = current.iter().map(capability_record).collect();
     let previous = seen.last().and_then(|block| block.capabilities);
@@ -118,7 +119,8 @@ pub fn diff_capabilities(
             lines.push("</capabilities>");
             return Some(ContextAnswer {
                 text: lines.join("\n"),
-                instructions: Vec::new(),
+                kind,
+        facts: None,
                 capabilities: Some(records),
             });
         };
@@ -164,7 +166,8 @@ pub fn diff_capabilities(
 
     Some(ContextAnswer {
         text,
-        instructions: Vec::new(),
+        kind,
+        facts: None,
         capabilities: Some(records),
     })
 }

@@ -122,6 +122,7 @@ impl Plugin for Instance {
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
+                Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 // The browser package it draws with keeps nothing of a
                 // conversation's for it: what the package says is not its.

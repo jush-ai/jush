@@ -1,8 +1,9 @@
 import type { ShownComment } from './comments/comments'
-import type { ContextUsage, InstructionEntry, MessageComment, PendingCall, PendingSteer, ProviderFailureFacts, QueuedMessage, SessionPhase, TurnSpeed } from '@jush-agent/protocol'
+import type { ContextUsage, MessageComment, PendingCall, PendingSteer, ProviderFailureFacts, QueuedMessage, SessionPhase, TurnSpeed } from '@jush-agent/protocol'
 import type { ShownError } from '../infra/errors'
 import type { HeldTranscript, RequestOutputReading } from '@jush-agent/conversation-client'
 import type { PendingAction } from './activity-slot'
+import type { ContextFacts } from './instructions'
 import type { SessionLoad } from './session-status'
 import type { SubagentRecord } from './subagents'
 import type { TerminalRecord } from './terminals'
@@ -77,10 +78,11 @@ export interface ConversationState {
   /** How many blocks of the window lie within the view's reach on either side of that block, which the window holds beyond (`PREFETCH_SCREENS`); absent for none. */
   shownWithin?: number
   /**
-   * The entries of the root's newest instructions block as a page of the
-   * transcript named them, for when the page does not hold that block.
+   * What each context source told the page of its newest block of the root,
+   * as a page of the transcript named it, for when the page does not hold
+   * that block.
    */
-  instructions: InstructionEntry[]
+  contextFacts: ContextFacts
   /**
    * Each compaction marker's boundary's summary size, by the marker's id, as
    * pages named them.

@@ -7,10 +7,11 @@ use jush_conversation_lane_protocol::{
     RequestOutput, SendMessage, ShellStatus, TurnSpeed, Version,
 };
 use jush_shared_types::{
-    Block, BlockId, CommandId, InstructionEntry, MAX_SAFE_INTEGER, NodeId, Nullable, Timestamp, TurnId, WorkflowChoice,
+    Block, BlockId, CommandId, ContextFacts, MAX_SAFE_INTEGER, NodeId, Nullable, Timestamp, TurnId, WorkflowChoice,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::rust::{double_option, unwrap_or_skip};
 
 use crate::error::ErrorCode;
@@ -173,16 +174,6 @@ pub struct CreateConversation {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[garde(custom(crate::plugin_versions))]
     pub plugin_versions: BTreeMap<String, String>,
-    /// Whether its agents read the instruction files of their working
-    /// directories, such as `AGENTS.md`; they do when absent.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "bool")]
-    #[garde(skip)]
-    pub project_instructions: Option<bool>,
     /// The tokens of the context window its agents use on any model, while
     /// the model's window is larger, in place of the limit set on the model;
     /// a subagent whose profile has a Context keeps that. The model's limit
@@ -334,9 +325,6 @@ pub struct ConversationMetadata {
     /// The versions it runs on of the program's plugins, each by its
     /// plugin's id; the current one of a plugin it names none of.
     pub plugin_versions: BTreeMap<String, String>,
-    /// Whether its agents read the instruction files of their working
-    /// directories, such as `AGENTS.md`.
-    pub project_instructions: bool,
     /// The tokens of the context window its agents use on any model, while
     /// the model's window is larger; null for the limit set on the model.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -373,17 +361,15 @@ pub struct ConversationMetadata {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<Timestamp>")]
     pub first_call_at: Option<Timestamp>,
-    /// The conversation states the plugins hold for its work's tabs,
-    /// each under its revision. The work's tabs are the entry's
+    /// The conversation states the plugins hold, each under its revision, as
+    /// the ones its work's tabs show. The tabs themselves are the entry's
     /// (`ConversationSummary::work`), which the page has before it opens the
     /// conversation.
     #[garde(dive)]
-    pub tab_states: Vec<HeldState>,
+    pub held_states: Vec<HeldState>,
     /// The conversation's attached devices, under a revision an attach, a
     /// detach or a rename raises.
     pub devices: ConversationDevices,
-    /// The documents its main agent pinned, first pinned first.
-    pub pins: Vec<crate::pins::PinnedDocument>,
     /// The number of the conversation's latest attachment, 3 for `a3`, 0
     /// before its first (`crates/core-device-access/src/attachment_commands.rs`): a message
     /// that names a higher number names one still to come, whose description
@@ -794,9 +780,11 @@ pub struct TranscriptPage {
     )]
     #[schemars(with = "Failures")]
     pub failures: Option<Failures>,
-    /// The entries of the agent's newest instructions block, which the
-    /// context card lists; empty before the first.
-    pub instructions: Vec<InstructionEntry>,
+    /// What each context source told the page of its newest block in the
+    /// agent's transcript, by source, such as the files an instructions block
+    /// holds; a source whose newest block tells nothing is left out.
+    #[schemars(with = "BTreeMap<String, Value>")]
+    pub context_facts: ContextFacts,
     /// The summary size of each compaction marker's boundary, which its
     /// divider tells; the boundary may be on another page.
     pub summaries: Vec<CompactionSummary>,
@@ -984,12 +972,6 @@ pub struct ConversationPatch {
     #[schemars(with = "BTreeMap<String, String>")]
     #[garde(inner(custom(crate::plugin_versions)))]
     pub plugin_versions: Option<BTreeMap<String, String>>,
-    /// Whether its agents read the instruction files of their working
-    /// directories, from each agent's next request.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
-    #[schemars(with = "bool")]
-    #[garde(skip)]
-    pub project_instructions: Option<bool>,
     /// The tokens of the context window its agents use on any model, while
     /// the model's window is larger, from each agent's next request; null
     /// for the limit set on the model.
@@ -1037,7 +1019,6 @@ pub enum PatchField {
     SystemPrompt,
     Commands,
     PluginVersions,
-    ProjectInstructions,
     ContextLimit,
     Target,
 }

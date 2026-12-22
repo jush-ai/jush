@@ -1,12 +1,10 @@
-//! The instructions every node reads: the user's personal instructions, the
-//! project's instruction files and a workflow's instructions, as one context
-//! block.
+//! The instruction files of the directory an agent works in, and the block
+//! that holds them after the user's personal instructions.
 //!
 //! The project's files are the `AGENTS.md` or `CLAUDE.md` file and
 //! `.jush/instructions.md` of each directory from the repository's root down
-//! to the node's working directory ([`search`]). A product reads them through
-//! the reader it passes, keeps them, and renders the block for its context
-//! source ([`render`]).
+//! to the agent's working directory ([`search`]). The core keeps what a search
+//! found and searches again when a watched file changes.
 //!
 //! # Design choices
 //!
@@ -27,11 +25,12 @@
 
 use std::future::Future;
 
-use jush_agent_tools::ContextAnswer;
 use jush_device_interface::project;
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_device_paths::{DevicePaths, relative_slash};
-use jush_shared_types::InstructionEntry;
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::InstructionEntry;
 
 /// The names read in each directory, the first that is a file taken.
 const NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
@@ -42,9 +41,9 @@ const JUSH_FILE: [&str; 2] = [".jush", "instructions.md"];
 
 const PREAMBLE: &str = "These are the user's personal instructions and the project's instruction files. Follow them in this conversation together with your other instructions; this block replaces any earlier one. Where they conflict, the user's messages come first, then a file nearer the working directory over one further up, then the personal instructions.";
 
-/// What a source answers once the newest block held something and there is
-/// nothing now.
-pub const NONE_LEFT: &str = "There are no longer any personal instructions or project instruction files.";
+/// What the block says once the newest held something and there is nothing
+/// now.
+pub(crate) const NONE_LEFT: &str = "There are no longer any personal instructions or project instruction files.";
 
 /// How many times a file that grew while it was read is read again.
 ///
@@ -53,24 +52,15 @@ pub const NONE_LEFT: &str = "There are no longer any personal instructions or pr
 const REREADS: usize = 3;
 
 /// A project file the search found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectFile {
-    pub path: String,
-    pub text: String,
-}
-
-/// A workflow's name, file, and its instructions with its profiles, which
-/// the root reads while the conversation uses it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowText {
-    pub name: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProjectFile {
     pub path: String,
     pub text: String,
 }
 
 /// What a [`search`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Search {
+pub(crate) struct Search {
     /// The files, root first, whole; an empty one left out.
     pub files: Vec<ProjectFile>,
     /// The files to watch: each one read or that would be read, and the
@@ -82,7 +72,7 @@ pub struct Search {
     pub growing: Vec<String>,
 }
 
-/// The project files for a node in `cwd` on a device whose paths are `paths`,
+/// The project files for an agent in `cwd` on a device whose paths are `paths`,
 /// read through `read`.
 ///
 /// It reads in two requests: one finds `.git` and each name in every directory
@@ -93,7 +83,7 @@ pub struct Search {
 /// searched its names, and the `.git` whose coming moves the root nearer.
 /// Outside a repository, the `.git` of every directory above. The root's own
 /// `.git` is left out: git writes in it at every command.
-pub async fn search<E, R, F>(paths: DevicePaths, cwd: &str, mut read: R) -> Result<Search, E>
+pub(crate) async fn search<E, R, F>(paths: DevicePaths, cwd: &str, mut read: R) -> Result<Search, E>
 where
     R: FnMut(Vec<DeviceRead>) -> F,
     F: Future<Output = Result<Vec<DeviceFile>, E>>,
@@ -177,62 +167,38 @@ where
     })
 }
 
-/// The block for `personal`, `files` and the chosen `workflow`, which
-/// joins it as an element of its own after the project's files; none when
-/// there is nothing.
+/// The block for `personal` and `files`, and what it holds; none when there
+/// is nothing.
 ///
 /// Project files inside `cwd` render their XML `path` attribute relative to
 /// `cwd` with `/` separators so identical instruction files across worktrees
 /// or operating systems keep the same prompt prefix, while each
 /// [`InstructionEntry::File`] retains the full device path for UI display.
-pub fn render(
-    personal: &str,
-    files: &[ProjectFile],
-    workflow: Option<&WorkflowText>,
-    cwd: Option<&str>,
-) -> Option<ContextAnswer> {
-    if personal.is_empty() && files.is_empty() && workflow.is_none() {
+pub(crate) fn render(personal: &str, files: &[ProjectFile], cwd: &str) -> Option<(String, Vec<InstructionEntry>)> {
+    if personal.is_empty() && files.is_empty() {
         return None;
     }
     let mut text = String::from(PREAMBLE);
-    let mut instructions = Vec::new();
+    let mut entries = Vec::new();
     if !personal.is_empty() {
         let entry = InstructionEntry::Personal;
         text.push_str("\n\n");
         text.push_str(&entry.section(personal));
-        instructions.push(entry);
+        entries.push(entry);
     }
     for file in files {
-        let stored = InstructionEntry::File {
-            path: file.path.clone(),
-        };
-        let rendered = InstructionEntry::File {
-            path: display_path(&file.path, cwd),
-        };
+        let rendered = InstructionEntry::File { path: display_path(&file.path, cwd) };
         text.push_str("\n\n");
         text.push_str(&rendered.section(&file.text));
-        instructions.push(stored);
+        entries.push(InstructionEntry::File { path: file.path.clone() });
     }
-    if let Some(workflow) = workflow {
-        let entry = InstructionEntry::Workflow {
-            name: workflow.name.clone(),
-            path: workflow.path.clone(),
-        };
-        text.push_str("\n\n");
-        text.push_str(&entry.section(&workflow.text));
-        instructions.push(entry);
-    }
-    Some(ContextAnswer {
-        text,
-        instructions,
-        capabilities: None,
-    })
+    Some((text, entries))
 }
 
 /// Returns `path` relative to `cwd` (with `/` separators) when `path` lies
 /// strictly inside `cwd`, or `path` unchanged otherwise.
-fn display_path(path: &str, cwd: Option<&str>) -> String {
-    cwd.and_then(|cwd| relative_slash(cwd, path))
+fn display_path(path: &str, cwd: &str) -> String {
+    relative_slash(cwd, path)
         .filter(|relative| relative != ".")
         .unwrap_or_else(|| path.to_owned())
 }

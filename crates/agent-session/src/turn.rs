@@ -60,8 +60,8 @@ use jush_provider_common::{
     ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun,
 };
 use jush_shared_types::{
-    Block, BlockId, InstructionEntry, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView,
-    PERSISTENT_MODE_SOURCE, ToolCallStatus, ToolView, USER_TIME_SOURCE,
+    Block, BlockId, ContextPlace, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView,
+    ToolCallStatus, ToolView,
 };
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -725,7 +725,7 @@ async fn request(
         let seen: Vec<(
             String,
             String,
-            Vec<InstructionEntry>,
+            Option<jush_shared_types::SourceFacts>,
             bool,
             jush_shared_types::Timestamp,
             Option<Vec<jush_shared_types::CapabilityRecord>>,
@@ -736,7 +736,7 @@ async fn request(
                 Block::Context(context) => Some((
                     context.source.clone(),
                     context.text.clone(),
-                    context.instructions.clone(),
+                    context.facts.clone(),
                     core.action_wrote(&context.id),
                     context.created_at,
                     context.capabilities.clone(),
@@ -751,10 +751,10 @@ async fn request(
     });
     let seen: Vec<SeenContext<'_>> = seen
         .iter()
-        .map(|(source, text, instructions, current, created_at, capabilities)| SeenContext {
+        .map(|(source, text, facts, current, created_at, capabilities)| SeenContext {
             source,
             text,
-            instructions,
+            facts: facts.as_ref(),
             current: *current,
             created_at: *created_at,
             capabilities: capabilities.as_deref(),
@@ -774,9 +774,7 @@ async fn request(
                     [Block::User(_)] | [Block::Clear(_), Block::User(_)]
                 );
             for news in news {
-                let before_opening = opening
-                    && news.source != USER_TIME_SOURCE
-                    && news.source != PERSISTENT_MODE_SOURCE;
+                let before_opening = opening && news.kind.place != ContextPlace::Turn;
                 core.push_context(news, before_opening);
             }
         });

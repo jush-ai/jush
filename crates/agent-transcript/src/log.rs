@@ -9,9 +9,9 @@ use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use jush_conversation_lane_protocol::{TranscriptPatch, Version, Versions};
 use jush_provider_common::{AccountSwitch, OpaqueStep, ToolCall};
-use jush_shared_types::{SentBy, CodeFile, MessageComment, PictureCopy, ReplyPicture, 
+use jush_shared_types::{SentBy, CodeFile, SourceFacts, MessageComment, PictureCopy, ReplyPicture, 
     AbortBlock, AccountSwitchBlock, Labels, AgentMessage, AgentMessageBlock, Block, BlockId, ClearBlock, Clock, CompactionBoundaryBlock,
-    CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, InstructionEntry, KeptMessage, ModelSelection, ProviderErrorDiagnostics, ReasoningUpdateBlock,
+    CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, ContextBlockKind, KeptMessage, ModelSelection, ProviderErrorDiagnostics, ReasoningUpdateBlock,
     OpaqueBlock, OpaqueStatus, ResponseBlock, ResumeBlock, SteerBlock, TextBlock, ThinkingBlock,
     Timestamp, TokenUsage, ToolCallBlock, ToolCallStatus, ToolResultContentBlock, ToolView, TurnId,
     UserBlock, UserContentBlock, WakeupBlock, WakeupPlacement, CommandReport,
@@ -298,7 +298,8 @@ impl TranscriptLog {
         model: &ModelSelection,
         source: String,
         text: String,
-        instructions: Vec<InstructionEntry>,
+        kind: ContextBlockKind,
+        facts: Option<SourceFacts>,
         cwd: Option<String>,
         before_opening: bool,
         capabilities: Option<Vec<jush_shared_types::CapabilityRecord>>,
@@ -312,7 +313,8 @@ impl TranscriptLog {
             model: model.clone(),
             source,
             text,
-            instructions,
+            facts,
+            kind,
             cwd,
             entries: Vec::new(),
             before_opening,

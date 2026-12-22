@@ -18,6 +18,7 @@ import {
   hostMessageSchema,
   replySchema,
   type Commands,
+  type ContextBlockKind,
   type Group,
   type HostMessage,
   type Leaf,
@@ -90,10 +91,39 @@ export interface PluginDefinition {
    * its own name, where it is a group under `jush` without.
    */
   commands?: Record<string, GroupDefinition & { index: string; placement?: Placement }>
-  /** The context block it adds before each request of a node, if any. */
-  context?(request: Extract<PluginRequest, { type: 'context' }>, port: PluginPort): Promise<string | undefined>
-  /** Searches a conversation's project directory, what it found and what to watch. */
-  projectSearch?(request: Extract<PluginRequest, { type: 'project_search' }>, port: PluginPort): Promise<Extract<Reply, { type: 'project' }>>
+  /**
+   * The context block it adds before a request of an agent: a text the agent
+   * reads from then on, or nothing to add none. `seen` holds the plugin's
+   * blocks the agent has already, oldest first.
+   */
+  context?(request: Extract<PluginRequest, { type: 'context' }>, port: PluginPort): Promise<string | ContextText | undefined>
+  /**
+   * How a request sends those blocks:
+   *
+   * - `role`: who speaks in them, `product` unless it says `user` or
+   *   `developer`.
+   * - `whole`: a long text is sent whole; without it, its start and its end
+   *   are.
+   * - `place`: where they go among a request's new blocks, `agent` unless it
+   *   says `shared`, before those of one agent, or `turn`, after them.
+   */
+  contextBlock?: ContextBlockKind
+  /**
+   * Searches a conversation's project directory, on its primary device: what
+   * it found, which each `context` request carries as `project`, and the
+   * files and directories to watch. It is called again once one of them
+   * changes.
+   */
+  projectSearch?(request: Extract<PluginRequest, { type: 'project_search' }>, port: PluginPort): Promise<SearchReply>
+  /**
+   * Searches the directory an agent works in, on the device it works on, as
+   * `projectSearch` does a project's; the agent's `context` requests carry
+   * what it found as `workingDirectory`.
+   */
+  workingDirectorySearch?(
+    request: Extract<PluginRequest, { type: 'working_directory_search' }>,
+    port: PluginPort,
+  ): Promise<SearchReply>
   onConversationDeleted?(request: Extract<PluginRequest, { type: 'conversation_deleted' }>, port: PluginPort): Promise<void>
   onConversationForked?(request: Extract<PluginRequest, { type: 'conversation_forked' }>, port: PluginPort): Promise<void>
   /** The user archived or restored a conversation. */
@@ -125,6 +155,16 @@ export interface PluginDefinition {
   fixed?: boolean
 }
 
+/** A context block's text, with what a page is told of it. */
+export interface ContextText {
+  text: string
+  /** What the page reads of the block in `contextFacts`, by the plugin's id; the agent never does. */
+  facts?: Extract<Reply, { type: 'context' }>['facts']
+}
+
+/** What a search found, and what to watch. */
+export type SearchReply = Extract<Reply, { type: 'search' }>
+
 /** Why a command does not run, as its agent reads it. */
 export interface CommandRefusal {
   refuse: string
@@ -149,8 +189,9 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     description: definition.description,
     commands,
     features: [],
-    context: definition.context !== undefined,
+    ...(definition.context === undefined ? {} : { context: definition.contextBlock ?? {} }),
     projectSearch: definition.projectSearch !== undefined,
+    ...(definition.workingDirectorySearch === undefined ? {} : { workingDirectorySearch: true }),
     conversations: definition.onConversationDeleted !== undefined
       || definition.onConversationForked !== undefined
       || definition.onConversationArchived !== undefined,
@@ -433,14 +474,19 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
       }
     }
     case 'context': {
-      const text = await definition.context?.(call, port)
-      return text === undefined ? { type: 'context' } : { type: 'context', text }
+      const block = await definition.context?.(call, port)
+      return { type: 'context', ...(typeof block === 'string' ? { text: block } : block) }
     }
     case 'project_search':
       if (definition.projectSearch === undefined) {
         throw undeclared('a project search')
       }
       return await definition.projectSearch(call, port)
+    case 'working_directory_search':
+      if (definition.workingDirectorySearch === undefined) {
+        throw undeclared('a working directory search')
+      }
+      return await definition.workingDirectorySearch(call, port)
     case 'conversation_deleted':
       await definition.onConversationDeleted?.(call, port)
       return { type: 'done' }

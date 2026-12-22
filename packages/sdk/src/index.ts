@@ -69,7 +69,7 @@ export type { Models, Usage, UsageReportOptions } from './models'
 export type { CommandHistoryOptions, CoreCommands, CoreHistory, HistorySearchOptions } from './commands'
 export type { Projects, Workspaces } from './organize'
 export type { PortForwards } from './port-forwards'
-export type { CorePlugins, Instructions, Subagents } from './settings'
+export type { CorePlugins, Subagents } from './settings'
 export type { SideQuestionAsk, SideQuestions } from './side-questions'
 // The types the methods take and answer, which `@jush-agent/protocol`
 // defines from the core's own; a name the SDK gives a class of its own,
@@ -84,10 +84,12 @@ export {
   PortFailure,
   type CommandCall,
   type CommandRefusal,
+  type ContextText,
   type GroupDefinition,
   type LeafDefinition,
   type Plugin,
   type PluginDefinition,
   type PluginPort,
+  type SearchReply,
 } from './plugin'
 export { JushError } from './routes'

@@ -17,19 +17,22 @@
 //! blobs, and its URL's secret, sealed again for the plugin's secret.
 //!
 //! Each conversation's card that asks the user to turn notifications on
-//! becomes a value of the server's notifications plugin.
+//! becomes a value of the server's notifications plugin, the user's personal
+//! instructions one of its instructions plugin, and each conversation's pinned
+//! documents one of its pins plugin.
 //!
 //! A core's database is written under another name and takes its own name when
 //! it is whole. The control database commits last, so a start that stops
 //! anywhere runs the step again: it writes each core's database anew and moves
 //! the files it has not moved.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine as _;
 use jush_shared_types::Timestamp;
 use rusqlite::types::Value;
-use rusqlite::{Connection, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params, params_from_iter};
 
 use super::super::{ControlSteps, Migration, corrupt, corrupt_text};
 
@@ -51,7 +54,6 @@ const OF_USER: &str = "user_id = ?1";
 /// the condition that picks the rows of the user `?1`.
 const TABLES: &[(&str, &str)] = &[
     ("user_preferences", OF_USER),
-    ("user_instructions", OF_USER),
     ("user_subagents", OF_USER),
     ("subagent_profiles", OF_USER),
     ("devices", OF_USER),
@@ -75,7 +77,6 @@ const TABLES: &[(&str, &str)] = &[
     ("plugin_reports", OF_CONVERSATIONS),
     ("conversation_drafts", OF_CONVERSATIONS),
     ("conversation_suggested_replies", OF_CONVERSATIONS),
-    ("conversation_pins", OF_CONVERSATIONS),
     ("conversation_boards", OF_CONVERSATIONS),
     ("conversation_board_rows", OF_CONVERSATIONS),
     (
@@ -136,7 +137,10 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
         }
     }
     transaction.execute_batch(CONTROL_RECORDS)?;
-    transaction.execute_batch("DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;")?;
+    transaction.execute_batch(
+        "DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;
+         DROP TABLE conversation_pins; DROP TABLE user_instructions;",
+    )?;
     for (table, _) in TABLES.iter().rev() {
         transaction.execute_batch(&format!("DROP TABLE {table};"))?;
     }
@@ -233,8 +237,14 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
     copy_credentials(transaction, &written, user, steps)?;
     copy_schedules(transaction, &written, user, steps)?;
     copy_notifications_cards(transaction, &written, user)?;
-    // A usage row a media job keeps for its end named its user.
-    written.execute_batch("UPDATE media_jobs SET usage = json_remove(usage, '$.user');")?;
+    copy_instructions(transaction, &written, user)?;
+    copy_pins(transaction, &written, user)?;
+    // A usage row a media job keeps for its end named its user, and a Fork
+    // under way its source's pins, which the pins plugin copies as it ends.
+    written.execute_batch(
+        "UPDATE media_jobs SET usage = json_remove(usage, '$.user');
+         UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.pins');",
+    )?;
     written.pragma_update(None, "user_version", version)?;
     written.commit()?;
     drop(core);
@@ -531,6 +541,67 @@ fn copy_notifications_cards(from: &Connection, to: &Connection, user: &str) -> r
         to.execute(
             "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
             params![NOTIFICATIONS_PLUGIN, format!("card.{id}"), serde_json::Value::String(card).to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The instructions plugin's id
+/// (`crates/plugin-instructions/plugin/src/lib.rs`).
+const INSTRUCTIONS_PLUGIN: &str = "instructions";
+
+/// Writes the user's personal instructions, when they have some, as the
+/// instructions plugin keeps them: the value `personal`, a string.
+fn copy_instructions(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let text: Option<String> = from
+        .query_row("SELECT text FROM user_instructions WHERE user_id = ?1", [user], |row| row.get(0))
+        .optional()?;
+    if let Some(text) = text {
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, 'personal', ?2, 1, '[]')",
+            params![INSTRUCTIONS_PLUGIN, serde_json::Value::String(text).to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The pins plugin's id (`crates/plugin-pins/plugin/src/lib.rs`).
+const PINS_PLUGIN: &str = "pins";
+
+/// Writes each of the user's conversations' pins as the pins plugin keeps
+/// them (`crates/plugin-pins/plugin/src/store.rs`): the value
+/// `pins.<conversation>`, without the documents the agent unpinned.
+fn copy_pins(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(
+        "SELECT c.id AS conversation, p.id, p.device_id, p.path, p.text, p.unpinned_by, p.told_at
+           FROM conversation_pins p JOIN conversations c ON c.id = p.conversation_id
+          WHERE c.user_id = ?1 ORDER BY c.id, p.id",
+    )?;
+    let mut rows = rows.query([user])?;
+    let mut pins: BTreeMap<String, (i64, Vec<serde_json::Value>, Vec<serde_json::Value>)> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get("id")?;
+        let device: String = row.get("device_id")?;
+        let path: String = row.get("path")?;
+        let (next, pinned, unpinned) = pins.entry(row.get("conversation")?).or_default();
+        *next = id + 1;
+        match row.get::<_, Option<String>>("unpinned_by")?.as_deref() {
+            None => {
+                let text: String = row.get("text")?;
+                pinned.push(serde_json::json!({ "id": id, "device": device, "path": path, "text": text }));
+            }
+            Some("user") => {
+                let told = row.get::<_, Option<i64>>("told_at")?.is_some();
+                unpinned.push(serde_json::json!({ "id": id, "device": device, "path": path, "told": told }));
+            }
+            Some(_) => {}
+        }
+    }
+    for (conversation, (next, pinned, unpinned)) in pins {
+        let document = serde_json::json!({ "next": next, "pinned": pinned, "unpinned": unpinned });
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
+            params![PINS_PLUGIN, format!("pins.{conversation}"), document.to_string()],
         )?;
     }
     Ok(())

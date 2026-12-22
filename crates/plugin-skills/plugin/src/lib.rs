@@ -111,7 +111,7 @@ use jush_plugin_interface::{
     CommandPlugin, Manifest, Method, Page, Plugin, PluginError, PluginId, PluginPort, Reply,
     Request, Scope,
 };
-use jush_shared_types::{Clock, SKILLS_SOURCE, SystemClock};
+use jush_shared_types::{Clock, ContextBlockKind, SystemClock};
 use futures_util::future::{LocalBoxFuture, join_all};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -166,11 +166,11 @@ impl Skills {
             tracing::warn!(event = "skill_source.scratch_cleanup_failed", path = %scratch.display(), %error, "earlier fetches' clones stayed");
         }
         let mut manifest = Manifest::new(
-            PluginId::try_from(SKILLS_SOURCE).expect("a valid plugin id"),
+            PluginId::try_from("skills").expect("a valid plugin id"),
             "Skills",
             "Teaches the agent workflows with skills from Git repositories you add with jush skills, from your repository, and, if you turn it on, from the device a conversation runs on.",
         );
-        manifest.context = true;
+        manifest.context = Some(ContextBlockKind::default());
         manifest.project_search = true;
         manifest.home_search = Some(device_skills::KEY.to_owned());
         manifest.commands = commands::commands().manifest_commands();
@@ -382,7 +382,7 @@ impl Plugin for Instance {
                 Request::Context { conversation, seen, project, home, .. } => {
                     let span = tracing::info_span!("skills_context", conversation = %conversation);
                     let text = self.0.context(&port, project, home, &seen).instrument(span).await?;
-                    Ok(Reply::Context { text })
+                    Ok(Reply::Context { text, facts: None })
                 }
                 Request::ProjectSearch {
                     conversation, directory, paths, ..
@@ -417,6 +417,7 @@ impl Plugin for Instance {
                     let code = commands::run(&self.0, *invocation, &port).await?;
                     Ok(Reply::Exit { code })
                 }
+                Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),
                 Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } | Request::SourceBlock { .. } => {
                     Err(PluginError::undeclared("reply blocks"))

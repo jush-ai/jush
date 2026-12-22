@@ -148,7 +148,7 @@ enum Needs {
 use Needs::{Operation, Plugin, PluginState, Reading};
 use PageOperation::{
     Ask, Attach, Changes, ChooseDevice, ChooseModel, Delete, Files, Fork,
-    MessageAgents, Pins, Send, WriteFiles,
+    MessageAgents, Send, WriteFiles,
 };
 
 /// The routes a page reaches, by method and route, and what each needs; a
@@ -194,7 +194,6 @@ const ROUTES: &[(Option<Method>, &str, Needs)] = &[
     (Some(Method::DELETE), "/conversations/{id}/saved/{message}", Operation(Send)),
     (Some(Method::POST), "/conversations/{id}/plugins/{plugin}/calls/{method}", Plugin),
     (Some(Method::GET), "/conversations/{id}/plugins/{plugin}/state", PluginState),
-    (Some(Method::DELETE), "/conversations/{id}/pins/{pin}", Operation(Pins)),
     (Some(Method::GET), "/conversations/{id}/fs", Operation(Files)),
     (Some(Method::POST), "/conversations/{id}/fs", Operation(WriteFiles)),
     (Some(Method::DELETE), "/conversations/{id}/fs", Operation(WriteFiles)),
@@ -389,7 +388,7 @@ impl PageScope {
         metadata.system_prompt = None;
         metadata.commands = None;
         metadata.browser_profile = None;
-        metadata.tab_states.retain(|held| self.reads_conversation_state(&held.plugin));
+        metadata.held_states.retain(|held| self.reads_conversation_state(&held.plugin));
     }
 
     /// Leaves out of `summary` the tabs of a window the page may not open,
@@ -426,7 +425,6 @@ pub(crate) fn patch(scope: &PageScope, patch: &ConversationPatch) -> Result<(), 
         system_prompt,
         commands,
         plugin_versions,
-        project_instructions,
         context_limit,
         target,
     } = patch;
@@ -436,7 +434,6 @@ pub(crate) fn patch(scope: &PageScope, patch: &ConversationPatch) -> Result<(), 
         || system_prompt.is_some()
         || commands.is_some()
         || plugin_versions.is_some()
-        || project_instructions.is_some()
         || context_limit.is_some()
     {
         return Err(ApiError::forbidden(
@@ -604,7 +601,6 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
         | SyncEvent::Cloud { .. }
         | SyncEvent::Logins { .. }
         | SyncEvent::Subagents { .. }
-        | SyncEvent::Instructions { .. }
         | SyncEvent::PortForwards { .. }
         | SyncEvent::Passkeys { .. }
         | SyncEvent::Sessions { .. }

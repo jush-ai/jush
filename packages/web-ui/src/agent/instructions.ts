@@ -1,25 +1,58 @@
-import type { Block, InstructionEntry } from '@jush-agent/protocol'
+import { z } from 'zod'
+import type { Block } from '@jush-agent/protocol'
 import { baseName, parentPath, relativePath } from '../files/paths'
 import { t } from './locales/text'
 
 /**
- * What the model holds of the user's and the project's instructions: the
- * entries of the newest instructions block of `blocks`, in its order, and
- * none once the newest says nothing is left. Without one, `before`: the
- * entries a page of the transcript named for a block the page does not
- * hold, none before the first.
+ * What each context source told the page of its newest block, by the source:
+ * each in the source's own form, which what shows it reads.
  */
-export function loadedInstructions(
-  blocks: readonly Block[],
-  before: readonly InstructionEntry[] = [],
-): readonly InstructionEntry[] {
+export type ContextFacts = Readonly<Record<string, unknown>>
+
+/** The plugin whose blocks hold the user's and the project's instructions. */
+export const INSTRUCTIONS = 'instructions'
+/** The source whose blocks hold the text of the conversation's workflow. */
+export const WORKFLOWS = 'workflows'
+
+/** One text the model holds as instructions, which the context card lists. */
+const instructionEntrySchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('personal') }),
+  z.object({ kind: z.literal('file'), path: z.string() }),
+  z.object({ kind: z.literal('workflow'), name: z.string(), path: z.string() }),
+])
+export type InstructionEntry = z.infer<typeof instructionEntrySchema>
+
+/** What an instructions block tells: the parts of its text, in its order. */
+const instructionsFactsSchema = z.object({ entries: z.array(instructionEntrySchema) })
+/** What a workflow's block tells of it. */
+const workflowFactsSchema = z.object({ name: z.string(), path: z.string() })
+
+/**
+ * The facts of the newest block of `source` in `blocks`, none when that
+ * block has none; without such a block, those `before` holds, which a page of
+ * the transcript named for a block the page does not hold.
+ */
+function newestFacts(source: string, blocks: readonly Block[], before: ContextFacts): unknown {
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
     const block = blocks[index]
-    if (block.type === 'context' && block.source === 'instructions') {
-      return block.instructions ?? []
+    if (block.type === 'context' && block.source === source) {
+      return block.facts
     }
   }
-  return before
+  return before[source]
+}
+
+/**
+ * What the model holds of the user's and the project's instructions, in the
+ * order of their block, and then the conversation's workflow.
+ */
+export function loadedInstructions(blocks: readonly Block[], before: ContextFacts = {}): readonly InstructionEntry[] {
+  const instructions = instructionsFactsSchema.safeParse(newestFacts(INSTRUCTIONS, blocks, before))
+  const workflow = workflowFactsSchema.safeParse(newestFacts(WORKFLOWS, blocks, before))
+  return [
+    ...(instructions.data?.entries ?? []),
+    ...(workflow.success ? [{ kind: 'workflow' as const, ...workflow.data }] : []),
+  ]
 }
 
 /** One row of the context card's Instructions. */

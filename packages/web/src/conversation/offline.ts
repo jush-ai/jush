@@ -2,6 +2,7 @@ import { toRaw, watch, type WatchStopHandle } from 'vue'
 import type { AgentEntry, ProviderFailureFacts, Version } from '@jush-agent/protocol'
 import { latestWindow, windowEnd, type HeldBlock, type HeldTranscript, type TranscriptWindow } from '@jush-agent/web-ui/transport/protocol'
 import { transcriptShown } from '@jush-agent/web-ui/agent/session-status'
+import type { ContextFacts } from '@jush-agent/web-ui/agent/instructions'
 import type { SubagentRecord } from '@jush-agent/web-ui/agent/subagents'
 import { NO_COST } from '@jush-agent/web-ui/agent/context-cost'
 import { writeConversationCopy, writeNode, type ConversationCopy, type NodeWrite } from '../state/offline'
@@ -56,7 +57,7 @@ export function createConversationCopies(find: (id: string) => Conversation | un
         const conversation = find(id)
         return conversation && transcriptShown(conversation.load)
           ? [conversation.metadata.read.value, conversation.agentsHeld, conversation.history, conversation.failures,
-              conversation.instructions, conversation.summaries, { ...conversation.replyBlockFacts },
+              conversation.contextFacts, conversation.summaries, { ...conversation.replyBlockFacts },
               ...conversation.subagents.map((agent) => agent.history), ...conversation.sides.map((side) => side.history)]
           : null
       },
@@ -118,23 +119,30 @@ export function createConversationCopies(find: (id: string) => Conversation | un
       }
       const nodes = written.get(id) ?? new Map<string, Written>()
       written.set(id, nodes)
-      const write = (node: string, history: HeldTranscript, failures: Record<string, ProviderFailureFacts>, active: boolean, root: boolean) => {
+      const write = (
+        node: string,
+        history: HeldTranscript,
+        failures: Record<string, ProviderFailureFacts>,
+        contextFacts: ContextFacts,
+        active: boolean,
+        root: boolean,
+      ) => {
         // A node the page did not show from the disk holds nothing the
         // backend vouched for the disk's runs by, as a stale block says of one it did.
         const before = nodes.get(node)
-        const change = nodeWrite(raw, history, failures, active, root, before, before === undefined || unvouched.has(node))
+        const change = nodeWrite(raw, history, failures, contextFacts, active, root, before, before === undefined || unvouched.has(node))
         if (change) {
           nodes.set(node, change.written)
           unvouched.delete(node)
           writes.push(writeNode(user, node, change.write))
         }
       }
-      write(id, raw.history, raw.failures, raw.phase !== 'idle', true)
+      write(id, raw.history, raw.failures, raw.contextFacts, raw.phase !== 'idle', true)
       for (const agent of raw.subagents) {
-        write(agent.id, agent.history, agent.failures, agent.sessionPhase !== 'idle', false)
+        write(agent.id, agent.history, agent.failures, agent.contextFacts ?? {}, agent.sessionPhase !== 'idle', false)
       }
       for (const side of raw.sides) {
-        write(side.id, side.history, side.failures, side.sessionPhase !== 'idle', false)
+        write(side.id, side.history, side.failures, side.contextFacts ?? {}, side.sessionPhase !== 'idle', false)
       }
     }
     due.clear()
@@ -211,6 +219,7 @@ function nodeWrite(
   conversation: Conversation,
   history: HeldTranscript,
   failures: Record<string, ProviderFailureFacts>,
+  contextFacts: ContextFacts,
   active: boolean,
   root: boolean,
   before: Written | undefined,
@@ -258,7 +267,7 @@ function nodeWrite(
       length,
       ...(version ? { version } : {}),
       runs: runs.filter((run) => run.end > run.start),
-      instructions: root ? conversation.instructions.map((entry) => toRaw(entry)) : [],
+      contextFacts: toRaw(contextFacts),
       summaries: root ? { ...conversation.summaries } : {},
       blocks,
       ...(cut ? { cutFrom: length } : {}),

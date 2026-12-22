@@ -22,7 +22,7 @@ use jush_agent_tools::{
     diff_capabilities, runs_on as job_model,
 };
 use jush_conversation_lane_protocol::{CacheChart, JobModel};
-use jush_shared_types::{
+use jush_shared_types::{ContextBlockKind, 
     CAPABILITIES_SOURCE, ModelSelection, NodeId, PictureFailure, WorkflowChoice,
 };
 
@@ -32,13 +32,12 @@ use jush_core_device_access::device_commands::device_group;
 
 use super::board::board_group;
 use super::organize::conversation_group;
-use super::pins::pin_group;
 use crate::provider_commands::providers_group;
 use jush_core_device_access::access::DeviceRole;
 use jush_core_device_access::device_commands::{call_device, resolve_device};
 use jush_core_device_access::{DeviceCore, conversation_of};
 use jush_web_api_protocol::devices::DeviceKind;
-use jush_plugin_host::ContextAsk;
+use jush_plugin_host::{ContextAsk, PluginBlock};
 use jush_runner_client::RemoteDevice;
 use jush_agent_store::Placement;
 use jush_web_api_protocol::ids::DeviceId;
@@ -183,7 +182,6 @@ impl ToolsetSource for CoreToolsets {
                     attachment_group(devices),
                     conversation_group(self.core.clone()),
                     board_group(self.core.clone()),
-                    pin_group(self.core.clone()),
                     providers_group(self.core.clone()),
                 ], named.as_ref(), &versions)
                 .await
@@ -549,7 +547,7 @@ impl ContextSource for UserCapabilities {
                     text: cap.text,
                 })
                 .collect();
-            Ok(diff_capabilities(&entries, seen))
+            Ok(diff_capabilities(&entries, seen, ContextBlockKind::CAPABILITIES))
         })
     }
 }
@@ -579,7 +577,7 @@ impl ContextSource for ExecutionContext {
             core
                 .execution_context(&conversation_of(node.root), &seen)
                 .await
-                .map(|text| text.map(ContextAnswer::from))
+                .map(|text| text.map(|text| ContextAnswer::of(text, ContextBlockKind::EXECUTION)))
                 .map_err(|error| format!("the execution context cannot be read: {error}"))
         })
     }
@@ -614,46 +612,46 @@ impl ContextSource for PluginContext {
                 .await
                 .map_err(|error| format!("the plugin {} was not asked: {error}", self.plugin))?;
             let conversation = conversation_of(node.root);
-            let paths = core
-                .primary_device_paths(&conversation)
-                .await
-                .map_err(|error| format!("the plugin {} was not asked: {error}", self.plugin))?;
-            let cwd = core
-                .node_placement(node)
-                .await
-                .map_err(|error| format!("the plugin {} was not asked: {error}", self.plugin))?
-                .directory;
-            // A plugin the user has off keeps nothing, and is not asked.
-            let not_asked = |error| format!("the plugin {} was not asked: {error}", self.plugin);
+            let not_asked = |error: &dyn std::fmt::Display| format!("the plugin {} was not asked: {error}", self.plugin);
+            let placement = core.node_placement(node).await.map_err(|error| not_asked(&error))?;
+            let device = placement.device.clone().and_then(|device| DeviceId::try_from(device).ok());
+            let paths = match &device {
+                Some(device) => core.device_paths(device).await,
+                None => core.primary_device_paths(&conversation).await,
+            }
+            .map_err(|error| not_asked(&error))?;
+            // A plugin the user has off searches nothing, and is not asked.
             let plugins = core.plugins();
-            let searches_projects = plugins
-                .searches_projects(&self.plugin, named.as_ref())
+            let searches = plugins
+                .searches(&self.plugin, named.as_ref())
                 .await
-                .map_err(not_asked)?;
-            let searches_homes = plugins
-                .searches_homes(&self.plugin, named.as_ref())
-                .await
-                .map_err(not_asked)?;
-            let (project, home) = core
-                .kept_plugin_searches(&self.plugin, node.root, searches_projects, searches_homes)
+                .map_err(|error| not_asked(&error))?;
+            let found = core
+                .kept_plugin_searches(&self.plugin, node.root, &placement, searches)
                 .await;
+            let agent = core.calling_agent(&conversation, node.node).await.map_err(|error| not_asked(&error))?;
             let asked = ContextAsk {
                 conversation,
-                node: node.node.clone(),
-                cwd,
+                agent,
+                side: node.side,
+                cwd: placement.directory,
                 paths,
                 turn: turn.clone(),
+                turn_started_at: node.turn_started_at.unwrap_or_else(|| core.services().clock.now()),
+                turn_budget_seconds: node.persistent_budget_seconds,
+                thinking_effort: node.thinking_effort.map(str::to_owned),
                 seen: seen.iter().map(|block| block.text.to_owned()).collect(),
-                project,
-                home,
+                facts: seen.last().and_then(|newest| newest.facts.cloned()),
+                found,
             };
             // The request ends with the provider request it serves, which
             // drops this future.
-            core
-                .plugins()
+            plugins
                 .context(&self.plugin, named.as_ref(), asked, CancellationToken::new())
                 .await
-                .map(|text| text.map(ContextAnswer::from))
+                .map(|block| {
+                    block.map(|PluginBlock { text, kind, facts }| ContextAnswer { facts, ..ContextAnswer::of(text, kind) })
+                })
                 .map_err(|error| format!("the plugin {} gave no context: {error}", self.plugin))
         })
     }

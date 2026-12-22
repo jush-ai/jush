@@ -24,7 +24,6 @@ use jush_core_providers::vault::entries::Vault;
 use jush_core_store::StorageError;
 use jush_core_sync::{Part, etag_of};
 use jush_plugin_interface::PluginError;
-use jush_web_api_protocol::instructions::InstructionsAnswer;
 use jush_web_api_protocol::port_forwards::PortForwardList;
 use jush_web_api_protocol::providers::{ProviderReading, ProviderState};
 use jush_web_api_protocol::state::{CoreState, SyncEvent};
@@ -180,7 +179,6 @@ pub fn is_core_part(part: &Part) -> bool {
         | Part::StartingChoices
         | Part::Devices
         | Part::Subagents
-        | Part::Instructions
         | Part::PortForwards
         | Part::Plugins
         | Part::Plugin(_)
@@ -243,13 +241,6 @@ pub async fn read_core_part(core: &Core, part: &Part) -> Result<Option<SyncEvent
             SyncEvent::Subagents {
                 etag: etag_of(&subagents),
                 subagents,
-            }
-        }
-        Part::Instructions => {
-            let instructions = store.instructions().await?;
-            SyncEvent::Instructions {
-                etag: etag_of(&InstructionsAnswer { instructions: instructions.clone() }),
-                instructions,
             }
         }
         Part::PortForwards => {

@@ -1767,7 +1767,7 @@ export class ConversationClient {
       failures: read.failures ?? {},
       attachments: read.attachments ?? [],
       replyBlocks: read.replyBlocks ?? [],
-      instructions: read.instructions ?? [],
+      contextFacts: read.contextFacts ?? {},
       summaries: read.summaries ?? [],
       asked: vouched ? read.start : undefined,
     })

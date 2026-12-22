@@ -168,7 +168,8 @@ impl SessionRuntime for TestRuntime {
         let execution = self.execution.map(|text| NewContext {
             source: "execution".into(),
             text: text.into(),
-            instructions: Vec::new(),
+            kind: jush_shared_types::ContextBlockKind::EXECUTION,
+            facts: None,
             cwd: None,
             capabilities: None,
         });

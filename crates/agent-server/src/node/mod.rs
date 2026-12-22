@@ -75,9 +75,8 @@ use jush_device_interface::{
 use jush_provider_common::{ProviderRuntime, RequestLimits, ToolDefinition};
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{
-    Attribution, Clock, CommandEnd, CommandId, CommandReport, ModelSelection, NODE_CAPABILITIES_SOURCE,
-    NodeId, QueuedMessage, ReportEvent, TurnId, USER_TIME_SOURCE, WORKING_DIRECTORY_SOURCE,
-    is_shared_prefix_source,
+    Attribution, Clock, CommandEnd, CommandId, CommandReport, ContextBlockKind, ContextPlace, ModelSelection, NODE_CAPABILITIES_SOURCE,
+    NodeId, QueuedMessage, ReportEvent, TurnId, WORKING_DIRECTORY_SOURCE,
 };
 use futures_util::{FutureExt, future::LocalBoxFuture};
 
@@ -615,7 +614,8 @@ fn working_directory(cwd: Option<String>, device: Option<&str>, seen: &[SeenCont
     (newest != Some(text.as_str())).then(|| NewContext {
         source: WORKING_DIRECTORY_SOURCE.to_owned(),
         text,
-        instructions: Vec::new(),
+        kind: ContextBlockKind::default(),
+        facts: None,
         cwd: Some(cwd),
         capabilities: None,
     })
@@ -711,6 +711,7 @@ impl<H: DeviceResolver> NodeRuntime<H> {
         NodeContext {
             node: &self.node,
             root: &self.root,
+            side: self.role == NodeRole::Side,
             placement,
             thinking_effort: None,
             persistent_budget_seconds: None,
@@ -902,7 +903,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     }
 
     /// Asks every source at once, each with its own blocks, and takes their
-    /// answers in the sources' order.
+    /// answers by their places, in the sources' order within each.
     ///
     /// A source that reads a device does not make the others wait. A source that
     /// fails adds nothing: it is asked again before the next request.
@@ -929,7 +930,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                     .filter(|seen| seen.source == name)
                     .map(|seen| SeenBlock {
                         text: seen.text,
-                        instructions: seen.instructions,
+                        facts: seen.facts,
                         current: seen.current,
                         created_at: seen.created_at,
                         capabilities: seen.capabilities,
@@ -943,7 +944,8 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                     Ok(Some(answer)) => news.push(NewContext {
                         source: name.to_owned(),
                         text: answer.text,
-                        instructions: answer.instructions,
+                        kind: answer.kind,
+                        facts: answer.facts,
                         cwd: None,
                         capabilities: answer.capabilities,
                     }),
@@ -959,6 +961,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                     ),
                 }
             }
+            news.sort_by_key(|news| news.kind.place);
             if let Some(server) = self.server.upgrade()
                 && let Some(tree) = server.tree(&self.root)
             {
@@ -988,23 +991,24 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                     .filter(|seen| seen.source == NODE_CAPABILITIES_SOURCE)
                     .map(|seen| SeenBlock {
                         text: seen.text,
-                        instructions: seen.instructions,
+                        facts: seen.facts,
                         current: seen.current,
                         created_at: seen.created_at,
                         capabilities: seen.capabilities,
                     })
                     .collect();
-                if let Some(answer) = diff_capabilities(&entries, &own_seen) {
+                if let Some(answer) = diff_capabilities(&entries, &own_seen, ContextBlockKind::NODE_CAPABILITIES) {
                     let after_shared = news
                         .iter()
-                        .take_while(|item| is_shared_prefix_source(&item.source))
+                        .take_while(|item| item.kind.place == ContextPlace::Shared)
                         .count();
                     news.insert(
                         after_shared,
                         NewContext {
                             source: NODE_CAPABILITIES_SOURCE.to_owned(),
                             text: answer.text,
-                            instructions: answer.instructions,
+                            kind: answer.kind,
+                            facts: answer.facts,
                             cwd: None,
                             capabilities: answer.capabilities,
                         },
@@ -1016,11 +1020,11 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 device.as_deref(),
                 seen,
             ) {
-                if let Some(position) = news.iter().position(|item| item.source == USER_TIME_SOURCE) {
-                    news.insert(position, cwd);
-                } else {
-                    news.push(cwd);
-                }
+                let before_turn = news
+                    .iter()
+                    .take_while(|item| item.kind.place != ContextPlace::Turn)
+                    .count();
+                news.insert(before_turn, cwd);
             }
             news
         })

@@ -67,6 +67,9 @@ fn page_module(manifest: &Manifest, page: &Page) -> Result<String, Error> {
         schemas.push((method.params.value(), Direction::Sends));
         schemas.push((method.result.value(), Direction::Receives));
     }
+    if let Some(facts) = &page.facts {
+        schemas.push((facts.value(), Direction::Receives));
+    }
     if let Some(reasons) = &page.reasons {
         schemas.push((reasons.value(), Direction::Receives));
     }

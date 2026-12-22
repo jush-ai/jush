@@ -15,7 +15,7 @@ use std::rc::Weak;
 use futures_util::future::LocalBoxFuture;
 use jiff::tz::TimeZone;
 use jush_agent_tools::{ContextAnswer, ContextSource, NodeContext, SeenBlock};
-use jush_shared_types::{PERSISTENT_EFFORT, Timestamp, TurnId, USER_TIME_SOURCE};
+use jush_shared_types::{ContextBlockKind, PERSISTENT_EFFORT, Timestamp, TurnId, USER_TIME_SOURCE};
 
 use jush_core_devices::command_context::known_locale;
 
@@ -65,7 +65,7 @@ impl ContextSource for UserTime {
                 .await
                 .map_err(|error| format!("the user's time zone cannot be read: {error}"))?;
             let zone = known_locale(&preferences).map(|locale| locale.time_zone);
-            Ok(Some(ContextAnswer::from(user_time(now, zone.as_deref()))))
+            Ok(Some(ContextAnswer::of(user_time(now, zone.as_deref()), ContextBlockKind::USER_TIME)))
         })
     }
 }

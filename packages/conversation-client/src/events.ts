@@ -3,12 +3,12 @@ import type {
   Block,
   BlockVersions,
   ConversationAttachment,
-  InstructionEntry,
   PendingSteer,
   ProviderFailureFacts,
   QueuedMessage,
   ReplyBlockFacts,
   ServerFrame,
+  TranscriptPage,
   TranscriptPatch,
   Version,
 } from '@jush-agent/protocol'
@@ -87,8 +87,8 @@ export type ClientSessionEvent =
       attachments: ConversationAttachment[]
       /** The facts of the plugins' reply blocks `blocks` name. */
       replyBlocks: ReplyBlockFacts[]
-      /** The entries of the agent's newest instructions block. */
-      instructions: InstructionEntry[]
+      /** The facts of each source's newest context block of the agent, by the source. */
+      contextFacts: TranscriptPage['contextFacts']
       /** The summary size of each compaction marker's boundary. */
       summaries: { marker: string; summaryTokens: number }[]
       /** The index from which the page held blocks stand as they were: the read starts there; undefined when none can be vouched for. */

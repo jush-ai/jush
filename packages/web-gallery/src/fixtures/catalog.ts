@@ -108,7 +108,7 @@ function compactionBuffer(window: number): number {
  *
  * - the system prompt with the shell tool;
  * - the commands;
- * - the instructions of `demoInstructions`;
+ * - the instructions of `demoInstructions`, the workflow's apart;
  * - two skills;
  * - the execution context;
  * - Messages, the rest;
@@ -118,12 +118,14 @@ function compactionBuffer(window: number): number {
  */
 export function usageOf(tokens: number, window: number | null, shape: UsageShape = {}): ContextUsage {
   const estimated = (kind: ContextRow['kind'], tokens: number): ContextRow => ({ kind, tokens, estimated: true })
+  const context = (source: string, tokens: number): ContextRow => ({ ...estimated('context', tokens), source })
   const fixed: ContextRow[] = [
     estimated('systemPrompt', 3_610),
     estimated('commands', 1_420),
-    estimated('instructions', 3_240),
-    estimated('skills', 410),
-    estimated('otherContext', 480),
+    context('instructions', 2_020),
+    context('workflows', 1_220),
+    context('skills', 410),
+    context('execution', 480),
     ...(shape.summary ? [estimated('summary', shape.summary)] : []),
   ]
   const above = fixed.reduce((sum, row) => sum + row.tokens, 0)

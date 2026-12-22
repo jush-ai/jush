@@ -11,7 +11,8 @@ import type { ConversationFiles } from '../markdown/types'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, toRaw, watch } from 'vue'
 import { useResizeObserver } from '@vueuse/core'
 import { AlarmClock, ArrowRightLeft, ChevronDown, Ellipsis, Menu as MenuLines, MessageCircleQuestionMark, Play, Search, Settings2, Share, TextCursorInput } from '@lucide/vue'
-import type { InstructionEntry, Version } from '@jush-agent/protocol'
+import type { Version } from '@jush-agent/protocol'
+import type { InstructionEntry } from './instructions'
 import {
   beginMessageEdit,
   offeredEditId,

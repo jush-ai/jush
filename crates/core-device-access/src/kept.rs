@@ -141,11 +141,14 @@ struct State<T> {
     /// Why the last search found nothing, while nothing is held: the
     /// conversation's device access refused it or the device failed it.
     refused: RefCell<Option<Rc<DeviceAccessError>>>,
+    /// The last search failed on a device that runs: the next request that
+    /// takes what is held searches again, as nothing else would.
+    failed: Cell<bool>,
     /// How many searches ended, found something or not.
     ended: watch::Sender<u64>,
     /// The device came online again, on a connection of its own.
     online: Cell<bool>,
-    /// Searches again: the device came online.
+    /// Searches again: the device came online, or the last search failed.
     wake: Notify,
     /// When the first search started.
     since: Instant,
@@ -200,7 +203,8 @@ where
     /// Only a first search holds the call, for at most [`FIRST_SEARCH_HOLD`]
     /// from its start. The answer is none while nothing was found, as on a device
     /// that is not running, and the refusal when the last search was refused or
-    /// failed and nothing is held.
+    /// failed and nothing is held. After a search that failed, a call takes
+    /// what is held and searches again for the next one.
     pub async fn get(
         &self,
         conversation: &ConversationId,
@@ -238,6 +242,8 @@ where
             let waited = std::time::Instant::now();
             let held = tokio::time::timeout_at(state.since + FIRST_SEARCH_HOLD, ended.wait_for(|count| *count > 0)).await;
             self.device_wait_ended(conversation, device, waited, held.is_ok());
+        } else if state.failed.replace(false) {
+            state.wake.notify_one();
         }
         match (state.held.borrow().clone(), state.refused.borrow().clone()) {
             (None, Some(refused)) => Err(refused),
@@ -288,23 +294,17 @@ where
     }
 
     /// The entry the loaded `conversation` uses for `key` on `device`,
-    /// started if nobody kept it; the conversation no longer uses what it
-    /// used on another device.
+    /// started if nobody kept it. The conversation keeps what it uses on its
+    /// other devices, as its subagents work on several at once: a move
+    /// releases it, and a search of a device it no longer works on lets go.
     fn use_entry(&self, conversation: &ConversationId, device: &DeviceId, key: K) -> Rc<State<T>> {
         let mut entries = self.0.entries.borrow_mut();
-        entries.retain(|(on, _), entry| {
-            if on == device {
-                return true;
-            }
-            let mut users = entry.state.users.borrow_mut();
-            users.remove(conversation);
-            !users.is_empty()
-        });
         let entry = entries.entry((device.clone(), key.clone())).or_insert_with(|| {
             let state = Rc::new(State {
                 users: RefCell::default(),
                 held: RefCell::default(),
                 refused: RefCell::default(),
+                failed: Cell::new(false),
                 ended: watch::Sender::new(0),
                 online: Cell::new(false),
                 wake: Notify::new(),
@@ -353,6 +353,7 @@ where
         let Some(conversation) = state.users.borrow().first().cloned() else {
             return;
         };
+        state.failed.set(false);
         if subscriber.is_none() {
             let Some(subscribing) = inner.upgrade().map(|inner| (inner.subscribe)(conversation.clone(), device.clone())) else {
                 return;
@@ -373,14 +374,15 @@ where
                 Err(SearchError::NotRunning) => {
                     state.refused.replace(None);
                 }
-                // Nothing is searched until the device comes online again:
-                // while nothing is held, a caller answers the refusal.
+                // While nothing is held, a caller answers the refusal.
                 Err(SearchError::Access(error)) => {
-                    tracing::warn!(event = "project_search.subscribe_failed", what, device_id = %device, kind = "refusal", %error, retry = "device_online", "a project search could not subscribe");
+                    tracing::warn!(event = "project_search.subscribe_failed", what, device_id = %device, kind = "refusal", %error, retry = "next_request", "a project search could not subscribe");
                     state.refused.replace(Some(error));
+                    state.failed.set(true);
                 }
                 Err(SearchError::Failed(message)) => {
-                    tracing::warn!(event = "project_search.subscribe_failed", what, device_id = %device, kind = "error", error = %message, retry = "device_online", "a project search could not subscribe");
+                    tracing::warn!(event = "project_search.subscribe_failed", what, device_id = %device, kind = "error", error = %message, retry = "next_request", "a project search could not subscribe");
+                    state.failed.set(true);
                 }
             }
         }
@@ -463,17 +465,19 @@ where
                     continue;
                 }
                 Err(SearchError::Access(error)) => {
-                    tracing::warn!(event = "project_search.refresh_failed", what, device_id = %device, kind = "refusal", %error, kept = "last_result", "a project search failed");
+                    tracing::warn!(event = "project_search.refresh_failed", what, device_id = %device, kind = "refusal", %error, kept = "last_result", retry = "next_request", "a project search failed");
                     state.refused.replace(Some(error));
+                    state.failed.set(true);
                 }
                 Err(SearchError::Failed(message)) => {
-                    tracing::warn!(event = "project_search.refresh_failed", what, device_id = %device, kind = "error", error = %message, kept = "last_result", "a project search failed");
+                    tracing::warn!(event = "project_search.refresh_failed", what, device_id = %device, kind = "error", error = %message, kept = "last_result", retry = "next_request", "a project search failed");
+                    state.failed.set(true);
                 }
             }
         }
         state.ended.send_modify(|count| *count += 1);
-        // Until a subscription says something changed, or the device comes
-        // online again.
+        // Until a subscription says something changed, the device comes
+        // online again, or a request follows a search that failed.
         loop {
             let heard = tokio::select! {
                 () = state.wake.notified() => break,

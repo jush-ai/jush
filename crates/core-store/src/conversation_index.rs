@@ -93,9 +93,6 @@ pub struct ConversationRecord {
     /// The versions it names of the program's plugins, by their ids; a
     /// plugin it names none of runs on its current version.
     pub plugin_versions: BTreeMap<String, String>,
-    /// Whether its agents read the instruction files of their working
-    /// directories.
-    pub project_instructions: bool,
     /// The tokens of the context window its agents use; none for the limit
     /// the user set on their model
     /// (`crates/shared-types/src/context_limit.rs`).
@@ -229,9 +226,6 @@ pub enum RecordChange {
     Commands(Option<Vec<String>>),
     /// The versions it names now of the program's plugins, by their ids.
     PluginVersions(BTreeMap<String, String>),
-    /// Whether its agents read their working directories' instruction files
-    /// now.
-    ProjectInstructions(bool),
     /// The tokens of the context window its agents use now; none for the
     /// limit set on their model.
     ContextLimit(Option<u32>),
@@ -284,7 +278,6 @@ pub struct ConversationStart {
     pub system_prompt: Option<String>,
     pub commands: Option<Vec<String>>,
     pub plugin_versions: BTreeMap<String, String>,
-    pub project_instructions: bool,
     pub context_limit: Option<u32>,
 }
 
@@ -303,7 +296,6 @@ impl ConversationStart {
             system_prompt: None,
             commands: None,
             plugin_versions: BTreeMap::new(),
-            project_instructions: true,
             context_limit: None,
         }
     }
@@ -332,7 +324,7 @@ const CONVERSATION_COLUMNS: &str = "id, workspace_id, title, title_origin, archi
      asked_end_revision, asked_end_failed, target_kind, target_device_id,
      target_path, target_project_id, target_worktree_name, target_worktree_path, context_version, model, workflow_kind,
      workflow_id, workflow_worktree, created_at, updated_at, devices_revision, browser_profile, browser_profile_revision,
-     system_prompt, commands, plugin_versions, project_instructions, context_limit,
+     system_prompt, commands, plugin_versions, context_limit,
      COALESCE((SELECT revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS draft_revision,
      COALESCE((SELECT saved_revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS saved_revision,
      (SELECT count(*) FROM saved_messages
@@ -740,10 +732,6 @@ impl CoreStore {
                     "UPDATE conversations SET plugin_versions = ?2 WHERE id = ?1 AND plugin_versions IS NOT ?2",
                     params![id.as_str(), versions_column(versions)],
                 )?,
-                RecordChange::ProjectInstructions(read) => transaction.execute(
-                    "UPDATE conversations SET project_instructions = ?2 WHERE id = ?1 AND project_instructions IS NOT ?2",
-                    params![id.as_str(), read],
-                )?,
                 RecordChange::ContextLimit(limit) => transaction.execute(
                     "UPDATE conversations SET context_limit = ?2 WHERE id = ?1 AND context_limit IS NOT ?2",
                     params![id.as_str(), limit],
@@ -901,7 +889,6 @@ pub(crate) fn create_in(
             system_prompt: start.system_prompt.as_deref(),
             commands: start.commands.as_deref(),
             plugin_versions: &start.plugin_versions,
-            project_instructions: start.project_instructions,
             context_limit: start.context_limit,
             context_version: 0,
             at: now,
@@ -957,7 +944,6 @@ pub struct NewConversation<'a> {
     pub system_prompt: Option<&'a str>,
     pub commands: Option<&'a [String]>,
     pub plugin_versions: &'a BTreeMap<String, String>,
-    pub project_instructions: bool,
     pub context_limit: Option<u32>,
     /// The execution-context revision it starts at: 0, or a Fork's source's
     /// at the Fork, which the context blocks its copied transcript name.
@@ -979,10 +965,10 @@ pub fn insert_conversation(
            read_revision, target_kind, target_device_id, target_path, target_project_id, context_version,
            model, created_at, updated_at, workflow_kind, workflow_id, target_worktree_name, target_worktree_path,
            workflow_worktree, workspace_id, browser_profile, system_prompt, commands, plugin_versions,
-           project_instructions, context_limit)
+           context_limit)
          VALUES (?1, ?2, ?3, ?10,
            (SELECT COALESCE(MIN(sort_order), 0) - 1 FROM conversations),
-           0, ?4, ?5, ?6, ?7, ?13, ?8, ?9, ?9, ?11, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+           0, ?4, ?5, ?6, ?7, ?13, ?8, ?9, ?9, ?11, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT (id) DO NOTHING",
         params![
             new.id.as_str(),
@@ -1007,7 +993,6 @@ pub fn insert_conversation(
             new.system_prompt,
             new.commands.map(|commands| to_json(&commands)),
             versions_column(new.plugin_versions),
-            new.project_instructions,
             new.context_limit,
         ],
     )?;
@@ -1167,7 +1152,6 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             .map(|text| decode(TABLE, "plugin_versions", serde_json::from_str::<BTreeMap<String, String>>(&text)))
             .transpose()?
             .unwrap_or_default(),
-        project_instructions: row.get("project_instructions")?,
         context_limit: row
             .get::<_, Option<i64>>("context_limit")?
             .map(|tokens| decode(TABLE, "context_limit", u32::try_from(tokens)))

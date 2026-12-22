@@ -32,7 +32,7 @@ use jush_provider_common::{
 };
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{Timestamp, 
-    B64Bytes, BlobRef, Block, ContextUsage, EXECUTION_SOURCE, Model, ModelSelection, NodeId, TokenUsage,
+    B64Bytes, BlobRef, Block, ContextBlockKind, ContextUsage, EXECUTION_SOURCE, Model, ModelSelection, NodeId, TokenUsage,
     QueuedMessage, TurnId, UserContentBlock, kept_words_budget,
 };
 use futures_util::future::LocalBoxFuture;
@@ -59,7 +59,7 @@ use super::{
 /// there is one.
 pub const COMPACTION_SUMMARY_INSTRUCTION: &str = "Summarize the conversation above as a concise working-memory checkpoint another model continues the work from. Output only the summary: do not continue the conversation, answer anything in it, or call a tool.
 
-This is working memory, not an archive. The resuming model still has its system instructions, pinned documents, the device's files, the user's recent messages as they were written beside this summary, and `jush conversation history` to search, read, or open anything left out. Capture what the user's messages mean for the work, not their words. Keep only what the next turns actively need; omit rules already in the system instructions, detail easily re-read from the device or history, and anything inactive or superseded.
+This is working memory, not an archive. The resuming model still has its system instructions, the context that comes again after this summary, such as project instructions, the device's files, the user's recent messages as they were written beside this summary, and `jush conversation history` to search, read, or open anything left out. Capture what the user's messages mean for the work, not their words. Keep only what the next turns actively need; omit rules already in the system instructions, detail easily re-read from the device or history, and anything inactive or superseded.
 
 ## Goal
 ## The user's constraints and preferences
@@ -846,7 +846,8 @@ async fn pass(
                             NewContext {
                                 source: EXECUTION_SOURCE.to_owned(),
                                 text,
-                                instructions: Vec::new(),
+                                kind: ContextBlockKind::EXECUTION,
+                                facts: None,
                                 cwd: None,
                                 capabilities: None,
                             },

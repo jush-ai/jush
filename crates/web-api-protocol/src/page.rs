@@ -49,8 +49,6 @@ pub enum PageOperation {
     ChooseDevice,
     /// Chooses what its subagents spawn with.
     ChooseWorkflow,
-    /// Unpins a pinned document.
-    Pins,
     /// The Files window: browses the conversation's devices, searches,
     /// previews.
     Files,

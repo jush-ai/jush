@@ -182,7 +182,7 @@ impl Core {
     /// The agent whose work the node `node` of `conversation` does, with the
     /// agents above it: a side question's work is its parent's, the main
     /// agent's.
-    async fn calling_agent(&self, conversation: &ConversationId, node: &NodeId) -> Result<CallingAgent, String> {
+    pub(crate) async fn calling_agent(&self, conversation: &ConversationId, node: &NodeId) -> Result<CallingAgent, String> {
         let root = root_of(conversation);
         let main = AncestorAgent { id: root.clone(), number: 0, profile: None, description: String::new() };
         let mut line = Vec::new();

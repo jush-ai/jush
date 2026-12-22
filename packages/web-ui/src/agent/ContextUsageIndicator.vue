@@ -3,7 +3,7 @@ import { keptComputed } from '../infra/keep-same'
 import { t } from './locales/text'
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { FileText, Network, RefreshCw, UserRound } from '@lucide/vue'
-import type { ContextRowKind, ContextUsage, InstructionEntry } from '@jush-agent/protocol'
+import type { ContextUsage } from '@jush-agent/protocol'
 import ProviderQuota from '../settings/ProviderQuota.vue'
 import Button from '../ui/Button.vue'
 import Dropdown from '../ui/Dropdown.vue'
@@ -36,8 +36,9 @@ import {
   formatShare,
   untilCompaction,
   useContextCardSection,
+  type ContextCardRowKind,
 } from './context-usage'
-import { instructionRows } from './instructions'
+import { instructionRows, type InstructionEntry } from './instructions'
 import ContextCost from './ContextCost.vue'
 import { onImages } from '../settings/window-name'
 import { type CostRange, type CostShown, hasCost, shownRange, useCostRange, useCostWatch } from './context-cost'
@@ -252,7 +253,7 @@ function openEntry(entry: InstructionEntry, close: () => void): void {
  * Each row's color in the bar and beside its name; the buffer and the free
  * space are grays.
  */
-const ROW_COLORS: Record<ContextRowKind, string> = {
+const ROW_COLORS: Record<ContextCardRowKind, string> = {
   messages: 'bg-series-1',
   systemPrompt: 'bg-series-2',
   commands: 'bg-series-3',

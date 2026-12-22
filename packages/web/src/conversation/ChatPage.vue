@@ -35,6 +35,7 @@ import { useCredentialRequests } from './credential-requests'
 import { useNotifications } from '../state/notifications'
 import { APP_ICON } from '@jush-agent/web-ui/assets/app-icon'
 import type { NotificationsCardView } from '@jush-agent/web-ui/requests/NotificationsCard.vue'
+import { usePinnedDocuments } from './pins'
 import { useSideQuestions } from './side-questions'
 import { conversationFiles } from './files'
 import type { EditSelectionHandler } from '@jush-agent/web-ui/agent/edit-selection'
@@ -95,6 +96,7 @@ const navigation = useConversationNavigation()
 const conversation = computed(() =>
   store.items.find((c) => c.id === props.id),
 )
+const pinned = usePinnedDocuments(() => conversation.value?.persistence === 'synced' ? conversation.value.id : null)
 /** The conversation's work, which opens in its windows. */
 const sessionWork = useSessionWork(() => conversation.value?.id ?? null)
 // The cards of the open conversation, the composer's and its subagents' windows', keep the window of its cost they show current.
@@ -439,8 +441,8 @@ async function fork(request: MessageForkRequest): Promise<void> {
     :notifications-card="notificationsCard"
     @turn-on-notifications="void notifications.turnOnForAgent()"
     @dismiss-notifications-card="void notifications.dismissCard(conversation!.id)"
-    :pins="conversation.metadata.shown.value?.pins"
-    @unpin="void store.unpin(conversation!, $event)"
+    :pins="pinned.pins.value"
+    @unpin="void pinned.unpin($event)"
     :pending-submissions="pendingSubmissions"
     :removing="conversation.removing"
     @retry-undelivered="store.retrySend(conversation, $event)"

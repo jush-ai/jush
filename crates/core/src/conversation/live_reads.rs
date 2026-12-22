@@ -82,7 +82,7 @@ impl Core {
         let cache_chart = tree.cache_chart(node);
         let transcript = Transcript::Agent(node.clone());
         let blocks = page.blocks.clone();
-        let (instructions, summaries) = self.store().databases()
+        let (context_facts, summaries) = self.store().databases()
             .read(id, move |connection| tree::read_context(connection, &transcript, &blocks))
             .await?
             .unwrap_or_default();
@@ -91,7 +91,7 @@ impl Core {
             length: index_u32(page.length),
             blocks: page.blocks,
             failures: None,
-            instructions,
+            context_facts,
             summaries,
             versions: page.versions,
             attachments: Vec::new(),

@@ -98,8 +98,8 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   shownAt: string | null
   /** How many blocks of the window lie within the view's reach on either side of that block, which the window holds beyond (`PREFETCH_SCREENS`); absent for none. */
   shownWithin?: number
-  /** The entries of the root's newest instructions block as a page named them. */
-  instructions: ConversationState['instructions']
+  /** What each context source told the page of its newest block of the root, as a page of the transcript named it. */
+  contextFacts: ConversationState['contextFacts']
   /** Each compaction marker's boundary's summary size, by the marker's id, as pages named them. */
   summaries: Record<string, number>
   phase: SessionPhase
@@ -276,6 +276,7 @@ export interface SideRecord {
   /** How many blocks of the window lie within the view's reach on either side of that block, which the window holds beyond (`PREFETCH_SCREENS`); absent for none. */
   shownWithin?: number
   failures: Record<string, ProviderFailureFacts>
+  contextFacts?: ConversationState['contextFacts']
   sessionPhase: SessionPhase
   pendingCalls: PendingCall[]
   waitingSince: number | null

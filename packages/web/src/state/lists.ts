@@ -1,7 +1,6 @@
 import type { z } from 'zod'
 import {
   cloudIsolationSchema,
-  instructionsAnswerSchema,
   passkeyListSchema,
   portForwardListSchema,
   sessionListSchema,
@@ -20,7 +19,6 @@ import {
  */
 export type ListPart =
   | 'subagents'
-  | 'instructions'
   | 'passkeys'
   | 'sessions'
   | 'users'
@@ -46,11 +44,6 @@ export const LIST_ROUTES = {
     route: '/settings/subagents',
     schema: subagentSettingsSchema,
     event: (subagents) => ({ type: 'subagents', subagents }),
-  }),
-  instructions: route({
-    route: '/settings/instructions',
-    schema: instructionsAnswerSchema,
-    event: ({ instructions }) => ({ type: 'instructions', instructions }),
   }),
   passkeys: route({
     route: '/auth/passkeys',

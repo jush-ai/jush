@@ -1152,7 +1152,7 @@ impl PluginTransport for FakeTransport {
                     self.stderr.lock().unwrap().extend_from_slice(bytes.as_bytes());
                     Ok(PortAnswer::Rpc { response: PortResponse::Written {} })
                 }
-                PortMessage::ReadDeviceFiles { reads } => {
+                PortMessage::ReadDeviceFiles { reads, .. } => {
                     let files = reads
                         .into_iter()
                         .map(|read| match self.files.get(&read.path) {

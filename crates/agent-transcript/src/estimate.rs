@@ -12,7 +12,7 @@ use jush_shared_types::{
     ModelMediaKind, OpaqueView, ResponseBlock, ThinkingBlock, ToolCallBlock, ToolCallStatus,
     ToolMediaSource, ToolResultContentBlock, UserContentBlock,
     audio::{CodecClass, codec_class},
-    comments_content, sent_whole,
+    comments_content,
 };
 
 use super::{
@@ -448,7 +448,7 @@ fn block_estimate(block: &Block, request: &RequestView) -> (String, u64) {
             }
             return (lines.join("\n"), media);
         }
-        Block::Context(context) if sent_whole(&context.source) => context.text.clone(),
+        Block::Context(context) if context.kind.whole => context.text.clone(),
         Block::Context(context) => bound_text(&context.text).into_owned(),
         Block::AgentMessage(receipt) => {
             serde_json::to_string(&receipt.message).expect("an agent message serializes to JSON")

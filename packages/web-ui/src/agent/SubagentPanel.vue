@@ -8,7 +8,6 @@ const places = new WeakMap<ChatSessionState | readonly SubagentRecord[], Map<str
 import { t } from './locales/text'
 import { computed, reactive, ref, watch } from 'vue'
 import { Bot } from '@lucide/vue'
-import type { InstructionEntry } from '@jush-agent/protocol'
 import type { RequestOutputReading } from '@jush-agent/conversation-client'
 import { isAbortError } from '@jush-agent/utils'
 import RegionStatus from '../ui/RegionStatus.vue'
@@ -24,7 +23,7 @@ import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
 import type { ChatSessionState } from './types'
 import type { UsageLimits } from './context-usage'
 import type { CostShown } from './context-cost'
-import { loadedInstructions } from './instructions'
+import { loadedInstructions, type InstructionEntry } from './instructions'
 import { refusedForSize } from './session-status'
 import { shownError, type ShownError } from '../infra/errors'
 
@@ -228,7 +227,7 @@ const context = computed(() => {
   return {
     ...agentCompaction(agent),
     sizeRefused: refusedForSize(latestBlocks(agent.history)),
-    instructions: loadedInstructions(latestBlocks(agent.history)),
+    instructions: loadedInstructions(latestBlocks(agent.history), agent.contextFacts),
     limits: props.usageLimits?.(agent.model.providerId, agent.contextUsage?.account ?? null) ?? null,
   }
 })

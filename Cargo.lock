@@ -4997,8 +4997,11 @@ dependencies = [
  "jush-machine-manager-protocol",
  "jush-plugin-credentials",
  "jush-plugin-image",
+ "jush-plugin-instructions",
  "jush-plugin-interface",
  "jush-plugin-notifications",
+ "jush-plugin-persistent-mode",
+ "jush-plugin-pins",
  "jush-plugin-schedules",
  "jush-provider-antigravity",
  "jush-provider-bytedance",
@@ -6134,6 +6137,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-plugin-instructions"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-device-interface",
+ "jush-device-paths",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "jush-plugin-interface"
 version = "0.1.65"
 dependencies = [
@@ -6201,6 +6220,32 @@ dependencies = [
  "serde_with",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "jush-plugin-persistent-mode"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jiff",
+ "jush-plugin-interface",
+ "jush-shared-types",
+]
+
+[[package]]
+name = "jush-plugin-pins"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-device-interface",
+ "jush-device-paths",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -3,10 +3,12 @@
 //! takes again and removes one; anyone with its link reads it.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
-use jush_shared_types::{Block, BlockId, InstructionEntry, MAX_SAFE_INTEGER, Nullable, Timestamp, client_block};
+use jush_shared_types::{Block, BlockId, ContextFacts, MAX_SAFE_INTEGER, Nullable, Timestamp, client_block};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::conversations::CompactionSummary;
 
@@ -153,7 +155,7 @@ pub struct SharedConversation {
 }
 
 /// `GET /shares/:token/transcript`: a page of what the share holds, as a
-/// conversation's page is answered, with no failure facts and its `instructions` always
+/// conversation's page is answered, with no failure facts and its `contextFacts` always
 /// empty.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -163,7 +165,8 @@ pub struct SharedTranscriptPage {
     /// How many entries the share holds.
     pub length: u32,
     pub blocks: Vec<SharedEntry>,
-    pub instructions: Vec<InstructionEntry>,
+    #[schemars(with = "BTreeMap<String, Value>")]
+    pub context_facts: ContextFacts,
     pub summaries: Vec<CompactionSummary>,
     /// The reply blocks its texts name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

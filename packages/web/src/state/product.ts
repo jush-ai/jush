@@ -213,7 +213,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 /** The field of the state that each list is kept in. */
 const LIST_FIELDS = {
   subagents: 'subagents',
-  instructions: 'instructions',
   passkeys: 'passkeys',
   sessions: 'sessions',
   users: 'users',

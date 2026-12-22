@@ -192,7 +192,7 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
       return wholeHistory(this.blocks)
     },
     shownAt: null,
-    instructions: [],
+    contextFacts: {},
     summaries: {},
     phase: 'idle',
     queue: [],

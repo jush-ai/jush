@@ -2,6 +2,7 @@ import type { AgentCost, AgentEntry, ContextUsage, JobModel, JobPhase, PendingCa
 import type { AgentActivity } from './agent-activity'
 import type { HeldTranscript } from '@jush-agent/conversation-client'
 import type { ConversationStatus } from './conversation-status'
+import type { ContextFacts } from './instructions'
 import { sessionWorks } from './session-status'
 import type { MessageEditContent } from './message-editing'
 import { effortWord } from './reasoning'
@@ -87,6 +88,8 @@ export interface SubagentRecord extends AgentRun {
   waitingSince: number | null
   /** The failure facts of this agent's error blocks, by block id. */
   failures: Record<string, ProviderFailureFacts>
+  /** What this agent's context sources told of their newest blocks; absent until a page of its transcript named them. */
+  contextFacts?: ContextFacts
   /**
    * How full this agent's next request is, as its entry says; null for one
    * that is not live.

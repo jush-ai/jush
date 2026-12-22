@@ -2,8 +2,11 @@
 //! checkpoint. Every block has an id, the time it was written and the model
 //! selection current then.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::rust::unwrap_or_skip;
 
 use crate::{
@@ -382,7 +385,8 @@ pub mod client_block {
     pub(super) fn sent(block: &Block) -> Cow<'_, Block> {
         let stripped_context = matches!(
             block,
-            Block::Context(context) if context.before_opening || context.capabilities.is_some()
+            Block::Context(context)
+                if context.before_opening || context.capabilities.is_some() || !context.kind.is_default()
         );
         if block.entries().is_empty() && !stripped_context {
             return Cow::Borrowed(block);
@@ -394,6 +398,7 @@ pub mod client_block {
         if let Block::Context(context) = &mut sent {
             context.before_opening = false;
             context.capabilities = None;
+            context.kind = super::ContextBlockKind::default();
         }
         Cow::Owned(sent)
     }
@@ -540,8 +545,13 @@ pub struct SentBy {
     /// What the plugin says of the message, for the page that knows the
     /// plugin to read.
     #[garde(skip)]
-    pub facts: serde_json::Map<String, serde_json::Value>,
+    pub facts: SourceFacts,
 }
+
+/// What the source of a message or a context block, a plugin or one of the
+/// core's, says of it for the page that knows the source; the model never
+/// sees it.
+pub type SourceFacts = serde_json::Map<String, Value>;
 
 /// What one context source told the node before a request, which the model
 /// receives as a user message.
@@ -568,18 +578,30 @@ pub struct ContextBlock {
     pub request: Option<BlockId>,
     #[garde(dive)]
     pub model: ModelSelection,
-    /// The source that answered: [`USER_TIME_SOURCE`], `execution`,
-    /// [`INSTRUCTIONS_SOURCE`], [`PINNED_DOCUMENTS_SOURCE`],
-    /// [`WORKING_DIRECTORY_SOURCE`], or a plugin's id.
+    /// The source that answered: one of the core's, such as
+    /// [`USER_TIME_SOURCE`] or [`EXECUTION_SOURCE`], or a plugin's id.
     #[garde(length(chars, min = 1, max = 64))]
     pub source: String,
     #[garde(skip)]
     pub text: String,
-    /// What an instructions block's text holds, in its order, which the
-    /// page lists; empty for another source's block.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[garde(dive)]
-    pub instructions: Vec<InstructionEntry>,
+    /// What its source tells the page of the block, such as the files whose
+    /// text it holds, in a form of the source's own; the model never sees
+    /// it. Absent when the source tells nothing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "SourceFacts")]
+    #[garde(skip)]
+    pub facts: Option<SourceFacts>,
+    /// How a request sends it, as its source declared when it was written:
+    /// a request sends an earlier block by what the block says, whatever
+    /// became of its source. Never sent to clients ([`client_block`]).
+    #[serde(default, skip_serializing_if = "ContextBlockKind::is_default")]
+    #[schemars(skip)]
+    #[garde(skip)]
+    pub kind: ContextBlockKind,
     /// The working directory a [`WORKING_DIRECTORY_SOURCE`] block names,
     /// the node's from this block on, which the page reads the node's
     /// relative paths against (`crates/agent-server/src/node/mod.rs`); absent
@@ -627,9 +649,75 @@ pub struct CapabilityRecord {
     pub hash: String,
 }
 
-/// The context source of the user's personal instructions and the
-/// project's instruction files, whose block replay sends whole.
-pub const INSTRUCTIONS_SOURCE: &str = "instructions";
+/// What each context source told the page of its newest block, by source
+/// ([`ContextBlock::facts`]).
+pub type ContextFacts = BTreeMap<String, SourceFacts>;
+
+/// How a request sends a context block, which its source declares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContextBlockKind {
+    /// Who speaks in it.
+    #[serde(default)]
+    pub role: ContextRole,
+    /// Whether it is sent whole however long it is. Without it, a long text
+    /// keeps its start and its end.
+    #[serde(default)]
+    pub whole: bool,
+    /// Where it goes among the new blocks of a request.
+    #[serde(default)]
+    pub place: ContextPlace,
+}
+
+impl ContextBlockKind {
+    /// The blocks of [`CAPABILITIES_SOURCE`].
+    pub const CAPABILITIES: Self = Self { role: ContextRole::Developer, whole: true, place: ContextPlace::Shared };
+    /// The blocks of [`NODE_CAPABILITIES_SOURCE`].
+    pub const NODE_CAPABILITIES: Self = Self { role: ContextRole::Developer, whole: true, place: ContextPlace::Agent };
+    /// The blocks of [`EXECUTION_SOURCE`].
+    pub const EXECUTION: Self = Self { role: ContextRole::Product, whole: false, place: ContextPlace::Shared };
+    /// The blocks of [`WORKFLOWS_SOURCE`].
+    pub const WORKFLOWS: Self = Self { role: ContextRole::User, whole: true, place: ContextPlace::Agent };
+    /// The blocks of [`SIDE_QUESTIONS_SOURCE`].
+    pub const SIDE_QUESTIONS: Self = Self { role: ContextRole::User, whole: false, place: ContextPlace::Agent };
+    /// The blocks of [`USER_TIME_SOURCE`].
+    pub const USER_TIME: Self = Self { role: ContextRole::Product, whole: false, place: ContextPlace::Turn };
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Who speaks in a context block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRole {
+    /// The user or their project.
+    User,
+    /// The product, which tells a fact, such as what a device is.
+    #[default]
+    Product,
+    /// The product, which directs the agent: a developer message where the
+    /// provider has one, and the user's elsewhere.
+    Developer,
+}
+
+/// Where a context block goes among the new blocks of a request, in the
+/// order of the variants; blocks of one place keep the order of their
+/// sources.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPlace {
+    /// First, for a text that is the same for the agents of a conversation,
+    /// so that they share the provider's cache of it.
+    Shared,
+    /// After it, for a text that is the agent's own.
+    #[default]
+    Agent,
+    /// Last, for a text of the turn, which never goes ahead of the message
+    /// that opens the conversation.
+    Turn,
+}
 
 /// The context source of the user's toggleable capabilities (command plugins
 /// and their enabled features), emitted before `instructions` and `execution`
@@ -642,55 +730,13 @@ pub const CAPABILITIES_SOURCE: &str = "capabilities";
 /// (`_` is forbidden in plugin ids).
 pub const NODE_CAPABILITIES_SOURCE: &str = "node_capabilities";
 
-/// Whether replay sends a context block of `source` whole: instructions,
-/// pinned documents, persistent-mode guidance, and capability blocks, each
-/// bounded by its owner. Replay keeps only the start and the end of any other
-/// long text.
-pub fn sent_whole(source: &str) -> bool {
-    source == INSTRUCTIONS_SOURCE
-        || source == PINNED_DOCUMENTS_SOURCE
-        || source == PERSISTENT_MODE_SOURCE
-        || source == CAPABILITIES_SOURCE
-        || source == NODE_CAPABILITIES_SOURCE
-}
-
-/// Whether replay emits a context block of `source` as
-/// `InferenceItem::DeveloperContext` (`role: "developer"` on Responses API
-/// providers, verbatim user text elsewhere).
-pub fn is_developer_context(source: &str) -> bool {
-    source == PERSISTENT_MODE_SOURCE
-        || source == CAPABILITIES_SOURCE
-        || source == NODE_CAPABILITIES_SOURCE
-}
-
-/// Whether a context block of `source` holds what the user or their project
-/// wrote, rather than what Jush says of itself, the machine and the time.
-pub fn is_user_context(source: &str) -> bool {
-    source == INSTRUCTIONS_SOURCE
-        || source == PINNED_DOCUMENTS_SOURCE
-        || source == SIDE_QUESTIONS_SOURCE
-}
-
-/// Whether `source` belongs to the leading user-wide prefix placed ahead of
-/// node-scoped context so explicit cache breakpoints align across sibling
-/// nodes (`capabilities`, `instructions`, `execution`).
-pub fn is_shared_prefix_source(source: &str) -> bool {
-    source == CAPABILITIES_SOURCE
-        || source == INSTRUCTIONS_SOURCE
-        || source == EXECUTION_SOURCE
-}
-
-/// The context source of persistent-mode instructions and turn time budgets
-/// (`crates/backend-user-shard/src/conversation/persistent_mode.rs`).
-pub const PERSISTENT_MODE_SOURCE: &str = "persistent_mode";
+/// The context source of the instructions of the workflow a conversation
+/// chose (`crates/core/src/conversation/workflow_text.rs`). No plugin may use
+/// this id.
+pub const WORKFLOWS_SOURCE: &str = "workflows";
 
 /// The context source of what the user asked aside, in side questions.
 pub const SIDE_QUESTIONS_SOURCE: &str = "side_questions";
-
-/// The context source of the documents the main agent pinned
-/// (`crates/core/src/conversation/pins.rs`). No plugin may be named so: a
-/// plugin's id has no `_`.
-pub const PINNED_DOCUMENTS_SOURCE: &str = "pinned_documents";
 
 /// The context source of the user's local time, which each turn starts
 /// with (`crates/core/src/conversation/user_time.rs`). No plugin may be
@@ -708,62 +754,6 @@ pub const EXECUTION_SOURCE: &str = "execution";
 /// and after each compaction. No plugin may be named so: a plugin's id has no
 /// `_`.
 pub const WORKING_DIRECTORY_SOURCE: &str = "working_directory";
-
-/// The context source of the skills plugin, whose block is the skills
-/// catalog, the context card's Skills row.
-pub const SKILLS_SOURCE: &str = "skills";
-
-/// One part of an instructions block's text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum InstructionEntry {
-    /// The user's personal instructions.
-    Personal,
-    /// A project file, by its path on the device.
-    File {
-        #[garde(skip)]
-        path: String,
-    },
-    /// The instructions of the workflow the conversation chose
-    /// (`crates/core/src/conversation/workflows.rs`): its name, and its file's
-    /// path on the device.
-    Workflow {
-        #[garde(skip)]
-        name: String,
-        #[garde(skip)]
-        path: String,
-    },
-}
-
-impl InstructionEntry {
-    /// The entry's section of an instructions block, holding `text`.
-    pub fn section(&self, text: &str) -> String {
-        let (opening, closing) = self.tags();
-        format!("{opening}\n{text}\n{closing}")
-    }
-
-    fn tags(&self) -> (String, &'static str) {
-        match self {
-            Self::Personal => (
-                "<personal_instructions>".to_owned(),
-                "</personal_instructions>",
-            ),
-            Self::File { path } => (
-                format!("<project_instructions path=\"{}\">", crate::xml_escaped(path)),
-                "</project_instructions>",
-            ),
-            Self::Workflow { name, .. } => (
-                format!("<workflow name=\"{}\">", crate::xml_escaped(name)),
-                "</workflow>",
-            ),
-        }
-    }
-}
 
 /// Command reports that arrived together (`crates/agent-session/src/reports.rs`).
 /// The model receives their text, one paragraph each, as a user message or

@@ -1,33 +1,28 @@
 import { computed } from 'vue'
 import { defineStore } from 'pinia'
-import { apiRequest, jsonBody } from '../api/client'
-import type { InstructionsBody } from '@jush-agent/protocol'
-import { useHeldList, useProduct } from '../state/product'
+import { PLUGIN, instructionsStateSchema, type InstructionsState, type SaveInstructions } from '@jush-agent/plugin-instructions'
+import { callPlugin } from '../plugins/host'
+import { useProduct } from '../state/product'
 
 /**
- * The user's personal instructions as the Instructions section saves them. A save's
- * answer goes into the product state at once; the channel brings the same part to
- * every other page.
+ * The user's personal instructions as the Instructions section saves them: the
+ * instructions plugin's user state, which the product state carries. A save
+ * goes into the product state at once; the channel brings the same to every
+ * other page.
  */
-const useInstructionStore = defineStore('instruction-settings', () => {
+export const useInstructionSettings = defineStore('instruction-settings', () => {
   const product = useProduct()
-  const text = computed(() => product.snapshot?.instructions ?? null)
+  /** The instructions, empty for none; null until the product state was read. */
+  const text = computed(() => instructionsStateSchema.safeParse(product.snapshot?.pluginStates?.[PLUGIN]).data?.text ?? null)
 
   /** Saves `next`; a failure reaches the section, which shows it. */
   async function save(next: string): Promise<void> {
     const at = product.sent()
-    await apiRequest('/instructions', {
-      method: 'PUT',
-      ...jsonBody({ text: next } satisfies InstructionsBody),
-    })
-    product.answered(at, { type: 'instructions', instructions: next.trim() === '' ? '' : next })
+    const params: SaveInstructions = { text: next }
+    await callPlugin(PLUGIN, 'save', params, null)
+    const state: InstructionsState = { text: next.trim() === '' ? '' : next }
+    product.answered(at, { type: 'plugin', plugin: PLUGIN, state })
   }
 
   return { text, save }
 })
-
-/** The instruction settings, which hold the user's instructions while a view shows them. */
-export function useInstructionSettings(): ReturnType<typeof useInstructionStore> {
-  useHeldList('instructions')
-  return useInstructionStore()
-}

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use jush_command_declarations::NativeOperation;
+use jush_device_paths::DevicePaths;
 use jush_device_interface::{DeviceFile, DeviceRead, PortError, PortRequest, PortResponse, PortTransport, RpcPort};
 use jush_shared_types::{B64Bytes, BlobRef, Labels, MediaKind, NodeId, TurnId};
 use jush_web_api_protocol::error::ErrorCode;
@@ -77,10 +78,14 @@ pub enum PortMessage {
     /// What the plugin's home search answers changed for the user without
     /// a file changing, such as by a setting of its own.
     HomeSearchesChanged,
-    /// Reads paths on the request's conversation's primary device, if it is
-    /// running, without waking it.
+    /// Reads paths on `device`, one the request's conversation reaches, or
+    /// without one on the request's device, if it is running, without waking
+    /// it. The request's device is the job's of a command, the searched one of
+    /// a search, and the conversation's primary device of another request.
     ReadDeviceFiles {
         reads: Vec<DeviceRead>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
     },
     /// The plugin's page state of `scope` changed: the user's, or the
     /// request's conversation's.
@@ -130,6 +135,11 @@ pub enum PortMessage {
     Workspaces,
     /// The user's paired devices, each with whether its runner is connected.
     Devices,
+    /// What the user calls `device` and how it writes its paths; any device of
+    /// the user's, a Cloud included. It asks no device.
+    DescribeDevice {
+        device: DeviceId,
+    },
     /// The commit `url`'s default branch points to, as the user's paired
     /// device `device` reads it with its own `git`
     /// (`crates/core-device-access/src/device_git.rs`).
@@ -406,6 +416,9 @@ pub enum PortAnswer {
     Devices {
         devices: Vec<DeviceName>,
     },
+    DeviceFacts {
+        device: DeviceFacts,
+    },
     GitHead {
         commit: String,
     },
@@ -509,6 +522,7 @@ impl PortAnswer {
             Self::Work { .. } => "work",
             Self::Workspaces { .. } => "workspaces",
             Self::Devices { .. } => "devices",
+            Self::DeviceFacts { .. } => "device_facts",
             Self::GitHead { .. } => "git_head",
             Self::GitTree { .. } => "git_tree",
             Self::WorkRevision { .. } => "work_revision",
@@ -597,6 +611,18 @@ pub struct DeviceName {
     pub name: String,
     /// Its runner is connected.
     pub online: bool,
+}
+
+/// A device of the user's, as a plugin names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceFacts {
+    /// What the user calls it, `Cloud` for a Cloud; its id for a device that
+    /// is gone.
+    pub name: String,
+    /// How it writes its paths; none for a device that is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<DevicePaths>,
 }
 
 /// A commit's tree as a device's `git` read it.
@@ -840,8 +866,8 @@ pub trait PluginTransport {
 
 /// The plugin's side of one request.
 ///
-/// Its package calls, its report and the tabs it mirrors are of one device
-/// of the request's conversation: the request's own, unless [`Self::on`]
+/// Its package calls, its reads of files, its report and the tabs it mirrors
+/// are of one device of the request's conversation: the request's own, unless [`Self::on`]
 /// names another. A command's is the device its job runs on; a page's call
 /// names its device or none; a tab's close is its tab's device; a package's
 /// word is the device it came from. Without one, it is the conversation's
@@ -859,8 +885,8 @@ impl PluginPort {
         Self { transport, cancel, device: None }
     }
 
-    /// The port of the same request whose package calls, report and
-    /// mirrored tabs are on `device`, which the conversation must reach.
+    /// The port of the same request whose package calls, reads of files,
+    /// report and mirrored tabs are on `device`, which the conversation must reach.
     pub fn on(&self, device: DeviceId) -> Self {
         Self { device: Some(device), ..self.clone() }
     }
@@ -977,13 +1003,13 @@ impl PluginPort {
         self.done("home_searches_changed", PortMessage::HomeSearchesChanged).await
     }
 
-    /// Reads `reads` on the conversation's primary device, one answer per read;
+    /// Reads `reads` on the port's device, one answer per read;
     /// [`PortRefusal::NotRunning`] when the device is not running.
     pub async fn read_device_files(
         &self,
         reads: Vec<DeviceRead>,
     ) -> Result<Vec<DeviceFile>, PortFailure> {
-        match self.ask(PortMessage::ReadDeviceFiles { reads }).await? {
+        match self.ask(PortMessage::ReadDeviceFiles { reads, device: self.device.clone() }).await? {
             PortAnswer::DeviceFiles { files } => Ok(files),
             answer => Err(unexpected("read_device_files", &answer)),
         }
@@ -1082,6 +1108,14 @@ impl PluginPort {
     ) -> Result<(), PortFailure> {
         let message = PortMessage::WriteReport { device: device.into(), revision, value };
         self.done("write_report", message).await
+    }
+
+    /// What the user calls `device` and how it writes its paths.
+    pub async fn describe_device(&self, device: DeviceId) -> Result<DeviceFacts, PortFailure> {
+        match self.ask(PortMessage::DescribeDevice { device }).await? {
+            PortAnswer::DeviceFacts { device } => Ok(device),
+            answer => Err(unexpected("describe_device", &answer)),
+        }
     }
 
     /// The user's paired devices.

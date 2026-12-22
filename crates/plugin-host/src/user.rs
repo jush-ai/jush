@@ -43,10 +43,10 @@ use jush_plugin_interface::{
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
-    StoredReport, StoredValue, UserWorkspaces, DeviceName, GitTree, SourceBlock,
+    StoredReport, StoredValue, UserWorkspaces, DeviceFacts, DeviceName, GitTree, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, Labels, MediaKind, NodeId, QueuedMessage, SentBy, Timestamp, TurnId, UserContentBlock, opened_assignment};
+use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, QueuedMessage, SentBy, Timestamp, TurnId, UserContentBlock, opened_assignment};
 use jush_web_api_protocol::conversations::PluginRevision;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -139,6 +139,9 @@ pub trait ProductPort {
 
     /// The user's paired devices, each with whether its runner is connected.
     fn devices(&self) -> LocalBoxFuture<'_, Result<Vec<DeviceName>, PortFailure>>;
+
+    /// What the user calls `device` and how it writes its paths.
+    fn describe_device<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<DeviceFacts, PortFailure>>;
 
     /// The plugins' device directories changed, which each connected device
     /// receives in the background.
@@ -338,9 +341,11 @@ pub struct CommandToRun {
 pub enum ReadOn {
     /// The conversation's primary device.
     Primary,
-    /// The primary device, while it is this device's, as a project search
-    /// asked of it.
-    PrimaryOf(DeviceId),
+    /// The device a search is of, while an agent of the conversation works
+    /// on it.
+    Searched(DeviceId),
+    /// A device the plugin named, while the conversation reaches it.
+    Named(DeviceId),
     /// A command's job: the device it runs on, the conversation's primary
     /// device or an attached one, with a relative path read against the
     /// job's directory.
@@ -565,7 +570,7 @@ impl Shared {
                 let call = (!invocation.call_id.is_empty()).then(|| (invocation.call_id.clone(), invocation.resumed));
                 (caller, read_on, call)
             }
-            (_, Some(device)) => (None, ReadOn::PrimaryOf(device), None),
+            (_, Some(device)) => (None, ReadOn::Searched(device), None),
             (_, None) => (None, ReadOn::Primary, None),
         };
         let call = call.unwrap_or_else(|| (format!("{:032x}", rand::random::<u128>()), false));
@@ -1513,7 +1518,7 @@ impl UserPlugins {
         commands: Option<&CommandList>,
         asked: ContextAsk,
         cancel: CancellationToken,
-    ) -> Result<Option<String>, PluginError> {
+    ) -> Result<Option<PluginBlock>, PluginError> {
         let registry = self.0.registry();
         let Some((index, registered)) = registry.declared_plugin(plugin.as_str()) else {
             return Ok(None);
@@ -1522,9 +1527,9 @@ impl UserPlugins {
         // context source.
         let versions = self.0.versions_of(&asked.conversation).await.map_err(PluginError::failed)?;
         let version = versions.get(plugin.as_str()).map(String::as_str);
-        if !registered.chosen(version).is_some_and(|chosen| chosen.factory.manifest().context) {
+        let Some(kind) = registered.chosen(version).and_then(|chosen| chosen.factory.manifest().context) else {
             return Ok(None);
-        }
+        };
         let enabled = Self::reached(&registry, self.enabled(&registry).await.map_err(PluginError::failed)?, commands, &versions);
         if !enabled[index] {
             let retired = format!(
@@ -1532,65 +1537,68 @@ impl UserPlugins {
                 registered.id().as_str()
             );
             let had_live = asked.seen.last().is_some_and(|last| last != &retired);
-            return Ok(had_live.then_some(retired));
+            return Ok(had_live.then_some(PluginBlock { text: retired, kind, facts: None }));
         }
         let request = Request::Context {
             user: self.0.user.clone(),
             conversation: asked.conversation.clone(),
-            node: asked.node,
+            agent: asked.agent,
+            side: asked.side,
             cwd: asked.cwd,
             paths: asked.paths,
             turn: asked.turn,
+            turn_started_at: asked.turn_started_at,
+            turn_budget_seconds: asked.turn_budget_seconds,
+            thinking_effort: asked.thinking_effort,
             seen: asked.seen,
-            project: asked.project,
-            home: asked.home,
+            facts: asked.facts,
+            project: asked.found.project,
+            working_directory: asked.found.working_directory,
+            home: asked.found.home,
         };
         let reply = self
             .0
             .request(index, request, Some(asked.conversation), None, cancel)
             .await?;
         match reply {
-            Reply::Context { text } => Ok(text),
+            Reply::Context { text, facts } => Ok(text.map(|text| PluginBlock { text, kind, facts })),
             reply => Err(PluginError::failed(format!(
                 "the plugin answered a context request with {reply:?}"
             ))),
         }
     }
 
-    /// Whether `plugin` declares a project search and is on for a
-    /// conversation: the user has it on, and the conversation's list
-    /// `commands` names a command of it.
-    pub async fn searches_projects(&self, plugin: &PluginId, commands: Option<&CommandList>) -> Result<bool, StoreError> {
+    /// The searches `plugin` does for a conversation now: those it declares,
+    /// while the user has it on and the conversation's list `commands` names a
+    /// command of it, and its home search only while the value its manifest
+    /// names turns it on for the user.
+    pub async fn searches(&self, plugin: &PluginId, commands: Option<&CommandList>) -> Result<Searches, StoreError> {
         let registry = self.0.registry();
         let Some((index, registered)) = registry.plugin(plugin.as_str()) else {
-            return Ok(false);
+            return Ok(Searches::default());
         };
-        let current = BTreeMap::new();
-        Ok(registered.factory.manifest().project_search
-            && Self::reached(&registry, self.enabled(&registry).await?, commands, &current)[index])
-    }
-
-    /// Whether `plugin` declares a home search, is on for a conversation as
-    /// for [`searches_projects`](Self::searches_projects), and the value its
-    /// manifest names turns the search on for the user.
-    pub async fn searches_homes(&self, plugin: &PluginId, commands: Option<&CommandList>) -> Result<bool, StoreError> {
-        let registry = self.0.registry();
-        let Some((index, registered)) = registry.plugin(plugin.as_str()) else {
-            return Ok(false);
-        };
-        let Some(key) = &registered.factory.manifest().home_search else {
-            return Ok(false);
-        };
+        let manifest = registered.factory.manifest();
+        if !manifest.project_search && !manifest.working_directory_search && manifest.home_search.is_none() {
+            return Ok(Searches::default());
+        }
         let current = BTreeMap::new();
         if !Self::reached(&registry, self.enabled(&registry).await?, commands, &current)[index] {
-            return Ok(false);
+            return Ok(Searches::default());
         }
-        let switch = self
-            .0
-            .store
-            .value(registered.id().as_str().to_owned(), key.clone())
-            .await?;
-        Ok(switch.is_some_and(|stored| stored.document == Value::Bool(true)))
+        let home = match &manifest.home_search {
+            Some(key) => self
+                .0
+                .store
+                .value(registered.id().as_str().to_owned(), key.clone())
+                .await?
+                .is_some_and(|stored| stored.document == Value::Bool(true)),
+            None => false,
+        };
+        Ok(Searches {
+            project: manifest.project_search,
+            working_directory: manifest.working_directory_search,
+            home,
+        })
     }
 
     /// Asks `plugin`, which declares a project search, to search
@@ -1607,6 +1615,27 @@ impl UserPlugins {
         cancel: CancellationToken,
     ) -> Result<Option<(Value, Vec<WatchSubject>)>, PluginError> {
         let request = Request::ProjectSearch {
+            user: self.0.user.clone(),
+            conversation: conversation.clone(),
+            directory,
+            paths,
+        };
+        self.search(plugin, conversation, device, request, cancel).await
+    }
+
+    /// Asks `plugin`, which declares a working directory search, to search
+    /// `directory`, one an agent of the conversation works in on `device`, as
+    /// [`Self::project_search`] asks of a project's directory.
+    pub async fn working_directory_search(
+        &self,
+        plugin: &PluginId,
+        conversation: &ConversationId,
+        device: &DeviceId,
+        directory: String,
+        paths: jush_device_paths::DevicePaths,
+        cancel: CancellationToken,
+    ) -> Result<Option<(Value, Vec<WatchSubject>)>, PluginError> {
+        let request = Request::WorkingDirectorySearch {
             user: self.0.user.clone(),
             conversation: conversation.clone(),
             directory,
@@ -2083,7 +2112,7 @@ impl UserPlugins {
     /// that has none, or fails, adds nothing, and the page reads that state
     /// itself. The page has the work's tabs from the conversation's entry
     /// already.
-    pub async fn tab_states(
+    pub async fn held_states(
         &self,
         conversation: ConversationId,
         cancel: CancellationToken,
@@ -2282,22 +2311,53 @@ pub struct CommandAsk {
 /// What a node gives a context source before a provider request.
 pub struct ContextAsk {
     pub conversation: ConversationId,
-    pub node: NodeId,
+    /// The agent, the main one for a side question.
+    pub agent: CallingAgent,
+    /// Whether a side question asks.
+    pub side: bool,
     /// The node's working directory.
     pub cwd: String,
     /// How the node's device writes its paths.
     pub paths: jush_device_paths::DevicePaths,
-    /// The node's current input turn.
+    /// The node's current input turn, and when it started.
     pub turn: TurnId,
+    pub turn_started_at: Timestamp,
+    /// The time the model's catalog gives a turn.
+    pub turn_budget_seconds: Option<u32>,
+    pub thinking_effort: Option<String>,
     /// The text of the source's own blocks the model receives, oldest
     /// first.
     pub seen: Vec<String>,
-    /// What the plugin's project search last found, for a plugin that
-    /// declares one.
+    /// What the source told the page of the newest of them.
+    pub facts: Option<SourceFacts>,
+    pub found: Found,
+}
+
+/// What a plugin's searches last found for an agent, each none for a plugin
+/// that declares no such search or has it off, and before it answered.
+#[derive(Debug, Default)]
+pub struct Found {
     pub project: Option<Value>,
-    /// What the plugin's home search last found, for a plugin that declares
-    /// one.
+    pub working_directory: Option<Value>,
     pub home: Option<Value>,
+}
+
+/// Which searches a plugin does for a conversation now
+/// ([`UserPlugins::searches`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Searches {
+    pub project: bool,
+    pub working_directory: bool,
+    pub home: bool,
+}
+
+/// A context block a plugin gave for an agent's next request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginBlock {
+    pub text: String,
+    /// How a request sends it, as the plugin's manifest says.
+    pub kind: ContextBlockKind,
+    pub facts: Option<SourceFacts>,
 }
 
 /// One request's port: the call's rpc port for a command, the user's
@@ -2452,11 +2512,13 @@ impl RequestPort {
                 product.home_searches_changed(shared.registry().plugins[self.plugin].id());
                 PortAnswer::Done
             }
-            PortMessage::ReadDeviceFiles { reads } => PortAnswer::DeviceFiles {
-                files: product
-                    .read_device_files(self.conversation()?, &self.read_on, reads, &self.cancel)
-                    .await?,
-            },
+            PortMessage::ReadDeviceFiles { reads, device } => {
+                let named = device.map(ReadOn::Named);
+                let on = named.as_ref().unwrap_or(&self.read_on);
+                PortAnswer::DeviceFiles {
+                    files: product.read_device_files(self.conversation()?, on, reads, &self.cancel).await?,
+                }
+            }
             PortMessage::Changed { scope } => {
                 let conversation = match scope {
                     Scope::User => None,
@@ -2548,6 +2610,9 @@ impl RequestPort {
             }
             PortMessage::Devices => PortAnswer::Devices {
                 devices: product.devices().await?,
+            },
+            PortMessage::DescribeDevice { device } => PortAnswer::DeviceFacts {
+                device: product.describe_device(&device).await?,
             },
             PortMessage::DeviceGitHead { device, url } => PortAnswer::GitHead {
                 commit: product.device_git_head(&device, &url).await?,

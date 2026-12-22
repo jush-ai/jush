@@ -583,7 +583,7 @@ export const useConversations = defineStore('conversations', () => {
       workflows: null,
       history: EMPTY_TRANSCRIPT,
       shownAt: null,
-      instructions: [],
+      contextFacts: {},
       summaries: {},
       phase: 'idle',
       queue: [],
@@ -1948,7 +1948,7 @@ export const useConversations = defineStore('conversations', () => {
     copies.shownFromDisk(conversation.id, conversation.id, root.transcript)
     conversation.history = root.transcript
     conversation.failures = root.failures
-    conversation.instructions = root.instructions
+    conversation.contextFacts = root.contextFacts
     conversation.summaries = root.summaries
     conversation.load = 'opening'
     return true
@@ -1979,7 +1979,7 @@ export const useConversations = defineStore('conversations', () => {
     conversation.failures = { ...conversation.failures, ...page.failures }
     describeAttachments(conversation, page.attachments ?? [])
     describeReplyBlocks(conversation, page.replyBlocks ?? [])
-    conversation.instructions = page.instructions
+    conversation.contextFacts = page.contextFacts
     conversation.summaries = Object.fromEntries(page.summaries.map((summary) => [summary.marker, summary.summaryTokens]))
     reconcileSubmission(conversation)
     // No session runs: the status stays the sidebar's, which the transcript
@@ -2124,7 +2124,7 @@ export const useConversations = defineStore('conversations', () => {
     conversation.shownAt = null
     conversation.shownWithin = 0
     conversation.failures = {}
-    conversation.instructions = []
+    conversation.contextFacts = {}
     conversation.summaries = {}
     conversation.turnStartedAt = null
     for (const child of conversation.subagents) {
@@ -2306,6 +2306,7 @@ export const useConversations = defineStore('conversations', () => {
       if (agent) {
         agent.history = EMPTY_TRANSCRIPT
         agent.failures = {}
+        agent.contextFacts = undefined
       }
       delete conversation.charts[id]
       childrenRead.delete(id)
@@ -2480,6 +2481,7 @@ export const useConversations = defineStore('conversations', () => {
       copies.shownFromDisk(conversation.id, id, copy.transcript)
       agent.history = copy.transcript
       agent.failures = copy.failures
+      agent.contextFacts = copy.contextFacts
     }
   }
 
@@ -3178,25 +3180,6 @@ export const useConversations = defineStore('conversations', () => {
         report('failures.updateReadStatus', t('failures.updateReadStatus'), error)
       })
     return acknowledgement.done
-  }
-
-  /**
-   * Unpins a document the conversation's main agent pinned, which the agent
-   * learns before its next request; the chip leaves with the metadata the
-   * socket sends.
-   */
-  async function unpin(conversation: Conversation, pin: number): Promise<void> {
-    try {
-      await apiRequest(
-        `/conversations/${encodeURIComponent(conversation.id)}/pins/${pin}`,
-        { method: 'DELETE', signal: lifetime.signal },
-      )
-    } catch (error) {
-      // A conversation another page deleted meanwhile has nothing to unpin.
-      if (errorCode(error) !== 'conversation_not_found') {
-        report('failures.unpin', t('failures.unpin'), error)
-      }
-    }
   }
 
   /**
@@ -4809,7 +4792,6 @@ export const useConversations = defineStore('conversations', () => {
         () => detachDevice(conversation, deviceId),
         undefined,
       ),
-    unpin,
     changeModel,
     changeWorkflow,
     pauseSchedule,
