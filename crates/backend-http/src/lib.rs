@@ -478,10 +478,6 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             "/push/subscription",
             put(push::subscribe).delete(push::unsubscribe),
         )
-        .route(
-            "/conversations/{id}/notifications-card/dismiss",
-            post(push::dismiss_card),
-        )
         .route("/cloud", get(cloud::status))
         .route("/cloud/reset", post(cloud::reset))
         .merge(jush_core_api::routes().with_state(state.api.clone()))

@@ -343,7 +343,6 @@ pub(crate) fn lane(scope: &PageScope, target: &LaneTarget, services: &CoreServic
         LaneTarget::DeviceWatch { .. } => scope.needs(Some(PageOperation::ChooseDevice)),
         LaneTarget::Signaling { .. }
         | LaneTarget::Debug { .. }
-        | LaneTarget::Starter { .. }
         | LaneTarget::Plugin { .. } => Err(ApiError::forbidden(
             "A program's page opens only its conversation's lanes",
         )),

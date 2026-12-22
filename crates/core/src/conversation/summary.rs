@@ -138,7 +138,6 @@ impl Core {
             .unwrap_or_default();
         let first_call_at = self.store().conversation_first_call(record.id.clone()).await?;
         let ended_commands = self.ended_commands(&record.id).await;
-        let notifications_card = self.store().notifications_card(record.id.clone()).await?;
         let pins = self.conversation_pins(&record.id).await?;
         let board = self.conversation_board(&record.id, &record.workflow).await?;
         Ok(ConversationMetadata {
@@ -153,7 +152,6 @@ impl Core {
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,
             suggested_replies: self.store().suggested_replies(record.id.clone()).await?,
-            notifications_card,
             other_cost,
             first_call_at,
             tab_states,

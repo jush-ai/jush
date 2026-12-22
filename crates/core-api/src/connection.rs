@@ -500,7 +500,6 @@ impl Connection {
             Ok(LaneTarget::Signaling { .. }) => LaneKind::Signaling,
             Ok(LaneTarget::UserStream { .. }) => LaneKind::UserStream,
             Ok(LaneTarget::Debug { .. }) => LaneKind::Debug,
-            Ok(LaneTarget::Starter { .. }) => LaneKind::Starter,
             Ok(LaneTarget::Plugin { .. }) => LaneKind::Plugin,
         };
         let request = request_id::generate();
@@ -774,13 +773,6 @@ async fn check_open(
             device,
         } => streams::open(state, &user, &conversation, stream, device).await,
         LaneTarget::Debug { resume } => debug::open(state, &user, page, resume),
-        LaneTarget::Starter { version } => {
-            let lane = caller
-                .starter_lane()
-                .ok_or_else(|| ApiError::forbidden("Only a program opens a core's starter lane"))?;
-            let claim = lane.claim(version.is_some());
-            Ok(Opened::new(move |lane, reader| claim.serve(lane, reader)))
-        }
         LaneTarget::Plugin { plugin, version } => {
             let lanes = caller
                 .plugin_lanes()

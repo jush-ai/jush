@@ -34,6 +34,7 @@ jush-backend-database = { path = "../backend-database" }
 jush-core-store = { path = "../core-store" }
 jush-plugin-interface = { path = "../plugin-interface" }
 jush-plugin-credentials = { path = "../plugin-credentials/plugin" }
+jush-plugin-notifications = { path = "../plugin-notifications/plugin" }
 jush-plugin-schedules = { path = "../plugin-schedules/plugin" }
 jush-command-package-browser-protocol = { path = "../plugin-browser/protocol" }
 jush-command-declarations = { path = "../command-declarations" }

@@ -162,12 +162,21 @@ pub enum Request {
     /// `last_turn` is the main agent's latest ended turn as the change
     /// happened, none before it ended one: a turn that ended between a start
     /// and a stop is told at the stop, however short it was.
+    ///
+    /// `asked_turn` is the ended turn that marked the conversation unread as
+    /// it stopped: the latest one the user asked for that ended since the
+    /// conversation started. It is told once, with `running` true when the
+    /// conversation runs again by then. None for a turn that a plugin's
+    /// message or another conversation started, for one an ACP client shows,
+    /// and when the user stopped the last turn.
     ConversationRunning {
         user: UserId,
         conversation: ConversationId,
         running: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_turn: Option<crate::EndedTurn>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_turn: Option<crate::EndedTurn>,
     },
     /// The user archived (`archived`) or restored `conversation`, for a
     /// plugin that keeps something of a conversation

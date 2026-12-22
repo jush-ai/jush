@@ -52,7 +52,6 @@ use super::addresses::Addresses;
 use super::program::ProgramStarter;
 use crate::error::ApiError;
 use crate::plugin_lanes::PluginLanes;
-use crate::starter_lane::StarterLane;
 
 /// Held while a process has the core open, so another process's open of
 /// the directory is refused.
@@ -114,8 +113,6 @@ struct Held {
     /// it, which ends the runners' channels to it (`super::devices`).
     closed: CancellationToken,
     _closed_when_dropped: DropGuard,
-    /// What the core asks of its programs.
-    starter_lane: Arc<StarterLane>,
     /// The lanes of the programs' plugins.
     plugin_lanes: Arc<PluginLanes>,
 }
@@ -125,7 +122,6 @@ struct Held {
 pub(crate) struct Serving {
     pub(crate) closing: CancellationToken,
     pub(crate) closed: CancellationToken,
-    pub(crate) starter_lane: Arc<StarterLane>,
     pub(crate) plugin_lanes: Arc<PluginLanes>,
 }
 
@@ -170,7 +166,6 @@ impl OpenCores {
             }) => Some(Serving {
                 closing: core.closing.clone(),
                 closed: core.closed.clone(),
-                starter_lane: core.starter_lane.clone(),
                 plugin_lanes: core.plugin_lanes.clone(),
             }),
             _ => None,
@@ -320,7 +315,6 @@ impl OpenCores {
                     closing: CancellationToken::new(),
                     closed: closed.clone(),
                     _closed_when_dropped: closed.drop_guard(),
-                    starter_lane: Arc::default(),
                     plugin_lanes: Arc::default(),
                 },
                 phase: Phase::TakingUp,
@@ -560,15 +554,9 @@ impl Opener for ProcessOpener {
     }
 
     fn starter(&self, user: &UserId, core: Weak<Core>) -> Rc<dyn Starter> {
-        let starter_lane = match self.cores.slots().get(user) {
-            Some(Slot::Held { core, .. }) => core.starter_lane.clone(),
-            // The pool starts only a core whose store it found.
-            _ => Arc::default(),
-        };
         Rc::new(ProgramStarter {
             user: user.clone(),
             core,
-            starter_lane,
             addresses: self.addresses.clone(),
             claims: self.claims.clone(),
         })

@@ -101,7 +101,6 @@ pub mod idle_compactions;
 pub mod instructions;
 pub mod interrupted_turns;
 pub mod media_jobs;
-pub mod notifications_card;
 pub mod preferences;
 mod path;
 pub mod pins;

@@ -36,8 +36,7 @@
 //!
 //! The process is an isolated instance with one set of services for its
 //! cores, as the server has for its users'. A program is the caller of each
-//! core's routes, and a starter: the core's notifications go on the newest
-//! starter lane a program opened on its page connection to the core.
+//! core's routes.
 
 mod addresses;
 mod cores;

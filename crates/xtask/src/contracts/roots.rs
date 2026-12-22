@@ -348,7 +348,7 @@ pub fn web() -> Vec<Root> {
         receives::<direct::VideoOpened>(),
         receives::<direct::Listed>(),
         receives::<direct::DrivesListed>(),
-        // A program's process and the starter lane of its cores
+        // A program's process
         // (`crates/core-api/src/process/mod.rs`).
         sends::<api::cores::OpenCore>(),
         receives::<api::cores::OpenedCore>(),
@@ -356,7 +356,5 @@ pub fn web() -> Vec<Root> {
         sends::<api::cores::CompleteSignIn>(),
         receives::<api::cores::SignInAnswer>(),
         receives::<api::page::PageAnswer>(),
-        receives::<api::starter::StarterRequest>(),
-        sends::<api::starter::StarterAnswer>(),
     ]
 }

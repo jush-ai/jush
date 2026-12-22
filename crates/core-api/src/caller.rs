@@ -23,7 +23,6 @@ use futures_util::future::{BoxFuture, LocalBoxFuture};
 use crate::error::ApiError;
 use crate::page::PageScope;
 use crate::plugin_lanes::PluginLanes;
-use crate::starter_lane::StarterLane;
 use crate::state::StateError;
 
 /// Who calls a core's routes.
@@ -61,10 +60,6 @@ pub trait Caller: Send + Sync + 'static {
     /// The caller's page as its synchronization channel serves it, on the
     /// caller's core.
     fn page(&self, core: &Core) -> Box<dyn CallerPage>;
-
-    /// The starter lanes of the caller's core, for a program; none for any
-    /// other caller, who may not open one.
-    fn starter_lane(&self) -> Option<Arc<StarterLane>>;
 
     /// The lanes of the programs' plugins in the caller's core, for a
     /// program; none for any other caller, who may not open one.

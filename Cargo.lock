@@ -4998,6 +4998,7 @@ dependencies = [
  "jush-plugin-credentials",
  "jush-plugin-image",
  "jush-plugin-interface",
+ "jush-plugin-notifications",
  "jush-plugin-schedules",
  "jush-provider-antigravity",
  "jush-provider-bytedance",
@@ -5164,6 +5165,7 @@ dependencies = [
  "jush-core-sync",
  "jush-machine-manager-protocol",
  "jush-plugin-host",
+ "jush-plugin-notifications",
  "jush-plugin-schedules",
  "jush-provider-common",
  "jush-provider-relay",
@@ -5247,6 +5249,7 @@ dependencies = [
  "jush-plugin-credentials",
  "jush-plugin-host",
  "jush-plugin-interface",
+ "jush-plugin-notifications",
  "jush-plugin-schedules",
  "jush-provider-common",
  "jush-provider-registry",
@@ -6181,6 +6184,23 @@ dependencies = [
  "serde_plain",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "jush-plugin-notifications"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

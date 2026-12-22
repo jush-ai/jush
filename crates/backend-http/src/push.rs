@@ -4,24 +4,25 @@
 //! subscription, which the backend keeps and removes. Neither reaches another
 //! session's.
 //!
-//! `/conversations/:id/notifications-card/dismiss` dismisses the card that
-//! asks the user to turn notifications on, which a subscription that takes
-//! the agent's notifications takes from every conversation.
+//! A subscription that takes the agent's notifications is told to the
+//! notifications plugin (`jush_plugin_notifications`), which takes the card
+//! that asks for one from every conversation.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use jush_backend_accounts::push::PushError;
 use jush_core_sync::Part;
+use jush_plugin_notifications::{FromServer, PLUGIN};
 use jush_backend_user_shard::services::Services;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::push::{PushKey, PushSubscriptionBody};
 
 use jush_core_api::body::JsonBody;
-use jush_core_api::conversations::owned;
 use jush_core_api::error::ApiError;
+use super::AppState;
 use super::gate::{AuthUser, CurrentSession};
 
 /// `GET /push/key`.
@@ -34,12 +35,13 @@ pub(super) async fn key(State(services): State<Arc<Services>>, AuthUser(_): Auth
 /// `PUT /push/subscription`: kept for the caller's session, whose end
 /// removes it.
 pub(super) async fn subscribe(
-    State(services): State<Arc<Services>>,
+    State(state): State<AppState>,
     AuthUser(user): AuthUser,
     session: CurrentSession,
     JsonBody(body): JsonBody<PushSubscriptionBody>,
 ) -> Result<StatusCode, ApiError> {
     let agent_notifies = body.events.agent_notifies;
+    let services = &state.services;
     services
         .push
         .subscribe(user.id.clone(), session.id, body)
@@ -52,23 +54,17 @@ pub(super) async fn subscribe(
     // Each session says whether its browser has notifications on.
     services.sync.mark(&user.id, Part::Sessions);
     if agent_notifies {
-        for conversation in services.stores.of(&user.id).await?.clear_notifications_cards().await? {
-            services.sync.mark(&user.id, Part::Metadata(conversation));
+        let taken = serde_json::to_value(FromServer::Taken {}).expect("a message encodes as JSON");
+        let told = state
+            .api
+            .shards
+            .of(&user.id)
+            .call(move |core, _| async move { core.plugins().starter_message(PLUGIN, taken).await.map_err(|error| error.to_string()) })
+            .await?;
+        // The browser is subscribed all the same; its card can be dismissed.
+        if let Err(error) = told {
+            tracing::warn!(event = "notifications_cards.not_cleared", user = %user.id, %error, "the cards that ask for notifications stayed");
         }
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /conversations/:id/notifications-card/dismiss`: the conversation
-/// never shows the card again.
-pub(super) async fn dismiss_card(
-    State(services): State<Arc<Services>>,
-    AuthUser(user): AuthUser,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let record = owned(&services, &user.id, &id).await?;
-    if services.stores.of(&user.id).await?.dismiss_notifications_card(record.id.clone()).await? {
-        services.sync.mark(&user.id, Part::Metadata(record.id));
     }
     Ok(StatusCode::NO_CONTENT)
 }

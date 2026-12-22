@@ -38,8 +38,8 @@ pub struct PendingCall {
 }
 
 /// The end of a turn the user asked for, as it ended: the request it
-/// answers, the block that ended it, whether it failed, and the Markdown of
-/// its last text that is not blank.
+/// answers, the block that ended it, the error it failed with, and the
+/// Markdown of its last text that is not blank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskedEnd {
     /// The turn of the latest `user` block before the end, which a turn that
@@ -48,7 +48,8 @@ pub struct AskedEnd {
     pub request: Option<TurnId>,
     pub id: BlockId,
     pub at: Timestamp,
-    pub failed: bool,
+    /// None for a turn that ended with an answer.
+    pub error: Option<ErrorBlock>,
     pub answer: Option<String>,
 }
 
@@ -1159,9 +1160,9 @@ impl TranscriptLog {
         let Some(end) = self.blocks.last() else {
             return;
         };
-        let failed = match end {
-            Block::Response(_) => false,
-            Block::Error(_) if Kind::TurnEnd.holds(end) => true,
+        let error = match end {
+            Block::Response(_) => None,
+            Block::Error(error) if Kind::TurnEnd.holds(end) => Some(error.clone()),
             _ => return,
         };
         // A log restored within a turn decides by what it holds.
@@ -1177,7 +1178,7 @@ impl TranscriptLog {
             request,
             id: end.id().clone(),
             at: end.created_at(),
-            failed,
+            error,
             answer,
         });
     }

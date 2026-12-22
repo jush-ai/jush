@@ -153,23 +153,6 @@ impl ControlService {
     }
 }
 
-impl ControlService {
-    /// Whether a browser of `user` takes the agent's notifications: a
-    /// subscription that chose them, whose session has not expired.
-    pub async fn agent_reaches(&self, user: UserId) -> Result<bool, StorageError> {
-        self.call(move |connection, now| {
-            Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM push_subscriptions p
-                   JOIN web_sessions s ON s.id = p.session_id
-                  WHERE p.user_id = ?1 AND p.agent_notifies AND s.expires_at > ?2)",
-                params![user.as_str(), now.as_millisecond()],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-    }
-}
-
 fn subscription(row: &Row<'_>) -> Result<StoredPushSubscription, StorageError> {
     let column = |name: &'static str| -> Result<String, StorageError> { Ok(row.get(name)?) };
     Ok(StoredPushSubscription {

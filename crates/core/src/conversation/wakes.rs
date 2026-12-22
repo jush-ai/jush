@@ -308,16 +308,22 @@ async fn told_at_rest(
 /// `session`'s last ended turn, a failed one with its error's message, as a
 /// wake's notice and a plugin read it.
 pub(crate) fn last_ended_turn(session: &AgentSession) -> Option<EndedTurn> {
-    let end = session.ended_turn_result()?;
-    let (outcome, error) = match end.outcome {
-        jush_agent_session::TurnOutcome::Answered => (TurnOutcome::Finished, None),
-        jush_agent_session::TurnOutcome::Failed => (
-            TurnOutcome::Failed,
-            session.failed_turn().map(|failure| TurnError { message: failure.message, code: failure.code }),
-        ),
-        jush_agent_session::TurnOutcome::Stopped => (TurnOutcome::Stopped, None),
-    };
-    Some(EndedTurn { id: end.id, at: end.at, outcome, answer: end.answer, error })
+    session.ended_turn_result().map(ended_turn)
+}
+
+/// The end `end` of a turn as a plugin reads it.
+pub(crate) fn ended_turn(end: jush_agent_session::EndedTurn) -> EndedTurn {
+    EndedTurn {
+        id: end.id,
+        at: end.at,
+        outcome: match end.outcome {
+            jush_agent_session::TurnOutcome::Answered => TurnOutcome::Finished,
+            jush_agent_session::TurnOutcome::Failed => TurnOutcome::Failed,
+            jush_agent_session::TurnOutcome::Stopped => TurnOutcome::Stopped,
+        },
+        answer: end.answer,
+        error: end.error.map(|error| TurnError { message: error.message, code: error.code }),
+    }
 }
 
 /// The notice that wakes `wake`'s sender with `told`, from the root of the

@@ -72,7 +72,7 @@ const credentialRequests = useCredentialRequests()
 const notifications = useNotifications()
 /** The card that asks the user to turn notifications on, while the conversation shows it, as this browser can answer it. */
 const notificationsCard = computed((): NotificationsCardView | null =>
-  conversation.value?.metadata.shown.value?.notificationsCard
+  conversation.value && notifications.cards.includes(conversation.value.id)
     ? {
         permission: notifications.permission,
         homeScreenIcon: notifications.homeScreen ? APP_ICON : undefined,

@@ -1,9 +1,8 @@
 /**
  * A core a program opened: its product state, followed on the
  * synchronization lane; its conversations, providers and devices, through its
- * routes; its notifications, on the starter lane; the program's plugins, on
- * their lanes; and its routes and page connection for the program's own
- * server to forward a page's to.
+ * routes; the program's plugins, on their lanes; and its routes and page
+ * connection for the program's own server to forward a page's to.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
@@ -34,7 +33,6 @@ import {
   removedAccountSchema,
   schemaRefusal,
   searchResultsSchema,
-  starterRequestSchema,
   syncEventSchema,
   testResultSchema,
   userPreferencesSchema,
@@ -61,10 +59,8 @@ import {
   type ProviderDetails,
   type ProviderDto,
   type ProviderPatch,
-  type PushMessage,
   type QuotaSnapshot,
   type SearchResult,
-  type StarterAnswer,
   type SubscriptionLogin,
   type TestResult,
   type VendorCatalog,
@@ -88,15 +84,6 @@ import {
   type Subagents,
 } from './settings'
 import { StreamSocket } from './socket'
-
-/**
- * What a core notifies the program of: every notification but a credential
- * request, which only the server's credentials plugin sends.
- */
-export type CoreNotification = Exclude<PushMessage, { kind: 'credential_request' }>
-
-/** How a notification went, as the program answers the core: `id` aside. */
-export type Notified = StarterAnswer extends infer Answer ? (Answer extends { id: number } ? Omit<Answer, 'id'> : never) : never
 
 /** A file the program holds, as `core.upload` takes it. */
 export interface FileBytes {
@@ -147,8 +134,6 @@ export class Core {
   // Read by `follow`, which opening the core awaits before it hands the core over.
   private stateRead!: CoreState
   private readonly stateListeners = new Set<(state: CoreState) => void>()
-  private notify: ((message: CoreNotification) => Promise<Notified> | Notified) | null = null
-  private starter: Lane | null = null
   private sync: Lane | null = null
   private closed = false
 
@@ -188,32 +173,10 @@ export class Core {
     return this.stateRead
   }
 
-  /**
-   * Calls `listener` with the product state at each change of it, or with
-   * each notification the core sends, whose answer says how it went;
-   * answers what stops it. Notifications reach the program only while it
-   * listens for them.
-   */
-  on(event: 'state', listener: (state: CoreState) => void): () => void
-  on(event: 'notify', listener: (message: CoreNotification) => Promise<Notified> | Notified): () => void
-  on(event: 'state' | 'notify', listener: ((state: CoreState) => void) | ((message: CoreNotification) => Promise<Notified> | Notified)): () => void {
-    if (event === 'state') {
-      const each = listener as (state: CoreState) => void
-      this.stateListeners.add(each)
-      return () => this.stateListeners.delete(each)
-    }
-    const notify = listener as (message: CoreNotification) => Promise<Notified> | Notified
-    this.notify = notify
-    this.openStarter()
-    return () => {
-      // A listener that replaced this one goes on.
-      if (this.notify !== notify) {
-        return
-      }
-      this.notify = null
-      this.starter?.close()
-      this.starter = null
-    }
+  /** Calls `listener` with the product state at each change of it; answers what stops it. */
+  on(_event: 'state', listener: (state: CoreState) => void): () => void {
+    this.stateListeners.add(listener)
+    return () => this.stateListeners.delete(listener)
   }
 
   /**
@@ -345,35 +308,6 @@ export class Core {
         this.stateListeners.delete(listener)
         reject(new Error(`The channel of the device ${id} ended before the device came online`))
       })
-    })
-  }
-
-  private openStarter(): void {
-    if (this.closed || this.starter !== null) {
-      return
-    }
-    const lane = this.connection.openLane({ kind: 'starter', version: this.pluginVersion }, 'starter lane')
-    this.starter = lane
-    lane.addEventListener('message', (message) => {
-      const parsed = starterRequestSchema.safeParse(JSON.parse(message.data as string))
-      if (!parsed.success) {
-        process.emitWarning(schemaRefusal(parsed.error))
-        return
-      }
-      const { id, message: sent } = parsed.data
-      const notification = sent as CoreNotification
-      const notify = this.notify
-      void Promise.resolve(notify === null ? ({ type: 'nowhere' } as Notified) : notify(notification))
-        .catch((): Notified => ({ type: 'nowhere' }))
-        .then((notified) => lane.send(JSON.stringify({ ...notified, id } satisfies StarterAnswer)))
-    })
-    lane.addEventListener('close', () => {
-      if (this.starter === lane) {
-        this.starter = null
-        if (!this.closed && this.notify !== null && lane.refusal === null) {
-          this.openStarter()
-        }
-      }
     })
   }
 

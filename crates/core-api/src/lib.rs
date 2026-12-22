@@ -66,7 +66,6 @@ mod preferences;
 mod side_questions;
 mod sidebar;
 mod sources;
-pub mod starter_lane;
 pub mod state;
 mod streams;
 mod subagents;

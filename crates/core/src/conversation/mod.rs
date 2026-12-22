@@ -25,12 +25,12 @@ pub mod earlier_history;
 mod ended_output;
 mod attachment_facts;
 mod failure_facts;
+pub(crate) mod asked_ends;
 mod history;
 pub(crate) mod idle_compaction;
 mod fork;
 mod instructions;
 mod live_reads;
-pub(crate) mod notifications;
 pub(crate) mod project_files;
 pub(crate) mod organize;
 mod persistent_mode;
@@ -204,13 +204,13 @@ pub(crate) fn conversation_parts(
                 let conversation = conversation_of(root);
                 if let Some(core) = core.upgrade() {
                     core.follow_failed_turn(&conversation);
-                    core.follow_turn_end(&conversation);
+                    let asked_turn = core.follow_turn_end(&conversation);
                     core.follow_suggested_replies(&conversation);
                     let tree = core.agent().tree(root);
                     // A conversation no longer loaded runs no more.
                     let running = tree.as_ref().is_some_and(|tree| tree.is_running());
                     let last_turn = tree.as_ref().and_then(|tree| last_ended_turn(&tree.root().session()));
-                    core.plugins().conversation_running(&conversation, running, last_turn);
+                    core.plugins().conversation_running(&conversation, running, last_turn, asked_turn);
                     // A conversation no longer loaded keeps no project files.
                     if tree.is_none() {
                         core.project_files().release(&conversation);

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { z } from 'zod'
 import { errorFields, reportError } from '@jush-agent/web-ui/infra/errors'
 import { logStorageFailed, pageLog } from '@jush-agent/web-ui/infra/log'
@@ -15,6 +15,8 @@ import {
   type PushSubscriptionBody,
 } from '@jush-agent/protocol'
 import { OPEN_CONVERSATION, WORDS_CACHE, WORDS_KEY, type NotificationWords } from '../offline/notifications'
+import { PLUGIN, notificationsStateSchema, type DismissCard } from '@jush-agent/plugin-notifications'
+import { callPlugin } from '../plugins/host'
 import { useProduct } from './product'
 
 /**
@@ -249,6 +251,16 @@ export async function unsubscribeOnSignOut(): Promise<void> {
   }
 }
 
+/**
+ * The conversations that show the card that asks the user to turn
+ * notifications on, as the notifications plugin's user state holds them;
+ * none before it is read.
+ */
+function cardsOf(state: unknown): readonly string[] {
+  const read = notificationsStateSchema.safeParse(state)
+  return read.success ? read.data.cards : []
+}
+
 export const useNotifications = defineStore('notifications', () => {
   const product = useProduct()
   const settings = ref(readSettings())
@@ -298,11 +310,28 @@ export const useNotifications = defineStore('notifications', () => {
     }
   }
 
-  /** Dismisses the card in `conversation`, which never shows it again. */
+  /** The conversations that show the card that asks the user to turn notifications on. */
+  const cards = computed(() => cardsOf(product.snapshot?.pluginStates?.[PLUGIN]))
+
+  /**
+   * Dismisses the card in `conversation`, which never shows it again: it
+   * leaves at once, and returns if the backend refuses.
+   */
   async function dismissCard(conversation: string): Promise<void> {
+    const change = product.change(`plugin:${PLUGIN}`, (state) => ({
+      ...state,
+      pluginStates: {
+        ...state.pluginStates,
+        [PLUGIN]: { cards: cardsOf(state.pluginStates?.[PLUGIN]).filter((each) => each !== conversation) },
+      },
+    }))
+    change.send()
+    const params: DismissCard = {}
     try {
-      await apiRequest(`/conversations/${encodeURIComponent(conversation)}/notifications-card/dismiss`, { method: 'POST' })
+      await callPlugin(PLUGIN, 'dismiss', params, { conversation, device: null })
+      change.land()
     } catch (error) {
+      change.drop()
       reportError(t('failures.dismissNotificationsCard'), error, { site: 'failures.dismissNotificationsCard' })
     }
   }
@@ -480,5 +509,5 @@ export const useNotifications = defineStore('notifications', () => {
     subscribed = null
   }
 
-  return { settings, permission, homeScreen, requestPermission, turningOn, turnOnForAgent, dismissCard, start, stop }
+  return { settings, permission, homeScreen, requestPermission, turningOn, turnOnForAgent, cards, dismissCard, start, stop }
 })

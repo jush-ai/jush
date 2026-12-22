@@ -72,6 +72,7 @@
 //!   |-- plugin-credentials (the user's credentials, the server's plugin)
 //!   |-- plugin-schedules (what wakes an agent on its own, the server's
 //!   |                     plugin)
+//!   |-- plugin-notifications (what notifies the user, the server's plugin)
 //!   `-- backend-http (the HTTP edge)
 //!         `-- backend-user-shard (the user's core, conversations)
 //!               |-- core-device-access --> backend-cloud, backend-runners

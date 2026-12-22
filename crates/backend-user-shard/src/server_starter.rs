@@ -27,7 +27,8 @@ use crate::page_notifications::PageNotifications;
 use crate::services::Services;
 use jush_core::Core;
 use crate::lent_media::LentJobs;
-use jush_core::starter::{Notified, Reach, Starter};
+use jush_core::starter::Starter;
+use jush_plugin_notifications::{Notified, Reach};
 
 /// What the server gives its pool: each user's store, opened at the user's
 /// first call, and the server's starter and side for each user's core.
@@ -95,6 +96,90 @@ impl ServerStarter {
                 .below_public_url(&format!("hooks/{schedule}"))
                 .map_or(serde_json::Value::Null, |url| serde_json::Value::String(url.to_string()))),
         }
+    }
+
+    /// What the server makes of a message of its notifications plugin.
+    async fn notifications_message(&self, message: serde_json::Value) -> Result<serde_json::Value, String> {
+        use jush_plugin_notifications::ToServer;
+        let message: ToServer = serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
+        let answer = match message {
+            ToServer::Notify { message, woken_by } => {
+                let notified = self.notify(message).await.map_err(|error| error.to_string())?;
+                if let Some(woken_by) = woken_by {
+                    self.tell_notified(woken_by).await;
+                }
+                serde_json::to_value(notified)
+            }
+            ToServer::Reach {} => serde_json::to_value(self.reach().await.map_err(|error| error.to_string())?),
+        };
+        Ok(answer.expect("an answer encodes as JSON"))
+    }
+
+    /// The credentials plugin's request, which reaches the user as a
+    /// notification; one of a conversation gone meanwhile reaches nobody.
+    async fn credentials_message(&self, message: serde_json::Value) -> Result<serde_json::Value, String> {
+        let asked: jush_plugin_credentials::Asked =
+            serde_json::from_value(message).map_err(|error| format!("the message is no credential request: {error}"))?;
+        let core = self.core.upgrade().ok_or("the core is closing")?;
+        let record = core.store().conversation(asked.conversation.clone()).await.map_err(|error| error.to_string())?;
+        if let Some(record) = record {
+            let message = PushMessage::CredentialRequest {
+                conversation_id: asked.conversation,
+                title: record.title,
+                request: asked.request,
+                name: asked.name,
+            };
+            self.notify(message).await.map_err(|error| error.to_string())?;
+        }
+        Ok(serde_json::Value::Null)
+    }
+
+    /// Sends `message` to the user's browsers, after the notifications before
+    /// it.
+    async fn notify(&self, message: PushMessage) -> Result<Notified, StorageError> {
+        let Some(core) = self.core.upgrade() else {
+            return Ok(Notified::Nowhere {});
+        };
+        let side = ServerSide::of(&core);
+        let in_use = side.pages.in_use();
+        let recipients = side.recipients(&self.user, &message, &in_use).await?;
+        let notified = match (recipients.now.len(), recipients.shown) {
+            (0, 0) => Notified::Nowhere {},
+            (0, _) => Notified::Shown {},
+            (to, _) => Notified::Sending { to },
+        };
+        ServerSide::deliver(&core, message, recipients);
+        Ok(notified)
+    }
+
+    /// Tells the schedules plugin that an agent notified the user while it
+    /// worked for its message `woken_by`, whose run ends as notified
+    /// (`jush_plugin_schedules::FromServer::Notified`); another plugin's
+    /// message needs nothing told.
+    async fn tell_notified(&self, woken_by: SentBy) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        if woken_by.plugin != jush_plugin_schedules::PLUGIN {
+            return;
+        }
+        let told = jush_plugin_schedules::FromServer::Notified { facts: woken_by.facts };
+        let told = serde_json::to_value(told).expect("a message encodes as JSON");
+        if let Err(error) = core.plugins().starter_message(jush_plugin_schedules::PLUGIN, told).await {
+            tracing::warn!(event = "schedule_run.notified_not_told", user = %self.user, %error, "a run whose agent notified the user was not marked");
+        }
+    }
+
+    /// How a notification reaches the user now.
+    async fn reach(&self) -> Result<Reach, StorageError> {
+        let subscriptions = self.services.push.subscriptions(self.user.clone()).await?;
+        Ok(Reach {
+            browsers: subscriptions.len(),
+            agent_notifies: subscriptions
+                .iter()
+                .filter(|subscription| subscription.events.agent_notifies)
+                .count(),
+        })
     }
 }
 
@@ -185,67 +270,18 @@ impl Starter for ServerStarter {
         })
     }
 
-    /// Sends `message`; an agent's that worked for a message of the
-    /// server's schedules plugin ends that run as notified
-    /// (`jush_plugin_schedules::FromServer::Notified`).
-    fn notify(&self, message: PushMessage, woken_by: Option<SentBy>) -> LocalBoxFuture<'_, Result<Notified, StorageError>> {
-        Box::pin(async move {
-            let Some(core) = self.core.upgrade() else {
-                return Ok(Notified::Nowhere);
-            };
-            let side = ServerSide::of(&core);
-            let in_use = side.pages.in_use();
-            let recipients = side.recipients(&self.user, &message, &in_use).await?;
-            let notified = match (recipients.now.len(), recipients.shown) {
-                (0, 0) => Notified::Nowhere,
-                (0, _) => Notified::Shown,
-                (n, _) => Notified::Sending(n),
-            };
-            ServerSide::deliver(&core, message, recipients);
-            if let Some(woken_by) = woken_by
-                && woken_by.plugin == jush_plugin_schedules::PLUGIN
-            {
-                let told = jush_plugin_schedules::FromServer::Notified { facts: woken_by.facts };
-                let told = serde_json::to_value(told).expect("a message encodes as JSON");
-                if let Err(error) = core.plugins().starter_message(jush_plugin_schedules::PLUGIN, told).await {
-                    tracing::warn!(event = "schedule_run.notified_not_told", user = %self.user, %error, "a run whose agent notified the user was not marked");
-                }
-            }
-            Ok(notified)
-        })
-    }
-
-    /// The server answers its own plugins alone: the credentials plugin's
-    /// requests reach the user as notifications, and the schedules plugin
-    /// names the owners of its URLs and asks their addresses.
+    /// The server answers its own plugins alone: the notifications plugin's
+    /// messages and the credentials plugin's requests reach the user's
+    /// browsers, and the schedules plugin names the owners of its URLs and
+    /// asks their addresses.
     fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
-            if plugin == jush_plugin_schedules::PLUGIN {
-                return self.schedules_message(message).await;
+            match plugin {
+                jush_plugin_notifications::PLUGIN => self.notifications_message(message).await,
+                jush_plugin_credentials::PLUGIN => self.credentials_message(message).await,
+                jush_plugin_schedules::PLUGIN => self.schedules_message(message).await,
+                plugin => Err(format!("the server takes no message from the plugin \"{plugin}\"")),
             }
-            if plugin != jush_plugin_credentials::PLUGIN {
-                return Err(format!("the server takes no message from the plugin \"{plugin}\""));
-            }
-            let asked: jush_plugin_credentials::Asked =
-                serde_json::from_value(message).map_err(|error| format!("the message is no credential request: {error}"))?;
-            let core = self.core.upgrade().ok_or("the core is closing")?;
-            // A conversation gone meanwhile is told of nowhere.
-            let Some(record) = core
-                .store()
-                .conversation(asked.conversation.clone())
-                .await
-                .map_err(|error| error.to_string())?
-            else {
-                return Ok(serde_json::Value::Null);
-            };
-            let message = PushMessage::CredentialRequest {
-                conversation_id: asked.conversation,
-                title: record.title,
-                request: asked.request,
-                name: asked.name,
-            };
-            self.notify(message, None).await.map_err(|error| error.to_string())?;
-            Ok(serde_json::Value::Null)
         })
     }
 
@@ -267,23 +303,6 @@ impl Starter for ServerStarter {
         // The server keeps no work of its own on a core that outlives the
         // core's close.
         Box::pin(std::future::ready(()))
-    }
-
-    fn reach(&self) -> LocalBoxFuture<'_, Result<Reach, StorageError>> {
-        Box::pin(async move {
-            let subscriptions = self.services.push.subscriptions(self.user.clone()).await?;
-            Ok(Reach {
-                browsers: subscriptions.len(),
-                agent_notifies: subscriptions
-                    .iter()
-                    .filter(|subscription| subscription.events.agent_notifies)
-                    .count(),
-            })
-        })
-    }
-
-    fn agent_reaches(&self) -> LocalBoxFuture<'_, Result<bool, StorageError>> {
-        Box::pin(self.services.control.agent_reaches(self.user.clone()))
     }
 }
 

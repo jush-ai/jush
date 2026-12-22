@@ -345,10 +345,6 @@ pub struct ConversationMetadata {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<SuggestedReplies>")]
     pub suggested_replies: Option<SuggestedReplies>,
-    /// Whether the conversation shows the card that asks the user to turn
-    /// notifications on, as its agent found that no browser of the user
-    /// takes them.
-    pub notifications_card: bool,
     /// What the conversation's rows of no agent cost, such as its titles';
     /// each agent's own is its entry's, and the conversation's is their sum.
     #[garde(dive)]

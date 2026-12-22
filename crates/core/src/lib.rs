@@ -17,8 +17,8 @@
 //!      |  Core::start(user, store, services, starter, extensions)
 //!      |  calls on the core's thread       owned data in and out
 //!      v
-//! Core ---- Starter ------> what only its starter does: notifications,
-//!   |                       pairing, shares, the Cloud's machine
+//! Core ---- Starter ------> what only its starter does: pairing, shares,
+//!   |                       the Cloud's machine, what its plugins ask
 //!   |  CoreServices         shared by every core of the process: the
 //!   |                       vault, model catalogs, rotation, plugins
 //!   v
@@ -114,7 +114,6 @@ pub mod lifecycle;
 pub mod media;
 pub(crate) mod media_jobs;
 pub mod media_listings;
-pub(crate) mod notify_commands;
 mod plugin_conversations;
 mod plugins;
 mod policy;
@@ -155,7 +154,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::conversation::subscription_cli::{SubscriptionCli, SubscriptionsMachine};
 use crate::conversation::project_files::ProjectFiles;
-use crate::conversation::notifications::Notifications;
+use crate::conversation::asked_ends::AskedEnds;
 use crate::conversation::restart_resume::RestartResumes;
 use crate::conversation::retry_resume::RetryResumes;
 use crate::conversation::idle_compaction::IdleCompactions;
@@ -257,9 +256,9 @@ pub struct Core {
     /// The conversations whose turn a restart interrupted that it resumes.
     restart_resumes: RestartResumes,
     idle_compactions: IdleCompactions,
-    /// The turns its conversations' trees work on, and the agents' own
-    /// notifications, for the user's push notifications.
-    pub(crate) notifications: Notifications,
+    /// The turns its conversations' trees work on, whose ends mark them
+    /// unread.
+    pub(crate) asked_ends: AskedEnds,
     /// The messages ACP clients sent, whose turns' ends they show.
     pub(crate) shown_turns: crate::acp::ShownTurns,
     /// The videos' jobs borrowers of the user's lent entries asked for.
@@ -424,7 +423,7 @@ impl Core {
             retry_resumes: RetryResumes::default(),
             restart_resumes: RestartResumes::default(),
             idle_compactions: IdleCompactions::default(),
-            notifications: Notifications::default(),
+            asked_ends: AskedEnds::default(),
             shown_turns: crate::acp::ShownTurns::default(),
             extensions,
             media_jobs: media_jobs::MediaJobs::default(),

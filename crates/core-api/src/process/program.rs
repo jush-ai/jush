@@ -5,7 +5,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use jush_core::Core;
-use jush_core::starter::{Notified, Reach, Starter};
+use jush_core::starter::Starter;
 use jush_core_device_access::cloud::CloudDevice;
 use jush_core_devices::claims::{ClaimOptions, PendingClaims};
 use jush_core_store::StorageError;
@@ -13,12 +13,10 @@ use jush_core_store::devices::DeviceRecord;
 use jush_core_sync::Part;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
-use jush_shared_types::SentBy;
 use jush_web_api_protocol::connection::LaneTarget;
 use jush_web_api_protocol::conversations::ConversationShares;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
-use jush_web_api_protocol::push::PushMessage;
 use jush_web_api_protocol::state::SyncEvent;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 use url::Url;
@@ -28,7 +26,6 @@ use super::cores::{OpenCores, Serving, not_open};
 use crate::caller::{Caller, CallerPage, Gone};
 use crate::error::ApiError;
 use crate::page::PageScope;
-use crate::starter_lane::StarterLane;
 use crate::plugin_lanes::PluginLanes;
 use crate::state::StateError;
 
@@ -102,10 +99,6 @@ impl Caller for ProgramCaller {
         Box::new(ProgramPage)
     }
 
-    fn starter_lane(&self) -> Option<Arc<StarterLane>> {
-        Some(self.core.starter_lane.clone())
-    }
-
     fn plugin_lanes(&self) -> Option<Arc<PluginLanes>> {
         Some(self.core.plugin_lanes.clone())
     }
@@ -169,10 +162,6 @@ impl Caller for PageCaller {
         self.program.page(core)
     }
 
-    fn starter_lane(&self) -> Option<Arc<StarterLane>> {
-        None
-    }
-
     fn plugin_lanes(&self) -> Option<Arc<PluginLanes>> {
         None
     }
@@ -183,7 +172,7 @@ impl Caller for PageCaller {
 }
 
 /// The program's page: it follows the core's parts alone, and what it shows
-/// decides nothing, since the core's notifications go on its starter lane.
+/// decides nothing.
 struct ProgramPage;
 
 impl CallerPage for ProgramPage {
@@ -204,14 +193,12 @@ impl CallerPage for ProgramPage {
     fn used(&self) {}
 }
 
-/// What the programs give one of their cores: its notifications go on the
-/// core's newest starter lane, and an agent pairs the runner waiting under
-/// a code, in a process runners dial; a program's core runs no Cloud and
-/// keeps no record of its own of what the core holds.
+/// What the programs give one of their cores: an agent pairs the runner
+/// waiting under a code, in a process runners dial; a program's core runs no
+/// Cloud and keeps no record of its own of what the core holds.
 pub(crate) struct ProgramStarter {
     pub(crate) user: UserId,
     pub(crate) core: Weak<Core>,
-    pub(crate) starter_lane: Arc<StarterLane>,
     /// Where the programs serve the calls from outside.
     pub(super) addresses: Arc<Addresses>,
     /// None for a process over stdio, which no runner dials.
@@ -261,32 +248,9 @@ impl Starter for ProgramStarter {
         Box::pin(async { Ok(()) })
     }
 
-    /// A program's process sends its plugins no message (`Request::Starter`),
-    /// so `woken_by` goes nowhere: a program's own plugin reads it on the
-    /// command it serves.
-    fn notify(&self, message: PushMessage, _: Option<SentBy>) -> LocalBoxFuture<'_, Result<Notified, StorageError>> {
-        Box::pin(async move { Ok(self.starter_lane.notify(message).await) })
-    }
-
     /// A program's plugins speak to the program over their own lanes.
     fn plugin_message<'a>(&'a self, plugin: &'a str, _: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move { Err(format!("the program takes no message from the plugin \"{plugin}\" here")) })
-    }
-
-    /// The programs are one receiver while a starter lane is open.
-    fn reach(&self) -> LocalBoxFuture<'_, Result<Reach, StorageError>> {
-        let open = usize::from(self.starter_lane.is_open());
-        Box::pin(async move {
-            Ok(Reach {
-                browsers: open,
-                agent_notifies: open,
-            })
-        })
-    }
-
-    fn agent_reaches(&self) -> LocalBoxFuture<'_, Result<bool, StorageError>> {
-        let open = self.starter_lane.is_open();
-        Box::pin(async move { Ok(open) })
     }
 
     fn conversation_shares<'a>(&'a self, _: &'a ConversationId) -> LocalBoxFuture<'a, Result<ConversationShares, StorageError>> {
@@ -294,7 +258,6 @@ impl Starter for ProgramStarter {
     }
 
     fn closing(&self) -> LocalBoxFuture<'_, ()> {
-        self.starter_lane.end();
         Box::pin(async {})
     }
 }

@@ -2,9 +2,9 @@
 //! a program for each core it opens.
 //!
 //! The core decides; the starter delivers what only it can: a Cloud it wakes,
-//! the pairing of a runner, the browsers a notification goes to, and the
-//! records of its own that name what the core holds, such as which core a
-//! runner's token reaches.
+//! the pairing of a runner, what its own plugins ask of it, and the records of
+//! its own that name what the core holds, such as which core a runner's token
+//! reaches.
 
 use std::rc::Rc;
 
@@ -14,33 +14,11 @@ use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
-use jush_shared_types::SentBy;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
-use jush_web_api_protocol::push::PushMessage;
 use jush_web_api_protocol::conversations::ConversationShares;
 use futures_util::future::LocalBoxFuture;
 use url::Url;
-
-/// What a notification did as it was sent: counted then, delivered after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Notified {
-    /// It goes to this many of the user's browsers.
-    Sending(usize),
-    /// Every browser that would show it shows its conversation already.
-    Shown,
-    /// No browser of the user takes it.
-    Nowhere,
-}
-
-/// How a notification reaches the user now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Reach {
-    /// The user's browsers with notifications on.
-    pub browsers: usize,
-    /// Those of them that take the agent's notifications.
-    pub agent_notifies: usize,
-}
 
 /// What the core asks of whoever runs it.
 pub trait Starter {
@@ -78,21 +56,10 @@ pub trait Starter {
     /// The provider entry `entry` was deleted.
     fn provider_deleted<'a>(&'a self, entry: &'a ProviderEntry) -> LocalBoxFuture<'a, Result<(), StorageError>>;
 
-    /// Sends `message` to the user, after the notifications before it. An
-    /// agent's message names the plugin's message its turn works for in
-    /// `woken_by`, which the starter tells that plugin.
-    fn notify(&self, message: PushMessage, woken_by: Option<SentBy>) -> LocalBoxFuture<'_, Result<Notified, StorageError>>;
-
     /// What the starter makes of the message `message` of its plugin
     /// `plugin` (`PortMessage::Starter`); a refusal says why in words the
     /// plugin reads, as for a plugin it has none of.
     fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>>;
-
-    /// How a notification reaches the user now.
-    fn reach(&self) -> LocalBoxFuture<'_, Result<Reach, StorageError>>;
-
-    /// Whether the agent's notifications reach the user now.
-    fn agent_reaches(&self) -> LocalBoxFuture<'_, Result<bool, StorageError>>;
 
     /// The conversation `id`'s shares, its own and its answers', which its
     /// page shows; none for a starter that shares nothing.

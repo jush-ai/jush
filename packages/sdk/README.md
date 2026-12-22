@@ -717,6 +717,24 @@ A command that waits for the user says so with
 conversation's summary counts it in `waitsForUser` until the command ends
 or sends the title `null`.
 
+A core notifies no one: your program tells your users what they should hear.
+What an agent has to say is a command of your own, such as `jush chat send`
+above. The end of a turn reaches `onConversationRunning`: once a
+conversation stopped running, `askedTurn` is the turn the user asked for
+that ended meanwhile, with its `outcome`, its `answer` and its `error`. It
+is absent when a plugin's message or another conversation started the turn,
+and when the user stopped the last one. When your program stops during a
+call, the call comes again with `port.resent` true; `port.request` is its
+number, as for a command:
+
+```ts
+async onConversationRunning({ conversation, askedTurn }) {
+  if (askedTurn?.outcome === 'failed') {
+    await postToChat(conversation, 'The answer failed. Try again.')
+  }
+},
+```
+
 A command your program runs outlives your program's restart. If your
 program stops while `run` is under way, the command waits, and once your
 program serves the plugin again, `run` is called again for the same call,
@@ -750,44 +768,23 @@ A conversation's agents run the commands of the version it names of the
 plugin, with their `--help`, the index of its system prompt and its
 context; a plugin it names none of runs on its current version. Everything
 else of a plugin is its current version's: what it keeps of a conversation
-as it is forked or deleted, a project's search, and its sign-ins. A core's
-notifications go to a connection of the current versions while one is
-open. A change of `pluginVersions` gives its agents their commands at
-once; a command already running goes on where it is. The core refuses
-versions whose commands take a name another plugin's take, and a version
-of a plugin of its own. A version no connection declares leaves the
-conversation without that plugin's commands, and while no connection of a
-version is open, its commands wait 10 seconds and fail, as above. A
-plugin's store, secrets and sign-ins, and the user's switches of it, are
-the plugin's, whichever version reads them. A process of a release before
-versions refuses a connection with `pluginVersion`.
+as it is forked or deleted, a project's search, and its sign-ins. A change
+of `pluginVersions` gives its agents their commands at once; a command
+already running goes on where it is. The core refuses versions whose
+commands take a name another plugin's take, and a version of a plugin of
+its own. A version no connection declares leaves the conversation without
+that plugin's commands, and while no connection of a version is open, its
+commands wait 10 seconds and fail, as above. A plugin's store, secrets and
+sign-ins, and the user's switches of it, are the plugin's, whichever
+version reads them. A process of a release before versions refuses a
+connection with `pluginVersion`.
 
-## Product state and notifications
+## Product state
 
 `core.state` is the core's product state: its workspaces, projects, provider
 entries and their models, devices, conversations and sign-ins, as the app
 shows them. `core.on('state', listener)` calls the listener at each change,
 and answers a function that stops it.
-
-`core.on('notify', listener)` receives what the app would notify the user
-of: a turn that finished or failed, or a notification the agent sent with
-`jush notify send`. A program has one such listener for each core, and a
-new one replaces it; when several services listen to one core, the one that
-listened last receives them. Answer how you delivered it; the agent's
-`jush notify send` reports it:
-
-```ts
-core.on('notify', async (message) => {
-  if (message.kind === 'agent') {
-    await postToChat(message.conversationId, `${message.title}\n${message.body}`)
-    return { type: 'sending', to: 1 }
-  }
-  return { type: 'nowhere' }
-})
-```
-
-`{ type: 'shown' }` says every place that would show it shows its
-conversation already.
 
 ## Usage
 

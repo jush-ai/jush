@@ -52,7 +52,6 @@ use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use crate::Core;
-use crate::notify_commands::notify_group;
 
 /// The product's instructions, the identity that opens every node's system
 /// prompt unless its conversation names a system prompt of its own.
@@ -146,7 +145,7 @@ pub(crate) fn toolset_revision(plugins: String, commands: Option<&CommandList>) 
 
 /// What a conversation's tree opens with: the commands of the plugins the
 /// user has on, with the product's `jush device`, `jush attachment`, `jush
-/// conversation`, `jush providers` and `jush notify` groups.
+/// conversation` and `jush providers` groups.
 pub(crate) struct CoreToolsets {
     /// Weak: the core owns the agent server that holds the source.
     pub(crate) core: Weak<Core>,
@@ -186,7 +185,6 @@ impl ToolsetSource for CoreToolsets {
                     board_group(self.core.clone()),
                     pin_group(self.core.clone()),
                     providers_group(self.core.clone()),
-                    notify_group(self.core.clone()),
                 ], named.as_ref(), &versions)
                 .await
                 .map_err(|error| error.to_string())?;

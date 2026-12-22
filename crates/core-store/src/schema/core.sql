@@ -304,10 +304,6 @@ CREATE TABLE conversations (
   -- Whether its workflow is the worktree's file rather than the project's.
   workflow_worktree INTEGER NOT NULL DEFAULT 0
     CHECK (workflow_worktree IN (0, 1) AND (workflow_worktree = 0 OR workflow_kind = 'workflow')),
-  -- The card that asks the user to turn notifications on, once its agent
-  -- found that no browser takes them: shown, dismissed for good, or null
-  -- (`crates/core-store/src/notifications_card.rs`).
-  notifications_card TEXT CHECK (notifications_card IN ('shown', 'dismissed')),
   -- The workspace it is in: its project's, when it is in one.
   workspace_id TEXT NOT NULL REFERENCES workspaces (id),
   -- The latest end of a turn the user asked for: the output revision at the

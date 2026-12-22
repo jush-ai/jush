@@ -48,11 +48,9 @@ export {
   Providers,
   type AcceptedSocket,
   type ConversationOptions,
-  type CoreNotification,
   type ExecOptions,
   type ExecResult,
   type FileBytes,
-  type Notified,
   type ProviderAccounts,
   type SignIn,
 } from './core'

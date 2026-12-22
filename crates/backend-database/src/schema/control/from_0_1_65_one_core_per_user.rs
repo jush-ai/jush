@@ -16,6 +16,9 @@
 //! run reads, the calls of its URL that wait for a run, their bodies kept as
 //! blobs, and its URL's secret, sealed again for the plugin's secret.
 //!
+//! Each conversation's card that asks the user to turn notifications on
+//! becomes a value of the server's notifications plugin.
+//!
 //! A core's database is written under another name and takes its own name when
 //! it is whole. The control database commits last, so a start that stops
 //! anywhere runs the step again: it writes each core's database anew and moves
@@ -229,6 +232,7 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
     }
     copy_credentials(transaction, &written, user, steps)?;
     copy_schedules(transaction, &written, user, steps)?;
+    copy_notifications_cards(transaction, &written, user)?;
     // A usage row a media job keeps for its end named its user.
     written.execute_batch("UPDATE media_jobs SET usage = json_remove(usage, '$.user');")?;
     written.pragma_update(None, "user_version", version)?;
@@ -508,6 +512,28 @@ fn copy_calls(
 fn time(millisecond: i64) -> rusqlite::Result<serde_json::Value> {
     let time = Timestamp::from_millisecond(millisecond).map_err(corrupt)?;
     serde_json::to_value(time).map_err(corrupt)
+}
+
+/// The notifications plugin's id
+/// (`crates/plugin-notifications/plugin/src/lib.rs`).
+const NOTIFICATIONS_PLUGIN: &str = "notifications";
+
+/// Writes the state of each of the user's conversations' cards, `shown` or
+/// `dismissed`, as the notifications plugin keeps it
+/// (`crates/plugin-notifications/plugin/src/cards.rs`): the value
+/// `card.<conversation>`.
+fn copy_notifications_cards(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let mut rows = from.prepare("SELECT id, notifications_card FROM conversations WHERE user_id = ?1 AND notifications_card IS NOT NULL")?;
+    let mut rows = rows.query([user])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get("id")?;
+        let card: String = row.get("notifications_card")?;
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
+            params![NOTIFICATIONS_PLUGIN, format!("card.{id}"), serde_json::Value::String(card).to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Copies `table`'s rows that `condition` picks for `user`, in the columns the

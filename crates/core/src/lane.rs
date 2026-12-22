@@ -46,7 +46,6 @@ pub enum LaneKind {
     Signaling,
     UserStream,
     Debug,
-    Starter,
     Plugin,
 }
 
@@ -59,7 +58,6 @@ impl LaneKind {
             Self::Signaling => "signaling",
             Self::UserStream => "user_stream",
             Self::Debug => "debug",
-            Self::Starter => "starter",
             Self::Plugin => "plugin",
         }
     }

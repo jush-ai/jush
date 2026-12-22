@@ -1091,16 +1091,17 @@ impl AgentSession {
     pub fn ended_turn_result(&self) -> Option<EndedTurn> {
         self.shared.read(|core| {
             let (end, answer) = jush_agent_transcript::ended_turn_answer(core.transcript.blocks())?;
-            let outcome = match end {
-                Block::Response(_) => TurnOutcome::Answered,
-                Block::Error(_) => TurnOutcome::Failed,
-                _ => TurnOutcome::Stopped,
+            let (outcome, error) = match end {
+                Block::Response(_) => (TurnOutcome::Answered, None),
+                Block::Error(error) => (TurnOutcome::Failed, Some(error.clone())),
+                _ => (TurnOutcome::Stopped, None),
             };
             Some(EndedTurn {
                 id: end.id().clone(),
                 at: end.created_at(),
                 outcome,
                 answer: answer.map(|text| text.text.clone()),
+                error,
             })
         })
     }
@@ -1137,8 +1138,9 @@ impl AgentSession {
                 end: EndedTurn {
                     id: end.id,
                     at: end.at,
-                    outcome: if end.failed { TurnOutcome::Failed } else { TurnOutcome::Answered },
+                    outcome: if end.error.is_some() { TurnOutcome::Failed } else { TurnOutcome::Answered },
                     answer: end.answer,
+                    error: end.error,
                 },
             })
             .collect()
@@ -1810,6 +1812,8 @@ pub struct EndedTurn {
     pub outcome: TurnOutcome,
     /// The Markdown of its last text that is not blank.
     pub answer: Option<String>,
+    /// What a failed turn failed with; none for any other.
+    pub error: Option<ErrorBlock>,
 }
 
 /// The end of a turn the user asked for, as

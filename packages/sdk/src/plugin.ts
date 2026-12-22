@@ -100,7 +100,8 @@ export interface PluginDefinition {
   onConversationArchived?(request: Extract<PluginRequest, { type: 'conversation_archived' }>, port: PluginPort): Promise<void>
   /**
    * A conversation started or stopped running, with the main agent's latest
-   * ended turn.
+   * ended turn; `askedTurn` is the turn the user asked for that ended before
+   * it stopped.
    */
   onConversationRunning?(request: Extract<PluginRequest, { type: 'conversation_running' }>, port: PluginPort): Promise<void>
   /**

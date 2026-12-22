@@ -980,8 +980,16 @@ impl UserPlugins {
     /// close together never reach a plugin in the wrong order: the telling
     /// that comes last finds nothing left to tell. A stop is told again when
     /// a turn ended since the last stop told, so the end of a turn whose
-    /// start and stop came too close to tell apart still reaches it.
-    pub fn conversation_running(&self, conversation: &ConversationId, running: bool, last_turn: Option<EndedTurn>) {
+    /// start and stop came too close to tell apart still reaches it, and so
+    /// is every change that brings an `asked_turn`, whatever is told of the
+    /// conversation by then.
+    pub fn conversation_running(
+        &self,
+        conversation: &ConversationId,
+        running: bool,
+        last_turn: Option<EndedTurn>,
+        asked_turn: Option<EndedTurn>,
+    ) {
         let changed = if running {
             self.0.running.borrow_mut().insert(conversation.clone())
         } else {
@@ -991,7 +999,7 @@ impl UserPlugins {
             let id = turn.id.clone();
             self.0.last_turns.borrow_mut().insert(conversation.clone(), turn).map(|before| before.id) != Some(id)
         });
-        if !changed && !ended {
+        if !changed && !ended && asked_turn.is_none() {
             return;
         }
         let this = Self(self.0.clone());
@@ -1016,7 +1024,7 @@ impl UserPlugins {
                 && last_turn
                     .as_ref()
                     .is_some_and(|turn| this.0.told_ends.borrow().get(&conversation) != Some(&turn.id));
-            if !told && !ended_untold {
+            if !told && !ended_untold && asked_turn.is_none() {
                 return;
             }
             if !running && let Some(turn) = &last_turn {
@@ -1028,6 +1036,7 @@ impl UserPlugins {
                     conversation: conversation.clone(),
                     running,
                     last_turn: last_turn.clone(),
+                    asked_turn: asked_turn.clone(),
                 };
                 this.0.spawn_request(plugin, request, conversation.clone());
             }

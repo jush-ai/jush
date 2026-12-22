@@ -1,4 +1,4 @@
-//! The product's `jush notify` group.
+//! The `jush notify` group.
 //!
 //! - `send` sends the user a notification from the conversation.
 //! - `status` says whether one would reach the user.
@@ -8,20 +8,18 @@
 //! conversation shows the user a card that turns them on, unless the user
 //! dismissed it there.
 
-
-use std::rc::{Rc, Weak};
-
-use jush_core_device_access::device_commands::conversation_of;
-use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
+use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
+use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled};
 use jush_shared_types::output::{Fields, warning};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::push::PushMessage;
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::Core;
-use crate::starter::Notified;
-use crate::conversation::organize::{failed, refused, verb};
+use crate::cards::Cards;
+use crate::{Notified, notify, reach};
 
 /// The longest title, and the longest body, in characters.
 ///
@@ -34,7 +32,7 @@ const SUMMARY: &str = "Notifications to the user: send one from this conversatio
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "A notification to the user's browsers and phone.";
 
-const SEND_SUMMARY: &str = "Send the user a notification: its title and body show in the system's notifications, and a click opens this conversation. At most 3 a minute and 30 an hour per conversation. When no browser takes it, the conversation shows the user a card that turns notifications on.";
+const SEND_SUMMARY: &str = "Send the user a notification: its title and body show in the system's notifications, and a click opens this conversation. When no browser takes it, the conversation shows the user a card that turns notifications on.";
 
 const STATUS_SUMMARY: &str = "Say whether a notification would reach the user: how many of the user's browsers have notifications on, and how many of them take the agent's notifications, with a warning on stderr when none does; the conversation then shows the user a card that turns them on. The user chooses this in Settings › Notifications; no command changes it.";
 
@@ -69,8 +67,12 @@ struct Status {
     agent_notifies: usize,
 }
 
-/// The `notify` group, whose handlers act in `core`.
-pub(crate) fn notify_group(core: Weak<Core>) -> GroupBuilder {
+/// The plugin's commands: the `jush notify` group.
+pub(crate) fn commands() -> CommandPlugin {
+    CommandPlugin::new(Placement::Jush, vec![notify_group()]).expect("the notify group is a valid declaration")
+}
+
+fn notify_group() -> GroupBuilder {
     GroupBuilder::new("notify", SUMMARY)
         .index_entry(ENTRY)
         .leaf(
@@ -79,22 +81,51 @@ pub(crate) fn notify_group(core: Weak<Core>) -> GroupBuilder {
                 .describe("title", format!("The notification's title, 1 to {TITLE_MAX} characters, such as \"Deploy finished\"."))
                 .describe("body", format!("What it says under the title, at most {BODY_MAX} characters."))
                 .positionals(["title", "body"])
-                .bind(TypedRpc::new(verb(core.clone(), send))),
+                .bind(PortHandled),
         )
         .leaf(
             LeafBuilder::rpc("status", STATUS_SUMMARY)
                 .input::<NoArgs>()
                 .json_output::<Status>()
-                .bind(TypedRpc::new(verb(core, status))),
+                .bind(PortHandled),
         )
 }
 
-async fn send(core: Rc<Core>, call: Call<SendArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
-    let SendArgs { title, body } = call.args;
+/// Runs the leaf `invocation` names, which [`CommandPlugin::check`] passed.
+pub(crate) async fn run(cards: &Cards, invocation: RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let leaf = invocation.path.last().cloned().unwrap_or_default();
+    match leaf.as_str() {
+        "send" => send(cards, args(&invocation)?, &invocation, port).await,
+        "status" => {
+            let NoArgs {} = args(&invocation)?;
+            status(cards, &invocation, port).await
+        }
+        leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
+    }
+}
+
+fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
+    serde_json::from_value(Value::Object(invocation.args.clone()))
+        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
+}
+
+fn conversation_of(invocation: &RpcInvocation) -> Result<ConversationId, PluginError> {
+    ConversationId::try_from(invocation.context.conversation.as_str())
+        .map_err(|_| PluginError::failed("the call names no conversation"))
+}
+
+/// The command's path as its caller wrote it, such as `jush notify send`,
+/// which a warning begins with.
+fn command(invocation: &RpcInvocation) -> String {
+    format!("jush {}", invocation.path.join(" "))
+}
+
+async fn send(cards: &Cards, args: SendArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let conversation = conversation_of(invocation)?;
+    let SendArgs { title, body } = args;
     let title = title.trim().to_owned();
     if title.is_empty() {
-        return Err(refused("the title is blank"));
+        return Err(PluginError::Usage { message: "the title is blank".into() });
     }
     let message = PushMessage::Agent {
         conversation_id: conversation.clone(),
@@ -105,42 +136,41 @@ async fn send(core: Rc<Core>, call: Call<SendArgs>, port: RpcPort) -> Result<u8,
     // Counted now, so the agent is told at once; delivery goes on in the
     // background, and a browser its push service no longer knows is
     // dropped then.
-    match core.starter().notify(message, call.invocation.woken_by.clone()).await.map_err(failed)? {
-        Notified::Nowhere => {
-            ask_to_turn_on(&core, &conversation).await?;
+    match notify(port, message, invocation.woken_by.clone()).await? {
+        Notified::Nowhere {} => {
+            ask_to_turn_on(cards, port, &conversation).await?;
             let what = format!("no browser of the user takes the agent's notifications now; {CARD}");
-            port.stderr(warning(&call.invocation.path.join(" "), &what)).await?;
+            port.rpc().stderr(warning(&command(invocation), &what)).await?;
         }
         // The user sees the conversation, on every browser that would
         // notify, so none does.
-        Notified::Shown => port.stdout("Not sent: the user has this conversation open.\n").await?,
-        Notified::Sending(1) => port.stdout("Sending to 1 browser.\n").await?,
-        Notified::Sending(n) => port.stdout(format!("Sending to {n} browsers.\n")).await?,
+        Notified::Shown {} => port.rpc().stdout("Not sent: the user has this conversation open.\n").await?,
+        Notified::Sending { to: 1 } => port.rpc().stdout("Sending to 1 browser.\n").await?,
+        Notified::Sending { to } => port.rpc().stdout(format!("Sending to {to} browsers.\n")).await?,
     }
     Ok(0)
 }
 
-async fn status(core: Rc<Core>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
-    let reach = core.starter().reach().await.map_err(failed)?;
+async fn status(cards: &Cards, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
+    let conversation = conversation_of(invocation)?;
+    let reach = reach(port).await?;
     let status = Status {
         reachable: reach.agent_notifies > 0,
         browsers: reach.browsers,
         agent_notifies: reach.agent_notifies,
     };
-    let command = call.invocation.path.join(" ");
     let advice = match (status.browsers, status.agent_notifies) {
         (0, _) => Some("notifications are off in every browser of the user"),
         (_, 0) => Some("no browser of the user takes the agent's notifications"),
         _ => None,
     };
     if let Some(advice) = advice {
-        ask_to_turn_on(&core, &conversation).await?;
-        port.stderr(warning(&command, &format!("{advice}; {CARD}"))).await?;
+        ask_to_turn_on(cards, port, &conversation).await?;
+        port.rpc().stderr(warning(&command(invocation), &format!("{advice}; {CARD}"))).await?;
     }
-    if call.invocation.json {
-        let text = serde_json::to_string(&status).map_err(failed)?;
-        port.stdout(format!("{text}\n")).await?;
+    if invocation.json {
+        let text = serde_json::to_string(&status).map_err(PluginError::failed)?;
+        port.rpc().stdout(format!("{text}\n")).await?;
         return Ok(0);
     }
     let mut fields = Fields::new();
@@ -148,7 +178,7 @@ async fn status(core: Rc<Core>, call: Call<NoArgs>, port: RpcPort) -> Result<u8,
         .field("Reachable", status.reachable)
         .field("Browsers", status.browsers)
         .field("Agent notifications", status.agent_notifies);
-    port.stdout(fields.render()).await?;
+    port.rpc().stdout(fields.render()).await?;
     Ok(0)
 }
 
@@ -159,21 +189,12 @@ async fn status(core: Rc<Core>, call: Call<NoArgs>, port: RpcPort) -> Result<u8,
 /// A browser that subscribes clears every card it finds; one that subscribes
 /// while the card goes up finds none, so whether a browser takes them is read
 /// again once it is up, and the card comes down then.
-async fn ask_to_turn_on(core: &Core, conversation: &ConversationId) -> Result<(), RpcError> {
-    let reaches = || core.starter().agent_reaches();
-    if reaches().await.map_err(failed)? {
+async fn ask_to_turn_on(cards: &Cards, port: &PluginPort, conversation: &ConversationId) -> Result<(), PluginError> {
+    if reach(port).await?.agent_notifies > 0 || !cards.raise(port, conversation).await? {
         return Ok(());
     }
-    let store = core.store();
-    if !store.raise_notifications_card(conversation.clone()).await.map_err(failed)? {
-        return Ok(());
-    }
-    let mut changed = vec![conversation.clone()];
-    if reaches().await.map_err(failed)? {
-        changed.extend(store.clear_notifications_cards().await.map_err(failed)?);
-    }
-    for conversation in changed {
-        core.mark(jush_core_sync::Part::Metadata(conversation));
+    if reach(port).await?.agent_notifies > 0 {
+        cards.clear(port).await?;
     }
     Ok(())
 }
