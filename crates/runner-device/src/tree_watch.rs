@@ -1003,7 +1003,11 @@ mod fsevents {
                 paths,
                 fs::kFSEventStreamEventIdSinceNow,
                 0.0,
-                fs::kFSEventStreamCreateFlagFileEvents | fs::kFSEventStreamCreateFlagNoDefer,
+                // Without `WatchRoot`, nothing says that a tree was deleted
+                // or moved whole, not even its files' removals.
+                fs::kFSEventStreamCreateFlagFileEvents
+                    | fs::kFSEventStreamCreateFlagNoDefer
+                    | fs::kFSEventStreamCreateFlagWatchRoot,
             );
             cf::CFRelease(paths);
             if stream.is_null() {
