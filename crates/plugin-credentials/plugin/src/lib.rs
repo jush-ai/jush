@@ -184,6 +184,7 @@ impl Plugin for Instance {
                     state.expire(&port).await;
                     Ok(Reply::Done)
                 }
+                Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::PageState { conversation: None, .. } => Ok(Reply::State {
                     state: serde_json::to_value(page::user_state(&port).await?).expect("the state encodes as JSON"),
                 }),

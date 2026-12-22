@@ -397,6 +397,25 @@ pub enum Inbound {
         )]
         since: Option<u64>,
     },
+    /// Whether the runner asks before each native command of its jobs
+    /// (`Outbound::CommandCheck`), as a plugin of the program decides on the
+    /// agents' commands: sent once the connection opens, and again when it
+    /// changes, for the jobs that run already too. An `rpc` command is
+    /// decided on as its call arrives.
+    CheckCommands {
+        check: bool,
+    },
+    /// Whether the native command a `command_check` asked about runs: why
+    /// not, which its caller reads; none to run it.
+    CommandChecked {
+        id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "unwrap_or_skip"
+        )]
+        refusal: Option<String>,
+    },
     /// The command manifest for the runner's cache, carried opaque; the
     /// runner verifies it as a [`crate::manifest::Manifest`].
     Manifest {
@@ -1075,6 +1094,8 @@ impl Inbound {
             | Self::ResidentOpen { .. }
             | Self::ResidentClose { .. }
             | Self::LogFollow { .. }
+            | Self::CheckCommands { .. }
+            | Self::CommandChecked { .. }
             | Self::ArtifactLocation { .. }
             | Self::NumbersReserved { .. }
             | Self::FsReadFile { .. }
@@ -1231,6 +1252,16 @@ pub enum Outbound {
     PackageLost {
         #[garde(length(min = 1))]
         package: String,
+    },
+    /// Whether the native command `command`, by its path, may run with
+    /// `args`, for the job `job_id`, once the backend said to ask
+    /// (`Inbound::CheckCommands`). A question a connection's end left without
+    /// its answer is asked again on the next.
+    CommandCheck {
+        id: String,
+        job_id: String,
+        command: String,
+        args: serde_json::Map<String, serde_json::Value>,
     },
     /// Where to fetch an artifact, for the live work it serves.
     ArtifactResolve {
@@ -2942,6 +2973,7 @@ impl Outbound {
             Self::ConversationReleased { .. }
             | Self::PackageReleased { .. }
             | Self::NumbersReserve { .. }
+            | Self::CommandCheck { .. }
             | Self::ArtifactResolve { .. }
             | Self::Prefetched { .. }
             | Self::PrefetchFailed { .. }

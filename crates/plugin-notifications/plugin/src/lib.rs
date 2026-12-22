@@ -249,6 +249,7 @@ impl Plugin for Instance {
                 // conversation keeps its card.
                 Request::ConversationForked { .. } | Request::ConversationArchived { .. } => Ok(Reply::Done),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
+                Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),

@@ -155,6 +155,10 @@ pub struct Manifest {
     /// closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opened: bool,
+    /// Whether it decides on the commands of the agents: it is asked before
+    /// each runs ([`Request::BeforeCommand`](crate::Request::BeforeCommand)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_command: bool,
     /// Its part of the web app's data and calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
@@ -180,6 +184,7 @@ impl Manifest {
             streams: Vec::new(),
             fixed: false,
             opened: false,
+            before_command: false,
             page: None,
             oauth: None,
         }

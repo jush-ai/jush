@@ -83,6 +83,7 @@ export {
   leaf,
   PortFailure,
   type CommandCall,
+  type CommandRefusal,
   type GroupDefinition,
   type LeafDefinition,
   type Plugin,

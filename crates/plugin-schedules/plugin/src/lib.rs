@@ -290,6 +290,7 @@ impl Plugin for Instance {
                     state.follow(port).await;
                     Ok(Reply::Done)
                 }
+                Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::PageState { conversation: None, .. } => Ok(Reply::State {
                     state: encode(page::user_state(state, &port).await?),
                 }),

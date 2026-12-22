@@ -93,6 +93,10 @@ struct ContextRecord {
     manifest: Manifest,
     #[serde(default)]
     viewable: Option<Viewable>,
+    /// Whether the backend was asked before each native command as the job
+    /// started, which the next runner goes on with until its backend says.
+    #[serde(default)]
+    check_commands: bool,
     aliases: PathBuf,
 }
 
@@ -372,6 +376,9 @@ impl JobTable {
         let (arrival, arrivals) = mpsc::unbounded_channel();
         let mut execution = None;
         if let (Some(context), Some(commands)) = (record.context, &self.config.commands) {
+            if context.check_commands {
+                commands.connection.set_checks_commands(true);
+            }
             let media = Arc::new(JobMedia::restore(id.clone(), path.join(MEDIA_DIRECTORY), arrival)?);
             let context = Arc::new(ExecutionContext::restore(
                 context.id,
@@ -762,6 +769,7 @@ impl JobConfig {
                         command: context.command.clone(),
                         manifest: Manifest::clone(&context.manifest),
                         viewable: context.viewable.clone(),
+                        check_commands: context.connection.checks_commands(),
                         aliases: context.aliases().to_owned(),
                     }),
                 };

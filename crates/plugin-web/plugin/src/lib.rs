@@ -122,6 +122,7 @@ impl Plugin for Instance {
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
+                Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }

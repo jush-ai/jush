@@ -102,6 +102,12 @@ impl Registered {
         self.current || !self.versions.is_empty()
     }
 
+    /// Whether it decides on the agents' commands, in some version of it.
+    pub(crate) fn decides_commands(&self) -> bool {
+        let decides = |declared: &Registered| declared.factory.manifest().before_command;
+        (self.current && decides(self)) || self.versions.values().any(decides)
+    }
+
     /// Its page's state of `scope`, if it declares one.
     pub(crate) fn state(&self, scope: Scope) -> Option<&State> {
         self.page.as_ref().and_then(|page| page.state(scope))

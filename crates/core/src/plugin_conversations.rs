@@ -26,13 +26,16 @@ use jush_core_device_access::scripts::{self, Ran, Script, ScriptEnd};
 use jush_core_devices::device_key::device_of;
 use jush_core_store::tree::{self, TurnState};
 use jush_device_interface::{Device as _, FileContents, JobCaller, OutputRecord, WhenExists, WriteOptions};
-use jush_plugin_host::CommandToRun;
+use jush_plugin_host::{CommandAsk, CommandToRun};
 use jush_plugin_interface::{
-    AgentFacts, CommandRun, ConversationFacts, PortFailure, PortRefusal, Reach, ScratchFile, TurnError, TurnStanding,
+    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, PortFailure, PortRefusal, Reach, ScratchFile,
+    TurnError, TurnStanding,
 };
+use jush_runner_client::JobOrigin;
 use jush_shared_types::{B64Bytes, Block, NodeId, QueuedMessage, SentBy, StreamKind, TurnId};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -157,6 +160,67 @@ impl Core {
                 description: subagent.record.description,
             }))
             .collect())
+    }
+
+    /// Whether the plugins that decide on commands let the agent `job` runs
+    /// for run `command`, by its path, with `args`: why not, which the agent
+    /// reads, when one refuses. Nobody is asked about a job no agent started,
+    /// and nothing is read without such a plugin.
+    pub(crate) async fn before_command(&self, job: &JobOrigin, command: String, args: &Map<String, Value>) -> Result<(), String> {
+        let Some(caller) = &job.caller else {
+            return Ok(());
+        };
+        if !self.plugins().decides_commands() {
+            return Ok(());
+        }
+        let conversation = ConversationId::try_from(job.context.conversation.clone()).map_err(|error| error.to_string())?;
+        let agent = self.calling_agent(&conversation, &caller.node).await?;
+        let asked = CommandAsk { conversation, agent, command, args: args.clone(), attribution: caller.attribution() };
+        self.plugins().before_command(asked).await
+    }
+
+    /// The agent whose work the node `node` of `conversation` does, with the
+    /// agents above it: a side question's work is its parent's, the main
+    /// agent's.
+    async fn calling_agent(&self, conversation: &ConversationId, node: &NodeId) -> Result<CallingAgent, String> {
+        let root = root_of(conversation);
+        let main = AncestorAgent { id: root.clone(), number: 0, profile: None, description: String::new() };
+        let mut line = Vec::new();
+        if *node != root {
+            let node = node.clone();
+            let above = self
+                .store()
+                .databases()
+                .read(conversation, move |connection| {
+                    let mut above = Vec::new();
+                    let mut next = node;
+                    while next != root {
+                        let Some(record) = tree::node_record(connection, &next)? else {
+                            return Ok(None);
+                        };
+                        let Some(parent) = record.parent else {
+                            return Ok(None);
+                        };
+                        if record.side.is_none() {
+                            above.push(AncestorAgent {
+                                id: record.id,
+                                number: record.number,
+                                profile: record.profile,
+                                description: record.description,
+                            });
+                        }
+                        next = parent;
+                    }
+                    Ok(Some(above))
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .flatten();
+            line = above.ok_or("the conversation no longer has the command's agent")?;
+        }
+        line.push(main);
+        let AncestorAgent { id, number, profile, description } = line.remove(0);
+        Ok(CallingAgent { id, number, profile, description, ancestors: line })
     }
 
     /// The id of `conversation` as it spells it, its title and whether it

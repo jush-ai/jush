@@ -264,28 +264,19 @@ impl CommandSet {
         render_index(groups)
     }
 
-    /// Runs the `rpc` leaf `invocation.path` names.
-    ///
-    /// - The arguments arrived as JSON and are validated as they are: no text
-    ///   is converted, so `"7"` for a number is a usage error.
-    /// - A usage error is told in clap's shape ([`CommandSet::tell`]).
-    pub async fn dispatch(&self, invocation: RpcInvocation, port: RpcPort) -> Result<u8, RpcError> {
-        let path = invocation.path.clone();
-        self.run(invocation, port).await.map_err(|error| self.tell(&path, error))
-    }
-
-    /// Runs the `rpc` leaf `invocation.path` names, as
-    /// [`CommandSet::dispatch`] does, with a usage error's message alone,
-    /// for a set whose caller's dispatcher tells it, as a plugin's own set
-    /// is behind the backend's.
+    /// Runs the `rpc` leaf `invocation.path` names, once [`Self::check`]
+    /// took its arguments, with a usage error's message alone, for a set
+    /// whose caller's dispatcher tells it ([`Self::tell`]), as a plugin's own
+    /// set is behind the backend's.
     pub async fn run(&self, invocation: RpcInvocation, port: RpcPort) -> Result<u8, RpcError> {
         let handler = self.check(&invocation)?.clone();
         handler.call(invocation, port).await
     }
 
-    /// The `rpc` leaf `invocation.path` names, with its handler, once the
-    /// arguments are valid against its input, as [`CommandSet::dispatch`]
-    /// checks them; a usage error holds the message alone, for
+    /// The handler of the `rpc` leaf `invocation.path` names, once the
+    /// arguments are valid against its input. They arrived as JSON and are
+    /// validated as they are: no text is converted, so `"7"` for a number is
+    /// a usage error, which holds the message alone, for
     /// [`CommandSet::tell`].
     pub fn check(&self, invocation: &RpcInvocation) -> Result<&Rc<dyn RpcHandler>, RpcError> {
         let (leaf, handler) = self

@@ -60,7 +60,7 @@ use crate::{
     manifest::{CommandCatalog, CommandSelection},
     output_records::{decode_output, stream_kind},
     pipes::Pipes,
-    relay::{CallEnv, Stop},
+    relay::{CallEnv, Stop, origin_of},
     session::DeviceSession,
 };
 
@@ -84,6 +84,20 @@ pub trait LinkPolicy {
     /// conversation still reaches the job's device. A refusal is the call's
     /// failure, before any pipe is minted.
     fn admit_call<'a>(&'a self, job: &'a JobOrigin) -> LocalBoxFuture<'a, Result<(), String>>;
+
+    /// Whether the runner asks before each native command of its jobs
+    /// ([`Self::check_command`]) now ([`Link::tell_check_commands`]).
+    fn checks_commands(&self) -> bool;
+
+    /// Whether `job` may run the native command `command`, by its path, with
+    /// `args`: why not, which the command's caller reads, when it may not. An
+    /// `rpc` command is decided on as [`Self::dispatch`] runs it.
+    fn check_command(
+        &self,
+        job: Rc<JobOrigin>,
+        command: String,
+        args: serde_json::Map<String, serde_json::Value>,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
 
     /// Runs the `rpc` call `invocation` from `job`.
     fn dispatch(
@@ -792,6 +806,7 @@ impl Link {
             release = options.hello.release.as_str(),
             "a runner connection opened"
         );
+        link.tell_check_commands();
         link.send_programs();
         let listed = options.hello.jobs.len();
         let adoption = options.jobs.adopt(&link, options.hello);
@@ -1107,6 +1122,13 @@ impl Link {
     /// devices.
     pub fn set_storage_rules(&self, rules: wire::StorageRules) -> Result<(), DeviceError> {
         self.send(&Inbound::StorageRules { rules })
+    }
+
+    /// Tells the runner whether to ask before each native command of its
+    /// jobs, as its policy says now ([`LinkPolicy::checks_commands`]): as the
+    /// connection opens, and again when that changes.
+    pub fn tell_check_commands(&self) {
+        self.post(&Inbound::CheckCommands { check: self.0.policy.checks_commands() });
     }
 
     /// Tells the runner the packages of the backend's release, whose programs
@@ -1961,6 +1983,12 @@ impl Link {
                 sha256,
                 target,
             } => self.resolve_artifact(id, owner, sha256, target),
+            Outbound::CommandCheck {
+                id,
+                job_id,
+                command,
+                args,
+            } => self.check_command(id, job_id, command, args),
             Outbound::NumbersReserve {
                 id,
                 conversation_id,
@@ -2269,6 +2297,38 @@ impl Link {
             let answer = Inbound::NumbersReserved { id, first, error };
             if let Err(error) = link.send(&answer) {
                 tracing::warn!(event = "numbers_answer.send_failed", device_id = %link.0.device, %error, "a numbers answer was not sent");
+            }
+        });
+    }
+
+    /// Answers whether the job `job` may run a native command. The answer
+    /// goes on this connection alone: once it ended, its runner asks again on
+    /// the next.
+    fn check_command(
+        &self,
+        id: String,
+        job: String,
+        command: String,
+        args: serde_json::Map<String, serde_json::Value>,
+    ) {
+        let link = self.clone();
+        self.spawn("command check", async move {
+            let env = link.call_env();
+            let checked = async {
+                let origin = origin_of(&env, &job).await?;
+                link.0.policy.check_command(origin, command, args).await
+            };
+            let refusal = tokio::select! {
+                () = link.0.closed.cancelled() => return,
+                checked = checked => checked.err(),
+            };
+            let answer = Inbound::CommandChecked { id: id.clone(), refusal };
+            if let Err(error) = link.send(&answer) {
+                tracing::warn!(event = "command_check.send_failed", device_id = %link.0.device, %error, "the answer about a command was not sent");
+                // A refusal too long for a message still refuses: without an
+                // answer the command would wait as long as the connection
+                // lasts.
+                link.post(&Inbound::CommandChecked { id, refusal: Some("the reason does not fit in a message".into()) });
             }
         });
     }

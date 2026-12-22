@@ -223,6 +223,7 @@ impl Plugin for Instance {
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
+                Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
             }
         })
     }

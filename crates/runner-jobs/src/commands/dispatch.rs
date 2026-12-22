@@ -174,6 +174,16 @@ impl Dispatcher {
                 None
             };
             let parsed = parsed.validate(leaf, body)?;
+            // An `rpc` command is decided on in the backend, which its call
+            // reaches.
+            if context.connection.checks_commands() && leaf.binding().is_some() {
+                tokio::select! {
+                    () = invocation.cancellation.cancelled() => return Err(ResidentError::Cancelled.into()),
+                    checked = context.connection.check_command(&context.job_id, &path, &parsed.values) => {
+                        checked.map_err(ResidentError::failed)?;
+                    }
+                }
+            }
             let mut output = CommandOutput::new(
                 invocation.output,
                 leaf.json_output().filter(|_| parsed.json),

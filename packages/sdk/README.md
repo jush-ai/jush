@@ -767,6 +767,69 @@ for one, and then fails, telling the agent that the plugin's program is
 unreachable. A `context` call does not wait: when your program stops
 during one, the agent goes on without its block.
 
+### Deciding whether a command runs
+
+A plugin with `beforeCommand` is asked before each command of an agent runs,
+and lets it run or refuses it with a reason. The following plugin keeps the
+subagents of two profiles from writing, and the subagents they start:
+
+```ts
+const READERS = new Set(['review', 'verify'])
+const WRITES = new Set(['acme post', 'acme wiki edit'])
+
+const guard = definePlugin({
+  id: 'guard',
+  name: 'Guard',
+  description: 'Keeps the agents that only read from writing.',
+  fixed: true,
+  async beforeCommand({ agent, command }) {
+    const reads = [agent, ...agent.ancestors].some(({ profile }) => profile !== null && READERS.has(profile))
+    if (reads && WRITES.has(command)) {
+      return { refuse: 'You only read. Put what you found in your reply; the main agent posts it.' }
+    }
+  },
+})
+```
+
+The agent reads the reason as the command's failure, with exit status 1:
+
+```text
+$ acme post "Two problems found"
+acme post: You only read. Put what you found in your reply; the main agent posts it.
+```
+
+- `command` is the command's path, such as `acme post` or
+  `jush browser open`, and `args` its arguments, which already fit its input.
+- `agent` has the agent's `id`, its `number`, 0 for the main agent, its
+  `profile`, null for the main agent and for a subagent started without one,
+  its `description`, and its `ancestors`: the same facts of the agents above
+  it, nearest first. They are the agents' facts as the command starts: once
+  `jush agent send --profile` gives a subagent another profile, work it left
+  running counts as the new profile's too.
+- `conversation`, `labels` and `assignmentId` are those of the work the
+  command is part of.
+
+Jush asks about every `jush` command and every plugin's command an agent's
+work runs, whichever process runs it: the agent's shell, a script, a program
+the script starts, a background command, or `jush device shell` on another
+device. It asks before the command starts, and not about `--help` or
+arguments that do not fit. It asks once, and again only when a dropped
+connection lost the question or its answer. Other programs, such as `curl` or
+`git`, never reach Jush: to stop those, keep their credentials off the device
+or use a sandbox.
+
+A command is refused when your program does not answer within 10 seconds, a
+restart of it included, and when `beforeCommand` throws, with the error's
+message. When several plugins have a `beforeCommand`, all are asked at once,
+and the agent reads the first refusal in the order of the plugins. The
+plugin is asked in every conversation, whatever its `commands` names, in the
+version its `pluginVersions` names; while no connection declares that version
+and another version of the plugin has a `beforeCommand`, the commands are
+refused. Your function decides at each call, so a new rule holds from the
+next command, also of a job that runs already. A process that starts anew
+knows a plugin only once your program declares it: declare the plugin that
+decides in the same connection that opens the core.
+
 ### Versions
 
 Several builds of your program can serve its plugins at once, such as a
@@ -785,8 +848,9 @@ await conversation.update({ pluginVersions: {} })
 ```
 
 A conversation's agents run the commands of the version it names of the
-plugin, with their `--help`, the index of its system prompt and its
-context; a plugin it names none of runs on its current version. Everything
+plugin, with their `--help`, the index of its system prompt, its context
+and its `beforeCommand`; a plugin it names none of runs on its current
+version. Everything
 else of a plugin is its current version's: what it keeps of a conversation
 as it is forked or deleted, a project's search, and its sign-ins. A change
 of `pluginVersions` gives its agents their commands at once; a command

@@ -57,7 +57,7 @@ pub use features::FeatureError;
 pub use registry::{Plugins, Registry, RegistryError};
 pub use commands::PluginCapability;
 pub use user::{
-    Adopted, CommandToRun, ReadOn,
+    Adopted, CommandAsk, CommandToRun, ReadOn,
     ContextAsk, Lost, MediaCall, PageCall, PageCallError, WorkError, PluginToolset, ProductPort,
     SwitchError, Switched, UserPlugins, VideoJob,
 };

@@ -110,8 +110,24 @@ export interface PluginDefinition {
    * closes.
    */
   opened?(request: Extract<PluginRequest, { type: 'opened' }>, port: PluginPort): Promise<void>
+  /**
+   * Called before a command of an agent runs, a `jush` command or a
+   * plugin's: `{ refuse: reason }` refuses it, and the agent reads the reason
+   * as the command's failure; returning nothing lets it run. An error it
+   * throws refuses the command with the error's message, and so does no
+   * answer within 10 seconds.
+   */
+  beforeCommand?(
+    request: Extract<PluginRequest, { type: 'before_command' }>,
+    port: PluginPort,
+  ): Promise<CommandRefusal | void> | CommandRefusal | void
   /** Every user has it on, and no one can turn it off. */
   fixed?: boolean
+}
+
+/** Why a command does not run, as its agent reads it. */
+export interface CommandRefusal {
+  refuse: string
 }
 
 /** A plugin: its manifest, and the definition that answers its requests. */
@@ -142,6 +158,9 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     streams: [],
     fixed: definition.fixed === true,
     opened: definition.opened !== undefined,
+    // Only when it is defined: a process of a release before it refuses a
+    // plugin that asks for it, and serves the others.
+    ...(definition.beforeCommand === undefined ? {} : { beforeCommand: true }),
   }
   return { manifest, definition }
 }
@@ -437,6 +456,13 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
     case 'opened':
       await definition.opened?.(call, port)
       return { type: 'done' }
+    case 'before_command': {
+      if (definition.beforeCommand === undefined) {
+        throw undeclared('check before a command')
+      }
+      const decision = await definition.beforeCommand(call, port)
+      return { type: 'command_decision', ...(decision ? { refusal: decision.refuse } : {}) }
+    }
     default:
       throw undeclared(call.type)
   }

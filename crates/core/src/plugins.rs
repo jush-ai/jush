@@ -513,6 +513,11 @@ impl Core {
                 return;
             }
         };
+        // Before the commands change, so the next one is asked about; a
+        // device that connects later hears it as its connection opens.
+        for (_, link) in self.devices().links() {
+            link.tell_check_commands();
+        }
         if let Err(error) = self.agent().adopt_toolset().await {
             tracing::error!(event = "plugin_commands.adopt_failed", %error, "the open conversations could not take the plugins' commands");
         }

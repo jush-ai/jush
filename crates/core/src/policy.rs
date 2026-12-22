@@ -33,6 +33,11 @@
 //! - A job that runs on another device carries its originating job's context, and
 //!   its pipes stay bound to the participating device endpoints.
 //!
+//! A command an agent's job runs is asked about before it starts, when a plugin
+//! of the program decides on commands: an `rpc` command between the check of its
+//! arguments and its handler, and a native one, which runs on the device, as its
+//! runner asks (`crates/plugin-interface/src/request.rs`, `BeforeCommand`).
+//!
 //! The callback is authorized here, where the backend holds the device's runner
 //! connection, in the owner's core, rather than delegated to the generic device
 //! adapter, which knows no user policy.
@@ -54,6 +59,7 @@ use jush_shared_types::{BlobRef, Sequence};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::LocalBoxFuture;
+use serde_json::{Map, Value};
 
 use super::Core;
 
@@ -140,8 +146,24 @@ impl LinkPolicy for CorePolicy {
         })
     }
 
-    /// Runs the call in its node's commands, once the command set checked it,
-    /// with the plugin's message the calling agent works for.
+    fn checks_commands(&self) -> bool {
+        self.core.upgrade().is_some_and(|core| core.plugins().decides_commands())
+    }
+
+    fn check_command(
+        &self,
+        job: Rc<JobOrigin>,
+        command: String,
+        args: Map<String, Value>,
+    ) -> LocalBoxFuture<'static, Result<(), String>> {
+        let core = self.core();
+        Box::pin(async move { core?.before_command(&job, command, &args).await })
+    }
+
+    /// Runs the call in its node's commands, once the command set checked it
+    /// and the plugins that decide on commands let it run, with the plugin's
+    /// message the calling agent works for. A call sent again after a restart
+    /// was let run before.
     fn dispatch(
         &self,
         job: Rc<JobOrigin>,
@@ -166,7 +188,17 @@ impl LinkPolicy for CorePolicy {
                 let node = invocation.caller.as_ref().map_or(&root, |caller| &caller.node);
                 invocation.woken_by = core.woken_by(conversation, node);
             }
-            commands.dispatch(invocation, port).await
+            let path = invocation.path.clone();
+            let handler = commands.check(&invocation).map_err(|error| commands.tell(&path, error))?.clone();
+            if !invocation.resumed {
+                tokio::select! {
+                    () = port.cancelled() => return Err(RpcError::Failed("the command was stopped".into())),
+                    allowed = core.before_command(&job, path.join(" "), &invocation.args) => {
+                        allowed.map_err(RpcError::Failed)?;
+                    }
+                }
+            }
+            handler.call(invocation, port).await.map_err(|error| commands.tell(&path, error))
         })
     }
 

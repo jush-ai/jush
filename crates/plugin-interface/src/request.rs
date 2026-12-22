@@ -3,7 +3,7 @@
 
 use jush_device_interface::{PortError, RpcError, RpcInvocation};
 use jush_device_paths::DevicePaths;
-use jush_shared_types::{NodeId, TurnId};
+use jush_shared_types::{Labels, NodeId, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::work::WorkTab;
 use jush_web_api_protocol::workflows::WatchSubject;
@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{PortFailure, PortRefusal};
+use crate::{CallingAgent, PortFailure, PortRefusal};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -27,6 +27,30 @@ pub enum Request {
     Command {
         user: UserId,
         invocation: Box<RpcInvocation>,
+    },
+    /// An agent of `conversation` is about to run `command`, a `jush` command
+    /// or a plugin's, wherever its process runs, and the plugin, which decides
+    /// on commands ([`crate::Manifest::before_command`]), allows or refuses
+    /// it with [`Reply::CommandDecision`].
+    ///
+    /// The request carries:
+    ///
+    /// - `command`: the command's path as the agent writes it, such as
+    ///   `acme post` or `jush browser open`.
+    /// - `args`: its arguments, valid against its input.
+    /// - `labels` and `assignment_id`: those of the work it is part of.
+    ///
+    /// A command is asked about once, before it starts, and not again when it
+    /// resumes. `--help` and arguments that do not fit are not asked about.
+    BeforeCommand {
+        user: UserId,
+        conversation: ConversationId,
+        agent: CallingAgent,
+        command: String,
+        args: Map<String, Value>,
+        labels: Labels,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment_id: Option<TurnId>,
     },
     /// A node is about to send a provider request, and the plugin, a context
     /// source, may add a context block.
@@ -242,6 +266,12 @@ pub enum Request {
 pub enum Reply {
     /// A command's exit status.
     Exit { code: u8 },
+    /// Whether an agent's command runs: why not, which the agent reads as the
+    /// command's failure; none to allow it.
+    CommandDecision {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<String>,
+    },
     /// A context request's new block; none to add nothing.
     Context {
         #[serde(default, skip_serializing_if = "Option::is_none")]

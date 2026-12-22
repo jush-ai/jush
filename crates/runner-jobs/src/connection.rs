@@ -4,6 +4,7 @@
 //!
 //! - a callback call registers where its events go;
 //! - an artifact download asks where its artifact is;
+//! - a native command asks whether it may run, once the backend said to ask;
 //! - a resident asks for its conversation numbers;
 //! - a job makes its execution context live, and says when nothing it left
 //!   running holds the context any more.
@@ -19,7 +20,12 @@
 //! its exit, or with the reason the link's session ended for
 //! (`crates/runner/src/connection/link_state.rs`).
 
-use std::{collections::{HashMap, HashSet}, io, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    time::Duration,
+};
 
 use jush_command_protocol::{ArtifactLocation, ResidentSequence, host_target};
 use jush_runner_command_packages::{ResidentBackend, RuntimeError};
@@ -79,6 +85,9 @@ pub struct ConnectionHandle {
     /// The latest message each resident told about a conversation, which the
     /// next connection tells the backend again ([`Self::told`]).
     told: Arc<std::sync::Mutex<HashMap<(String, String), serde_json::Value>>>,
+    /// Whether the backend is asked before each native command, as it last
+    /// said (`Inbound::CheckCommands`).
+    checks_commands: Arc<AtomicBool>,
 }
 
 /// What work asks of the registration's owner.
@@ -120,6 +129,7 @@ impl ConnectionHandle {
                 reach,
                 backlog,
                 told: Arc::default(),
+                checks_commands: Arc::default(),
             },
             received,
         )
@@ -191,6 +201,44 @@ impl ConnectionHandle {
         )
         .await?
         .map_err(RuntimeError::Location)
+    }
+
+    /// Whether [`Self::check_command`] is asked before each native command.
+    pub fn checks_commands(&self) -> bool {
+        self.checks_commands.load(Ordering::SeqCst)
+    }
+
+    pub fn set_checks_commands(&self, check: bool) {
+        self.checks_commands.store(check, Ordering::SeqCst);
+    }
+
+    /// Asks the backend whether the job `job_id` may run the native command
+    /// `command` with `args`: why not, when it may not. A question whose
+    /// connection ended before its answer goes to the next one, so the
+    /// command waits for its device's connection as an `rpc` command does.
+    pub async fn check_command(
+        &self,
+        job_id: &str,
+        command: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        loop {
+            let live = self.connected().await.map_err(|error| error.to_string())?;
+            let asked = self.ask(
+                |reply| Question::Check {
+                    job_id: job_id.to_owned(),
+                    command: command.to_owned(),
+                    args: args.clone(),
+                    reply,
+                },
+                None,
+            );
+            match asked.await {
+                Ok(decision) => return decision,
+                Err(RuntimeError::Cancelled) if live.closed.is_cancelled() => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
     }
 
     /// Asks the backend a question and waits for its answer while the
@@ -382,6 +430,14 @@ pub enum Question {
         sha256: String,
         reply: oneshot::Sender<Result<ArtifactLocation, String>>,
     },
+    /// Whether the job `job_id` may run a native command: why not, when it
+    /// may not.
+    Check {
+        job_id: String,
+        command: String,
+        args: serde_json::Map<String, serde_json::Value>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Numbers of a conversation's sequence for a resident.
     Reserve {
         conversation: String,
@@ -394,6 +450,7 @@ pub enum Question {
 /// Where the answer to a question goes.
 enum Reply {
     Location(oneshot::Sender<Result<ArtifactLocation, String>>),
+    Checked(oneshot::Sender<Result<(), String>>),
     Numbers(oneshot::Sender<Result<u64, String>>),
 }
 
@@ -456,6 +513,20 @@ impl Relay {
                     target: host_target().into(),
                 },
                 Reply::Location(reply),
+            ),
+            Question::Check {
+                job_id,
+                command,
+                args,
+                reply,
+            } => (
+                wire::Outbound::CommandCheck {
+                    id: id.clone(),
+                    job_id,
+                    command,
+                    args,
+                },
+                Reply::Checked(reply),
             ),
             Question::Reserve {
                 conversation,
@@ -554,6 +625,13 @@ impl Relay {
                     };
                     // An asker that left no longer needs the answer.
                     let _left = reply.send(answer);
+                }
+                return true;
+            }
+            Inbound::CommandChecked { id, refusal } => {
+                if let Some(Reply::Checked(reply)) = self.asks.remove(id) {
+                    // An asker that left no longer needs the answer.
+                    let _left = reply.send(refusal.clone().map_or(Ok(()), Err));
                 }
                 return true;
             }

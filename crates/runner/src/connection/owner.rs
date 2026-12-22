@@ -894,6 +894,7 @@ impl Owner<'_> {
             } => self.prefetch(release, jush_shared_artifacts::Digest::sha256(size, sha256), packages),
             Inbound::Programs { packages } => self.keep_programs(packages),
             Inbound::StorageRules { rules } => self.registered.storage.set_rules(rules),
+            Inbound::CheckCommands { check } => self.kept.handle.set_checks_commands(check),
             Inbound::Storage { id, action } => self.storage(id, action),
             Inbound::Manifest { manifest } => {
                 let installing = self.manifests.install(

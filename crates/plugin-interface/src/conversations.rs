@@ -2,7 +2,7 @@
 //! a turn: it sends an agent a message, follows that message's turn, runs a
 //! command where an agent works and hands it files, as Jush's schedules do.
 
-use jush_shared_types::{B64Bytes, BlobRef, BlockId, NodeId, Timestamp};
+use jush_shared_types::{B64Bytes, BlobRef, BlockId, NodeId, Nullable, Timestamp};
 use jush_web_api_protocol::conversations::TurnOutcome;
 use jush_web_api_protocol::ids::ConversationId;
 use schemars::JsonSchema;
@@ -121,6 +121,43 @@ pub struct AgentFacts {
     pub number: u64,
     /// What it was started to do; empty for the main agent and for a
     /// subagent started without a description.
+    pub description: String,
+}
+
+/// The agent a command runs for, as a plugin that decides on commands sees
+/// it ([`crate::Request::BeforeCommand`]). A side question's command is the
+/// main agent's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CallingAgent {
+    pub id: NodeId,
+    /// Its number in the conversation, 0 for the main agent.
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub number: u64,
+    /// The name of the profile it was started with; null for the main agent
+    /// and for a subagent started without one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    pub profile: Option<String>,
+    /// What it was started to do; empty for the main agent and for a
+    /// subagent started without a description.
+    pub description: String,
+    /// The agents above it, nearest first, the main agent last; empty for
+    /// the main agent.
+    pub ancestors: Vec<AncestorAgent>,
+}
+
+/// An agent above the one a command runs for: the facts of
+/// [`CallingAgent`] but its own ancestors, which follow it in the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AncestorAgent {
+    pub id: NodeId,
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub number: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    pub profile: Option<String>,
     pub description: String,
 }
 

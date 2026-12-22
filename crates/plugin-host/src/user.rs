@@ -13,9 +13,9 @@
 //!   instance made for it alone.
 //! - An instance of each version of a program's plugin, which a
 //!   conversation that names the version sends its agents' command calls,
-//!   its context requests and its running state to, as its record says at
-//!   each request; every other request goes to the current declaration's
-//!   (`crate::registry`).
+//!   the questions whether their commands run, its context requests and its
+//!   running state to, as its record says at each request; every other
+//!   request goes to the current declaration's (`crate::registry`).
 //! - The context sources among them.
 //! - The device directories of the plugins on.
 //! - The answers to their port operations.
@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::store::StoreError;
 use crate::store::{MirrorOutcome, WorkOutcome};
@@ -38,14 +39,14 @@ use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
 use jush_plugin_interface::{
-    AgentFacts, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, TurnStanding,
+    AgentFacts, CallingAgent, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, TurnStanding,
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
     StoredReport, StoredValue, UserWorkspaces, DeviceName, GitTree, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{B64Bytes, BlobRef, BlockId, Labels, MediaKind, NodeId, QueuedMessage, SentBy, Timestamp, TurnId, UserContentBlock, opened_assignment};
+use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, Labels, MediaKind, NodeId, QueuedMessage, SentBy, Timestamp, TurnId, UserContentBlock, opened_assignment};
 use jush_web_api_protocol::conversations::PluginRevision;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -54,7 +55,7 @@ use jush_web_api_protocol::plugins::{PluginEntry, PluginStateAnswer};
 use jush_web_api_protocol::workflows::WatchSubject;
 use futures_util::StreamExt as _;
 use futures_util::future::LocalBoxFuture;
-use futures_util::stream::LocalBoxStream;
+use futures_util::stream::{FuturesOrdered, LocalBoxStream};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -599,7 +600,10 @@ impl Shared {
         // declaration.
         let versioned = matches!(
             request,
-            Request::Command { .. } | Request::Context { .. } | Request::ConversationRunning { .. }
+            Request::Command { .. }
+                | Request::BeforeCommand { .. }
+                | Request::Context { .. }
+                | Request::ConversationRunning { .. }
         );
         let version = match &transport.conversation {
             Some(conversation) if versioned => self
@@ -1418,6 +1422,85 @@ impl UserPlugins {
         parts.join(",")
     }
 
+    /// Whether some plugin of the program, in some version, decides on the
+    /// agents' commands: without one, nobody is asked about any.
+    pub fn decides_commands(&self) -> bool {
+        self.0.registry().plugins.iter().any(Registered::decides_commands)
+    }
+
+    /// Asks the plugins that decide on commands whether `asked` may run: why
+    /// not, as its agent reads it, when one refuses.
+    ///
+    /// Every such plugin the user has on is asked, whatever commands the
+    /// conversation names, in the version it names, and all of them at once;
+    /// the first refusal in the order of the plugins is the answer. One that
+    /// does not answer within [`DECISION_LIMIT`], or fails, refuses. So does
+    /// a version the conversation names that no program declares, of a plugin
+    /// that decides in another version: a program that is away lifts none of
+    /// its rules.
+    pub async fn before_command(&self, asked: CommandAsk) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + DECISION_LIMIT;
+        let registry = self.0.registry();
+        let enabled = self.enabled(&registry).await.map_err(|error| error.to_string())?;
+        let versions = self.0.versions_of(&asked.conversation).await.map_err(|error| error.to_string())?;
+        let mut decisions: FuturesOrdered<_> = registry
+            .plugins
+            .iter()
+            .enumerate()
+            .filter(|(index, registered)| {
+                let version = versions.get(registered.id().as_str()).map(String::as_str);
+                enabled[*index]
+                    && match registered.chosen(version) {
+                        Some(chosen) => chosen.factory.manifest().before_command,
+                        None => version.is_some() && registered.decides_commands(),
+                    }
+            })
+            .map(|(plugin, _)| self.decision(plugin, &asked, deadline))
+            .collect();
+        while let Some(decision) = decisions.next().await {
+            decision?;
+        }
+        Ok(())
+    }
+
+    /// What plugin `plugin` decides on `asked` by `deadline`.
+    async fn decision(&self, plugin: usize, asked: &CommandAsk, deadline: tokio::time::Instant) -> Result<(), String> {
+        let request = Request::BeforeCommand {
+            user: self.0.user.clone(),
+            conversation: asked.conversation.clone(),
+            agent: asked.agent.clone(),
+            command: asked.command.clone(),
+            args: asked.args.clone(),
+            labels: asked.attribution.labels.clone(),
+            assignment_id: asked.attribution.assignment_id.clone(),
+        };
+        let conversation = Some(asked.conversation.clone());
+        let undecided = |reason: &dyn std::fmt::Display| {
+            tracing::warn!(
+                event = "command_decision.missing",
+                plugin = self.0.plugin_id(plugin),
+                conversation = %asked.conversation,
+                command = asked.command.as_str(),
+                %reason,
+                "a command was refused, as a plugin did not say whether it may run"
+            );
+            Err(UNDECIDED.to_owned())
+        };
+        let reply = tokio::select! {
+            // The program's own wait for its lane ends no earlier.
+            biased;
+            () = tokio::time::sleep_until(deadline) => return undecided(&"no answer in time"),
+            reply = self.0.request(plugin, request, conversation, None, CancellationToken::new()) => reply,
+        };
+        match reply {
+            Ok(Reply::CommandDecision { refusal: None }) => Ok(()),
+            Ok(Reply::CommandDecision { refusal: Some(refusal) }) => Err(refusal),
+            Ok(reply) => undecided(&format!("the plugin answered with {reply:?}")),
+            Err(PluginError::Ended { message }) => undecided(&message),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// Asks the context source `plugin` for a node's new context block.
     ///
     /// While the user has `plugin` off, or the conversation's list
@@ -2172,6 +2255,28 @@ impl UserPlugins {
             .into()),
         }
     }
+}
+
+/// How long the plugins that decide on commands have to answer about one in
+/// all, for a program that restarts to come back included. A plugin's own
+/// command waits as long for its program. Without a limit, a program that
+/// hangs would hang every command of every agent.
+const DECISION_LIMIT: Duration = Duration::from_secs(10);
+
+/// What an agent reads when a plugin that decides on commands did not say.
+const UNDECIDED: &str = "the program did not say whether this command may run";
+
+/// A command an agent is about to run, as the plugins that decide on
+/// commands are asked about it.
+pub struct CommandAsk {
+    pub conversation: ConversationId,
+    pub agent: CallingAgent,
+    /// The command's path, such as `jush browser open`.
+    pub command: String,
+    /// Its arguments, valid against its input.
+    pub args: Map<String, Value>,
+    /// The labels and the assignment of the work it is part of.
+    pub attribution: Attribution,
 }
 
 /// What a node gives a context source before a provider request.

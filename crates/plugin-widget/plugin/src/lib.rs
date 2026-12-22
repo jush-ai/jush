@@ -129,6 +129,7 @@ impl Plugin for Instance {
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
+                Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::ConversationDeleted { conversation, .. } => {
                     store::deleted(&port, conversation.as_str()).await?;
                     Ok(Reply::Done)
