@@ -199,13 +199,16 @@ pub(crate) fn conversation_parts(
                 let conversation = conversation_of(root);
                 if let Some(core) = core.upgrade() {
                     core.follow_failed_turn(&conversation);
-                    let asked_turn = core.follow_turn_end(&conversation);
-                    core.follow_suggested_replies(&conversation);
                     let tree = core.agent().tree(root);
-                    // A conversation no longer loaded runs no more.
+                    // A conversation no longer loaded runs no more. Whether
+                    // one that comes back runs is told once it is known.
                     let running = tree.as_ref().is_some_and(|tree| tree.is_running());
-                    let last_turn = tree.as_ref().and_then(|tree| last_ended_turn(&tree.root().session()));
-                    core.plugins().conversation_running(&conversation, running, last_turn, asked_turn);
+                    if running || tree.as_ref().is_none_or(|tree| tree.rests()) {
+                        let asked_turn = core.follow_turn_end(&conversation);
+                        core.follow_suggested_replies(&conversation);
+                        let last_turn = tree.as_ref().and_then(|tree| last_ended_turn(&tree.root().session()));
+                        core.plugins().conversation_running(&conversation, running, last_turn, asked_turn);
+                    }
                     // A conversation no longer loaded keeps no project files.
                     if tree.is_none() {
                         core.project_files().release(&conversation);

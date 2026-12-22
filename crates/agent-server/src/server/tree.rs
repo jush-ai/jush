@@ -127,6 +127,9 @@ pub struct Tree<H: DeviceResolver> {
     clock: Arc<dyn Clock>,
     ids: Rc<dyn IdSource>,
     disposing: Cell<bool>,
+    /// Whether the tree has back what it had when it closed: its commands,
+    /// children and side questions ([`Self::continue_restored`]).
+    restored: watch::Sender<bool>,
     sink: Rc<FrameSink>,
     /// The commands whose new output waits for the pages.
     live: Rc<LiveOutput>,
@@ -629,6 +632,7 @@ impl<H: DeviceResolver> Tree<H> {
             })
         });
         let changes = watch::Sender::new(0);
+        let restored = watch::Sender::new(assembled.continuation.is_none());
         let idle = deps.config.idle_tree;
         let tree = Rc::new_cyclic(|tree: &Weak<Self>| {
             let eviction = tokio::task::spawn_local(evict_when_idle(
@@ -644,6 +648,7 @@ impl<H: DeviceResolver> Tree<H> {
                 session.status_watch(),
                 changes.subscribe(),
                 live.watch_running(),
+                restored.subscribe(),
                 deps.status_changed.clone(),
             ));
             let sending = tokio::task::spawn_local(live::send_changes(live.clone()));
@@ -672,6 +677,7 @@ impl<H: DeviceResolver> Tree<H> {
                 clock: deps.clock.clone(),
                 ids: deps.ids.clone(),
                 disposing: Cell::new(false),
+                restored,
                 sink,
                 live,
                 stopping: RefCell::new(HashMap::new()),
@@ -929,6 +935,13 @@ impl<H: DeviceResolver> Tree<H> {
             || session.awaited_commands().iter().any(|command| self.live.has_ended(command))
     }
 
+    /// Whether the conversation is known not to run. A tree that a restore
+    /// opened tells so only once its commands and children are back, since one
+    /// of them may still run.
+    pub fn rests(&self) -> bool {
+        *self.restored.borrow() && !self.is_running()
+    }
+
     /// Whether a model works in the running conversation: the root's session
     /// runs (but for its compaction while idle) or input waits for it, the
     /// report of a command that ended waits to be taken in, or a child
@@ -1069,6 +1082,7 @@ impl<H: DeviceResolver> Tree<H> {
             "a restored tree's subagents were restored"
         );
         self.restore_sides().await;
+        self.restored.send_replace(true);
         continued
     }
 
@@ -1268,13 +1282,15 @@ async fn follow_paths<H: DeviceResolver>(tree: Weak<Tree<H>>, mut paths: watch::
     }
 }
 
-/// Tells the product, through `status_changed`, that the tree opened, and
-/// each time its conversation starts or stops running.
+/// Tells the product, through `status_changed`, that the tree opened, that a
+/// restored one has back what it had, and each time its conversation starts or
+/// stops running.
 async fn report_working<H: DeviceResolver>(
     tree: Weak<Tree<H>>,
     mut status: watch::Receiver<Status>,
     mut changes: watch::Receiver<u64>,
     mut running: watch::Receiver<BTreeMap<CommandId, bool>>,
+    mut restored: watch::Receiver<bool>,
     status_changed: Rc<dyn Fn(&NodeId)>,
 ) {
     let mut reported = None;
@@ -1282,10 +1298,11 @@ async fn report_working<H: DeviceResolver>(
         status.mark_unchanged();
         changes.mark_unchanged();
         running.mark_unchanged();
+        restored.mark_unchanged();
         let Some(live) = tree.upgrade() else {
             return;
         };
-        let state = live.is_running();
+        let state = (live.is_running(), live.rests());
         if reported != Some(state) {
             reported = Some(state);
             status_changed(live.root.id());
@@ -1296,6 +1313,7 @@ async fn report_working<H: DeviceResolver>(
             changed = status.changed() => if changed.is_err() { return },
             changed = changes.changed() => if changed.is_err() { return },
             changed = running.changed() => if changed.is_err() { return },
+            changed = restored.changed() => if changed.is_err() { return },
         }
     }
 }
