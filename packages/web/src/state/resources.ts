@@ -10,7 +10,7 @@ import {
   projectAnswerSchema,
   known,
   type ChangeProject,
-  type ConversationTarget,
+  type ListedTarget,
   type CreateProject,
   type DeviceDto,
   type SavedScopeSwitch,
@@ -156,7 +156,7 @@ export const useResources = defineStore('resources', () => {
    * name and state, or that it was removed; none on the Cloud, in a project, or before the first
    * snapshot names the devices.
    */
-  function conversationDevice(target: ConversationTarget): SidebarDevice | undefined {
+  function conversationDevice(target: ListedTarget): SidebarDevice | undefined {
     return target.kind === 'device' && product.snapshot ? sidebarDevice(target.deviceId) : undefined
   }
   // A project that says what it said stays the same object, so its header is

@@ -5,16 +5,14 @@
 //! The request reads what the user would: the user's recent short messages,
 //! for how they write; the two exchanges before the answer, cut short; and the
 //! answer's end, where its question or its offer is. Tool calls, their output
-//! and thinking stay out. The backend decides when a request starts and keeps
-//! what it answered (`crates/core/src/conversation/suggested_replies.rs`).
+//! and thinking stay out. `suggested_replies.rs` decides when a request starts
+//! and keeps what it answered.
 
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 
-use jush_provider_common::RequestPurpose;
+use jush_agent_server::small_request::SmallRequest;
 use jush_shared_types::{Block, BlockId, TextBlock, UserContentBlock, is_blank};
-
-use crate::small_request::SmallRequest;
 
 /// The most suggestions a request keeps: one line of pills under the answer
 /// holds three.
@@ -44,7 +42,7 @@ const EARLIER_MESSAGE_CHARS: usize = 400;
 const ANSWER_CHARS: usize = 5_000;
 
 /// A request's cap on its output, as a title request's
-/// (`crate::title::OUTPUT_CAP`): room for the lowest thinking effort of a
+/// (`jush_agent_server::title`): room for the lowest thinking effort of a
 /// model that cannot turn thinking off, and a few short lines.
 pub const OUTPUT_CAP: NonZeroU32 = NonZeroU32::new(4_096).expect("the cap is not zero");
 
@@ -153,10 +151,10 @@ pub fn suggestion_request(blocks: &[Block], answer: &BlockId) -> Option<SmallReq
     message.push_str(tail(&latest.text, ANSWER_CHARS));
     message.push_str("\n\nWrite the candidates for the user's next message.");
     Some(SmallRequest {
-        instruction: INSTRUCTION,
+        instruction: INSTRUCTION.to_owned(),
         message,
         output_cap: OUTPUT_CAP,
-        purpose: RequestPurpose::SuggestedReplies,
+        purpose: "suggested_replies".to_owned(),
     })
 }
 

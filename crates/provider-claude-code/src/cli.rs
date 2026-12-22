@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 
 use jush_device_interface::{SpawnEnv, SpawnRequest};
-use jush_provider_common::{InferenceRequest, RequestPurpose, Searches};
+use jush_provider_common::{InferenceRequest, Searches};
 use jush_provider_common::openai_request::reasoning_effort;
 use jush_shared_types::ThinkingConfig;
 
@@ -64,11 +64,7 @@ impl Prompt {
     /// compactions, which read the prompt cache the turns wrote. A title or
     /// suggested replies are one small answer, whose prompt says all of it.
     pub(crate) fn of(request: &InferenceRequest, keeps: bool) -> Self {
-        let session = match request.purpose {
-            RequestPurpose::Turn | RequestPurpose::Compaction => true,
-            RequestPurpose::Title | RequestPurpose::SuggestedReplies => false,
-        };
-        if keeps && session {
+        if keeps && request.purpose.belongs_to_turn() {
             Self::Append(format!("{NOTE}\n\n{}", request.system_prompt))
         } else {
             Self::Replace(request.system_prompt.clone())

@@ -5,7 +5,9 @@
 //!
 //! ```text
 //! the server: /api, behind its session gate, beside its own routes
-//!   (accounts, sessions, users, upgrades, shares, lending)
+//!   (accounts, sessions, users, upgrades, shares, lending) and its list of
+//!   conversations, which answers for what a program asks the core itself
+//!   (`program_routes`)
 //! a program's process: /cores/{id}/api, for the programs that drive it
 //! ```
 //!
@@ -19,7 +21,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 mod accounts;
 pub mod api;
-mod attached_devices;
+pub mod attached_devices;
 pub mod attachments;
 pub mod blobs;
 mod channel;
@@ -34,7 +36,6 @@ mod cost;
 pub mod debug;
 pub mod devices;
 mod direct;
-mod drafts;
 pub mod error;
 mod file_watch;
 mod files;
@@ -50,7 +51,6 @@ pub mod process;
 pub mod plugin_lanes;
 pub mod plugins;
 mod port_forwards;
-mod projects;
 mod provider_cli;
 pub mod providers;
 pub mod query;
@@ -58,21 +58,17 @@ pub mod request_id;
 pub mod revalidate;
 pub mod runner_socket;
 pub mod runners;
-mod saved;
 mod search;
 mod preferences;
 mod side_questions;
-mod sidebar;
 mod sources;
 pub mod state;
 mod streams;
 mod subagents;
-mod suggested_replies;
 pub mod sync;
 pub mod transfer;
 mod usage;
 mod work;
-mod workspaces;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -81,10 +77,30 @@ use axum::routing::{delete, get, patch, post, put};
 
 use crate::api::Api;
 
+/// What a program asks its core of its conversations as a whole: their list,
+/// their creation, changes and deletion, and what it has the core do beside
+/// one. A product that keeps a list of its own answers these itself, as Jush's
+/// server does.
+pub fn program_routes() -> Router<Api> {
+    Router::new()
+        .route("/conversations", get(conversations::list).post(conversations::create))
+        .route(
+            "/conversations/{id}",
+            get(conversations::detail)
+                .patch(conversations::patch)
+                .delete(conversations::delete),
+        )
+        .route("/conversations/{id}/fork", post(conversations::fork))
+        .route("/conversations/{id}/release", post(conversations::release))
+        .route("/conversations/{id}/small-requests", post(models::ask))
+        // The reads' caching (`revalidate.rs`): the routes' answers only.
+        .layer(middleware::from_fn(revalidate::reads))
+}
+
 /// The core's routes a caller reaches, for the mount to put behind what
-/// resolves the caller. The product state's read and the page connection
-/// are the mount's to route, beside its own parts of them
-/// ([`state::read`], [`connection::connect`]).
+/// resolves the caller, beside [`program_routes`] or its own. The product
+/// state's read and the page connection are the mount's to route, beside its
+/// own parts of them ([`state::read`], [`connection::connect`]).
 pub fn routes() -> Router<Api> {
     Router::new()
         .route("/settings/subagents", get(subagents::read))
@@ -127,21 +143,11 @@ pub fn routes() -> Router<Api> {
         .route("/providers/{id}/accounts/order", put(accounts::reorder))
         .route("/providers/{id}/accounts/login", post(accounts::login_into))
         .route("/providers/{id}/accounts/{credential}", delete(accounts::remove))
-        .route("/search", get(search::search))
         .route("/history/search", get(search::history))
         .route("/usage/totals", get(usage::totals))
         .route("/usage/report", get(usage::report))
         .route("/usage/calls", get(usage::calls))
         .route("/commands/history", get(command_history::read))
-        .route("/conversations", get(conversations::list).post(conversations::create))
-        .route("/conversations/batch", post(conversations::batch))
-        .route(
-            "/conversations/{id}",
-            get(conversations::detail)
-                .patch(conversations::patch)
-                .delete(conversations::delete),
-        )
-        .route("/conversations/{id}/fork", post(conversations::fork))
         .route("/conversations/{id}/side-questions", post(side_questions::ask))
         .route(
             "/conversations/{id}/side-questions/{side}",
@@ -159,7 +165,6 @@ pub fn routes() -> Router<Api> {
         .route("/conversations/{id}/turns/{turn}", get(history::turn))
         .route("/conversations/{id}/commands/{command}", get(history::command))
         .route("/conversations/{id}/commands/{command}/output", get(history::ended_output))
-        .route("/conversations/{id}/read", post(conversations::read))
         .route(
             "/conversations/{id}/attachments/{attachment}/file",
             get(conversations::attachment_file),
@@ -167,14 +172,6 @@ pub fn routes() -> Router<Api> {
         .route("/conversations/{id}/cost/recent", get(cost::recent))
         .route("/conversations/{id}/search", get(search::search_in))
         .route("/conversations/{id}/work/changes", post(work::change))
-        .route("/conversations/{id}/suggested-replies/used", post(suggested_replies::used))
-        .route("/conversations/{id}/draft", get(drafts::read).put(drafts::save))
-        .route("/conversations/{id}/saved", get(saved::list).post(saved::save))
-        .route("/conversations/{id}/saved/from-draft", post(saved::from_draft))
-        .route(
-            "/conversations/{id}/saved/{message}",
-            get(saved::read).put(saved::write).delete(saved::remove),
-        )
         .route(
             "/conversations/{id}/plugins/{plugin}/calls/{method}",
             post(plugins::conversation_call),
@@ -193,14 +190,6 @@ pub fn routes() -> Router<Api> {
         .route("/subagents", put(subagents::switch))
         .route("/subagents/profiles", post(subagents::create))
         .route("/subagents/profiles/{id}", patch(subagents::patch).delete(subagents::delete))
-        .route("/sidebar/reorder", post(sidebar::reorder))
-        .route("/projects", get(projects::list).post(projects::create))
-        .route("/projects/{id}", patch(projects::change).delete(projects::delete))
-        .route("/projects/{id}/saved-scope", put(projects::switch_saved_scope))
-        .route("/workspaces", get(workspaces::list).post(workspaces::create))
-        .route("/workspaces/order", put(workspaces::order))
-        .route("/workspaces/{id}", patch(workspaces::change).delete(workspaces::delete))
-        .route("/workspaces/{id}/moves", post(workspaces::moves))
         .route("/devices", get(devices::list))
         .route("/devices/claim", post(devices::claim))
         .route("/devices/{id}", delete(devices::revoke).patch(devices::change))

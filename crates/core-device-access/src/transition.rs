@@ -1,7 +1,7 @@
-//! The changes that end a conversation's target: a move (a target switch), an
-//! archive and a detach.
+//! The changes that end what a conversation holds on its devices: a move (a
+//! target switch), a release and a detach.
 //!
-//! An archive runs while the conversation is held for it
+//! A release runs while the conversation is held for it
 //! (`hold_for_transition`):
 //!
 //! - The core reserves the idle tree.
@@ -9,11 +9,12 @@
 //!   end.
 //! - The file gate is reserved.
 //!
-//! It commits, then tells the connected devices it leaves to let go of the
-//! conversation and answers: nothing waits for them and nothing is stored, as
+//! It commits, then tells the connected devices the conversation reaches to let
+//! go of it and answers: nothing waits for them and nothing is stored, as
 //! the devices hold what the records say after their next `hello`
-//! (`crates/core-device-access/src/access.rs`). The core's `transition` is
-//! the one entry every change of a conversation goes through.
+//! (`crates/core-device-access/src/access.rs`). The conversation's next
+//! admission to a device ends the release. The core's `transition` is the one
+//! entry every change of a conversation goes through.
 //!
 //! A detach holds nothing and waits for no work and no device, whatever the
 //! conversation does, in order:
@@ -83,7 +84,6 @@
 use jush_core_store::conversation_index::{
     ChangeOutcome, ConversationRecord, RecordChange, SwitchEnds, SwitchWrite, TargetSwitch, WorkRelease,
 };
-use jush_core_store::projects::ProjectRecord;
 use jush_core_store::{Selection, Unselectable};
 use jush_core_store::StorageError;
 use jush_shared_gates::Reservation;
@@ -100,11 +100,9 @@ use crate::transfer::TransfersClosed;
 pub enum ChangeRefusal {
     #[error("No such conversation")]
     NotFound,
-    #[error("Restore the conversation before changing it")]
-    Archived,
     /// Work of the tree is running, or another transition or a device
     /// operation holds the conversation.
-    #[error("A conversation with running work cannot be archived or restored")]
+    #[error("The conversation has running work, so its devices cannot let go of it")]
     TurnInFlight,
     #[error("No such provider")]
     ProviderNotFound,
@@ -122,15 +120,11 @@ pub enum ChangeRefusal {
     /// The live tree could not get a runtime for the new model.
     #[error("The model cannot run: {0}")]
     Runtime(String),
-    #[error("No such project")]
-    ProjectNotFound,
-    #[error("No such workspace")]
-    WorkspaceNotFound,
     /// The destination names a device the user did not pair.
     #[error("No such device")]
     DeviceNotFound,
     /// The destination is on a device whose runner never reported its
-    /// home, so whether it is a project's directory is unknown
+    /// home, so whether it is the home is unknown
     /// (`crates/core-store/src/selection.rs`).
     #[error("The device has not connected yet; connect it, then move the conversation there")]
     DeviceHomeUnknown,
@@ -178,15 +172,12 @@ impl ChangeRefusal {
     pub fn code(&self) -> (ErrorCode, u16) {
         match self {
             Self::NotFound => (ErrorCode::ConversationNotFound, 404),
-            Self::Archived => (ErrorCode::ConversationArchived, 409),
             Self::TurnInFlight => (ErrorCode::TurnInFlight, 409),
             Self::ProviderNotFound => (ErrorCode::ProviderNotFound, 404),
             Self::ModelNotFound => (ErrorCode::ModelNotFound, 404),
             Self::SettingUnavailable(_) => (ErrorCode::SettingUnavailable, 409),
             Self::Cloud(error) => error.code(),
             Self::ModelNotSelected => (ErrorCode::ModelNotSelected, 409),
-            Self::ProjectNotFound => (ErrorCode::ProjectNotFound, 404),
-            Self::WorkspaceNotFound => (ErrorCode::WorkspaceNotFound, 404),
             Self::DeviceNotFound => (ErrorCode::DeviceNotFound, 404),
             Self::DeviceHomeUnknown => (ErrorCode::DeviceHomeUnknown, 409),
             Self::DeviceOffline(_) => (ErrorCode::DeviceOffline, 409),
@@ -203,8 +194,6 @@ impl ChangeRefusal {
 impl From<Unselectable> for ChangeRefusal {
     fn from(reason: Unselectable) -> Self {
         match reason {
-            Unselectable::ProjectNotFound => Self::ProjectNotFound,
-            Unselectable::WorkspaceNotFound => Self::WorkspaceNotFound,
             Unselectable::DeviceNotFound => Self::DeviceNotFound,
             Unselectable::HomeUnknown => Self::DeviceHomeUnknown,
         }
@@ -217,13 +206,12 @@ pub fn detached_reason(device: &str) -> String {
     format!("{device} was detached from this conversation")
 }
 
-/// A target switch made: where it went from and to, the execution-context
-/// revision it made, and the project its destination made, if it did.
+/// A target switch made: where it went from and to, and the execution-context
+/// revision it made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switched {
     pub switch: TargetSwitch,
     pub revision: u64,
-    pub made: Option<ProjectRecord>,
 }
 
 /// A conversation held for a transition. Its fields drop in order: the file
@@ -248,7 +236,7 @@ fn wait_ended(conversation: &ConversationId, what: &'static str, waited: std::ti
 }
 
 impl dyn DeviceCore + '_ {
-    /// Holds the conversation for an archive once the core
+    /// Holds the conversation for a release once the core
     /// reserved its idle tree, `tree`: its transfers and streams ended and
     /// their release awaited, and its file gate reserved. A busy file gate
     /// refuses.
@@ -285,7 +273,6 @@ impl dyn DeviceCore + '_ {
         {
             ChangeOutcome::Applied | ChangeOutcome::Unchanged => Ok(()),
             ChangeOutcome::Missing => Err(ChangeRefusal::NotFound),
-            ChangeOutcome::Archived => Err(ChangeRefusal::Archived),
         }
     }
 
@@ -316,13 +303,6 @@ impl dyn DeviceCore + '_ {
                 .await?
                 .map(|device| device.id),
             ConversationTarget::Device { device_id, .. } => Some(device_id.clone()),
-            ConversationTarget::Project { project_id } => Some(
-                store
-                    .project(project_id.clone())
-                    .await?
-                    .ok_or(ChangeRefusal::ProjectNotFound)?
-                    .device,
-            ),
         })
     }
 
@@ -343,12 +323,8 @@ impl dyn DeviceCore + '_ {
         to: ConversationTarget,
     ) -> Result<Option<Switched>, ChangeRefusal> {
         let store = self.store();
-        let current = store
-            .conversation(expected.id.clone())
-            .await?
-            .ok_or(ChangeRefusal::NotFound)?;
-        if current.archived() {
-            return Err(ChangeRefusal::Archived);
+        if store.conversation(expected.id.clone()).await?.is_none() {
+            return Err(ChangeRefusal::NotFound);
         }
         let from = self.resolve_target(expected).await?;
         let arriving = self.destination_device(&to).await?;
@@ -360,7 +336,7 @@ impl dyn DeviceCore + '_ {
             .switch_conversation_target(expected.id.clone(), expected.target.clone(), from, to, ends)
             .await?
         {
-            SwitchWrite::Switched { switch, revision, made } => Ok(Some(Switched { switch, revision, made })),
+            SwitchWrite::Switched { switch, revision } => Ok(Some(Switched { switch, revision })),
             SwitchWrite::Unchanged => Ok(None),
             SwitchWrite::Conflict => Err(ChangeRefusal::Conflict),
             SwitchWrite::Unselectable(reason) => Err(reason.into()),
@@ -402,11 +378,11 @@ impl dyn DeviceCore + '_ {
         }
     }
 
-    /// The held archive: one commit, then the devices the conversation reaches
+    /// The held release: one commit, then the devices the conversation reaches
     /// are told to let go of it.
-    pub async fn archive(&self, record: &ConversationRecord) -> Result<(), ChangeRefusal> {
+    pub async fn release(&self, record: &ConversationRecord) -> Result<(), ChangeRefusal> {
         let devices = self.release_devices(record).await?;
-        self.commit(&record.id, RecordChange::Archived(true)).await?;
+        self.commit(&record.id, RecordChange::Released(true)).await?;
         self.tell_release(&record.id, &devices, true);
         Ok(())
     }
@@ -439,7 +415,6 @@ impl dyn DeviceCore + '_ {
             // Another detach or a move to the device came first.
             ChangeOutcome::Unchanged => return Ok(false),
             ChangeOutcome::Missing => return Err(ChangeRefusal::NotFound),
-            ChangeOutcome::Archived => return Err(ChangeRefusal::Archived),
         }
         let reason = detached_reason(&detached.name);
         slot.withdraw_jobs_on(&device, &reason, |node| self.agent_works_on(&record.id, node, &device));

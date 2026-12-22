@@ -2,9 +2,8 @@
 //! a credential request's card, by the plugin and the call.
 //!
 //! A wait ends when its plugin says it no longer waits, when its call ends,
-//! when its conversation is archived, and when the core opens again, since
-//! the calls that waited ended with the run before. The sidebar marks a
-//! conversation with a wait the user has not read.
+//! when its conversation is released, and when the core opens again, since
+//! the calls that waited ended with the run before.
 
 use jush_web_api_protocol::ids::ConversationId;
 use rusqlite::params;
@@ -24,9 +23,9 @@ pub struct WaitForUser {
 
 impl CoreStore {
     /// Records that the call `call` of the plugin `plugin` waits for the
-    /// user of the conversation for `title`, unread, in place of what it
+    /// user of the conversation for `title`, said now, in place of what it
     /// said before. Answers whether it was recorded: a conversation that is
-    /// gone or archived takes none.
+    /// gone or released takes none.
     pub async fn wait_for_user(
         &self,
         plugin: String,
@@ -36,9 +35,9 @@ impl CoreStore {
     ) -> Result<bool, StorageError> {
         self.call(move |connection, now| {
             let written = connection.execute(
-                "INSERT INTO waits_for_user (plugin, call, conversation_id, title, created_at, read)
-                 SELECT ?1, ?2, id, ?4, ?5, 0 FROM conversations WHERE id = ?3 AND archived_at IS NULL
-                 ON CONFLICT (plugin, call) DO UPDATE SET title = excluded.title, read = 0",
+                "INSERT INTO waits_for_user (plugin, call, conversation_id, title, said_at)
+                 SELECT ?1, ?2, id, ?4, ?5 FROM conversations WHERE id = ?3 AND NOT released
+                 ON CONFLICT (plugin, call) DO UPDATE SET title = excluded.title, said_at = excluded.said_at",
                 params![plugin, call, conversation.as_str(), title, now.as_millisecond()],
             )?;
             Ok(written > 0)
@@ -68,7 +67,7 @@ impl CoreStore {
             connection
                 .prepare_cached(
                     "SELECT plugin, call, title FROM waits_for_user
-                     WHERE conversation_id = ?1 ORDER BY created_at, plugin, call",
+                     WHERE conversation_id = ?1 ORDER BY said_at, plugin, call",
                 )?
                 .query_map([conversation.as_str()], |row| {
                     Ok(WaitForUser {

@@ -1,4 +1,6 @@
-//! Conversations as the web app creates, lists and follows them.
+//! Conversations as a core keeps and runs them: how a program or a page
+//! creates one, reads and follows it. What Jush's server lists of them for
+//! the web app beside this is `listed.rs`'s.
 
 use std::collections::BTreeMap;
 
@@ -15,18 +17,18 @@ use serde_json::Value;
 use serde_with::rust::{double_option, unwrap_or_skip};
 
 use crate::error::ErrorCode;
-use crate::ids::{BrowserProfileName, ConversationId, DeviceId, ProjectId, ProviderId, WorkspaceId};
+use crate::ids::{BrowserProfileName, ConversationId, DeviceId, ProviderId};
 use crate::query::StrictBool;
 use crate::drafts::ConversationDraft;
 use crate::attached_devices::ConversationDevices;
 use crate::work::{HeldState, Work};
+use crate::listed::SuggestedReplies;
 use crate::saved::SavedListing;
 use crate::shares::ConversationShare;
-use crate::text::Trimmed;
 
-/// Where a conversation's work runs (`crates/core-store/src/selection.rs`): the user's Cloud, a directory on a paired device, or a
-/// project. A new conversation runs on the Cloud, in its session
-/// directory.
+/// Where a conversation's work runs (`crates/core-store/src/selection.rs`):
+/// the user's Cloud, or a directory on a paired device. A new conversation
+/// runs on the Cloud, in its session directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "kind",
@@ -53,18 +55,14 @@ pub enum ConversationTarget {
         #[garde(length(min = 1))]
         path: String,
     },
-    Project {
-        #[garde(skip)]
-        project_id: ProjectId,
-    },
 }
 
-/// `POST /conversations`: the id the web app chose for a new conversation,
-/// and what it starts with, so creating it is one request: the fields
-/// [`ConversationPatch`] takes except `archived`. They apply as part of the
-/// creation, and one that is refused refuses it. Its first message, when it
-/// has one, is admitted as the same message sent on the conversation's
-/// socket would be, once the record exists.
+/// `POST /conversations`: the id whoever makes it chose for a new
+/// conversation, and what it starts with, so creating it is one request: the
+/// fields [`ConversationPatch`] takes. They apply as part of the creation,
+/// and one that is refused refuses it. Its first message, when it has one,
+/// is admitted as the same message sent on the conversation's socket would
+/// be, once the record exists.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
 )]
@@ -72,27 +70,6 @@ pub enum ConversationTarget {
 pub struct CreateConversation {
     #[garde(skip)]
     pub id: ConversationId,
-    /// The workspace it is in, which its target's project, if it names one,
-    /// is in too.
-    #[garde(skip)]
-    pub workspace_id: WorkspaceId,
-    /// Its title, as a rename gives it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "Trimmed")]
-    #[garde(length(chars, min = 1))]
-    pub title: Option<Trimmed>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "bool")]
-    #[garde(skip)]
-    pub pinned: Option<bool>,
     /// Its model, as a switch names it.
     #[serde(
         default,
@@ -216,9 +193,8 @@ pub enum FirstMessageAnswer {
     Refused { refusal: Refusal },
 }
 
-/// What `POST /conversations` answers: the conversation as the list shows
-/// it, and its metadata, and what became of the first message the request
-/// carried.
+/// What `POST /conversations` answers: the conversation, its metadata, and
+/// what became of the first message the request carried.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedConversation {
@@ -234,70 +210,39 @@ pub struct CreatedConversation {
     pub first_message: Option<FirstMessageAnswer>,
 }
 
-/// A conversation as the list carries it: what the sidebar shows of it, and
-/// its work's tabs, which the page draws before it opens the
-/// conversation. What a page shows only of an open conversation is its
-/// [`ConversationMetadata`], and what the backend keeps for itself, such as
-/// the owner, stays out.
+/// A conversation as a core lists it: where it runs, on which model, and how
+/// it stands. Its settings and what else a page shows of an open one are its
+/// [`ConversationMetadata`]. The core names it by its id alone: a title, or
+/// what it belongs to, is its program's to keep.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSummary {
     pub id: ConversationId,
-    /// The workspace it is in.
-    pub workspace_id: WorkspaceId,
-    /// Its title; null while it is the placeholder, which holds no words
-    /// and which the page shows as New conversation in the reader's
-    /// language.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<String>")]
-    pub title: Option<String>,
-    pub archived: bool,
-    /// When it was archived; null while it is not.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<Timestamp>")]
-    pub archived_at: Option<Timestamp>,
-    pub pinned: bool,
-    /// The output revision the user last acknowledged.
-    #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub read_revision: u64,
     pub target: ConversationTarget,
-    /// The name git gave the linked worktree of its project it works in,
-    /// which the sidebar's row and the header show; null outside one
-    /// (`crates/core-store/src/selection.rs` § Worktrees).
+    /// Its model settings; null while it has no model yet.
     #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<String>")]
-    pub worktree: Option<String>,
+    #[schemars(with = "Nullable<ModelSettings>")]
+    pub model: Option<ModelSettings>,
     pub created_at: Timestamp,
+    /// When something last happened in it.
     pub updated_at: Timestamp,
     pub status: ConversationStatus,
     /// The output revision: it advances with each saved change of output,
     /// never with the user's input alone.
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub revision: u64,
-    /// How the latest turn the user asked for ended, while the user has not
-    /// read it; null otherwise. A turn another conversation or a plugin
-    /// started marks nothing.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<UnreadEnd>")]
-    pub unread: Option<UnreadEnd>,
     /// How many calls of the conversation's plugins wait for the user, such
     /// as a credential request's.
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub waits_for_user: u64,
-    /// How many of those the user has not read: the sidebar's needs-you mark
-    /// shows while this is above zero, and settles once the user reads the
-    /// conversation, as it does for an answer. The read acknowledgement reads
-    /// them with the output.
-    #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub unread_waits_for_user: u64,
     /// The conversation's work: its tabs under the revision that counts
-    /// its changes. The page draws the work's frame and tabs from it as soon
-    /// as the conversation is listed.
+    /// its changes. A page draws the work's frame and tabs from it as soon
+    /// as it lists the conversation.
     #[garde(dive)]
     pub work: Work,
 }
 
-/// What a page shows of an open conversation beside its sidebar entry, its
+/// What a page shows of an open conversation beside its summary, its
 /// agents and its transcripts: its settings. `GET /conversations/:id` answers
 /// it, and the socket sends it whole at each change; a list a menu shows,
 /// the saved messages and the shares, is read when the menu opens. Only a
@@ -347,14 +292,7 @@ pub struct ConversationMetadata {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<TurnSpeed>")]
     pub turn_speed: Option<TurnSpeed>,
-    /// The replies the user is likely to send after the root's latest
-    /// answer, as the small model wrote them, with the answer they follow;
-    /// null while none are kept, as before they arrive, after a turn that
-    /// did not answer, or with Suggested replies off.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<SuggestedReplies>")]
-    pub suggested_replies: Option<SuggestedReplies>,
-    /// What the conversation's rows of no agent cost, such as its titles';
+    /// What the conversation's rows of no agent cost, such as a title's;
     /// each agent's own is its entry's, and the conversation's is their sum.
     #[garde(dive)]
     pub other_cost: AgentCost,
@@ -438,43 +376,6 @@ pub struct EndedOutput {
     pub not_stored: Option<String>,
 }
 
-/// The replies the user is likely to send after an answer
-/// (`crates/agent-server/src/suggested_replies.rs`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SuggestedReplies {
-    /// The text block of the answer they follow.
-    pub block_id: BlockId,
-    /// At most three, the most likely first; empty when none was likely.
-    pub replies: Vec<String>,
-}
-
-/// `POST /conversations/:id/suggested-replies/used`: the user took one of the
-/// replies an answer offers, which the backend keeps to measure them by.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SuggestedReplyUsed {
-    /// The text block of the answer they follow.
-    #[garde(skip)]
-    pub block_id: BlockId,
-    /// The reply's place among them.
-    #[garde(skip)]
-    pub reply: u32,
-    #[serde(rename = "as")]
-    #[garde(skip)]
-    pub used_as: SuggestedReplyUse,
-}
-
-/// How the user took a suggested reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum SuggestedReplyUse {
-    /// A tap, which sent its words.
-    Sent,
-    /// Edit, which put its words into the composer.
-    Edited,
-}
-
 /// How far back `GET /conversations/:id/cost/recent` counts, as its `window`
 /// query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -520,7 +421,7 @@ pub struct RecentAgent {
     pub rate: Option<f64>,
 }
 
-/// `GET /conversations/:id`: one conversation as the sidebar lists it, its
+/// `GET /conversations/:id`: one conversation as the core lists it, its
 /// metadata, its agents at their version, and its root's request output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -538,7 +439,9 @@ pub struct ConversationDetail {
 }
 
 /// What the conversation's socket carries of the conversation itself, beside
-/// its agents' frames (`crates/core/src/conversation/lane.rs`).
+/// its agents' frames (`crates/core/src/conversation/lane.rs`). The draft,
+/// the saved messages, the shares and the suggested replies come from Jush's
+/// server alone, which keeps them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum ConversationFrame {
@@ -571,6 +474,16 @@ pub enum ConversationFrame {
     /// The conversation's shares, whole, with their entity tag, at each change
     /// a page follows.
     Shares { shares: ConversationShares, etag: String },
+    /// The replies the user is likely to send after the root's latest
+    /// answer, as the small model wrote them, with the answer they follow, at
+    /// each change of them; null while none are kept, as before they arrive,
+    /// after a turn that did not answer, or with Suggested Replies off.
+    SuggestedReplies {
+        #[serde(deserialize_with = "Option::deserialize")]
+        #[schemars(with = "Nullable<SuggestedReplies>")]
+        replies: Option<SuggestedReplies>,
+        etag: String,
+    },
 }
 
 /// How one top-level field of a value changed.
@@ -671,15 +584,6 @@ pub struct ModelSettings {
     pub service_tier_id: Option<String>,
 }
 
-/// How a turn the user asked for and has not read ended: the sidebar's dot
-/// is green for an answer and red for an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum UnreadEnd {
-    Answered,
-    Failed,
-}
-
 /// Where a conversation stands: running or compacting while a model of its
 /// live tree works, awaiting commands while it runs only for a command it
 /// awaits, resuming while Jush takes up by itself a turn a restart of the
@@ -704,28 +608,11 @@ pub enum ConversationStatus {
     Idle,
 }
 
-/// `GET /conversations`: the caller's conversations: those not archived in
-/// sidebar order, pinned first, or the archived ones, the last archived first.
+/// `GET /conversations`: the core's conversations, the one last active
+/// first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Conversations {
     pub conversations: Vec<ConversationSummary>,
-}
-
-/// `?archived=true|false`: the archived conversations, or the others.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-pub struct ConversationsQuery {
-    #[serde(default)]
-    pub archived: StrictBool,
-}
-
-/// `POST /conversations/:id/read`: the output revision the page showed.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
-)]
-#[serde(deny_unknown_fields)]
-pub struct ReadRequest {
-    #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub revision: u64,
 }
 
 /// `?latest=true[&blocks=]|before=|after=|around=&edge=` of
@@ -862,32 +749,6 @@ pub struct CommandOrigin {
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationPatch {
-    /// A rename: 1 to 256 characters after trimming.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "Trimmed")]
-    #[garde(length(chars, min = 1))]
-    pub title: Option<Trimmed>,
-    /// Archive, or restore.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "bool")]
-    #[garde(skip)]
-    pub archived: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "bool")]
-    #[garde(skip)]
-    pub pinned: Option<bool>,
     /// A switch to this model, with the effort and the tier this patch
     /// names, and the model's first effort and the vendor's default tier for
     /// a part it leaves out.
@@ -994,9 +855,6 @@ pub struct ModelChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PatchField {
-    Title,
-    Archived,
-    Pinned,
     Model,
     ThinkingEffort,
     ServiceTierId,
@@ -1029,58 +887,13 @@ pub enum FieldResult {
 }
 
 /// The answer of a patch: the conversation as it is now, and each field's
-/// result in the order they were applied, the archive first.
+/// result in the order they were applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConversationUpdate {
     pub conversation: ConversationSummary,
     /// Its metadata as the patch left it, such as the model it set.
     pub metadata: ConversationMetadata,
     pub results: Vec<FieldResult>,
-}
-
-/// `POST /conversations/batch`: patches, each of one of the
-/// caller's conversations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(deny_unknown_fields)]
-pub struct ConversationBatch {
-    #[garde(length(min = 1), dive)]
-    pub items: Vec<BatchItem>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(deny_unknown_fields)]
-pub struct BatchItem {
-    #[garde(skip)]
-    pub id: ConversationId,
-    #[garde(dive)]
-    pub patch: ConversationPatch,
-}
-
-/// The answer of a batch: an outcome per item, in the order given.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BatchAnswer {
-    pub results: Vec<BatchResult>,
-}
-
-/// One item's outcome: its patch's answer, or why the item was refused,
-/// such as a conversation the caller does not have.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum BatchResult {
-    Updated {
-        id: ConversationId,
-        conversation: Box<ConversationSummary>,
-        results: Vec<FieldResult>,
-    },
-    Refused {
-        id: ConversationId,
-        code: ErrorCode,
-        message: String,
-    },
 }
 
 /// `POST /conversations/:id/agents/:node/messages`: a message of the user's
@@ -1140,8 +953,8 @@ fn one_fork_end(before: &Option<TurnId>) -> impl FnOnce(&Option<BlockId>, &()) -
     }
 }
 
-/// The answer of a Fork: the new conversation as the list shows it, and its
-/// metadata, whose model settings are the ones it inherited from its source.
+/// The answer of a Fork: the new conversation and its metadata, whose model
+/// settings are the ones it inherited from its source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ForkAnswer {
     pub conversation: ConversationSummary,

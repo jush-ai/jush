@@ -5,22 +5,22 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use jush_core_store::sidebar::Reorder;
+use jush_backend_conversation_list::order::Reorder;
 use jush_core_sync::Part;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::sidebar::SidebarReorder;
 
-use crate::body::JsonBody;
-use crate::error::ApiError;
-use crate::caller::Principal;
-use jush_core::services::CoreServices;
+use jush_core_api::body::JsonBody;
+use jush_core_api::error::ApiError;
+use jush_core_api::caller::Principal;
+use jush_backend_user_shard::services::Services;
 
 pub(crate) async fn reorder(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     JsonBody(request): JsonBody<SidebarReorder>,
 ) -> Result<StatusCode, ApiError> {
-    let store = services.vault.stores().store_of(&user).await?;
+    let store = services.lists.of(&user).await?;
     let (reorder, changed, missing) = match request {
         SidebarReorder::Conversation { id, before_id } => (
             store

@@ -59,6 +59,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use futures_util::future::LocalBoxFuture;
+use jush_conversation_list_protocol::FromList;
 use jush_plugin_interface::{
     CommandPlugin, Manifest, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply, Request, UserId,
 };
@@ -109,6 +110,10 @@ pub enum FromServer {
     /// message whose facts are `facts`: that run ends Notified. Answered
     /// with null.
     Notified { facts: Map<String, Value> },
+    /// What the user's list of conversations tells the plugins that follow
+    /// it. Answered with null.
+    #[serde(untagged)]
+    List(FromList),
 }
 
 /// A call of a schedule's URL as the server received it.
@@ -291,6 +296,7 @@ impl Plugin for Instance {
                     Ok(Reply::Done)
                 }
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::PageState { conversation: None, .. } => Ok(Reply::State {
@@ -323,15 +329,11 @@ impl Plugin for Instance {
                     state.conversation_deleted(&conversation, &port).await?;
                     Ok(Reply::Done)
                 }
-                // The scheduler looks again, and follows the archive or the
-                // restore it finds (`State::fire_due`).
-                Request::ConversationArchived { .. } => {
-                    state.changed(&port).await;
-                    Ok(Reply::Done)
-                }
                 // A fork starts with no schedules: each wakes the
                 // conversation it was made in.
-                Request::ConversationCreated { .. } | Request::ConversationForked { .. } => Ok(Reply::Done),
+                Request::ConversationCreated { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationMoved { .. } => Ok(Reply::Done),
                 Request::Starter { message, .. } => {
                     let message: FromServer = serde_json::from_value(message)
                         .map_err(|error| PluginError::failed(format!("the server's message does not read: {error}")))?;
@@ -339,6 +341,12 @@ impl Plugin for Instance {
                         FromServer::Call { schedule, call } => encode(state.hook_call(&schedule, call, &port).await?),
                         FromServer::Notified { facts } => {
                             state.notified(&facts, &port).await?;
+                            Value::Null
+                        }
+                        // The scheduler looks again, and follows the archive
+                        // or the restore it finds (`State::fire_due`).
+                        FromServer::List(FromList::Archived { .. }) => {
+                            state.changed(&port).await;
                             Value::Null
                         }
                     };

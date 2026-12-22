@@ -1,10 +1,8 @@
 //! What names a user's blobs: the records a collection of the user's namespace
 //! reads before it removes a blob.
 //!
-//! In the control database:
+//! In the core's database:
 //!
-//! - the drafts of the user's conversations and the messages they keep saved for
-//!   later;
 //! - the plugins' values and device directories;
 //! - the files of the media jobs no call collected yet.
 //!
@@ -30,25 +28,24 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::StorageError;
 use super::columns::{decode, json};
 use super::store::CoreStore;
-use super::drafts::draft_blobs;
 use super::media_jobs::media_job_blobs;
 use super::plugin_values::plugin_blobs;
 
-/// What the control database says about a user's blobs.
+/// What the core's database says about a user's blobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ControlReferences {
     /// The blobs its records name, and those of the uploads recorded since
     /// the time asked about.
     pub blobs: BTreeSet<BlobRef>,
-    /// The databases that may name more: the user's conversations', archived
-    /// ones included, and those of the Forks the user has under way, whose
-    /// destination is not published yet.
+    /// The databases that may name more: the user's conversations', and those
+    /// of the Forks the user has under way, whose destination is not
+    /// published yet.
     pub databases: Vec<ConversationId>,
 }
 
 impl CoreStore {
-    /// The references of `owner`'s blobs in the control database, read in
-    /// one transaction, with the blob of each upload recorded after
+    /// The references of the blobs in the core's database, read in one
+    /// transaction, with the blob of each upload recorded after
     /// `uploads_since`.
     pub async fn blob_references(
         &self,
@@ -57,7 +54,6 @@ impl CoreStore {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let mut references = ControlReferences::default();
-            references.blobs.extend(draft_blobs(&transaction, None)?);
             references.blobs.extend(plugin_blobs(&transaction)?);
             references.blobs.extend(media_job_blobs(&transaction)?);
             {
@@ -118,17 +114,9 @@ impl CoreStore {
 }
 
 impl CoreStore {
-    /// Whether `conversation` names `blob`: its database, its draft or the
-    /// messages saved for it, as a page that shows it alone reads them.
+    /// Whether `conversation`'s database names `blob`, as a page that shows
+    /// the conversation alone reads it.
     pub async fn conversation_names_blob(&self, conversation: ConversationId, blob: BlobRef) -> Result<bool, StorageError> {
-        let of = conversation.clone();
-        let wanted = blob.clone();
-        let drafted = self
-            .call(move |connection, _| Ok(draft_blobs(connection, Some(&of))?.contains(&wanted)))
-            .await?;
-        if drafted {
-            return Ok(true);
-        }
         Ok(self
             .databases()
             .read(&conversation, move |connection| names_blob(connection, &blob))

@@ -326,7 +326,14 @@ function copyOf(conversation: Conversation): ConversationCopy | null {
     ...conversation.subagents.map((agent) => subagentEntry(toRaw(agent))),
     ...conversation.sides.flatMap((side) => sideEntry(toRaw(side))),
   ]
-  return { metadata: toRaw(metadata), run: conversation.metadataRun, agents: { version: toRaw(version), entries }, attachments: toRaw(conversation.attachmentDescriptions), replyBlocks: knownBlocks(conversation) }
+  return {
+    metadata: toRaw(metadata),
+    run: conversation.metadataRun,
+    agents: { version: toRaw(version), entries },
+    suggestedReplies: toRaw(conversation.suggestedReplies),
+    attachments: toRaw(conversation.attachmentDescriptions),
+    replyBlocks: knownBlocks(conversation),
+  }
 }
 
 /** A child as its entry says it. */

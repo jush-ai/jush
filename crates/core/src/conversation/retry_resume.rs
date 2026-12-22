@@ -196,8 +196,8 @@ impl Core {
     /// off.".
     ///
     /// Answers whether the turn resumed; false when the backend would refuse the
-    /// user's Resume, as for an archived conversation, or the last turn did not
-    /// end as `ended` expects.
+    /// user's Resume, as when a plugin refuses it, or the last turn did not end
+    /// as `ended` expects.
     pub(crate) async fn resume_unfinished_turn(
         &self,
         conversation: &ConversationId,

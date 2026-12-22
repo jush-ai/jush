@@ -64,7 +64,7 @@ use jush_web_api_protocol::state::{PageMessage, SyncEvent, SyncFollow, SyncFollo
 
 use crate::caller::{Caller, CallerPage};
 use crate::page::PageScope;
-use crate::state::{is_core_part, read_core_part};
+use crate::state::read_core_part;
 use jush_core::{Lane, LaneClose, LaneEnd, LaneGone, LaneMessage, LaneReader, Core};
 
 /// How a channel ended.
@@ -361,11 +361,12 @@ impl Channel<'_> {
         {
             return Ok(None);
         }
-        let read = if is_core_part(part) {
-            read_core_part(self.core, part).await
-        } else {
-            let caller_page = self.caller_page.borrow();
+        let caller_page = self.caller_page.borrow();
+        let read = if caller_page.reads(part) {
             caller_page.read(self.core, part).await
+        } else {
+            drop(caller_page);
+            read_core_part(self.core, part).await
         };
         let read = match (read, self.scope) {
             (Ok(Some(event)), Some(scope)) => crate::page::event(scope, self.core, event).await,

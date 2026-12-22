@@ -202,6 +202,12 @@ pub enum ErrorCode {
     ConversationUnreadable,
     /// The conversation is archived: restore it first.
     ConversationArchived,
+    /// A plugin of the program's refused what would start in the
+    /// conversation, such as a message; the message is its reason.
+    RunRefused,
+    /// The user's small model did not answer what a program asked it beside
+    /// a conversation; the message is why.
+    SmallRequestFailed,
     /// An answer's share names a block that is not the text that ends the
     /// agent's reply to a message.
     ShareTargetInvalid,

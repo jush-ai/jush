@@ -4,7 +4,7 @@
 //! After a deletion, in the background, a blob is removed, and so is each upload
 //! record of it, when:
 //!
-//! - no remaining record of the user names it;
+//! - no remaining record of the user names it, the core's or its starter's;
 //! - it was written more than a day ago;
 //! - it was not put again since.
 //!
@@ -109,6 +109,12 @@ impl Core {
             .await
             .map_err(|error| format!("the control records cannot be read: {error}"))?;
         let mut referenced = control.blobs;
+        referenced.extend(
+            self.starter()
+                .named_blobs()
+                .await
+                .map_err(|error| format!("what the starter keeps cannot be read: {error}"))?,
+        );
         for id in control.databases {
             let named = self.store().databases()
                 .read(&id, conversation_blobs)

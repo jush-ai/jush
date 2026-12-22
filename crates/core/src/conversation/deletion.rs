@@ -1,7 +1,7 @@
 //! Deleting a conversation (`crates/core-store/src/deletions.rs`).
 //!
 //! Nothing refuses a deletion. Its work stops as Stop stops it, its subagents
-//! and commands included, and its streams and device operations end as an archive
+//! and commands included, and its streams and device operations end as a release
 //! ends them. Then, in order:
 //!
 //! 1. One transaction of the control database removes its records and records
@@ -10,8 +10,8 @@
 //! 3. Its connected devices are told to let go of it, which closes its tabs in
 //!    the conversation browser; the others are told by their next `hello`,
 //!    which names the conversations they hold.
-//! 4. The plugins that keep something of a conversation are told, and its
-//!    database goes.
+//! 4. The plugins that keep something of a conversation are told, and the
+//!    starter, and its database goes.
 //! 5. The pending record goes last.
 //!
 //! The owner's blob namespace is collected after it (`lifecycle::collection`).
@@ -20,7 +20,7 @@ use jush_core_store::StorageError;
 use jush_core_device_access::access::Leaving;
 use jush_core_device_access::root_of;
 use jush_core_sync::Part;
-use jush_web_api_protocol::ids::{ConversationId, WorkspaceId};
+use jush_web_api_protocol::ids::ConversationId;
 
 use crate::Core;
 
@@ -31,23 +31,7 @@ impl Core {
     /// records go leaves the conversation as it was; one after leaves the
     /// deletion pending, and the next start finishes it.
     pub async fn delete_conversation(&self, id: &ConversationId) -> Result<bool, StorageError> {
-        self.delete_conversation_in(id, None).await
-    }
-
-    /// [`Self::delete_conversation`], of a conversation still in `workspace`
-    /// when it names one: one moved out meanwhile is not deleted, and answers
-    /// false.
-    pub async fn delete_conversation_in(
-        &self,
-        id: &ConversationId,
-        workspace: Option<&WorkspaceId>,
-    ) -> Result<bool, StorageError> {
-        let Some(record) = self
-            .store()
-            .conversation(id.clone())
-            .await?
-            .filter(|record| workspace.is_none_or(|workspace| record.workspace == *workspace))
-        else {
+        let Some(record) = self.store().conversation(id.clone()).await? else {
             return Ok(false);
         };
         let root = root_of(&record.id);
@@ -88,16 +72,13 @@ impl Core {
         // fork of it under way finishes first, its plugins told
         // (`fork.rs`).
         let lifecycle = self.lifecycle().acquire().await;
-        let Some(id) = self.store().delete_conversation(record.id, workspace.cloned())
-            .await?
-        else {
+        let Some(id) = self.store().delete_conversation(record.id).await? else {
             return Ok(false);
         };
         self.mark(Part::Conversation(id.clone()));
         self.agent().close_tree(&root).await;
         drop(stopped);
         self.titles().abort(&id);
-        self.suggested_replies().stop(&id);
         self.stop_idle(&id);
         // Step 3: its devices let go of what they hold for it, its Chrome with
         // its tabs among them; nothing waits for them.

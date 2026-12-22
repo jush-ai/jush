@@ -6,7 +6,7 @@ import MoveConversationDialog from '@jush-agent/web-ui/targets/MoveConversationD
 import { useMoveQuestion } from '@jush-agent/web-ui/targets/move-question'
 import { homePath } from '@jush-agent/web-ui/files/paths'
 import { appOverlayStore } from '@jush-agent/web-ui/overlay/appOverlay'
-import type { ConversationTarget } from '@jush-agent/protocol'
+import type { ListedTarget } from '@jush-agent/protocol'
 import type { Conversation, Project } from '../state/types'
 import { useResources } from '../state/resources'
 import { targetKindOf, deviceLabel } from '../state/devices'
@@ -60,7 +60,7 @@ const devices = keptComputed(() =>
 const moveQuestion = useMoveQuestion()
 
 /** Where `target` is, as the dialog names it: its device, and its directory as a person reads it. */
-function place(target: ConversationTarget): { device: string; directory: string | null } {
+function place(target: ListedTarget): { device: string; directory: string | null } {
   if (target.kind === 'cloud') {
     // Without a directory the Cloud runs it in one of its own, which the backend names.
     return { device: deviceLabel('cloud', null), directory: target.path ?? null }
@@ -75,7 +75,7 @@ function place(target: ConversationTarget): { device: string; directory: string 
   return { device: label, directory: path === null ? null : homePath(path, device?.home) }
 }
 
-function sameTarget(a: ConversationTarget, b: ConversationTarget): boolean {
+function sameTarget(a: ListedTarget, b: ListedTarget): boolean {
   switch (a.kind) {
     case 'cloud':
       return b.kind === 'cloud' && a.path === b.path
@@ -90,7 +90,7 @@ function sameTarget(a: ConversationTarget, b: ConversationTarget): boolean {
  * Moves the conversation to `target`: at once while it has sent nothing,
  * otherwise once the user answers the dialog. Answers whether it moved.
  */
-function move(target: ConversationTarget): Promise<boolean> {
+function move(target: ListedTarget): Promise<boolean> {
   if (locked.value !== undefined) {
     return Promise.resolve(false)
   }

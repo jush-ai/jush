@@ -2,13 +2,14 @@ import { baseName } from '@jush-agent/utils'
 import { createEventHook } from '@vueuse/core'
 import { z } from 'zod'
 import { workflowChoiceSchema } from '@jush-agent/plugin-workflows'
-import { schemaRefusal, conversationSummarySchema, draftFileSchema } from '@jush-agent/protocol'
+import { schemaRefusal, listedConversationSchema, draftFileSchema } from '@jush-agent/protocol'
 import { waitingCommentSchema } from '@jush-agent/web-ui/agent/comments/comments'
 import { messageEditStateSchema } from '@jush-agent/web-ui/agent/message-editing'
 import { modelSettingsSchema } from '@jush-agent/web-ui/agent/model-selection'
 import { copiedStoredFileSchema } from '@jush-agent/web-ui/agent/message-input/copied-message'
 import { IndexedDatabase } from '@jush-agent/web-ui/infra/indexed-db'
 import { pageLog } from '@jush-agent/web-ui/infra/log'
+import { programOwner } from '../program-page'
 import { holds } from '../state/account-owner'
 import { EARLIER_DRAFTS } from '../state/renamed'
 
@@ -92,7 +93,7 @@ export const draftSchema = z.object({
   local: z
     .object({
       phase: z.enum(['draft', 'pending']),
-      conversation: conversationSummarySchema.pick({
+      conversation: listedConversationSchema.pick({
         id: true,
         title: true,
         pinned: true,
@@ -586,7 +587,7 @@ function moveScroll(userId: string, key: IDBValidKey, place: IDBValidKey): Promi
     const saved = store.get(place)
     saved.onsuccess = () => {
       const value = draft.result
-      if (!value?.scroll || !holds(userId))
+      if (!value?.scroll || !keeps(userId))
         return
       if (saved.result === undefined || !draftSchema.shape.scroll.safeParse(saved.result).success)
         store.put(value.scroll, place)
@@ -621,7 +622,7 @@ export async function readDraft(
 }
 
 async function writeRecord(userId: string, key: IDBValidKey, value: SavedDraft | NonNullable<SavedDraft['scroll']>): Promise<void> {
-  if (!holds(userId)) {
+  if (!keeps(userId)) {
     return
   }
   await draftStorage('readwrite', (store) => {
@@ -638,6 +639,11 @@ export function writeDraft(userId: string, conversationId: string, draft: SavedD
 
 export function writeScroll(userId: string, conversationId: string, scroll: NonNullable<SavedDraft['scroll']>): Promise<void> {
   return writeRecord(userId, scrollKey(userId, conversationId), scroll)
+}
+
+/** Whether the page may write drafts as `userId`'s: the browser's data is that account's, or the page is a program's of that name. */
+function keeps(userId: string): boolean {
+  return holds(userId) || programOwner() === userId
 }
 
 /** The drafts of the user's new conversations; a record that does not decode is dropped, and every other is read. */
@@ -758,7 +764,7 @@ function lastWordsKey(userId: string, conversationId: string): string {
 }
 
 export function writeLastWords(userId: string, conversationId: string, words: LastWords): void {
-  if (!holds(userId)) {
+  if (!keeps(userId)) {
     return
   }
   try {

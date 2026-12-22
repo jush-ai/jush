@@ -18,6 +18,8 @@
 //!   transaction, so a message is never both saved and in the draft. An edit
 //!   writes a message in its place and never touches the draft.
 
+use std::collections::BTreeSet;
+
 use jush_shared_types::{Timestamp, TurnId};
 use jush_web_api_protocol::drafts::{DraftWritten, Revisions};
 use jush_web_api_protocol::ids::{AttachmentId, ConversationId, SavedMessageId, ProjectId};
@@ -28,10 +30,13 @@ use jush_web_api_protocol::saved::{
 use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::StorageError;
-use super::columns::{count, decode, instant, json, to_json};
-use super::store::CoreStore;
-use super::drafts::{StagedFile, Stored, Version, archived, staged_version, stored, write};
+use jush_core_store::StorageError;
+use jush_core_store::columns::{count, decode, instant, json, to_json};
+use crate::store::ListStore;
+use crate::conversations::archived;
+use crate::drafts::{StagedFile, Stored, Version, stored, write};
+use crate::places::members;
+use crate::projects::ProjectsChanged;
 
 const TABLE: &str = "saved_messages";
 
@@ -44,6 +49,8 @@ const KEPT: SignedDuration = SignedDuration::from_hours(24);
 /// Why the list was left as it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedRefusal {
+    /// The list has no such conversation.
+    ConversationNotFound,
     /// The conversation is archived.
     Archived,
     /// The caller has no upload of this id.
@@ -119,13 +126,13 @@ pub enum ScopeSwitch {
     DestinationInvalid,
 }
 
-impl CoreStore {
+impl ListStore {
     /// The conversation's messages saved for later as the composer lists
     /// them, newest first, with the list's revision: each with its text's
     /// opening and length, which the database cuts, so a long text never
     /// leaves it whole.
     pub async fn saved_listing(&self, conversation: ConversationId) -> Result<SavedListing, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(Some(&conversation.clone()), move |connection, _| {
             let transaction = connection.transaction()?;
             let revision = stored(&transaction, &conversation)?
                 .map_or(0, |draft| draft.saved_revision);
@@ -155,7 +162,7 @@ impl CoreStore {
         conversation: ConversationId,
         id: String,
     ) -> Result<Option<SavedMessage>, StorageError> {
-        self.call(move |connection, _| saved(connection, &list_of(connection, &conversation)?, &id))
+        self.placed(Some(&conversation.clone()), move |connection, _| saved(connection, &list_of(connection, &conversation)?, &id))
             .await
     }
 
@@ -163,7 +170,7 @@ impl CoreStore {
     /// its project while the project keeps its messages per project, and
     /// itself otherwise.
     pub async fn saved_sharers(&self, conversation: ConversationId) -> Result<SavedSharers, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(None, move |connection, _| {
             let list = list_of(connection, &conversation)?;
             Ok(SavedSharers {
                 conversations: sharers(connection, &list)?,
@@ -185,7 +192,7 @@ impl CoreStore {
         scope: SavedScope,
         to: Option<ConversationId>,
     ) -> Result<ScopeSwitch, StorageError> {
-        self.call(move |connection, now| {
+        self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
             let current: Option<String> = transaction
                 .query_row(
@@ -204,7 +211,7 @@ impl CoreStore {
                 SavedScope::Project => {
                     transaction.execute(
                         "UPDATE saved_messages SET project_id = ?1, conversation_id = NULL
-                         WHERE conversation_id IN (SELECT id FROM conversations WHERE target_project_id = ?1)",
+                         WHERE conversation_id IN (SELECT conversation_id FROM members WHERE project_id = ?1)",
                         [project.as_str()],
                     )?;
                 }
@@ -220,8 +227,9 @@ impl CoreStore {
                         };
                         let inside = transaction
                             .query_row(
-                                "SELECT id FROM conversations
-                                 WHERE id = ?1 AND target_project_id = ?2 AND archived_at IS NULL",
+                                "SELECT conversation.id FROM conversations conversation
+                                   JOIN members member ON member.conversation_id = conversation.id
+                                 WHERE conversation.id = ?1 AND member.project_id = ?2 AND archived_at IS NULL",
                                 params![to.as_str(), project.as_str()],
                                 |row| row.get::<_, String>(0),
                             )
@@ -264,10 +272,11 @@ impl CoreStore {
         text: String,
         files: Vec<StagedFile>,
     ) -> Result<Result<FromDraftAnswer, SavedRefusal>, StorageError> {
-        self.call(move |connection, now| {
+        let version = self.staged_version(text, files).await?;
+        self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
             let list = list_of(&transaction, &conversation)?;
-            let version = match staged(&transaction, &list, &conversation, &id, text, files)? {
+            let version = match staged(&transaction, &list, &conversation, &id, version)? {
                 Ok(Staged::New(version)) => version,
                 Ok(Staged::Again(message)) => {
                     let draft = stored(&transaction, &conversation)?
@@ -316,10 +325,11 @@ impl CoreStore {
         text: String,
         files: Vec<StagedFile>,
     ) -> Result<Result<SavedAnswer, SavedRefusal>, StorageError> {
-        self.call(move |connection, now| {
+        let version = self.staged_version(text, files).await?;
+        self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
             let list = list_of(&transaction, &conversation)?;
-            let message = match staged(&transaction, &list, &conversation, &id, text, files)? {
+            let message = match staged(&transaction, &list, &conversation, &id, version)? {
                 Ok(Staged::New(version)) => {
                     let message = insert(&transaction, &list, &id, version, now)?;
                     raise_list(&transaction, &list, now)?;
@@ -346,15 +356,15 @@ impl CoreStore {
         text: String,
         files: Vec<StagedFile>,
     ) -> Result<Result<SavedAnswer, SavedRefusal>, StorageError> {
-        self.call(move |connection, now| {
+        let version = match self.staged_version(text, files).await? {
+            Ok(version) => version,
+            Err(missing) => return Ok(Err(SavedRefusal::UploadNotFound(missing))),
+        };
+        self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
-            if archived(&transaction, &conversation)? {
-                return Ok(Err(SavedRefusal::Archived));
+            if let Some(refusal) = refused(&transaction, &conversation)? {
+                return Ok(Err(refusal));
             }
-            let version = match staged_version(&transaction, text, files)? {
-                Ok(version) => version,
-                Err(missing) => return Ok(Err(SavedRefusal::UploadNotFound(missing))),
-            };
             let list = list_of(&transaction, &conversation)?;
             let Some(kept) = saved(&transaction, &list, &id)? else {
                 return Ok(Err(SavedRefusal::NotFound));
@@ -386,10 +396,10 @@ impl CoreStore {
         conversation: ConversationId,
         id: String,
     ) -> Result<Result<(Revisions, Option<SavedMessage>), SavedRefusal>, StorageError> {
-        self.call(move |connection, now| {
+        self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
-            if archived(&transaction, &conversation)? {
-                return Ok(Err(SavedRefusal::Archived));
+            if let Some(refusal) = refused(&transaction, &conversation)? {
+                return Ok(Err(refusal));
             }
             let list = list_of(&transaction, &conversation)?;
             let removed = remove(&transaction, &list, &id)?;
@@ -413,7 +423,7 @@ impl CoreStore {
         id: String,
         turn: TurnId,
     ) -> Result<bool, StorageError> {
-        self.call(move |connection, now| {
+        self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
             forget_old(&transaction, now)?;
             let list = list_of(&transaction, &conversation)?;
@@ -477,6 +487,15 @@ fn revisions(connection: &Connection, conversation: &ConversationId) -> Result<R
         .map_or(Revisions { draft: 0, saved: 0 }, |draft| draft.revisions()))
 }
 
+/// Why the list the conversation shows takes no change, if it takes none.
+fn refused(connection: &Connection, conversation: &ConversationId) -> Result<Option<SavedRefusal>, StorageError> {
+    Ok(match archived(connection, conversation)? {
+        None => Some(SavedRefusal::ConversationNotFound),
+        Some(true) => Some(SavedRefusal::Archived),
+        Some(false) => None,
+    })
+}
+
 /// What a save names.
 enum Staged {
     /// A message the list may keep: its conversation not archived, every
@@ -495,8 +514,7 @@ fn staged(
     list: &SavedList,
     conversation: &ConversationId,
     id: &SavedMessageId,
-    text: String,
-    files: Vec<StagedFile>,
+    version: Result<Version, AttachmentId>,
 ) -> Result<Result<Staged, SavedRefusal>, StorageError> {
     let kept_by: Option<(Option<String>, Option<String>)> = connection
         .query_row(
@@ -513,10 +531,10 @@ fn staged(
     if elsewhere {
         return Ok(Err(SavedRefusal::IdTaken));
     }
-    if archived(connection, conversation)? {
-        return Ok(Err(SavedRefusal::Archived));
+    if let Some(refusal) = refused(connection, conversation)? {
+        return Ok(Err(refusal));
     }
-    let version = match staged_version(connection, text, files)? {
+    let version = match version {
         Ok(version) => version,
         Err(missing) => return Ok(Err(SavedRefusal::UploadNotFound(missing))),
     };
@@ -658,9 +676,8 @@ fn raise_list(connection: &Connection, list: &SavedList, now: Timestamp) -> Resu
 pub(crate) fn list_of(connection: &Connection, conversation: &ConversationId) -> Result<SavedList, StorageError> {
     let project: Option<String> = connection
         .prepare_cached(
-            "SELECT project.id FROM conversations conversation
-             JOIN projects project ON project.id = conversation.target_project_id
-             WHERE conversation.id = ?1 AND project.saved_scope = 'project'",
+            "SELECT project.id FROM members member JOIN projects project ON project.id = member.project_id
+             WHERE member.conversation_id = ?1 AND project.saved_scope = 'project'",
         )?
         .query_row([conversation.as_str()], |row| row.get(0))
         .optional()?;
@@ -676,15 +693,6 @@ fn sharers(connection: &Connection, list: &SavedList) -> Result<Vec<Conversation
         SavedList::Conversation(conversation) => Ok(vec![conversation.clone()]),
         SavedList::Project(project) => members(connection, project),
     }
-}
-
-/// The conversations of the project `project`, archived ones included.
-fn members(connection: &Connection, project: &ProjectId) -> Result<Vec<ConversationId>, StorageError> {
-    connection
-        .prepare_cached("SELECT id FROM conversations WHERE target_project_id = ?1")?
-        .query_map([project.as_str()], |row| row.get::<_, String>(0))?
-        .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
-        .collect()
 }
 
 /// Whether the project `project` keeps its saved messages per project.
@@ -704,66 +712,89 @@ pub(crate) fn scope_column(scope: SavedScope) -> &'static str {
     }
 }
 
-/// What a move of `conversation` from the project `from` to the project `to`,
-/// either none for outside projects, does to the saved messages, after the
-/// move is written: into a project that keeps them per project, its own
-/// join the project's; out of one, it shows its own again, which is empty.
+/// What a move of `conversation` into another directory does to the saved
+/// messages, after the move: into a project that keeps them per project, its
+/// own join the project's; anywhere else it shows its own, which are none when
+/// it comes out of such a project. Answers what changed: the project that
+/// keeps more, and the conversations whose list did, whose pages read it
+/// again.
 pub(crate) fn moved(
     connection: &Connection,
     conversation: &ConversationId,
-    from: Option<&ProjectId>,
-    to: Option<&ProjectId>,
     now: Timestamp,
-) -> Result<(), StorageError> {
-    if from == to {
-        return Ok(());
+) -> Result<ProjectsChanged, StorageError> {
+    let any_shared: bool =
+        connection.query_row("SELECT EXISTS (SELECT 1 FROM projects WHERE saved_scope = 'project')", [], |row| row.get(0))?;
+    if !any_shared {
+        return Ok(ProjectsChanged::default());
     }
-    let into = match to {
-        Some(to) if shared(connection, to)? => Some(to),
-        _ => None,
+    let joined = joins(connection, conversation, now)?;
+    if !joined.is_empty() {
+        return Ok(ProjectsChanged { projects: true, conversations: joined });
+    }
+    raise(connection, conversation, now)?;
+    Ok(ProjectsChanged { projects: false, conversations: BTreeSet::from([conversation.clone()]) })
+}
+
+/// Puts what `conversation` keeps as its own into its project's list, where
+/// the project keeps one; answers the conversations that show the list when
+/// that changed it, and none otherwise.
+fn joins(connection: &Connection, conversation: &ConversationId, now: Timestamp) -> Result<BTreeSet<ConversationId>, StorageError> {
+    let list = list_of(connection, conversation)?;
+    let SavedList::Project(project) = &list else {
+        return Ok(BTreeSet::new());
     };
-    let left = match from {
-        Some(from) => shared(connection, from)?,
-        None => false,
-    };
-    if let Some(into) = into {
-        let joined = connection.execute(
-            "UPDATE saved_messages SET project_id = ?2, conversation_id = NULL WHERE conversation_id = ?1",
-            params![conversation.as_str(), into.as_str()],
-        )?;
-        if joined > 0 {
-            raise_list(connection, &SavedList::Project(into.clone()), now)?;
-            return Ok(());
+    let joined = connection.execute(
+        "UPDATE saved_messages SET project_id = ?2, conversation_id = NULL WHERE conversation_id = ?1",
+        params![conversation.as_str(), project.as_str()],
+    )?;
+    if joined == 0 {
+        return Ok(BTreeSet::new());
+    }
+    Ok(raise_list(connection, &list, now)?.into_iter().collect())
+}
+
+/// Puts what conversations keep as their own into the lists of the projects
+/// they are in, where the projects keep one, as a move that ended halfway
+/// left it; answers how many conversations did.
+pub(crate) fn settle(connection: &Connection, now: Timestamp) -> Result<usize, StorageError> {
+    let keepers: Vec<ConversationId> = connection
+        .prepare("SELECT DISTINCT conversation_id FROM saved_messages WHERE conversation_id IS NOT NULL")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|id| decode("saved_messages", "conversation_id", ConversationId::try_from(id?)))
+        .collect::<Result<_, _>>()?;
+    let mut settled = 0;
+    for conversation in &keepers {
+        if !joins(connection, conversation, now)?.is_empty() {
+            settled += 1;
         }
     }
-    if into.is_some() || left {
-        raise(connection, conversation, now)?;
-    }
-    Ok(())
+    Ok(settled)
 }
 
 /// What the end of the project `from`, whose conversations go into the
-/// project `into` or out of projects, does to the saved messages, before its
-/// conversations move: into a project that keeps them per project, its list
-/// and each conversation's own join the receiving one's. Otherwise its list,
-/// if it keeps one, goes to the conversation changed last of it, else of
-/// `into`, else into `into`'s own list, which shows once `into` keeps its
-/// messages per project; it goes with `from` only out of projects with no
+/// project `into` or out of projects, does to the saved messages, while its
+/// conversations are still in it: into a project that keeps them per project,
+/// its list and each conversation's own join the receiving one's. Otherwise
+/// its list, if it keeps one, goes to the conversation changed last of it,
+/// else of `into`, else into `into`'s own list, which shows once `into` keeps
+/// its messages per project; it goes with `from` only out of projects with no
 /// conversation to take it, as when its device is removed. Answers the
-/// conversations whose list changed, whose pages read it again.
+/// conversations of `from` and the others whose list changed.
 pub(crate) fn project_ends(
     connection: &Connection,
     from: &ProjectId,
     into: Option<&ProjectId>,
     now: Timestamp,
-) -> Result<Vec<ConversationId>, StorageError> {
-    let mut changed = members(connection, from)?;
+) -> Result<BTreeSet<ConversationId>, StorageError> {
+    let leaving = members(connection, from)?;
+    let mut changed: BTreeSet<ConversationId> = leaving.iter().cloned().collect();
     match into {
         Some(into) if shared(connection, into)? => {
             connection.execute(
                 "UPDATE saved_messages SET project_id = ?2, conversation_id = NULL
                  WHERE project_id = ?1
-                    OR conversation_id IN (SELECT id FROM conversations WHERE target_project_id = ?1)",
+                    OR conversation_id IN (SELECT conversation_id FROM members WHERE project_id = ?1)",
                 params![from.as_str(), into.as_str()],
             )?;
             changed.extend(raise_list(connection, &SavedList::Project(into.clone()), now)?);
@@ -772,19 +803,17 @@ pub(crate) fn project_ends(
             let last_of = |project: &ProjectId| -> Result<Option<String>, StorageError> {
                 Ok(connection
                     .query_row(
-                        "SELECT id FROM conversations WHERE target_project_id = ?1
-                         ORDER BY updated_at DESC, id LIMIT 1",
+                        "SELECT conversation_id FROM members WHERE project_id = ?1
+                         ORDER BY updated_at DESC, conversation_id LIMIT 1",
                         [project.as_str()],
                         |row| row.get(0),
                     )
                     .optional()?)
             };
-            let taker = match last_of(from)? {
-                Some(last) => Some(last),
-                None => match into {
-                    Some(into) => last_of(into)?,
-                    None => None,
-                },
+            let taker = match (last_of(from)?, into) {
+                (Some(last), _) => Some(last),
+                (None, Some(into)) => last_of(into)?,
+                (None, None) => None,
             };
             match (taker, into) {
                 (Some(taker), _) => {
@@ -794,7 +823,7 @@ pub(crate) fn project_ends(
                     )?;
                     let taker = decode("conversations", "id", ConversationId::try_from(taker.as_str()))?;
                     raise(connection, &taker, now)?;
-                    changed.push(taker);
+                    changed.insert(taker);
                 }
                 (None, Some(into)) => {
                     connection.execute(
@@ -806,10 +835,8 @@ pub(crate) fn project_ends(
             }
         }
     }
-    for conversation in &members(connection, from)? {
+    for conversation in &leaving {
         raise(connection, conversation, now)?;
     }
-    changed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    changed.dedup();
     Ok(changed)
 }

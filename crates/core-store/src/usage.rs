@@ -114,9 +114,9 @@ pub struct UsageRow {
     /// The assignment the agent worked in, by the id of the message that
     /// opened it; none outside a session.
     pub assignment_id: Option<String>,
-    /// `turn`, `compaction`, `title`, `suggested_replies`, `image`, `video`
-    /// or `audio`.
-    pub purpose: &'static str,
+    /// `turn` or `compaction`; the name of what a small request beside the
+    /// conversation is for, such as `title`; or `image`, `video` or `audio`.
+    pub purpose: String,
     pub provider: ProviderId,
     /// The subscription account; none for an API key.
     pub account: Option<CredentialId>,
@@ -794,8 +794,8 @@ pub struct LedgerCall {
     pub agent: Option<u64>,
     /// None outside a turn.
     pub turn: Option<String>,
-    /// `turn`, `compaction`, `title`, `suggested_replies`, `image`, `video`
-    /// or `audio`; none for a row written before the ledger kept purposes.
+    /// As [`UsageRow::purpose`]; none for a row written before the ledger
+    /// kept purposes.
     pub purpose: Option<String>,
     pub provider: ProviderId,
     /// The subscription account; none for an API key.
@@ -1355,7 +1355,7 @@ pub(crate) struct UsageWrite {
 /// cost; answers the row's id and what the announcement says.
 pub(crate) fn write_usage(transaction: &rusqlite::Transaction<'_>, row: &UsageRow) -> Result<(String, UsageWrite), StorageError> {
     let id = uuid::Uuid::new_v4().to_string();
-    let call = match (row.agent, row.purpose, row.usage) {
+    let call = match (row.agent, row.purpose.as_str(), row.usage) {
         (Some(agent), "turn", Some(usage)) => Some(next_call(
             &transaction,
             row.conversation.as_str(),

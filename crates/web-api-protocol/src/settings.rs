@@ -969,8 +969,8 @@ pub struct Preferences {
     #[garde(skip)]
     pub small_model_same_provider: Option<bool>,
     /// Whether a root's answer offers the replies the user is likely to send
-    /// next (`crates/agent-server/src/suggested_replies.rs`). Absent means
-    /// yes.
+    /// next (`crates/backend-user-shard/src/list/suggestion_request.rs`).
+    /// Absent means yes.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

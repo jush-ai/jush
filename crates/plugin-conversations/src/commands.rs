@@ -13,9 +13,10 @@
 //! first message is the brief, a message from the starting conversation as
 //! `send` delivers one, so its agent can answer it.
 
+use jush_conversation_list_protocol::listed;
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
 use jush_plugin_interface::{
-    AgentFacts, CommandPlugin, Placement, PluginError, PluginPort, PortFailure, PortHandled, conversation_name,
+    AgentFacts, CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name,
 };
 use jush_shared_types::output::{self, Cell, Table, shell_word};
 use jush_shared_types::{Attribution, NodeId};
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::message::Sender;
-use crate::protocol::{ConversationCost, CostAnswer, Created, ListedConversation, ListedPage, ListedProject, ToServer};
+use crate::protocol::{ConversationCost, ConversationRow, CostAnswer, Created, ListedPage, ProjectRow, ToServer, ask};
 use crate::{State, cost};
 
 const SUMMARY: &str = "This conversation in the user's sidebar: rename it, and list the user's projects and conversations; send a message to another conversation, or start a new one; and what a conversation's calls to the model cost. `jush history --conversation <id>` reads another conversation's transcript.";
@@ -125,7 +126,7 @@ pub(crate) fn commands() -> CommandPlugin {
         .leaf(
             LeafBuilder::rpc("projects", PROJECTS_SUMMARY)
                 .input::<NoArgs>()
-                .json_output::<Vec<ListedProject>>()
+                .json_output::<Vec<ProjectRow>>()
                 .bind(PortHandled),
         )
         .leaf(
@@ -133,7 +134,7 @@ pub(crate) fn commands() -> CommandPlugin {
                 .input::<ListArgs>()
                 .positionals(["words"])
                 .output("a table of the page's conversations; on stderr, the page and the list of the next page")
-                .json_output::<Vec<ListedConversation>>()
+                .json_output::<Vec<ConversationRow>>()
                 .bind(PortHandled),
         )
         .leaf(
@@ -191,13 +192,6 @@ fn refused(message: impl ToString) -> PluginError {
     PluginError::Usage { message: message.to_string() }
 }
 
-/// What the server answers to `message`.
-async fn ask<T: DeserializeOwned>(port: &PluginPort, message: ToServer) -> Result<T, PortFailure> {
-    let message = serde_json::to_value(message).expect("a message encodes as JSON");
-    let answer = port.starter(message).await?;
-    Ok(serde_json::from_value(answer).expect("the server answers what the message asks"))
-}
-
 async fn out(port: &PluginPort, text: String) -> Result<u8, PluginError> {
     port.rpc().stdout(text).await?;
     Ok(0)
@@ -218,7 +212,7 @@ async fn rename(here: ConversationId, RenameArgs { title }: RenameArgs, port: &P
 }
 
 async fn projects(invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
-    let projects: Vec<ListedProject> = ask(port, ToServer::Projects {}).await?;
+    let projects: Vec<ProjectRow> = ask(port, ToServer::Projects {}).await?;
     if invocation.json {
         return json(port, &projects).await;
     }
@@ -322,8 +316,7 @@ async fn send(
         return Err(refused("the message is empty"));
     }
     let target = given.conversation;
-    let recipient = port
-        .conversation(target.clone())
+    let recipient = listed(port, &target)
         .await?
         .ok_or_else(|| PluginError::failed(format!("no conversation {target} (see `jush conversation list`)")))?;
     if recipient.id == here {
@@ -387,8 +380,7 @@ async fn sender_of(invocation: &RpcInvocation, here: ConversationId, port: &Plug
         .caller
         .as_ref()
         .ok_or_else(|| PluginError::failed("only an agent's command sends a message"))?;
-    let title = port
-        .conversation(here.clone())
+    let title = listed(port, &here)
         .await?
         .ok_or_else(|| PluginError::failed("the sending conversation is gone"))?
         .title;

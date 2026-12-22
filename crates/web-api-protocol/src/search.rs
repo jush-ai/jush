@@ -1,6 +1,7 @@
-//! Finding a conversation, `GET /search?q=`, finding in one,
-//! `GET /conversations/{id}/search?q=`, and finding in every conversation's
-//! history, `GET /history/search?q=`, and what each answers.
+//! Finding a conversation in the web app's list, `GET /search?q=`, finding
+//! in one conversation, `GET /conversations/{id}/search?q=`, and finding in
+//! every conversation's history, `GET /history/search?q=`, and what each
+//! answers.
 
 use jush_shared_types::{BlockId, MAX_SAFE_INTEGER, NodeId, Nullable, Timestamp, trim};
 use schemars::JsonSchema;
@@ -78,8 +79,7 @@ pub struct SearchResults {
 #[serde(rename_all = "camelCase")]
 pub struct SearchResult {
     pub conversation_id: ConversationId,
-    /// Its title; null while it is the placeholder, as the conversation's
-    /// summary has it.
+    /// Its title; null while it is the placeholder, as the list has it.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<String>")]
     pub title: Option<String>,

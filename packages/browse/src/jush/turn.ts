@@ -11,7 +11,7 @@
 // `jush.message` waits only for the turn its message starts, which the root's
 // latest ended turn names once it ends.
 import type { Page } from 'playwright'
-import { conversationDetailSchema, type TurnOutcome } from '@jush-agent/protocol'
+import { listedDetailSchema, type TurnOutcome } from '@jush-agent/protocol'
 import type { Slot } from '../slot'
 import { Failure, webBase, type Tool } from '../tool'
 
@@ -46,7 +46,7 @@ export async function summary(slot: Slot, page: Page, id: string): Promise<Summa
   if (!answer.ok()) {
     throw new Failure(`The backend answered ${answer.status()} for the conversation: ${await answer.text()}`)
   }
-  const { conversation, metadata } = conversationDetailSchema.parse(await answer.json())
+  const { conversation, metadata } = listedDetailSchema.parse(await answer.json())
   return {
     status: conversation.status,
     revision: conversation.revision,

@@ -30,8 +30,10 @@ mod acp;
 mod assets;
 mod auth;
 mod cloud;
+mod conversations;
 mod cookies;
 mod diagnostics;
+mod drafts;
 mod gate;
 mod hooks;
 mod install;
@@ -39,21 +41,26 @@ mod lending;
 mod listener;
 mod manage;
 mod passkeys;
+mod projects;
 mod proxies;
 mod push;
 mod runner_socket;
 mod runners;
+mod saved;
 mod server_upgrade;
 mod session_caller;
 mod sessions;
 mod settings;
 mod shared_blocks;
 mod shares;
+mod sidebar;
 mod state;
 mod storage;
+mod suggested_replies;
 mod update;
 mod usage;
 mod users;
+mod workspaces;
 
 pub use manage::manage_socket;
 pub use shared_blocks::BlockLinks;
@@ -468,6 +475,33 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/users/{id}/sign-in-code", post(users::sign_in_code))
         .route("/usage", get(usage::usage))
         .route("/log", post(diagnostics::log))
+        .route("/search", get(conversations::search))
+        .route("/conversations", get(conversations::list).post(conversations::create))
+        .route("/conversations/batch", post(conversations::batch))
+        .route(
+            "/conversations/{id}",
+            get(conversations::detail)
+                .patch(conversations::patch)
+                .delete(conversations::delete),
+        )
+        .route("/conversations/{id}/fork", post(conversations::fork))
+        .route("/conversations/{id}/read", post(conversations::read))
+        .route("/conversations/{id}/suggested-replies/used", post(suggested_replies::used))
+        .route("/conversations/{id}/draft", get(drafts::read).put(drafts::save))
+        .route("/conversations/{id}/saved", get(saved::list).post(saved::save))
+        .route("/conversations/{id}/saved/from-draft", post(saved::from_draft))
+        .route(
+            "/conversations/{id}/saved/{message}",
+            get(saved::read).put(saved::write).delete(saved::remove),
+        )
+        .route("/sidebar/reorder", post(sidebar::reorder))
+        .route("/projects", get(projects::list).post(projects::create))
+        .route("/projects/{id}", patch(projects::change).delete(projects::delete))
+        .route("/projects/{id}/saved-scope", put(projects::switch_saved_scope))
+        .route("/workspaces", get(workspaces::list).post(workspaces::create))
+        .route("/workspaces/order", put(workspaces::order))
+        .route("/workspaces/{id}", patch(workspaces::change).delete(workspaces::delete))
+        .route("/workspaces/{id}/moves", post(workspaces::moves))
         .route("/conversations/{id}/shares", get(shares::list).post(shares::create))
         .route(
             "/conversations/{id}/shares/{token}",
@@ -480,7 +514,11 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         )
         .route("/cloud", get(cloud::status))
         .route("/cloud/reset", post(cloud::reset))
-        .merge(jush_core_api::routes().with_state(state.api.clone()))
+        .merge(
+            jush_core_api::routes()
+                .layer(middleware::from_fn_with_state(state.services.clone(), conversations::refuse_archived))
+                .with_state(state.api.clone()),
+        )
         // A plugin's sign-in returns to the server, as a schedule's URL
         // reaches it: a program serves its own.
         .merge(

@@ -5,9 +5,9 @@
 //!
 //! The crate holds:
 //!
-//! - [`store::CoreStore`], the core's database: its workspaces, projects,
-//!   devices, conversations' records, providers, preferences, usage
-//!   ledger, plugins' values and what plugins wait for the user for;
+//! - [`store::CoreStore`], the core's database: its devices, conversations'
+//!   records, providers, preferences, usage ledger, plugins' values and what
+//!   plugins wait for the user for;
 //! - each conversation's database with the tree store over it, its records
 //!   of commands' outputs and of the conversation's attachments, and the
 //!   lists of its shares;
@@ -92,7 +92,6 @@ pub mod conversation_index;
 pub mod conversations;
 pub mod deletions;
 pub mod devices;
-pub mod drafts;
 pub mod forks;
 pub mod history_creations;
 pub mod idle_compactions;
@@ -105,14 +104,12 @@ pub mod plugin_secrets;
 mod plugin_store;
 pub mod plugin_values;
 pub mod port_forwards;
-pub mod projects;
 pub mod providers;
 pub mod proxies;
 mod records;
 pub mod references;
 pub mod running;
 pub mod running_jobs;
-pub mod saved;
 pub mod schema;
 pub mod seal;
 pub mod search;
@@ -120,20 +117,17 @@ mod selection;
 pub mod sequences;
 pub mod shares;
 pub mod side_questions;
-pub mod sidebar;
 pub mod sqlite;
 pub mod store;
 pub mod subagents;
-pub mod suggested_replies;
 pub mod tokens;
 pub mod tree;
 pub mod usage;
 pub mod usage_report;
 pub mod waits;
 pub mod work;
-pub mod workspaces;
 
-pub use selection::{CLOUD_HOME, Selection, Unselectable, Worktree};
+pub use selection::{CLOUD_HOME, Selection, TypedDirectory, Unselectable, WorkPlace};
 
 /// Why a storage operation failed.
 #[derive(Debug, thiserror::Error)]

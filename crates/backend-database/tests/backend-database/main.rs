@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use jush_backend_conversation_list::schema::LIST;
 use jush_backend_database::DatabaseKind;
 use jush_backend_database::schema::ControlSteps;
 use jush_backend_database::testing::{current, history, migrate, migrate_control, migrate_control_to, version_of};
@@ -17,6 +18,9 @@ const SHARED: &str = include_str!("../../src/schema/control/from_0_1_65_one_core
 
 /// The schema of the core's database the split of `SHARED` writes.
 const CORE_AT_SPLIT: &str = include_str!("../../src/schema/control/core_at_one_core_per_user.sql");
+
+/// The schema of the list's database the split of `SHARED` writes.
+const LIST_AT_SPLIT: &str = include_str!("../../src/schema/control/list_at_one_core_per_user.sql");
 
 #[test]
 fn every_step_of_the_control_history_leads_to_the_current_schema() {
@@ -34,15 +38,19 @@ fn every_step_of_the_core_history_leads_to_the_current_schema() {
 }
 
 #[test]
-fn the_core_history_holds_the_schema_the_split_writes() {
-    let written = version_of(CORE_AT_SPLIT);
-    let known = version_of(current(DatabaseKind::Core)) == written
-        || history(DatabaseKind::Core).into_iter().any(|sql| version_of(sql) == written);
-    assert!(known, "a core the split wrote, of version {written}, has no step to the current core schema");
+fn the_histories_hold_the_schemas_the_split_writes() {
+    for (name, split, current, history) in [
+        ("core", CORE_AT_SPLIT, current(DatabaseKind::Core), history(DatabaseKind::Core)),
+        ("list", LIST_AT_SPLIT, LIST.sql, LIST.history_sql().collect()),
+    ] {
+        let written = version_of(split);
+        let known = version_of(current) == written || history.into_iter().any(|sql| version_of(sql) == written);
+        assert!(known, "a {name} the split wrote, of version {written}, has no step to the current {name} schema");
+    }
 }
 
 #[test]
-fn the_split_gives_each_user_a_core_and_moves_their_files_there() {
+fn the_split_gives_each_user_a_core_and_a_list_and_moves_their_files_there() {
     /// The data directory, and no vault: the split seals nothing again.
     struct Directory(PathBuf);
 
@@ -109,6 +117,14 @@ fn the_split_gives_each_user_a_core_and_moves_their_files_there() {
                ('draft', 'alex', 'Draft the release notes', 'user', 0, 1, 0, 'cloud', 1, 1, 1, 'home-a'),
                ('Plan', 'alex', 'Plan the launch', 'user', 0, 2, 0, 'cloud', 1, 1, 1, 'home-a'),
                ('budget', 'sam', 'Check the budget', 'user', 0, 1, 0, 'cloud', 1, 1, 1, 'home-s');
+             INSERT INTO conversations (id, user_id, title, title_origin, archived_at, pinned, sort_order, read_revision,
+               target_kind, target_device_id, target_path, target_project_id, target_worktree_name, target_worktree_path,
+               context_version, created_at, updated_at, workspace_id) VALUES
+               ('menu', 'alex', 'Fix the menu', 'user', 3, 0, 3, 0,
+                'project', 'laptop', '/Users/alex/site', 'site', 'site-2', '/Users/alex/site-2', 1, 1, 1, 'home-a');
+             INSERT INTO conversation_fork_operations (id, user_id, source_id, block_id, metadata) VALUES
+               ('menu-fork', 'alex', 'menu', 'b1',
+                '{\"title\":\"Fix the menu (Fork)\",\"target\":{\"kind\":\"project\",\"projectId\":\"site\"}}');
              INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES ('gone', 'alex', 2);
              INSERT INTO providers (id, owner_user_id, provider_type, credential_kind, label, config, created_at) VALUES
                ('codex', 'alex', 'codex', 'subscription', 'Codex', NULL, 1),
@@ -158,29 +174,39 @@ fn the_split_gives_each_user_a_core_and_moves_their_files_there() {
         "file users/alex/conversations/gone.sqlite = conversations/gone.sqlite",
         "file users/alex/conversations/plan.sqlite = conversations/plan.sqlite",
         "file users/alex/core.sqlite",
+        "file users/alex/list.sqlite",
         "file users/alex/search.sqlite = search/alex.sqlite",
         "file users/sam/conversations/budget.sqlite = conversations/budget.sqlite",
         "file users/sam/core.sqlite",
+        "file users/sam/list.sqlite",
         "file users/sam/search.sqlite = search/sam.sqlite",
-        "users/alex conversation_deletions gone",
-        "users/alex conversations Plan",
-        "users/alex conversations draft",
-        "users/alex devices laptop",
-        "users/alex plugin_values schedule.daily",
-        "users/alex projects site",
-        "users/alex providers codex",
-        "users/alex saved_messages note",
-        "users/alex saved_messages pinned",
-        "users/alex usage_costs gone",
-        "users/alex usage_ledger call-a",
-        "users/alex workspaces home-a",
-        "users/sam conversations budget",
-        "users/sam devices desktop",
-        "users/sam plugin_values schedule.weekly",
-        "users/sam providers claude",
-        "users/sam usage_costs budget",
-        "users/sam usage_ledger call-s",
-        "users/sam workspaces home-s",
+        "users/alex/core conversation_deletions gone",
+        "users/alex/core conversation_fork_operations menu-fork {\"target\":{\"kind\":\"device\",\"deviceId\":\"laptop\",\"path\":\"/Users/alex/site\"}}",
+        "users/alex/core conversations Plan cloud",
+        "users/alex/core conversations draft cloud",
+        "users/alex/core conversations menu device /Users/alex/site-2 released",
+        "users/alex/core devices laptop",
+        "users/alex/core plugin_values schedule.daily",
+        "users/alex/core providers codex",
+        "users/alex/core usage_costs gone",
+        "users/alex/core usage_ledger call-a",
+        "users/alex/list conversations Plan Plan the launch",
+        "users/alex/list conversations draft Draft the release notes",
+        "users/alex/list conversations menu Fix the menu archived",
+        "users/alex/list conversations menu-fork Fix the menu (Fork)",
+        "users/alex/list directory_worktrees /Users/alex/site site-2",
+        "users/alex/list projects site",
+        "users/alex/list saved_messages note",
+        "users/alex/list saved_messages pinned",
+        "users/alex/list workspaces home-a",
+        "users/sam/core conversations budget cloud",
+        "users/sam/core devices desktop",
+        "users/sam/core plugin_values schedule.weekly",
+        "users/sam/core providers claude",
+        "users/sam/core usage_costs budget",
+        "users/sam/core usage_ledger call-s",
+        "users/sam/list conversations budget Check the budget",
+        "users/sam/list workspaces home-s",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -468,23 +494,37 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
     below(data, data, &mut files);
     for file in files {
         let name = file.strip_prefix(data).unwrap().display().to_string();
-        if name.ends_with("core.sqlite") {
-            let core = Connection::open(&file).unwrap();
-            let user = name.trim_end_matches("/core.sqlite");
-            for (table, column) in [
-                ("workspaces", "id"),
+        let tables: &[(&str, &str)] = if name.ends_with("core.sqlite") {
+            &[
                 ("devices", "id"),
-                ("projects", "id"),
-                ("conversations", "id"),
+                (
+                    "conversations",
+                    "concat_ws(' ', id, target_kind, target_path, CASE released WHEN 1 THEN 'released' END)",
+                ),
                 ("conversation_deletions", "id"),
+                ("conversation_fork_operations", "id || ' ' || metadata"),
                 ("providers", "id"),
                 ("plugin_values", "key"),
-                ("saved_messages", "id"),
                 ("usage_ledger", "id"),
                 ("usage_costs", "conversation_id"),
-            ] {
-                let ids = query(&core, &format!("SELECT {column} FROM {table}"), |row| row.get::<_, String>(0));
-                facts.extend(ids.into_iter().map(|id| format!("{user} {table} {id}")));
+            ]
+        } else if name.ends_with("list.sqlite") {
+            &[
+                ("workspaces", "id"),
+                ("projects", "id"),
+                ("directory_worktrees", "path || ' ' || name"),
+                ("conversations", "concat_ws(' ', id, title, CASE WHEN archived_at IS NOT NULL THEN 'archived' END)"),
+                ("saved_messages", "id"),
+            ]
+        } else {
+            &[]
+        };
+        if !tables.is_empty() {
+            let database = Connection::open(&file).unwrap();
+            let owner = name.trim_end_matches(".sqlite");
+            for (table, facts_of) in tables {
+                let rows = query(&database, &format!("SELECT {facts_of} FROM {table}"), |row| row.get::<_, String>(0));
+                facts.extend(rows.into_iter().map(|row| format!("{owner} {table} {row}")));
             }
             facts.push(format!("file {name}"));
         } else {

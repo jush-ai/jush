@@ -1,15 +1,15 @@
-//! Conversations as the web app lists and shows them: the sidebar entry of
-//! each, and the metadata of one a page shows.
+//! Conversations as the core lists and shows them: the summary of each, and
+//! the metadata of one a page shows.
 //!
-//! An entry comes with its status, from the live tree or else from its last
-//! checkpoint, and its output revision. Metadata comes with the directory its
-//! work runs in, its root's latest ended turn, from that same checkpoint, the
-//! cost of its rows of no agent, and each list its view shows whole under its
-//! revision: its messages saved for later as the composer lists them, the
-//! states plugins hold for it, its attached devices and the commands its calls
-//! left running that ended. Each is read with an indexed query that touches no
-//! transcript row. The work's tabs are the entry's, so the page draws the work
-//! as soon as the conversation is listed.
+//! A summary comes with the conversation's status, from the live tree or else
+//! from its last checkpoint, and its output revision. Metadata comes with the
+//! directory its work runs in, its root's latest ended turn, from that same
+//! checkpoint, the cost of its rows of no agent, and each list its view shows
+//! whole under its revision: the states plugins hold for it, its attached
+//! devices and the commands its calls left running that ended. Each is read
+//! with an indexed query that touches no transcript row. The work's tabs are
+//! the summary's, so the page draws the work as soon as the conversation is
+//! listed.
 //!
 //! The persisted facts come from a read-only connection, so listing hundreds of
 //! conversations takes no writer from a running one.
@@ -20,8 +20,7 @@ use jush_core_store::conversation_index::ConversationRecord;
 use jush_core_store::{tree::{self, EndedTurn, SummaryFacts, Terminal}};
 use jush_shared_types::{ModelSelection, SessionPhase};
 use jush_web_api_protocol::conversations::{
-    ConversationMetadata, ConversationStatus, ConversationSummary, EndedCommand, LastTurn, ModelSettings,
-    TurnOutcome, UnreadEnd,
+    ConversationMetadata, ConversationStatus, ConversationSummary, EndedCommand, LastTurn, ModelSettings, TurnOutcome,
 };
 use jush_web_api_protocol::attached_devices::{AttachedDevice, ConversationDevices};
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
@@ -33,18 +32,15 @@ use crate::Core;
 use jush_core_device_access::root_of;
 
 impl Core {
-    /// The entries of the user's conversations that are archived, the last
-    /// archived first, or that are not, in sidebar order.
-    pub async fn conversation_summaries(
-        &self,
-        archived: bool,
-    ) -> Result<Vec<ConversationSummary>, StorageError> {
-        let store = self.store();
-        let (records, mut works) = futures_util::future::try_join(
-            store.conversations(Some(archived)),
-            store.works(archived),
-        )
-        .await?;
+    /// The summaries of the user's conversations, the one last active first.
+    pub async fn conversation_summaries(&self) -> Result<Vec<ConversationSummary>, StorageError> {
+        self.summaries_of(self.store().conversations().await?).await
+    }
+
+    /// The summary of each of `records`, the user's conversations or those
+    /// of them a list shows, in their order.
+    pub async fn summaries_of(&self, records: Vec<ConversationRecord>) -> Result<Vec<ConversationSummary>, StorageError> {
+        let mut works = self.store().works().await?;
         try_join_all(records.into_iter().map(|record| {
             let work = readable(&record.id, works.remove(&record.id).unwrap_or_else(|| Ok(Work::empty())));
             self.summarize(record, work)
@@ -52,7 +48,7 @@ impl Core {
         .await
     }
 
-    /// `record` as the sidebar lists it.
+    /// The summary of `record`.
     ///
     /// The live tree is asked before the database is read: a tree does nothing by
     /// itself only once the save that ends its action has committed, so the
@@ -66,8 +62,8 @@ impl Core {
         self.summarize(record, work).await
     }
 
-    /// Where the conversation `id` stands, as its sidebar row shows it, and
-    /// what its summary reads of its database.
+    /// Where the conversation `id` stands, and what its summary reads of its
+    /// database.
     async fn standing(&self, id: &ConversationId) -> (ConversationStatus, SummaryFacts) {
         let live = self
             .agent()
@@ -78,7 +74,7 @@ impl Core {
         (status(live, resuming, &facts), facts)
     }
 
-    /// Where the conversation `id` stands, as its sidebar row shows it.
+    /// Where the conversation `id` stands.
     pub async fn conversation_status(&self, id: &ConversationId) -> ConversationStatus {
         self.standing(id).await.0
     }
@@ -86,29 +82,18 @@ impl Core {
     async fn summarize(&self, record: ConversationRecord, work: Work) -> Result<ConversationSummary, StorageError> {
         let (status, facts) = self.standing(&record.id).await;
         let resolved = self.device_core().resolve_target(&record).await?;
-        let archived = record.archived();
         Ok(ConversationSummary {
-            unread: record.unread_end().map(|end| if end.failed { UnreadEnd::Failed } else { UnreadEnd::Answered }),
             status,
             target: record.target.shown(&resolved),
-            worktree: record.target.worktree().map(|worktree| worktree.name.clone()),
-            id: record.id,
-            workspace_id: record.workspace,
-            title: record.title,
-            archived,
-            archived_at: record.archived_at,
-            pinned: record.pinned,
-            read_revision: record.read_revision,
+            model: record.model.as_ref().map(settings).transpose()?,
             created_at: record.created_at,
             updated_at: record.updated_at,
             revision: facts.revision,
-            waits_for_user: record.waits_for_user,
-            unread_waits_for_user: record.unread_waits_for_user,
+            waits_for_user: record.waits.len() as u64,
             work,
+            id: record.id,
         })
     }
-
-
 
     /// What a page shows of `record` while it shows the conversation.
     pub async fn conversation_metadata(&self, record: ConversationRecord) -> Result<ConversationMetadata, StorageError> {
@@ -148,7 +133,6 @@ impl Core {
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,
-            suggested_replies: self.store().suggested_replies(record.id.clone()).await?,
             other_cost,
             first_call_at,
             held_states,
@@ -188,7 +172,7 @@ impl Core {
     /// does not know its schema made, is shown without its facts: it alone
     /// fails to open, and the user's other conversations and pages work on
     /// (`crates/backend-database/src/lib.rs`).
-    pub(crate) async fn summary_facts(&self, id: &ConversationId) -> SummaryFacts {
+    pub async fn summary_facts(&self, id: &ConversationId) -> SummaryFacts {
         match self.store().databases().read(id, tree::summary).await {
             Ok(facts) => facts.unwrap_or(SummaryFacts::EMPTY),
             Err(error) => {

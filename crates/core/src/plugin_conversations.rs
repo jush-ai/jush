@@ -24,17 +24,17 @@ use jush_core_device_access::access::ConversationDevice;
 use jush_core_device_access::root_of;
 use jush_core_device_access::scripts::{self, Ran, Script, ScriptEnd};
 use jush_core_devices::device_key::device_of;
-use jush_core_store::Selection;
 use jush_core_store::tree::{self, TurnState};
 use jush_device_interface::{Device as _, FileContents, JobCaller, OutputRecord, WhenExists, WriteOptions};
-use jush_plugin_host::{CommandAsk, CommandToRun, PluginMessage};
+use jush_plugin_host::{CommandAsk, CommandToRun, PluginMessage, RunAsk};
 use jush_plugin_interface::{
     AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, PortFailure, PortRefusal, Reach,
-    ScratchFile, TurnError, TurnStanding,
+    RunAction, RunMessage, ScratchFile, TurnError, TurnStanding,
 };
 use jush_runner_client::JobOrigin;
 use jush_shared_types::{
-    AgentMessage, AgentMessageEvent, B64Bytes, Block, BlockId, NodeId, QueuedMessage, SentBy, StreamKind, TurnId, UserContentBlock,
+    AgentMessage, AgentMessageEvent, Attribution, B64Bytes, Block, BlockId, NodeId, QueuedMessage, SentBy, StreamKind, TurnId,
+    UserContentBlock,
 };
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -107,9 +107,8 @@ impl Core {
         delivery: Delivery,
         message: PluginMessage,
     ) -> Result<NodeId, PortFailure> {
-        self.plugin_conversation(conversation).await?.ok_or(no_such_conversation())?;
+        let record = self.store().conversation(conversation.clone()).await.map_err(failed)?.ok_or(no_such_conversation())?;
         let root = root_of(conversation);
-        let _tree = self.open_for_plugin(conversation).await?;
         let agent = agent.unwrap_or_else(|| root.clone());
         // Sent again after a lost answer, it is not taken again, neither by
         // an agent that ended since nor by the one above it.
@@ -118,6 +117,19 @@ impl Core {
         if took.map_err(failed)?.unwrap_or(false) {
             return Ok(agent);
         }
+        let asked = RunAsk {
+            conversation: record.id.clone(),
+            action: RunAction::Message,
+            agent: (agent != root).then(|| agent.clone()),
+            message: Some(RunMessage { text: message.text.clone(), sent_by: Some(message.sent_by.plugin.clone()) }),
+            attribution: Attribution { labels: message.labels.clone(), assignment_id: message.assignment.clone() },
+        };
+        self.plugins()
+            .before_run(asked)
+            .await
+            .map_err(|message| PortFailure::Refused(PortRefusal::RunRefused { message }))?;
+        self.hold_again(&record).await.map_err(failed)?;
+        let _tree = self.open_for_plugin(conversation).await?;
         let steer = match delivery {
             Delivery::Queue => false,
             Delivery::Now => true,
@@ -319,19 +331,10 @@ impl Core {
             return Ok(None);
         };
         let target = self.device_core().resolve_target(&record).await.map_err(failed)?;
-        let (project, project_directory) = match &record.target {
-            Selection::Project { project_id, path, worktree, .. } => {
-                (Some(project_id.to_string()), worktree.is_some().then(|| path.clone()))
-            }
-            _ => (None, None),
-        };
         Ok(Some(ConversationFacts {
-            archived: record.archived(),
-            project,
+            device: target.device().cloned(),
             directory: target.path().to_owned(),
-            project_directory,
             id: record.id,
-            title: record.title,
         }))
     }
 

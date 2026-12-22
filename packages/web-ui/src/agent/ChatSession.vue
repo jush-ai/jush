@@ -106,6 +106,11 @@ import type { CredentialRequestAnswer, CredentialRequestView } from '../requests
 
 const props = withDefaults(defineProps<{
   conversation: ChatSessionState
+  /**
+   * Whether the conversation has a title, which its header shows and renames.
+   * On a program's page it has none: the program says around it what it is.
+   */
+  titled?: boolean
   /** The documents the main agent pinned, which the chips row shows first. */
   pins?: readonly PinnedDocumentView[]
   hasProvider: boolean
@@ -275,6 +280,7 @@ const props = withDefaults(defineProps<{
    */
   filePills?: boolean
 }>(), {
+  titled: true,
   resumeAtRetry: undefined,
   filePills: true,
   outputSpeed: true,
@@ -560,13 +566,13 @@ const deleteAsked = ref(false)
 
 /**
  * The conversation's commands in the title sheet: the sidebar row's, but Open,
- * since it is the one shown, and Pin and Archive only for a conversation the
- * sidebar lists; Rename and Delete while the page may do them.
+ * since it is the one shown, Rename only for one with a title, Pin and Archive
+ * only for one the sidebar lists, and Delete while the page may do it.
  */
 function titleSheetEntries(listed: { pinned: boolean | null }) {
   return selectionEntries([{ id: props.conversation.id, pinned: listed.pinned ?? false }], {
     open: () => undefined,
-    ...(may('rename') ? { rename: () => fromTitleSheet(() => (renaming.value = true)) } : {}),
+    ...(props.titled ? { rename: () => fromTitleSheet(() => (renaming.value = true)) } : {}),
     copyId: () => fromTitleSheet(() => void copyId(props.conversation.id)),
     ...(listed.pinned !== null
       ? {
@@ -591,7 +597,7 @@ const iconPx = useIconPx()
 
 /** The Rename button, or a double-click on the title, names it in place. */
 function beginRename(): void {
-  if (!props.conversation.archived && may('rename')) {
+  if (!props.conversation.archived) {
     renameWidth.value = Math.max(TITLE_KEPT_PX, (title.value?.offsetWidth ?? 0) + TITLE_ACTION_PX)
     renaming.value = true
   }
@@ -605,8 +611,8 @@ const title = ref<HTMLElement | null>(null)
  * the cell would hide the labels beside it and bring them back within its first
  * measurement, resizing itself inside its own ResizeObserver callback.
  */
-/** The title the session shows, the placeholder's in the reader's language. */
-const shownTitle = computed(() => conversationTitle(props.conversation.title))
+/** The title the session shows, the placeholder's in the reader's language; one that has none is called a conversation where a name is needed. */
+const shownTitle = computed(() => (props.titled ? conversationTitle(props.conversation.title) : shared('conversation.one')))
 const titleCellWidth = ref<number>()
 useResizeObserver(titleCell, ([entry]) => {
   titleCellWidth.value = entry?.contentRect.width
@@ -1144,7 +1150,7 @@ watch(
           @submit="renaming = false; emit('rename', $event)"
           @cancel="renaming = false"
         />
-        <template v-else>
+        <template v-else-if="titled">
           <h1
             ref="title"
             class="min-w-0 select-none truncate text-chrome font-normal leading-5 text-fg"
@@ -1154,7 +1160,7 @@ watch(
           </h1>
           <!-- A cut title shows whole in its tip, as a sidebar row's does. -->
           <Tooltip :trigger="title" :content="shownTitle" :show-if="isTextCut" placement="bottom-start" />
-<Tooltip v-if="may('rename')" :content="shared('common.rename')" class="shrink-0">
+          <Tooltip :content="shared('common.rename')" class="shrink-0">
             <IconButton
               :icon="TextCursorInput"
               variant="ghost"
@@ -1164,6 +1170,7 @@ watch(
             />
           </Tooltip>
         </template>
+        <h1 v-else class="sr-only">{{ shownTitle }}</h1>
       </div>
       <div
         class="col-span-2 row-start-2 flex min-w-0 items-center gap-1 sm:col-span-1 sm:col-start-2 sm:row-start-1"

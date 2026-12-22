@@ -99,9 +99,6 @@ pub enum ForkRefusal {
     Failed(String),
 }
 
-/// The suffix every Fork appends to its source's title.
-const TITLE_SUFFIX: &str = " (Fork)";
-
 impl Core {
     /// Forks the user's conversation `source` into the conversation
     /// `destination`, its history ending where `point` says.
@@ -145,8 +142,8 @@ impl Core {
                 .read(&destination, tree::has_root)
                 .await?;
             if committed == Some(true) {
-                let (record, made) = store.publish_fork(destination).await?;
-                self.published(&record, made.is_some());
+                let record = store.publish_fork(destination).await?;
+                self.mark(Part::Conversation(record.id.clone()));
                 return Ok(Forked {
                     record,
                     created: false,
@@ -189,7 +186,6 @@ impl Core {
                     source: source.id.clone(),
                     end: point.clone(),
                     metadata: ForkMetadata {
-                        title: source.title.as_ref().map(|title| format!("{title}{TITLE_SUFFIX}")),
                         target,
                         // The destination inherits the source's model
                         // settings, the selection its record holds.
@@ -296,22 +292,12 @@ impl Core {
             .initialize_root(&root_of(&destination), seed)
             .await
             .map_err(refused)?;
-        let (record, made) = store.publish_fork(destination).await?;
-        self.published(&record, made.is_some());
+        let record = store.publish_fork(destination).await?;
+        self.mark(Part::Conversation(record.id.clone()));
         Ok(Forked {
             record,
             created: true,
         })
-    }
-
-    /// Shows a Fork's destination, just published, on the user's pages,
-    /// with the project its directory made, if it `made` one.
-    fn published(&self, record: &ConversationRecord, made: bool) {
-        if made {
-            self.mark(Part::Projects);
-        }
-        self.mark(Part::Conversation(record.id.clone()));
-        self.mark(Part::ConversationOrder);
     }
 }
 

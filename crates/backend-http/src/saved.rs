@@ -19,9 +19,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_core_store::saved::{SavedRefusal, SavedSharers};
+use jush_backend_conversation_list::saved::{SavedRefusal, SavedSharers};
 use jush_core_sync::Part;
-use jush_core::services::CoreServices;
+use jush_backend_user_shard::services::Services;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 use jush_web_api_protocol::saved::{
@@ -29,32 +29,32 @@ use jush_web_api_protocol::saved::{
     SavedWrite,
 };
 
-use crate::body::JsonBody;
-use crate::conversations::owned;
+use jush_core_api::body::JsonBody;
+use jush_core_api::conversations::{not_found, owned};
 use crate::drafts::staged_files;
-use crate::error::ApiError;
-use crate::caller::Principal;
+use jush_core_api::error::ApiError;
+use jush_core_api::caller::Principal;
 
 /// `GET /conversations/:id/saved`: the messages saved for later, each with
 /// its opening, under the list's revision.
 pub(crate) async fn list(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<Json<SavedListing>, ApiError> {
     let record = owned(&services, &user, &id).await?;
-    Ok(Json(services.vault.stores().store_of(&user).await?.saved_listing(record.id).await?))
+    Ok(Json(services.lists.of(&user).await?.saved_listing(record.id).await?))
 }
 
 /// `GET /conversations/:id/saved/:messageId`: the message whole, which the
 /// page reads as it uses it; the metadata lists each with its opening alone.
 pub(crate) async fn read(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path((id, message)): Path<(String, String)>,
 ) -> Result<Json<SavedMessage>, ApiError> {
     let record = owned(&services, &user, &id).await?;
-    services.vault.stores().store_of(&user).await?.saved_message(record.id, message)
+    services.lists.of(&user).await?.saved_message(record.id, message)
         .await?
         .map(Json)
         .ok_or_else(|| refused(SavedRefusal::NotFound))
@@ -62,7 +62,7 @@ pub(crate) async fn read(
 
 /// Saves the composer's message for later and empties the draft.
 pub(crate) async fn from_draft(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
     body: Result<JsonBody<SavedFromDraft>, ApiError>,
@@ -70,7 +70,7 @@ pub(crate) async fn from_draft(
     let record = owned(&services, &user, &id).await?;
     let JsonBody(save) = body?;
     let files = staged_files(&save.text, save.files)?;
-    let answer = services.vault.stores().store_of(&user).await?.save_from_draft(record.id.clone(), save.id, save.text, files)
+    let answer = services.lists.of(&user).await?.save_from_draft(record.id.clone(), save.id, save.text, files)
         .await?
         .map_err(refused)?;
     mark_sharers(&services, &user, record.id).await;
@@ -79,7 +79,7 @@ pub(crate) async fn from_draft(
 
 /// Adds a message for later, leaving the draft as it is.
 pub(crate) async fn save(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
     body: Result<JsonBody<SavedSave>, ApiError>,
@@ -87,7 +87,7 @@ pub(crate) async fn save(
     let record = owned(&services, &user, &id).await?;
     let JsonBody(save) = body?;
     let files = staged_files(&save.text, save.files)?;
-    let answer = services.vault.stores().store_of(&user).await?.add_saved(record.id.clone(), save.id, save.text, files)
+    let answer = services.lists.of(&user).await?.add_saved(record.id.clone(), save.id, save.text, files)
         .await?
         .map_err(refused)?;
     mark_sharers(&services, &user, record.id).await;
@@ -97,7 +97,7 @@ pub(crate) async fn save(
 /// Writes the message's new content in its place, leaving the draft as it
 /// is; a message gone, as another page deleted or sent it, is refused.
 pub(crate) async fn write(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path((id, message)): Path<(String, String)>,
     body: Result<JsonBody<SavedWrite>, ApiError>,
@@ -105,7 +105,7 @@ pub(crate) async fn write(
     let record = owned(&services, &user, &id).await?;
     let JsonBody(write) = body?;
     let files = staged_files(&write.text, write.files)?;
-    let answer = services.vault.stores().store_of(&user).await?.write_saved(record.id.clone(), message, write.text, files)
+    let answer = services.lists.of(&user).await?.write_saved(record.id.clone(), message, write.text, files)
         .await?
         .map_err(refused)?;
     mark_sharers(&services, &user, record.id).await;
@@ -114,12 +114,12 @@ pub(crate) async fn write(
 
 /// Removes the message; one already gone answers the same, without a message.
 pub(crate) async fn remove(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path((id, message)): Path<(String, String)>,
 ) -> Result<Json<SavedRemoved>, ApiError> {
     let record = owned(&services, &user, &id).await?;
-    let (revisions, message) = services.vault.stores().store_of(&user).await?.delete_saved(record.id.clone(), message)
+    let (revisions, message) = services.lists.of(&user).await?.delete_saved(record.id.clone(), message)
         .await?
         .map_err(refused)?;
     mark_sharers(&services, &user, record.id).await;
@@ -128,6 +128,7 @@ pub(crate) async fn remove(
 
 fn refused(refusal: SavedRefusal) -> ApiError {
     match refusal {
+        SavedRefusal::ConversationNotFound => not_found(),
         SavedRefusal::Archived => ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::ConversationArchived,
@@ -161,8 +162,8 @@ fn refused(refusal: SavedRefusal) -> ApiError {
 /// shows, its project's conversations when the project shares one, that
 /// the list changed, and the projects' record its count when it is a
 /// project's. A failed read tells the conversation's own pages.
-async fn mark_sharers(services: &CoreServices, user: &UserId, conversation: ConversationId) {
-    let read = async { services.vault.stores().store_of(user).await?.saved_sharers(conversation.clone()).await };
+async fn mark_sharers(services: &Services, user: &UserId, conversation: ConversationId) {
+    let read = async { services.lists.of(user).await?.saved_sharers(conversation.clone()).await };
     let sharers = match read.await {
         Ok(sharers) => sharers,
         Err(error) => {

@@ -54,7 +54,7 @@ fn conversation_id(id: &str) -> Result<ConversationId, ApiError> {
     ConversationId::try_from(id).map_err(|_| refused(ChangeRefusal::NotFound))
 }
 
-pub(crate) fn refused(refusal: ChangeRefusal) -> ApiError {
+pub fn refused(refusal: ChangeRefusal) -> ApiError {
     match refusal {
         ChangeRefusal::Storage(error) => error.into(),
         refusal => {

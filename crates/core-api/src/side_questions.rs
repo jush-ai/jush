@@ -152,7 +152,7 @@ fn refused(refusal: SideRefusal) -> ApiError {
     let message = refusal.to_string();
     let (status, code) = match refusal {
         SideRefusal::ConversationNotFound => (StatusCode::NOT_FOUND, ErrorCode::ConversationNotFound),
-        SideRefusal::Archived => (StatusCode::CONFLICT, ErrorCode::ConversationArchived),
+        SideRefusal::RunRefused(_) => (StatusCode::CONFLICT, ErrorCode::RunRefused),
         SideRefusal::NotFound => (StatusCode::NOT_FOUND, ErrorCode::SideQuestionNotFound),
         SideRefusal::Conflict => (StatusCode::CONFLICT, ErrorCode::SideQuestionConflict),
         SideRefusal::Target(_) => (StatusCode::BAD_REQUEST, ErrorCode::InvalidSideQuestionTarget),

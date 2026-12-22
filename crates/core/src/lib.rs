@@ -29,8 +29,12 @@
 //! the starter keeps in it for its own work it finds in the core's
 //! extensions (`Extensions`). The core never reaches past them.
 //!
-//! A user's conversations, devices, projects and attachments belong to that
-//! user alone in both instance modes. An administrator's role gives no access to
+//! What a product keeps about its conversations, such as their titles, the
+//! list they stand in and which are archived, is whoever starts the core's:
+//! the core knows a conversation by its id, where it works and what it does.
+//!
+//! A user's conversations, devices and attachments belong to that user alone
+//! in both instance modes. An administrator's role gives no access to
 //! another user's conversations or files. Account administration and the shared
 //! instance's usage report are the only records the role reaches.
 //!
@@ -55,7 +59,7 @@
 //! - A transfer or user stream returns a lease with its pipe ends. Whoever
 //!   asked copies bytes while it holds the lease, and dropping it releases
 //!   the admission in the core, which can also end the lease itself, for
-//!   example when the conversation is archived.
+//!   example when the conversation is released.
 //! - A change a page shows crosses as a mark in the registry of open
 //!   synchronization channels, from whoever committed it. The mark adds the part
 //!   to each of the user's channels and wakes their tasks to read it in the
@@ -69,7 +73,7 @@
 //! switch that has won its storage write still restarts the conversation's idle
 //! watch even if the page disconnected.
 //!
-//! Transitions such as a switch and an archive run as spawned core tasks once
+//! Transitions such as a switch and a release run as spawned core tasks once
 //! they hold the conversation.
 //!
 //! # Threading
@@ -126,7 +130,6 @@ pub mod subagents;
 pub mod tuning;
 pub mod uploads;
 pub mod usage;
-pub mod workspaces;
 mod worktrees;
 
 pub use self::adoption::KeptJobs;
@@ -155,7 +158,7 @@ use crate::conversation::restart_resume::RestartResumes;
 use crate::conversation::retry_resume::RetryResumes;
 use crate::conversation::idle_compaction::IdleCompactions;
 use crate::conversation::search::SearchIndexer;
-use crate::conversation::suggested_replies::SuggestedReplies;
+use crate::conversation::small_requests::SmallRequests;
 use crate::conversation::titles::Titles;
 use crate::conversation::{ConversationParts, CoreDevices};
 use crate::lifecycle::collection::BlobCollection;
@@ -200,10 +203,10 @@ pub struct Core {
     closing: CancellationToken,
     /// The user's conversation trees.
     agent: Rc<AgentServer<CoreDevices>>,
-    /// The title requests of the user's conversations.
+    /// The title requests of the side questions' cards.
     titles: Titles,
-    /// The suggested replies of the user's conversations.
-    suggested_replies: SuggestedReplies,
+    /// What runs the small requests beside the user's conversations.
+    small_requests: Rc<SmallRequests>,
     /// What keeps the user's search index in step with the conversations.
     search: SearchIndexer,
     /// What opens a conversation's tree: the conversation lanes being
@@ -221,10 +224,6 @@ pub struct Core {
     /// that, so a plugin never removes what a fork of the deleted
     /// conversation keeps.
     lifecycle: SerialGate,
-    /// Workspace deletions, one at a time, so two cannot each find another
-    /// workspace left and delete the last's conversations.
-    workspace_deletions: SerialGate,
-    /// The user's Cloud machine.
     /// Each conversation's idle watch.
     idle_watches: ConversationWatches,
     /// The collections of the user's blob namespace.
@@ -242,8 +241,8 @@ pub struct Core {
     /// What the user's runners announced of their forwards, and the peers
     /// introduced between two of them.
     forwards: port_forwards::ForwardsHeld,
-    /// What the user's runners were told of their projects, and the store of
-    /// what they reported of their worktrees.
+    /// What the user's runners were told of the directories the starter
+    /// follows, and what they reported of their worktrees.
     worktrees: worktrees::WorktreesHeld,
     /// The commands the user's plugins run where agents work.
     plugin_commands: plugin_conversations::PluginCommands,
@@ -255,8 +254,8 @@ pub struct Core {
     /// The conversations whose turn a restart interrupted that it resumes.
     restart_resumes: RestartResumes,
     idle_compactions: IdleCompactions,
-    /// The turns its conversations' trees work on, whose ends mark them
-    /// unread.
+    /// The turns a message asked for that its conversations' trees work on,
+    /// whose ends are told.
     pub(crate) asked_ends: AskedEnds,
     /// What whoever started the core keeps in it.
     extensions: Extensions,
@@ -365,7 +364,7 @@ impl Core {
             Rc::new(services.sync.of(&user)),
         );
         let catalog = services.packages.catalog();
-        let ConversationParts { agent, titles, suggested_replies } = conversation::conversation_parts(
+        let ConversationParts { agent, titles, small_requests } = conversation::conversation_parts(
             core.clone(),
             user.clone(),
             store.clone(),
@@ -397,11 +396,10 @@ impl Core {
             closing: CancellationToken::new(),
             agent,
             titles,
-            suggested_replies,
+            small_requests,
             tree_openers: TaskTracker::new(),
             creations: KeyedSerialGate::new(),
             lifecycle: SerialGate::new(),
-            workspace_deletions: SerialGate::new(),
             idle_watches: ConversationWatches::default(),
             blob_collection: BlobCollection::default(),
             subscription_cli: SubscriptionCli::default(),
@@ -478,16 +476,9 @@ impl Core {
         &self.store
     }
 
-    /// Marks `part` changed on the user's open channels. A change of the
-    /// projects also tells each runner the directories of its device's
-    /// projects, whose worktrees it reports.
+    /// Marks `part` changed on the user's open channels.
     pub fn mark(&self, part: jush_core_sync::Part) {
-        let projects = part == jush_core_sync::Part::Projects;
         self.services().sync.mark(self.user(), part);
-        if projects {
-            let core = self.this();
-            self.tasks().spawn_local(async move { core.projects_changed().await });
-        }
     }
 
     /// The value of type `T` whoever started the core keeps in it.
@@ -557,8 +548,8 @@ impl Core {
         &self.titles
     }
 
-    pub(crate) fn suggested_replies(&self) -> &SuggestedReplies {
-        &self.suggested_replies
+    pub(crate) fn small_requests(&self) -> &SmallRequests {
+        &self.small_requests
     }
 
     pub(crate) fn search_indexer(&self) -> &SearchIndexer {
@@ -583,10 +574,6 @@ impl Core {
 
     pub(crate) fn lifecycle(&self) -> &SerialGate {
         &self.lifecycle
-    }
-
-    pub(crate) fn workspace_deletions(&self) -> &SerialGate {
-        &self.workspace_deletions
     }
 
     /// Ends the user's work in order.
@@ -630,7 +617,6 @@ impl Core {
             cloud.stop();
         }
         self.titles.abort_all();
-        self.suggested_replies.abort_all();
         self.tree_openers.close();
         closed("the tree openings ended", self.tree_openers.wait()).await;
         let _transfers_closed = closed("the transfers ended", self.conversations.end_transfers()).await;

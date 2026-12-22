@@ -269,26 +269,16 @@ impl Core {
 
     /// A target as the model reads it.
     async fn describe(&self, target: &ExecutionTarget) -> Result<String, StorageError> {
-        let store = self.store();
         let Some(device) = target.device() else {
             return Ok("Cloud (not allocated)".into());
         };
-        let name = match store.device(device.clone()).await? {
+        let name = match self.store().device(device.clone()).await? {
             Some(record) => format!("\"{}\"", record.name),
             None => device.to_string(),
         };
         Ok(match target {
-            ExecutionTarget::Project {
-                project_id, path, ..
-            } => {
-                let project = store.project(project_id.clone())
-                    .await?
-                    .map_or_else(|| project_id.to_string(), |project| project.name);
-                format!("project \"{project}\" — directory {path} on device {name}")
-            }
-            ExecutionTarget::Cloud { .. } | ExecutionTarget::Device { .. } => {
-                format!("the machine {name} (device {device})")
-            }
+            ExecutionTarget::Device { path, .. } => format!("directory {path} on device {name}"),
+            ExecutionTarget::Cloud { .. } => format!("the machine {name} (device {device})"),
         })
     }
 
@@ -396,10 +386,10 @@ fn switch_lines(
         });
     }
     if let (
-        ExecutionTarget::Project {
+        ExecutionTarget::Device {
             device_id: before, ..
         },
-        ExecutionTarget::Project {
+        ExecutionTarget::Device {
             device_id: after, ..
         },
     ) = (&switch.from, &switch.to)

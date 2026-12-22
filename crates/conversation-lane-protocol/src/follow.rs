@@ -29,6 +29,8 @@ pub enum Followed {
     Saved,
     /// The conversation's shares, whole.
     Shares,
+    /// The replies suggested for its latest answer, whole.
+    SuggestedReplies,
 }
 
 /// The version of a value that a page holds: the entity tag of a whole value,

@@ -17,13 +17,13 @@
 //! A deletion goes in four steps:
 //!
 //! 1. One transaction of the control database removes the conversation's record
-//!    and every record that belongs to it (its draft, work, attached devices,
-//!    waits for the user, shares, and its commands' rows in the command
-//!    history, which hold its scripts), except the usage ledger's rows,
+//!    and every record that belongs to it (its work, attached devices, waits
+//!    for the user, shares, and its commands' rows in the command history,
+//!    which hold its scripts), except the usage ledger's rows,
 //!    which are the user's record of what was used. It records the deletion as
 //!    pending, from which commit no request finds the conversation.
-//! 2. The conversation's device resources are released as archive releases them,
-//!    and its tabs in the conversation browser are closed.
+//! 2. The conversation's device resources are released, and its tabs in the
+//!    conversation browser are closed.
 //! 3. Its database file and its rows in the search index are removed.
 //! 4. The pending record is removed.
 //!
@@ -32,14 +32,14 @@
 //!
 //! # What stays
 //!
-//! - Its project's files stay: they belong to the device.
+//! - Its directory's files stay: they belong to the device.
 //! - The blobs the conversation named are left to the collection of its owner's
 //!   namespace (`references`).
 //! - There is no account deletion. When it comes it must also remove the account's
 //!   blob namespace, `blobs/<userId>/`, which nothing else removes. A Cloud's
 //!   disks stay the machine manager's.
 
-use jush_web_api_protocol::ids::{ConversationId, WorkspaceId};
+use jush_web_api_protocol::ids::ConversationId;
 use rusqlite::params;
 
 use super::StorageError;
@@ -48,30 +48,22 @@ use super::store::CoreStore;
 use super::conversation_index::conversation_by_id;
 
 impl CoreStore {
-    /// Step 1 of a deletion: removes the conversation `id` with its draft,
-    /// work, attached devices, waits for the user and its commands' rows,
-    /// and records the deletion as pending, in one transaction.
+    /// Step 1 of a deletion: removes the conversation `id` with its work,
+    /// attached devices, waits for the user and its commands' rows, and
+    /// records the deletion as pending, in one transaction.
     ///
     /// Answers the id as the record spelled it, which names its database; none
-    /// when there is no such conversation, or none in `workspace` when it
-    /// names one. The usage the conversation incurred stays in the ledger: it is
-    /// the account of what was used.
-    pub async fn delete_conversation(
-        &self,
-        id: ConversationId,
-        workspace: Option<WorkspaceId>,
-    ) -> Result<Option<ConversationId>, StorageError> {
+    /// when there is no such conversation. The usage the conversation incurred
+    /// stays in the ledger: it is the account of what was used.
+    pub async fn delete_conversation(&self, id: ConversationId) -> Result<Option<ConversationId>, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
-            let Some(record) = conversation_by_id(&transaction, &id)?
-                .filter(|record| workspace.as_ref().is_none_or(|workspace| record.workspace == *workspace))
-            else {
+            let Some(record) = conversation_by_id(&transaction, &id)? else {
                 return Ok(None);
             };
             let id = record.id;
-            // The draft, the work and the waits for the user go with the
-            // record through their foreign keys; the attached devices do not
-            // cascade.
+            // The work and the waits for the user go with the record through
+            // their foreign keys; the attached devices do not cascade.
             transaction.execute(
                 "DELETE FROM conversation_devices WHERE conversation_id = ?1",
                 [id.as_str()],

@@ -1,29 +1,41 @@
 /** The models a core's entries offer, and what their calls used. */
 import {
   modelSearchResultsSchema,
+  smallAnswerSchema,
   usageBucketsSchema,
   usageCallsSchema,
   usageTotalsSchema,
   type ModelMatch,
+  type SmallAsk,
   type UsageBuckets,
   type UsageBucketSize,
   type UsageCalls,
   type UsageDimension,
   type UsageGroup,
 } from '@jush-agent/protocol'
-import { query, type CoreRoutes } from './routes'
+import { query, segment, type CoreRoutes } from './routes'
 
 export interface Models {
   /** The models whose names match `text`, the vendor of the provider entry `provider` filling them in. */
   search(text: string, options?: { provider?: string }): Promise<ModelMatch[]>
   /** Downloads the catalog of models again. */
   refresh(): Promise<void>
+  /**
+   * Asks a small model one question beside `conversation`, without tools or
+   * history, and answers what it writes, such as a title of the first
+   * message: the model Jush picks beside the conversation's own, or the one
+   * the core's preferences name. `core.usage` counts the call under
+   * `purpose`.
+   */
+  ask(ask: SmallAsk & { conversation: string }): Promise<string>
 }
 
 export function models(routes: CoreRoutes): Models {
   return {
     search: async (text, options = {}) => (await routes.json('GET', `/models/search${query({ q: text, entry: options.provider })}`, modelSearchResultsSchema)).results,
     refresh: () => routes.send('POST', '/models/refresh'),
+    ask: async ({ conversation, ...ask }) =>
+      (await routes.json('POST', `/conversations/${segment(conversation)}/small-requests`, smallAnswerSchema, ask)).text,
   }
 }
 

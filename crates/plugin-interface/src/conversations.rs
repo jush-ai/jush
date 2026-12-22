@@ -4,7 +4,7 @@
 
 use jush_shared_types::{B64Bytes, BlobRef, BlockId, NodeId, Nullable, Timestamp};
 use jush_web_api_protocol::conversations::TurnOutcome;
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -220,26 +220,41 @@ pub struct ScratchFile {
     pub blob: BlobRef,
 }
 
-/// What a plugin reads of a conversation that the core still keeps.
+/// What a plugin reads of a conversation, from its record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationFacts {
     /// Its id as the conversation spells it, which an id asked in another
     /// case finds.
     pub id: ConversationId,
-    /// Its title; none before it has one.
+    /// Its primary device; none for a Cloud that was never made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// The id of the project it is in; none outside a project.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    /// The directory it works in on its primary device.
+    pub device: Option<DeviceId>,
+    /// The directory it works in there.
     pub directory: String,
-    /// The project's own directory, while the conversation works in a linked
-    /// worktree of the project's repository in place of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_directory: Option<String>,
-    pub archived: bool,
+}
+
+/// Which page of an agent's transcript a plugin reads
+/// ([`crate::PortMessage::Transcript`]), of at most a thousand blocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum TranscriptAt {
+    /// The latest page.
+    #[default]
+    Latest,
+    /// The page that ends right before the block at `index`, while that is
+    /// still `edge`, the first block of the page the plugin holds.
+    Before { index: u32, edge: BlockId },
+    /// The page that starts right after the block at `index`, while that is
+    /// still `edge`, the last block of the page the plugin holds.
+    After { index: u32, edge: BlockId },
+    /// The page around the block `block`.
+    Around { block: BlockId },
 }
 
 /// Whether the device where an agent works runs its commands now.

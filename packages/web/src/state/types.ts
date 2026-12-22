@@ -23,7 +23,7 @@ import type { SubagentRecord } from '@jush-agent/web-ui/agent/subagents'
 import type { EndedOutputRead, EndedOutputText, TerminalRecord } from '@jush-agent/web-ui/agent/terminals'
 import type { Raw } from 'vue'
 import type { Slot } from '@jush-agent/web-ui/infra/slot'
-import type { AttachedDevice, ConversationMetadata, ConversationTarget, CostWindow, DeviceKind, RecentCost, SuggestedReplies } from '@jush-agent/protocol'
+import type { AttachedDevice, ConversationMetadata, ListedTarget, CostWindow, DeviceKind, RecentCost, SuggestedReplies } from '@jush-agent/protocol'
 import type { WorkflowChoice } from '@jush-agent/plugin-workflows'
 import type { HeldTranscript } from '@jush-agent/web-ui/transport/protocol'
 import type { RecordSlot } from '../conversation/record'
@@ -60,7 +60,7 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   /** The workspace it is in. */
   workspaceId: string
   persistence: 'draft' | 'pending' | 'synced'
-  target: ConversationTarget
+  target: ListedTarget
   revision: number
   readRevision: number
   archived: boolean
@@ -82,7 +82,7 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   agentsHeld: Version | null
   /** The speed of the root's last turn, which the chips row shows once no reading does. */
   turnSpeed: TurnSpeed | null
-  /** The replies the user is likely to send after the root's latest answer, as the metadata brings them; null while none are kept. */
+  /** The replies the user is likely to send after the root's latest answer; null while none are kept. */
   suggestedReplies: SuggestedReplies | null
   createdAt: string
   cwd: string

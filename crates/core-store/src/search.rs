@@ -1,11 +1,12 @@
 //! Each user's search index: `search/<userId>.sqlite`, an FTS5 table over one row
 //! per searchable text.
 //!
-//! A searchable text is a conversation's title or the text of a message, an
-//! answer or a command's title of any of its agents, with the saved version of
-//! each agent's transcript it was built from.
+//! A searchable text is the text of a message, an answer or a command's title
+//! of any of a conversation's agents, with the saved version of each agent's
+//! transcript it was built from.
 //!
-//! - The product's search finds titles and the root's messages and answers.
+//! - The search of a list of conversations finds the root's messages and
+//!   answers, in the order whoever keeps the list ranks its conversations.
 //! - `jush history search` finds an agent's own rows.
 //! - A program's search of every conversation's history finds the rows of
 //!   every agent of every conversation, within a window of their time.
@@ -65,26 +66,20 @@ CREATE TABLE agents (
   PRIMARY KEY (conversation, agent)
 ) STRICT;
 
--- One row per searchable text: a conversation's title, which has no agent
--- and no block, or the text of an agent's message, answer or command's
--- title, at the block's index, with the block's time in milliseconds since
--- the Unix epoch.
+-- One row per searchable text: the text of an agent's message, answer or
+-- command's title, at the block's index, with the block's time in
+-- milliseconds since the Unix epoch.
 CREATE TABLE texts (
   id           INTEGER PRIMARY KEY,
   conversation TEXT NOT NULL COLLATE NOCASE,
-  agent        INTEGER CHECK (agent >= 0),
-  kind         TEXT CHECK (kind IN ('message', 'answer', 'command')),
-  block        TEXT,
-  position     INTEGER CHECK (position >= 0),
-  time         INTEGER,
-  text         TEXT NOT NULL,
-  CHECK ((block IS NULL) = (position IS NULL)),
-  CHECK ((block IS NULL) = (agent IS NULL)),
-  CHECK ((block IS NULL) = (kind IS NULL)),
-  CHECK ((block IS NULL) = (time IS NULL))
+  agent        INTEGER NOT NULL CHECK (agent >= 0),
+  kind         TEXT NOT NULL CHECK (kind IN ('message', 'answer', 'command')),
+  block        TEXT NOT NULL,
+  position     INTEGER NOT NULL CHECK (position >= 0),
+  time         INTEGER NOT NULL,
+  text         TEXT NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX texts_block ON texts (conversation, agent, block) WHERE block IS NOT NULL;
-CREATE UNIQUE INDEX texts_title ON texts (conversation) WHERE block IS NULL;
+CREATE UNIQUE INDEX texts_block ON texts (conversation, agent, block);
 CREATE INDEX texts_position ON texts (conversation, agent, position);
 
 CREATE VIRTUAL TABLE texts_fts USING fts5(
@@ -123,22 +118,6 @@ struct Index {
 /// Bounded because the resets wait in memory for each follower, and a follower
 /// that never reads would grow them without end.
 const RESETS_WAITING: usize = 64;
-
-/// What the index holds of one conversation: the saved version of each
-/// agent's transcript, by the agent's number, and the title it was indexed
-/// with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Indexed {
-    pub versions: BTreeMap<u64, SavedVersion>,
-    pub title: String,
-}
-
-/// A conversation as the indexer gives it to the index.
-#[derive(Debug, Clone)]
-pub struct IndexedConversation {
-    pub title: String,
-    pub agents: Vec<IndexedAgent>,
-}
 
 /// One agent of a conversation as the indexer gives it to the index: its
 /// number, the saved version of its transcript, and the searchable text of
@@ -242,13 +221,12 @@ pub struct FoundAll {
     pub text: String,
 }
 
-/// A conversation a query found: whether its title holds every word, and
-/// the newest of its messages that does.
+/// A conversation a query found, with the newest of its messages that holds
+/// every word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub conversation: ConversationId,
-    pub title: bool,
-    pub message: Option<FoundMessage>,
+    pub message: FoundMessage,
 }
 
 /// A message that holds every word: its block, and the line around the
@@ -338,25 +316,23 @@ impl SearchIndex {
         .await?
     }
 
-    /// What the index holds of the conversation; none when it holds nothing.
+    /// What the index holds of the conversation, the saved version of each
+    /// agent's transcript by the agent's number; none when it does not hold
+    /// the conversation.
     pub async fn indexed(
         &self,
         conversation: &ConversationId,
-    ) -> Result<Option<Indexed>, StorageError> {
+    ) -> Result<Option<BTreeMap<u64, SavedVersion>>, StorageError> {
         let conversation = conversation.clone();
         self.with(move |connection| {
-            let title: Option<String> = connection
-                .query_row(
-                    "SELECT t.text FROM conversations c
-                     JOIN texts t ON t.conversation = c.id AND t.block IS NULL
-                     WHERE c.id = ?1",
-                    [conversation.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(title) = title else {
+            let held: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM conversations WHERE id = ?1)",
+                [conversation.as_str()],
+                |row| row.get(0),
+            )?;
+            if !held {
                 return Ok(None);
-            };
+            }
             let mut statement =
                 connection.prepare("SELECT agent, revision, blocks FROM agents WHERE conversation = ?1")?;
             let mut rows = statement.query([conversation.as_str()])?;
@@ -367,7 +343,7 @@ impl SearchIndex {
                     version_of(row.get(1)?, row.get(2)?)?,
                 );
             }
-            Ok(Some(Indexed { versions, title }))
+            Ok(Some(versions))
         })
         .await
     }
@@ -390,20 +366,19 @@ impl SearchIndex {
         .await
     }
 
-    /// Replaces the conversation's rows with `indexed`, in one transaction,
-    /// so a search sees it either as it was or as it is.
+    /// Replaces the conversation's rows with those of `agents`, in one
+    /// transaction, so a search sees it either as it was or as it is.
     pub async fn index(
         &self,
         conversation: &ConversationId,
-        indexed: IndexedConversation,
+        agents: Vec<IndexedAgent>,
     ) -> Result<(), StorageError> {
         let conversation = conversation.clone();
         self.with(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             remove_rows(&transaction, &conversation)?;
             transaction.execute("INSERT INTO conversations (id) VALUES (?1)", [conversation.as_str()])?;
-            insert_title(&transaction, &conversation, &indexed.title)?;
-            for agent in &indexed.agents {
+            for agent in &agents {
                 set_version(&transaction, &conversation, agent.agent, agent.version)?;
                 for message in &agent.messages {
                     insert_text(&transaction, &conversation, agent.agent, message)?;
@@ -491,30 +466,6 @@ impl SearchIndex {
                 }
             }
             set_version(&transaction, &conversation, change.agent, change.version)?;
-            transaction.commit()?;
-            Ok(true)
-        })
-        .await
-    }
-
-    /// Replaces the conversation's title row alone. Answers false, changing
-    /// nothing, when the index does not hold the conversation.
-    pub async fn retitle(
-        &self,
-        conversation: &ConversationId,
-        title: String,
-    ) -> Result<bool, StorageError> {
-        let conversation = conversation.clone();
-        self.with(move |connection| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !holds(&transaction, &conversation)? {
-                return Ok(false);
-            }
-            transaction.execute(
-                "DELETE FROM texts WHERE conversation = ?1 AND block IS NULL",
-                [conversation.as_str()],
-            )?;
-            insert_title(&transaction, &conversation, &title)?;
             transaction.commit()?;
             Ok(true)
         })
@@ -649,15 +600,15 @@ impl SearchIndex {
         .await
     }
 
-    /// The conversations with a text that holds every one of `words`, case ignored,
-    /// among `ranked`, which lists the conversations a result may name in the order
-    /// results of a kind come in.
+    /// The conversations with a message or an answer of their main agent that
+    /// holds every one of `words`, case ignored, among `ranked`, which lists the
+    /// conversations a result may name in the order results come in.
     ///
-    /// It answers at most `limit` of them, those whose title holds every word
-    /// first, each with the newest of its messages that does, cut to its line around
-    /// the first match. The matches and the lines come from one read of the index,
-    /// and only the texts of the conversations answered with are read. A word of
-    /// fewer than three characters is matched by a scan.
+    /// It answers at most `limit` of them, each with the newest of those texts,
+    /// cut to its line around the first match. The matches and the lines come
+    /// from one read of the index, and only the texts of the conversations
+    /// answered with are read. A word of fewer than three characters is matched
+    /// by a scan.
     pub async fn find(
         &self,
         words: Vec<String>,
@@ -693,18 +644,15 @@ impl SearchIndex {
                 // each under its record's spelling.
                 let ranks: HashMap<ConversationId, usize> =
                     ranked.into_iter().enumerate().map(|(rank, id)| (id, rank)).collect();
-                // A title, or a message or an answer of the root: the
-                // product's search finds no subagent's text and no command.
-                conditions.push("(t.block IS NULL OR (t.agent = 0 AND t.kind IN ('message', 'answer')))".to_owned());
+                conditions.push("t.agent = 0 AND t.kind IN ('message', 'answer')".to_owned());
                 let mut statement = transaction.prepare(&format!(
                     "SELECT t.id, t.conversation, t.position FROM {from} WHERE {}",
                     conditions.join(" AND ")
                 ))?;
                 let mut rows = statement.query(params_from_iter(values))?;
-                // Each conversation found, by its rank, with whether its
-                // title matched and the row and index of its newest matching
-                // message.
-                let mut found: HashMap<usize, (ConversationId, bool, Option<(i64, i64)>)> = HashMap::new();
+                // Each conversation found, by its rank, with the row and
+                // index of its newest matching message.
+                let mut found: BTreeMap<usize, (ConversationId, i64, i64)> = BTreeMap::new();
                 while let Some(row) = rows.next()? {
                     let conversation = decode(
                         "texts",
@@ -714,41 +662,27 @@ impl SearchIndex {
                     let Some(&rank) = ranks.get(&conversation) else {
                         continue;
                     };
-                    let (_, title, newest) = found.entry(rank).or_insert((conversation, false, None));
-                    let position: Option<i64> = row.get(2)?;
-                    let Some(position) = position else {
-                        *title = true;
-                        continue;
-                    };
-                    if newest.is_none_or(|(_, newest)| newest < position) {
-                        *newest = Some((row.get(0)?, position));
+                    let (text, position): (i64, i64) = (row.get(0)?, row.get(2)?);
+                    let (_, newest, at) = found.entry(rank).or_insert((conversation, text, position));
+                    if *at < position {
+                        (*newest, *at) = (text, position);
                     }
                 }
                 drop(rows);
                 drop(statement);
-                let mut found: Vec<_> = found.into_iter().collect();
-                found.sort_by_key(|(rank, (_, title, _))| (!*title, *rank));
-                found.truncate(limit);
                 let mut message = transaction.prepare_cached("SELECT block, text FROM texts WHERE id = ?1")?;
-                let mut answer = Vec::with_capacity(found.len());
-                for (_, (conversation, title, newest)) in found {
-                    let message = match newest {
-                        Some((row, _)) => {
-                            let (block, text): (String, String) =
-                                message.query_row([row], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                            let (line, ranges) = match_line(&text, &words);
-                            Some(FoundMessage {
-                                block: decode("texts", "block", BlockId::try_from(block))?,
-                                line,
-                                ranges,
-                            })
-                        }
-                        None => None,
-                    };
+                let mut answer = Vec::new();
+                for (conversation, newest, _) in found.into_values().take(limit) {
+                    let (block, text): (String, String) =
+                        message.query_row([newest], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    let (line, ranges) = match_line(&text, &words);
                     answer.push(Found {
                         conversation,
-                        title,
-                        message,
+                        message: FoundMessage {
+                            block: decode("texts", "block", BlockId::try_from(block))?,
+                            line,
+                            ranges,
+                        },
                     });
                 }
                 Ok(answer)
@@ -807,18 +741,6 @@ fn holds(transaction: &rusqlite::Transaction<'_>, conversation: &ConversationId)
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM conversations WHERE id = ?1)")?
         .query_row([conversation.as_str()], |row| row.get(0))?;
     Ok(held)
-}
-
-/// Adds the conversation's title row.
-fn insert_title(
-    transaction: &rusqlite::Transaction<'_>,
-    conversation: &ConversationId,
-    title: &str,
-) -> Result<(), StorageError> {
-    transaction
-        .prepare_cached("INSERT INTO texts (conversation, text) VALUES (?1, ?2)")?
-        .execute(params![conversation.as_str(), title])?;
-    Ok(())
 }
 
 /// Adds the row of an agent's block: its text at the block and its index.

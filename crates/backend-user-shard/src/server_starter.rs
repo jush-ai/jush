@@ -1,9 +1,11 @@
 //! What the server gives each of its users' cores.
 
+use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use jush_agent_session::AskedTurnEnd;
+use jush_backend_conversation_list::projects::ProjectsChanged;
 use jush_backend_cloud::CloudSide;
 use jush_backend_cloud::user_core::UserCloud;
 use jush_core::extensions::Extensions;
@@ -16,15 +18,15 @@ use jush_core_store::devices::DeviceRecord;
 use jush_backend_runners::install::install_commands;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
-use jush_shared_types::SentBy;
+use jush_runner_protocol::wire::LinkedWorktree;
+use jush_shared_types::{BlobRef, SentBy};
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::push::PushMessage;
-use jush_web_api_protocol::conversations::ConversationShares;
-use jush_web_api_protocol::shares::ConversationShare;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 
 use crate::acp::ShownTurns;
+use crate::list::{ConversationList, projects_changed};
 use crate::page_notifications::PageNotifications;
 use crate::services::Services;
 use jush_core::Core;
@@ -32,22 +34,27 @@ use crate::lent_media::LentJobs;
 use jush_core::starter::Starter;
 use jush_plugin_notifications::{Notified, Reach};
 
-/// What the server gives its pool: each user's store, opened at the user's
-/// first call, and the server's starter and side for each user's core.
+/// What the server gives its pool: each user's store, opened with the user's
+/// list at the user's first call, and the server's starter and side for each
+/// user's core.
 pub struct ServerOpener(pub Arc<Services>);
 
 impl Opener for ServerOpener {
     fn store<'a>(&'a self, user: &'a UserId) -> BoxFuture<'a, Result<Option<CoreStore>, StorageError>> {
-        Box::pin(async move { self.0.stores.of(user).await.map(Some) })
+        Box::pin(async move {
+            self.0.lists.of(user).await?;
+            self.0.stores.of(user).await.map(Some)
+        })
     }
 
     fn starter(&self, user: &UserId, core: Weak<Core>) -> Rc<dyn Starter> {
         Rc::new(ServerStarter::new(user.clone(), self.0.clone(), core))
     }
 
-    fn extensions(&self, _: &UserId) -> Extensions {
+    fn extensions(&self, user: &UserId) -> Extensions {
+        let list = self.0.lists.opened(user).expect("a user's list opens with the user's store");
         Extensions::default()
-            .with(ServerSide::new(self.0.clone()))
+            .with(ServerSide::new(self.0.clone(), ConversationList::new(list)))
             .with(CloudSide::new(self.0.control.clone(), self.0.cloud.clone()))
     }
 }
@@ -123,11 +130,11 @@ impl ServerStarter {
         let asked: jush_plugin_credentials::Asked =
             serde_json::from_value(message).map_err(|error| format!("the message is no credential request: {error}"))?;
         let core = self.core.upgrade().ok_or("the core is closing")?;
-        let record = core.store().conversation(asked.conversation.clone()).await.map_err(|error| error.to_string())?;
-        if let Some(record) = record {
+        let row = ConversationList::of(&core).store().conversation(asked.conversation.clone()).await;
+        if let Some(row) = row.map_err(|error| error.to_string())? {
             let message = PushMessage::CredentialRequest {
                 conversation_id: asked.conversation,
-                title: record.title,
+                title: row.title,
                 request: asked.request,
                 name: asked.name,
             };
@@ -172,6 +179,13 @@ impl ServerStarter {
         }
     }
 
+    /// Tells the pages and the runners what `changed` of the projects.
+    fn told(&self, changed: ProjectsChanged) {
+        if let Some(core) = self.core.upgrade() {
+            projects_changed(&core, changed);
+        }
+    }
+
     /// How a notification reaches the user now.
     async fn reach(&self) -> Result<Reach, StorageError> {
         let subscriptions = self.services.push.subscriptions(self.user.clone()).await?;
@@ -189,6 +203,8 @@ impl ServerStarter {
 /// them.
 pub struct ServerSide {
     pub(crate) services: Arc<Services>,
+    /// The user's list of conversations.
+    pub(crate) list: ConversationList,
     /// The user's open pages, which decide where a notification goes.
     pub(crate) pages: PageNotifications,
     /// The media jobs of the user's entries lent to other servers.
@@ -198,9 +214,10 @@ pub struct ServerSide {
 }
 
 impl ServerSide {
-    pub fn new(services: Arc<Services>) -> Self {
+    pub fn new(services: Arc<Services>, list: ConversationList) -> Self {
         Self {
             services,
+            list,
             pages: PageNotifications::default(),
             lent_jobs: LentJobs::default(),
             shown_turns: ShownTurns::default(),
@@ -258,12 +275,98 @@ impl Starter for ServerStarter {
         }))
     }
 
-    fn device_removed<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(self.services.control.forget_device_owner(device.clone()))
+    /// The names it answers are the projects' on the device, which go with
+    /// it.
+    fn device_removed<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
+        Box::pin(async move {
+            self.services.control.forget_device_owner(device.clone()).await?;
+            let list = self.services.lists.of(&self.user).await?;
+            let projects = list.projects().await?;
+            let changed = list.remove_device(device.clone()).await?;
+            self.told(changed);
+            Ok(projects.into_iter().filter(|project| project.device == *device).map(|project| project.name).collect())
+        })
+    }
+
+    fn device_replaced<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move { self.services.lists.of(&self.user).await?.forget_worktrees(device.clone()).await })
+    }
+
+    fn directories_on<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
+        Box::pin(async move { self.services.lists.of(&self.user).await?.directories_on(device.clone()).await })
+    }
+
+    fn first_home<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        home: &'a str,
+        resolved: &'a HashMap<String, String>,
+    ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let list = self.services.lists.of(&self.user).await?;
+            let changed = list.settle_first_home(device.clone(), home.to_owned(), resolved.clone()).await?;
+            self.told(changed);
+            Ok(())
+        })
+    }
+
+    fn directory_named<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        from: &'a str,
+        to: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let list = self.services.lists.of(&self.user).await?;
+            let changed = list.rename_directory(device.clone(), from.to_owned(), to.to_owned()).await?;
+            self.told(changed);
+            Ok(())
+        })
+    }
+
+    /// The projects' directories.
+    fn followed_directories(&self) -> LocalBoxFuture<'_, Result<HashMap<DeviceId, BTreeSet<String>>, StorageError>> {
+        Box::pin(async move {
+            Ok(self.services.lists.of(&self.user).await?.project_directories().await?.into_iter().collect())
+        })
+    }
+
+    fn worktrees_reported<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        directory: String,
+        worktrees: Vec<LinkedWorktree>,
+    ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let list = self.services.lists.of(&self.user).await?;
+            let worktrees = worktrees.into_iter().map(|worktree| (worktree.name, worktree.path)).collect();
+            let changed = list.store_worktrees(device.clone(), directory, worktrees).await?;
+            self.told(changed);
+            Ok(())
+        })
+    }
+
+    /// The workspaces of the conversations that reach the device.
+    fn device_scopes<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
+        Box::pin(async move {
+            let conversations = self.services.stores.of(&self.user).await?.conversations_on(device.clone()).await?;
+            let workspaces = self.services.lists.of(&self.user).await?.workspaces_of(conversations).await?;
+            Ok(workspaces.into_iter().map(|workspace| workspace.to_string()).collect())
+        })
+    }
+
+    fn named_blobs(&self) -> LocalBoxFuture<'_, Result<Vec<BlobRef>, StorageError>> {
+        Box::pin(async move { self.services.lists.of(&self.user).await?.named_blobs().await })
     }
 
     fn conversation_deleted<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(self.services.control.remove_shares_of(self.user.clone(), id.clone()))
+        Box::pin(async move {
+            if let Some(core) = self.core.upgrade() {
+                ConversationList::of(&core).stop(id);
+            }
+            self.services.control.remove_shares_of(self.user.clone(), id.clone()).await?;
+            self.services.lists.of(&self.user).await?.remove_conversation(id.clone()).await
+        })
     }
 
     /// A turn that an ACP client shows is the client's, as a page in front of
@@ -288,39 +391,38 @@ impl Starter for ServerStarter {
     /// messages and the credentials plugin's requests reach the user's
     /// browsers, the schedules plugin names the owners of its URLs and asks
     /// their addresses, and the conversations plugin reads and changes the
-    /// conversation list.
+    /// conversation list. Any of them may ask how the list shows a
+    /// conversation.
     fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
+        use jush_conversation_list_protocol::ListAsk;
+        use serde::Deserialize as _;
+
         Box::pin(async move {
+            if let Ok(ask) = ListAsk::deserialize(&message) {
+                let core = self.core.upgrade().ok_or("the core is closing")?;
+                return crate::list::plugin::asked(&core, ask).await;
+            }
             match plugin {
                 jush_plugin_notifications::PLUGIN => self.notifications_message(message).await,
                 jush_plugin_credentials::PLUGIN => self.credentials_message(message).await,
                 jush_plugin_schedules::PLUGIN => self.schedules_message(message).await,
                 jush_plugin_conversations::PLUGIN => {
                     let core = self.core.upgrade().ok_or("the core is closing")?;
-                    crate::conversation_list::answer(&core, message).await
+                    let message =
+                        serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
+                    crate::list::plugin::answer(&core, message).await
                 }
                 plugin => Err(format!("the server takes no message from the plugin \"{plugin}\"")),
             }
         })
     }
 
-    fn conversation_shares<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<ConversationShares, StorageError>> {
-        Box::pin(async move {
-            let shares = self
-                .services
-                .control
-                .shares_of(self.user.clone(), id.clone())
-                .await?
-                .into_iter()
-                .map(|share| ConversationShare::new(share.token, share.target))
-                .collect();
-            Ok(ConversationShares { shares })
-        })
-    }
-
     fn closing(&self) -> LocalBoxFuture<'_, ()> {
-        // The server keeps no work of its own on a core that outlives the
-        // core's close.
+        // The requests for titles and suggested replies stop; the server
+        // keeps no other work of its own on the core.
+        if let Some(core) = self.core.upgrade() {
+            ConversationList::of(&core).close();
+        }
         Box::pin(std::future::ready(()))
     }
 }

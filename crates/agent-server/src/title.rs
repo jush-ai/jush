@@ -13,7 +13,6 @@ use comrak::{
     nodes::{AstNode, LineColumn, NodeValue},
     parse_document,
 };
-use jush_provider_common::RequestPurpose;
 use jush_shared_types::char_offset;
 
 use crate::small_request::SmallRequest;
@@ -231,10 +230,10 @@ pub fn title_from_response(text: &str) -> Option<String> {
 pub fn title_request(message: &str) -> Option<SmallRequest> {
     let input = title_input(message);
     (!input.is_empty()).then(|| SmallRequest {
-        instruction: TITLE_INSTRUCTION,
+        instruction: TITLE_INSTRUCTION.to_owned(),
         message: framed(&input),
         output_cap: OUTPUT_CAP,
-        purpose: RequestPurpose::Title,
+        purpose: "title".to_owned(),
     })
 }
 

@@ -340,6 +340,7 @@
     "save": "保存"
   },
   "conversation": {
+    "one": "チャット",
     "untitled": "新しいチャット"
   },
   "markdown": {

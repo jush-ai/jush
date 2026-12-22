@@ -13,42 +13,44 @@
 //! `error` frame:
 //!
 //! - `invalid_frame`: the message is not a valid frame.
-//! - `conversation_archived`: the frame was sent while the conversation is
-//!   archived.
+//! - `run_refused`: a plugin of the program's refused what the frame starts
+//!   (`Request::BeforeRun`).
 //! - `model_not_selected`: an `open` of a conversation that has no model yet.
 //! - `provider_not_found`: an `open` of a conversation whose provider the user
 //!   may no longer use.
 //! - `frame_delivery_failed`: storage failed to prepare the frame.
 //!
-//! A message that is not JSON closes the lane.
+//! Whoever serves the lane refuses frames of its own before the lane does
+//! anything of them ([`LaneSide::refuses`]). A message that is not JSON
+//! closes the lane.
 //!
 //! # The conversation's own frames
 //!
-//! Beside the agents' frames, the lane sends what the backend keeps of the
+//! Beside the agents' frames, the lane sends what the core keeps of the
 //! conversation itself (`ConversationFrame`) as it changes, never as the
 //! answer to an `open`: its metadata, whole, or, to a page that holds it and
 //! understands `metadata_changed`, as the fields that changed
-//! (`metadata_changes`); its saved messages and its shares, each whole, with
-//! the entity tag of its route's answer; its draft when newer than the
-//! revision the page last held; and the description of an attachment an agent
+//! (`metadata_changes`); and the description of an attachment an agent
 //! uploaded since the page's `open`, as a reply may name it before it exists.
-//! The page reads each by its route, then follows it
-//! by the `open` and `follow` frames, naming the tag it holds; the lane
-//! reads the value and sends it when its tag differs, and at each change.
-//! A value the page does not follow is not sent. Only a lane of the
-//! conversation hears of them; the sidebar's channel sends the conversation's
-//! entry alone.
+//! The page reads the metadata by its route, then follows it by the `open` and
+//! `follow` frames, naming the tag it holds; the lane reads the value and
+//! sends it when its tag differs, and at each change. A value the page does
+//! not follow is not sent. Only a lane of the conversation hears of them.
+//!
+//! What whoever serves the lane keeps beside the conversation, as Jush's
+//! server keeps a draft, goes the same way through its [`LaneSide`], in the
+//! same message.
 //!
 //! # A conversation's first message
 //!
 //! The request that creates a conversation may carry its first message
 //! (`admit_first_message`). A connection of its own then takes the frames a
 //! page's lane would send, an `open` and the `send`, through the same
-//! handling, so the message is admitted as any `send` is: its title, its files
-//! resolved in the conversation, its id checked against the messages already
-//! taken. The request answers from what the connection's outbox holds, and the
-//! connection goes; the page's lane opens afterwards, and the page reads the
-//! reply so far with the root's latest page.
+//! handling, so the message is admitted as any `send` is: its files resolved
+//! in the conversation, its id checked against the messages already taken. The
+//! request answers from what the connection's outbox holds, and the connection
+//! goes; the page's lane opens afterwards, and the page reads the reply so far
+//! with the root's latest page.
 //!
 //! # Attachments
 //!
@@ -63,32 +65,32 @@
 //! - An `open` takes the conversation's settings order, so the tree opens with
 //!   the model selection the record holds.
 //! - A `send_saved` becomes the `send` or `steer` of the message saved for later
-//!   it names, as the list holds it or as an edit changed it, and the message
-//!   leaves the list as the session takes it. One the list no longer holds is
+//!   it names, as the lane's side holds it or as an edit changed it, and the
+//!   side hears once the session took it. One the side does not hold is
 //!   answered with a `rejected` frame (`saved_not_found`), unless an edit
 //!   changed it: the edit holds the whole message, which goes as it is.
 
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 
 use axum::extract::ws::close_code;
 use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles, Taken};
 use jush_agent_store::media::HeldMedia;
 use jush_core_store::StorageError;
-use jush_core_store::conversation_index::ConversationRecord;
+use jush_core_store::conversation_index::{ConversationRecord, RecordChange};
 use jush_core_sync::Part;
 use jush_core_store::conversation_attachments::uploaded_after;
+use jush_core_store::tree::{self, BlockRead, Transcript};
 use jush_conversation_lane_protocol::{
     SteerOutcome, Follow, Followed,
     ClientContent, ClientFrame, ClientFrameKind, EditOutcome, FrameError, Refusal,
     RemoveOutcome, SavedDelivery, SendMessage, ServerFrame, TranscriptPatch, Understood, Version, decode_client_frame,
 };
 use jush_device_interface::RpcPort;
+use jush_plugin_host::RunAsk;
+use jush_plugin_interface::{RunAction, RunMessage};
 use jush_shared_gates::{GateLease, Purpose};
-use jush_shared_types::{Block, BlockId, Labels, TurnId, UserContentBlock};
+use jush_shared_types::{Attribution, Block, BlockId, Labels, TurnId, UserContentBlock};
 use jush_web_api_protocol::conversations::{ConversationFrame, ConversationMetadata, FirstMessageAnswer};
-use jush_web_api_protocol::drafts::{ATTACHMENT_MARK, DraftFile};
-use jush_web_api_protocol::saved::SavedMessage;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
 use futures_util::future::LocalBoxFuture;
@@ -183,18 +185,18 @@ impl OwnFollows {
     }
 }
 
-/// Whether the lane follows `value` itself: the agents' connection follows
-/// the agents and the transcripts.
+/// Whether the lane, or its side, follows `value` itself: the agents'
+/// connection follows the agents and the transcripts.
 fn is_own(value: &Followed) -> bool {
-    matches!(value, Followed::Metadata | Followed::Saved | Followed::Shares)
+    !matches!(value, Followed::Agents | Followed::Transcript { .. })
 }
 
-/// What a lane follows of the conversation itself, each value with the
-/// entity tag the page holds of it, which is what a value is told against: a
-/// value whose tag differs is sent whole, with its tag, or the metadata as
-/// its changed fields. A value none is not followed.
+/// What a lane follows of the conversation itself: its metadata, with the
+/// entity tag the page holds of it, which it is told against. Metadata whose
+/// tag differs is sent whole, with its tag, or as its changed fields.
 #[derive(Default)]
 struct Shown {
+    /// None while the page does not follow it.
     metadata: Option<String>,
     /// The digests of the metadata at the tag `metadata`, once the lane knows
     /// it: it sent it, or the page's tag was the metadata's now. None for a
@@ -203,59 +205,38 @@ struct Shown {
     /// Whether the page understands `metadata_changed`, which carries only the
     /// fields of the metadata that changed.
     understands_changes: bool,
-    saved: Option<String>,
-    shares: Option<String>,
     /// The number of the latest attachment the page holds, whose uploads since
     /// go to it with their descriptions; none before its open.
     attached_through: Option<u64>,
-    /// The revision of the draft the page holds; none before its open.
-    draft: Option<u64>,
+    /// Whether the page opened the lane or follows a value: until then,
+    /// nothing is read for it.
+    following: bool,
 }
 
 impl Shown {
-    /// Whether the page follows anything of the conversation itself.
-    fn follows_any(&self) -> bool {
-        self.draft.is_some()
-            || [&self.metadata, &self.saved, &self.shares]
-                .into_iter()
-                .any(Option::is_some)
-    }
-
-    fn slot(&mut self, value: &Followed) -> Option<&mut Option<String>> {
-        match value {
-            Followed::Metadata => Some(&mut self.metadata),
-            Followed::Saved => Some(&mut self.saved),
-            Followed::Shares => Some(&mut self.shares),
-            Followed::Agents | Followed::Transcript { .. } => None,
-        }
-    }
-
-    fn apply(&mut self, own: OwnFollows) {
+    /// Applies `own`, whose values that are not the core's `side` follows.
+    fn apply(&mut self, own: OwnFollows, side: &dyn LaneSide) {
+        self.following = true;
         if let Some(draft) = own.opening {
-            self.draft = Some(draft);
+            side.opened(draft);
         }
         if let Some(changes) = own.changes {
             self.understands_changes = changes;
         }
-        for Follow { value, holds } in own.follow {
+        let followed = own.follow.into_iter().map(|Follow { value, holds }| {
             let tag = match holds {
                 jush_conversation_lane_protocol::Held::Tag { tag } => tag,
                 // A version names no whole value: the page holds none of it.
                 jush_conversation_lane_protocol::Held::Version { .. } => String::new(),
             };
+            (value, Some(tag))
+        });
+        for (value, tag) in followed.chain(own.unfollow.into_iter().map(|value| (value, None))) {
             if value == Followed::Metadata {
                 self.metadata_digests = None;
-            }
-            if let Some(slot) = self.slot(&value) {
-                *slot = Some(tag);
-            }
-        }
-        for value in own.unfollow {
-            if value == Followed::Metadata {
-                self.metadata_digests = None;
-            }
-            if let Some(slot) = self.slot(&value) {
-                *slot = None;
+                self.metadata = tag;
+            } else {
+                side.follows(&value, tag);
             }
         }
     }
@@ -271,22 +252,73 @@ fn refusal(code: ErrorCode, message: impl Into<String>) -> ServerFrame {
     }
 }
 
-/// What a lane's page may do and read, for a page that may not do
-/// everything, as a program's page of one conversation
-/// (`crates/core-api/src/page.rs`).
-pub trait LaneGate: Send + Sync {
-    /// Whether the page may send `frame`; a frame it may not send is refused
-    /// and does nothing.
-    fn admits(&self, frame: &ClientFrame) -> bool;
+/// What whoever serves a conversation's lane adds to it and withholds from
+/// it, for one page.
+///
+/// A program's page of one conversation may not do everything
+/// (`crates/core-api/src/page.rs`), and Jush's server keeps values of its own
+/// beside a conversation, such as its draft, which its pages follow on the
+/// same lane (`crates/backend-user-shard/src/list/lane.rs`). A lane whose
+/// side does neither is served whole, and holds nothing beside the
+/// conversation ([`PlainLane`]).
+pub trait LaneSide {
+    /// Why the page may not send `frame`, asked before anything of it is
+    /// done; none to take it.
+    fn refuses<'a>(&'a self, _frame: &'a ClientFrame) -> LocalBoxFuture<'a, Option<(ErrorCode, String)>> {
+        Box::pin(std::future::ready(None))
+    }
 
     /// What the page reads of the conversation's settings.
-    fn shown(&self, metadata: &mut ConversationMetadata);
+    fn shown(&self, _metadata: &mut ConversationMetadata) {}
+
+    /// The page opened the lane, and holds the revision `draft` of the
+    /// conversation's draft, 0 for none.
+    fn opened(&self, _draft: u64) {}
+
+    /// The page follows `value`, which the core has none of, and holds the
+    /// one of the entity tag `tag`, empty for none; none ends the following.
+    fn follows(&self, _value: &Followed, _tag: Option<String>) {}
+
+    /// The frames that bring the page what it follows here and holds
+    /// otherwise, asked as it opens or follows a value and at each mark of
+    /// the conversation.
+    fn changed(&self) -> LocalBoxFuture<'_, Vec<ConversationFrame>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
+
+    /// The message saved for later as `id`, which the page sends as the turn
+    /// `turn`, on its turn after the sends before it.
+    fn saved<'a>(&'a self, _id: &'a str, _turn: &'a TurnId) -> LocalBoxFuture<'a, Result<SavedSend, String>> {
+        Box::pin(std::future::ready(Ok(SavedSend::Gone { turn: None })))
+    }
+}
+
+/// The side of a lane that is served whole, with nothing beside it.
+pub struct PlainLane;
+
+impl LaneSide for PlainLane {}
+
+/// What a send of a message saved for later finds ([`LaneSide::saved`]).
+pub enum SavedSend {
+    /// The message, which `turn` takes off its list once the session took it.
+    Listed { content: Vec<ClientContent>, turn: Box<dyn SavedTurn> },
+    /// A send took it before as the same turn, which the session holds.
+    Sent,
+    /// Its list no longer holds it. `turn` holds its place among the list's
+    /// sends, while the message goes as an edit changed it.
+    Gone { turn: Option<Box<dyn SavedTurn>> },
+}
+
+/// One send's turn among the sends of a list of saved messages, which its
+/// drop ends.
+pub trait SavedTurn {
+    /// The session took the message.
+    fn taken(self: Box<Self>) -> LocalBoxFuture<'static, ()>;
 }
 
 impl Core {
     /// Serves a lane of `conversation` until either end closes it or the core
-    /// closes, for a page that does and reads what `gate` lets it, or
-    /// everything without one.
+    /// closes, for the page `side` serves it to.
     ///
     /// - A frame the lane has handed to the agent is handled to its end, even
     ///   when the core closes meanwhile; until then, the outbox's frames keep
@@ -298,7 +330,7 @@ impl Core {
         conversation: ConversationRecord,
         mut page: Lane,
         mut stream: LaneReader,
-        gate: Option<Arc<dyn LaneGate>>,
+        side: Rc<dyn LaneSide>,
     ) {
         // Counted before any wait, so the core's close waits for this
         // lane; one adopted as the close begins ends at once.
@@ -335,11 +367,11 @@ impl Core {
                             Handled::Replies(replies) => replies,
                             Handled::Following { own, frame } => {
                                 let opening = own.opening.is_some();
-                                shown.apply(own);
+                                shown.apply(own, &*side);
                                 // The values the page follows are compared with
                                 // what it holds before the frame is handled, and
                                 // the attachments its open holds are noted.
-                                if !self.show_conversation(&id, &mut page, &mut shown, opening, gate.as_deref()).await {
+                                if !self.show_conversation(&id, &mut page, &mut shown, opening, &*side).await {
                                     break 'relay Ending::Gone;
                                 }
                                 let Some(frame) = frame else {
@@ -348,8 +380,9 @@ impl Core {
                                 let core = self.clone();
                                 let connection = &connection;
                                 let id = id.clone();
+                                let side = side.clone();
                                 handling = Some(Box::pin(async move {
-                                    core.handle_frame(&id, connection, frame).await
+                                    core.handle_frame(&id, connection, frame, &*side).await
                                 }));
                                 continue 'relay;
                             }
@@ -373,9 +406,9 @@ impl Core {
                             let core = self.clone();
                             let connection = &connection;
                             let id = id.clone();
-                            let gate = gate.clone();
+                            let side = side.clone();
                             handling = Some(Box::pin(async move {
-                                core.handle_message(&id, connection, text.as_str(), gate.as_deref()).await
+                                core.handle_message(&id, connection, text.as_str(), &*side).await
                             }));
                         }
                         Some(LaneMessage::Binary(_)) => break Ending::NotJson,
@@ -387,7 +420,7 @@ impl Core {
                     // more than one pass each time.
                     () = watch.marked() => {
                         watch.take();
-                        if shown.follows_any() && !self.show_conversation(&id, &mut page, &mut shown, false, gate.as_deref()).await {
+                        if !self.show_conversation(&id, &mut page, &mut shown, false, &*side).await {
                             break Ending::Gone;
                         }
                     }
@@ -585,7 +618,7 @@ impl Core {
         frames: &mut jush_agent_server::FrameRx,
         frame: ClientFrame,
     ) -> LaneAnswer {
-        let refused = match self.handle_frame(conversation, connection, frame).await {
+        let refused = match self.handle_frame(conversation, connection, frame, &PlainLane).await {
             Handled::Replies(replies) | Handled::Opened { replies } | Handled::OpenRefused { replies } => replies,
             Handled::Following { .. } | Handled::NotJson => Vec::new(),
         };
@@ -597,8 +630,7 @@ impl Core {
     }
 
     /// Whether the backend would deliver the user's Resume of the
-    /// conversation; it refuses it, for example, for an archived
-    /// conversation.
+    /// conversation; it refuses it, for example, when a plugin does.
     pub(crate) async fn resume_admitted(&self, conversation: &ConversationId) -> Result<bool, StorageError> {
         let prepared = self.prepare_frame(conversation, &ClientFrame::Resume {}).await?;
         Ok(matches!(prepared, Prepared::Deliver))
@@ -610,30 +642,21 @@ impl Core {
     /// The backend refuses:
     ///
     /// - a frame that is not valid;
-    /// - one sent while the conversation is archived;
+    /// - one the lane's side or a plugin refuses;
     /// - an `open` of a conversation without a model or whose provider the user
     ///   may not use;
     /// - a frame storage failed to prepare.
     ///
     /// A refused edit answers its `edit_result`, and a refused removal its
-    /// `remove_result`. A frame `gate` does not admit is refused.
+    /// `remove_result`.
     async fn handle_message(
         &self,
         conversation: &ConversationId,
         connection: &jush_agent_server::Connection<super::CoreDevices>,
         text: &str,
-        gate: Option<&dyn LaneGate>,
+        side: &dyn LaneSide,
     ) -> Handled {
-        let decoded = decode_client_frame(text);
-        if let (Ok(frame), Some(gate)) = (&decoded, gate)
-            && !gate.admits(frame)
-        {
-            return Handled::Replies(vec![refusal(
-                ErrorCode::Forbidden,
-                "This page may not do that in the conversation",
-            )]);
-        }
-        match decoded {
+        match decode_client_frame(text) {
             Ok(ClientFrame::Open { draft, follows, understands }) => {
                 let (own, rest) = OwnFollows::split(follows);
                 Handled::Following {
@@ -664,7 +687,7 @@ impl Core {
                 },
                 frame: None,
             },
-            Ok(frame) => self.handle_frame(conversation, connection, frame).await,
+            Ok(frame) => self.handle_frame(conversation, connection, frame, side).await,
             Err(FrameError::NotJson(_)) => Handled::NotJson,
             Err(FrameError::Invalid(error)) => Handled::Replies(vec![refusal(
                 ErrorCode::InvalidFrame,
@@ -680,8 +703,12 @@ impl Core {
         conversation: &ConversationId,
         connection: &jush_agent_server::Connection<super::CoreDevices>,
         frame: ClientFrame,
+        side: &dyn LaneSide,
     ) -> Handled {
         let started = std::time::Instant::now();
+        if let Some((code, message)) = side.refuses(&frame).await {
+            return self.refused(connection, frame.kind(), frame, code, message).await;
+        }
         // A message saved for later goes as the frame the composer would send, as
         // the turn the page named, one at a time. It leaves the list once the
         // session takes it, and stays when the session refuses it.
@@ -691,39 +718,20 @@ impl Core {
         // page deleted or sent meanwhile goes as the user changed it, with
         // nothing to take off the list.
         let (frame, saved, from_list, _sending) = match frame {
-            ClientFrame::SendSaved { id, turn_id, delivery, content } => {
-                let store = self.store();
-                let list = match store.saved_sharers(conversation.clone()).await {
-                    Ok(sharers) => sharers.key,
-                    Err(error) => return Handled::Replies(vec![send_failed(error.to_string())]),
-                };
-                let sending = self.conversations().saved_list(&list).acquire().await;
-                match store.saved_message(conversation.clone(), id.clone()).await {
-                    Ok(Some(message)) => {
-                        let content = content.unwrap_or_else(|| saved_content(message));
-                        (
-                            saved_frame(content, turn_id.clone(), delivery),
-                            Some((id, turn_id)),
-                            true,
-                            Some(sending),
-                        )
-                    }
-                    Ok(None) => match store.sent_as(conversation.clone(), id).await {
-                        Ok(Some(turn)) if turn == turn_id => {
-                            let at = self.agent().tree(&root_of(conversation)).map(|tree| tree.agents_version());
-                            return Handled::Replies(sent_again(turn_id, delivery, at));
-                        }
-                        Ok(_) => match content {
-                            Some(content) => (saved_frame(content, turn_id, delivery), None, true, Some(sending)),
-                            None => return Handled::Replies(vec![saved_gone()]),
-                        },
-                        Err(error) => return Handled::Replies(vec![send_failed(error.to_string())]),
-                    },
-                    Err(error) => {
-                        return Handled::Replies(vec![send_failed(error.to_string())]);
-                    }
+            ClientFrame::SendSaved { id, turn_id, delivery, content } => match side.saved(&id, &turn_id).await {
+                Ok(SavedSend::Listed { content: listed, turn }) => {
+                    (saved_frame(content.unwrap_or(listed), turn_id, delivery), Some(turn), true, None)
                 }
-            }
+                Ok(SavedSend::Sent) => {
+                    let at = self.agent().tree(&root_of(conversation)).map(|tree| tree.agents_version());
+                    return Handled::Replies(sent_again(turn_id, delivery, at));
+                }
+                Ok(SavedSend::Gone { turn }) => match content {
+                    Some(content) => (saved_frame(content, turn_id, delivery), None, true, turn),
+                    None => return Handled::Replies(vec![saved_gone(turn_id)]),
+                },
+                Err(error) => return Handled::Replies(vec![send_failed(turn_id, error)]),
+            },
             frame => (frame, None, false, None),
         };
         // The frame is handled under the conversation's file gate, which a
@@ -756,10 +764,6 @@ impl Core {
         let command = if from_list { ClientFrameKind::SendSaved } else { frame.kind() };
         let sent = sent_facts(&frame);
         let opening = matches!(frame, ClientFrame::Open { .. });
-        let followed = match &frame {
-            ClientFrame::Open { follows, .. } => follows.clone(),
-            _ => Vec::new(),
-        };
         let handled = match self.prepare_frame(conversation, &frame).await {
             Ok(Prepared::Deliver) => {
                 if opening {
@@ -767,21 +771,11 @@ impl Core {
                     drop((files, settings));
                     return Handled::Opened { replies: Vec::new() };
                 }
-                // A conversation's first message says what its user chose to
-                // start with, as a change of its model does.
-                let first = sent.is_some()
-                    && self
-                        .agent()
-                        .tree(&root_of(conversation))
-                        .is_some_and(|tree| !tree.root().session().has_messages());
                 let taken = connection.handle_as(frame, command).await;
                 // Input sent again, which the session took before, is no new
                 // message; a message saved for later leaves the list however
                 // the session holds it.
                 let now = taken == Taken::Now;
-                if now && first {
-                    self.remember_first_model(conversation).await;
-                }
                 if let (true, Some((message, attachments))) = (now, sent) {
                     // The plugins' directories reach the devices it may use
                     // while the model reads the message.
@@ -798,28 +792,12 @@ impl Core {
                         "a message was taken by its conversation"
                     );
                 }
-                if let (true, Some((id, turn))) = (taken != Taken::No, saved) {
-                    self.take_saved(conversation, id, turn).await;
+                if let (true, Some(saved)) = (taken != Taken::No, saved) {
+                    saved.taken().await;
                 }
                 Handled::Replies(Vec::new())
             }
-            Ok(Prepared::Refused(code, message)) => {
-                let replies = vec![refused_frame(frame, command, code, message)];
-                // A conversation whose tree cannot open, as one with no model
-                // yet, is still shown, and follows its changes.
-                if opening {
-                    // The tree does not take the open, so the connection
-                    // follows what the page follows of it by frames of their
-                    // own: what it holds of a tree that is not live is
-                    // stale.
-                    for follow in followed {
-                        connection.handle(ClientFrame::Follow(follow)).await;
-                    }
-                    Handled::OpenRefused { replies }
-                } else {
-                    Handled::Replies(replies)
-                }
-            }
+            Ok(Prepared::Refused(code, message)) => self.refused(connection, command, frame, code, message).await,
             Err(error) => {
                 tracing::error!(event = "frame.prepare_failed", %conversation, frame_kind = kind_name(command), error = &error as &dyn std::error::Error, "a frame was not prepared");
                 // A send's failure inside the backend is told as one, with
@@ -834,13 +812,36 @@ impl Core {
         handled
     }
 
+    /// The answer to `frame`, which the page sent as `command` and which is
+    /// refused with `code` and `message`.
+    async fn refused(
+        &self,
+        connection: &jush_agent_server::Connection<super::CoreDevices>,
+        command: ClientFrameKind,
+        frame: ClientFrame,
+        code: ErrorCode,
+        message: String,
+    ) -> Handled {
+        // A conversation whose tree cannot open, as one with no model yet, is
+        // still shown, and follows its changes. The tree does not take the
+        // open, so the connection follows what the page follows of it by
+        // frames of their own: what it holds of a tree that is not live is
+        // stale.
+        if let ClientFrame::Open { follows, .. } = &frame {
+            for follow in follows.clone() {
+                connection.handle(ClientFrame::Follow(follow)).await;
+            }
+            return Handled::OpenRefused { replies: vec![refused_frame(frame, command, code, message)] };
+        }
+        Handled::Replies(vec![refused_frame(frame, command, code, message)])
+    }
+
     /// What the backend does before the agent sees `frame`:
     ///
-    /// - The conversation must not be archived, except to close it.
     /// - An `open` needs the model the conversation's record holds, of a provider
     ///   of the user's scope.
+    /// - The plugins that decide on it let what the frame starts start.
     /// - A `send` is activity in the conversation.
-    /// - A `resume` carries the reason the model reads.
     async fn prepare_frame(
         &self,
         conversation: &ConversationId,
@@ -854,14 +855,21 @@ impl Core {
                 "No such conversation".into(),
             ));
         };
-        // Following and unfollowing change nothing of the conversation, and an
-        // archived one is followed to hear of its restoring.
-        let following = matches!(frame, ClientFrame::Follow(_) | ClientFrame::Unfollow { .. });
-        if record.archived() && !following && !matches!(frame, ClientFrame::Close {}) {
-            return Ok(Prepared::Refused(
-                ErrorCode::ConversationArchived,
-                "Restore the conversation before writing to it".into(),
-            ));
+        let starts = match frame {
+            ClientFrame::Regenerate { request } => {
+                Some(self.answered_again(&record.id, request.target_block_id.clone()).await?)
+            }
+            frame => started_by(frame),
+        };
+        if let Some((action, message, attribution)) = starts {
+            let asked = RunAsk { conversation: record.id.clone(), action, agent: None, message, attribution };
+            if let Err(reason) = self.plugins().before_run(asked).await {
+                return Ok(Prepared::Refused(ErrorCode::RunRefused, reason));
+            }
+            self.hold_again(&record).await?;
+        } else if matches!(frame, ClientFrame::SteerNow { .. } | ClientFrame::SendQueuedMessage { .. }) {
+            // The message it sends was asked about as it came.
+            self.hold_again(&record).await?;
         }
         match frame {
             ClientFrame::Open { .. } => {
@@ -886,8 +894,7 @@ impl Core {
                     ));
                 }
             }
-            ClientFrame::Send(SendMessage { content, .. }) => {
-                self.title_first_message(&record, content).await?;
+            ClientFrame::Send(_) => {
                 self.store().touch_conversation(record.id.clone())
                     .await?;
                 self.mark(Part::Conversation(record.id));
@@ -897,50 +904,44 @@ impl Core {
         Ok(Prepared::Deliver)
     }
 
-    /// Remembers the model the conversation's first message was sent with. A
-    /// failure leaves the choice remembered before; it is logged, since the
-    /// send it follows has happened and has its own answer.
-    async fn remember_first_model(&self, conversation: &ConversationId) {
-        let remembered = match self.store().conversation(conversation.clone()).await {
-            Ok(Some(record)) => self.remember_model_of(&record).await,
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
+    /// What a Regenerate of the answer to the message `target` starts: that
+    /// message again, with its labels and its assignment.
+    async fn answered_again(&self, conversation: &ConversationId, target: BlockId) -> Result<Starts, StorageError> {
+        let transcript = Transcript::Agent(root_of(conversation));
+        let read = self
+            .store()
+            .databases()
+            .read(conversation, move |connection| tree::read_block(connection, &transcript, &target))
+            .await?;
+        let (content, sent_by, attribution) = match read {
+            Some(BlockRead::Block(Block::User(user))) => (
+                user.content,
+                user.sent_by.map(|sent_by| sent_by.plugin),
+                Attribution { labels: user.labels, assignment_id: user.assignment_id },
+            ),
+            Some(BlockRead::Block(Block::Steer(steer))) => (
+                steer.content,
+                None,
+                Attribution { labels: steer.labels, assignment_id: steer.assignment_id },
+            ),
+            // The session refuses it.
+            _ => return Ok((RunAction::Message, None, Attribution::default())),
         };
-        if let Err(error) = remembered {
-            tracing::warn!(
-                event = "starting_model.unremembered",
-                %conversation,
-                error = &error as &dyn std::error::Error,
-                "a first message's model was not remembered"
-            );
-        }
+        let texts = content.iter().filter_map(|part| match part {
+            UserContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        let message = RunMessage { text: joined(texts), sent_by };
+        Ok((RunAction::Message, Some(message), attribution))
     }
 
-    /// Takes the saved message `id`, which the session took, off the
-    /// conversation's list. One removed meanwhile is gone already. A
-    /// failure leaves it listed though sent; it is logged, since the send
-    /// it follows has happened and has its own answer.
-    async fn take_saved(&self, conversation: &ConversationId, id: String, turn: TurnId) {
-        match self.store().take_saved(conversation.clone(), id, turn).await {
-            Ok(true) => match self.store().saved_sharers(conversation.clone()).await {
-                Ok(sharers) => {
-                    for sharer in sharers.conversations {
-                        self.mark(Part::Metadata(sharer));
-                    }
-                    if sharers.project {
-                        self.mark(Part::Projects);
-                    }
-                }
-                Err(_) => self.mark(Part::Metadata(conversation.clone())),
-            },
-            Ok(false) => {}
-            Err(error) => tracing::error!(
-                event = "saved_message.stuck",
-                %conversation,
-                error = &error as &dyn std::error::Error,
-                "a sent message saved for later stayed on its list"
-            ),
+    /// Has the devices of the conversation `record` hold what its work leaves
+    /// on them again, when it was released.
+    pub(crate) async fn hold_again(&self, record: &ConversationRecord) -> Result<(), StorageError> {
+        if record.released {
+            self.store().change_conversation(record.id.clone(), RecordChange::Released(false)).await?;
         }
+        Ok(())
     }
 
     /// Sends one server frame, presented as the page receives it; false when
@@ -1037,10 +1038,10 @@ impl Core {
     }
 
     /// Sends the page what it follows of the conversation itself that differs
-    /// from what it holds, in one message: its metadata and each list, whole,
-    /// with their entity tags, when the tag differs from the page's; its
-    /// draft when newer than the page's; and the attachments agents uploaded
-    /// since its open.
+    /// from what it holds, in one message: its metadata, whole or as its
+    /// changed fields, when its entity tag differs from the page's; the
+    /// attachments agents uploaded since its open; and what the lane's side
+    /// brings.
     ///
     /// With `opening`, the attachment the open's moment holds is taken as the
     /// baseline. A failed read is logged and sends nothing, as the next change
@@ -1051,9 +1052,9 @@ impl Core {
         page: &mut Lane,
         shown: &mut Shown,
         opening: bool,
-        gate: Option<&dyn LaneGate>,
+        side: &dyn LaneSide,
     ) -> bool {
-        if !shown.follows_any() {
+        if !shown.following {
             return true;
         }
         let read = async {
@@ -1062,24 +1063,8 @@ impl Core {
             else {
                 return Ok(None);
             };
-            let draft_revision = record.draft_revision;
             let mut metadata = self.conversation_metadata(record).await?;
-            if let Some(gate) = gate {
-                gate.shown(&mut metadata);
-            }
-            let saved = match shown.saved {
-                Some(_) => Some(self.store().saved_listing(conversation.clone()).await?),
-                None => None,
-            };
-            let shares = match shown.shares {
-                Some(_) => Some(self.starter().conversation_shares(conversation).await?),
-                None => None,
-            };
-            let draft = if shown.draft.is_some_and(|held| draft_revision > held) {
-                Some(self.store().draft(conversation.clone()).await?)
-            } else {
-                None
-            };
+            side.shown(&mut metadata);
             let uploaded = match shown.attached_through {
                 Some(held) if !opening && metadata.last_attachment > held => self.store().databases()
                     .read(conversation, move |connection| uploaded_after(connection, held))
@@ -1087,9 +1072,9 @@ impl Core {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            Ok::<_, StorageError>(Some((metadata, saved, shares, draft, uploaded)))
+            Ok::<_, StorageError>(Some((metadata, uploaded)))
         };
-        let (metadata, saved, shares, draft, uploaded) = match read.await {
+        let (metadata, uploaded) = match read.await {
             Ok(Some(read)) => read,
             Ok(None) => return true,
             Err(error) => {
@@ -1136,24 +1121,7 @@ impl Core {
                 shown.metadata_digests = Some(digests);
             }
         }
-        if let (Some(held), Some(saved)) = (&mut shown.saved, saved) {
-            let etag = etag_of(&saved);
-            if *held != etag {
-                held.clone_from(&etag);
-                frames.push(ConversationFrame::Saved { saved, etag });
-            }
-        }
-        if let (Some(held), Some(shares)) = (&mut shown.shares, shares) {
-            let etag = etag_of(&shares);
-            if *held != etag {
-                held.clone_from(&etag);
-                frames.push(ConversationFrame::Shares { shares, etag });
-            }
-        }
-        if let Some(draft) = draft {
-            shown.draft = Some(draft.revision);
-            frames.push(ConversationFrame::Draft { draft });
-        }
+        frames.extend(side.changed().await);
         if !uploaded.is_empty() {
             frames.push(ConversationFrame::Attachments {
                 attachments: uploaded.into_iter().map(|row| row.description()).collect(),
@@ -1182,18 +1150,32 @@ enum Prepared {
 ///   what it names;
 /// - a send's `rejected` as the page's `command`;
 /// - a saved message's whichever frame it became;
+/// - a steer's `steer_result`;
 /// - an `error` frame for any other.
 fn refused_frame(frame: ClientFrame, command: ClientFrameKind, code: ErrorCode, message: String) -> ServerFrame {
     if matches!(command, ClientFrameKind::Send | ClientFrameKind::SendSaved) {
         // A send is refused as itself, so the page marks its message not
         // delivered with the cause.
+        let sent = match frame {
+            ClientFrame::Send(send) => Some(send.message_id),
+            ClientFrame::SendSaved { turn_id, .. } => Some(turn_id),
+            ClientFrame::Steer { steer_id, .. } => TurnId::try_from(steer_id.into_string()).ok(),
+            _ => None,
+        };
         return ServerFrame::Rejected {
             command,
             refusal: Refusal::new(code, message),
+            message_id: sent,
             request_id: None,
         };
     }
     match frame {
+        ClientFrame::Steer { steer_id, .. } => ServerFrame::SteerResult {
+            steer_id,
+            outcome: SteerOutcome::Rejected {
+                refusal: Refusal::new(code, message),
+            },
+        },
         ClientFrame::EditAndSend { request } => ServerFrame::EditResult {
             operation_id: request.operation_id,
             outcome: EditOutcome::Rejected {
@@ -1220,11 +1202,13 @@ fn refused_frame(frame: ClientFrame, command: ClientFrameKind, code: ErrorCode, 
     }
 }
 
-/// The answer to a `send_saved` whose message the list no longer holds.
-fn saved_gone() -> ServerFrame {
+/// The answer to a `send_saved` as `turn` whose message the list no longer
+/// holds.
+fn saved_gone(turn: TurnId) -> ServerFrame {
     ServerFrame::Rejected {
         command: ClientFrameKind::SendSaved,
         refusal: Refusal::new(ErrorCode::SavedNotFound, "No such message saved for later"),
+        message_id: Some(turn),
         request_id: None,
     }
 }
@@ -1232,8 +1216,8 @@ fn saved_gone() -> ServerFrame {
 /// Why a conversation's tree did not open without a page.
 #[derive(Debug, thiserror::Error)]
 pub enum TreeRefusal {
-    /// The conversation refuses an open as it refuses a page's: it is gone
-    /// or archived, or its model or provider is.
+    /// The conversation refuses an open as it refuses a page's: it is gone,
+    /// or its model or provider is.
     #[error("{0}: {1}")]
     Refused(ErrorCode, String),
     #[error("{0}")]
@@ -1246,12 +1230,14 @@ impl From<TreeRefusal> for String {
     }
 }
 
-/// The answer to a `send_saved` the backend failed on inside, such as a
-/// storage failure of the list, which has no cause of its own for the user.
-fn send_failed(message: String) -> ServerFrame {
+/// The answer to a `send_saved` as `turn` the backend failed on inside, such
+/// as a storage failure of the list, which has no cause of its own for the
+/// user.
+fn send_failed(turn: TurnId, message: String) -> ServerFrame {
     ServerFrame::Rejected {
         command: ClientFrameKind::SendSaved,
         refusal: Refusal::new(ErrorCode::SendFailed, message),
+        message_id: Some(turn),
         request_id: None,
     }
 }
@@ -1286,37 +1272,63 @@ fn sent_again(turn: TurnId, delivery: SavedDelivery, at: Option<Version>) -> Vec
     }
 }
 
-/// The content a saved message sends: its text split at the marks where its
-/// files stand, as the page joins a message's content, without the blank space
-/// at its ends.
-fn saved_content(message: SavedMessage) -> Vec<ClientContent> {
-    let mut files = message.files.into_iter().map(|file| match file {
-        DraftFile::Upload {
-            r#ref, file_name, ..
-        } => ClientContent::Upload {
-            r#ref: r#ref.into_string(),
-            file_name,
-        },
-        DraftFile::RemoteFile { device_id, path } => ClientContent::RemoteFile { device_id, path },
-    });
-    let parts: Vec<&str> = message.text.split(ATTACHMENT_MARK).collect();
-    let last = parts.len() - 1;
-    let mut content = Vec::new();
-    for (index, part) in parts.into_iter().enumerate() {
-        let part = if index == 0 { part.trim_start() } else { part };
-        let part = if index == last { part.trim_end() } else { part };
-        if !part.trim().is_empty() {
-            content.push(ClientContent::Text {
-                text: part.to_owned(),
-            });
-        }
-        if index < last {
-            content.extend(files.next());
-        }
-    }
-    // Files without a mark follow the text.
-    content.extend(files);
-    content
+/// What a frame starts in a conversation, with the message that starts it and
+/// what that message was given.
+type Starts = (RunAction, Option<RunMessage>, Attribution);
+
+/// What `frame` starts, by what it carries; none for a frame that starts
+/// nothing the plugins are asked about.
+fn started_by(frame: &ClientFrame) -> Option<Starts> {
+    let said = |content: &[ClientContent]| {
+        Some(RunMessage {
+            text: text_of(content),
+            sent_by: None,
+        })
+    };
+    Some(match frame {
+        ClientFrame::Send(SendMessage { content, labels, assignment_id, .. })
+        | ClientFrame::Steer { content, labels, assignment_id, .. } => (
+            RunAction::Message,
+            said(content),
+            Attribution { labels: labels.clone(), assignment_id: assignment_id.clone() },
+        ),
+        ClientFrame::EditAndSend { request } => (RunAction::Message, said(&request.content), Attribution::default()),
+        ClientFrame::Resume {} => (RunAction::Resume, None, Attribution::default()),
+        ClientFrame::Retry {} => (RunAction::Retry, None, Attribution::default()),
+        ClientFrame::Compact { .. } => (RunAction::Compact, None, Attribution::default()),
+        ClientFrame::Open { .. }
+        | ClientFrame::Follow(_)
+        | ClientFrame::Unfollow { .. }
+        | ClientFrame::SwitchVersion { .. }
+        // It became the frame of its message.
+        | ClientFrame::SendSaved { .. }
+        // A Regenerate's message is read from the transcript
+        // (`Core::answered_again`); the others' was asked about as it came.
+        | ClientFrame::Regenerate { .. }
+        | ClientFrame::SteerNow { .. }
+        | ClientFrame::SendQueuedMessage { .. }
+        | ClientFrame::CancelPendingSteer { .. }
+        | ClientFrame::DequeueMessage { .. }
+        | ClientFrame::ClearMessageQueue {}
+        | ClientFrame::Abort {}
+        | ClientFrame::AbortSubagents {}
+        | ClientFrame::AbortSubagent { .. }
+        | ClientFrame::Clear {}
+        | ClientFrame::ShellAbort { .. }
+        | ClientFrame::Close {} => return None,
+    })
+}
+
+/// The words of a message's content, its texts as they stand in it.
+pub(super) fn text_of(content: &[ClientContent]) -> String {
+    joined(content.iter().filter_map(|part| match part {
+        ClientContent::Text { text } => Some(text.as_str()),
+        _ => None,
+    }))
+}
+
+fn joined<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    texts.collect::<Vec<_>>().join("\n\n")
 }
 
 /// The frame the composer would send for a saved message's `content`: a

@@ -3,7 +3,7 @@
 
 use jush_device_interface::{PortError, RpcError, RpcInvocation};
 use jush_device_paths::DevicePaths;
-use jush_shared_types::{Labels, SourceFacts, Timestamp, TurnId};
+use jush_shared_types::{Labels, NodeId, SourceFacts, Timestamp, TurnId};
 use jush_web_api_protocol::files::SubscriptionKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::work::WorkTab;
@@ -48,6 +48,37 @@ pub enum Request {
         agent: CallingAgent,
         command: String,
         args: Map<String, Value>,
+        labels: Labels,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment_id: Option<TurnId>,
+    },
+    /// Work is about to start in `conversation`, and the plugin, which
+    /// decides on it ([`crate::Manifest::before_run`]), allows or refuses it
+    /// with [`Reply::RunDecision`]: wherever it comes from, a page, the
+    /// program or a plugin, before the conversation takes it.
+    ///
+    /// The request carries:
+    ///
+    /// - `action`: what starts.
+    /// - `agent`: the subagent the message is for, by its id; none for one to
+    ///   the main agent, and for another action.
+    /// - `message`: the message that starts it, or that joins what runs; the
+    ///   one answered again for a Regenerate. None for another action.
+    /// - `labels` and `assignment_id`: those the message was given.
+    ///
+    /// A message is asked about once, as it comes: not again when it leaves
+    /// the queue, by itself or as the user sends it now. Nor is what a
+    /// conversation does of its own while it works, such as going on after a
+    /// command's report or a subagent's message.
+    BeforeRun {
+        user: UserId,
+        conversation: ConversationId,
+        action: RunAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<RunMessage>,
+        #[serde(default, skip_serializing_if = "Labels::is_empty")]
         labels: Labels,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assignment_id: Option<TurnId>,
@@ -142,9 +173,8 @@ pub enum Request {
     /// the agent works on, which the port's reads go to, as a project search
     /// searches a project's. The backend keeps the answer the same way.
     ///
-    /// `project_directory` is the project's own directory on that device when
-    /// `directory` is the linked worktree of the project's repository that
-    /// the conversation works in.
+    /// `project_directory` is the repository's own directory on that device
+    /// when `directory` is a linked worktree of it.
     WorkingDirectorySearch {
         user: UserId,
         conversation: ConversationId,
@@ -285,14 +315,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asked_turn: Option<crate::EndedTurn>,
     },
-    /// The user archived (`archived`) or restored `conversation`, for a
-    /// plugin that keeps something of a conversation
-    /// ([`crate::Manifest::conversations`]), on or off. It leaves the
-    /// contract when the conversation list leaves the core.
-    ConversationArchived {
+    /// `conversation` works in another directory from now on, `directory` on
+    /// `device`, for a plugin that keeps something of a conversation
+    /// ([`crate::Manifest::conversations`]), on or off. It is told before
+    /// the conversation's pages are. `device` is none for a directory on a
+    /// Cloud that was never made.
+    ConversationMoved {
         user: UserId,
         conversation: ConversationId,
-        archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
+        directory: String,
     },
     /// A message from whoever runs the core, the server or a program, to the
     /// plugin, which answers [`Reply::Result`]: the reverse of
@@ -339,6 +372,34 @@ pub enum Request {
     },
 }
 
+/// What is about to start in a conversation ([`Request::BeforeRun`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunAction {
+    /// A message to one of its agents, new, edited or sent again.
+    Message,
+    /// A stopped or interrupted turn goes on.
+    Resume,
+    /// A failed turn is tried again.
+    Retry,
+    /// Its context is compacted.
+    Compact,
+    /// A side question, or another in one that is open.
+    SideQuestion,
+}
+
+/// The message that is about to start work ([`Request::BeforeRun`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunMessage {
+    /// What it says, without its files; empty for a message of files alone.
+    pub text: String,
+    /// The plugin that sends it; none for one of the user's or the
+    /// program's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_by: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
@@ -349,6 +410,12 @@ pub enum Request {
 pub enum Reply {
     /// A command's exit status.
     Exit { code: u8 },
+    /// Whether work starts in a conversation: why not, which whoever starts
+    /// it reads; none to allow it.
+    RunDecision {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<String>,
+    },
     /// Whether an agent's command runs: why not, which the agent reads as the
     /// command's failure; none to allow it.
     CommandDecision {

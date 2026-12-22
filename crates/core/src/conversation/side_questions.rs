@@ -18,6 +18,8 @@ use jush_core_store::conversation_index::ConversationRecord;
 use jush_core_store::side_questions;
 use jush_core_device_access::root_of;
 use jush_conversation_lane_protocol::ClientContent;
+use jush_plugin_host::RunAsk;
+use jush_plugin_interface::{RunAction, RunMessage};
 use jush_shared_types::{Attribution, NodeId, TurnId, UserContentBlock, markdown_quote};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_conversation_lane_protocol::SideQuestion;
@@ -25,15 +27,16 @@ use jush_web_api_protocol::side_questions::AskRequest;
 
 use crate::Core;
 
-use super::lane::ConversationFiles;
+use super::lane::{self, ConversationFiles};
 
 /// Why a side question's request was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum SideRefusal {
     #[error("No such conversation")]
     ConversationNotFound,
-    #[error("The conversation is archived")]
-    Archived,
+    /// A plugin that decides on what starts refused the question.
+    #[error("{0}")]
+    RunRefused(String),
     #[error("The conversation has no side question of that id")]
     NotFound,
     /// The id belongs to another side question, or to an agent.
@@ -66,17 +69,29 @@ impl From<AskError> for SideRefusal {
 }
 
 impl Core {
-    /// The user's conversation `id`, which a side question's request
-    /// changes only while it is not archived.
-    async fn side_conversation(&self, id: &ConversationId, change: bool) -> Result<ConversationRecord, SideRefusal> {
-        let record = self
-            .store().conversation(id.clone())
-            .await?
-            .ok_or(SideRefusal::ConversationNotFound)?;
-        if change && record.archived() {
-            return Err(SideRefusal::Archived);
-        }
-        Ok(record)
+    /// The user's conversation `id`.
+    async fn side_conversation(&self, id: &ConversationId) -> Result<ConversationRecord, SideRefusal> {
+        self.store().conversation(id.clone()).await?.ok_or(SideRefusal::ConversationNotFound)
+    }
+
+    /// Whether the plugins let a side question's turn start in the
+    /// conversation `record`, by the message `content` or, without one, by a
+    /// Retry.
+    async fn before_side_run(
+        &self,
+        record: &ConversationRecord,
+        content: Option<&[ClientContent]>,
+        attribution: Attribution,
+    ) -> Result<(), SideRefusal> {
+        let asked = RunAsk {
+            conversation: record.id.clone(),
+            agent: None,
+            action: RunAction::SideQuestion,
+            message: content.map(|content| RunMessage { text: lane::text_of(content), sent_by: None }),
+            attribution,
+        };
+        self.plugins().before_run(asked).await.map_err(SideRefusal::RunRefused)?;
+        Ok(self.hold_again(record).await?)
     }
 
     /// Asks the side question `request` of the user's conversation `id`,
@@ -84,8 +99,10 @@ impl Core {
     /// its card. The same request again answers the side question as it is,
     /// and false for whether this request asked it.
     pub async fn ask(&self, id: ConversationId, request: AskRequest) -> Result<(SideQuestion, bool), SideRefusal> {
-        let record = self.side_conversation(&id, true).await?;
+        let record = self.side_conversation(&id).await?;
         let side = NodeId::try_from(request.id).map_err(|_| SideRefusal::Conflict)?;
+        let attribution = Attribution { labels: request.labels, assignment_id: request.assignment_id };
+        self.before_side_run(&record, Some(&request.question), attribution.clone()).await?;
         {
             // Counted before the open, so the close waits for it before the
             // agent shuts down.
@@ -115,7 +132,6 @@ impl Core {
             asked_at: self.services().clock.now(),
         };
         let message = format!("{}\n\n{}", markdown_quote(&of.quote), text_of(&of.question));
-        let attribution = Attribution { labels: request.labels, assignment_id: request.assignment_id };
         let created = self.agent().ask(&root_of(&record.id), side.clone(), of, attribution, media).await?;
         let asked = self.side_question(&record.id, &side).await?;
         if !created {
@@ -142,10 +158,10 @@ impl Core {
                         }
                         Ok(())
                     }) as futures_util::future::LocalBoxFuture<'static, Result<(), StorageError>>
-                }) as super::titles::WriteSideTitle
+                }) as super::titles::WriteTitle
             };
             self.titles()
-                .start_side(self.tasks(), record.id.clone(), side, selection.clone(), message, write);
+                .start(self.tasks(), record.id.clone(), side, selection.clone(), message, write);
         }
         Ok((asked, true))
     }
@@ -161,8 +177,9 @@ impl Core {
         content: Vec<ClientContent>,
         attribution: Attribution,
     ) -> Result<(), SideRefusal> {
-        let record = self.side_conversation(&id, true).await?;
+        let record = self.side_conversation(&id).await?;
         self.side_question(&record.id, &side).await?;
+        self.before_side_run(&record, Some(&content), attribution.clone()).await?;
         self.open_for_side(&record.id).await?;
         let (content, media) = self.resolve_question(&record.id, content).await?;
         self.agent().ask_more(&root_of(&record.id), side, message, content, attribution, media).await?;
@@ -183,8 +200,9 @@ impl Core {
     /// Runs the failed turn of the side question `side` of the user's
     /// conversation `id` again.
     pub async fn retry_side(&self, id: ConversationId, side: NodeId) -> Result<(), SideRefusal> {
-        let record = self.side_conversation(&id, true).await?;
+        let record = self.side_conversation(&id).await?;
         self.side_question(&record.id, &side).await?;
+        self.before_side_run(&record, None, Attribution::default()).await?;
         self.open_for_side(&record.id).await?;
         self.agent().retry_side(&root_of(&record.id), side).await?;
         Ok(())
@@ -194,7 +212,7 @@ impl Core {
     /// user's conversation `id`. A conversation whose tree is not open has
     /// nothing running.
     pub async fn stop_side(&self, id: ConversationId, side: NodeId) -> Result<(), SideRefusal> {
-        let record = self.side_conversation(&id, false).await?;
+        let record = self.side_conversation(&id).await?;
         self.side_question(&record.id, &side).await?;
         match self.agent().stop_side(&root_of(&record.id), side).await {
             Err(AskError::NotOpen) => Ok(()),
@@ -206,7 +224,7 @@ impl Core {
     /// it had not been asked: it stops, and its record and card go. The tree
     /// opens for it, which holds the nodes it may still run.
     pub async fn delete_side(&self, id: ConversationId, side: NodeId) -> Result<(), SideRefusal> {
-        let record = self.side_conversation(&id, true).await?;
+        let record = self.side_conversation(&id).await?;
         self.side_question(&record.id, &side).await?;
         self.open_for_side(&record.id).await?;
         self.agent().delete_side(&root_of(&record.id), side).await?;
@@ -216,7 +234,7 @@ impl Core {
     /// Folds the card of the side question `side` of the user's
     /// conversation `id` to its header, or opens it again.
     pub async fn fold_side(&self, id: ConversationId, side: NodeId, folded: bool) -> Result<SideQuestion, SideRefusal> {
-        let record = self.side_conversation(&id, false).await?;
+        let record = self.side_conversation(&id).await?;
         let folded = {
             let side = side.clone();
             self.store().databases()

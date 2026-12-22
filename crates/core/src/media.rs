@@ -1725,7 +1725,7 @@ impl Making<'_> {
             turn: self.turn.as_ref().map(ToString::to_string),
             labels: self.attribution.labels.clone(),
             assignment_id: self.attribution.assignment_id.as_ref().map(ToString::to_string),
-            purpose,
+            purpose: purpose.to_owned(),
             provider: entry.id.clone(),
             account: account.cloned(),
             model: self.name.clone(),

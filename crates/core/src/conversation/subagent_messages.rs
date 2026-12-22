@@ -6,6 +6,9 @@ use std::rc::Rc;
 
 use jush_agent_server::SubagentMessageError;
 use jush_core_device_access::root_of;
+use jush_core_store::tree;
+use jush_plugin_host::RunAsk;
+use jush_plugin_interface::{RunAction, RunMessage};
 use jush_shared_types::{Attribution, BlockId, NodeId};
 use jush_web_api_protocol::conversations::{SubagentMessage, SubagentMessageAnswer};
 use jush_web_api_protocol::error::ErrorCode;
@@ -24,6 +27,9 @@ pub enum SubagentMessageRefusal {
     /// The subagent refused it, as one that is stopping does.
     #[error("{0}")]
     Refused(String),
+    /// A plugin of the program refused it.
+    #[error("{0}")]
+    RunRefused(String),
     /// The conversation refused to open, as it refuses a page's open.
     #[error("{1}")]
     Conversation(ErrorCode, String),
@@ -63,6 +69,26 @@ impl Core {
         node: &NodeId,
         message: SubagentMessage,
     ) -> Result<SubagentMessageAnswer, SubagentMessageRefusal> {
+        let attribution = Attribution { labels: message.labels, assignment_id: message.assignment_id };
+        // Refused before the plugins are asked, who decide on messages to
+        // agents the conversation has.
+        let number = {
+            let node = node.clone();
+            self.store().databases().read(id, move |connection| tree::agent_number(connection, &node)).await
+        };
+        match number.map_err(|error| SubagentMessageRefusal::Failed(error.to_string()))?.flatten() {
+            None => return Err(SubagentMessageRefusal::NoSubagent),
+            Some(0) => return Err(SubagentMessageRefusal::MainAgent),
+            Some(_) => {}
+        }
+        let asked = RunAsk {
+            conversation: id.clone(),
+            action: RunAction::Message,
+            agent: Some(node.clone()),
+            message: Some(RunMessage { text: message.text.clone(), sent_by: None }),
+            attribution: attribution.clone(),
+        };
+        self.plugins().before_run(asked).await.map_err(SubagentMessageRefusal::RunRefused)?;
         {
             // Counted before the open, so the close waits for it before the
             // agent shuts down.
@@ -77,10 +103,7 @@ impl Core {
         });
         let delivered = self
             .agent()
-            .message_subagent(&root_of(id), node, message_id.clone(), message.text, Attribution {
-                labels: message.labels,
-                assignment_id: message.assignment_id,
-            })
+            .message_subagent(&root_of(id), node, message_id.clone(), message.text, attribution)
             .await;
         // A close that began after the open disposes the tree under the
         // delivery, which then says why only in the agents' words.

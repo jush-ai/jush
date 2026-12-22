@@ -6,8 +6,8 @@
 use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::StorageError;
-use super::store::CoreStore;
+use jush_core_store::StorageError;
+use crate::store::ListStore;
 
 /// What a move of a row in the sidebar's order did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum Reorder {
     OutOfPartition,
 }
 
-impl CoreStore {
+impl ListStore {
     /// Moves the user's conversation `moved` before `before`, or to the end, within
     /// its partition: the conversations that are not archived, pinned as it is, and
     /// in the same project or in none.
@@ -32,7 +32,7 @@ impl CoreStore {
         moved: ConversationId,
         before: Option<ConversationId>,
     ) -> Result<Reorder, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(None, move |connection, _| {
             let transaction = connection.transaction()?;
             let before = before.as_ref().map(ConversationId::as_str);
             if !owns(&transaction, "conversations", moved.as_str(), before)? {
@@ -40,7 +40,9 @@ impl CoreStore {
             }
             let partition = transaction
                 .query_row(
-                    "SELECT archived_at IS NOT NULL, pinned, target_project_id FROM conversations WHERE id = ?1",
+                    "SELECT archived_at IS NOT NULL, pinned, member.project_id
+                     FROM conversations LEFT JOIN members member ON member.conversation_id = conversations.id
+                     WHERE id = ?1",
                     params![moved.as_str()],
                     |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<String>>(2)?)),
                 )
@@ -50,8 +52,8 @@ impl CoreStore {
             };
             let peers = {
                 let mut statement = transaction.prepare_cached(
-                    "SELECT id FROM conversations
-                     WHERE archived_at IS NULL AND pinned = ?1 AND target_project_id IS ?2
+                    "SELECT id FROM conversations LEFT JOIN members member ON member.conversation_id = conversations.id
+                     WHERE archived_at IS NULL AND pinned = ?1 AND member.project_id IS ?2
                      ORDER BY sort_order, id",
                 )?;
                 let rows = statement.query_map(params![pinned, project], |row| row.get::<_, String>(0))?;

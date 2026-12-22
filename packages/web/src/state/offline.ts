@@ -7,12 +7,13 @@ import {
   PAGE_BLOCKS,
   providerFailureFactsSchema,
   schemaRefusal,
+  suggestedRepliesSchema,
   versionSchema,
   versionsSchema,
   conversationMetadataSchema,
   userDtoSchema,
   readStateSchema,
-  type ConversationSummary,
+  type ListedConversation,
   type ProviderFailureFacts,
   type Version,
   type UserDto,
@@ -185,6 +186,8 @@ const conversationRecordSchema = z.object({
    */
   statesBuild: z.string().nullable(),
   agents: z.object({ version: versionSchema, entries: z.array(agentEntrySchema) }),
+  /** The replies suggested for its latest answer; null for none. */
+  suggestedReplies: suggestedRepliesSchema.nullable(),
   /** The descriptions of the attachments its replies name, by id. */
   attachments: z.record(z.string(), conversationAttachmentSchema),
   /** The facts of the plugins' reply blocks its replies name, by `tag:id`. */
@@ -267,7 +270,7 @@ const groupFormats = Object.fromEntries(GROUPS.map((group) => [group, formatOf(g
 function groupParts(parts: PageState, group: CopiedGroup): PageState {
   return Object.fromEntries(COPIED_GROUPS[group].flatMap((part) => (parts[part] === undefined ? [] : [[part, parts[part]]])))
 }
-/** A conversation's record's format: its metadata, its agents, its attachments' descriptions and its reply blocks' facts. */
+/** A conversation's record's format: its metadata, its agents, its suggested replies, its attachments' descriptions and its reply blocks' facts. */
 const conversationFormat = formatOf(conversationRecordSchema)
 /** A node's record's format, and its blocks', which its runs name: a block of another shape goes with the record. */
 const nodeFormat = formatOf(nodeRecordSchema, blockRecordSchema)
@@ -939,7 +942,7 @@ export function startAccountCache(
 }
 
 /** A summary's output revision is used only to acknowledge these marks. */
-function needsAcknowledgement(entry: ConversationSummary): boolean {
+function needsAcknowledgement(entry: ListedConversation): boolean {
   return entry.unread !== null || entry.unreadWaitsForUser > 0
 }
 
@@ -948,7 +951,7 @@ function needsAcknowledgement(entry: ConversationSummary): boolean {
  * changed and the account needs a full write. A transcript has its own
  * copy and version, independent of the sidebar's unread mark.
  */
-function advancedOutput(last: PageState, next: PageState): ConversationSummary[] | null {
+function advancedOutput(last: PageState, next: PageState): ListedConversation[] | null {
   if (COPIED_PARTS.some((part) => part !== 'conversations' && !samePart(part, last, next))) {
     return null
   }
@@ -960,7 +963,7 @@ function advancedOutput(last: PageState, next: PageState): ConversationSummary[]
   if (!before || !after || before.length !== after.length) {
     return null
   }
-  const advances: ConversationSummary[] = []
+  const advances: ListedConversation[] = []
   for (let index = 0; index < after.length; index += 1) {
     const entry = after[index]!
     const previous = before[index]!
@@ -996,7 +999,7 @@ function keepAccountCopy(
     last = null
   })
 
-  async function write({ user, parts }: AccountCopy, advances: ConversationSummary[] | null): Promise<void> {
+  async function write({ user, parts }: AccountCopy, advances: ListedConversation[] | null): Promise<void> {
     await taken(user.id)
     // Signed out meanwhile, the session ended or another account took the
     // browser: the cache is gone, and stays gone. A state another

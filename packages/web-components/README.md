@@ -32,6 +32,9 @@ return page.fetch(request)
 
 - The element shows the controls of what `allow` names alone: without
   `send` there is no composer, without `files` no Files window.
+- The element shows no title: a program's conversation has none in Jush, and
+  your page says around it what it is. What a user typed and did not send
+  stays in their browser.
 - A page shows one conversation: the element reads `src` once, and a page
   holds one `<jush-conversation>`. Show another conversation on another
   page, or two side by side in frames.

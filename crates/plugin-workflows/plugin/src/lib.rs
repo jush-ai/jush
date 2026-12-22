@@ -209,8 +209,9 @@ impl Plugin for Instance {
                     store.forget(&port, &conversation).await?;
                     Ok(Reply::Done)
                 }
-                Request::ConversationArchived { .. } => Ok(Reply::Done),
+                Request::ConversationMoved { .. } => Ok(Reply::Done),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),

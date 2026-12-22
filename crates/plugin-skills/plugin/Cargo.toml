@@ -12,6 +12,7 @@ doctest = false
 bench = false
 
 [dependencies]
+jush-conversation-list-protocol = { path = "../../conversation-list-protocol" }
 jush-device-interface = { path = "../../device-interface" }
 jush-device-paths = { path = "../../device-paths" }
 jush-plugin-interface = { path = "../../plugin-interface" }

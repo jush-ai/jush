@@ -1,8 +1,7 @@
-//! `GET /api/search?q=`: the caller's conversations that match;
-//! `GET /api/conversations/{id}/search?q=`: the messages of one of them that
-//! match; and `GET /api/history/search?q=`: the texts of every conversation's
-//! agents that match, page by page; each read from the caller's search index.
-//! A query outside its bounds answers 400 `invalid_query`.
+//! `GET /api/conversations/{id}/search?q=`: the messages of a conversation
+//! that match; and `GET /api/history/search?q=`: the texts of every
+//! conversation's agents that match, page by page; each read from the caller's
+//! search index. A query outside its bounds answers 400 `invalid_query`.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -10,7 +9,6 @@ use jush_core::conversation::search;
 use jush_core_store::search::AllQuery;
 use jush_web_api_protocol::search::{
     HISTORY_HITS_DEFAULT, HISTORY_HITS_MAX, HistoryHits, HistorySearchQuery, MessageResults, SearchKind, SearchQuery,
-    SearchResults,
 };
 
 use crate::api::Api;
@@ -18,15 +16,6 @@ use crate::conversations::owned;
 use crate::error::ApiError;
 use crate::caller::Principal;
 use crate::query::{QueryParams, comma_list};
-
-pub(crate) async fn search(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    QueryParams(SearchQuery { q, workspace }): QueryParams<SearchQuery>,
-) -> Result<Json<SearchResults>, ApiError> {
-    let results = search::search(&state.store(&user).await?, &q, workspace.as_ref()).await?;
-    Ok(Json(SearchResults { results }))
-}
 
 /// `GET /api/conversations/{id}/search?q=`; a conversation not the caller's
 /// answers 404.
@@ -41,9 +30,8 @@ pub(crate) async fn search_in(
 }
 
 /// `GET /api/history/search?q=&any=&kinds=&from=&to=&after=&limit=`: a page
-/// of the texts of every conversation's agents, its subagents' and its
-/// archived conversations' included, that hold the query's words, newest
-/// first.
+/// of the texts of every conversation's agents, its subagents' included, that
+/// hold the query's words, newest first.
 pub(crate) async fn history(
     State(state): State<Api>,
     Principal(user): Principal,

@@ -11,13 +11,15 @@ use jush_device_paths::DevicePaths;
 use jush_device_interface::{DeviceFile, DeviceRead, PortError, PortRequest, PortResponse, PortTransport, RpcPort};
 use jush_shared_types::{B64Bytes, BlobRef, Labels, MediaKind, NodeId, TurnId};
 use jush_web_api_protocol::error::ErrorCode;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
+use jush_web_api_protocol::conversations::TranscriptPage;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
+use jush_web_api_protocol::small_requests::SmallAsk;
 use jush_web_api_protocol::work::{CreateWorkTab, Work};
 
 use crate::{
     AgentFacts, AskedVideo, AudioAsk, AudioVoices, CommandRun, ConversationFacts, Delivery, EndedTurn, ImageAsk, MadeAudio, MadeImage, MediaListing,
-    MediaRefusal, PluginId, Reach, Scope, ScratchFile, SecretName, StoredSecret, TurnStanding, VideoAsk, VideoStep, WebFailure,
-    WebRequest, WebResponse,
+    MediaRefusal, PluginId, Reach, Scope, ScratchFile, SecretName, StoredSecret, TranscriptAt, TurnStanding, VideoAsk, VideoStep,
+    WebFailure, WebRequest, WebResponse,
 };
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
@@ -140,8 +142,6 @@ pub enum PortMessage {
     /// The request's conversation's work, with only the tabs of the
     /// plugin's own tab kinds.
     WorkTabs,
-    /// The user's workspaces, and the one the request's conversation is in.
-    Workspaces,
     /// The user's paired devices, each with whether its runner is connected.
     Devices,
     /// What the user calls `device` and how it writes its paths; any device of
@@ -313,11 +313,25 @@ pub enum PortMessage {
         agent: Option<NodeId>,
         files: Vec<ScratchFile>,
     },
-    /// The id of `conversation` as it spells it, its title and whether it
-    /// is archived; none when it is gone. It leaves the port when the
-    /// conversation list leaves the core.
+    /// The id of `conversation` as it spells it, and where it works; none
+    /// when it is gone.
     Conversation {
         conversation: ConversationId,
+    },
+    /// A page of the transcript of `agent`, the main agent for none, of
+    /// `conversation`, as its pages read it.
+    Transcript {
+        conversation: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+        #[serde(default)]
+        at: TranscriptAt,
+    },
+    /// Asks the user's small model once, beside `conversation`, which counts
+    /// what it costs. The request ends with the plugin's.
+    AskModel {
+        conversation: ConversationId,
+        ask: SmallAsk,
     },
     /// Whether the device where `agent`, the main agent for none, works runs
     /// commands now, answered once a device coming back returned or its
@@ -433,9 +447,6 @@ pub enum PortAnswer {
     Work {
         work: Work,
     },
-    Workspaces {
-        workspaces: UserWorkspaces,
-    },
     Devices {
         devices: Vec<DeviceName>,
     },
@@ -523,6 +534,13 @@ pub enum PortAnswer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<ConversationFacts>,
     },
+    Transcript {
+        page: Box<TranscriptPage>,
+    },
+    /// What the small model wrote.
+    Asked {
+        text: String,
+    },
     Reach {
         reach: Reach,
     },
@@ -548,7 +566,6 @@ impl PortAnswer {
             Self::Device { .. } => "device",
             Self::Report { .. } => "report",
             Self::Work { .. } => "work",
-            Self::Workspaces { .. } => "workspaces",
             Self::Devices { .. } => "devices",
             Self::DeviceFacts { .. } => "device_facts",
             Self::Found { .. } => "found",
@@ -574,6 +591,8 @@ impl PortAnswer {
             Self::Ran { .. } => "ran",
             Self::Paths { .. } => "paths",
             Self::Conversation { .. } => "conversation",
+            Self::Transcript { .. } => "transcript",
+            Self::Asked { .. } => "asked",
             Self::Reach { .. } => "reach",
             Self::Refused { .. } => "refused",
         }
@@ -608,7 +627,7 @@ pub struct StoredValue {
 }
 
 /// A directory the plugin keeps on every device its user's jobs run on, or
-/// only on those the jobs of one workspace's conversations run on
+/// only on those of one scope
 /// (`crates/core-device-access/src/plugin_files.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -616,21 +635,11 @@ pub struct DeviceDirectory {
     /// 1 to 64 lowercase letters, digits and hyphens, unique in the set.
     pub name: String,
     pub files: Vec<DirectoryFile>,
-    /// The workspace whose conversations' devices receive it; none for every
-    /// device's.
+    /// The scope whose devices alone receive it, by the name whoever runs
+    /// the core gives it, such as a workspace of Jush's server; none for
+    /// every device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<WorkspaceId>,
-}
-
-/// The user's workspaces, in the user's order, and the one a request's
-/// conversation is in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UserWorkspaces {
-    pub workspaces: Vec<WorkspaceName>,
-    /// None for a request of no conversation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current: Option<WorkspaceId>,
+    pub scope: Option<String>,
 }
 
 /// A paired device of the user's.
@@ -700,14 +709,6 @@ pub enum GitRefusal {
     /// `git` or the device failed, in their words.
     #[error("{message}")]
     Failed { message: String },
-}
-
-/// A workspace and its name as Jush's commands say it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkspaceName {
-    pub id: WorkspaceId,
-    pub name: String,
 }
 
 impl DeviceDirectory {
@@ -873,6 +874,10 @@ pub enum PortRefusal {
     /// The user has no conversation of that id.
     #[error("the user has no such conversation")]
     NoSuchConversation,
+    /// A plugin that decides what starts refused the message
+    /// ([`crate::Request::BeforeRun`]), in its words.
+    #[error("{message}")]
+    RunRefused { message: String },
     /// The conversation did not take the message, or could not do what was
     /// asked of it, in the core's words.
     #[error("{message}")]
@@ -1194,14 +1199,6 @@ impl PluginPort {
         }
     }
 
-    /// The user's workspaces, and the one the request's conversation is in.
-    pub async fn workspaces(&self) -> Result<UserWorkspaces, PortFailure> {
-        match self.ask(PortMessage::Workspaces).await? {
-            PortAnswer::Workspaces { workspaces } => Ok(workspaces),
-            answer => Err(unexpected("workspaces", &answer)),
-        }
-    }
-
     /// The request's conversation's work, with the tabs of the
     /// plugin's own tab kinds.
     pub async fn work_tabs(&self) -> Result<Work, PortFailure> {
@@ -1400,6 +1397,27 @@ impl PluginPort {
         match self.ask(PortMessage::Conversation { conversation }).await? {
             PortAnswer::Conversation { conversation } => Ok(conversation),
             answer => Err(unexpected("conversation", &answer)),
+        }
+    }
+
+    /// A page of an agent's transcript, the main agent's for none.
+    pub async fn transcript(
+        &self,
+        conversation: ConversationId,
+        agent: Option<NodeId>,
+        at: TranscriptAt,
+    ) -> Result<TranscriptPage, PortFailure> {
+        match self.ask(PortMessage::Transcript { conversation, agent, at }).await? {
+            PortAnswer::Transcript { page } => Ok(*page),
+            answer => Err(unexpected("transcript", &answer)),
+        }
+    }
+
+    /// What the user's small model writes to `ask`.
+    pub async fn ask_model(&self, conversation: ConversationId, ask: SmallAsk) -> Result<String, PortFailure> {
+        match self.ask(PortMessage::AskModel { conversation, ask }).await? {
+            PortAnswer::Asked { text } => Ok(text),
+            answer => Err(unexpected("asked", &answer)),
         }
     }
 

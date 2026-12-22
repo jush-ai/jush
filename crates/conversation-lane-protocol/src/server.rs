@@ -142,6 +142,16 @@ pub enum ServerFrame {
         #[serde(flatten)]
         #[garde(skip)]
         refusal: Refusal,
+        /// The message a refused `send` or `send_saved` would have sent, by
+        /// the id its frame gave it: several may be on their way at once.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "unwrap_or_skip"
+        )]
+        #[schemars(with = "TurnId")]
+        #[garde(skip)]
+        message_id: Option<TurnId>,
         /// The request ID of the socket's upgrade, which the socket gives
         /// every `rejected` frame it sends, as it does an `error` frame;
         /// the agent's frames leave it to the socket.

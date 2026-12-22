@@ -3,14 +3,14 @@
 //!
 //! Every change goes through one entry, `Core::transition`.
 //!
-//! - A rename, a pin or a change of the model settings waits while a transition
-//!   holds the conversation, and is then applied as if it arrived afterwards.
-//!   The model settings change one at a time (`settings.rs`).
-//! - An archive and a restore are transitions. Each holds the
-//!   conversation, with its idle tree reserved, its file transfers, user
-//!   streams and the one-shot calls admitted like them ended, and its file gate
-//!   reserved. Each commits, then tells the connected devices it leaves to
-//!   release the conversation, and waits for none (`crates/core/src/lifecycle/conversations.rs`).
+//! - A change of the record's settings, such as the model's, waits while a
+//!   transition holds the conversation, and is then applied as if it arrived
+//!   afterwards. The model settings change one at a time (`settings.rs`).
+//! - A release is a transition. It holds the conversation, with its idle tree
+//!   reserved, its file transfers, user streams and the one-shot calls admitted
+//!   like them ended, and its file gate reserved. It commits, then tells the
+//!   connected devices the conversation reaches to let go of it, and waits for
+//!   none (`crates/core/src/lifecycle/conversations.rs`).
 //! - A detach applies at once and waits for no device, whatever the conversation
 //!   does, as a move does: the device leaves, its jobs are asked to stop, those
 //!   of a subagent that works there excepted, and it answers; the device hears
@@ -26,8 +26,6 @@
 //! it. The core reserves the idle tree; device access holds the rest and runs the
 //! transition's steps (`jush_core_device_access::transition`).
 
-use jush_core_store::projects::ProjectDeletion;
-use jush_core_store::Selection;
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::{
     ConversationChange, ConversationRecord, RecordChange, SettingsChange,
@@ -41,7 +39,7 @@ use jush_web_api_protocol::conversations::{
     ConversationPatch, ConversationTarget, ConversationUpdate, FieldResult, PatchField,
 };
 use jush_web_api_protocol::devices::DeviceKind;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -55,16 +53,52 @@ struct MoveSteps {
     commit: u64,
 }
 
-/// Whether a change of the record is a transition, which holds the
-/// conversation: an archive and a restore.
-fn change_is_transition(change: &RecordChange) -> bool {
-    matches!(change, RecordChange::Archived(_))
-}
-
 impl Core {
+    /// Has the devices of the user's conversation `id` let go of it: its open
+    /// transfers and streams end, its waits for the user do, and its devices
+    /// close its browser and delete its scratch files, one that is away once
+    /// it is back. The conversation keeps its history, and holds its devices
+    /// again with its next work. A conversation whose work runs refuses.
+    pub async fn release(&self, id: &ConversationId) -> Result<(), ChangeRefusal> {
+        self.transition(id, RecordChange::Released(true).into()).await
+    }
+
+    /// Releases the user's conversations `ids` as [`Self::release`] does,
+    /// together with `change`, which runs once every one of them is held and
+    /// before any device hears of it. A conversation whose work runs refuses,
+    /// and so does an error of `change`: then none is released.
+    pub async fn release_with<T, E: From<ChangeRefusal>>(
+        &self,
+        ids: &[ConversationId],
+        change: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let access = self.device_core();
+        let mut trees = Vec::new();
+        for id in ids {
+            let record = self.owned_record(id).await?;
+            trees.push((record, self.reserve_idle_tree(id)?));
+        }
+        let mut held = Vec::new();
+        for (record, tree) in trees {
+            let hold = access.hold_for_transition(&record.id, tree).await?;
+            held.push((record, hold));
+        }
+        let changed = change.await?;
+        for (record, _hold) in &held {
+            if let Err(error) = access.release(record).await {
+                // `change` is made: the devices keep what they hold of the
+                // conversation until it is released again.
+                tracing::warn!(event = "conversation.release_failed", conversation = %record.id, %error, "a conversation's devices were not told to let go of it");
+                continue;
+            }
+            self.stop_idle(&record.id);
+            self.mark(Part::Conversation(record.id.clone()));
+        }
+        Ok(changed)
+    }
+
     /// Applies `change` to the user's conversation `id`, and shows it on the
-    /// user's pages: the conversation's summary, and the order after a pin
-    /// or an archive.
+    /// user's pages.
     pub async fn transition(
         &self,
         id: &ConversationId,
@@ -94,23 +128,16 @@ impl Core {
         change: ConversationChange,
         cancel: &CancellationToken,
     ) -> Result<Option<Switched>, ChangeRefusal> {
-        let reorders = matches!(
-            change,
-            ConversationChange::Record(RecordChange::Pinned(_) | RecordChange::Archived(_))
-        );
-        // A change of what the sidebar shows goes to every page; one of the
-        // metadata alone, which the sidebar shows none of, only to the pages
-        // that show the conversation.
-        let listed = matches!(
+        // A change of what the summary says goes to every page; one of the
+        // metadata alone only to the pages that show the conversation.
+        let summarized = matches!(
             change,
             ConversationChange::Target(_)
-                | ConversationChange::Record(RecordChange::Title(_) | RecordChange::Pinned(_) | RecordChange::Archived(_))
+                | ConversationChange::Settings(_)
+                | ConversationChange::Record(RecordChange::Released(_))
         );
         let switched = self.apply_change(id, change, cancel).await?;
-        self.mark(if listed { Part::Conversation(id.clone()) } else { Part::Metadata(id.clone()) });
-        if reorders {
-            self.mark(Part::ConversationOrder);
-        }
+        self.mark(if summarized { Part::Conversation(id.clone()) } else { Part::Metadata(id.clone()) });
         Ok(switched)
     }
 
@@ -122,19 +149,8 @@ impl Core {
     ) -> Result<Option<Switched>, ChangeRefusal> {
         let access = self.device_core();
         let record = self.owned_record(id).await?;
-        // An archived conversation takes nothing but its restore; the index
-        // transaction checks again when it applies the change. A move
-        // refuses it itself, so that its log line is written.
-        if record.archived()
-            && !matches!(
-                change,
-                ConversationChange::Record(RecordChange::Archived(_)) | ConversationChange::Target(_)
-            )
-        {
-            return Err(ChangeRefusal::Archived);
-        }
-        let change = match change {
-            ConversationChange::Target(to) => return self.move_conversation(&record, to, cancel).await,
+        match change {
+            ConversationChange::Target(to) => self.move_conversation(&record, to, cancel).await,
             ConversationChange::Settings(change) => {
                 // A settings change waits while a transition holds the
                 // conversation, then takes its turn after the changes and
@@ -142,7 +158,7 @@ impl Core {
                 let slot = self.conversations().slot(&record.id);
                 let _admitted = slot.file_gate().enter(Purpose::Demand).await;
                 let _turn = slot.settings.acquire().await;
-                return self.change_settings(&record.id, change).await.map(|()| None);
+                self.change_settings(&record.id, change).await.map(|()| None)
             }
             ConversationChange::Record(RecordChange::Detach(device)) => {
                 // A detach holds nothing and waits for no work: it ends the
@@ -153,9 +169,16 @@ impl Core {
                 if removed {
                     self.release_detached(&record.id, device);
                 }
-                return Ok(None);
+                Ok(None)
             }
-            ConversationChange::Record(change) if !change_is_transition(&change) => {
+            ConversationChange::Record(RecordChange::Released(true)) => {
+                let tree = self.reserve_idle_tree(&record.id)?;
+                let _hold = access.hold_for_transition(&record.id, tree).await?;
+                access.release(&record).await?;
+                self.stop_idle(&record.id);
+                Ok(None)
+            }
+            ConversationChange::Record(change) => {
                 let prompt = matches!(change, RecordChange::SystemPrompt(_));
                 // The commands it names, or the versions of the plugins they
                 // come from.
@@ -209,46 +232,9 @@ impl Core {
                         "the live conversation keeps its earlier prompt or commands until it opens again"
                     );
                 }
-                return Ok(None);
+                Ok(None)
             }
-            change => change,
-        };
-        let tree = self.reserve_idle_tree(&record.id)?;
-        let hold = access.hold_for_transition(&record.id, tree).await?;
-        let committed = match change {
-            ConversationChange::Record(RecordChange::Archived(true)) => {
-                let archived = access.archive(&record).await;
-                if archived.is_ok() {
-                    self.archived(&record.id);
-                }
-                archived.map(|()| None)
-            }
-            ConversationChange::Record(RecordChange::Archived(false)) => {
-                // A conversation whose project was deleted while it was
-                // archived brings it back (`crates/core-store/src/projects.rs`).
-                let remakes = match &record.target {
-                    Selection::Project { project_id, .. } => self
-                        .store().project(project_id.clone())
-                        .await?
-                        .is_none_or(|project| project.deleted),
-                    _ => false,
-                };
-                let restored = access.commit(&record.id, RecordChange::Archived(false)).await;
-                if restored.is_ok() && remakes {
-                    self.mark(Part::Projects);
-                }
-                if restored.is_ok() {
-                    self.tell_archived(&record.id, false);
-                }
-                restored.map(|()| None)
-            }
-            ConversationChange::Record(change) => access.commit(&record.id, change).await.map(|()| None),
-            ConversationChange::Settings(_) | ConversationChange::Target(_) => {
-                unreachable!("a settings change and a move are applied before the hold")
-            }
-        };
-        drop(hold);
-        committed
+        }
     }
 
     /// The user's conversation `id` as the index holds it now.
@@ -275,7 +261,6 @@ impl Core {
         let from_device = named(self.device_core().resolve_target(record).await.ok().as_ref().and_then(|from| from.device()));
         let asked = match &to {
             ConversationTarget::Device { device_id, .. } => device_id.to_string(),
-            ConversationTarget::Project { project_id } => format!("project {project_id}"),
             ConversationTarget::Cloud { .. } => "cloud".to_owned(),
         };
         let mut steps = MoveSteps::default();
@@ -317,15 +302,12 @@ impl Core {
         cancel: &CancellationToken,
         steps: &mut MoveSteps,
     ) -> Result<Option<Switched>, ChangeRefusal> {
-        if record.archived() {
-            return Err(ChangeRefusal::Archived);
-        }
         let access = self.device_core();
         let slot = self.conversations().slot(&record.id);
-        // The worktrees the device reported before the move are its
-        // destination's, as a command that adds one and then moves there
-        // expects (`crate::worktrees`).
-        self.worktrees_stored().await;
+        // The starter knows the worktrees the device reported before the
+        // move, as a command that adds one and then moves there expects
+        // (`crate::worktrees`).
+        self.worktrees_heard().await;
         // A destination's directory is stored as typed; its device names it at
         // the first use.
         let step = Instant::now();
@@ -359,15 +341,10 @@ impl Core {
         let Some(switched) = switched? else {
             return Ok(None);
         };
-        // A move may make or bring back a project, and changes the count of
-        // a project's saved messages it joins with its own; the pages of the
-        // conversations that share the list it shows now read it again.
-        self.mark(Part::Projects);
-        if let Ok(sharers) = self.store().saved_sharers(record.id.clone()).await {
-            for sharer in sharers.conversations {
-                self.mark(Part::Metadata(sharer));
-            }
-        }
+        // The plugins know where the conversation works before its pages do,
+        // so what they keep by its directory is there when a page reads it.
+        let to = &switched.switch.to;
+        self.plugins().conversation_moved(&record.id, to.device().cloned(), to.path()).await;
         if let Some(device) = &leaving {
             self.fail_waiting_for(record, device).await?;
         }
@@ -418,77 +395,6 @@ impl Core {
                 () = core.closed() => {}
             }
         });
-    }
-
-    /// What follows the archive of the conversation `id`: its title and
-    /// suggested replies requests and its idle watch end, and the plugins
-    /// are told.
-    fn archived(&self, id: &ConversationId) {
-        self.titles().abort(id);
-        self.suggested_replies().stop(id);
-        self.stop_idle(id);
-        self.tell_archived(id, true);
-    }
-
-    /// Tells the plugins that follow it that the conversation `id` was
-    /// archived, or restored for `archived` false, in the background.
-    fn tell_archived(&self, id: &ConversationId, archived: bool) {
-        let core = self.this();
-        let id = id.clone();
-        self.tasks().spawn_local(async move {
-            core.plugins().conversation_archived(&id, archived).await;
-        });
-    }
-
-    /// Deletes the user's project `id` as one transition: every conversation in it
-    /// is held as its archive holds it, released on its devices, and archived in the
-    /// transaction that deletes the project.
-    ///
-    /// A conversation of it whose work runs refuses the deletion, as it refuses
-    /// its archive, and nothing changes; so does one that moved in or was created
-    /// meanwhile.
-    pub async fn delete_project(&self, id: &ProjectId) -> Result<(), ChangeRefusal> {
-        let store = self.store();
-        let device = self.device_core();
-        let owned = store.project(id.clone())
-            .await?
-            .is_some();
-        if !owned {
-            return Err(ChangeRefusal::ProjectNotFound);
-        }
-        let conversations = store.project_conversations(id.clone())
-            .await?;
-        let mut records = Vec::new();
-        let mut released = Vec::new();
-        let mut holds = Vec::new();
-        for conversation in &conversations {
-            let record = store.conversation(conversation.clone())
-                .await?
-                .ok_or(ChangeRefusal::NotFound)?;
-            let tree = self.reserve_idle_tree(conversation)?;
-            holds.push(device.hold_for_transition(conversation, tree).await?);
-            records.push(record);
-        }
-        for record in &records {
-            released.push((record.id.clone(), device.release_devices(record).await?));
-        }
-        let deleted = store.delete_project(id.clone(), conversations.clone())
-            .await?;
-        drop(holds);
-        match deleted {
-            ProjectDeletion::Deleted => {}
-            ProjectDeletion::Missing => return Err(ChangeRefusal::ProjectNotFound),
-            ProjectDeletion::Changed => return Err(ChangeRefusal::TurnInFlight),
-        }
-        for (conversation, devices) in &released {
-            self.archived(conversation);
-            self.mark(Part::Conversation(conversation.clone()));
-            // The connected devices are told now, the others by their `hello`.
-            device.tell_release(conversation, devices, true);
-        }
-        self.mark(Part::ConversationOrder);
-        self.mark(Part::Projects);
-        Ok(())
     }
 
     /// What follows a switch the conversation `id` made, under its hold: its
@@ -559,9 +465,8 @@ impl Core {
 
 impl Core {
     /// Applies each field of `patch` to the user's conversation `id` on its
-    /// own, the archive first, so archiving and renaming together archives
-    /// and refuses the rename; a field applied stays applied whatever the
-    /// others do. None when the user has no such conversation.
+    /// own; a field applied stays applied whatever the others do. None when
+    /// the user has no such conversation.
     pub async fn apply_patch(
         &self,
         id: &ConversationId,
@@ -574,24 +479,6 @@ impl Core {
             return Ok(None);
         }
         let mut changes: Vec<(Vec<PatchField>, ConversationChange)> = Vec::new();
-        if let Some(archived) = patch.archived {
-            changes.push((
-                vec![PatchField::Archived],
-                RecordChange::Archived(archived).into(),
-            ));
-        }
-        if let Some(title) = patch.title {
-            changes.push((
-                vec![PatchField::Title],
-                RecordChange::Title(title.into_string()).into(),
-            ));
-        }
-        if let Some(pinned) = patch.pinned {
-            changes.push((
-                vec![PatchField::Pinned],
-                RecordChange::Pinned(pinned).into(),
-            ));
-        }
         // The model settings a patch names are one change, which each of its
         // fields reports.
         let settings_fields: Vec<PatchField> = [

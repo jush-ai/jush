@@ -4,6 +4,7 @@ exclude = ["vendor/*/*"]
 members = [
   "crates/agent-server",
   "crates/conversation-lane-protocol",
+  "crates/conversation-list-protocol",
   "crates/agent-session",
   "crates/agent-store",
   "crates/agent-tools",
@@ -27,6 +28,7 @@ members = [
   "crates/backend-user-shard",
   "crates/core",
   "crates/core-api",
+  "crates/backend-conversation-list",
   "crates/backend-database",
   "crates/core-store",
   "crates/core-devices",

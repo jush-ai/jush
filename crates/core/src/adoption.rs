@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use axum::extract::ws::Message;
 use jush_core_store::StorageError;
-use jush_core_store::devices::{DeviceChange, DeviceRecord, DeviceRemoval, FirstHome, ReplaceDeviceRefusal, new_device_id};
+use jush_core_store::devices::{DeviceChange, DeviceRecord, FirstHome, ReplaceDeviceRefusal, new_device_id};
 use jush_core_sync::Part;
 use jush_plugin_host::Lost;
 use jush_core_store::tokens::TokenHash;
@@ -216,28 +216,20 @@ impl Core {
                 Vec::new()
             }
         };
-        // The user's conversations, archived ones included, whose scratch
-        // directories the runner keeps, and which of them are archived, whose
-        // recordings it removes (`crates/runner-jobs/src/scratch.rs`).
+        // The user's conversations, released ones included, whose scratch
+        // directories the runner keeps, and which of them are released, whose
+        // scratch directories it removes (`crates/runner-jobs/src/scratch.rs`).
         // Without them the runner would remove every one, so a runner whose
         // welcome cannot name them is dropped and connects again.
-        let conversations = match self
-            .store().conversation_order()
-            .await
-        {
-            Ok(conversations) => conversations.iter().map(ToString::to_string).collect(),
+        let records = match self.store().conversations().await {
+            Ok(records) => records,
             Err(error) => {
                 tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's conversations could not be read");
                 return;
             }
         };
-        let archived = match self.store().conversations(Some(true)).await {
-            Ok(archived) => archived.iter().map(|record| record.id.to_string()).collect(),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "archived_conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's archived conversations could not be read");
-                return;
-            }
-        };
+        let conversations = records.iter().map(|record| record.id.to_string()).collect();
+        let over = records.iter().filter(|record| record.released).map(|record| record.id.to_string()).collect();
         // What the device is to hold services for, and the packages it is to
         // hold none of: it lets go of every other at once. Without them it
         // would release what is in use, so a runner whose welcome cannot name
@@ -357,7 +349,7 @@ impl Core {
             device_id: device.id.to_string(),
             device_name: device.name.clone(),
             conversations,
-            archived,
+            over,
             held,
             stopped,
             session: session.number(),
@@ -408,7 +400,7 @@ impl Core {
         // queued meanwhile leaves after the welcome.
         let _ = send(&mut socket, &welcome).await;
         self.forwards_presence(&device.id, true).await;
-        self.projects_presence(&device.id).await;
+        self.directories_presence(&device.id).await;
         drop(gate);
         serving.serve(socket).await;
         self.forwards_presence(&device.id, false).await;
@@ -493,6 +485,9 @@ impl Core {
                     tracing::warn!(event = "runner_adoption.clear_failed", device_id = %replaced.device.id, what = "replaced_device_state", error = &error as &dyn std::error::Error, "what the replaced runner left on its device could not be cleared");
                 }
             }
+            if let Err(error) = self.starter().device_replaced(&replaced.device.id).await {
+                tracing::warn!(event = "runner_adoption.clear_failed", device_id = %replaced.device.id, what = "worktrees", error = &error as &dyn std::error::Error, "what the replaced runner reported of its device could not be cleared");
+            }
             (replaced.device, true, gate)
         } else {
             if self.is_closing() {
@@ -562,7 +557,7 @@ impl Core {
         let record = self.store().device(id.clone()).await.ok().flatten().unwrap_or(device);
         let _ = bound.send(Ok(self.devices().dto(record, self.services().public_url.get())));
         self.forwards_presence(&id, true).await;
-        self.projects_presence(&id).await;
+        self.directories_presence(&id).await;
         drop(gate);
         serving.serve(socket).await;
         self.forwards_presence(&id, false).await;
@@ -700,7 +695,15 @@ impl Core {
         self.device_core().install_on(device);
         let access = Some(serving.device_access());
         let device = device.clone();
+        let core = self.this();
         let reported = async move {
+            let listed = match core.starter().directories_on(&device).await {
+                Ok(listed) => listed,
+                Err(error) => {
+                    tracing::warn!(event = "runner_adoption.read_failed", device_id = %device, what = "listed_directories", error = &error as &dyn std::error::Error, "the directories the starter keeps on the device could not be read");
+                    Vec::new()
+                }
+            };
             let first = seen
                 .hello(
                     device.clone(),
@@ -712,9 +715,10 @@ impl Core {
                     home,
                     runner.autostart_unavailable,
                     runner.elevation,
+                    listed,
                 )
                 .await?;
-            Some(settle_first_home(access, seen, device, first))
+            Some(settle_first_home(core, access, seen, device, first))
         };
         Some((serving, reported))
     }
@@ -875,40 +879,32 @@ impl Core {
 
     /// Revokes a device, which nothing refuses.
     ///
-    /// Its row goes with its attachments and its projects, whose conversations
-    /// stay outside any project, and its runner hears that it was revoked and
-    /// removes itself. The user's revocation and the runner's own request both
-    /// come here.
-    pub async fn revoke_device(self: &Rc<Self>, device: DeviceId) -> Result<DeviceRemoval, StorageError> {
+    /// Its row goes with its attachments, after what the starter keeps of it,
+    /// whose names are answered; its conversations stay, and its runner hears
+    /// that it was revoked and removes itself. The user's revocation and the
+    /// runner's own request both come here.
+    pub async fn revoke_device(self: &Rc<Self>, device: DeviceId) -> Result<Vec<String>, StorageError> {
         let _gate = self.device_gates().acquire(device.clone()).await;
         self.revoke_device_locked(device).await
     }
 
     /// [`Self::revoke_device`] for a caller that holds the device's gate.
-    async fn revoke_device_locked(self: &Rc<Self>, device: DeviceId) -> Result<DeviceRemoval, StorageError> {
+    async fn revoke_device_locked(self: &Rc<Self>, device: DeviceId) -> Result<Vec<String>, StorageError> {
         self.ephemeral_expiry().cancel(&device);
-        let removal = self.store().delete_device(device.clone()).await?;
         // Its token opens nothing from now on.
-        self.starter().device_removed(&device).await?;
+        let projects = self.starter().device_removed(&device).await?;
+        let removal = self.store().delete_device(device.clone()).await?;
         self.mark(Part::Devices);
-        if !removal.projects.is_empty() {
-            self.mark(Part::Projects);
-        }
         for conversation in &removal.conversations {
             self.mark(Part::Conversation(conversation.clone()));
         }
-        let projects = removal
-            .projects
-            .iter()
-            .map(|project| project.name.clone())
-            .collect();
-        self.devices().revoke(&device, projects);
+        self.devices().revoke(&device, projects.clone());
         // The commands recorded on it that the backend no longer holds, as
         // after a restart, are taken up to be lost with it.
         self.take_up(removal.running.iter().cloned());
         // The forwards it was an end of went with it.
         self.forwards_changed().await;
-        Ok(removal)
+        Ok(projects)
     }
 
     /// Ends the connection of every device of the user, the Cloud included:
@@ -961,10 +957,10 @@ impl Core {
 }
 
 /// Has the runner of `access` resolve each directory `first` names, then
-/// records the device's first home (`crates/server/src/main.rs`). A
+/// records the device's first home, the starter's directories first. A
 /// directory gone is kept as it is; a runner that went away leaves the home
 /// unrecorded, which its next hello settles again.
-async fn settle_first_home(access: Option<RemoteDevice>, seen: DeviceRecorder, device: DeviceId, first: FirstHome) {
+async fn settle_first_home(core: Rc<Core>, access: Option<RemoteDevice>, seen: DeviceRecorder, device: DeviceId, first: FirstHome) {
     let Some(access) = access else {
         return;
     };
@@ -977,6 +973,10 @@ async fn settle_first_home(access: Option<RemoteDevice>, seen: DeviceRecorder, d
             Err(error) if matches!(error.kind, DeviceErrorKind::Failed { .. }) => {}
             Err(_) => return,
         }
+    }
+    if let Err(error) = core.starter().first_home(&device, &first.home, &resolved).await {
+        tracing::warn!(event = "device_hello.record_failed", device_id = %device, what = "first_home", error = &error as &dyn std::error::Error, "first home not recorded");
+        return;
     }
     seen.settle_first_home(device, first, resolved).await;
 }

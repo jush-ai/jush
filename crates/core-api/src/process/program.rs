@@ -15,7 +15,6 @@ use jush_core_sync::Part;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
 use jush_web_api_protocol::connection::LaneTarget;
-use jush_web_api_protocol::conversations::ConversationShares;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::state::SyncEvent;
@@ -237,8 +236,8 @@ impl Starter for ProgramStarter {
         None
     }
 
-    fn device_removed<'a>(&'a self, _: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async { Ok(()) })
+    fn device_removed<'a>(&'a self, _: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn conversation_deleted<'a>(&'a self, _: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
@@ -257,10 +256,6 @@ impl Starter for ProgramStarter {
     /// A program's plugins speak to the program over their own lanes.
     fn plugin_message<'a>(&'a self, plugin: &'a str, _: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move { Err(format!("the program takes no message from the plugin \"{plugin}\" here")) })
-    }
-
-    fn conversation_shares<'a>(&'a self, _: &'a ConversationId) -> LocalBoxFuture<'a, Result<ConversationShares, StorageError>> {
-        Box::pin(async { Ok(ConversationShares { shares: Vec::new() }) })
     }
 
     fn closing(&self) -> LocalBoxFuture<'_, ()> {

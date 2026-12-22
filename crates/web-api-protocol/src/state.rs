@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::auth::UserDto;
 use crate::cloud::CloudStatus;
 use crate::conversations::ConversationSummary;
+use crate::listed::ListedConversation;
 use crate::devices::{DeviceDto, InstallCommands, StunUrl};
 use jush_conversation_lane_protocol::{Held, Version};
 
@@ -35,18 +36,16 @@ pub struct ManagedKinds {
     pub subscriptions: bool,
 }
 
-/// A core's part of the product state, which every way into the core
-/// answers at `GET /state`: the instance mode its vault keeps, the
-/// principal's preferences, the provider entries it infers with and the
-/// catalog of their models, its workspaces and projects in their order, its
-/// devices, the summaries of its conversations, the active ones first, then
-/// the archived, its sign-ins, and the plugins with whether it has each on
-/// and the state of each it has on that gives one, by its id. The lists only
-/// a settings pane shows are read when it opens. It is read without waking a
-/// Cloud or running inference.
+/// What a core and Jush's server both answer at `GET /state`: the instance
+/// mode the vault keeps, the principal's preferences, the provider entries
+/// the core infers with and the catalog of their models, its devices, its
+/// sign-ins, and the plugins with whether it has each on and the state of
+/// each it has on that gives one, by its id. The lists only a settings pane
+/// shows are read when it opens. It is read without waking a Cloud or
+/// running inference.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct CoreState {
+pub struct SharedState {
     pub mode: InstanceMode,
     pub shared_subscriptions: bool,
     pub manages: ManagedKinds,
@@ -56,16 +55,10 @@ pub struct CoreState {
     /// lists them, so the model a conversation names is known before it
     /// opens.
     pub models: ModelCatalog,
-    /// The user's workspaces, in their order.
-    pub workspaces: Vec<WorkspaceDto>,
-    pub projects: Vec<ProjectDto>,
-    /// What a new conversation starts with, in each place.
-    pub starting_choices: StartingChoicesByPlace,
     pub devices: Vec<DeviceDto>,
     /// The STUN servers the page's peers ask for the address the internet
     /// sees the browser at (`JUSH_STUN_URLS`, `crates/runner-direct/src/lib.rs`); none keeps direct channels to one network.
     pub stun_urls: Vec<StunUrl>,
-    pub conversations: Vec<ConversationSummary>,
     /// The user's sign-ins that run or ended within ten minutes, in the
     /// order they started, as the `logins` message carries them.
     pub logins: Vec<ListedLogin>,
@@ -85,15 +78,35 @@ pub struct CoreState {
     pub version: Version,
 }
 
-/// The product state the server's `GET /state` answers: the user's core's,
-/// with the server's own parts: the signed-in user, the backend's public URL
-/// and the runner's installers, the Cloud's status, the passkeys' relying
-/// party, the web build, the account mail and the server's updates.
+/// The state a program's core answers at `GET /state`: the shared parts and
+/// its conversations, the one last active first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreState {
+    #[serde(flatten)]
+    pub shared: SharedState,
+    pub conversations: Vec<ConversationSummary>,
+}
+
+/// The product state the server's `GET /state` answers: the shared parts of
+/// the user's core, the list of conversations with its workspaces and
+/// projects, and the server's own parts: the signed-in user, the backend's
+/// public URL and the runner's installers, the Cloud's status, the passkeys'
+/// relying party, the web build, the account mail and the server's updates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProductState {
     #[serde(flatten)]
-    pub core: CoreState,
+    pub shared: SharedState,
+    /// The user's workspaces, in their order.
+    pub workspaces: Vec<WorkspaceDto>,
+    /// The user's projects, in their order.
+    pub projects: Vec<ProjectDto>,
+    /// What a new conversation starts with, in each place.
+    pub starting_choices: StartingChoicesByPlace,
+    /// The user's conversations, the active ones first, in the sidebar's
+    /// order, then the archived.
+    pub conversations: Vec<ListedConversation>,
     pub user: UserDto,
     /// The URL runners connect to (`JUSH_BACKEND_PUBLIC_URL`).
     pub public_url: String,
@@ -195,16 +208,23 @@ pub enum SyncEvent {
     /// The value's version the page holds cannot be brought current: the
     /// follow ended; the page reads the value again and follows it again.
     Stale { value: SyncFollowed },
-    /// A conversation's summary, as the conversation lists carry it.
+    /// A conversation as a core lists it, which only a core's own channel
+    /// carries.
     Conversation {
         conversation: Box<ConversationSummary>,
+    },
+    /// A conversation as the server lists it, which only the server's
+    /// channel carries.
+    ListedConversation {
+        conversation: Box<ListedConversation>,
     },
     /// The conversation was deleted: the page drops its summary, and a page
     /// that shows it goes to a new conversation.
     ConversationDeleted {
         id: ConversationId,
     },
-    /// The id of every conversation, in the product state's order.
+    /// The id of every conversation, in the product state's order, as the
+    /// server lists them.
     ConversationOrder {
         ids: Vec<ConversationId>,
     },

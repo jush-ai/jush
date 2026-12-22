@@ -40,7 +40,6 @@ const device = await core.devices.create()
 await device.spawn()
 
 const conversation = await core.conversations.create({
-  title: 'Release notes',
   model: { providerId: provider.id, modelId: 'claude-sonnet-4-5' },
   target: { kind: 'device', deviceId: device.id, path: '/srv/work' },
 })
@@ -334,13 +333,43 @@ on a volume your platform keeps across sandboxes.
 
 ## Conversations
 
-`core.conversations.create()` takes the conversation's `title`, `model` and
-`target`, the device and directory its commands run in. A conversation
-without a target runs on the Cloud, which only Jush's server runs, so in a
-program it is refused with `cloud_unavailable`, as one on a device that does
-not exist is with `device_not_found`. `core.conversations.open(id)` takes a
+`core.conversations.create()` takes the conversation's `model` and `target`,
+the device and directory its commands run in. A conversation without a
+target runs on the Cloud, which only Jush's server runs, so in a program it
+is refused with `cloud_unavailable`, as one on a device that does not exist
+is with `device_not_found`. `core.conversations.open(id)` takes a
 conversation created earlier, and `conversation.update(patch)` changes the
 same fields later.
+
+A core keeps what an agent needs of a conversation, and your program the
+rest: its title, whose it is, whether it is closed. The `id` ties the two
+together. Name one of your own, a UUID, and write your record first: a
+creation repeated with it, as after a crash, answers the conversation it made.
+
+```ts
+const ticket = await db.tickets.insert({ id: randomUUID(), title: 'Refund of order 1042' })
+const desk = await core.conversations.create({ id: ticket.id, model, target })
+```
+
+`core.conversations.list()` answers every conversation of the core, the one
+last active first: its `id`, `target`, `model`, times, its `status`, such as
+`running`, `completed` or `error`, and `waitsForUser`, how many of its commands
+wait for the user.
+
+A conversation at rest still holds something on its devices: a browser, with
+its sign-ins, and scratch files. `conversation.release()` frees them, such as
+when a ticket closes. A device that is away does so once it is back, unless the
+conversation went on by then. The history stays, and the next message goes on as
+usual. A conversation that runs is refused with `turn_in_flight`.
+
+A core an earlier release made kept titles, workspaces, projects, archives,
+pins, drafts and suggested replies. It drops them when it opens, so read what
+you want of them first, with that release: `core.conversations.list()`, and once
+more with `{ archived: true }`, answers each conversation with its title,
+workspace, project and pin, and `core.workspaces` and `core.projects` list
+those. No method answers a draft or a message saved for later. A conversation in
+a project works in the project's directory from then on, and an archived one is
+released.
 
 Each conversation's browser has a profile of its own, so a sign-in made in
 one conversation is not seen in another. Conversations that name the same
@@ -350,8 +379,8 @@ profile is the directory `~/.jush/browser-profiles/<name>` on the device,
 made at its first use; list, copy or remove it as any directory.
 
 ```ts
-const triage = await core.conversations.create({ title: 'Triage', model, target, browserProfile: 'support' })
-const refunds = await core.conversations.create({ title: 'Refunds', model, target, browserProfile: 'support' })
+const triage = await core.conversations.create({ model, target, browserProfile: 'support' })
+const refunds = await core.conversations.create({ model, target, browserProfile: 'support' })
 // Back to a profile of its own, from its next browser command on:
 await refunds.update({ browserProfile: null })
 ```
@@ -582,8 +611,7 @@ that form is the program's part.
 
 ```ts
 const planning = await core.conversations.create({
-  id: 'release-planning',
-  title: 'Release planning',
+  id: planned.id,
   model,
   target,
   systemPrompt,
@@ -711,10 +739,12 @@ commands: {
 
 A plugin can also add context blocks to the agents' requests (`context`,
 [Context blocks](#context-blocks)), give a conversation its subagents
-(`subagents`, [Subagents](#the-subagents-of-a-conversation)), follow
-conversations being created, deleted, forked, archived or restored, hear a
-conversation start or stop running with its latest ended turn
-(`onConversationRunning`), and work while a core runs:
+(`subagents`, [Subagents](#the-subagents-of-a-conversation)), decide whether
+a message is taken (`beforeRun`, [Deciding whether a conversation
+runs](#deciding-whether-a-conversation-runs)), follow
+conversations being created, deleted, forked or moved to another directory
+(`onConversationMoved`), hear a conversation start or stop running with its
+latest ended turn (`onConversationRunning`), and work while a core runs:
 `opened` is called each time a core opens, and its `port.signal` aborts as
 the core closes. `fixed: true` keeps a plugin on for everyone, with no switch
 to turn it off.
@@ -798,8 +828,9 @@ const rules = definePlugin({
 - `workingDirectorySearch` is called for each directory an agent works in, on
   the device it works on, and again once something in `watch` changes; the
   agent's `context` requests carry what it `found` as `workingDirectory`.
-  `projectSearch` does the same for the conversation's project on its primary
-  device, as `project`. Until a search answered, the field is absent. Any
+  `projectSearch` does the same for the directory the conversation works in
+  on its primary device, as `project`, unless that is the home directory.
+  Until a search answered, the field is absent. Any
   other request, such as a command, reads what the search found for the main
   agent's directory with `port.ask({ type: 'working_directory' })`.
 - An answer `{ text, facts }` also tells the page of the block: a transcript
@@ -1008,6 +1039,70 @@ next command, also of a job that runs already. A process that starts anew
 knows a plugin only once your program declares it: declare the plugin that
 decides in the same connection that opens the core.
 
+### Deciding whether a conversation runs
+
+A plugin with `beforeRun` is asked before work starts in a conversation, and
+lets it start or refuses it with a reason. The following plugin takes no
+messages for a closed ticket:
+
+```ts
+const tickets = definePlugin({
+  id: 'tickets',
+  name: 'Tickets',
+  description: 'Closed tickets take no messages.',
+  fixed: true,
+  async beforeRun({ conversation, action, agent, message }) {
+    const ticket = await db.tickets.get(conversation)
+    if (ticket.closed) {
+      return { refuse: 'The ticket is closed. Open it again first.' }
+    }
+  },
+})
+```
+
+- `action` is what starts: a `message`, new, edited or answered again, to any
+  agent of the conversation; a `resume` of a stopped turn; a `retry` of a failed
+  one; a `compact`; or a `side_question`.
+- `agent` is the ID of the subagent a message is for, absent for the main agent.
+- `message` has the message's `text` and, for a plugin's, its `sentBy`.
+  `labels` and `assignmentId` are the message's.
+- Jush asks wherever the message comes from: a page, your program's `run`,
+  `send` and `steer`, or a plugin's `send`. Whoever sent it is refused with
+  `run_refused` and reads the reason; a plugin's `port.ask` answers
+  `{ type: 'refused', refusal: { type: 'run_refused', message } }`.
+- A message is asked about once, as it comes, and not again when it leaves the
+  queue.
+- What a conversation does of its own while it works, such as going on after a
+  background command ended, is not asked about.
+- An error, no answer within 10 seconds, several plugins and the versions of
+  one count as for `beforeCommand`.
+
+### Asking a small model
+
+`core.models.ask` asks a small model one question beside a conversation,
+without tools or history, such as for a title of its first message:
+
+```ts
+const title = await core.models.ask({
+  conversation: desk.id,
+  purpose: 'title',
+  instructions: 'Name this conversation in at most six words. Answer with the name alone.',
+  input: firstMessage,
+})
+```
+
+Jush picks the model beside the conversation's own, unless the core's
+preferences name one, so the conversation needs a model. The answer has at most
+4,096 tokens. `core.usage` counts the call under its `purpose`, a name of yours
+in lowercase letters, digits and `_`. A model that does not answer is a
+`small_request_failed`. A plugin asks the same with
+`port.ask({ type: 'ask_model', conversation, ask: { purpose, instructions, input } })`.
+
+What to ask about is often in the transcript, which a plugin reads a page at a
+time: `port.ask({ type: 'transcript', conversation })` answers the main agent's
+latest `page`, as `history.transcript` does, `agent` names another agent, and
+`at` another page, such as `{ type: 'around', block: id }`.
+
 ### Versions
 
 Several builds of your program can serve its plugins at once, such as a
@@ -1026,9 +1121,9 @@ await conversation.update({ pluginVersions: {} })
 ```
 
 A conversation's agents run the commands of the version it names of the
-plugin, with their `--help`, the index of its system prompt, its context
-and its `beforeCommand`; a plugin it names none of runs on its current
-version. Everything
+plugin, with their `--help`, the index of its system prompt, its context,
+its `beforeCommand` and its `beforeRun`; a plugin it names none of runs on
+its current version. Everything
 else of a plugin is its current version's: what it keeps of a conversation
 as it is forked or deleted, a project's search, and its sign-ins. A change
 of `pluginVersions` gives its agents their commands at once; a command
@@ -1043,10 +1138,10 @@ connection with `pluginVersion`.
 
 ## Product state
 
-`core.state` is the core's product state: its workspaces, projects, provider
-entries and their models, devices, conversations and sign-ins, as the app
-shows them. `core.on('state', listener)` calls the listener at each change,
-and answers a function that stops it.
+`core.state` is the core's product state: its provider entries and their
+models, its devices, its conversations as `core.conversations.list()` answers
+them, and its sign-ins. `core.on('state', listener)` calls the listener at
+each change, and answers a function that stops it.
 
 ## Usage
 
@@ -1152,8 +1247,7 @@ those of the work whose end opened its turn.
 After a message that names no labels, as one from the app, the calls carry
 none, and neither does a turn that the end of work it started opens. Nor
 do the calls
-outside an agent's work, such as a title's or the suggested replies after
-a turn.
+outside an agent's work, such as those of `core.models.ask`.
 
 A call's `assignment` is the id of the message that handed its agent the
 work: the id you sent the message under, a side question's or its
@@ -1233,8 +1327,8 @@ have none, and so does `device.exec`, which no agent ran.
 ## Searching every conversation's history
 
 `core.history.search` finds words in the history of every conversation of
-the core at once: every agent's, subagents' included, of archived
-conversations too, within a time window, page by page.
+the core at once: every agent's, subagents' included, within a time window,
+page by page.
 
 ```ts
 let page = await core.history.search('browser login', {
@@ -1295,23 +1389,21 @@ await core.subagents.update({ enabled: false })
 
 | Object | Methods |
 | --- | --- |
-| `core.conversations` | `list({ archived })`, `get(id)`, `create`, `open`, `remove(id)`, `updateMany(items)` |
-| `conversation` | `get()`, `update`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')`, `detach(device)` |
+| `core.conversations` | `list()`, `get(id)`, `create`, `open`, `remove(id)` |
+| `conversation` | `get()`, `update`, `release()`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')`, `detach(device)` |
 | `conversation.history` | `transcript(node, page)`, `block(node, id)`, `turn(id)`, `commandOrigin(id)`, `commandOutput(id)` |
 | `conversation.sideQuestions` | `ask`, `followUp`, `retry`, `stop`, `fold`, `remove` |
 | `conversation.files` | `list`, `drives`, `lists`, `read`, `readBytes`, `write`, `makeDirectory`, `remove`, `search` |
 | `conversation.changes` | `status`, `file`, `committed`, `branches`, `repositories`, `log`, `show(commit)` |
 | `conversation.plugins` | `state(plugin)`, `call(plugin, method, input)` |
-| `core` | `search(text)`, `blob(sha256)`, `upload` |
+| `core` | `blob(sha256)`, `upload` |
 | `core.usage` | `totals()`, `report(options)`, `calls({ conversation, after })` |
 | `core.commands` | `history(options)` |
 | `core.history` | `search(text, options)` |
-| `core.models` | `search(text)`, `refresh()` |
+| `core.models` | `search(text)`, `refresh()`, `ask` |
 | `core.providers` | `list`, `create`, `update`, `remove`, `catalog`, `order`, `status`, `quota`, `test`, `cli`, `installCli`, `accounts(id)`, `signIn` |
 | `core.subagents` | `get()`, `update(patch)`, `profiles.create`, `profiles.update`, `profiles.remove` |
 | `core.plugins` | `enable(plugin, on)`, `enableFeature(plugin, feature, on)`, `call(plugin, method, input)` |
-| `core.workspaces` | `list`, `create`, `update`, `remove`, `order`, `move` |
-| `core.projects` | `list`, `create`, `update`, `remove` |
 | `core.devices` | `list`, `create`, `claim`, `of(listed)` |
 | `device` | `connect`, `spawn`, `exec`, `revoke`, `update`, `elevate` |
 | `device.files` | `list(path)`, `drives()`, `makeDirectory(path)` |
@@ -1347,7 +1439,7 @@ async function answer(request: Request): Promise<Response> {
 - `allow` lists what the page may do beyond reading, each a
   `PageOperation`: `send`, `attach`, `steer`, `edit`, `stop`, `retry`,
   `compact`, `clear`, `ask`, `messageAgents`, `fork`, `delete`,
-  `rename`, `chooseModel`, `chooseDevice`, and the windows `files`,
+  `chooseModel`, `chooseDevice`, and the windows `files`,
   `writeFiles`, `changes`, `browser`, `simulators`, `plugins`. The page shows
   no control of the rest, and the core refuses it. An operation a later
   version adds is on no page until you name it.

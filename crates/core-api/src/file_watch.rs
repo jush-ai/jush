@@ -22,9 +22,9 @@ use crate::conversations::owned;
 use crate::devices::owned_device;
 use crate::error::ApiError;
 
-/// The watch of the caller's conversation `id`: one that is not the user's,
-/// or is archived or changing, is refused; a device out of reach is answered on
-/// the lane, with `offline`, once a subscription names it.
+/// The watch of the caller's conversation `id`: one that is not the user's
+/// or is changing is refused; a device out of reach is answered on the lane,
+/// with `offline`, once a subscription names it.
 pub(crate) async fn open(state: &Api, user: &UserId, id: &str) -> Result<Opened, ApiError> {
     let record = owned(&state.services, user, id).await?;
     let conversation = record.id.clone();

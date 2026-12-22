@@ -28,7 +28,7 @@ use jush_device_interface::{DeviceError, DeviceErrorKind, MkdirOptions};
 use jush_core_devices::claims::{ClaimOptions, ClaimRefusal};
 use jush_web_api_protocol::devices::{
     ChangeDevice, Claim, DeviceAnswer, DeviceElevation, DeviceExec, DeviceExecResult, DeviceKind,
-    Devices, ExecOutput, RevokedDevice,
+    Devices, ExecOutput,
 };
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::files::{
@@ -125,25 +125,19 @@ pub(crate) async fn change(
     Ok(Json(DeviceAnswer { device }))
 }
 
-/// Revokes a paired device, which nothing refuses; its projects go with
-/// it.
+/// Revokes a paired device, 204, which nothing refuses.
 pub(crate) async fn revoke(
     State(state): State<Api>,
     Principal(user): Principal,
     Path(id): Path<String>,
-) -> Result<Json<RevokedDevice>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let device = owned_device(&state, &user, &id, Some(DeviceKind::User)).await?;
-    let removal = state
+    state
         .shards
         .of(&user)
         .call(move |core, _| async move { core.revoke_device(device.id).await })
         .await??;
-    let removed = removal
-        .projects
-        .into_iter()
-        .map(|project| project.id)
-        .collect();
-    Ok(Json(RevokedDevice { removed }))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Asks a paired device's Windows runner to run elevated, and answers once

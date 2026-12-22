@@ -130,8 +130,9 @@ impl Plugin for Instance {
                     self.store.copy(&port, &from, &conversation).await?;
                     Ok(Reply::Done)
                 }
-                Request::ConversationCreated { .. } | Request::ConversationArchived { .. } => Ok(Reply::Done),
+                Request::ConversationCreated { .. } | Request::ConversationMoved { .. } => Ok(Reply::Done),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),

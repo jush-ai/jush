@@ -340,6 +340,7 @@
     "save": "Save"
   },
   "conversation": {
+    "one": "Conversation",
     "untitled": "New conversation"
   },
   "markdown": {

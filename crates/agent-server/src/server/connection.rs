@@ -330,6 +330,18 @@ impl<H: DeviceResolver> Connection<H> {
         self.send(ServerFrame::Rejected {
             command,
             refusal,
+            message_id: None,
+            request_id: None,
+        });
+    }
+
+    /// Refuses the send of the message `message`, which the page sent as
+    /// `command`.
+    fn reject_message(&self, command: ClientFrameKind, message: TurnId, refusal: Refusal) {
+        self.send(ServerFrame::Rejected {
+            command,
+            refusal,
+            message_id: Some(message),
             request_id: None,
         });
     }
@@ -585,6 +597,7 @@ impl<H: DeviceResolver> Connection<H> {
             ClientFrame::SteerNow { .. }
             | ClientFrame::AbortSubagents {}
             | ClientFrame::AbortSubagent { .. } => {}
+            ClientFrame::Send(message) => self.reject_message(command, message.message_id, no_session()),
             _ => self.reject(command, no_session()),
         }
     }
@@ -613,7 +626,7 @@ impl<H: DeviceResolver> Connection<H> {
                 let (content, comments, media) = match resolve_message(&*self.resolver, content, comments).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
-                        self.reject(kind, error.refusal());
+                        self.reject_message(kind, message_id, error.refusal());
                         return Taken::No;
                     }
                 };
@@ -636,7 +649,7 @@ impl<H: DeviceResolver> Connection<H> {
                     assignment_id: opened_assignment(assignment_id, &message_id),
                 };
                 if let Err(error) = session.send_message(message) {
-                    self.reject(kind, error.refusal());
+                    self.reject_message(kind, message_id, error.refusal());
                     return Taken::No;
                 }
                 let at = Self::shown_at(tree, &session).await;

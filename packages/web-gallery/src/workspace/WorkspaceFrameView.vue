@@ -23,6 +23,7 @@ import { frameMediaMarkdown } from '../fixtures/attachments'
 import { projectWorkflows } from '../fixtures/workflows'
 import { galleryFiles, useGalleryWork } from '../fixtures/work'
 import { PLUGIN_PAGES } from '../generated/pages'
+import { onProgramPage } from '../gallery-page'
 import { productWould } from '../product-would'
 import { demoAccount, demoConversations, demoProjects, savedScopeSwitched } from '../sidebar/sidebar-data'
 import { useTurnFlow } from '../turn-flow'
@@ -111,6 +112,7 @@ const activeConversation = ref<string | null>('c-login')
       <ChatSession
         class="min-w-0 flex-1"
         :conversation="session"
+        :titled="!onProgramPage"
         has-provider
         :work="sessionWork"
         :schedules="schedules"

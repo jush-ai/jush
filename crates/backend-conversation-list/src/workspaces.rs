@@ -4,8 +4,7 @@
 //! - A user has at least one: an account starts with one, whose name is
 //!   null until the user names it, and the last one cannot be deleted.
 //! - A conversation is in one workspace, and in a project only of its own
-//!   workspace; the conversations' key of their project and workspace keeps
-//!   them together, and a project's move takes its conversations along.
+//!   workspace; a project's move takes its conversations along.
 //! - One directory may be a project in several workspaces. A conversation
 //!   that moves to another workspace joins that workspace's project of its
 //!   directory, made when there is none; a project that moves merges into
@@ -16,10 +15,14 @@ use jush_web_api_protocol::ids::{ConversationId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::workspaces::{WorkspaceColor, WorkspaceDto, WorkspaceIcon};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::StorageError;
-use super::columns::decode;
-use super::store::CoreStore;
-use super::selection::Selection;
+use jush_core_store::StorageError;
+use jush_core_store::columns::decode;
+use crate::store::ListStore;
+use crate::conversations::conversation_by_id;
+use crate::places::members;
+use crate::projects::{
+    ProjectRecord, ProjectsChanged, insert_project, merge, new_project_id, project_at, project_by_id, revive,
+};
 
 const WORKSPACE_COLUMNS: &str = "id, name, icon, color";
 
@@ -75,18 +78,6 @@ pub enum WorkspaceDeletion {
     Changed,
 }
 
-/// What a move into a workspace changed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkspaceMoved {
-    /// The conversations now in the workspace, whose summaries change.
-    pub conversations: Vec<ConversationId>,
-    /// Whether a project was made, moved, merged or deleted.
-    pub projects: bool,
-    /// The conversations whose list of saved messages changed, whose pages
-    /// read it again.
-    pub saved: Vec<ConversationId>,
-}
-
 /// Why a move into a workspace was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveRefusal {
@@ -98,7 +89,7 @@ pub enum MoveRefusal {
     ProjectNotFound,
 }
 
-impl CoreStore {
+impl ListStore {
     /// The user's workspaces, in their order.
     pub async fn workspaces(&self) -> Result<Vec<WorkspaceRecord>, StorageError> {
         self.call(move |connection, _| workspaces_of(connection)).await
@@ -200,8 +191,8 @@ impl CoreStore {
         .await
     }
 
-    /// Deletes the user's workspace `id`, its projects and its plugins' device
-    /// directories, once its conversations are deleted, as one transaction.
+    /// Deletes the user's workspace `id` and its projects, once its
+    /// conversations are deleted, as one transaction.
     pub async fn delete_workspace(&self, id: WorkspaceId) -> Result<WorkspaceDeletion, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
@@ -215,7 +206,6 @@ impl CoreStore {
                 return Ok(WorkspaceDeletion::Changed);
             }
             transaction.execute("DELETE FROM projects WHERE workspace_id = ?1", [id.as_str()])?;
-            transaction.execute("DELETE FROM plugin_directories WHERE workspace_id = ?1", [id.as_str()])?;
             transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id.as_str()])?;
             transaction.commit()?;
             Ok(WorkspaceDeletion::Deleted)
@@ -237,35 +227,27 @@ impl CoreStore {
         id: WorkspaceId,
         conversations: Vec<ConversationId>,
         projects: Vec<ProjectId>,
-    ) -> Result<Result<WorkspaceMoved, MoveRefusal>, StorageError> {
-        self.call(move |connection, now| {
+    ) -> Result<Result<ProjectsChanged, MoveRefusal>, StorageError> {
+        self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
             if !owns(&transaction, &id)? {
                 return Ok(Err(MoveRefusal::WorkspaceNotFound));
             }
-            let mut moved = WorkspaceMoved::default();
+            let mut moved = ProjectsChanged::default();
             for project in &projects {
-                let Some(record) = super::projects::project_in(&transaction, project)?
-                    .filter(|record| !record.deleted)
-                else {
+                let Some(record) = project_by_id(&transaction, project)?.filter(|record| !record.deleted) else {
                     return Ok(Err(MoveRefusal::ProjectNotFound));
                 };
                 if record.workspace == id {
                     continue;
                 }
-                let members = members_of(&transaction, project)?;
-                match super::projects::project_at(&transaction, &id, &record.device, &record.path)? {
+                let members = members(&transaction, project)?;
+                let into = project_at(&transaction, &id, &record.device, &record.path)?;
+                match &into {
                     Some(into) => {
-                        super::projects::revive(&transaction, &into.id)?;
-                        moved.saved.extend(super::saved::project_ends(&transaction, project, Some(&into.id), now)?);
-                        transaction.execute(
-                            "UPDATE conversations SET target_project_id = ?2, workspace_id = ?3
-                             WHERE target_project_id = ?1",
-                            params![project.as_str(), into.id.as_str(), id.as_str()],
-                        )?;
-                        transaction.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
+                        revive(&transaction, &into.id)?;
+                        moved.conversations.extend(merge(&transaction, &record, into, now)?);
                     }
-                    // The conversations' key of their project takes them along.
                     None => {
                         transaction.execute(
                             "UPDATE projects SET workspace_id = ?2 WHERE id = ?1",
@@ -273,64 +255,53 @@ impl CoreStore {
                         )?;
                     }
                 }
+                for member in &members {
+                    set_workspace(&transaction, member, &id)?;
+                }
                 moved.projects = true;
                 moved.conversations.extend(members);
             }
             for conversation in &conversations {
-                let Some(record) = super::conversation_index::conversation_by_id(&transaction, conversation)? else {
+                let Some(record) = conversation_by_id(&transaction, conversation)? else {
                     return Ok(Err(MoveRefusal::ConversationNotFound));
                 };
                 if record.workspace == id {
                     continue;
                 }
-                match &record.target {
-                    Selection::Project { project_id, device_id, path, .. } => {
-                        let into = match super::projects::project_at(&transaction, &id, device_id, path)? {
-                            Some(into) => {
-                                super::projects::revive(&transaction, &into.id)?;
-                                into.id
-                            }
-                            None => {
-                                super::projects::insert_project(
-                                    &transaction,
-                                    super::projects::new_project_id(),
-                                    &id,
-                                    device_id,
-                                    path,
-                                    now,
-                                )?
-                                .id
-                            }
-                        };
-                        transaction.execute(
-                            "UPDATE conversations SET target_project_id = ?2, workspace_id = ?3 WHERE id = ?1",
-                            params![conversation.as_str(), into.as_str(), id.as_str()],
-                        )?;
-                        super::saved::moved(&transaction, conversation, Some(project_id), Some(&into), now)?;
-                        moved.saved.push(conversation.clone());
-                        moved.projects = true;
+                let project = match &record.project {
+                    Some(project) => project_by_id(&transaction, &project.id)?,
+                    None => None,
+                };
+                set_workspace(&transaction, conversation, &id)?;
+                if let Some(ProjectRecord { device, path, .. }) = project {
+                    match project_at(&transaction, &id, &device, &path)? {
+                        Some(into) => {
+                            revive(&transaction, &into.id)?;
+                        }
+                        None => {
+                            insert_project(&transaction, new_project_id(), &id, &device, &path, now)?;
+                        }
                     }
-                    _ => {
-                        transaction.execute(
-                            "UPDATE conversations SET workspace_id = ?2 WHERE id = ?1",
-                            params![conversation.as_str(), id.as_str()],
-                        )?;
-                    }
+                    moved.projects = true;
+                    moved.merge(crate::saved::moved(&transaction, conversation, now)?);
                 }
-                moved.conversations.push(conversation.clone());
+                moved.conversations.insert(conversation.clone());
             }
             transaction.commit()?;
-            moved.conversations.sort();
-            moved.conversations.dedup();
-            moved.saved.sort();
-            moved.saved.dedup();
             Ok(Ok(moved))
         })
         .await
     }
 }
 
-/// Whether the workspace `id` is `user`'s.
+fn set_workspace(connection: &Connection, conversation: &ConversationId, id: &WorkspaceId) -> Result<(), StorageError> {
+    connection
+        .prepare_cached("UPDATE conversations SET workspace_id = ?2 WHERE id = ?1")?
+        .execute(params![conversation.as_str(), id.as_str()])?;
+    Ok(())
+}
+
+/// Whether the user has the workspace `id`.
 pub(crate) fn owns(connection: &Connection, id: &WorkspaceId) -> Result<bool, StorageError> {
     Ok(connection
         .query_row(
@@ -351,13 +322,17 @@ pub(crate) fn first(connection: &Connection) -> Result<WorkspaceId, StorageError
         .ok_or_else(|| StorageError::Corrupt {
             table: "workspaces",
             column: "id",
-            reason: "the core has no workspace".into(),
+            reason: "the list has no workspace".into(),
         })
 }
 
-/// The workspace a new account starts with, under the name it starts with.
-pub(crate) fn insert_first(connection: &Connection, now: Timestamp) -> Result<WorkspaceId, StorageError> {
-    insert_workspace(connection, None, WorkspaceIcon::User, WorkspaceColor::Blue, now)
+/// Makes the workspace an account starts with, under the name it starts
+/// with, when there is no workspace yet.
+pub(crate) fn ensure_first(connection: &Connection, now: Timestamp) -> Result<(), StorageError> {
+    if workspaces_of(connection)?.is_empty() {
+        insert_workspace(connection, None, WorkspaceIcon::User, WorkspaceColor::Blue, now)?;
+    }
+    Ok(())
 }
 
 fn insert_workspace(
@@ -398,14 +373,6 @@ fn conversations_in(connection: &Connection, id: &WorkspaceId) -> Result<Vec<Con
     connection
         .prepare_cached("SELECT id FROM conversations WHERE workspace_id = ?1")?
         .query_map([id.as_str()], |row| row.get::<_, String>(0))?
-        .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
-        .collect()
-}
-
-fn members_of(connection: &Connection, project: &ProjectId) -> Result<Vec<ConversationId>, StorageError> {
-    connection
-        .prepare_cached("SELECT id FROM conversations WHERE target_project_id = ?1")?
-        .query_map([project.as_str()], |row| row.get::<_, String>(0))?
         .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
         .collect()
 }

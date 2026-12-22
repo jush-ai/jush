@@ -1,6 +1,7 @@
 //! The server's parts of the product state and of a page's synchronization
-//! channel, beside the core's (`crates/core-api/src/state.rs`): the
-//! signed-in user, the passkeys, the sessions, the accounts, the Cloud and its
+//! channel, beside the core's (`crates/core-api/src/state.rs`): the user's
+//! list of conversations with its projects and workspaces, the signed-in
+//! user, the passkeys, the sessions, the accounts, the Cloud and its
 //! isolation, the server's updates, and the installers' runner release.
 //!
 //! An account still to choose its password sees its account alone, until it
@@ -15,7 +16,7 @@ use jush_backend_database::accounts::TokenHash;
 use jush_backend_runners::install::install_commands;
 use jush_core::Core;
 use jush_core_api::caller::CallerPage;
-use jush_core_api::state::{StateError, core_state, millis, timed};
+use jush_core_api::state::{StateError, is_core_part, millis, shared_state, timed};
 use jush_core_store::StorageError;
 use jush_core_sync::{Part, etag_of};
 use jush_web_api_protocol::auth::{Role, UserDto};
@@ -25,6 +26,8 @@ use jush_web_api_protocol::state::{ProductState, SyncEvent};
 use jush_web_api_protocol::users::Users;
 use futures_util::future::LocalBoxFuture;
 
+use crate::list::starting::starting_choices_by_place;
+use crate::list::{ConversationList, listed_conversation, listed_conversations};
 use crate::page_notifications::OpenPage;
 use crate::server_starter::{ServerCore, ServerSide};
 
@@ -32,9 +35,16 @@ use crate::server_starter::{ServerCore, ServerSide};
 /// with the server's parts.
 pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, StateError> {
     let services = core.server_services();
-    let core_part = core_state(core).await?;
+    // It names its version before the list is read.
+    let shared = shared_state(core).await?;
     let started = Instant::now();
-    let (mut cloud_ms, mut release_ms) = (0, 0);
+    let (mut list_ms, mut conversations_ms, mut cloud_ms, mut release_ms) = (0, 0, 0, 0);
+    let list = ConversationList::of(core).store();
+    let (workspaces, projects) = timed(&mut list_ms, async {
+        Ok::<_, StorageError>((list.workspaces().await?, list.projects().await?))
+    })
+    .await?;
+    let conversations = timed(&mut conversations_ms, listed_conversations(core, None)).await?;
     let cloud = timed(&mut cloud_ms, core.cloud_core().cloud_status()).await?;
     let runner_release = match timed(&mut release_ms, services.runner_releases.current()).await {
         Ok(release) => release.map(|release| release.release),
@@ -49,6 +59,9 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
     tracing::info!(
         event = "state.server_parts_read",
         ms = millis(started),
+        list_ms,
+        conversations_ms,
+        conversations = conversations.len(),
         cloud_ms,
         runner_release_ms = release_ms,
         "the server's parts of the product state were read"
@@ -60,7 +73,11 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
         .url();
     let server_upgrade = if user.role == Role::User { None } else { services.upgrades.snapshot() };
     Ok(ProductState {
-        core: core_part,
+        starting_choices: starting_choices_by_place(&shared.preferences, &projects),
+        shared,
+        workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect(),
+        projects: projects.into_iter().map(|project| project.dto()).collect(),
+        conversations,
         user,
         public_url: public_url.as_str().to_owned(),
         install_commands: install_commands(public_url),
@@ -105,6 +122,12 @@ impl CallerPage for SessionPage {
         self.user.chooses_password.then_some(Part::User)
     }
 
+    /// The core knows a conversation without its row in the list, which the
+    /// page shows it by.
+    fn reads(&self, part: &Part) -> bool {
+        matches!(part, Part::Conversation(_)) || !is_core_part(part)
+    }
+
     fn read<'a>(&'a self, core: &'a Core, part: &'a Part) -> LocalBoxFuture<'a, Result<Option<SyncEvent>, StateError>> {
         Box::pin(read_server_part(core, part, &self.user, &self.token))
     }
@@ -140,7 +163,26 @@ async fn read_server_part(
 ) -> Result<Option<SyncEvent>, StateError> {
     let services = core.server_services();
     let control = &services.control;
+    let list = ConversationList::of(core).store();
     let event = match part {
+        Part::Conversation(id) => match listed_conversation(core, id).await? {
+            Some(conversation) => SyncEvent::ListedConversation {
+                conversation: Box::new(conversation),
+            },
+            None => SyncEvent::ConversationDeleted { id: id.clone() },
+        },
+        Part::ConversationOrder => SyncEvent::ConversationOrder {
+            ids: list.conversation_order().await?,
+        },
+        Part::Workspaces => SyncEvent::Workspaces {
+            workspaces: list.workspaces().await?.into_iter().map(|workspace| workspace.dto()).collect(),
+        },
+        Part::Projects => SyncEvent::Projects {
+            projects: list.projects().await?.into_iter().map(|project| project.dto()).collect(),
+        },
+        Part::StartingChoices => SyncEvent::StartingChoices {
+            starting_choices: starting_choices_by_place(&core.store().preferences().await?, &list.projects().await?),
+        },
         Part::User => {
             let Some(account) = control.account(core.user().clone()).await? else {
                 return Ok(None);

@@ -7,8 +7,8 @@ use jush_plugin_host::store::{
     MirrorOutcome, OAuthClient, WorkOutcome, PluginReport, PluginStore, PluginValue, SealedSecret, SecretRow, StoreError, Stored,
     ValueWrite, Written,
 };
-use jush_plugin_interface::{DeviceDirectory, WorkspaceName};
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
+use jush_plugin_interface::DeviceDirectory;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::work::{CreateWorkTab, WorkChange, Work};
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -172,28 +172,6 @@ impl PluginStore for CoreStore {
             CoreStore::close_tab_kinds(self, kinds)
                 .await
                 .map_err(StoreError::new)
-        }
-        .boxed_local()
-    }
-
-    fn workspaces(&self) -> Stored<'_, Vec<WorkspaceName>> {
-        async move {
-            let records = CoreStore::workspaces(self).await.map_err(StoreError::new)?;
-            Ok(records
-                .into_iter()
-                .map(|record| WorkspaceName {
-                    name: record.shown_name().to_owned(),
-                    id: record.id,
-                })
-                .collect())
-        }
-        .boxed_local()
-    }
-
-    fn conversation_workspace(&self, conversation: ConversationId) -> Stored<'_, Option<WorkspaceId>> {
-        async move {
-            let record = self.conversation(conversation).await.map_err(StoreError::new)?;
-            Ok(record.map(|record| record.workspace))
         }
         .boxed_local()
     }

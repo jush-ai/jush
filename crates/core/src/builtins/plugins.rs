@@ -4,8 +4,6 @@
 //! own after it (`jush_backend::server_plugins`). A plugin leaves a release
 //! by leaving this list.
 
-use std::path::Path;
-
 use jush_plugin_audio::Audio;
 use jush_plugin_browser::Browser;
 use jush_plugin_changes::Changes;
@@ -19,13 +17,14 @@ use jush_plugin_skills::Skills;
 use jush_plugin_web::Web;
 use jush_plugin_widget::Widgets;
 
-/// The built-in plugins, whose data is under `data_dir`.
-pub fn plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
+/// The built-in plugins, with `skills`, which knows the user's workspaces
+/// where there are any.
+pub fn plugins(skills: Skills) -> Vec<Box<dyn PluginFactory>> {
     vec![
         Box::new(File::new()),
         Box::new(Browser::new()),
         Box::new(Mobile::new()),
-        Box::new(Skills::new(data_dir.join("tmp/skill-fetches"))),
+        Box::new(skills),
         Box::new(Web::new()),
         Box::new(Image::new()),
         Box::new(Video::new()),

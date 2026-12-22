@@ -5,7 +5,7 @@
 //! - Reads of a conversation's primary device, or of a command job's device, in the
 //!   form that never wakes it.
 //! - The plugins' directories, which each device of the user receives in the
-//!   background, once per runner connection, set and workspaces using it.
+//!   background, once per runner connection, set and scopes using it.
 //!
 //! A plugin never writes a device: it names the directories its user needs and
 //! device access installs them, apart from any command: a command never waits
@@ -41,7 +41,7 @@ use jush_runner_protocol::wire::FileHash;
 use jush_plugin_interface::{DeviceDirectory, PluginId};
 use jush_device_interface::{EntryKind, DeviceEntry, DeviceFile, DeviceRead};
 use jush_shared_types::{B64Bytes, ReadAt};
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use tokio_util::sync::CancellationToken;
 
 use crate::DeviceCore;
@@ -314,13 +314,13 @@ async fn install_until_done(core: Rc<dyn DeviceCore>, device: DeviceId, wake: Rc
 }
 
 /// Brings `device` to the user's directory sets once per runner connection,
-/// set and workspaces using it:
+/// set and scopes using it:
 ///
 /// 1. It lists every plugin's directory on the device with one request.
 /// 2. It removes what the sets no longer name with one more request.
 /// 3. It writes each directory missing that a command on the device may
-///    read, every conversation's and those of the workspaces whose
-///    conversations run on the device, [`WRITES_AT_ONCE`] at a time.
+///    read, every conversation's and those of the device's scopes
+///    (`DeviceCore::device_scopes`), [`WRITES_AT_ONCE`] at a time.
 ///
 /// A device that is offline, or the Subscriptions machine, which runs no
 /// command, passes at once. A directory that fails leaves the others to go
@@ -338,12 +338,8 @@ async fn pass(core: &dyn DeviceCore, device: &DeviceId) -> Result<(), String> {
         return Ok(());
     }
     let sets = core.directory_sets().await?;
-    let workspaces = core
-        .store()
-        .device_workspaces(device.clone())
-        .await
-        .map_err(|error| error.to_string())?;
-    let revision = revision_of(&sets, &workspaces);
+    let scopes = core.device_scopes(device).await.map_err(|error| error.to_string())?;
+    let revision = revision_of(&sets, &scopes);
     let installs = core.plugin_installs();
     if installs.synced(device, &link, &revision) {
         return Ok(());
@@ -357,7 +353,7 @@ async fn pass(core: &dyn DeviceCore, device: &DeviceId) -> Result<(), String> {
         .ok_or("the device reported no home directory for the plugins' files")?;
     let started = std::time::Instant::now();
     // A failed pass is logged by its caller, with what failed and was written.
-    let written = sync_directories(&remote, &home, &sets, &workspaces, &core.blobs()).await?;
+    let written = sync_directories(&remote, &home, &sets, &scopes, &core.blobs()).await?;
     tracing::info!(
         event = "plugin_directories.installed",
         device_id = %device,
@@ -374,13 +370,13 @@ async fn pass(core: &dyn DeviceCore, device: &DeviceId) -> Result<(), String> {
 /// Brings the plugins' directories on `device` to `sets`: every plugin's
 /// directory listed with one request, what no set names removed with one,
 /// and each directory missing that every conversation or one of
-/// `workspaces` reads written with one, [`WRITES_AT_ONCE`] at a time.
+/// `scopes` reads written with one, [`WRITES_AT_ONCE`] at a time.
 /// Answers how many it wrote, or why one or more failed.
 async fn sync_directories(
     device: &RemoteDevice,
     home: &str,
     sets: &DirectorySets,
-    workspaces: &[WorkspaceId],
+    scopes: &[String],
     blobs: &UserBlobs,
 ) -> Result<usize, String> {
     let paths = device.identity().paths;
@@ -420,7 +416,7 @@ async fn sync_directories(
         missing.extend(
             wanted
                 .into_iter()
-                .filter(|(_, directory)| directory.workspace.as_ref().is_none_or(|workspace| workspaces.contains(workspace)))
+                .filter(|(_, directory)| directory.scope.as_ref().is_none_or(|scope| scopes.contains(scope)))
                 .filter(|(name, _)| !present.contains(name))
                 .map(|(name, directory)| (paths.join(&base(plugin), &name), directory)),
         );
@@ -612,14 +608,14 @@ fn not_running(error: &DeviceError) -> bool {
     )
 }
 
-/// The revision of the user's sets for a device that `workspaces` use, which
-/// a device is brought to once per connection: each plugin with the names its
-/// device directory holds and the workspace each is for, since a directory
-/// that moves to another workspace keeps its name.
-fn revision_of(sets: &DirectorySets, workspaces: &[WorkspaceId]) -> String {
+/// The revision of the user's sets for a device of `scopes`, which a device is
+/// brought to once per connection: each plugin with the names its device
+/// directory holds and the scope each is for, since a directory that moves to
+/// another scope keeps its name.
+fn revision_of(sets: &DirectorySets, scopes: &[String]) -> String {
     let mut revision = String::new();
-    for workspace in workspaces {
-        revision.push_str(workspace.as_str());
+    for scope in scopes {
+        revision.push_str(scope);
         revision.push(' ');
     }
     revision.push('\n');
@@ -628,9 +624,9 @@ fn revision_of(sets: &DirectorySets, workspaces: &[WorkspaceId]) -> String {
         for directory in set {
             revision.push(' ');
             revision.push_str(&directory.device_name());
-            if let Some(workspace) = &directory.workspace {
+            if let Some(scope) = &directory.scope {
                 revision.push('@');
-                revision.push_str(workspace.as_str());
+                revision.push_str(scope);
             }
         }
         revision.push('\n');

@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 use jush_plugin_interface::{DirectoryFile, DeviceDirectory};
 use jush_plugin_host::store::{PluginValue, ValueWrite, Written};
 use jush_shared_types::BlobRef;
-use jush_web_api_protocol::ids::WorkspaceId;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::StorageError;
@@ -243,19 +242,16 @@ impl CoreStore {
     ) -> Result<BTreeMap<String, Vec<DeviceDirectory>>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare_cached(
-                "SELECT plugin, name, files, workspace_id FROM plugin_directories ORDER BY plugin, name",
+                "SELECT plugin, name, files, scope FROM plugin_directories ORDER BY plugin, name",
             )?;
             let mut rows = statement.query([])?;
             let mut sets: BTreeMap<String, Vec<DeviceDirectory>> = BTreeMap::new();
             while let Some(row) = rows.next()? {
                 let files: String = row.get(2)?;
-                let workspace: Option<String> = row.get(3)?;
                 let directory = DeviceDirectory {
                     name: row.get(1)?,
                     files: decode(DIRECTORIES, "files", serde_json::from_str(&files))?,
-                    workspace: workspace
-                        .map(|workspace| decode(DIRECTORIES, "workspace_id", WorkspaceId::try_from(workspace)))
-                        .transpose()?,
+                    scope: row.get(3)?,
                 };
                 sets.entry(row.get(0)?).or_default().push(directory);
             }
@@ -264,9 +260,7 @@ impl CoreStore {
         .await
     }
 
-    /// Replaces `plugin`'s device directories for `user` whole, in one
-    /// transaction. A directory of a workspace that no longer exists is
-    /// dropped, as the workspace's deletion drops those it had.
+    /// Replaces `plugin`'s device directories whole, in one transaction.
     pub async fn set_plugin_directories(
         &self,
         plugin: String,
@@ -282,16 +276,8 @@ impl CoreStore {
                 let files = serde_json::to_string(&directory.files)
                     .expect("a directory's files encode as JSON");
                 transaction.execute(
-                    "INSERT INTO plugin_directories (plugin, name, digest, files, workspace_id)
-                     SELECT ?1, ?2, ?3, ?4, ?5
-                     WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM workspaces WHERE id = ?5)",
-                    params![
-                        plugin,
-                        directory.name,
-                        directory.digest(),
-                        files,
-                        directory.workspace.as_ref().map(WorkspaceId::as_str)
-                    ],
+                    "INSERT INTO plugin_directories (plugin, name, digest, files, scope) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![plugin, directory.name, directory.digest(), files, directory.scope],
                 )?;
             }
             transaction.commit()?;

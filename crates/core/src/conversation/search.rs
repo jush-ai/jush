@@ -1,8 +1,8 @@
-//! Finding a conversation (`crates/core-store/src/search.rs`).
+//! Finding texts of the conversations (`crates/core-store/src/search.rs`).
 //!
 //! The module holds the user's indexer, which keeps the user's search index in
-//! step with the conversations, and the search the edge answers from that index
-//! alone.
+//! step with the conversations, and the searches answered from that index
+//! alone, of one conversation and of every conversation's history.
 //!
 //! # Saves
 //!
@@ -17,13 +17,10 @@
 //!
 //! # Marks
 //!
-//! Everything else that changes a conversation's summary, among them a title
-//! change and a deletion, marks the conversation on the indexer's watch. A
+//! Everything else that changes a conversation's summary, among them its
+//! creation and its deletion, marks the conversation on the indexer's watch. A
 //! marked conversation is looked at once, and a mark within the interval after
 //! that waits for its end.
-//!
-//! A mark reads the conversation's record and what the index holds of it, and
-//! replaces the title's row when the title differs.
 //!
 //! # Whole reads
 //!
@@ -44,18 +41,14 @@ use std::rc::Rc;
 
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::ConversationRecord;
-use jush_core_store::search::{AllPlace, AllQuery, Found, HistoryQuery, IndexedConversation, SearchKind, TranscriptChange, match_line, title_ranges};
+use jush_core_store::search::{AllPlace, AllQuery, HistoryQuery, SearchKind, TranscriptChange, match_line};
 use jush_core_store::tree;
 use jush_core_device_access::root_of;
-use jush_web_api_protocol::ids::WorkspaceId;
 use jush_core_sync::{Part, Registration};
 use jush_shared_gates::KeyedSerialGate;
 use jush_shared_types::{NodeId, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
-use jush_web_api_protocol::search::{
-    HistoryHit, HistoryHits, MessageAuthor, MessageResult, MessageResults, RESULTS_MAX, SearchMatch,
-    SearchResult, SearchText,
-};
+use jush_web_api_protocol::search::{HistoryHit, HistoryHits, MessageAuthor, MessageResult, MessageResults, RESULTS_MAX, SearchText};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::services::CoreServices;
@@ -209,7 +202,6 @@ impl Core {
     /// - The conversation is read whole when the index does not hold it, or, with
     ///   `versions`, holds any agent's transcript at another saved version than it
     ///   has.
-    /// - Otherwise its title's row is replaced when the title differs.
     async fn catch_up(
         &self,
         id: &ConversationId,
@@ -219,25 +211,17 @@ impl Core {
         let Some(record) = record else {
             return self.store().search().remove_conversation(id).await;
         };
-        // The placeholder holds no words, which no query finds.
-        let title = record.title.unwrap_or_default();
-        let indexed = self.store().search().indexed(&record.id).await?;
-        let whole = match &indexed {
-            None => true,
-            Some(_) if !versions => false,
-            Some(indexed) => {
-                let versions = self.store().databases()
-                    .read(&record.id, tree::search_versions)
-                    .await?
-                    .unwrap_or_default();
-                indexed.versions != versions
+        if let Some(indexed) = self.store().search().indexed(&record.id).await? {
+            if !versions {
+                return Ok(());
             }
-        };
-        if !whole {
-            if indexed.is_some_and(|indexed| indexed.title != title) {
-                self.store().search().retitle(&record.id, title).await?;
+            let versions = self.store().databases()
+                .read(&record.id, tree::search_versions)
+                .await?
+                .unwrap_or_default();
+            if indexed == versions {
+                return Ok(());
             }
-            return Ok(());
         }
         // The saves waiting so far committed before the read below, which
         // holds them; one that commits later is applied after it.
@@ -248,8 +232,7 @@ impl Core {
             .read(&record.id, tree::search_texts)
             .await?
             .unwrap_or_default();
-        let conversation = IndexedConversation { title, agents };
-        self.store().search().index(&record.id, conversation).await
+        self.store().search().index(&record.id, agents).await
     }
 
     /// Brings every conversation of the user's in step, in the background, at
@@ -284,8 +267,7 @@ impl Core {
     }
 
     async fn index_everything(&self) -> Result<(), StorageError> {
-        let mut records = self.store().conversations(None).await?;
-        records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let records = self.store().conversations().await?;
         // The index holds each conversation under its record's spelling.
         let present: HashSet<ConversationId> =
             records.iter().map(|record| record.id.clone()).collect();
@@ -342,109 +324,9 @@ impl Core {
     }
 }
 
-/// Which conversations a listing or search covers, and how they order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListScope {
-    /// Active and archived conversations, newest change first.
-    All,
-    /// Archived conversations alone, last archived first.
-    Archived,
-}
-
-impl ListScope {
-    pub async fn load(self, store: &CoreStore) -> Result<Vec<ConversationRecord>, StorageError> {
-        let archived = match self {
-            Self::All => None,
-            Self::Archived => Some(true),
-        };
-        store.conversations(archived).await
-    }
-
-    pub fn sort(self, records: &mut [ConversationRecord]) {
-        match self {
-            Self::All => records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id))),
-            Self::Archived => records.sort_by(|a, b| b.archived_at.cmp(&a.archived_at).then_with(|| a.id.cmp(&b.id))),
-        }
-    }
-}
-
-/// Runs `query` over the user's conversations in `scope` (and `workspace`, if
-/// given) from the search index alone, keeping at most `RESULTS_MAX` matches:
-/// title matches first, then the rest, each ordered by `scope`.
-async fn find_records(
-    store: &CoreStore,
-    query: &SearchText,
-    workspace: Option<&WorkspaceId>,
-    scope: ListScope,
-) -> Result<Vec<(ConversationRecord, Found)>, StorageError> {
-    let words = query.words();
-    // The index holds each conversation under its record's spelling.
-    let mut records = scope.load(store).await?;
-    records.retain(|record| workspace.is_none_or(|workspace| record.workspace == *workspace));
-    scope.sort(&mut records);
-    let ranked = records.iter().map(|record| record.id.clone()).collect();
-    let mut by_id: HashMap<ConversationId, ConversationRecord> =
-        records.into_iter().map(|record| (record.id.clone(), record)).collect();
-    let found = store.search().find(words, ranked, RESULTS_MAX).await?;
-    Ok(found
-        .into_iter()
-        .filter_map(|found| by_id.remove(&found.conversation).map(|record| (record, found)))
-        .collect())
-}
-
-/// Answers `query` for `user` from the user's index alone: no conversation's
-/// database is opened and no device woken.
-///
-/// The conversations' records give their current titles, archive state and
-/// activity, and their order: title matches first, then the rest, each kind most
-/// recently active first. A conversation whose record is gone is left out.
-pub async fn search(
-    store: &CoreStore,
-    query: &SearchText,
-    workspace: Option<&WorkspaceId>,
-) -> Result<Vec<SearchResult>, StorageError> {
-    let words = query.words();
-    let found = find_records(store, query, workspace, ListScope::All).await?;
-    Ok(found
-        .into_iter()
-        .map(|(record, found)| {
-            let r#match = found.message.map(|message| SearchMatch {
-                block_id: message.block,
-                text: message.line,
-                ranges: message.ranges,
-            });
-            let title_ranges = if found.title {
-                title_ranges(record.title.as_deref().unwrap_or_default(), &words)
-            } else {
-                Vec::new()
-            };
-            let archived = record.archived();
-            SearchResult {
-                conversation_id: record.id,
-                title_ranges,
-                title: record.title,
-                archived,
-                last_active_at: record.updated_at,
-                r#match,
-            }
-        })
-        .collect())
-}
-
-/// The records of the user's conversations in `scope` that match `query`, at most
-/// `RESULTS_MAX`, from the search index alone.
-pub async fn search_records(
-    store: &CoreStore,
-    query: &SearchText,
-    scope: ListScope,
-) -> Result<Vec<ConversationRecord>, StorageError> {
-    let found = find_records(store, query, None, scope).await?;
-    Ok(found.into_iter().map(|(record, _)| record).collect())
-}
-
 /// A page of the texts of every conversation's agents that `query` finds,
-/// its subagents' and its archived conversations' included, newest first,
-/// each cut to its line around the first match as [`search`] cuts it.
+/// its subagents' included, newest first, each cut to its line around the
+/// first match.
 ///
 /// It reads the index, the records of the page's conversations, and the
 /// databases of those whose subagents it names, once each, for their nodes:
@@ -536,7 +418,7 @@ pub fn place_of(cursor: &str) -> Option<AllPlace> {
 
 /// The messages of `conversation`'s main agent, the user's and the agent's
 /// answers, that hold every word of `query`, newest first, each cut to its
-/// line around the first match as [`search`] cuts it.
+/// line around the first match.
 pub async fn search_in(
     store: &CoreStore,
     conversation: &ConversationId,

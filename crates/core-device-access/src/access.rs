@@ -7,10 +7,10 @@
 //!
 //! An operation passes through these checks:
 //!
-//! - It takes the conversation's file gate, so it excludes an archive or a
+//! - It takes the conversation's file gate, so it excludes a release or a
 //!   target switch.
-//! - The target is resolved, and an archived conversation or a device that is
-//!   not bound is refused.
+//! - The target is resolved, and a device that is not bound is refused. A
+//!   released conversation holds its devices again.
 //! - In the grace after the backend starts, a device its last shutdown
 //!   disconnected is waited for. A restart is not a device going away: its
 //!   runners connect again by themselves within seconds.
@@ -28,9 +28,8 @@
 //! ```text
 //! 1. Take the conversation's file gate.        Waits while a transition
 //!                                              holds it.
-//! 2. Resolve the target; check the archive,    Refused: an archived
-//!    the binding and the owner.                conversation, a device that
-//!                                              is not bound.
+//! 2. Resolve the target; check the binding     Refused: a device that is
+//!    and the owner.                            not bound.
 //! 3. A Cloud whose admission this attempt does not hold yet: release
 //!    the file gate, take the Cloud's admission (wakes a stopped Cloud,
 //!    joins a boot, waits for a running reset), and go back to 1.
@@ -50,7 +49,7 @@
 //! primary device through this entry, its uploads written through that admission.
 //!
 //! Going back to step 1 repeats every check, since while the attempt waited the
-//! conversation may have been archived, switched or had its device detached.
+//! conversation may have been released, switched or had its device detached.
 //! Only an attempt that has not dispatched its operation waits and starts over.
 //! A dispatched operation runs once and is never retried: if a reset or the
 //! loss of its device cuts it off, it fails with that cause.
@@ -69,11 +68,10 @@ use std::rc::Rc;
 use jush_core_blobs::ObjectError;
 use crate::cloud::{CloudAdmission, CloudError, cloud_of};
 use jush_core_store::StorageError;
-use jush_core_store::conversation_index::{ConversationRecord, ExecutionTarget};
+use jush_core_store::conversation_index::{ConversationRecord, ExecutionTarget, RecordChange};
 use jush_core_store::devices::DeviceRecord;
 use jush_agent_tools::duration;
-use jush_core_store::Selection;
-use jush_core_store::projects::{DirectoryNamed, TypedDirectory};
+use jush_core_store::{Selection, TypedDirectory};
 use jush_runner_client::{Admission, Link, RemoteDevice, WeakLink, Withdrawal};
 use jush_core_devices::file_gate::{FileGate, FileLease};
 use jush_device_interface::{Device as _, DeviceError, DeviceErrorKind, DeviceFs};
@@ -83,7 +81,7 @@ use jush_shared_types::NodeId;
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::error::ErrorCode;
 use futures_util::future::LocalBoxFuture;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::join_all;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -97,12 +95,6 @@ use crate::transfer::{OpenTransfer, TransferSet, TransfersClosed};
 #[derive(Default)]
 pub struct Conversations {
     slots: RefCell<HashMap<ConversationId, Rc<ConversationSlot>>>,
-    /// Orders the sends of each list of messages saved for later, by the
-    /// list's key: a conversation's own, or a project's, which all its
-    /// conversations show. One is read, handed to the session and taken off
-    /// the list before the next is read, so two pages, of one conversation or
-    /// of two that share the list, never send it twice.
-    saved_lists: RefCell<HashMap<String, Rc<SerialGate>>>,
 }
 
 /// One conversation's part of its user's core.
@@ -380,12 +372,6 @@ impl ConversationSlot {
 }
 
 impl Conversations {
-    /// The gate of the list of saved messages `key` names
-    /// (`CoreStore::saved_sharers`).
-    pub fn saved_list(&self, key: &str) -> Rc<SerialGate> {
-        self.saved_lists.borrow_mut().entry(key.to_owned()).or_default().clone()
-    }
-
     pub fn slot(&self, id: &ConversationId) -> Rc<ConversationSlot> {
         self.slots
             .borrow_mut()
@@ -446,7 +432,6 @@ impl DeviceAccessError {
     pub fn code(&self) -> (ErrorCode, u16) {
         match self {
             Self::Missing => (ErrorCode::ConversationNotFound, 404),
-            Self::Refused(Refusal::Archived) => (ErrorCode::ConversationArchived, 409),
             Self::Refused(Refusal::NotAttached) => (ErrorCode::DeviceNotAttached, 404),
             Self::Refused(Refusal::Busy) => (ErrorCode::ConversationBusy, 409),
             Self::Refused(Refusal::Stopped) => (ErrorCode::DeviceStopped, 409),
@@ -483,8 +468,6 @@ pub fn device_error_code(error: &DeviceError) -> (ErrorCode, u16) {
 /// What the conversation's state refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-    #[error("Conversation is archived")]
-    Archived,
     /// The device is neither the primary device nor attached.
     #[error("No such device in this conversation")]
     NotAttached,
@@ -825,7 +808,7 @@ impl dyn DeviceCore + '_ {
 
     /// Admits an operation on the conversation's device (§ device operations):
     /// each attempt takes the file gate and checks the conversation again,
-    /// since while it waited the conversation may have been archived or
+    /// since while it waited the conversation may have been released or
     /// switched, or its device detached.
     pub async fn admit_device(
         &self,
@@ -1039,7 +1022,9 @@ impl dyn DeviceCore + '_ {
     /// The device an operation reaches and where its work starts, found
     /// without waiting for any device. `allocate` makes the user's Cloud
     /// device on its first use; without it, a Cloud never made counts as
-    /// stopped. `agent` and `unreached` are as [`Waits`] says.
+    /// stopped. `agent` and `unreached` are as [`Waits`] says. A released
+    /// conversation holds its devices again from here on, which its caller's
+    /// file lease keeps from being released before the operation ends.
     async fn select_device(
         &self,
         id: &ConversationId,
@@ -1050,8 +1035,8 @@ impl dyn DeviceCore + '_ {
     ) -> Result<Selected, DeviceAccessError> {
         let store = self.store();
         let record = self.owned_conversation(id).await?;
-        if record.archived() {
-            return Err(Refusal::Archived.into());
+        if record.released {
+            store.change_conversation(record.id.clone(), RecordChange::Released(false)).await?;
         }
         let target = self.resolve_target(&record).await?;
         let named = match device {
@@ -1086,11 +1071,7 @@ impl dyn DeviceCore + '_ {
                     .await?
                     .ok_or(Refusal::Stopped)?,
             ),
-            (
-                None,
-                ExecutionTarget::Device { device_id, .. }
-                | ExecutionTarget::Project { device_id, .. },
-            ) => store.device(device_id.clone()).await?,
+            (None, ExecutionTarget::Device { device_id, .. }) => store.device(device_id.clone()).await?,
         };
         let device = found
             .filter(DeviceRecord::is_device)
@@ -1104,19 +1085,12 @@ impl dyn DeviceCore + '_ {
             _ => {
                 let typed = match (&target, &record.target) {
                     (ExecutionTarget::Cloud { path, .. }, _) => Some(TypedDirectory::Cloud(path.clone())),
-                    // The work starts in the worktree, whose spelling is the
-                    // worktree's, never its project's.
-                    (
-                        ExecutionTarget::Project { project_id, path, .. },
-                        Selection::Project { worktree: Some(_), .. },
-                    ) => Some(TypedDirectory::Worktree {
-                        project: project_id.clone(),
+                    // A device's home is as its runner reported it.
+                    (ExecutionTarget::Device { .. }, Selection::Home { .. }) => None,
+                    (ExecutionTarget::Device { device_id, path }, _) => Some(TypedDirectory::Device {
+                        device: device_id.clone(),
                         path: path.clone(),
                     }),
-                    (ExecutionTarget::Project { project_id, .. }, _) => {
-                        Some(TypedDirectory::Project(project_id.clone()))
-                    }
-                    (ExecutionTarget::Device { .. }, _) => None,
                 };
                 (target.path().to_owned(), typed, true)
             }
@@ -1187,15 +1161,9 @@ impl dyn DeviceCore + '_ {
     /// The first time a conversation's work reaches its directory over a
     /// connection: its device creates the directory with its parents and names
     /// it as its file system keeps it, once per connection, and the name
-    /// replaces what the user typed (`CoreStore::name_directory`).
-    /// Answers the name when it replaced the typed one.
-    ///
-    /// A worktree's project has its own directory named too, so a project
-    /// follows its folder whichever of its conversations works first. A
-    /// project whose directory is the worktree's, which no project's may be,
-    /// takes instead the directory of the repository the device reported as
-    /// listing the worktree. A directory the device does not find is left as
-    /// stored, and a failure to name it is logged, never the work's.
+    /// replaces what the user typed (`CoreStore::name_directory`), for whoever
+    /// runs the core first. Answers the name when it replaced the typed one. A
+    /// directory the device names as its home stays as typed.
     ///
     /// A directory the device cannot make fails this use with the reason its
     /// runner words. A device whose runner is away is not asked: the operation
@@ -1217,72 +1185,23 @@ impl dyn DeviceCore + '_ {
         }
         let canonical = remote.directory(&selected.root, true).await?;
         slot.remember_directory(device, [&selected.root, &canonical], &link);
-        let mut named = DirectoryNamed::default();
-        // The worktree first: a project named into another takes its
-        // conversations, which the worktree's naming finds by their project.
-        if canonical != selected.root {
-            named.merge(
-                self.store()
-                    .name_directory(conversation.clone(), typed.clone(), canonical.clone())
-                    .await?,
-            );
-        }
-        if let TypedDirectory::Worktree { project, .. } = typed {
-            match self.name_worktree_project(conversation, project, selected, &canonical, remote).await {
-                Ok(project) => named.merge(project),
-                Err(error) => tracing::warn!(
-                    event = "project_directory.unnamed",
-                    %error,
-                    "a worktree's project directory could not be named"
-                ),
-            }
-        }
-        if named.conversations.is_empty() {
+        if canonical == selected.root {
             return Ok(None);
         }
-        let renamed = named.conversations.contains(conversation) && canonical != selected.root;
-        self.directory_named(conversation, named);
-        Ok(renamed.then_some(canonical))
-    }
-
-    /// Names the directory of the project of the worktree at `worktree`, as
-    /// [`first_use`](Self::first_use) says.
-    async fn name_worktree_project(
-        &self,
-        conversation: &ConversationId,
-        project: &ProjectId,
-        selected: &Selected,
-        worktree: &str,
-        remote: &RemoteDevice,
-    ) -> Result<DirectoryNamed, DeviceAccessError> {
-        let Some(stored) = self.store().project(project.clone()).await? else {
-            return Ok(DirectoryNamed::default());
-        };
-        let candidates = if stored.path == worktree {
-            self.store()
-                .repositories_of_worktree(
-                    selected.device.id.clone(),
-                    vec![worktree.to_owned(), selected.root.clone()],
-                )
-                .await?
-        } else {
-            vec![stored.path.clone()]
-        };
-        for candidate in &candidates {
-            let directory = match remote.directory(candidate, false).await {
-                Ok(directory) => directory,
-                Err(error) if is_missing(&error) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if directory == stored.path || directory == worktree {
-                return Ok(DirectoryNamed::default());
-            }
-            return Ok(self
-                .store()
-                .name_directory(conversation.clone(), TypedDirectory::Project(project.clone()), directory)
-                .await?);
+        if let TypedDirectory::Device { device, path } = typed
+            && self.store().is_home(device.clone(), canonical.clone()).await? != Some(true)
+        {
+            self.directory_renamed(device, path, &canonical).await?;
         }
-        Ok(DirectoryNamed::default())
+        let named = self
+            .store()
+            .name_directory(conversation.clone(), typed.clone(), canonical.clone())
+            .await?;
+        let renamed = named.contains(conversation);
+        if !named.is_empty() {
+            self.directory_named(named);
+        }
+        Ok(renamed.then_some(canonical))
     }
 
     /// Whether the conversation `id` works on `device` now: its primary
@@ -1378,18 +1297,18 @@ impl dyn DeviceCore + '_ {
 
     /// Lifecycle access (§ Lifecycle access): tells each of `devices` whose
     /// runner is connected to release what its residents hold for
-    /// `conversation`, by the name the runner knows it by. `ended` says the
-    /// conversation is archived or deleted, which the runner takes as the
-    /// time to remove its recordings.
+    /// `conversation`, by the name the runner knows it by. `over` says the
+    /// conversation is released or deleted, which the runner takes as the
+    /// time to remove its scratch files.
     ///
     /// It waits for no device, takes no file gate and stores nothing: a runner
     /// that is away, or whose answer is lost, holds what the backend's records
     /// say it should after its next `hello`
     /// (`crates/core/src/adoption.rs`).
-    pub fn tell_release(&self, conversation: &ConversationId, devices: &[DeviceId], ended: bool) {
+    pub fn tell_release(&self, conversation: &ConversationId, devices: &[DeviceId], over: bool) {
         for device in devices {
             match self.devices().link(device) {
-                Some(link) => link.tell_conversation_release(conversation.as_str(), ended),
+                Some(link) => link.tell_conversation_release(conversation.as_str(), over),
                 None => tracing::info!(event = "release.away", device_id = %device, %conversation, "a device is away; its next hello names what it holds"),
             }
         }
@@ -1427,9 +1346,4 @@ impl dyn DeviceCore + '_ {
         devices.extend(store.managed_device().await?.map(|device| device.id));
         Ok(devices)
     }
-}
-
-/// Whether `error` says the path is not a directory there.
-fn is_missing(error: &DeviceError) -> bool {
-    matches!(&error.kind, DeviceErrorKind::Failed { code } if matches!(code.as_deref(), Some("ENOENT" | "ENOTDIR")))
 }

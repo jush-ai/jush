@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use jush_plugin_interface::{DeviceDirectory, WorkspaceName};
+use jush_plugin_interface::DeviceDirectory;
 use jush_shared_types::{BlobRef, Timestamp};
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::work::{CreateWorkTab, WorkChange, WorkEffect, Work};
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
@@ -221,14 +221,6 @@ pub trait PluginStore {
     /// The device the conversation works on, from the records: none for a
     /// conversation whose device does not exist yet. It asks no device.
     fn primary_device(&self, conversation: ConversationId) -> Stored<'_, Option<DeviceId>>;
-
-    /// The user's workspaces in the user's order, each with its name as
-    /// Jush's commands say it.
-    fn workspaces(&self) -> Stored<'_, Vec<WorkspaceName>>;
-
-    /// The workspace the conversation is in; none when no conversation has
-    /// the id.
-    fn conversation_workspace(&self, conversation: ConversationId) -> Stored<'_, Option<WorkspaceId>>;
 }
 
 /// The changes the host tells one user's pages of.

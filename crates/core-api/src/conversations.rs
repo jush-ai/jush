@@ -2,10 +2,9 @@
 //!
 //! The routes:
 //!
-//! - creating a conversation under the id the web app chose;
+//! - creating a conversation under the id its program chose;
 //! - listing the caller's conversations;
-//! - changing their fields one patch at a time or in a batch;
-//! - forking one, acknowledging its output and deleting it;
+//! - changing one's settings, releasing, forking and deleting it;
 //! - its lane of the page connection, which the caller's core serves once
 //!   it opened.
 //!
@@ -23,14 +22,11 @@ use jush_shared_types::Block;
 use tokio::sync::mpsc;
 use jush_core_store::conversation_index::{ConversationRecord, Creation};
 use jush_core_store::{conversation_attachments::{self, AttachmentNumber}};
-use jush_core_store::tree;
-use jush_core_sync::Part;
 use jush_runner_client::OpenedRead;
 use jush_device_interface::ByteRange;
 use jush_web_api_protocol::conversations::{
-    BatchAnswer, BatchResult, ConversationBatch, ConversationDetail, ConversationPatch, CreatedConversation,
-    ConversationUpdate, Conversations, ConversationsQuery, CreateConversation, FieldResult,
-    ForkAnswer, ForkRequest, ReadRequest, SubagentMessage, SubagentMessageAnswer,
+    ConversationDetail, ConversationPatch, CreatedConversation, ConversationUpdate, Conversations, CreateConversation, FieldResult,
+    ForkAnswer, ForkRequest, SubagentMessage, SubagentMessageAnswer,
 };
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
@@ -39,17 +35,15 @@ use crate::api::Api;
 use crate::body::{JSON_BODY_LIMIT, JsonBody, Lines, too_large};
 use crate::connection::Opened;
 use crate::error::ApiError;
-use crate::caller::{CallerOf, Principal};
+use crate::caller::{Caller, CallerOf, Principal};
 use crate::attached_devices;
-use crate::query::QueryParams;
 use jush_core::conversation::{AgentsError, ForkPoint, ForkRefusal};
 use jush_core::conversation::subagent_messages::SubagentMessageRefusal;
 use jush_shared_types::NodeId;
-use jush_core::conversation::LaneGate;
 use jush_core::services::CoreServices;
 use jush_core_sync::etag_of;
 
-fn not_found() -> ApiError {
+pub fn not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         ErrorCode::ConversationNotFound,
@@ -77,18 +71,16 @@ pub async fn owned(
     Ok(record)
 }
 
-/// `GET /conversations?archived=`: the caller's conversations that are
-/// archived, the last archived first, or that are not, in sidebar order.
+/// `GET /conversations`: the caller's conversations, the one last active
+/// first.
 pub(crate) async fn list(
     State(state): State<Api>,
     Principal(user): Principal,
-    QueryParams(query): QueryParams<ConversationsQuery>,
 ) -> Result<Json<Conversations>, ApiError> {
-    let archived = query.archived.0;
     let conversations = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.conversation_summaries(archived).await })
+        .call(move |core, _| async move { core.conversation_summaries().await })
         .await??;
     Ok(Json(Conversations { conversations }))
 }
@@ -165,13 +157,7 @@ pub(crate) async fn create(
     let (status, record) = match creation {
         Creation::Created(record) => (StatusCode::CREATED, record),
         Creation::Existing(record) => (StatusCode::OK, record),
-        Creation::Unavailable => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                ErrorCode::IdUnavailable,
-                "Conversation id is unavailable",
-            ));
-        }
+        Creation::Unavailable => return Err(id_unavailable()),
         Creation::Unselectable(reason) => return Err(attached_devices::refused(reason.into())),
     };
     let (conversation, metadata) = state
@@ -183,6 +169,11 @@ pub(crate) async fn create(
         })
         .await??;
     Ok((status, Json(CreatedConversation { conversation, metadata, first_message })))
+}
+
+/// The refusal of an id another conversation holds or a Fork reserved.
+pub fn id_unavailable() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, ErrorCode::IdUnavailable, "Conversation id is unavailable")
 }
 
 /// The most a line of a history holds, a block's JSON. A line is held whole
@@ -299,10 +290,10 @@ pub(crate) async fn attachment_file(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `PATCH /conversations/:id`: each field applied on its own, the archive
-/// first. All applied answers 200 with the conversation and each field's
-/// result; a patch of one field that is refused answers that field's status
-/// and code; any other refusal among several fields answers 207.
+/// `PATCH /conversations/:id`: each field applied on its own. All applied
+/// answers 200 with the conversation and each field's result; a patch of one
+/// field that is refused answers that field's status and code; any other
+/// refusal among several fields answers 207.
 pub(crate) async fn patch(
     State(state): State<Api>,
     CallerOf(caller): CallerOf,
@@ -353,8 +344,27 @@ pub(crate) async fn patch(
     Ok((status, Json(update)))
 }
 
-/// `DELETE /conversations/:id`: deletes the conversation, archived or not,
-/// 204. Nothing refuses it: its work stops first. A conversation the caller
+/// `POST /conversations/:id/release`: has the conversation's devices let go
+/// of it, 204: they close its browser and delete its scratch files. It keeps
+/// its history, and holds its devices again with its next work. One whose
+/// work runs refuses with 409 `turn_in_flight`.
+pub(crate) async fn release(
+    State(state): State<Api>,
+    Principal(user): Principal,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = ConversationId::try_from(id).map_err(|_| not_found())?;
+    state
+        .shards
+        .of(&user)
+        .call(move |core, _| async move { core.release(&id).await })
+        .await?
+        .map_err(attached_devices::refused)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /conversations/:id`: deletes the conversation, 204. Nothing
+/// refuses it: its work stops first. A conversation the caller
 /// does not have, one whose deletion has begun included, answers 404.
 pub(crate) async fn delete(
     State(state): State<Api>,
@@ -374,47 +384,9 @@ pub(crate) async fn delete(
     }
 }
 
-/// `POST /conversations/batch { items }`: patches, each answered
-/// on its own, 207 always; a conversation the caller does not have is its
-/// item's refusal.
-pub(crate) async fn batch(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    JsonBody(ConversationBatch { items }): JsonBody<ConversationBatch>,
-) -> Result<(StatusCode, Json<BatchAnswer>), ApiError> {
-    let results = state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move {
-            let mut results = Vec::with_capacity(items.len());
-            for item in items {
-                let result = match core.apply_patch(&item.id, item.patch).await? {
-                    Some(ConversationUpdate {
-                        conversation,
-                        results,
-                        ..
-                    }) => BatchResult::Updated {
-                        id: item.id,
-                        conversation: Box::new(conversation),
-                        results,
-                    },
-                    None => BatchResult::Refused {
-                        id: item.id,
-                        code: ErrorCode::ConversationNotFound,
-                        message: "No such conversation".into(),
-                    },
-                };
-                results.push(result);
-            }
-            Ok::<_, jush_core_store::StorageError>(results)
-        })
-        .await??;
-    Ok((StatusCode::MULTI_STATUS, Json(BatchAnswer { results })))
-}
-
-/// `GET /conversations/:id`: the conversation as the sidebar lists it, its
-/// metadata with its entity tag and its agents at their version. It answers from the live tree or, with none, from the
-/// store, and wakes no device.
+/// `GET /conversations/:id`: the conversation as the list has it, its
+/// metadata with its entity tag and its agents at their version. It answers
+/// from the live tree or, with none, from the store, and wakes no device.
 pub(crate) async fn detail(
     State(state): State<Api>,
     CallerOf(caller): CallerOf,
@@ -434,14 +406,7 @@ pub(crate) async fn detail(
                 scope.hide(&mut metadata);
                 scope.hide_tabs(&mut conversation, core.services());
             }
-            let (agents, entries) = core.conversation_agents(&id).await.map_err(|error| match error {
-                AgentsError::Device(error) => ApiError::from(error),
-                AgentsError::Unreadable(error) => ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ErrorCode::ConversationUnreadable,
-                    error.to_string(),
-                ),
-            })?;
+            let (agents, entries) = core.conversation_agents(&id).await.map_err(agents_unread)?;
             Ok::<_, ApiError>(ConversationDetail {
                 conversation,
                 metadata_tag: etag_of(&metadata),
@@ -452,6 +417,16 @@ pub(crate) async fn detail(
         })
         .await??;
     Ok(Json(detail))
+}
+
+/// The refusal of a read of a conversation's agents.
+pub fn agents_unread(error: AgentsError) -> ApiError {
+    match error {
+        AgentsError::Device(error) => ApiError::from(error),
+        AgentsError::Unreadable(error) => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::ConversationUnreadable, error.to_string())
+        }
+    }
 }
 
 /// `POST /conversations/:id/agents/:node/messages { id?, text }`: hands the
@@ -483,6 +458,7 @@ pub(crate) async fn message_subagent(
             ApiError::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, "The main agent takes messages as the conversation's")
         }
         SubagentMessageRefusal::Refused(reason) => ApiError::new(StatusCode::CONFLICT, ErrorCode::SendFailed, reason),
+        SubagentMessageRefusal::RunRefused(reason) => ApiError::new(StatusCode::CONFLICT, ErrorCode::RunRefused, reason),
         SubagentMessageRefusal::Conversation(ErrorCode::ConversationNotFound, _) => not_found(),
         SubagentMessageRefusal::Conversation(code, message) => ApiError::new(StatusCode::CONFLICT, code, message),
         SubagentMessageRefusal::Failed(_) => {
@@ -502,16 +478,12 @@ pub(crate) async fn fork(
     State(state): State<Api>,
     CallerOf(caller): CallerOf,
     Path(source): Path<String>,
-    JsonBody(ForkRequest { id, block_id, before_turn }): JsonBody<ForkRequest>,
+    JsonBody(request): JsonBody<ForkRequest>,
 ) -> Result<(StatusCode, Json<ForkAnswer>), ApiError> {
     let user = caller.principal().clone();
     let source = ConversationId::try_from(source).map_err(|_| not_found())?;
-    // The body's check let one of the two through.
-    let point = match (block_id, before_turn) {
-        (Some(block), _) => ForkPoint::Through(block),
-        (None, Some(turn)) => ForkPoint::Before(turn),
-        (None, None) => unreachable!("a fork's body names one end"),
-    };
+    let id = request.id.clone();
+    let point = fork_point(request);
     let (forked, mut conversation, mut metadata) = state
         .shards
         .of(&user)
@@ -537,7 +509,17 @@ pub(crate) async fn fork(
     Ok((status, Json(ForkAnswer { conversation, metadata })))
 }
 
-fn fork_refused(refusal: ForkRefusal) -> ApiError {
+/// Where the fork `request` asks for ends.
+pub fn fork_point(request: ForkRequest) -> ForkPoint {
+    // The body's check let one of the two through.
+    match (request.block_id, request.before_turn) {
+        (Some(block), _) => ForkPoint::Through(block),
+        (None, Some(turn)) => ForkPoint::Before(turn),
+        (None, None) => unreachable!("a fork's body names one end"),
+    }
+}
+
+pub fn fork_refused(refusal: ForkRefusal) -> ApiError {
     let message = refusal.to_string();
     match refusal {
         ForkRefusal::SourceNotFound => not_found(),
@@ -561,52 +543,13 @@ fn fork_refused(refusal: ForkRefusal) -> ApiError {
     }
 }
 
-/// `POST /conversations/:id/read { revision }`: acknowledges the output the
-/// page showed, 204. The read revision only moves forward; a revision
-/// beyond the conversation's output answers 409 `invalid_revision`. An
-/// acknowledgement that changes nothing announces nothing.
-pub(crate) async fn read(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    Path(id): Path<String>,
-    JsonBody(ReadRequest { revision }): JsonBody<ReadRequest>,
-) -> Result<StatusCode, ApiError> {
-    let services = &state.services;
-    let record = owned(services, &user, &id).await?;
-    let output = services.vault.stores().store_of(&user).await?.databases()
-        .read(&record.id, tree::output_revision)
-        .await
-        .map_err(ApiError::conversation_unreadable)?
-        .unwrap_or_default();
-    if revision > output {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::InvalidRevision,
-            "Cannot read beyond current output",
-        ));
-    }
-    let read = services.vault.stores().store_of(&user).await?.mark_conversation_read(record.id.clone(), revision)
-        .await?;
-    if read {
-        services.sync.mark(&user, Part::Conversation(record.id));
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The lane of the caller's conversation `id`, which opens only for one that
-/// is not archived, and which the caller's core serves until it ends.
-pub(crate) async fn open_lane(state: &Api, user: &UserId, id: &str, gate: Option<Arc<dyn LaneGate>>) -> Result<Opened, ApiError> {
-    let record = owned(&state.services, user, id).await?;
-    if record.archived() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::ConversationArchived,
-            "Use the transcript for an archived conversation's history",
-        ));
-    }
+/// The lane of the conversation `id` of `caller`, which its core serves until
+/// the lane ends.
+pub(crate) async fn open_lane(state: &Api, caller: Arc<dyn Caller>, id: &str) -> Result<Opened, ApiError> {
+    let user = caller.principal().clone();
+    let record = owned(&state.services, &user, id).await?;
     let conversation = record.id.clone();
     let shards = state.shards.clone();
-    let user = user.clone();
     Ok(Opened {
         conversation: Some(conversation),
         ..Opened::new(move |lane, reader| async move {
@@ -614,7 +557,10 @@ pub(crate) async fn open_lane(state: &Api, user: &UserId, id: &str, gate: Option
             // connection closes as the backend does.
             let _ = shards
                 .of(&user)
-                .adopt(move |core| core.serve_conversation_lane(record, lane, reader, gate))
+                .adopt(move |core| {
+                    let side = caller.lane_side(&core, &record.id);
+                    core.serve_conversation_lane(record, lane, reader, side)
+                })
                 .await;
         })
     })

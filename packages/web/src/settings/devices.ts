@@ -12,7 +12,6 @@ import {
   cloudResetAnswerSchema,
   deviceAnswerSchema,
   deviceElevationSchema,
-  revokedDeviceSchema,
   type CloudReset,
   type ChangeDevice,
   type DeviceRoute,
@@ -55,13 +54,9 @@ export const useDeviceSettings = defineStore('device-settings', () => {
   async function revoke(id: string): Promise<void> {
     const current = lifetime
     try {
-      const response = await apiRequest(`/devices/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        signal: current.signal,
-      })
-      // The device's projects went with it; the channel brings the lists
+      // The device's projects go with it; the channel brings the lists
       // without them.
-      await readResponse(response, revokedDeviceSchema)
+      await apiRequest(`/devices/${encodeURIComponent(id)}`, { method: 'DELETE', signal: current.signal })
     } catch (error) {
       // A device another page revoked meanwhile is revoked: that is done.
       if (!current.signal.aborted && errorCode(error) !== 'device_not_found') {

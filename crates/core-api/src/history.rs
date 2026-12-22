@@ -17,11 +17,9 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_core_store::StorageError;
-use jush_core_store::{tree::{self, BlockRead, Entry, PageQuery, PageRead, Transcript}};
-use jush_core::conversation::{attachment_facts, failure_facts, named_blocks, replies, reply_block_facts};
-use jush_conversation_lane_protocol::{PAGE_BLOCKS, STORED_EPOCH, Version, index_u32, light};
-use jush_shared_types::{Block, BlockId, CommandId, ContextFacts, NodeId, TurnId};
+use jush_core_store::tree::{self, BlockRead, Transcript};
+use jush_core::conversation::{TranscriptRefusal, failure_facts};
+use jush_shared_types::{Block, BlockId, CommandId, NodeId, TurnId};
 use jush_web_api_protocol::conversations::{
     CommandOrigin, EndedOutput, TranscriptPage, TranscriptQuery, TurnState, WholeBlock,
 };
@@ -46,217 +44,26 @@ pub(crate) async fn transcript(
     let services = &state.services;
     let record = owned(services, &user, &id).await?;
     let node = NodeId::try_from(node).map_err(|_| no_node())?;
-    let latest = query.latest.0;
-    let count = match query.blocks.map(usize::try_from) {
-        None => PAGE_BLOCKS,
-        Some(Ok(count)) if (1..=PAGE_BLOCKS).contains(&count) => count,
-        Some(_) => {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                ErrorCode::InvalidQuery,
-                format!("`blocks` takes 1 to {PAGE_BLOCKS}"),
-            ));
-        }
-    };
-    let live = if latest {
-        let conversation = record.id.clone();
-        let wanted = node.clone();
-        state
-            .shards
-            .of(&user)
-            .call(move |core, _| async move {
-                core
-                    .live_transcript(&conversation, &wanted, count)
-                    .await
-                    .map_err(ApiError::conversation_unreadable)
-            })
-            .await??
-    } else {
-        None
-    };
-    let source = if live.is_some() { "live" } else { "store" };
-    let mut page = match live {
-        Some(page) => page,
-        None => {
-            // The root is the conversation's from its start: before its first
-            // turn stored it, its transcript is empty.
-            let root = node.as_str() == record.id.as_str();
-            let latest = query.latest.0;
-            let transcript = Transcript::Agent(node.clone());
-            let saved_node = node.clone();
-            let (read, saved) = services.vault.stores().store_of(&user).await?.databases()
-                .read(&record.id, move |connection| {
-                    let read = tree::read_page(connection, &transcript, PageQuery::from(&query))?;
-                    let saved = tree::saved_versions(connection)?.nodes.get(&saved_node).copied();
-                    Ok((read, saved))
-                })
-                .await
-                .map_err(ApiError::conversation_unreadable)?
-                .map_or((None, None), |(read, saved)| (Some(read), saved));
-            let read = read.filter(|read| !(root && matches!(read, PageRead::NoNode)));
-            let whole_last = read.as_ref().and_then(|read| match read {
-                PageRead::Page { blocks, .. } if latest => blocks.last().and_then(|entry| match entry {
-                    Entry::Block(block) => Some(block.clone()),
-                    Entry::StepsNotShared(_) => None,
-                }),
-                _ => None,
-            });
-            let mut page = page_answer(read, no_node, no_block, outside, changed)?;
-            // The latest page's last block comes whole, as a live window's
-            // does, since the page holds the end of the transcript.
-            if let (Some(last), Some(slot)) = (whole_last, page.blocks.last_mut()) {
-                *slot = last;
+    let read = state
+        .shards
+        .of(&user)
+        .call(move |core, _| async move { core.transcript(&record.id, &node, query).await })
+        .await?;
+    read.map(Json).map_err(|refusal| {
+        let message = refusal.to_string();
+        match refusal {
+            TranscriptRefusal::NoNode => no_node(),
+            TranscriptRefusal::NoBlock => no_block(),
+            TranscriptRefusal::Outside | TranscriptRefusal::Invalid(_) => {
+                ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::InvalidQuery, message)
             }
-            // What the store holds changes with every save of the node, and
-            // its version with it, so a page follows what it read only while
-            // the store still holds it.
-            page.version = Some(stored_version(saved.unwrap_or(0)));
-            // A closed child's shells that still stop are in no stored page.
-            if latest {
-                let conversation = record.id.clone();
-                let wanted = node.clone();
-                let (commands, cache_chart) = state
-                    .shards
-                    .of(&user)
-                    .call(move |core, _| async move {
-                        let commands = core.stopping_commands(&conversation, &wanted);
-                        let chart = core.cache_chart(&conversation, &wanted).await;
-                        (commands, chart)
-                    })
-                    .await?;
-                page.commands = commands;
-                page.cache_chart = cache_chart.map_err(|error| {
-                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::ConversationUnreadable, error.to_string())
-                })?;
+            TranscriptRefusal::Changed => ApiError::new(StatusCode::CONFLICT, ErrorCode::TranscriptChanged, message),
+            TranscriptRefusal::Storage(error) => ApiError::conversation_unreadable(error),
+            TranscriptRefusal::CacheChart(_) => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::ConversationUnreadable, message)
             }
-            page
         }
-    };
-    // Error blocks come whole, so their facts read as the stream's.
-    page.failures = failure_facts(&services.vault, &services.provider_registry, &page.blocks).await;
-    page.attachments = attachment_facts(&services.vault.stores().store_of(&user).await?.databases(), &record.id, replies(&page.blocks))
-        .await
-        .map_err(ApiError::conversation_unreadable)?;
-    let named = named_blocks(replies(&page.blocks));
-    if !named.is_empty() {
-        page.reply_blocks = state
-            .shards
-            .of(&user)
-            .call(move |core, _| async move { reply_block_facts(core.plugins(), named).await })
-            .await?;
-    }
-    tracing::info!(
-        event = "transcript.read",
-        conversation = %record.id,
-        node = %node,
-        latest,
-        source,
-        blocks = page.blocks.len(),
-        revision = page.version.as_ref().map(|version| version.revision),
-        "a page of a transcript was read"
-    );
-    Ok(Json(page))
-}
-
-/// The version of a transcript read from the store: an epoch no live
-/// session has, so a patch of a node that runs is never taken as its next,
-/// at the revision the store holds it at.
-fn stored_version(revision: u64) -> Version {
-    Version {
-        epoch: STORED_EPOCH.to_owned(),
-        revision,
-    }
-}
-
-/// A conversation's answer to an index outside its transcript.
-fn outside() -> ApiError {
-    ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::InvalidQuery, "an index outside the transcript")
-}
-
-/// A conversation's answer to an edge that is no longer at its index.
-fn changed() -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        ErrorCode::TranscriptChanged,
-        "The transcript changed since the page read it",
-    )
-}
-
-/// A page read as its route answers it, without failure facts or
-/// attachments.
-///
-/// - A conversation without a database yet has an empty transcript.
-/// - A node or a block the transcript lacks, an index it does not reach, or an
-///   edge no longer at its index, answers `no_node`, `no_block`, `outside` or
-///   `changed`.
-pub(crate) fn page_answer(
-    read: Option<PageRead>,
-    no_node: fn() -> ApiError,
-    no_block: fn() -> ApiError,
-    outside: fn() -> ApiError,
-    changed: fn() -> ApiError,
-) -> Result<TranscriptPage, ApiError> {
-    match read {
-        None => Ok(TranscriptPage {
-            start: 0,
-            length: 0,
-            blocks: Vec::new(),
-            failures: None,
-            context_facts: ContextFacts::new(),
-            summaries: Vec::new(),
-            versions: Vec::new(),
-            attachments: Vec::new(),
-            reply_blocks: Vec::new(),
-            version: None,
-            commands: Vec::new(),
-            request_output: None,
-            cache_chart: None,
-        }),
-        Some(PageRead::Page {
-            start,
-            length,
-            blocks,
-            context_facts,
-            summaries,
-            versions,
-        }) => {
-            let blocks = blocks
-                .into_iter()
-                .map(|entry| match entry {
-                    Entry::Block(block) => Ok(block),
-                    Entry::StepsNotShared(_) => Err(ApiError::conversation_unreadable(StorageError::Corrupt {
-                        table: "blocks",
-                        column: "block",
-                        reason: "an agent's transcript holds a run of steps not shared".to_owned(),
-                    })),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(TranscriptPage {
-                start: index_u32(start),
-                length: index_u32(length),
-                blocks: light(&blocks),
-                failures: None,
-                context_facts,
-                summaries,
-                versions,
-                attachments: Vec::new(),
-                reply_blocks: Vec::new(),
-                version: None,
-                commands: Vec::new(),
-                request_output: None,
-                cache_chart: None,
-            })
-        }
-        Some(PageRead::NoNode) => Err(no_node()),
-        Some(PageRead::NoBlock) => Err(no_block()),
-        Some(PageRead::Outside) => Err(outside()),
-        Some(PageRead::Changed) => Err(changed()),
-        Some(PageRead::Invalid(message)) => Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidQuery,
-            message,
-        )),
-    }
+    })
 }
 
 /// `GET /conversations/:id/agents/:node/blocks/:blockId`: a block whole, for

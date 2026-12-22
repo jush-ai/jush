@@ -192,6 +192,7 @@ impl Plugin for Instance {
                 },
                 Request::Command { .. } => Err(PluginError::undeclared("commands")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
@@ -201,7 +202,7 @@ impl Plugin for Instance {
                 Request::ConversationCreated { .. }
                 | Request::ConversationDeleted { .. }
                 | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. } => {
+                | Request::ConversationMoved { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),

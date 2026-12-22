@@ -126,7 +126,8 @@ use crate::heads::{CHECK_INTERVAL, Heads};
 use crate::origin::Origin;
 use crate::local::LocalSkill;
 use crate::sources::{Places, Source, Sources};
-use jush_web_api_protocol::ids::{DeviceId, WorkspaceId};
+use jush_conversation_list_protocol::{UserWorkspaces, workspaces};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
 use jush_plugin_interface::{GitRefusal, PortFailure, PortRefusal};
 
 pub use crate::fetch::Skipped;
@@ -145,6 +146,8 @@ pub struct Skills {
     scratch: PathBuf,
     /// Every source's head, which every user's instance shares.
     heads: Arc<Heads>,
+    /// Whether a source may be in a workspace instead of Global.
+    workspaces: bool,
 }
 
 impl Skills {
@@ -173,7 +176,7 @@ impl Skills {
         manifest.context = Some(ContextBlockKind::default());
         manifest.project_search = true;
         manifest.home_search = Some(device_skills::KEY.to_owned());
-        manifest.commands = commands::commands().manifest_commands();
+        manifest.commands = commands::commands(false).manifest_commands();
         manifest.page = Some(page());
         Self {
             manifest,
@@ -181,7 +184,16 @@ impl Skills {
             clock,
             scratch,
             heads: Arc::default(),
+            workspaces: false,
         }
+    }
+
+    /// The factory of a server that keeps the user's workspaces
+    /// (`jush-conversation-list-protocol`): a source may be in one.
+    pub fn with_workspaces(mut self) -> Self {
+        self.workspaces = true;
+        self.manifest.commands = commands::commands(true).manifest_commands();
+        self
     }
 }
 
@@ -192,7 +204,8 @@ impl jush_plugin_interface::PluginFactory for Skills {
 
     fn instance(&self, _: &UserId) -> Rc<dyn Plugin> {
         Rc::new(Instance(Rc::new(State {
-            commands: commands::commands(),
+            commands: commands::commands(self.workspaces),
+            workspaces: self.workspaces,
             plugin: self.manifest.id.clone(),
             resolve: self.resolve.clone(),
             clock: self.clock.clone(),
@@ -295,6 +308,8 @@ struct Instance(Rc<State>);
 struct State {
     /// The `jush skills` group, which the instance answers.
     commands: CommandPlugin,
+    /// Whether a source may be in a workspace instead of Global.
+    workspaces: bool,
     plugin: PluginId,
     resolve: Arc<Resolve>,
     clock: Arc<dyn Clock>,
@@ -381,7 +396,7 @@ impl Plugin for Instance {
             match request {
                 Request::Context { conversation, seen, project, home, .. } => {
                     let span = tracing::info_span!("skills_context", conversation = %conversation);
-                    let text = self.0.context(&port, project, home, &seen).instrument(span).await?;
+                    let text = self.0.context(&port, &conversation, project, home, &seen).instrument(span).await?;
                     Ok(Reply::Context { text, facts: None })
                 }
                 Request::ProjectSearch {
@@ -426,12 +441,13 @@ impl Plugin for Instance {
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::ConversationCreated { .. }
                 | Request::ConversationDeleted { .. }
                 | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. } => {
+                | Request::ConversationMoved { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {
@@ -513,9 +529,17 @@ impl State {
     /// The sources are read before the workspaces: a source is added only to
     /// a workspace that exists, so a workspace made meanwhile never makes its
     /// new source look orphaned.
-    async fn sources(&self, port: &PluginPort) -> Result<(Sources, Places), PluginError> {
-        let read = sources::read(port).await?;
-        let places = Places::new(port.workspaces().await?);
+    async fn sources(&self, port: &PluginPort, conversation: Option<&ConversationId>) -> Result<(Sources, Places), PluginError> {
+        let mut read = sources::read(port).await?;
+        let places = if self.workspaces {
+            Places::new(workspaces(port, conversation).await?)
+        } else {
+            // Without workspaces every source is Global's.
+            for (source, _) in read.values_mut() {
+                source.workspace = None;
+            }
+            Places::new(UserWorkspaces::default())
+        };
         let (live, gone) = sources::live(read, &places);
         if gone.is_empty() {
             return Ok((live, places));
@@ -537,7 +561,7 @@ impl State {
 
     /// The page's state of the user's sources.
     async fn state(&self, port: &PluginPort) -> Result<SkillsState, PluginError> {
-        let (sources, _) = self.sources(port).await?;
+        let (sources, _) = self.sources(port, None).await?;
         let device_skills = device_skills::read(port).await?;
         let fetching = self.fetching.borrow();
         Ok(sources::state(&sources, |id| fetching.contains_key(id), &self.heads_of(&sources), device_skills))
@@ -634,7 +658,7 @@ impl State {
             .map_err(|message| PluginError::refused("invalid_origin", message))?;
         self.check_fetcher(port, &parsed, fetcher.as_ref()).await?;
         let id = parsed.id();
-        let (existing, places) = self.sources(port).await?;
+        let (existing, places) = self.sources(port, None).await?;
         if !places.exists(workspace.as_ref()) {
             return Err(PluginError::refused("workspace_not_found", "The workspace no longer exists"));
         }
@@ -702,7 +726,7 @@ impl State {
         enabled: bool,
     ) -> Result<(), PluginError> {
         loop {
-            let (all, places) = self.sources(port).await?;
+            let (all, places) = self.sources(port, None).await?;
             let (source, revision) = all.get(id).ok_or_else(|| sources::not_found(id))?;
             let changed = sources::switch(&all, &places, id, &chosen(source), enabled)?;
             match sources::write(port, id, &changed, Some(*revision)).await {
@@ -717,7 +741,7 @@ impl State {
     /// The skills that are on changed: the device directories follow, and
     /// every page receives the new state.
     async fn directories_changed(&self, port: &PluginPort) -> Result<(), PluginError> {
-        let (all, _) = self.sources(port).await?;
+        let (all, _) = self.sources(port, None).await?;
         port.set_directories(sources::directories(&all)).await?;
         port.changed(Scope::User).await?;
         Ok(())
@@ -804,7 +828,7 @@ impl State {
             Err(FetchError::Failed { message, problem }) => Err((message, problem)),
         };
         loop {
-            let (all, _) = self.sources(port).await?;
+            let (all, _) = self.sources(port, None).await?;
             let Some((source, revision)) = all.get(id) else {
                 return Ok(Fetched::Removed);
             };
@@ -837,7 +861,7 @@ impl State {
         }
         match outcome {
             Ok(_) => {
-                let (all, _) = self.sources(port).await?;
+                let (all, _) = self.sources(port, None).await?;
                 port.set_directories(sources::directories(&all)).await?;
                 Ok(Fetched::Pinned)
             }
@@ -904,7 +928,7 @@ impl State {
         // them and starting one.
         let online: Vec<DeviceId> =
             port.devices().await?.into_iter().filter(|device| device.online).map(|device| device.id).collect();
-        let (all, _) = self.sources(port).await?;
+        let (all, _) = self.sources(port, None).await?;
         let now = self.clock.now();
         let mut due: Vec<(String, String)> = Vec::new();
         let mut on_devices: Vec<(String, DeviceId, String)> = Vec::new();
@@ -984,6 +1008,7 @@ impl State {
     async fn context(
         &self,
         port: &PluginPort,
+        conversation: &ConversationId,
         project: Option<Value>,
         home: Option<Value>,
         seen: &[String],
@@ -1012,7 +1037,7 @@ impl State {
                 }
             }
         }
-        let (all, places) = self.sources(port).await?;
+        let (all, places) = self.sources(port, Some(conversation)).await?;
         for (source, _) in all.into_values() {
             if !places.offered(source.workspace.as_ref()) {
                 continue;

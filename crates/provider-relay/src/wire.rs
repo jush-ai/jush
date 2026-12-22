@@ -223,7 +223,7 @@ impl RunRequest {
             baseline_thinking: request.baseline_thinking.clone(),
             service_tier_id: request.service_tier_id.clone(),
             prompt_cache: request.prompt_cache,
-            purpose: request.purpose,
+            purpose: request.purpose.clone(),
             agent: request.agent,
             web_search: request.web_search,
         }

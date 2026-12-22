@@ -138,11 +138,11 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_search: Option<String>,
     /// Whether it keeps something of a conversation, and so is told when one
-    /// is created and when the user deletes, forks, archives or restores one
+    /// is created, forked or deleted and when one works in another directory
     /// ([`Request::ConversationCreated`](crate::Request::ConversationCreated),
-    /// [`Request::ConversationDeleted`](crate::Request::ConversationDeleted),
     /// [`Request::ConversationForked`](crate::Request::ConversationForked),
-    /// [`Request::ConversationArchived`](crate::Request::ConversationArchived)).
+    /// [`Request::ConversationDeleted`](crate::Request::ConversationDeleted),
+    /// [`Request::ConversationMoved`](crate::Request::ConversationMoved)).
     pub conversations: bool,
     /// Whether it follows whether each conversation runs, and so is told
     /// each time one starts or stops running
@@ -167,6 +167,11 @@ pub struct Manifest {
     /// each runs ([`Request::BeforeCommand`](crate::Request::BeforeCommand)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_command: bool,
+    /// Whether it decides on what starts in a conversation: it is asked
+    /// before each message and whatever else starts work
+    /// ([`Request::BeforeRun`](crate::Request::BeforeRun)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_run: bool,
     /// Whether it gives conversations their subagents
     /// ([`Request::Subagents`](crate::Request::Subagents)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -204,6 +209,7 @@ impl Manifest {
             fixed: false,
             opened: false,
             before_command: false,
+            before_run: false,
             subagents: false,
             readable_history: false,
             page: None,

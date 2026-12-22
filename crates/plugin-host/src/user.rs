@@ -39,15 +39,16 @@ use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
 use jush_plugin_interface::{
-    AgentFacts, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Reach, ScratchFile, SubagentOffer, TurnStanding,
+    AgentFacts, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Manifest, Reach, RunAction, RunMessage, ScratchFile,
+    SmallAsk, SubagentOffer, TranscriptAt, TurnStanding,
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
-    StoredReport, StoredValue, UserWorkspaces, DeviceFacts, DeviceName, GitTree, SourceBlock,
+    StoredReport, StoredValue, DeviceFacts, DeviceName, GitTree, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, SentBy, Timestamp, TurnId, opened_assignment};
-use jush_web_api_protocol::conversations::PluginRevision;
+use jush_web_api_protocol::conversations::{PluginRevision, TranscriptPage};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::work::{CreateWorkTab, HeldState, WorkChange, WorkEffect, Work};
@@ -338,12 +339,30 @@ pub trait ProductPort {
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Vec<String>, PortFailure>>;
 
-    /// The title of `conversation` and whether it is archived; none when it
-    /// is gone ([`PortMessage::Conversation`]).
+    /// The id of `conversation` as it spells it and where it works; none when
+    /// it is gone ([`PortMessage::Conversation`]).
     fn conversation_facts<'a>(
         &'a self,
         conversation: &'a ConversationId,
     ) -> LocalBoxFuture<'a, Result<Option<ConversationFacts>, PortFailure>>;
+
+    /// A page of the transcript of `agent` of `conversation`, the main
+    /// agent's for none ([`PortMessage::Transcript`]).
+    fn transcript<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        at: TranscriptAt,
+    ) -> LocalBoxFuture<'a, Result<TranscriptPage, PortFailure>>;
+
+    /// What the user's small model writes to `ask`, beside `conversation`,
+    /// until `cancel` ([`PortMessage::AskModel`]).
+    fn ask_model<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        ask: SmallAsk,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<String, PortFailure>>;
 
     /// Whether the device where `agent` of `conversation` works runs
     /// commands now ([`PortMessage::Reach`]), until `cancel`.
@@ -654,6 +673,7 @@ impl Shared {
             request,
             Request::Command { .. }
                 | Request::BeforeCommand { .. }
+                | Request::BeforeRun { .. }
                 | Request::Subagents { .. }
                 | Request::ReadableHistory { .. }
                 | Request::Context { .. }
@@ -668,7 +688,7 @@ impl Shared {
                 .cloned(),
             _ => None,
         };
-        // A conversation's creation, deletion, fork, archive or restore reaches
+        // A conversation's creation, deletion, fork or move reaches
         // a plugin that is off too, through an instance made for it alone, so
         // what it keeps of the conversation follows the conversation
         // whatever the switch says; so does a read of its reply blocks'
@@ -678,7 +698,7 @@ impl Shared {
             Request::ConversationCreated { .. }
                 | Request::ConversationDeleted { .. }
                 | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. }
+                | Request::ConversationMoved { .. }
                 | Request::ReplyBlocks { .. }
         );
         let live = match self.live(&registry, plugin, version.as_deref(), &enabled) {
@@ -1480,7 +1500,7 @@ impl UserPlugins {
     /// Whether some plugin of the program, in some version, decides on the
     /// agents' commands: without one, nobody is asked about any.
     pub fn decides_commands(&self) -> bool {
-        self.0.registry().plugins.iter().any(Registered::decides_commands)
+        self.0.registry().plugins.iter().any(|registered| registered.declares(|manifest| manifest.before_command))
     }
 
     /// Asks the plugins that decide on commands whether `asked` may run: why
@@ -1494,10 +1514,57 @@ impl UserPlugins {
     /// that decides in another version: a program that is away lifts none of
     /// its rules.
     pub async fn before_command(&self, asked: CommandAsk) -> Result<(), String> {
+        let request = Request::BeforeCommand {
+            user: self.0.user.clone(),
+            conversation: asked.conversation.clone(),
+            agent: asked.agent,
+            command: asked.command,
+            args: asked.args,
+            labels: asked.attribution.labels,
+            assignment_id: asked.attribution.assignment_id,
+        };
+        let decides = |manifest: &Manifest| manifest.before_command;
+        self.decided(&asked.conversation, decides, request, "the program did not say whether this command may run")
+            .await
+    }
+
+    /// Whether what `asked` says starts in its conversation: every plugin the
+    /// user has on that decides on it is asked, as [`Self::before_command`]
+    /// asks about a command, and the first refusal is why not.
+    pub async fn before_run(&self, asked: RunAsk) -> Result<(), String> {
+        let decides = |manifest: &Manifest| manifest.before_run;
+        // Most programs decide on nothing, and every message is asked about.
+        if !self.0.registry().plugins.iter().any(|registered| registered.declares(decides)) {
+            return Ok(());
+        }
+        let request = Request::BeforeRun {
+            user: self.0.user.clone(),
+            conversation: asked.conversation.clone(),
+            action: asked.action,
+            agent: asked.agent,
+            message: asked.message,
+            labels: asked.attribution.labels,
+            assignment_id: asked.attribution.assignment_id,
+        };
+        self.decided(&asked.conversation, decides, request, "the program did not say whether this may start")
+            .await
+    }
+
+    /// Asks each plugin whose manifest `decides` and that the user has on
+    /// `request`, about `conversation`, all at once, and answers the first
+    /// refusal in the plugins' order; `undecided` for one that did not
+    /// decide in time.
+    async fn decided(
+        &self,
+        conversation: &ConversationId,
+        decides: fn(&Manifest) -> bool,
+        request: Request,
+        undecided: &str,
+    ) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + DECISION_LIMIT;
         let registry = self.0.registry();
         let enabled = self.enabled(&registry).await.map_err(|error| error.to_string())?;
-        let versions = self.0.versions_of(&asked.conversation).await.map_err(|error| error.to_string())?;
+        let versions = self.0.versions_of(conversation).await.map_err(|error| error.to_string())?;
         let mut decisions: FuturesOrdered<_> = registry
             .plugins
             .iter()
@@ -1506,11 +1573,11 @@ impl UserPlugins {
                 let version = versions.get(registered.id().as_str()).map(String::as_str);
                 enabled[*index]
                     && match registered.chosen(version) {
-                        Some(chosen) => chosen.factory.manifest().before_command,
-                        None => version.is_some() && registered.decides_commands(),
+                        Some(chosen) => decides(chosen.factory.manifest()),
+                        None => version.is_some() && registered.declares(decides),
                     }
             })
-            .map(|(plugin, _)| self.decision(plugin, &asked, deadline))
+            .map(|(plugin, _)| self.decision(plugin, conversation, request.clone(), undecided, deadline))
             .collect();
         while let Some(decision) = decisions.next().await {
             decision?;
@@ -1518,40 +1585,35 @@ impl UserPlugins {
         Ok(())
     }
 
-    /// What plugin `plugin` decides on `asked` by `deadline`.
-    async fn decision(&self, plugin: usize, asked: &CommandAsk, deadline: tokio::time::Instant) -> Result<(), String> {
-        let request = Request::BeforeCommand {
-            user: self.0.user.clone(),
-            conversation: asked.conversation.clone(),
-            agent: asked.agent.clone(),
-            command: asked.command.clone(),
-            args: asked.args.clone(),
-            labels: asked.attribution.labels.clone(),
-            assignment_id: asked.attribution.assignment_id.clone(),
-        };
-        let conversation = Some(asked.conversation.clone());
-        let undecided = |reason: &dyn std::fmt::Display| {
+    /// What plugin `plugin` decides on `request` by `deadline`.
+    async fn decision(
+        &self,
+        plugin: usize,
+        conversation: &ConversationId,
+        request: Request,
+        undecided: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
+        let refused = |reason: &dyn std::fmt::Display| {
             tracing::warn!(
-                event = "command_decision.missing",
+                event = "plugin_decision.missing",
                 plugin = self.0.plugin_id(plugin),
-                conversation = %asked.conversation,
-                command = asked.command.as_str(),
+                %conversation,
                 %reason,
-                "a command was refused, as a plugin did not say whether it may run"
+                "work was refused, as a plugin did not say whether it may start"
             );
-            Err(UNDECIDED.to_owned())
+            Err(undecided.to_owned())
         };
         let reply = tokio::select! {
             // The program's own wait for its lane ends no earlier.
             biased;
-            () = tokio::time::sleep_until(deadline) => return undecided(&"no answer in time"),
-            reply = self.0.request(plugin, request, conversation, None, CancellationToken::new()) => reply,
+            () = tokio::time::sleep_until(deadline) => return refused(&"no answer in time"),
+            reply = self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new()) => reply,
         };
         match reply {
-            Ok(Reply::CommandDecision { refusal: None }) => Ok(()),
-            Ok(Reply::CommandDecision { refusal: Some(refusal) }) => Err(refusal),
-            Ok(reply) => undecided(&format!("the plugin answered with {reply:?}")),
-            Err(PluginError::Ended { message }) => undecided(&message),
+            Ok(Reply::CommandDecision { refusal } | Reply::RunDecision { refusal }) => refusal.map_or(Ok(()), Err),
+            Ok(reply) => refused(&format!("the plugin answered with {reply:?}")),
+            Err(PluginError::Ended { message }) => refused(&message),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -1559,7 +1621,7 @@ impl UserPlugins {
     /// The plugins the user has on that let agents read other conversations'
     /// history, by their indices, in the versions `versions` names.
     async fn opening_histories(&self, registry: &Registry, versions: &BTreeMap<String, String>) -> Result<Vec<usize>, StoreError> {
-        if !registry.plugins.iter().any(Registered::opens_histories) {
+        if !registry.plugins.iter().any(|registered| registered.declares(|manifest| manifest.readable_history)) {
             return Ok(Vec::new());
         }
         let enabled = self.enabled(registry).await?;
@@ -1629,14 +1691,14 @@ impl UserPlugins {
     /// not have given.
     pub async fn subagents(&self, conversation: &ConversationId) -> Result<Option<SubagentOffer>, String> {
         let registry = self.0.registry();
-        if !registry.plugins.iter().any(Registered::gives_subagents) {
+        if !registry.plugins.iter().any(|registered| registered.declares(|manifest| manifest.subagents)) {
             return Ok(None);
         }
         let deadline = tokio::time::Instant::now() + DECISION_LIMIT;
         let versions = self.0.versions_of(conversation).await.map_err(|error| error.to_string())?;
         let enabled = self.enabled(&registry).await.map_err(|error| error.to_string())?;
         for (index, registered) in registry.plugins.iter().enumerate() {
-            if !enabled[index] || !registered.gives_subagents() {
+            if !enabled[index] || !registered.declares(|manifest| manifest.subagents) {
                 continue;
             }
             let id = registered.id().as_str();
@@ -2127,32 +2189,38 @@ impl UserPlugins {
         }
     }
 
-    /// The user archived or restored `conversation`: each plugin that keeps
-    /// something of a conversation, on or off, is told
-    /// (`Request::ConversationArchived`), and the answer waits for every one.
-    /// A failure is logged: the archive stands whatever a plugin answers.
-    pub async fn conversation_archived(&self, conversation: &ConversationId, archived: bool) {
-        let keepers = self.keepers();
-        let requests = keepers.iter().map(|&plugin| {
-            let request = Request::ConversationArchived {
+    /// `conversation` works in `directory` on `device` from now on: each
+    /// plugin that keeps something of a conversation, on or off, is told
+    /// (`Request::ConversationMoved`), and the answer waits for every one,
+    /// [`TOLD_LIMIT`] at most. A failure is logged: the move stands whatever a
+    /// plugin answers.
+    pub async fn conversation_moved(&self, conversation: &ConversationId, device: Option<DeviceId>, directory: &str) {
+        let requests = self.keepers().into_iter().map(|plugin| {
+            let request = Request::ConversationMoved {
                 user: self.0.user.clone(),
                 conversation: conversation.clone(),
-                archived,
+                device: device.clone(),
+                directory: directory.to_owned(),
             };
-            self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new())
-        });
-        let replies = futures_util::future::join_all(requests).await;
-        for (plugin, reply) in keepers.into_iter().zip(replies) {
-            if let Err(error) = reply {
-                tracing::warn!(
-                    event = "plugin_archived.failed",
-                    plugin = self.0.plugin_id(plugin),
-                    %conversation,
-                    %error,
-                    "a plugin was not told that a conversation was archived or restored"
-                );
+            async move {
+                let told = self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new());
+                let error: Option<String> = match tokio::time::timeout(TOLD_LIMIT, told).await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(_) => Some("no answer in time".to_owned()),
+                };
+                if let Some(error) = error {
+                    tracing::warn!(
+                        event = "plugin_moved.failed",
+                        plugin = self.0.plugin_id(plugin),
+                        %conversation,
+                        error,
+                        "a plugin did not take that a conversation works in another directory"
+                    );
+                }
             }
-        }
+        });
+        futures_util::future::join_all(requests).await;
     }
 
     /// What the plugin `plugin` answers whoever runs the core's message
@@ -2525,8 +2593,9 @@ impl UserPlugins {
 /// hangs would hang every command of every agent.
 const DECISION_LIMIT: Duration = Duration::from_secs(10);
 
-/// What an agent reads when a plugin that decides on commands did not say.
-const UNDECIDED: &str = "the program did not say whether this command may run";
+/// How long a conversation's pages wait to hear of its move for the plugins
+/// to take it: a program's plugin that is away must not hold them longer.
+const TOLD_LIMIT: Duration = Duration::from_secs(10);
 
 /// A command an agent is about to run, as the plugins that decide on
 /// commands are asked about it.
@@ -2538,6 +2607,18 @@ pub struct CommandAsk {
     /// Its arguments, valid against its input.
     pub args: Map<String, Value>,
     /// The labels and the assignment of the work it is part of.
+    pub attribution: Attribution,
+}
+
+/// What is about to start in a conversation, as the plugins that decide on
+/// it are asked.
+pub struct RunAsk {
+    pub conversation: ConversationId,
+    pub action: RunAction,
+    /// The subagent the message is for; none for the main agent.
+    pub agent: Option<NodeId>,
+    pub message: Option<RunMessage>,
+    /// The labels and the assignment the message was given.
     pub attribution: Attribution,
 }
 
@@ -2878,20 +2959,6 @@ impl RequestPort {
             PortMessage::DeviceGitFetch { device, url, marker } => PortAnswer::GitTree {
                 tree: product.device_git_fetch(&device, &url, &marker).await?,
             },
-            PortMessage::Workspaces => {
-                let workspaces = shared.store.workspaces().await.map_err(storage)?;
-                let current = match &self.conversation {
-                    Some(conversation) => shared
-                        .store
-                        .conversation_workspace(conversation.clone())
-                        .await
-                        .map_err(storage)?,
-                    None => None,
-                };
-                PortAnswer::Workspaces {
-                    workspaces: UserWorkspaces { workspaces, current },
-                }
-            }
             PortMessage::WorkTabs => {
                 let registry = shared.registry();
                 let registered = &registry.plugins[self.plugin];
@@ -3025,6 +3092,12 @@ impl RequestPort {
             },
             PortMessage::Conversation { conversation } => PortAnswer::Conversation {
                 conversation: product.conversation_facts(&conversation).await?,
+            },
+            PortMessage::Transcript { conversation, agent, at } => PortAnswer::Transcript {
+                page: Box::new(product.transcript(&conversation, agent, at).await?),
+            },
+            PortMessage::AskModel { conversation, ask } => PortAnswer::Asked {
+                text: product.ask_model(&conversation, ask, &self.cancel).await?,
             },
             PortMessage::Reach { conversation, agent } => PortAnswer::Reach {
                 reach: product.reach(&conversation, agent, &self.cancel).await?,

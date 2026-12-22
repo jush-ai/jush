@@ -1,24 +1,26 @@
-//! The conversation index of the control store.
+//! The conversation index of the core's store.
 //!
 //! For each conversation it holds:
 //!
-//! - the owner, title, archive and pin state;
-//! - the place in the sidebar and the read revision;
 //! - the target and the execution-context revision;
 //! - the model selection, which is the conversation's model settings
-//!   (`crates/shared-types/src/catalog.rs`).
+//!   (`crates/shared-types/src/catalog.rs`), and what else a program sets
+//!   for its agents;
+//! - whether its device resources are released.
 //!
-//! The agent tree itself is in the conversation's own database.
+//! The agent tree itself is in the conversation's own database. What a list
+//! of conversations shows beside this, such as titles, an order or an
+//! archive, is its keeper's, the server or the program that embeds the core.
 //!
 //! A conversation's id is the one the web app chose, kept in the case it arrived
 //! in and compared without case, so an id another conversation holds in any
 //! spelling is taken.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jush_shared_types::{ModelSelection, Timestamp};
 use jush_web_api_protocol::conversations::{ConversationTarget, ModelChoice};
-use jush_web_api_protocol::ids::{BrowserProfileName, ConversationId, DeviceId, ProjectId, WorkspaceId};
+use jush_web_api_protocol::ids::{BrowserProfileName, ConversationId, DeviceId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -26,27 +28,12 @@ use super::StorageError;
 use super::columns::{decode, instant, json, to_json};
 use super::store::CoreStore;
 use super::devices::CLOUD_NAME;
-use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
-use super::projects::ProjectRecord;
+use super::selection::{Selection, Unselectable, execution_target, select};
 
 /// A conversation as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationRecord {
     pub id: ConversationId,
-    /// The workspace it is in.
-    pub workspace: WorkspaceId,
-    /// Its title; none while it is the placeholder, which holds no words
-    /// and which the page shows in the reader's language.
-    pub title: Option<String>,
-    /// When it was archived; none while it is not.
-    pub archived_at: Option<Timestamp>,
-    pub pinned: bool,
-    /// The output revision the user last acknowledged; it only moves
-    /// forward.
-    pub read_revision: u64,
-    /// The latest end of a turn the user asked for, which alone marks the
-    /// conversation unread, while it is above `read_revision`.
-    pub asked_end: AskedEnd,
     /// Where it runs (`crates/core-store/src/selection.rs`).
     pub target: Selection,
     /// Advanced by every change of the conversation's execution context,
@@ -57,23 +44,18 @@ pub struct ConversationRecord {
     pub model: Option<ModelSelection>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
-    /// The revision of the conversation's draft, 0 before its first save.
-    pub draft_revision: u64,
-    /// How many messages the conversation keeps saved for later.
-    pub saved: u64,
-    /// The revision of that list, 0 before its first change.
-    pub saved_revision: u64,
+    /// Whether its devices hold nothing of it: released, and not used
+    /// since.
+    pub released: bool,
     /// The revision of the conversation's work, 0 before its first
     /// change.
     pub work_revision: u64,
     /// The revision of the conversation's attached devices, raised by each
     /// change of them; 0 before the first.
     pub devices_revision: u64,
-    /// How many calls of the conversation's plugins wait for the user.
-    pub waits_for_user: u64,
-    /// How many of those the user has not read yet: none has been
-    /// acknowledged since it was raised (`mark_conversation_read`).
-    pub unread_waits_for_user: u64,
+    /// When each call of the conversation's plugins that waits for the user
+    /// said so, oldest first.
+    pub waits: Vec<Timestamp>,
     /// The browser profile it names, whose Chrome its browser shares with
     /// every conversation that names it on the device; none for a profile
     /// of its own.
@@ -93,28 +75,6 @@ pub struct ConversationRecord {
     /// the user set on their model
     /// (`crates/shared-types/src/context_limit.rs`).
     pub context_limit: Option<u32>,
-}
-
-impl ConversationRecord {
-    /// Whether it is archived.
-    pub fn archived(&self) -> bool {
-        self.archived_at.is_some()
-    }
-
-    /// The end of a turn the user asked for that the user has not read.
-    pub fn unread_end(&self) -> Option<AskedEnd> {
-        (self.asked_end.revision > self.read_revision).then_some(self.asked_end)
-    }
-}
-
-/// The end of a turn the user asked for, as the index keeps it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AskedEnd {
-    /// The conversation's output revision at the rest after it; 0 before
-    /// the first.
-    pub revision: u64,
-    /// Whether it ended with an error rather than an answer.
-    pub failed: bool,
 }
 
 /// A change a user asks of a conversation, which `Core::transition`
@@ -167,26 +127,19 @@ pub enum ExecutionTarget {
         device_id: DeviceId,
         path: String,
     },
-    Project {
-        project_id: ProjectId,
-        device_id: DeviceId,
-        path: String,
-    },
 }
 
 impl ExecutionTarget {
     pub fn device(&self) -> Option<&DeviceId> {
         match self {
             Self::Cloud { device_id, .. } => device_id.as_ref(),
-            Self::Device { device_id, .. } | Self::Project { device_id, .. } => Some(device_id),
+            Self::Device { device_id, .. } => Some(device_id),
         }
     }
 
     pub fn path(&self) -> &str {
         match self {
-            Self::Cloud { path, .. } | Self::Device { path, .. } | Self::Project { path, .. } => {
-                path
-            }
+            Self::Cloud { path, .. } | Self::Device { path, .. } => path,
         }
     }
 }
@@ -204,12 +157,9 @@ pub struct TargetSwitch {
 /// applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordChange {
-    /// Archive, or restore.
-    Archived(bool),
-    /// A rename: a title other than the current one, which becomes the
-    /// user's.
-    Title(String),
-    Pinned(bool),
+    /// Its devices hold nothing of it from now on, or hold it again. A
+    /// release ends its waits for the user.
+    Released(bool),
     /// The conversation's new model selection.
     Model(ModelSelection),
     /// The browser profile it names now; none for a profile of its own.
@@ -250,19 +200,11 @@ pub enum ChangeOutcome {
     Unchanged,
     /// No conversation has the id.
     Missing,
-    /// The conversation is archived, and the change is not its restore.
-    Archived,
 }
 
-/// What a new conversation starts with; by default the Cloud, the placeholder
-/// title and no model.
+/// What a new conversation starts with; by default the Cloud and no model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationStart {
-    /// The workspace it is in, the owner's.
-    pub workspace: WorkspaceId,
-    /// The user's title; the placeholder, which holds no words, when none.
-    pub title: Option<String>,
-    pub pinned: bool,
     pub target: ConversationTarget,
     pub model: Option<ModelSelection>,
     pub browser_profile: Option<BrowserProfileName>,
@@ -272,14 +214,9 @@ pub struct ConversationStart {
     pub context_limit: Option<u32>,
 }
 
-impl ConversationStart {
-    /// A new conversation of `workspace` on the Cloud, with the placeholder
-    /// title and no model.
-    pub fn in_workspace(workspace: WorkspaceId) -> Self {
+impl Default for ConversationStart {
+    fn default() -> Self {
         Self {
-            workspace,
-            title: None,
-            pinned: false,
             target: ConversationTarget::Cloud { path: None },
             model: None,
             browser_profile: None,
@@ -304,35 +241,18 @@ pub enum Creation {
     Unselectable(Unselectable),
 }
 
-/// The order within the active or the archived conversations: the last
-/// archived first, which leaves the active ones, none archived, to the
-/// sidebar's order, pinned first, then by the user's order. What was archived
-/// at one moment, a project's conversations, keeps that order too.
-const CONVERSATION_ORDER: &str = "archived_at DESC, pinned DESC, sort_order, id";
-
-const CONVERSATION_COLUMNS: &str = "id, workspace_id, title, title_origin, archived_at, pinned, read_revision,
-     asked_end_revision, asked_end_failed, target_kind, target_device_id,
-     target_path, target_project_id, target_worktree_name, target_worktree_path, context_version, model,
-     created_at, updated_at, devices_revision, browser_profile, browser_profile_revision,
+const CONVERSATION_COLUMNS: &str = "id, target_kind, target_device_id, target_path, context_version, model,
+     created_at, updated_at, released, devices_revision, browser_profile, browser_profile_revision,
      system_prompt, commands, plugin_versions, context_limit,
-     COALESCE((SELECT revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS draft_revision,
-     COALESCE((SELECT saved_revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS saved_revision,
-     (SELECT count(*) FROM saved_messages
-      WHERE conversation_id = conversations.id
-         OR project_id = (SELECT id FROM projects
-                            WHERE id = conversations.target_project_id AND saved_scope = 'project')) AS saved,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
-     (SELECT count(*) FROM waits_for_user WHERE conversation_id = conversations.id) AS waits_for_user,
-     (SELECT count(*) FROM waits_for_user WHERE conversation_id = conversations.id AND NOT read) AS unread_waits_for_user";
+     (SELECT json_group_array(said_at ORDER BY said_at) FROM waits_for_user
+      WHERE conversation_id = conversations.id) AS waits";
 
 /// A selection as its typed columns: the kind and what the kind names.
 pub struct TargetColumns {
     pub kind: &'static str,
     pub device: Option<String>,
     pub path: Option<String>,
-    pub project: Option<String>,
-    pub worktree_name: Option<String>,
-    pub worktree_path: Option<String>,
 }
 
 impl TargetColumns {
@@ -342,70 +262,47 @@ impl TargetColumns {
                 kind: "cloud",
                 device: None,
                 path: path.clone(),
-                project: None,
-                worktree_name: None,
-                worktree_path: None,
             },
             Selection::Home { device_id } => Self {
                 kind: "home",
                 device: Some(device_id.as_str().to_owned()),
                 path: None,
-                project: None,
-                worktree_name: None,
-                worktree_path: None,
-            },
-            Selection::Project {
-                project_id,
-                device_id,
-                path,
-                worktree,
-            } => Self {
-                kind: "project",
-                device: Some(device_id.as_str().to_owned()),
-                path: Some(path.clone()),
-                project: Some(project_id.as_str().to_owned()),
-                worktree_name: worktree.as_ref().map(|worktree| worktree.name.clone()),
-                worktree_path: worktree.as_ref().map(|worktree| worktree.path.clone()),
             },
             Selection::Directory { device_id, path } => Self {
                 kind: "device",
                 device: Some(device_id.as_str().to_owned()),
                 path: Some(path.clone()),
-                project: None,
-                worktree_name: None,
-                worktree_path: None,
             },
         }
     }
 }
 
 impl CoreStore {
-    /// The owner's conversation of `id`, which is created when no conversation has
-    /// the id.
-    ///
-    /// The new conversation is first in the sidebar, as `start` says, with
-    /// its devices attached, all in one step. A retry finds the one it created,
-    /// in the spelling it was created with, and applies nothing of `start`.
+    /// The conversation of `id`, which is created as `start` says when no
+    /// conversation has the id. A retry finds the one it created, in the
+    /// spelling it was created with, and applies nothing of `start`.
     pub async fn create_conversation(
         &self,
         id: ConversationId,
         start: ConversationStart,
     ) -> Result<Creation, StorageError> {
-        Ok(self.create_conversation_selecting(id, start).await?.0)
-    }
-
-    /// [`create_conversation`](Self::create_conversation), with the
-    /// project its directory's selection made, if it did.
-    pub async fn create_conversation_selecting(
-        &self,
-        id: ConversationId,
-        start: ConversationStart,
-    ) -> Result<(Creation, Option<ProjectRecord>), StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
             let created = create_in(&transaction, &id, &start, now)?;
             transaction.commit()?;
             Ok(created)
+        })
+        .await
+    }
+
+    /// The id of every conversation.
+    pub async fn conversation_ids(&self) -> Result<BTreeSet<ConversationId>, StorageError> {
+        self.call(|connection, _| {
+            connection
+                .prepare_cached("SELECT id FROM conversations")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .map(|id| decode("conversations", "id", ConversationId::try_from(id?)))
+                .collect()
         })
         .await
     }
@@ -469,44 +366,24 @@ impl CoreStore {
         .await
     }
 
-    /// The conversations: archived (`Some(true)`), active (`Some(false)`), or
-    /// both in one snapshot (`None`), in their order (last archived first, or
-    /// the sidebar's).
-    pub async fn conversations(
-        &self,
-        archived: Option<bool>,
-    ) -> Result<Vec<ConversationRecord>, StorageError> {
+    /// The conversations, the one last active first.
+    pub async fn conversations(&self) -> Result<Vec<ConversationRecord>, StorageError> {
         self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT {CONVERSATION_COLUMNS} FROM conversations ORDER BY updated_at DESC, id"
+            ))?;
+            let mut rows = statement.query([])?;
             let mut conversations = Vec::new();
-            match archived {
-                Some(archived) => {
-                    let mut statement = connection.prepare_cached(&format!(
-                        "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE (archived_at IS NOT NULL) = ?1
-                         ORDER BY {CONVERSATION_ORDER}"
-                    ))?;
-                    let mut rows = statement.query(params![archived])?;
-                    while let Some(row) = rows.next()? {
-                        conversations.push(conversation_row(row)?);
-                    }
-                }
-                None => {
-                    let mut statement = connection.prepare_cached(&format!(
-                        "SELECT {CONVERSATION_COLUMNS} FROM conversations
-                         ORDER BY archived_at IS NOT NULL, {CONVERSATION_ORDER}"
-                    ))?;
-                    let mut rows = statement.query([])?;
-                    while let Some(row) = rows.next()? {
-                        conversations.push(conversation_row(row)?);
-                    }
-                }
+            while let Some(row) = rows.next()? {
+                conversations.push(conversation_row(row)?);
             }
             Ok(conversations)
         })
         .await
     }
 
-    /// The owner's conversations a device is to hold residents for: those not
-    /// archived whose target resolves to `device`, or that `device` is
+    /// The conversations a device is to hold residents for: those not
+    /// released whose target resolves to `device`, or that `device` is
     /// attached to. A target that cannot be resolved holds nothing.
     pub async fn conversations_on(
         &self,
@@ -518,7 +395,7 @@ impl CoreStore {
                 .query_map([device.as_str()], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             let mut statement = connection.prepare(&format!(
-                "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE archived_at IS NULL"
+                "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE NOT released"
             ))?;
             let mut rows = statement.query(params![])?;
             let mut held = Vec::new();
@@ -531,65 +408,6 @@ impl CoreStore {
                 }
             }
             Ok(held)
-        })
-        .await
-    }
-
-    /// The ids of the owner's conversations in the order the product state
-    /// lists them: the active ones in sidebar order, then the archived ones,
-    /// the last archived first.
-    pub async fn conversation_order(
-        &self,
-    ) -> Result<Vec<ConversationId>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection.prepare(&format!(
-                "SELECT id FROM conversations ORDER BY archived_at IS NOT NULL, {CONVERSATION_ORDER}"
-            ))?;
-            let mut rows = statement.query([])?;
-            let mut ids = Vec::new();
-            while let Some(row) = rows.next()? {
-                ids.push(decode(
-                    "conversations",
-                    "id",
-                    ConversationId::try_from(row.get::<_, String>(0)?),
-                )?);
-            }
-            Ok(ids)
-        })
-        .await
-    }
-
-    /// Acknowledges the output up to `revision`, and the waits for the user;
-    /// an acknowledgement never moves the read revision back. A wait said
-    /// later is unread. Answers whether anything changed.
-    pub async fn mark_conversation_read(
-        &self,
-        id: ConversationId,
-        revision: u64,
-    ) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            let transaction = connection.transaction()?;
-            let read = read_output(&transaction, &id, revision)?;
-            let waits = transaction.execute(
-                "UPDATE waits_for_user SET read = 1 WHERE conversation_id = ?1 AND NOT read",
-                [id.as_str()],
-            )?;
-            transaction.commit()?;
-            Ok(read + waits > 0)
-        })
-        .await
-    }
-
-    /// Keeps `end` as the conversation's latest end of a turn the user asked
-    /// for, unless it keeps a later one. Answers whether it changed.
-    pub async fn keep_asked_end(&self, id: ConversationId, end: AskedEnd) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            Ok(connection.execute(
-                "UPDATE conversations SET asked_end_revision = ?2, asked_end_failed = ?3
-                 WHERE id = ?1
-                   AND (asked_end_revision < ?2 OR (asked_end_revision = ?2 AND asked_end_failed <> ?3))",
-                params![id.as_str(), revision_column(end.revision), end.failed],
-            )? > 0)
         })
         .await
     }
@@ -657,9 +475,27 @@ impl CoreStore {
         .await
     }
 
-    /// Applies `change` in one transaction. An archived conversation takes
-    /// nothing but its restore; a rename that repeats the current title
-    /// changes nothing, so the title keeps its origin.
+    /// Releases those of the conversations `ids` that are not, before the
+    /// core opens: their devices, none connected yet, hear of it from the
+    /// record. Answers how many were not.
+    pub async fn settle_released(&self, ids: Vec<ConversationId>) -> Result<usize, StorageError> {
+        self.call(move |connection, _| {
+            let transaction = connection.transaction()?;
+            let mut settled = 0;
+            {
+                let mut release =
+                    transaction.prepare_cached("UPDATE conversations SET released = 1 WHERE id = ?1 AND NOT released")?;
+                for id in &ids {
+                    settled += release.execute([id.as_str()])?;
+                }
+            }
+            transaction.commit()?;
+            Ok(settled)
+        })
+        .await
+    }
+
+    /// Applies `change` in one transaction.
     pub async fn change_conversation(
         &self,
         id: ConversationId,
@@ -667,33 +503,27 @@ impl CoreStore {
     ) -> Result<ChangeOutcome, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
-            let archived: Option<bool> = transaction
-                .query_row("SELECT archived_at IS NOT NULL FROM conversations WHERE id = ?1", [id.as_str()], |row| row.get(0))
+            let exists: Option<i64> = transaction
+                .query_row("SELECT 1 FROM conversations WHERE id = ?1", [id.as_str()], |row| row.get(0))
                 .optional()?;
-            let Some(archived) = archived else {
+            if exists.is_none() {
                 return Ok(ChangeOutcome::Missing);
-            };
-            if archived && !matches!(change, RecordChange::Archived(_)) {
-                return Ok(ChangeOutcome::Archived);
             }
             match &change {
-                RecordChange::Archived(archived) => {
-                    // An archive ends the waits for the user.
-                    if *archived {
-                        archive_in(&transaction, &id, now)?;
-                    } else {
-                        restore_in(&transaction, &id, now)?;
+                RecordChange::Released(released) => {
+                    if *released {
+                        transaction.execute("DELETE FROM waits_for_user WHERE conversation_id = ?1", [id.as_str()])?;
                     }
-                    1
+                    let changed = transaction.execute(
+                        "UPDATE conversations SET released = ?2 WHERE id = ?1 AND released <> ?2",
+                        params![id.as_str(), released],
+                    )?;
+                    if changed == 0 {
+                        transaction.commit()?;
+                        return Ok(ChangeOutcome::Unchanged);
+                    }
+                    changed
                 }
-                RecordChange::Title(title) => transaction.execute(
-                    "UPDATE conversations SET title = ?2, title_origin = 'user' WHERE id = ?1 AND title <> ?2",
-                    params![id.as_str(), title],
-                )?,
-                RecordChange::Pinned(pinned) => transaction.execute(
-                    "UPDATE conversations SET pinned = ?2 WHERE id = ?1",
-                    params![id.as_str(), pinned],
-                )?,
                 RecordChange::Model(model) => transaction.execute(
                     "UPDATE conversations SET model = ?2 WHERE id = ?1",
                     params![id.as_str(), to_json(model)],
@@ -744,9 +574,8 @@ impl CoreStore {
         .await
     }
 
-    /// The selection `to` names for `owner`'s conversation `id`, as a move
-    /// there would make it, without making anything: a project it would
-    /// make is not one the conversation's selection can equal.
+    /// The selection `to` names for the conversation `id`, as a move there
+    /// would make it, without making anything.
     pub async fn selection_for(
         &self,
         id: ConversationId,
@@ -755,10 +584,7 @@ impl CoreStore {
         self.call(move |connection, now| {
             // Dropped without a commit: it rolls back.
             let transaction = connection.transaction()?;
-            let Some(workspace) = conversation_workspace(&transaction, &id)? else {
-                return Ok(Err(Unselectable::WorkspaceNotFound));
-            };
-            Ok(select(&transaction, &workspace, &id, &to, now)?.map(|selected| selected.selection))
+            select(&transaction, &id, &to, now)
         })
         .await
     }
@@ -775,46 +601,7 @@ impl CoreStore {
             .await
     }
 
-    /// Makes `title`, from the first message, the conversation's while its
-    /// title is still the placeholder; answers whether it did, which makes
-    /// this send the one a generated title follows.
-    pub async fn title_from_first_message(
-        &self,
-        id: ConversationId,
-        title: String,
-    ) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            let changed = connection.execute(
-                "UPDATE conversations SET title = ?2, title_origin = 'message'
-                 WHERE id = ?1 AND title_origin = 'placeholder'",
-                params![id.as_str(), title],
-            )?;
-            Ok(changed == 1)
-        })
-        .await
-    }
-
-    /// Writes the generated `title` while the title is still `from`, the one
-    /// its request began from, in the statement that checks it, so a rename
-    /// that landed meanwhile stays. Answers whether it was written.
-    pub async fn generated_title(
-        &self,
-        id: ConversationId,
-        title: String,
-        from: String,
-    ) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            let written = connection.execute(
-                "UPDATE conversations SET title = ?2, title_origin = 'generated' WHERE id = ?1 AND title = ?3",
-                params![id.as_str(), title, from],
-            )?;
-            Ok(written == 1)
-        })
-        .await
-    }
-
-    /// Records activity in the conversation now. Activity never reorders the
-    /// sidebar.
+    /// Records activity in the conversation now.
     pub async fn touch_conversation(&self, id: ConversationId) -> Result<(), StorageError> {
         self.call(move |connection, now| {
             connection.execute(
@@ -835,27 +622,21 @@ pub(crate) fn create_in(
     id: &ConversationId,
     start: &ConversationStart,
     now: Timestamp,
-) -> Result<(Creation, Option<ProjectRecord>), StorageError> {
+) -> Result<Creation, StorageError> {
     if reserved(transaction, id)? {
-        return Ok((Creation::Unavailable, None));
+        return Ok(Creation::Unavailable);
     }
     if let Some(record) = conversation_by_id(transaction, id)? {
-        return Ok((Creation::Existing(record), None));
+        return Ok(Creation::Existing(record));
     }
-    if !super::workspaces::owns(transaction, &start.workspace)? {
-        return Ok((Creation::Unselectable(Unselectable::WorkspaceNotFound), None));
-    }
-    let Selected { selection, made } = match select(transaction, &start.workspace, id, &start.target, now)? {
-        Ok(selected) => selected,
-        Err(reason) => return Ok((Creation::Unselectable(reason), None)),
+    let selection = match select(transaction, id, &start.target, now)? {
+        Ok(selection) => selection,
+        Err(reason) => return Ok(Creation::Unselectable(reason)),
     };
     let inserted = insert_conversation(
         transaction,
         &NewConversation {
             id,
-            workspace: &start.workspace,
-            title: start.title.as_deref(),
-            pinned: start.pinned,
             target: &selection,
             model: start.model.as_ref(),
             browser_profile: start.browser_profile.as_ref(),
@@ -873,9 +654,9 @@ pub(crate) fn create_in(
         reason: "a conversation just created or found is missing".into(),
     })?;
     Ok(if inserted == 1 {
-        (Creation::Created(record), made)
+        Creation::Created(record)
     } else {
-        (Creation::Existing(record), None)
+        Creation::Existing(record)
     })
 }
 
@@ -895,21 +676,9 @@ pub(crate) fn reserved(connection: &Connection, id: &ConversationId) -> Result<b
         .is_some())
 }
 
-/// Moves the conversation's read revision forward to `revision`, never back.
-fn read_output(connection: &Connection, id: &ConversationId, revision: u64) -> Result<usize, StorageError> {
-    Ok(connection.execute(
-        "UPDATE conversations SET read_revision = ?2 WHERE id = ?1 AND read_revision < ?2",
-        params![id.as_str(), revision_column(revision)],
-    )?)
-}
-
-/// A conversation as it enters the index, seen live as it is created.
+/// A conversation as it enters the index.
 pub struct NewConversation<'a> {
     pub id: &'a ConversationId,
-    pub workspace: &'a WorkspaceId,
-    /// The user's title, origin `user`; none for the placeholder.
-    pub title: Option<&'a str>,
-    pub pinned: bool,
     pub target: &'a Selection,
     pub model: Option<&'a ModelSelection>,
     pub browser_profile: Option<&'a BrowserProfileName>,
@@ -924,37 +693,26 @@ pub struct NewConversation<'a> {
     pub at: Timestamp,
 }
 
-/// Inserts `new` first in its owner's sidebar, unarchived, unless a
-/// conversation has its id in any spelling; answers the rows it inserted.
+/// Inserts `new`, unless a conversation has its id in any spelling; answers
+/// the rows it inserted.
 pub fn insert_conversation(
     connection: &Connection,
     new: &NewConversation<'_>,
 ) -> Result<usize, StorageError> {
     let target = TargetColumns::of(new.target);
     let inserted = connection.execute(
-        "INSERT INTO conversations (id, title, title_origin, pinned, sort_order,
-           read_revision, target_kind, target_device_id, target_path, target_project_id, context_version,
-           model, created_at, updated_at, target_worktree_name, target_worktree_path, workspace_id,
-           browser_profile, system_prompt, commands, plugin_versions, context_limit)
-         VALUES (?1, ?2, ?3, ?10,
-           (SELECT COALESCE(MIN(sort_order), 0) - 1 FROM conversations),
-           0, ?4, ?5, ?6, ?7, ?11, ?8, ?9, ?9, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+        "INSERT INTO conversations (id, target_kind, target_device_id, target_path, context_version, model,
+           created_at, updated_at, browser_profile, system_prompt, commands, plugin_versions, context_limit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT (id) DO NOTHING",
         params![
             new.id.as_str(),
-            new.title.unwrap_or_default(),
-            if new.title.is_some() { "user" } else { "placeholder" },
             target.kind,
             target.device,
             target.path,
-            target.project,
+            revision_column(new.context_version),
             new.model.map(to_json),
             new.at.as_millisecond(),
-            new.pinned,
-            revision_column(new.context_version),
-            target.worktree_name,
-            target.worktree_path,
-            new.workspace.as_str(),
             new.browser_profile.map(BrowserProfileName::as_str),
             new.system_prompt,
             new.commands.map(|commands| to_json(&commands)),
@@ -990,34 +748,6 @@ pub fn conversation_by_id(
 }
 
 /// A `conversations` row, read from its columns in `CONVERSATION_COLUMNS`.
-/// A conversation's title: none for the placeholder, whose column is
-/// empty, and the words of any other origin, which are never empty.
-fn title_row(row: &Row<'_>) -> Result<Option<String>, StorageError> {
-    let title: String = row.get("title")?;
-    let placeholder = row.get::<_, String>("title_origin")? == "placeholder";
-    if placeholder != title.is_empty() {
-        return Err(StorageError::Corrupt {
-            table: "conversations",
-            column: "title",
-            reason: "a placeholder title holds words, or another title none".into(),
-        });
-    }
-    Ok((!placeholder).then_some(title))
-}
-
-/// The workspace the conversation `id` is in; none when no conversation has
-/// the id.
-pub(crate) fn conversation_workspace(
-    connection: &Connection,
-    id: &ConversationId,
-) -> Result<Option<WorkspaceId>, StorageError> {
-    connection
-        .query_row("SELECT workspace_id FROM conversations WHERE id = ?1", [id.as_str()], |row| row.get::<_, String>(0))
-        .optional()?
-        .map(|workspace| decode("conversations", "workspace_id", WorkspaceId::try_from(workspace)))
-        .transpose()
-}
-
 fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
     const TABLE: &str = "conversations";
     let model: Option<String> = row.get("model")?;
@@ -1028,26 +758,6 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "id",
             ConversationId::try_from(row.get::<_, String>("id")?),
         )?,
-        workspace: decode(TABLE, "workspace_id", WorkspaceId::try_from(row.get::<_, String>("workspace_id")?))?,
-        title: title_row(row)?,
-        archived_at: row
-            .get::<_, Option<i64>>("archived_at")?
-            .map(|millisecond| decode(TABLE, "archived_at", Timestamp::from_millisecond(millisecond)))
-            .transpose()?,
-        pinned: row.get("pinned")?,
-        read_revision: decode(
-            TABLE,
-            "read_revision",
-            u64::try_from(row.get::<_, i64>("read_revision")?),
-        )?,
-        asked_end: AskedEnd {
-            revision: decode(
-                TABLE,
-                "asked_end_revision",
-                u64::try_from(row.get::<_, i64>("asked_end_revision")?),
-            )?,
-            failed: row.get("asked_end_failed")?,
-        },
         target: target_row(row)?,
         context_version: decode(
             TABLE,
@@ -1057,21 +767,7 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
         model,
         created_at: instant(row, TABLE, "created_at")?,
         updated_at: instant(row, TABLE, "updated_at")?,
-        draft_revision: decode(
-            "conversation_drafts",
-            "revision",
-            u64::try_from(row.get::<_, i64>("draft_revision")?),
-        )?,
-        saved: decode(
-            "saved_messages",
-            "id",
-            u64::try_from(row.get::<_, i64>("saved")?),
-        )?,
-        saved_revision: decode(
-            "conversation_drafts",
-            "saved_revision",
-            u64::try_from(row.get::<_, i64>("saved_revision")?),
-        )?,
+        released: row.get("released")?,
         work_revision: decode(
             "conversation_work",
             "revision",
@@ -1082,16 +778,10 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "devices_revision",
             u64::try_from(row.get::<_, i64>("devices_revision")?),
         )?,
-        waits_for_user: decode(
-            "waits_for_user",
-            "call",
-            u64::try_from(row.get::<_, i64>("waits_for_user")?),
-        )?,
-        unread_waits_for_user: decode(
-            "waits_for_user",
-            "read",
-            u64::try_from(row.get::<_, i64>("unread_waits_for_user")?),
-        )?,
+        waits: decode("waits_for_user", "said_at", serde_json::from_str::<Vec<i64>>(&row.get::<_, String>("waits")?))?
+            .into_iter()
+            .map(|said| decode("waits_for_user", "said_at", Timestamp::from_millisecond(said)))
+            .collect::<Result<_, _>>()?,
         browser_profile: row
             .get::<_, Option<String>>("browser_profile")?
             .map(|name| decode(TABLE, "browser_profile", BrowserProfileName::try_from(name)))
@@ -1141,21 +831,6 @@ fn target_row(row: &Row<'_>) -> Result<Selection, StorageError> {
             device_id: device()?,
             path: path_of(path)?,
         },
-        "project" => {
-            let project: Option<String> = row.get("target_project_id")?;
-            let name: Option<String> = row.get("target_worktree_name")?;
-            let worktree: Option<String> = row.get("target_worktree_path")?;
-            Selection::Project {
-                project_id: decode(
-                    TABLE,
-                    "target_project_id",
-                    ProjectId::try_from(project.unwrap_or_default()),
-                )?,
-                device_id: device()?,
-                path: path_of(path)?,
-                worktree: name.zip(worktree).map(|(name, path)| Worktree { name, path }),
-            }
-        }
         other => {
             return Err(StorageError::Corrupt {
                 table: TABLE,
@@ -1205,36 +880,6 @@ impl AttachedDevice {
 }
 
 impl CoreStore {
-    /// The workspaces whose conversations run on `device`, as their primary
-    /// device, the Cloud's included, or an attached one; an archived
-    /// conversation runs nowhere.
-    pub async fn device_workspaces(&self, device: DeviceId) -> Result<Vec<WorkspaceId>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(
-                "SELECT DISTINCT workspace_id FROM conversations
-                 WHERE archived_at IS NULL
-                   AND (target_device_id = ?1
-                        OR id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
-                        OR (target_kind = 'cloud' AND EXISTS (
-                              SELECT 1 FROM devices
-                              WHERE devices.id = ?1
-                                AND devices.kind = 'managed' AND devices.machine = 'cloud')))
-                 ORDER BY workspace_id",
-            )?;
-            let mut rows = statement.query(params![device.as_str()])?;
-            let mut workspaces = Vec::new();
-            while let Some(row) = rows.next()? {
-                workspaces.push(decode(
-                    "conversations",
-                    "workspace_id",
-                    WorkspaceId::try_from(row.get::<_, String>(0)?),
-                )?);
-            }
-            Ok(workspaces)
-        })
-        .await
-    }
-
     /// The conversation's attached devices, first attached first.
     pub async fn attached_devices(
         &self,
@@ -1270,14 +915,9 @@ pub struct SwitchEnds {
 /// What a target switch's write did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchWrite {
-    /// The switch is made: where it went from and to, the execution-context
-    /// revision it made, and the project its destination's selection
-    /// made, if it did.
-    Switched {
-        switch: TargetSwitch,
-        revision: u64,
-        made: Option<ProjectRecord>,
-    },
+    /// The switch is made: where it went from and to, and the
+    /// execution-context revision it made.
+    Switched { switch: TargetSwitch, revision: u64 },
     /// The destination selects what the conversation has: nothing changed.
     Unchanged,
     /// The selection is no longer the one the switch started from.
@@ -1289,13 +929,12 @@ impl CoreStore {
     /// The target switch's write, against `expected`, the selection the switch
     /// started from, and `from`, what it resolved to.
     ///
-    /// It selects `to`'s directory, which makes its project when the user has
-    /// none (`crates/core-store/src/selection.rs`), all in one transaction,
-    /// so of two switches from one selection exactly one wins.
+    /// It selects `to`'s directory (`crates/core-store/src/selection.rs`),
+    /// all in one transaction, so of two switches from one selection exactly
+    /// one wins.
     ///
     /// The winner records the switch for every node's next context block and
-    /// advances the execution-context revision, which it answers. An archived
-    /// conversation does not move.
+    /// advances the execution-context revision, which it answers.
     pub async fn switch_conversation_target(
         &self,
         id: ConversationId,
@@ -1306,11 +945,8 @@ impl CoreStore {
     ) -> Result<SwitchWrite, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
-            let Some(workspace) = conversation_workspace(&transaction, &id)? else {
-                return Ok(SwitchWrite::Conflict);
-            };
-            let Selected { selection, made } = match select(&transaction, &workspace, &id, &to, now)? {
-                Ok(selected) => selected,
+            let selection = match select(&transaction, &id, &to, now)? {
+                Ok(selection) => selection,
                 Err(reason) => return Ok(SwitchWrite::Unselectable(reason)),
             };
             if selection == expected {
@@ -1325,27 +961,20 @@ impl CoreStore {
             // `IS` compares NULL as equal to NULL, which `=` does not.
             let revision: Option<i64> = transaction.query_row(
                 "UPDATE conversations SET target_kind = ?2, target_device_id = ?3, target_path = ?4,
-                   target_project_id = ?5, target_worktree_name = ?12, target_worktree_path = ?13,
-                   last_switch = ?6, last_switch_revision = context_version + 1,
-                   context_version = context_version + 1, updated_at = ?7
-                 WHERE id = ?1 AND archived_at IS NULL AND target_kind = ?8 AND target_device_id IS ?9
-                   AND target_path IS ?10 AND target_project_id IS ?11 AND target_worktree_path IS ?14
+                   last_switch = ?5, last_switch_revision = context_version + 1,
+                   context_version = context_version + 1, updated_at = ?6
+                 WHERE id = ?1 AND target_kind = ?7 AND target_device_id IS ?8 AND target_path IS ?9
                  RETURNING context_version",
                 params![
                     id.as_str(),
                     target.kind,
                     target.device,
                     target.path,
-                    target.project,
                     to_json(&switch),
                     now.as_millisecond(),
                     before.kind,
                     before.device,
-                    before.path,
-                    before.project,
-                    target.worktree_name,
-                    target.worktree_path,
-                    before.worktree_path
+                    before.path
                 ],
                 |row| row.get(0),
             ).optional()?;
@@ -1353,14 +982,6 @@ impl CoreStore {
                 return Ok(SwitchWrite::Conflict);
             };
             let revision = decode("conversations", "context_version", u64::try_from(revision))?;
-            let project = |columns: &TargetColumns| {
-                columns
-                    .project
-                    .as_ref()
-                    .map(|id| decode("conversations", "target_project_id", ProjectId::try_from(id.as_str())))
-                    .transpose()
-            };
-            super::saved::moved(&transaction, &id, project(&before)?.as_ref(), project(&target)?.as_ref(), now)?;
             if let Some(arriving) = &ends.arriving {
                 let removed = transaction.execute(
                     "DELETE FROM conversation_devices WHERE conversation_id = ?1 AND device_id = ?2",
@@ -1390,53 +1011,10 @@ impl CoreStore {
                 raise_devices_revision(&transaction, &id)?;
             }
             transaction.commit()?;
-            Ok(SwitchWrite::Switched { switch, revision, made })
+            Ok(SwitchWrite::Switched { switch, revision })
         })
         .await
     }
-}
-
-/// Archives the conversation `id` at `now`; one archived already keeps its
-/// time. An archive ends the waits for the user.
-pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
-    connection.execute("DELETE FROM waits_for_user WHERE conversation_id = ?1", [id.as_str()])?;
-    connection.execute(
-        "UPDATE conversations SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
-        params![id.as_str(), now.as_millisecond()],
-    )?;
-    Ok(())
-}
-
-/// Restores the conversation `id`. One whose project was deleted while it
-/// was archived brings it back (`crates/core-store/src/projects.rs`);
-/// one whose project is gone moves back to its directory, into that
-/// directory's project, made again (`crates/core-store/src/selection.rs`);
-/// one whose device was revoked meanwhile keeps its directory there.
-fn restore_in(connection: &Connection, id: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
-    connection.execute("UPDATE conversations SET archived_at = NULL WHERE id = ?1", [id.as_str()])?;
-    let Some(record) = conversation_by_id(connection, id)? else {
-        return Ok(());
-    };
-    let Selection::Project { project_id, device_id, path, worktree } = &record.target else {
-        return Ok(());
-    };
-    // A worktree's conversation goes back to the worktree, which, its
-    // project gone, is a project as any directory is.
-    let path = worktree.as_ref().map_or(path, |worktree| &worktree.path);
-    if super::projects::project_in(connection, project_id)?.is_some() {
-        super::projects::revive(connection, project_id)?;
-        return Ok(());
-    }
-    let Some(device) = super::devices::device_in(connection, device_id)? else {
-        return Ok(());
-    };
-    let selected = super::selection::project_of(connection, &record.workspace, &device, path, now)?;
-    super::devices::set_selection(connection, id, &selected.selection)?;
-    let to = match &selected.selection {
-        Selection::Project { project_id, .. } => Some(project_id),
-        _ => None,
-    };
-    super::saved::moved(connection, id, None, to, now)
 }
 
 /// The conversation's attached devices, first attached first, each by its device's
@@ -1526,9 +1104,8 @@ pub fn insert_attached_device(
     Ok(inserted)
 }
 
-/// Whether the conversation reaches `device`: its primary device, the device of
-/// its project, the user's Cloud for a conversation there, or a device
-/// attached to it.
+/// Whether the conversation reaches `device`: its primary device, the user's
+/// Cloud for a conversation there, or a device attached to it.
 fn reaches_device(
     connection: &Connection,
     conversation: &ConversationId,

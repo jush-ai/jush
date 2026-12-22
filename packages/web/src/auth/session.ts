@@ -17,7 +17,7 @@ import { apiRequest, ApiError, jsonBody, readResponse } from '../api/client'
 import { unsubscribeOnSignOut } from '../state/notifications'
 import { signalUnknownPasskey, signWithPasskey } from './webauthn'
 import { forgetAccount } from '../state/account-data'
-import { programPage } from '../program-page'
+import { programOwner } from '../program-page'
 
 type User = UserDto
 type SessionState =
@@ -103,13 +103,8 @@ export const useSession = defineStore('session', {
      * drafts: the signed-in user's, or on a program's page, its address's;
      * none before either is known.
      */
-    owner: (state): string | null => {
-      const program = programPage()
-      if (program) {
-        return `program:${program.src}`
-      }
-      return state.current.status === 'signedIn' ? state.current.user.id : null
-    },
+    owner: (state): string | null =>
+      programOwner() ?? (state.current.status === 'signedIn' ? state.current.user.id : null),
   },
   actions: {
     /**

@@ -191,13 +191,14 @@ impl Plugin for CommandPlugin {
                 Request::ConversationCreated { .. }
                 | Request::ConversationDeleted { .. }
                 | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. } => {
+                | Request::ConversationMoved { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {
@@ -234,13 +235,14 @@ impl Plugin for NoRequests {
             Request::ConversationCreated { .. }
                 | Request::ConversationDeleted { .. }
                 | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. } => {
+                | Request::ConversationMoved { .. } => {
                 "conversations"
             }
             Request::ConversationRunning { .. } => "running",
             Request::Starter { .. } => "starter messages",
             Request::Opened { .. } => "opened",
             Request::BeforeCommand { .. } => "before command",
+            Request::BeforeRun { .. } => "before run",
             Request::Subagents { .. } => "subagents",
             Request::ReadableHistory { .. } => "readable_history",
             Request::PackageMessage { .. } | Request::PackageLost { .. } => "package messages",

@@ -23,6 +23,14 @@ export function showInProgramPage(src: string): void {
   shown.value = { src: src.replace(/\/+$/, '') }
 }
 
+/**
+ * Whose the data the web browser keeps for a program's page is, such as its
+ * drafts: its address's, as no one signs in there. Null in the web app's own.
+ */
+export function programOwner(): string | null {
+  return shown.value && `program:${shown.value.src}`
+}
+
 /** The program's page the views run in, or null in the web app's own. */
 export function programPage(): ProgramPage | null {
   return shown.value

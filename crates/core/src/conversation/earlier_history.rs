@@ -96,11 +96,10 @@ impl Core {
             return Ok(Creation::Existing(record));
         }
         let (start, told) = self.resolved_start(request).await?;
-        match store.reserve_history_creation(id.clone(), start.workspace.clone()).await? {
+        match store.reserve_history_creation(id.clone()).await? {
             Reservation::Reserved => {}
             Reservation::Existing(record) => return Ok(Creation::Existing(record)),
             Reservation::Unavailable => return Ok(Creation::Unavailable),
-            Reservation::WorkspaceNotFound => return Err(ChangeRefusal::WorkspaceNotFound),
         }
         let created = match store.databases().remove(&id).await {
             Ok(()) => match self.write_history(&id, start.model.clone(), &mut batches).await {

@@ -1,23 +1,27 @@
 //! A signed-in session as the core's routes see their caller
 //! (`crates/core-api/src/caller.rs`): its user's core, the File view's grants
 //! kept under its token, its verification, the end of its page connection
-//! as it is signed out or expires, and the server's parts of its page's
-//! product state.
+//! as it is signed out or expires, and what the server adds to its page's
+//! product state and lanes.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use jush_backend_database::accounts::{ResolvedSession, TokenHash};
+use jush_backend_user_shard::list::ListLane;
 use jush_backend_user_shard::page_state::SessionPage;
 use jush_backend_user_shard::services::Services;
 use jush_core::Core;
+use jush_core::conversation::LaneSide;
 use jush_core_api::caller::{Caller, CallerPage, Gone};
 use jush_core_api::error::ApiError;
 use jush_core_api::plugin_lanes::PluginLanes;
 use jush_web_api_protocol::connection::LaneTarget;
-use jush_web_api_protocol::ids::UserId;
+use jush_web_api_protocol::ids::{ConversationId, UserId};
 use futures_util::future::BoxFuture;
 
+use super::conversations::check_active;
 use super::sessions::require_verification;
 
 /// A live session of a signed-in user, as its request found it.
@@ -46,12 +50,30 @@ impl Caller for SessionCaller {
         Box::pin(async move { Ok(self.services.sessions.check(&self.token).await?.is_some()) })
     }
 
+    fn reads_files(&self, conversation: &ConversationId) -> BoxFuture<'_, Result<(), ApiError>> {
+        let conversation = conversation.clone();
+        Box::pin(async move {
+            check_active(&self.services, &self.session.user.id, conversation.as_str(), "The conversation is archived").await
+        })
+    }
+
     fn proved_lately(&self) -> Result<(), ApiError> {
         require_verification(&self.services, self.session.verified_at)
     }
 
     fn opens(&self, target: &LaneTarget) -> BoxFuture<'_, Result<Arc<dyn Caller>, ApiError>> {
         let opens_sync = *target == LaneTarget::Sync;
+        // An archived conversation is read, and works nowhere.
+        let works_in = match target {
+            LaneTarget::Conversation { conversation }
+            | LaneTarget::FileWatch { conversation }
+            | LaneTarget::UserStream { conversation, .. } => Some(conversation.clone()),
+            LaneTarget::Sync
+            | LaneTarget::DeviceWatch { .. }
+            | LaneTarget::Signaling { .. }
+            | LaneTarget::Debug { .. }
+            | LaneTarget::Plugin { .. } => None,
+        };
         Box::pin(async move {
             let session = self
                 .services
@@ -61,6 +83,10 @@ impl Caller for SessionCaller {
                 .ok_or_else(ApiError::unauthenticated)?;
             if session.user.chooses_password && !opens_sync {
                 return Err(ApiError::password_choice_required());
+            }
+            if let Some(id) = works_in {
+                let reason = "Use the transcript for an archived conversation's history";
+                check_active(&self.services, &session.user.id, &id, reason).await?;
             }
             let now: Arc<dyn Caller> = Arc::new(Self::new(self.services.clone(), self.token.clone(), session));
             Ok(now)
@@ -105,6 +131,10 @@ impl Caller for SessionCaller {
                 }
             }
         })
+    }
+
+    fn lane_side(&self, core: &Rc<Core>, conversation: &ConversationId) -> Rc<dyn LaneSide> {
+        Rc::new(ListLane::new(core, conversation))
     }
 
     fn plugin_lanes(&self) -> Option<Arc<PluginLanes>> {

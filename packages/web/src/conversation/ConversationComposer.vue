@@ -313,6 +313,7 @@ function attachRemote(file: { deviceId: string; device: string; path: string }) 
       @move-device="emit('moveDevice', $event)"
       :draft-shown="conversation.draftShown"
       :saved="savedRows"
+      :saves-for-later="programPage() === null"
       :workflow="programPage() ? null : workflow"
       v-model:saved-open="savedOpen"
       @save-for-later="store.saveForLater(conversation)"

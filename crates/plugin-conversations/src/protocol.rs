@@ -1,13 +1,17 @@
 //! What the plugin and the server that runs it say to each other
-//! (`PortMessage::Starter`): the conversation list and the usage ledger are
-//! the core's, which the server reads and changes for the plugin.
+//! (`PortMessage::Starter`): the conversation list is the server's, which
+//! reads and changes it for the plugin, and hears through the plugin what the
+//! core tells of a conversation.
 
 use jush_conversation_lane_protocol::CacheMiss;
+use jush_conversation_list_protocol::encode;
+use jush_plugin_interface::{EndedTurn, PluginPort, PortFailure};
 use jush_shared_types::{Currency, Timestamp};
 use jush_web_api_protocol::conversations::{ConversationStatus, CostWindow};
-use jush_web_api_protocol::ids::{ConversationId, ProjectId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
 use jush_web_api_protocol::usage::CallSum;
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// What the plugin asks of the server.
@@ -29,7 +33,7 @@ pub enum ToServer {
         /// From 1.
         page: u64,
     },
-    /// The user's projects, answered as a list of [`ListedProject`].
+    /// The user's projects, answered as a list of [`ProjectRow`].
     Projects {},
     /// Titles `conversation`; answered with null.
     Rename { conversation: ConversationId, title: String },
@@ -46,6 +50,41 @@ pub enum ToServer {
     /// What `conversation`'s calls to model vendors cost; answered with a
     /// [`CostAnswer`], null for a conversation the user does not have.
     Cost { conversation: ConversationId },
+    /// Work is about to start in `conversation`, by a message of the user's
+    /// that says `message` when one starts it: the list titles an untitled
+    /// conversation from it. Answered with the reason it may not start, null
+    /// when it may.
+    Starting {
+        conversation: ConversationId,
+        message: Option<String>,
+    },
+    /// `conversation` started or stopped running, and `last_turn` is its
+    /// latest turn that ended. Once it stopped, `asked_turn` is the last of
+    /// those the user asked for and has yet to see, which its row shows as
+    /// unread. Answered with null.
+    Running {
+        conversation: ConversationId,
+        running: bool,
+        last_turn: Option<EndedTurn>,
+        asked_turn: Option<EndedTurn>,
+    },
+    /// `conversation` was made, before anyone hears of it: the list puts it
+    /// in the project of the directory it works in. Answered with null.
+    Made { conversation: ConversationId },
+    /// `conversation` works in `directory` on `device` from now on, which
+    /// puts it in the project there. `device` is none for a directory on a
+    /// Cloud that was never made. Answered with null.
+    Moved {
+        conversation: ConversationId,
+        device: Option<DeviceId>,
+        directory: String,
+    },
+}
+
+/// What the server answers to `message`.
+pub(crate) async fn ask<T: DeserializeOwned>(port: &PluginPort, message: ToServer) -> Result<T, PortFailure> {
+    let answer = port.starter(encode(&message)).await?;
+    Ok(serde_json::from_value(answer).expect("the server answers what the message asks"))
 }
 
 /// The conversation a [`ToServer::New`] created.
@@ -62,7 +101,7 @@ pub struct Created {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListedPage {
     /// None past the last page.
-    pub conversations: Vec<ListedConversation>,
+    pub conversations: Vec<ConversationRow>,
     pub pages: u64,
     /// The most the search finds, when it found that many: more may match.
     pub capped: Option<u64>,
@@ -71,7 +110,7 @@ pub struct ListedPage {
 /// A conversation as `jush conversation list` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ListedConversation {
+pub struct ConversationRow {
     pub id: ConversationId,
     /// Null while it has none.
     pub title: Option<String>,
@@ -90,7 +129,7 @@ pub struct ListedConversation {
 /// A project as `jush conversation projects` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ListedProject {
+pub struct ProjectRow {
     pub id: String,
     pub name: String,
     /// The name of the workspace it is in.

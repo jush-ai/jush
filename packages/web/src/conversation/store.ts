@@ -81,27 +81,27 @@ import { ApiError, REQUEST_ID_HEADER, apiRequest, jsonBody, logReadAnswered, log
 import { readSaved } from '../api/saved'
 import type { z } from 'zod'
 import { loadDraft } from '../api/drafts'
+import { conversationAnswers } from '../api/listed'
+import { programPage } from '../program-page'
 import { reportSuggestedReplyUsed } from '../api/suggested-replies'
 import {
-  batchAnswerSchema,
-  createdConversationSchema,
-  conversationDetailSchema,
+  listedBatchAnswerSchema,
+  createdListedConversationSchema,
   conversationFrameSchema,
   conversationMetadataSchema,
   savedListingSchema,
-  conversationUpdateSchema,
   transcriptPageSchema,
   type AttachedDevice,
-  type ConversationBatch,
-  type ConversationDetail,
+  type ListedBatch,
+  type ListedDetail,
   type ConversationDraft,
   type SavedListing,
   type ConversationMetadata,
-  type ConversationPatch,
+  type ListedPatch,
   type FieldChange,
   type ConversationStatus,
-  type ConversationSummary,
-  type CreateConversation,
+  type ListedConversation,
+  type CreateListedConversation,
   type DraftFile,
   type SendMessage,
   type ProductState,
@@ -204,13 +204,20 @@ function isEmptyDraft(draft: Conversation | SavedDraft): boolean {
  */
 /** What a read of the conversation brought: its detail, and with it whole its lists and draft with the tags they are followed by. */
 interface ConversationFetch {
-  detail: ConversationDetail
+  detail: ListedDetail
   whole: {
     saved: SavedListing
     savedTag: string
     draft: ConversationDraft
   } | null
 }
+
+/** What a program's core keeps of a page's writing: nothing, so its draft stays in this web browser. */
+const NOT_KEPT = {
+  saved: { messages: [], revision: 0 },
+  savedTag: '',
+  draft: { revision: 0, text: '', files: [], comments: [] },
+} satisfies ConversationFetch['whole']
 
 /** The reads a first load by address started before the page knew the conversation; each is taken once. */
 interface EarlyReads {
@@ -232,7 +239,7 @@ type TakenBack =
 function withConversation(
   state: PageState,
   id: string,
-  change: (record: ConversationSummary) => ConversationSummary,
+  change: (record: ListedConversation) => ListedConversation,
 ): PageState {
   return {
     ...state,
@@ -429,7 +436,7 @@ export const useConversations = defineStore('conversations', () => {
   /** What the sidebar's entry `record` sets on its conversation. */
   function listEntry(
     record: Pick<
-      ConversationSummary,
+      ListedConversation,
       | 'id'
       | 'workspaceId'
       | 'title'
@@ -482,7 +489,6 @@ export const useConversations = defineStore('conversations', () => {
     }
     conversation.cwd = shown.cwd
     conversation.turnSpeed = shown.turnSpeed
-    conversation.suggestedReplies = shown.suggestedReplies
     if (shown.model) {
       conversation.model = { ...shown.model }
     }
@@ -563,7 +569,7 @@ export const useConversations = defineStore('conversations', () => {
    * workflow and directory.
    */
   function newConversation(
-    record: Omit<ConversationSummary, 'work'>,
+    record: Omit<ListedConversation, 'work'>,
     local: { model?: ModelSettings, workflow?: WorkflowChoice, cwd?: string } = {},
   ): Conversation {
     return {
@@ -669,7 +675,7 @@ export const useConversations = defineStore('conversations', () => {
     })
   }
 
-  function takeSummary(current: Conversation, record: ConversationSummary, previous?: ConversationSummary): void {
+  function takeSummary(current: Conversation, record: ListedConversation, previous?: ListedConversation): void {
     const archiveChanged = current.archived !== record.archived
     // Other entries are shared with the last list. A newly synced draft may
     // still show its own title until the list speaks again.
@@ -1582,6 +1588,7 @@ export const useConversations = defineStore('conversations', () => {
           { site: node === null ? 'failures.readAgents' : 'failures.readMessages', conversation: id },
         )
       },
+      follows: programPage() ? ['metadata'] : ['metadata', 'saved', 'suggested_replies'],
       understands: ['metadata_changed'],
       conversationFrame: (frame: unknown) => {
         const parsed = conversationFrameSchema.safeParse(frame)
@@ -1626,6 +1633,13 @@ export const useConversations = defineStore('conversations', () => {
           }
           case 'saved':
             return { apply: () => recordSync.receiveSaved(conversation, data.saved), tagged: { value: 'saved', tag: data.etag } }
+          case 'suggested_replies':
+            return {
+              apply: () => {
+                conversation.suggestedReplies = data.replies
+              },
+              tagged: { value: 'suggested_replies', tag: data.etag },
+            }
           // The share dialog reads the shares when it opens.
           case 'shares':
             return { apply: () => {} }
@@ -1697,6 +1711,7 @@ export const useConversations = defineStore('conversations', () => {
     if (conversation && fetched.whole) {
       takeMetadata(conversation, fetched.detail.metadata)
       metadataTags.set(fetched.detail.metadata, fetched.detail.metadataTag)
+      conversation.suggestedReplies = fetched.detail.suggestedReplies
       recordSync.receiveSaved(conversation, fetched.whole.saved)
       receiveDraft(conversation, fetched.whole.draft)
     }
@@ -1723,7 +1738,7 @@ export const useConversations = defineStore('conversations', () => {
     const began = performance.now()
     const detail = apiRequest(path, { signal })
       .then(async (response) => {
-        const read = await readResponse(response, conversationDetailSchema)
+        const read = await readResponse(response, conversationAnswers().detail)
         logReadAnswered(response, began, {
           read: 'conversation',
           agents: read.entries.length,
@@ -1738,6 +1753,9 @@ export const useConversations = defineStore('conversations', () => {
       })
     if (!whole) {
       return { detail: await detail, whole: null }
+    }
+    if (programPage()) {
+      return { detail: await detail, whole: NOT_KEPT }
     }
     const tagged = async <T>(route: string, schema: z.ZodType<T>): Promise<{ value: T; tag: string }> => {
       const response = await apiRequest(route, { signal })
@@ -1903,6 +1921,7 @@ export const useConversations = defineStore('conversations', () => {
     }
     if (copy && conversation.metadata.read.value === null) {
       takeMetadata(conversation, copy.metadata, copy.run)
+      conversation.suggestedReplies = copy.suggestedReplies
     }
     // The agents show with the transcript, never over the loading pane.
     if (!root || latestBlocks(root.transcript).length === 0 || conversation.history.windows.length > 0) {
@@ -2554,7 +2573,7 @@ export const useConversations = defineStore('conversations', () => {
    * lists no efforts has none to name; the backend chooses the first effort
    * of one whose settings name none.
    */
-  function settingsPatch(settings: ModelSettings): Pick<ConversationPatch, 'model' | 'thinkingEffort' | 'serviceTierId'> {
+  function settingsPatch(settings: ModelSettings): Pick<ListedPatch, 'model' | 'thinkingEffort' | 'serviceTierId'> {
     return {
       model: { providerId: settings.providerId, modelId: settings.modelId },
       ...(settings.thinkingEffort === null ? {} : { thinkingEffort: settings.thinkingEffort }),
@@ -2571,7 +2590,7 @@ export const useConversations = defineStore('conversations', () => {
    */
   async function patch(
     id: string,
-    changes: ConversationPatch,
+    changes: ListedPatch,
     shown?: ProductChange,
     shownMetadata?: SlotChange<ConversationMetadata>,
   ): Promise<boolean> {
@@ -2587,11 +2606,11 @@ export const useConversations = defineStore('conversations', () => {
         ...jsonBody(changes),
       },
     )
-    const result = await readResponse(response, conversationUpdateSchema)
+    const result = await readResponse(response, conversationAnswers().update)
     signal.throwIfAborted()
     const failed = result.results.flatMap((field) => field.status === 'failed' ? [field] : [])
     // The answer is the record as the patch left it, which shows at once.
-    const answer = { type: 'conversation', conversation: result.conversation } as const
+    const answer = { type: 'listed_conversation', conversation: result.conversation } as const
     if (!shown) {
       product.answered(sentAt, answer)
     } else if (failed.length) {
@@ -2653,7 +2672,7 @@ export const useConversations = defineStore('conversations', () => {
    */
   async function applyBatch(
     ids: string[],
-    fields: Pick<ConversationPatch, 'pinned' | 'archived' | 'target'>,
+    fields: Pick<ListedPatch, 'pinned' | 'archived' | 'target'>,
     shown: boolean,
     action: RefusedAction,
   ): Promise<{ success: boolean; changed: string[] }> {
@@ -2711,9 +2730,9 @@ export const useConversations = defineStore('conversations', () => {
             signal,
             ...jsonBody({
               items: chunk.map((id) => ({ id, patch: fields })),
-            } satisfies ConversationBatch),
+            } satisfies ListedBatch),
           })
-          const result = await readResponse(response, batchAnswerSchema)
+          const result = await readResponse(response, listedBatchAnswerSchema)
           signal.throwIfAborted()
           const requestId = response.headers.get(REQUEST_ID_HEADER)
           const refusals: Refusal[] = []
@@ -2731,7 +2750,7 @@ export const useConversations = defineStore('conversations', () => {
               }
               continue
             }
-            const answer = { type: 'conversation', conversation: item.conversation } as const
+            const answer = { type: 'listed_conversation', conversation: item.conversation } as const
             const failed = item.results.flatMap((field) => field.status === 'failed' ? [field] : [])
             if (!change) {
               product.answered(sentAt, answer)
@@ -2923,7 +2942,7 @@ export const useConversations = defineStore('conversations', () => {
     const sentAt = product.sent()
     const { conversation: record, metadata } = await forkConversation(sourceId, request, signal)
     signal.throwIfAborted()
-    product.answered(sentAt, { type: 'conversation', conversation: record })
+    product.answered(sentAt, { type: 'listed_conversation', conversation: record })
     // The destination's metadata holds the model settings it inherited.
     const branch = items.value.find((item) => item.id === record.id)
     if (branch) {
@@ -2954,7 +2973,7 @@ export const useConversations = defineStore('conversations', () => {
     const shown = shownSettings(conversation)
     const listed = lookupSelectedModel(resources.models, shown.providerId, shown.modelId)
     const settings = listed ? offeredSettings(shown, listed.model) : null
-    const request: CreateConversation = {
+    const request: CreateListedConversation = {
       id: conversation.id,
       workspaceId: conversation.workspaceId,
       // The placeholder goes as no title, which holds no words.
@@ -2971,9 +2990,9 @@ export const useConversations = defineStore('conversations', () => {
       signal,
       ...jsonBody(request),
     })
-    const result = await readResponse(response, createdConversationSchema)
+    const result = await readResponse(response, createdListedConversationSchema)
     signal.throwIfAborted()
-    product.answered(sentAt, { type: 'conversation', conversation: result.conversation })
+    product.answered(sentAt, { type: 'listed_conversation', conversation: result.conversation })
     conversation.persistence = 'synced'
     cache.delete(conversation.id)
     // The list skipped this draft until now. The channel may already have
@@ -4726,14 +4745,17 @@ export const useConversations = defineStore('conversations', () => {
   /**
    * Moves the conversation to run on `target`, at once whatever its agent does,
    * and answers whether it moved once the backend made the move: the sidebar
-   * shows it in its new place with the answer.
+   * shows it in its new place with the answer. A program's core changes one
+   * conversation at a time.
    */
-  function switchTarget(id: string, target: ConversationSummary['target']): Promise<boolean> {
-    return changeConversations(
-      [id],
-      async () => (await applyBatch([id], { target }, false, 'move')).success,
-      false,
-    )
+  function switchTarget(id: string, target: ListedConversation['target']): Promise<boolean> {
+    const move = programPage()
+      ? () => writes.run(id, () => patch(id, { target })).catch((error) => {
+          report('failures.updateConversations', t('failures.updateConversations'), error)
+          return false
+        })
+      : async () => (await applyBatch([id], { target }, false, 'move')).success
+    return changeConversations([id], move, false)
   }
 
   function stopAll(): void {

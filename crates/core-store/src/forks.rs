@@ -19,8 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::StorageError;
 use super::columns::{decode, json, to_json};
 use super::store::CoreStore;
-use super::selection::{Selected, Selection, select};
-use super::projects::ProjectRecord;
+use super::selection::{Selection, select};
 use super::conversation_index::{
     AttachedDeviceRecord, ConversationRecord, NewConversation, conversation_by_id,
     insert_attached_device, insert_conversation,
@@ -51,11 +50,6 @@ pub enum ForkPoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ForkMetadata {
-    /// The source's title with " (Fork)"; null when the source's is the
-    /// placeholder, which holds no words, so the destination's is too.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[garde(length(min = 1))]
-    pub title: Option<String>,
     #[garde(dive)]
     pub target: ConversationTarget,
     /// The model selection the source's record held, which the destination
@@ -180,23 +174,17 @@ impl CoreStore {
         .await
     }
 
-    /// Publishes the destination `id` reserved: its conversation first in the
-    /// sidebar, with the title, target, model and attached devices of the
-    /// attempt, the title the user's.
+    /// Publishes the destination `id` reserved: its conversation, with the
+    /// target, model and attached devices of the attempt.
     ///
     /// - A destination published already is answered as it is.
     /// - An attached device whose device is gone since is left out, as its
     ///   revocation left the source.
     /// - Its directory is selected as a move's is
-    ///   (`crates/core-store/src/selection.rs`), and the project that
-    ///   makes, if any, is answered with it.
-    /// - A directory that selects nothing any more, its device revoked or its
-    ///   project deleted since the Fork began, starts it on the Cloud in its own
-    ///   directory.
-    pub async fn publish_fork(
-        &self,
-        id: ConversationId,
-    ) -> Result<(ConversationRecord, Option<ProjectRecord>), StorageError> {
+    ///   (`crates/core-store/src/selection.rs`).
+    /// - A directory that selects nothing any more, its device revoked since
+    ///   the Fork began, starts it on the Cloud in its own directory.
+    pub async fn publish_fork(&self, id: ConversationId) -> Result<ConversationRecord, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
             let operation =
@@ -207,30 +195,15 @@ impl CoreStore {
                 })?;
             let metadata = &operation.metadata;
             let published = conversation_by_id(&transaction, &operation.id)?.is_some();
-            // The destination is in the workspace of the project it starts in,
-            // or else its source's, or the owner's first when the source is gone.
-            let project = match &metadata.target {
-                ConversationTarget::Project { project_id } => super::projects::project_in(&transaction, project_id)?,
-                _ => None,
-            };
-            let workspace = match (project, super::conversation_index::conversation_workspace(&transaction, &operation.source)?) {
-                (Some(project), _) => project.workspace,
-                (None, Some(workspace)) => workspace,
-                (None, None) => super::workspaces::first(&transaction)?,
-            };
-            let Selected { selection, made } = if published {
-                Selected { selection: Selection::Cloud { path: None }, made: None }
+            let selection = if published {
+                Selection::Cloud { path: None }
             } else {
-                select(&transaction, &workspace, &operation.id, &metadata.target, now)?
-                    .unwrap_or(Selected { selection: Selection::Cloud { path: None }, made: None })
+                select(&transaction, &operation.id, &metadata.target, now)?.unwrap_or(Selection::Cloud { path: None })
             };
             let inserted = insert_conversation(
                 &transaction,
                 &NewConversation {
                     id: &operation.id,
-                    workspace: &workspace,
-                    title: metadata.title.as_deref(),
-                    pinned: false,
                     target: &selection,
                     model: metadata.model.as_ref(),
                     browser_profile: metadata.browser_profile.as_ref(),
@@ -254,7 +227,7 @@ impl CoreStore {
                     reason: format!("the Fork destination {id} was not published"),
                 })?;
             transaction.commit()?;
-            Ok((record, made))
+            Ok(record)
         })
         .await
     }

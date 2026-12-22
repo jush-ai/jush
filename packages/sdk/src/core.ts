@@ -12,7 +12,6 @@ import {
   accountsSchema,
   activeAccountSchema,
   attachmentAnswerSchema,
-  batchAnswerSchema,
   clientContentSchema,
   codeTakenSchema,
   conversationDetailSchema,
@@ -31,15 +30,12 @@ import {
   quotaAnswerSchema,
   removedAccountSchema,
   schemaRefusal,
-  searchResultsSchema,
   syncEventSchema,
   testResultSchema,
   userPreferencesSchema,
   vendorCatalogSchema,
   withPart,
   type Accounts,
-  type BatchItem,
-  type BatchResult,
   type Block,
   type ChangeDevice,
   type ClientContent,
@@ -58,7 +54,6 @@ import {
   type ProviderDto,
   type ProviderPatch,
   type QuotaSnapshot,
-  type SearchResult,
   type SubscriptionLogin,
   type TestResult,
   type VendorCatalog,
@@ -68,7 +63,6 @@ import { Conversation } from './conversation'
 import { deviceFiles, type DeviceFiles } from './files'
 import { models, usage, type Models, type Usage } from './models'
 import { commands, history, type CoreCommands, type CoreHistory } from './commands'
-import { projects, workspaces, type Projects, type Workspaces } from './organize'
 import { servePlugin, type Plugin } from './plugin'
 import { portForwards, type PortForwards } from './port-forwards'
 import type { Process } from './process'
@@ -119,8 +113,6 @@ export class Core {
   readonly commands: CoreCommands
   /** Every conversation's history, searched at once. */
   readonly history: CoreHistory
-  readonly workspaces: Workspaces
-  readonly projects: Projects
   readonly portForwards: PortForwards
   private readonly routes: CoreRoutes
   private readonly connection: PageConnection
@@ -139,7 +131,7 @@ export class Core {
     this.pluginVersion = opening.pluginVersion
     this.connection.start()
     this.routes = new CoreRoutes(opening.process, opening.id, this.connection)
-    this.conversations = new Conversations(this.routes, () => this.stateRead)
+    this.conversations = new Conversations(this.routes)
     this.providers = new Providers(this.routes)
     this.devices = new Devices(this.routes, opening.process, opening.runner, opening.dir, (id, ended) => this.online(id, ended))
     this.subagents = subagents(this.routes)
@@ -148,8 +140,6 @@ export class Core {
     this.usage = usage(this.routes)
     this.commands = commands(this.routes)
     this.history = history(this.routes)
-    this.workspaces = workspaces(this.routes)
-    this.projects = projects(this.routes)
     this.portForwards = portForwards(this.routes)
     for (const plugin of opening.plugins) {
       this.servePlugin(plugin)
@@ -187,11 +177,6 @@ export class Core {
     const query = new URLSearchParams({ name: file.name })
     const { attachment } = await this.routes.json('POST', `/attachments?${query}`, attachmentAnswerSchema, new Blob([file.bytes], { type }))
     return { type: 'upload', ref: attachment.id, fileName: file.name }
-  }
-
-  /** The conversations whose titles and messages match `text`, of the workspace `workspace` alone when named. */
-  async search(text: string, options: { workspace?: string } = {}): Promise<SearchResult[]> {
-    return (await this.routes.json('GET', `/search${query({ q: text, workspace: options.workspace })}`, searchResultsSchema)).results
   }
 
   /** The bytes of the blob `sha256`, such as a medium a block names. */
@@ -359,7 +344,7 @@ function processConnection(process: Process, path: string): ConnectionHost {
   }
 }
 
-/** What a new conversation is created with: the web API's; without an id, a new one, and without a workspace, the core's first. */
+/** What a new conversation is created with: the web API's; without an id, a new one. */
 export type ConversationOptions = Partial<CreateConversation> & {
   /**
    * The history its main agent starts with, as it had it before: transcript
@@ -373,27 +358,23 @@ export class Conversations {
   /** Each conversation the program drives, one for each id. */
   private readonly opened = new Map<string, Conversation>()
 
-  constructor(private readonly routes: CoreRoutes, private readonly state: () => CoreState) {}
+  constructor(private readonly routes: CoreRoutes) {}
 
-  /** Creates a conversation; its workspace is the core's first unless named. */
+  /** Creates a conversation, or answers the one that has the id already. */
   async create(options: ConversationOptions = {}): Promise<Conversation> {
     const { history, ...fields } = options
-    const workspaceId = fields.workspaceId ?? this.state().workspaces?.[0]?.id
-    if (workspaceId === undefined) {
-      throw new Error('The core has no workspace to create the conversation in')
-    }
-    const body: CreateConversation = { ...fields, id: fields.id ?? randomUUID(), workspaceId }
+    const body: CreateConversation = { ...fields, id: fields.id ?? randomUUID() }
     const sent = history === undefined ? body : new JsonLines(withHistory(body, history))
     const created = await this.routes.json('POST', '/conversations', createdConversationSchema, sent)
     return this.open(created.conversation.id)
   }
 
-  /** The core's conversations that are not archived, or with `archived` the ones that are. */
-  async list(options: { archived?: boolean } = {}): Promise<ConversationSummary[]> {
-    return (await this.routes.json('GET', `/conversations${query({ archived: options.archived })}`, conversationsSchema)).conversations
+  /** Every conversation of the core, the one last active first: where each works, its model and how it stands. */
+  async list(): Promise<ConversationSummary[]> {
+    return (await this.routes.json('GET', '/conversations', conversationsSchema)).conversations
   }
 
-  /** The conversation `id` as the list shows it, with its metadata and its agents. */
+  /** The conversation `id` as the list has it, with its metadata and its agents. */
   get(id: string): Promise<ConversationDetail> {
     return this.open(id).get()
   }
@@ -401,11 +382,6 @@ export class Conversations {
   /** Deletes the conversation `id`, with its history and its files. */
   remove(id: string): Promise<void> {
     return this.open(id).remove()
-  }
-
-  /** Changes several conversations at once, such as archiving them; each item answers apart. */
-  async updateMany(items: BatchItem[]): Promise<BatchResult[]> {
-    return (await this.routes.json('POST', '/conversations/batch', batchAnswerSchema, { items })).results
   }
 
   /** The conversation `id`, whose lane opens at its first use. */

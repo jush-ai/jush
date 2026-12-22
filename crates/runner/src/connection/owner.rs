@@ -563,7 +563,7 @@ impl Owner<'_> {
                 device_id,
                 device_name,
                 conversations,
-                archived,
+                over,
                 held,
                 stopped,
                 storage,
@@ -584,7 +584,7 @@ impl Owner<'_> {
                 // The residents let go first: a conversation's browser runs on
                 // the profile its scratch directory holds.
                 self.release_unheld(&conversations, &held, stopped).await;
-                if let Err(error) = registered.scratch.keep_only(&conversations, &archived).await {
+                if let Err(error) = registered.scratch.keep_only(&conversations, &over).await {
                     // The next connection tries again.
                     tracing::warn!(event = "scratch_directories.list_failed", %error, "the scratch directories could not be listed");
                 }
@@ -849,10 +849,10 @@ impl Owner<'_> {
                     };
                     // Its recordings end with their devices and tabs, complete,
                     // and its browser with its profile closed, as the residents
-                    // release; an archived or deleted conversation then loses
+                    // release; a conversation put away or deleted then loses
                     // both.
                     if over {
-                        scratch.forget_archived(&conversation_id).await;
+                        scratch.forget_over(&conversation_id).await;
                     }
                     match wire::encode(&wire::Outbound::ConversationReleased {
                         id,

@@ -8,6 +8,7 @@
 
 use garde::Validate;
 use jiff::civil::DateTime;
+use jush_conversation_list_protocol::listed;
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
 use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name};
 use jush_shared_types::output::{Cell, Fields, Table, warning};
@@ -312,7 +313,7 @@ async fn print_shown(
     }
     // The conversation a when-done trigger names, by its title now.
     let done_of = match &schedule.trigger {
-        Trigger::Done { conversation } => Some(match port.conversation(conversation.clone()).await {
+        Trigger::Done { conversation } => Some(match listed(port, conversation).await {
             Ok(Some(facts)) => conversation_name(conversation, facts.title.as_deref()),
             _ => format!("{conversation}, deleted"),
         }),

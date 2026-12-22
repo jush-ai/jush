@@ -142,7 +142,7 @@ async fn resume_after_restart(cores: &[(UserId, CoreStore)], shards: &Shards) ->
 /// once each core has its task.
 async fn index_at_start(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(), StorageError> {
     for (owner, store) in cores {
-        if store.conversations(None).await?.is_empty() {
+        if store.conversations().await?.is_empty() {
             continue;
         }
         let handed = shards.of(owner).adopt(Core::catch_up_everything).await;

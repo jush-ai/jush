@@ -7,6 +7,8 @@
 //! - the services every core of the server shares, and the server's own
 //!   (`services`);
 //! - what the server gives each core and keeps in it (`server_starter`);
+//! - the user's list of conversations beside the core, which knows none
+//!   (`list`);
 //! - the ACP clients' sessions (`acp`), each a client of a conversation as a
 //!   page's lane is;
 //! - what is the server's alone: the pages' product state and
@@ -18,8 +20,9 @@
 //! ```text
 //! edge: multi-threaded runtime (axum). HTTP routes, session gate, byte paths
 //!   (pipes, transfers, user streams) and the shared services: control records,
-//!   core stores, blobs, vault, provider registry, Cloud capacity, pending
-//!   runner claims, login limiter, the registry of sync channels
+//!   core stores, lists of conversations, blobs, vault, provider registry, Cloud
+//!   capacity, pending runner claims, login limiter, the registry of sync
+//!   channels
 //!      |  shards.of(user).call(|core, cancel| ..)   owned data in and out
 //!      |  adopt(socket)    conversation, synchronization and runner sockets,
 //!      |                   and an ACP connection's messages
@@ -47,9 +50,10 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 pub mod acp;
 pub mod cloud;
-mod conversation_list;
+mod conversation_cost;
 pub mod hook_limits;
 pub mod lent_media;
+pub mod list;
 mod page_notifications;
 pub mod prefetch;
 pub mod provider_sharing;

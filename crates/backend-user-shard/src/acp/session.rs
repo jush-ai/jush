@@ -32,6 +32,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::list::ConversationList;
+
 use super::settings::{
     Draft, check_directory, check_draft_directory, config_options, configure_draft, draft_options, language, make_draft,
     set_config_option,
@@ -470,7 +472,8 @@ impl Session {
     /// The conversation's record, when `session/load` of `cwd` may load it.
     async fn loadable(&self, cwd: &std::path::Path) -> Result<ConversationRecord, Error> {
         let record = self.record().await?;
-        if record.archived() {
+        let archived = ConversationList::of(&self.core).store().archived(record.id.clone()).await.map_err(failed)?;
+        if archived == Some(true) {
             return Err(invalid("The conversation is archived: restore it in Jush first"));
         }
         check_directory(&self.core, &record, cwd).await?;
@@ -1018,7 +1021,7 @@ impl Session {
                 Err(error) => tracing::warn!(event = "acp.options_unread", conversation = %self.conversation, %error, "a session's options were not read"),
             }
         }
-        if record.waits_for_user == 0 {
+        if record.waits.is_empty() {
             return Ok(());
         }
         match self.core.store().waits_for_user(self.conversation.clone()).await {

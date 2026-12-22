@@ -198,10 +198,13 @@ const props = withDefaults(
      * under the composer counts them and opens their list.
      */
     saved?: SavedRow[]
+    /** Whether the composer offers Save for Later, which a program's page, whose core keeps no such list, does not. */
+    savesForLater?: boolean
   }>(),
   {
     attachments: () => [],
     saved: () => [],
+    savesForLater: true,
     canConfigure: true,
     sendWhileRunning: DEFAULT_SEND_WHILE_RUNNING,
   },
@@ -391,7 +394,7 @@ const hasDraft = computed(
  * Save for Later keeps a message that holds something; not an edit of a sent
  * one.
  */
-const canSaveForLater = computed(() => hasDraft.value && !shownEdit.value && !props.disabled)
+const canSaveForLater = computed(() => props.savesForLater && hasDraft.value && !shownEdit.value && !props.disabled)
 /**
  * Save writes a saved message's edit back once it holds something and its
  * files are all in.

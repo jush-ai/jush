@@ -10,19 +10,19 @@ use agent_client_protocol_schema::v1::{
     Error, NewSessionRequest, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectGroup, SessionConfigSelectOption,
 };
-use jush_core_store::conversation_index::{ConversationRecord, Creation, ExecutionTarget};
+use jush_core_store::conversation_index::{ConversationRecord, ExecutionTarget};
 use jush_shared_types::{ModelSelection, THINKING_OFF};
-use jush_web_api_protocol::conversations::{
-    ConversationPatch, ConversationTarget, CreateConversation, FieldResult, FirstMessageAnswer,
-    ModelChoice, ModelSettings,
-};
+use jush_web_api_protocol::conversations::{ConversationTarget, FirstMessageAnswer, ModelChoice, ModelSettings};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
+use jush_web_api_protocol::listed::{CreateListedConversation, ListedFieldResult, ListedPatch};
 use jush_web_api_protocol::providers::{Availability, CatalogModel, CatalogProvider};
 use jush_web_api_protocol::settings::{Language, LanguageChoice};
 
 use super::{failed, invalid};
-use jush_core::conversation::starting::{effort_of, starting_choices};
+use crate::list::ConversationList;
+use crate::list::conversations::{Made, apply_patch, create};
+use crate::list::starting::{effort_of, remember_model, remember_model_of, starting_choices};
 use jush_core::Core;
 
 /// The `_meta` key of `session/new` that names the paired device the session's
@@ -56,6 +56,7 @@ enum Place {
 /// there starts with. Nothing is made.
 pub(super) async fn draft_of(core: &Core, request: NewSessionRequest) -> Result<(ConversationId, Draft), Error> {
     let store = core.store();
+    let list = ConversationList::of(core).store();
     let target = match request.meta.as_ref().and_then(|meta| meta.get(DEVICE)) {
         Some(device) => {
             let device = device
@@ -80,24 +81,22 @@ pub(super) async fn draft_of(core: &Core, request: NewSessionRequest) -> Result<
     let mut project = None;
     let mut place = Place::Outside;
     if let ConversationTarget::Device { device_id, path } = &target {
-        project = store
-            .directory_project(device_id.clone(), path.clone())
-            .await
-            .map_err(failed)?;
-        let home = store
-            .device(device_id.clone())
-            .await
-            .map_err(failed)?
-            .and_then(|device| device.home);
-        place = match &project {
-            Some(project) => Place::Project(project.id.clone()),
-            None if home.as_deref() == Some(path.as_str()) => Place::Outside,
-            None => Place::NewProject,
-        };
+        // The home is no project's.
+        let home = store.is_home(device_id.clone(), path.clone()).await.map_err(failed)?;
+        if home != Some(true) {
+            project = list
+                .directory_project(device_id.clone(), path.clone())
+                .await
+                .map_err(failed)?;
+            place = match &project {
+                Some(project) => Place::Project(project.id.clone()),
+                None => Place::NewProject,
+            };
+        }
     }
     let workspace = match &project {
         Some(project) => project.workspace.clone(),
-        None => store
+        None => list
             .workspaces()
             .await
             .map_err(failed)?
@@ -159,41 +158,25 @@ pub(super) async fn make_draft(
     message: jush_conversation_lane_protocol::SendMessage,
 ) -> Result<FirstMessageAnswer, Error> {
     let settings = draft.settings.clone();
-    let (creation, answer) = core
-        .create_conversation_sending(
-            CreateConversation {
-                id: conversation.clone(),
-                workspace_id: draft.workspace.clone(),
-                title: None,
-                pinned: None,
-                model: Some(ModelChoice {
-                    provider_id: settings.provider_id,
-                    model_id: settings.model_id,
-                }),
-                thinking_effort: settings.thinking_effort,
-                service_tier_id: settings.service_tier_id.map(Some),
-                target: Some(draft.target.clone()),
-                plugin_options: BTreeMap::new(),
-                started_by: None,
-                browser_profile: None,
-                system_prompt: None,
-                commands: None,
-                plugin_versions: BTreeMap::new(),
-                context_limit: None,
-                first_message: Some(message),
-            },
-            None,
-        )
-        .await
-        .map_err(|refusal| invalid(refusal.to_string()))?;
-    match creation {
-        Creation::Created(_) => {}
-        Creation::Unselectable(reason) => {
-            return Err(invalid(jush_core_device_access::transition::ChangeRefusal::from(reason).to_string()));
-        }
-        created => return Err(failed(format!("the conversation was not created: {created:?}"))),
+    let request = CreateListedConversation {
+        id: conversation.clone(),
+        workspace_id: draft.workspace.clone(),
+        title: None,
+        pinned: None,
+        model: Some(ModelChoice {
+            provider_id: settings.provider_id,
+            model_id: settings.model_id,
+        }),
+        thinking_effort: settings.thinking_effort,
+        service_tier_id: settings.service_tier_id.map(Some),
+        target: Some(draft.target.clone().into()),
+        plugin_options: BTreeMap::new(),
+        first_message: Some(message),
+    };
+    match create(core, request).await.map_err(|refusal| invalid(refusal.to_string()))? {
+        Made::New(made) => made.first_message.ok_or_else(|| failed("the message was not admitted")),
+        Made::There(_) | Made::Unavailable => Err(failed("the conversation was not created: its id is taken")),
     }
-    answer.ok_or_else(|| failed("the message was not admitted"))
 }
 
 /// Refuses a `session/load` of a draft from another directory than the one
@@ -213,9 +196,7 @@ pub(super) async fn check_directory(core: &Core, record: &ConversationRecord, cw
     let target = core.device_core().resolve_target(record).await.map_err(failed)?;
     match &target {
         ExecutionTarget::Cloud { .. } => Ok(()),
-        ExecutionTarget::Device { device_id, path } | ExecutionTarget::Project { device_id, path, .. } => {
-            check_device_directory(core, device_id, path, cwd).await
-        }
+        ExecutionTarget::Device { device_id, path } => check_device_directory(core, device_id, path, cwd).await,
     }
 }
 
@@ -393,7 +374,7 @@ pub(super) async fn configure_draft(
         Place::Outside => None,
         Place::NewProject => return Ok(()),
     };
-    core.remember_model(project, settings).await.map_err(failed)
+    remember_model(core, project, settings).await.map_err(failed)
 }
 
 /// Sets the config option `option` of the conversation to `chosen`, as the
@@ -410,28 +391,27 @@ pub(super) async fn set_config_option(
         MODEL => {
             let menu = model_menu(core).await?;
             let (provider, model) = find_value(&menu, &chosen)?;
-            ConversationPatch {
+            ListedPatch {
                 model: Some(ModelChoice {
                     provider_id: provider.provider_id.clone(),
                     model_id: model.model.id.clone(),
                 }),
-                ..ConversationPatch::default()
+                ..ListedPatch::default()
             }
         }
-        EFFORT => ConversationPatch {
+        EFFORT => ListedPatch {
             thinking_effort: Some(chosen),
-            ..ConversationPatch::default()
+            ..ListedPatch::default()
         },
         _ => return Err(invalid("No such option")),
     };
-    let update = core
-        .apply_patch(conversation, patch)
+    let update = apply_patch(core, conversation, patch)
         .await
         .map_err(failed)?
         .ok_or_else(|| Error::resource_not_found(None))?;
     let refused = update.results.into_iter().find_map(|result| match result {
-        FieldResult::Failed { message, .. } => Some(message),
-        FieldResult::Applied { .. } => None,
+        ListedFieldResult::Failed { message, .. } => Some(message),
+        ListedFieldResult::Applied { .. } => None,
     });
     if let Some(message) = refused {
         return Err(invalid(message));
@@ -442,7 +422,7 @@ pub(super) async fn set_config_option(
         .await
         .map_err(failed)?
         .ok_or_else(|| Error::resource_not_found(None))?;
-    core.remember_model_of(&record).await.map_err(failed)?;
+    remember_model_of(core, &record).await.map_err(failed)?;
     Ok(record)
 }
 

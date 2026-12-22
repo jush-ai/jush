@@ -298,7 +298,7 @@ async fn usable(
     id: &str,
     worktree: bool,
 ) -> Result<(WorkflowChoice, String), PluginError> {
-    if worktree && page::facts(port, conversation).await?.project_directory.is_none() {
+    if worktree && page::place(port, conversation).await?.worktree_of().is_none() {
         return Err(PluginError::failed("this conversation works in no git worktree of its project"));
     }
     let found = offer::found(port)

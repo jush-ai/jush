@@ -199,10 +199,14 @@ export interface MessageOptions {
   assignmentId?: string | null
 }
 
-/** The entity tags the page holds of the conversation's own values, which it follows them by. */
+/**
+ * The entity tags the page holds of the conversation's own values, which it
+ * follows them by. The core sends the metadata; the rest are Jush's server's.
+ */
 export interface ConversationTags {
   metadata: string
   saved: string
+  suggested_replies: string
 }
 
 /** What the page reads of a conversation beside its transcripts. */
@@ -265,6 +269,8 @@ export interface ConversationClientOptions {
    * it. A frame neither the protocol nor it takes drops the connection.
    */
   conversationFrame?: (frame: unknown) => ConversationFrameTake | null
+  /** The conversation's own values the client follows, whose frames `conversationFrame` takes; the metadata alone by default. */
+  follows?: readonly (keyof ConversationTags)[]
   /** The frames `conversationFrame` takes that a page takes only when its `open` names them. */
   understands?: readonly Understood[]
   /** Reads what the client follows; required to `open`. */
@@ -365,6 +371,7 @@ export class ConversationClient {
    * one whole: a change of it meanwhile is dropped, as the whole one holds it.
    */
   private readonly refollowing = new Set<keyof ConversationTags>()
+  private readonly follows: readonly (keyof ConversationTags)[]
   private readonly understands: readonly Understood[]
   /** Ends the reads when the client is disposed. */
   private readonly detached = new AbortController()
@@ -383,6 +390,7 @@ export class ConversationClient {
   constructor(connect: ConversationConnect, options: ConversationClientOptions = {}) {
     this.connect = connect
     this.conversationFrame = options.conversationFrame ?? (() => null)
+    this.follows = options.follows ?? ['metadata']
     this.understands = options.understands ?? []
     this.reader = options.reader ?? null
     this.unapplied = options.unapplied ?? (() => {})
@@ -506,7 +514,7 @@ export class ConversationClient {
 
   /** The values the client holds, each with its version, for the open to follow. */
   private followsOf(): { follows?: Follow[] } {
-    const follows: Follow[] = (['metadata', 'saved'] as const).map((value) => ({
+    const follows: Follow[] = this.follows.map((value) => ({
       value: { kind: value },
       holds: { kind: 'tag', tag: this.tags[value] ?? '' },
     }))
@@ -570,7 +578,7 @@ export class ConversationClient {
         if (at !== undefined && event.type === 'error') {
           return undefined
         }
-        return this.failure(event, 'send')
+        return this.failure(event, 'send', messageId)
       },
     )
   }
@@ -615,10 +623,10 @@ export class ConversationClient {
         if (at !== undefined && event.type === 'error') {
           return undefined
         }
-        if (event.type === 'rejected' && event.command === 'send_saved' && event.code === 'saved_not_found') {
+        if (event.type === 'rejected' && event.command === 'send_saved' && event.code === 'saved_not_found' && event.messageId === turnId) {
           return { reject: new SavedGoneError() }
         }
-        return this.failure(event, 'send_saved')
+        return this.failure(event, 'send_saved', turnId)
       },
     )
   }
@@ -1006,7 +1014,8 @@ export class ConversationClient {
       this.handle({ type: 'steer_result', steerId: frame.steerId, outcome: { status: 'rejected', ...refusal } })
       return
     }
-    this.handle({ type: 'rejected', command: frame.type, ...refusal })
+    const messageId = frame.type === 'send' ? frame.messageId : frame.type === 'send_saved' ? frame.turnId : undefined
+    this.handle({ type: 'rejected', command: frame.type, ...refusal, ...(messageId === undefined ? {} : { messageId }) })
   }
 
   /**
@@ -1044,13 +1053,16 @@ export class ConversationClient {
     })
   }
 
-  /** The events that end a wait for a reply to `command` with a failure. */
-  private failure(event: ClientSessionEvent, command: ClientFrame['type']): Decision<never> {
+  /**
+   * The events that end a wait for a reply to `command` with a failure; the
+   * refusal of a message only that of `messageId`, when the wait is for one.
+   */
+  private failure(event: ClientSessionEvent, command: ClientFrame['type'], messageId?: string): Decision<never> {
     switch (event.type) {
       case 'error':
         return { reject: new SessionError(event) }
       case 'rejected':
-        return event.command === command ? { reject: new RefusedError(event) } : undefined
+        return event.command === command && event.messageId === messageId ? { reject: new RefusedError(event) } : undefined
       case 'closed':
         return { reject: new Error('Agent connection closed') }
       case 'disconnected':
@@ -1234,7 +1246,7 @@ export class ConversationClient {
         return
       case 'rejected':
         this.emit(frame)
-        this.rejectAction(frame.command, new RefusedError(frame))
+        this.rejectAction(frame.command, frame.messageId ?? null, new RefusedError(frame))
         if (frame.command === 'abort') {
           for (const waiter of this.abortWaiters.splice(0)) {
             waiter.reject(new RefusedError(frame))
@@ -1321,6 +1333,7 @@ export class ConversationClient {
       case 'metadata':
       case 'saved':
       case 'shares':
+      case 'suggested_replies':
         return
     }
   }
@@ -1347,6 +1360,7 @@ export class ConversationClient {
       case 'metadata':
       case 'saved':
       case 'shares':
+      case 'suggested_replies':
         return
     }
   }
@@ -1861,10 +1875,13 @@ export class ConversationClient {
     }
   }
 
-  /** A refused command fails the first wait for it that the session has not taken, else the first. */
-  private rejectAction(command: string, error: Error): void {
-    const waiter = this.actionWaiters.find((candidate) => candidate.command === command && candidate.status === 'sent')
-      ?? this.actionWaiters.find((candidate) => candidate.command === command)
+  /**
+   * A refused message fails its own wait; another refused command the first
+   * wait for it that the session has not taken, else the first.
+   */
+  private rejectAction(command: string, messageId: string | null, error: Error): void {
+    const waits = this.actionWaiters.filter((candidate) => candidate.command === command && candidate.messageId === messageId)
+    const waiter = waits.find((candidate) => candidate.status === 'sent') ?? waits[0]
     if (waiter) {
       this.settleAction(waiter, () => waiter.reject(error))
     }

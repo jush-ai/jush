@@ -9,7 +9,10 @@
 //!  jush conversation list, projects, rename, new, cost
 //!        |
 //!        +--> ToServer --> the server, which holds the conversation list
-//!        |                 and the usage ledger
+//!        |      ^          and reads the usage ledger
+//!        |      |
+//!        |  what the core tells of a conversation that the list shows: its
+//!        |  making, work about to start, a turn's end, another directory
 //!  jush conversation send, new
 //!        |
 //!        +--> PortMessage::Send --> the other conversation's agent
@@ -44,10 +47,12 @@ use std::rc::{Rc, Weak};
 
 use futures_util::future::LocalBoxFuture;
 use jush_plugin_interface::{
-    CommandPlugin, Manifest, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply, Request, UserId,
+    CommandPlugin, Manifest, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply, Request, RunAction, UserId,
 };
 use jush_web_api_protocol::ids::ConversationId;
 use tokio::sync::{Mutex, watch as signal};
+
+use crate::protocol::ToServer;
 
 /// The plugin's id, which the server's messages and the messages between
 /// conversations name.
@@ -70,6 +75,7 @@ impl Conversations {
         manifest.opened = true;
         manifest.conversations = true;
         manifest.running = true;
+        manifest.before_run = true;
         manifest.readable_history = true;
         Self { manifest }
     }
@@ -165,21 +171,43 @@ impl Plugin for Instance {
                 }
                 // Every conversation of the core is its user's.
                 Request::ReadableHistory { .. } => Ok(Reply::ReadableHistory { readable: true }),
-                Request::ConversationRunning { conversation, running, last_turn, .. } => {
+                Request::ConversationRunning { conversation, running, last_turn, asked_turn, .. } => {
+                    let told = ToServer::Running {
+                        conversation: conversation.clone(),
+                        running,
+                        last_turn: last_turn.clone(),
+                        asked_turn,
+                    };
+                    let () = protocol::ask(&port, told).await?;
                     if !running {
                         state.spawn(async move |state, port| state.stopped(&port, &conversation, last_turn).await);
                     }
+                    Ok(Reply::Done)
+                }
+                Request::BeforeRun { conversation, action, agent, message, .. } => {
+                    // What the user says to the main agent; a side question
+                    // and a message to a subagent are no part of it.
+                    let message = message
+                        .filter(|message| action == RunAction::Message && agent.is_none() && message.sent_by.is_none())
+                        .map(|message| message.text);
+                    let refusal = protocol::ask(&port, ToServer::Starting { conversation, message }).await?;
+                    Ok(Reply::RunDecision { refusal })
+                }
+                Request::ConversationMoved { conversation, device, directory, .. } => {
+                    let () = protocol::ask(&port, ToServer::Moved { conversation, device, directory }).await?;
                     Ok(Reply::Done)
                 }
                 Request::ConversationDeleted { conversation, .. } => {
                     state.deleted(&port, &conversation).await?;
                     Ok(Reply::Done)
                 }
+                Request::ConversationCreated { conversation, .. } => {
+                    let () = protocol::ask(&port, ToServer::Made { conversation }).await?;
+                    Ok(Reply::Done)
+                }
                 // A fork's history names the messages its own did not send:
                 // their wakes stay with the conversation that sent them.
-                Request::ConversationCreated { .. }
-                | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. } => Ok(Reply::Done),
+                Request::ConversationForked { .. } => Ok(Reply::Done),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),

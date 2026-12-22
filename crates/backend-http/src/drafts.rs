@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_core_store::drafts::{DraftRefusal, Staged, StagedFile};
+use jush_backend_conversation_list::drafts::{DraftRefusal, Staged, StagedFile};
 use jush_core_sync::Part;
 use jush_conversation_lane_protocol::ClientContent;
 use jush_web_api_protocol::drafts::{
@@ -17,26 +17,26 @@ use jush_web_api_protocol::drafts::{
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::AttachmentId;
 
-use crate::body::JsonBody;
-use crate::conversations::owned;
-use crate::error::ApiError;
-use crate::caller::Principal;
-use jush_core::services::CoreServices;
+use jush_core_api::body::JsonBody;
+use jush_core_api::conversations::{not_found, owned};
+use jush_core_api::error::ApiError;
+use jush_core_api::caller::Principal;
+use jush_backend_user_shard::services::Services;
 
 pub(crate) async fn read(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<Json<DraftAnswer>, ApiError> {
     let record = owned(&services, &user, &id).await?;
-    let draft = services.vault.stores().store_of(&user).await?.draft(record.id).await?;
+    let draft = services.lists.of(&user).await?.draft(record.id).await?;
     Ok(Json(DraftAnswer { draft }))
 }
 
 /// Saves the draft: the text with one mark per file, and the files as a
 /// frame names them.
 pub(crate) async fn save(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
     body: Result<JsonBody<DraftSave>, ApiError>,
@@ -55,7 +55,7 @@ pub(crate) async fn save(
             Ok(comment.with_content::<Staged>(DraftMessage { text, files }))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    let saved = services.vault.stores().store_of(&user).await?.save_draft(
+    let saved = services.lists.of(&user).await?.save_draft(
             record.id.clone(),
             save.text,
             files,
@@ -105,6 +105,7 @@ fn staged(index: usize, file: ClientContent) -> Result<StagedFile, ApiError> {
 
 fn refused(refusal: DraftRefusal) -> ApiError {
     match refusal {
+        DraftRefusal::NotFound => not_found(),
         DraftRefusal::Archived => ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::ConversationArchived,

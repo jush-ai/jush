@@ -17,9 +17,9 @@ use super::columns::{decode, json, to_json};
 use super::store::CoreStore;
 
 impl CoreStore {
-    /// The conversations that are not archived and whose work has
-    /// a tab: those a lost package's plugin may have something to correct
-    /// in (`crates/command-protocol/src/messages.rs`).
+    /// The conversations that are not released and whose work has a tab:
+    /// those a lost package's plugin may have something to correct in
+    /// (`crates/command-protocol/src/messages.rs`).
     pub async fn conversations_with_tabs(
         &self,
     ) -> Result<Vec<ConversationId>, StorageError> {
@@ -27,7 +27,7 @@ impl CoreStore {
             let mut statement = connection.prepare(
                 "SELECT conversations.id FROM conversations
                  JOIN conversation_work ON conversation_work.conversation_id = conversations.id
-                 WHERE conversations.archived_at IS NULL
+                 WHERE NOT conversations.released
                    AND json_array_length(conversation_work.document, '$.tabs') > 0",
             )?;
             let ids = statement
@@ -57,23 +57,18 @@ impl CoreStore {
         .await
     }
 
-    /// The works of the conversations that are archived, or that are
-    /// not, by conversation; one that never changed has no entry. A stored
-    /// document that no longer matches the work's shape is that
-    /// conversation's own failure, not the read's, so the list the works go
-    /// in does not fail for it.
-    pub async fn works(
-        &self,
-        archived: bool,
-    ) -> Result<HashMap<ConversationId, Result<Work, StorageError>>, StorageError> {
+    /// The works of the conversations, by conversation; one that never
+    /// changed has no entry. A stored document that no longer matches the
+    /// work's shape is that conversation's own failure, not the read's, so
+    /// the list the works go in does not fail for it.
+    pub async fn works(&self) -> Result<HashMap<ConversationId, Result<Work, StorageError>>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare(
                 "SELECT conversations.id, conversation_work.revision, conversation_work.document
                  FROM conversation_work
-                 JOIN conversations ON conversations.id = conversation_work.conversation_id
-                 WHERE (conversations.archived_at IS NOT NULL) = ?1",
+                 JOIN conversations ON conversations.id = conversation_work.conversation_id",
             )?;
-            let mut rows = statement.query(params![archived])?;
+            let mut rows = statement.query([])?;
             let mut works = HashMap::new();
             while let Some(row) = rows.next()? {
                 let id = decode("conversations", "id", ConversationId::try_from(row.get::<_, String>(0)?))?;
@@ -160,11 +155,10 @@ impl CoreStore {
         .await
     }
 
-    /// Removes the tabs of `kinds` from the work of every conversation,
-    /// archived ones included, in one transaction, and answers the
-    /// conversations whose work changed. The plugin that owns the kinds is
-    /// off, and a tab only it draws would show as one that cannot be shown
-    /// once its conversation is unarchived.
+    /// Removes the tabs of `kinds` from the work of every conversation, in one
+    /// transaction, and answers the conversations whose work changed. The
+    /// plugin that owns the kinds is off, and a tab only it draws would show
+    /// as one that cannot be shown.
     pub async fn close_tab_kinds(
         &self,
         kinds: Vec<String>,

@@ -1215,7 +1215,7 @@ impl Link {
     }
 
     /// Asks the runner to release what its residents hold for
-    /// `conversation`, and with `over`, since the conversation is archived or
+    /// `conversation`, and with `over`, since the conversation is put away or
     /// deleted, what it keeps itself: its recordings.
     async fn release_conversation(&self, conversation: &str, over: bool) -> Result<(), DeviceError> {
         self.call(Expected::Release, |id| Inbound::ConversationRelease {

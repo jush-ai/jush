@@ -1,6 +1,7 @@
 // The product state as a client holds it, and how a part replaces its own
 // in it: what the synchronization channel's messages and a write's answers
-// change, alike in the web app and a program's SDK.
+// change, alike in the web app and a program's SDK. The web app holds the
+// conversations as Jush's server lists them, a program as its core does.
 import { z } from 'zod'
 import {
   cloudIsolationSchema,
@@ -12,6 +13,7 @@ import {
   subagentSettingsSchema,
   usersSchema,
   type ConversationSummary,
+  type ListedConversation,
   type SyncEvent,
 } from './generated/web-api'
 
@@ -47,6 +49,9 @@ export const coreReadStateSchema = coreStateSchema.extend(heldListsShape)
  */
 export type PageState = Partial<ReadState>
 
+/** What a client holds: a page's state, or a program's of its core. */
+export type ClientState = Omit<PageState, 'conversations'> & { conversations?: ListedConversation[] | ConversationSummary[] }
+
 /** `event` without the entity tag a list's message carries, which an answer of a write has none of. */
 export type Untagged<Event> = Event extends { etag: string } ? Omit<Event, 'etag'> & { etag?: string } : Event
 
@@ -54,12 +59,16 @@ export type Untagged<Event> = Event extends { etag: string } ? Omit<Event, 'etag
 export type PartEvent = Untagged<Exclude<SyncEvent, { type: 'synced' | 'stale' | 'update' }>>
 
 /** A part of the product state, which a message or a write's answer replaces whole. */
-export type Part = `conversation:${string}` | `plugin:${string}` | Exclude<PartEvent['type'], 'conversation' | 'conversation_deleted' | 'plugin'>
+export type Part =
+  | `conversation:${string}`
+  | `plugin:${string}`
+  | Exclude<PartEvent['type'], 'conversation' | 'listed_conversation' | 'conversation_deleted' | 'plugin'>
 
 /** The part `event` carries. */
 export function partOf(event: PartEvent): Part {
   switch (event.type) {
     case 'conversation':
+    case 'listed_conversation':
       return `conversation:${event.conversation.id}`
     case 'conversation_deleted':
       return `conversation:${event.id}`
@@ -71,20 +80,25 @@ export function partOf(event: PartEvent): Part {
 }
 
 /**
- * How a summary that replaces one is taken: a page keeps the parts that say
- * what they said, so what draws them is not drawn again; a program takes the
- * new one.
+ * How a listed conversation that replaces one is taken: a page keeps the
+ * parts that say what they said, so what draws them is not drawn again.
  */
-export type KeepSummary = (previous: ConversationSummary, next: ConversationSummary) => ConversationSummary
+export type KeepListed = (previous: ListedConversation, next: ListedConversation) => ListedConversation
 
-/** The conversations with `summary` in its place, or, new, at the front of the active or the end of the archived ones. */
-function withSummary(conversations: ConversationSummary[], summary: ConversationSummary, keep: KeepSummary): ConversationSummary[] {
-  const index = conversations.findIndex((conversation) => conversation.id === summary.id)
+/** The conversations with `listed` in its place, or, new, at the front of the active or the end of the archived ones. */
+function withListed(conversations: ListedConversation[], listed: ListedConversation, keep: KeepListed): ListedConversation[] {
+  const index = conversations.findIndex((conversation) => conversation.id === listed.id)
   if (index >= 0) {
     // Output alone advances the revision without changing the target or work.
-    return conversations.map((conversation, at) => (at === index ? keep(conversation, summary) : conversation))
+    return conversations.map((conversation, at) => (at === index ? keep(conversation, listed) : conversation))
   }
-  return summary.archived ? [...conversations, summary] : [summary, ...conversations]
+  return listed.archived ? [...conversations, listed] : [listed, ...conversations]
+}
+
+/** A core's conversations with `summary` in its place, the one last active first, as the core lists them. */
+function withSummary(conversations: ConversationSummary[], summary: ConversationSummary): ConversationSummary[] {
+  return [summary, ...conversations.filter((conversation) => conversation.id !== summary.id)]
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
 }
 
 /**
@@ -92,7 +106,7 @@ function withSummary(conversations: ConversationSummary[], summary: Conversation
  * yet was created after the order was read and keeps the front; its own
  * order comes next.
  */
-function inOrder(conversations: ConversationSummary[], ids: string[]): ConversationSummary[] {
+function inOrder(conversations: ListedConversation[], ids: string[]): ListedConversation[] {
   const place = new Map(ids.map((id, index) => [id, index]))
   const unplaced = conversations.filter((conversation) => !place.has(conversation.id))
   const placed = conversations
@@ -178,25 +192,36 @@ export function partEvent(state: PageState, part: Part): PartEvent {
   }
   const id = part.slice('conversation:'.length)
   const conversation = known(state.conversations, part).find((candidate) => candidate.id === id)
-  return conversation ? { type: 'conversation', conversation } : { type: 'conversation_deleted', id }
+  return conversation ? { type: 'listed_conversation', conversation } : { type: 'conversation_deleted', id }
 }
 
 /**
- * `state` with the part `event` carries replaced: a page's whole state, or
- * a core's own part of it, as a program holds it.
+ * `state` with the part `event` carries replaced: a page's state, or a
+ * program's of its core. A conversation comes as the state holds them, from
+ * the server that lists them or from the core.
  */
-export function withPart<State extends PageState>(
+export function withPart<State extends ClientState>(
   state: State,
   event: PartEvent,
-  keep: KeepSummary = (_previous, next) => next,
+  keep: KeepListed = (_previous, next) => next,
 ): State {
   switch (event.type) {
-    case 'conversation':
-      return { ...state, conversations: withSummary(known(state.conversations, 'conversations'), event.conversation, keep) }
-    case 'conversation_deleted':
-      return { ...state, conversations: known(state.conversations, 'conversations').filter((conversation) => conversation.id !== event.id) }
-    case 'conversation_order':
-      return { ...state, conversations: inOrder(known(state.conversations, 'conversations'), event.ids) }
+    case 'conversation': {
+      const held = known(state.conversations, 'conversations') as ConversationSummary[]
+      return { ...state, conversations: withSummary(held, event.conversation) }
+    }
+    case 'listed_conversation': {
+      const held = known(state.conversations, 'conversations') as ListedConversation[]
+      return { ...state, conversations: withListed(held, event.conversation, keep) }
+    }
+    case 'conversation_deleted': {
+      const held: { id: string }[] = known(state.conversations, 'conversations')
+      return { ...state, conversations: held.filter((conversation) => conversation.id !== event.id) }
+    }
+    case 'conversation_order': {
+      const held = known(state.conversations, 'conversations') as ListedConversation[]
+      return { ...state, conversations: inOrder(held, event.ids) }
+    }
     case 'preferences':
       return { ...state, preferences: event.preferences }
     case 'instance':

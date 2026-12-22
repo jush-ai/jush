@@ -26,7 +26,6 @@ use tokio::sync::broadcast;
 use super::conversations::{ConversationBlobs, ConversationStores, MAX_WRITERS};
 use super::search::SearchIndex;
 use super::seal::VaultKey;
-use super::workspaces;
 use super::usage::UsageWritten;
 use super::{StorageError, schema, sqlite};
 
@@ -64,9 +63,9 @@ const USAGE_WAITING: usize = 1024;
 
 impl CoreStore {
     /// Opens the core's data in `directory`, making the directory and the
-    /// database when there is none, with the workspace a new core starts
-    /// with, and migrating one of an earlier schema. `blobs` is where the
-    /// migrations of its conversation databases read the blobs they name.
+    /// database when there is none and migrating one of an earlier schema.
+    /// `blobs` is where the migrations of its conversation databases read the
+    /// blobs they name.
     pub async fn open(
         directory: &Path,
         principal: UserId,
@@ -90,17 +89,10 @@ impl CoreStore {
             usage_written: broadcast::channel(USAGE_WAITING).0,
         };
         store
-            .call(move |connection, now| {
+            .call(move |connection, _| {
                 schema::CORE.prepare_new(connection)?;
                 sqlite::configure(connection)?;
                 schema::CORE.apply(connection, &path, &())?;
-                let transaction = connection.transaction()?;
-                let has_workspace: bool =
-                    transaction.query_row("SELECT EXISTS (SELECT 1 FROM workspaces)", [], |row| row.get(0))?;
-                if !has_workspace {
-                    workspaces::insert_first(&transaction, now)?;
-                }
-                transaction.commit()?;
                 Ok(())
             })
             .await?;

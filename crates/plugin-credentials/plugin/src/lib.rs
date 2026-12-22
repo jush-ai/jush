@@ -185,6 +185,7 @@ impl Plugin for Instance {
                     Ok(Reply::Done)
                 }
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::PageState { conversation: None, .. } => Ok(Reply::State {
@@ -223,7 +224,7 @@ impl Plugin for Instance {
                 Request::ConversationCreated { .. }
                 | Request::ConversationDeleted { .. }
                 | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. } => {
+                | Request::ConversationMoved { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {

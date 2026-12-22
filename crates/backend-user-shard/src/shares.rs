@@ -17,14 +17,17 @@ use jush_core_store::shares::{self, ShareCounts};
 use jush_core_store::{tree::{self, BlockRead, PageQuery, PageRead, Transcript}};
 use jush_core_sync::Part;
 use jush_shared_types::{BlobRef, BlockId};
-use jush_web_api_protocol::ids::{ConversationId, ShareToken};
-use jush_web_api_protocol::shares::{ShareTarget, ShareTranscriptQuery};
+use jush_web_api_protocol::conversations::ConversationShares;
+use jush_web_api_protocol::ids::{ConversationId, ShareToken, UserId};
+use jush_web_api_protocol::shares::{ConversationShare, ShareTarget, ShareTranscriptQuery};
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 
 use jush_core::Core;
 
+use crate::list::ConversationList;
 use crate::server_starter::ServerCore;
+use crate::services::Services;
 
 /// Why the owner's request about a share was refused.
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +134,23 @@ pub trait ConversationSharing {
     async fn share_shows_blob(&self, share: &ShareRecord, blob: BlobRef) -> Result<bool, StorageError>;
 }
 
+/// The shares of the conversation `id` of `user`, its own and its answers'.
+pub async fn shares_of(services: &Services, user: &UserId, id: &ConversationId) -> Result<ConversationShares, StorageError> {
+    let shares = services
+        .control
+        .shares_of(user.clone(), id.clone())
+        .await?
+        .into_iter()
+        .map(|share| ConversationShare::new(share.token, share.target))
+        .collect();
+    Ok(ConversationShares { shares })
+}
+
+/// The title of the user's conversation `id` in the list.
+async fn title_of(core: &Core, id: &ConversationId) -> Result<Option<String>, StorageError> {
+    Ok(ConversationList::of(core).store().conversation(id.clone()).await?.and_then(|row| row.title))
+}
+
 impl ConversationSharing for Core {
     async fn share(
         &self,
@@ -160,7 +180,7 @@ impl ConversationSharing for Core {
         }
         let title = match &target {
             ShareTarget::ReplyBlock { title, .. } => Some(title.clone()),
-            _ => record.title,
+            _ => title_of(self, &record.id).await?,
         };
         let token = new_token();
         let started = std::time::Instant::now();
@@ -218,8 +238,9 @@ impl ConversationSharing for Core {
             .await?
             .ok_or(ShareRefusal::NoConversation)?;
         let _ = self.make_list(&record.id, &token, &share.target).await?;
+        let title = title_of(self, &record.id).await?;
         let Some(share) = self.server_services().control
-            .retake_share(token.clone(), record.title, self.server_services().clock.now())
+            .retake_share(token.clone(), title, self.server_services().clock.now())
             .await?
         else {
             // The owner stopped sharing meanwhile: this list is no one's.

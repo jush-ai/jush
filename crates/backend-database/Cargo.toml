@@ -70,6 +70,8 @@ webauthn-rs = { version = "=0.5.5", default-features = false, features = ["condi
 openssl = { version = "0.10", features = ["vendored"] }
 
 [dev-dependencies]
+# Whose schema the split writes a copy of.
+jush-backend-conversation-list = { path = "../backend-conversation-list" }
 jush-backend-database = { path = ".", features = ["testing"] }
 rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 tempfile = "3"

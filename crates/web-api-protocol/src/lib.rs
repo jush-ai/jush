@@ -57,6 +57,8 @@ pub mod subagents;
 pub mod text;
 pub mod usage;
 pub mod users;
+pub mod listed;
+pub mod small_requests;
 pub mod projects;
 pub mod workspaces;
 

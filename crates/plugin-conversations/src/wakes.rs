@@ -28,7 +28,8 @@
 //!   agent to say so. An agent whose own conversation is archived or deleted
 //!   wakes for nothing: its wake goes.
 
-use jush_plugin_interface::{ConversationFacts, Delivery, EndedTurn, PluginError, PluginPort, PortFailure, PortRefusal, StoredValue, TurnStanding};
+use jush_conversation_list_protocol::{ListedFacts, listed};
+use jush_plugin_interface::{Delivery, EndedTurn, PluginError, PluginPort, PortFailure, PortRefusal, StoredValue, TurnStanding};
 use jush_shared_types::{Attribution, Labels, NodeId, TurnId};
 use jush_web_api_protocol::ids::ConversationId;
 use serde::{Deserialize, Serialize};
@@ -261,7 +262,7 @@ impl State {
         if waiting.is_empty() {
             return Ok(());
         }
-        let facts = port.conversation(conversation.clone()).await?;
+        let facts = listed(port, conversation).await?;
         for Stored { wake, revision } in waiting {
             let message = wake.message.clone();
             let settled = match &facts {
@@ -320,7 +321,7 @@ impl State {
 
 /// Keeps the notice of `told` on `wake`, whose recipient `facts` tell of
 /// unless it was deleted.
-async fn tell(port: &PluginPort, mut wake: Wake, revision: u64, facts: Option<&ConversationFacts>, told: Told) -> Result<(), PortFailure> {
+async fn tell(port: &PluginPort, mut wake: Wake, revision: u64, facts: Option<&ListedFacts>, told: Told) -> Result<(), PortFailure> {
     let title = facts.map_or(wake.title.as_deref(), |facts| facts.title.as_deref());
     wake.notice = Some(Notice::new(&wake.recipient, title, &wake.message, &wake.sender_agent, &told));
     unless_changed(port.write_value(wake.key(), wake.value(), Some(revision)).await).map(drop)
@@ -330,7 +331,7 @@ async fn tell(port: &PluginPort, mut wake: Wake, revision: u64, facts: Option<&C
 /// ended its last turn as `end` when it stopped just now.
 async fn settle_one(
     port: &PluginPort,
-    facts: &ConversationFacts,
+    facts: &ListedFacts,
     mut wake: Wake,
     revision: u64,
     end: Option<&EndedTurn>,
@@ -375,7 +376,7 @@ async fn taken(port: &PluginPort, wake: &mut Wake) -> Result<Taken, PortFailure>
 }
 
 async fn deliver_one(port: &PluginPort, wake: &Wake, notice: &Notice, revision: u64) -> Result<(), PortFailure> {
-    let sender = port.conversation(wake.sender.clone()).await?;
+    let sender = listed(port, &wake.sender).await?;
     if sender.is_some_and(|sender| !sender.archived) {
         port.send_message(
             wake.sender.clone(),

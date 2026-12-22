@@ -15,8 +15,7 @@
 //! first message is admitted. One that fails takes the creation back.
 //!
 //! Its directory is selected as a move's is, in the transaction that creates
-//! it, which makes the directory's project when there is none, by the
-//! directory's name on its device (`crates/core-store/src/selection.rs`).
+//! it (`crates/core-store/src/selection.rs`).
 //!
 //! A creation may bring the history the conversation's agent had before,
 //! which is stored before the record publishes the conversation
@@ -25,7 +24,6 @@
 use std::collections::BTreeMap;
 
 use jush_core_store::conversation_index::{ConversationStart, Creation};
-use jush_core_store::projects::ProjectRecord;
 use jush_core_device_access::transition::ChangeRefusal;
 use jush_core_sync::Part;
 use jush_plugin_interface::PluginError;
@@ -109,7 +107,7 @@ impl Core {
     ) -> Result<Creation, ChangeRefusal> {
         // Its directory is the one its device names (§ Resolve a target).
         start.target = self.device_core().resolved_destination(start.target).await?;
-        let created = self.store().create_conversation_selecting(id, start).await?;
+        let created = self.store().create_conversation(id, start).await?;
         self.announce_creation(created, told).await
     }
 
@@ -125,17 +123,9 @@ impl Core {
     }
 
     /// Answers a creation as the store made it: tells the plugins of a
-    /// conversation it created and shows it on the user's pages, with the
-    /// project its directory made, if it made one. A plugin that fails takes
-    /// the conversation back.
-    pub(super) async fn announce_creation(
-        &self,
-        (created, made): (Creation, Option<ProjectRecord>),
-        told: ToldPlugins,
-    ) -> Result<Creation, ChangeRefusal> {
-        if made.is_some() {
-            self.mark(Part::Projects);
-        }
+    /// conversation it created and shows it on the user's pages. A plugin that
+    /// fails takes the conversation back.
+    pub(super) async fn announce_creation(&self, created: Creation, told: ToldPlugins) -> Result<Creation, ChangeRefusal> {
         match created {
             Creation::Created(record) => {
                 let id = &record.id;
@@ -150,7 +140,6 @@ impl Core {
                     });
                 }
                 self.mark(Part::Conversation(record.id.clone()));
-                self.mark(Part::ConversationOrder);
                 Ok(Creation::Created(record))
             }
             Creation::Unselectable(reason) => Err(reason.into()),
@@ -190,9 +179,6 @@ impl Core {
             None => None,
         };
         let start = ConversationStart {
-            workspace: request.workspace_id,
-            title: request.title.map(|title| title.into_string()),
-            pinned: request.pinned.unwrap_or(false),
             target,
             model,
             browser_profile: request.browser_profile,

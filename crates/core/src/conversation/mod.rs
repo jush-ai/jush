@@ -14,8 +14,6 @@
 
 mod announcement;
 pub mod subscription_cli;
-mod cloud_project;
-pub use cloud_project::CloudProject;
 mod connection_test;
 pub mod cost;
 mod cost_report;
@@ -42,12 +40,10 @@ pub mod settings;
 pub mod subagent_messages;
 mod lane;
 mod metadata_changes;
-pub mod starting;
 mod summary;
 mod turn_timing;
 mod user_time;
-pub(crate) mod small_requests;
-pub(crate) mod suggested_replies;
+pub mod small_requests;
 mod subagent_offers;
 pub(crate) mod titles;
 pub mod transition;
@@ -77,8 +73,8 @@ pub use self::failure_facts::failure_facts;
 pub use self::fork::{ForkRefusal, recover_forks};
 pub use jush_core_store::forks::ForkPoint;
 pub use self::announcement::AgentsError;
-pub use self::lane::LaneGate;
-pub use self::lane::{ConversationFiles, LaneAnswer};
+pub use self::lane::{ConversationFiles, LaneAnswer, LaneSide, PlainLane, SavedSend, SavedTurn};
+pub use self::live_reads::TranscriptRefusal;
 pub(crate) use self::lane::TreeRefusal;
 pub use self::product::CoreDevices;
 pub(crate) use self::asked_ends::last_ended_turn;
@@ -90,25 +86,24 @@ use self::product::{
 };
 use self::providers::ConversationProviders;
 use self::small_requests::SmallRequests;
-use self::suggested_replies::SuggestedReplies;
 use self::titles::Titles;
 use crate::services::CoreServices;
 use crate::Core;
 
-/// What a core's conversations run on: the agent server, and the title and
-/// suggested replies requests, small requests that infer with the same
-/// providers.
+/// What a core's conversations run on: the agent server, and the small
+/// requests, which infer with the same providers, the side questions' titles
+/// among them.
 pub(crate) struct ConversationParts {
     pub agent: Rc<AgentServer<CoreDevices>>,
     pub titles: Titles,
-    pub suggested_replies: SuggestedReplies,
+    pub small_requests: Rc<SmallRequests>,
 }
 
 /// The conversation parts of `core`, the user's.
 ///
 /// The agent server's trees keep their state in the conversations' databases.
 /// Their sessions infer with the user's providers under the user's rate limit,
-/// as the title requests do, and their nodes' shells run on the conversations'
+/// as the small requests do, and their nodes' shells run on the conversations'
 /// devices through the core's device access.
 pub(crate) fn conversation_parts(
     core: Weak<Core>,
@@ -165,13 +160,7 @@ pub(crate) fn conversation_parts(
         http,
     ));
     let small_requests = Rc::new(SmallRequests::new(providers.clone(), user.clone(), services.clone()));
-    let suggested_replies = SuggestedReplies::new(small_requests.clone(), store.clone(), marks.clone());
-    let titles = Titles::new(
-        small_requests,
-        store.clone(),
-        marks.clone(),
-        services.conversation_tuning.titles,
-    );
+    let titles = Titles::new(small_requests.clone(), services.conversation_tuning.titles);
     let devices: Weak<dyn DeviceCore> = core.clone();
     let agent = AgentServer::new(ServerDeps {
         toolsets: Rc::new(CoreToolsets {
@@ -205,7 +194,6 @@ pub(crate) fn conversation_parts(
                     let running = tree.as_ref().is_some_and(|tree| tree.is_running());
                     if running || tree.as_ref().is_none_or(|tree| tree.rests()) {
                         let asked_turn = core.follow_turn_end(&conversation);
-                        core.follow_suggested_replies(&conversation);
                         let last_turn = tree.as_ref().and_then(|tree| last_ended_turn(&tree.root().session()));
                         core.plugins().conversation_running(&conversation, running, last_turn, asked_turn);
                     }
@@ -235,7 +223,7 @@ pub(crate) fn conversation_parts(
             })
         },
     });
-    ConversationParts { agent, titles, suggested_replies }
+    ConversationParts { agent, titles, small_requests }
 }
 
 /// The context sources a node asks before each provider request.

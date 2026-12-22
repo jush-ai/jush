@@ -11,9 +11,9 @@ use jush_runner_protocol::pairs::PairRoute;
 use jush_runner_protocol::wire::{AutostartUnavailable, DeviceArtifact, Elevation, Hardware, OperatingSystem, RunnerPlatform};
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::devices::{DeviceKind, DeviceLogo, DeviceRoute};
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, ProxyId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProxyId};
 use jush_web_api_protocol::storage::DeviceStorageReport;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -21,18 +21,15 @@ use super::StorageError;
 use super::tokens::TokenHash;
 use super::columns::{decode, instant, json, to_json};
 use super::store::CoreStore;
-use super::conversation_index::{TargetColumns, raise_devices_revision};
+use super::conversation_index::{TargetColumns, advance_context, raise_devices_revision};
 use super::selection::{CLOUD_HOME, Selection, directory, select_directory};
 
 /// What a device's deletion removed with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceRemoval {
-    /// The projects whose device it was.
-    pub projects: Vec<RemovedProject>,
-    /// The conversations the device's removal changed: those that ran in
-    /// its home or in those projects, which now keep their directories on
-    /// the device, where they no longer run, and those it was attached to,
-    /// each once.
+    /// The conversations the device's removal changed: those that ran on
+    /// it, which keep their directories there, where they no longer run,
+    /// and those it was attached to, each once.
     pub conversations: Vec<ConversationId>,
     /// The conversations that recorded commands running on the device, which
     /// the removal's cascade forgot in the control database's index of them.
@@ -45,13 +42,6 @@ pub struct DeviceRemoval {
 pub struct ChangedDevice {
     pub device: DeviceRecord,
     pub conversations: Vec<ConversationId>,
-}
-
-/// A project that went with its device.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemovedProject {
-    pub id: ProjectId,
-    pub name: String,
 }
 
 /// A `devices` row.
@@ -187,27 +177,15 @@ impl ManagedMachine {
 
 /// What a runner's hello leaves to do.
 ///
-/// It is none, or, for a paired device whose home the backend never heard, which
-/// holds projects or conversations an earlier release left in its directories,
-/// the directories its runner resolves before
-/// [`CoreStore::settle_first_home`] records the home and puts them where they
-/// belong (`crates/server/src/main.rs`).
+/// It is none, or, for a paired device whose home the core never heard, which
+/// an earlier release left directories of, the directories its runner resolves
+/// before [`CoreStore::settle_first_home`] records the home and puts the
+/// conversations where they belong.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirstHome {
     pub home: String,
     /// Each directory once, as the database keeps it.
     pub directories: Vec<String>,
-}
-
-/// What a device's first home changed: the conversations it moved, and
-/// whether the user's projects changed, made, merged or removed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HomeSettled {
-    pub moved: Vec<ConversationId>,
-    pub projects_changed: bool,
-    /// The conversations whose list of saved messages changed, whose pages
-    /// read it again.
-    pub saved: Vec<ConversationId>,
 }
 
 /// What a change of a device sets: each field that is present.
@@ -478,9 +456,9 @@ impl CoreStore {
         .await
     }
 
-    /// Forgets what the runner a replacement superseded left on `device`:
-    /// its running jobs and its worktrees. Answers the conversations whose
-    /// commands ran there, which are lost.
+    /// Forgets the running jobs the runner a replacement superseded left on
+    /// `device`. Answers the conversations whose commands ran there, which
+    /// are lost.
     pub async fn clear_replaced_device_state(&self, device: DeviceId) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
@@ -495,7 +473,6 @@ impl CoreStore {
                 running
             };
             transaction.execute("DELETE FROM running_jobs WHERE device_id = ?1", [device.as_str()])?;
-            transaction.execute("DELETE FROM directory_worktrees WHERE device_id = ?1", [device.as_str()])?;
             transaction.commit()?;
             Ok(running)
         })
@@ -514,6 +491,18 @@ impl CoreStore {
                 devices.push(device_row(row)?);
             }
             Ok(devices)
+        })
+        .await
+    }
+
+    /// The id of every device of the user's, the managed ones included.
+    pub async fn device_ids(&self) -> Result<BTreeSet<DeviceId>, StorageError> {
+        self.call(|connection, _| {
+            connection
+                .prepare_cached("SELECT id FROM devices")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .map(|id| decode("devices", "id", DeviceId::try_from(id?)))
+                .collect()
         })
         .await
     }
@@ -659,28 +648,18 @@ impl CoreStore {
         .await
     }
 
-    /// Deletes the device with its attachments to conversations, its
-    /// projects and the port forwards it is an end of, one transaction. The projects' conversations first move
-    /// off them, each to its project's directory, or its worktree's,
-    /// on the device as a direct device target, which no longer runs. A project is a pointer: no file goes.
+    /// Deletes the device with its attachments to conversations and the port
+    /// forwards it is an end of, one transaction. The conversations that ran
+    /// on it keep their directories there, one in its home the directory the
+    /// home was, and no longer run.
     pub async fn delete_device(&self, device: DeviceId) -> Result<DeviceRemoval, StorageError> {
-        self.call(move |connection, now| {
+        self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            // A list a project kept goes to its conversation changed last.
-            let projects = transaction
-                .prepare_cached("SELECT id FROM projects WHERE device_id = ?1")?
-                .query_map([device.as_str()], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for project in projects {
-                let project = decode("projects", "id", ProjectId::try_from(project))?;
-                super::saved::project_ends(&transaction, &project, None, now)?;
-            }
             let mut conversations = {
                 let mut statement = transaction.prepare_cached(
-                    "UPDATE conversations SET target_kind = 'device', target_project_id = NULL,
-                       target_path = COALESCE(target_worktree_path, target_path, (SELECT home FROM devices WHERE id = ?1)),
-                       target_worktree_name = NULL, target_worktree_path = NULL
-                     WHERE target_device_id = ?1 AND target_kind IN ('project', 'home')
+                    "UPDATE conversations SET target_kind = 'device',
+                       target_path = COALESCE(target_path, (SELECT home FROM devices WHERE id = ?1))
+                     WHERE target_device_id = ?1
                      RETURNING id",
                 )?;
                 let mut rows = statement.query([device.as_str()])?;
@@ -693,31 +672,6 @@ impl CoreStore {
                     )?);
                 }
                 conversations
-            };
-            let projects = {
-                let mut statement = transaction.prepare_cached(
-                    "DELETE FROM projects WHERE device_id = ?1 RETURNING id, path,
-                       (SELECT platform FROM devices WHERE devices.id = projects.device_id) AS platform",
-                )?;
-                let mut rows = statement.query([device.as_str()])?;
-                let mut projects = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let id = decode(
-                        "projects",
-                        "id",
-                        ProjectId::try_from(row.get::<_, String>("id")?),
-                    )?;
-                    let platform = decode(
-                        "devices",
-                        "platform",
-                        row.get::<_, String>("platform")?.parse::<RunnerPlatform>(),
-                    )?;
-                    projects.push(RemovedProject {
-                        id,
-                        name: super::projects::project_name(platform, &row.get::<_, String>("path")?),
-                    });
-                }
-                projects
             };
             let detached = {
                 let mut statement = transaction.prepare_cached(
@@ -766,7 +720,6 @@ impl CoreStore {
             transaction.execute("DELETE FROM devices WHERE id = ?1", [device.as_str()])?;
             transaction.commit()?;
             Ok(DeviceRemoval {
-                projects,
                 conversations,
                 running,
             })
@@ -807,9 +760,9 @@ impl CoreStore {
     ///   attached to without a directory of its own.
     ///
     /// The first home a paired device reports since the upgrade that began keeping
-    /// it moves each of its conversations the earlier release left in a directory
-    /// of it to its home or the project of that directory
-    /// (`crates/server/src/main.rs`), which changes no directory they work in.
+    /// it names anew each directory an earlier release left on it: its
+    /// conversations' and `listed`, those its starter's list keeps
+    /// ([`FirstHome`]).
     ///
     /// A paired device whose mark has no number yet, or whose logo the report
     /// changes, takes one more than the highest number among its user's other
@@ -825,6 +778,7 @@ impl CoreStore {
         home: String,
         autostart_unavailable: Option<AutostartUnavailable>,
         elevation: Option<Elevation>,
+        listed: Vec<String>,
     ) -> Result<Option<FirstHome>, StorageError> {
         self.call(move |connection, _|  {
             let transaction = connection.transaction()?;
@@ -849,7 +803,9 @@ impl CoreStore {
             // the directories an earlier release left on it, unless there
             // are none.
             let unsettled = if record.kind == DeviceKind::User && record.home.is_none() {
-                Some(left_directories(&transaction, &record.id)?).filter(|directories| !directories.is_empty())
+                let mut directories = left_directories(&transaction, &record.id)?;
+                directories.extend(listed);
+                Some(directories.into_iter().collect::<Vec<_>>()).filter(|directories| !directories.is_empty())
             } else {
                 None
             };
@@ -908,113 +864,31 @@ impl CoreStore {
         .await
     }
 
-    /// Records `home` as `device`'s first and puts what an earlier release left on
-    /// it where its directories say, each as its runner resolved it in `resolved`,
-    /// or as it is kept when the runner could not (`crates/server/src/main.rs`).
-    ///
-    /// - Projects of one directory become the oldest of them, with their
-    ///   conversations.
-    /// - One at the home goes, and its conversations run in the home.
-    /// - Each conversation outside a project moves to the home or its directory's
-    ///   project, made when there is none.
-    ///
-    /// Nothing when the home was recorded meanwhile.
+    /// Records `home` as `device`'s first and puts each conversation an earlier
+    /// release left in one of its directories where the directory is, as its
+    /// runner resolved it in `resolved`, or as it is kept when the runner could
+    /// not: in the home, or in the directory as the device names it. Answers
+    /// the conversations it moved; none when the home was recorded meanwhile.
     pub async fn settle_first_home(
         &self,
         device: DeviceId,
         home: String,
         resolved: HashMap<String, String>,
-    ) -> Result<HomeSettled, StorageError> {
-        self.call(move |connection, now| {
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let Some(record) = one(&transaction, "id = ?1", device.as_str())? else {
-                return Ok(HomeSettled::default());
+                return Ok(Vec::new());
             };
             if record.home.is_some() || record.kind != DeviceKind::User {
-                return Ok(HomeSettled::default());
+                return Ok(Vec::new());
             }
             transaction.execute("UPDATE devices SET home = ?1 WHERE id = ?2", params![home, device.as_str()])?;
             let paths = record.platform.paths();
-            let canonical = |path: &str| resolved.get(path).cloned().unwrap_or_else(|| directory(paths, path));
-            let home_directory = canonical(&home);
             let device = DeviceRecord {
                 home: Some(home),
                 ..record
             };
-            let mut settled = HomeSettled::default();
-            // The oldest project of each directory in a workspace is the one kept.
-            let projects = transaction
-                .prepare("SELECT id, path, workspace_id FROM projects WHERE device_id = ?1 ORDER BY created_at, id")?
-                .query_map([device.id.as_str()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut kept: Vec<(String, String, String, String)> = Vec::new();
-            for (id, path, workspace) in projects {
-                let real = canonical(&path);
-                match kept.iter().find(|(_, _, directory, other)| *directory == real && *other == workspace) {
-                    Some((survivor, _, directory, _)) => {
-                        // A project in use brings back the one the user deleted of its directory.
-                        let live: bool = transaction.query_row(
-                            "SELECT deleted_at IS NULL FROM projects WHERE id = ?1",
-                            [&id],
-                            |row| row.get(0),
-                        )?;
-                        if live {
-                            super::projects::revive(
-                                &transaction,
-                                &decode("projects", "id", ProjectId::try_from(survivor.as_str()))?,
-                            )?;
-                        }
-                        settled.saved.extend(super::saved::project_ends(
-                            &transaction,
-                            &decode("projects", "id", ProjectId::try_from(id.as_str()))?,
-                            Some(&decode("projects", "id", ProjectId::try_from(survivor.as_str()))?),
-                            now,
-                        )?);
-                        settled.moved.extend(project_conversations(&transaction, &id)?);
-                        transaction.execute(
-                            "UPDATE conversations SET target_project_id = ?2, target_path = ?3 WHERE target_project_id = ?1",
-                            params![id, survivor, directory],
-                        )?;
-                        transaction.execute("DELETE FROM projects WHERE id = ?1", [&id])?;
-                        settled.projects_changed = true;
-                    }
-                    None => kept.push((id, path, real, workspace)),
-                }
-            }
-            // A directory a project kept in another spelling is renamed in
-            // two steps, so no two rows hold one directory meanwhile.
-            for (id, path, real, _) in &kept {
-                if path != real {
-                    transaction.execute("UPDATE projects SET path = ?2 WHERE id = ?1", params![id, format!("moving:{id}")])?;
-                }
-            }
-            for (id, path, real, _) in &kept {
-                let conversations = project_conversations(&transaction, id)?;
-                if *real == home_directory {
-                    settled.saved.extend(super::saved::project_ends(
-                        &transaction,
-                        &decode("projects", "id", ProjectId::try_from(id.as_str()))?,
-                        None,
-                        now,
-                    )?);
-                    for conversation in &conversations {
-                        set_selection(&transaction, conversation, &Selection::Home { device_id: device.id.clone() })?;
-                    }
-                    transaction.execute("DELETE FROM projects WHERE id = ?1", [id])?;
-                    settled.projects_changed = true;
-                    settled.moved.extend(conversations);
-                } else if path != real {
-                    transaction.execute("UPDATE projects SET path = ?2 WHERE id = ?1", params![id, real])?;
-                    transaction.execute(
-                        "UPDATE conversations SET target_path = ?2 WHERE target_project_id = ?1",
-                        params![id, real],
-                    )?;
-                    settled.projects_changed = true;
-                    settled.moved.extend(conversations);
-                }
-            }
             let left = transaction
                 .prepare(
                     "SELECT id, target_path FROM conversations
@@ -1022,40 +896,25 @@ impl CoreStore {
                 )?
                 .query_map([device.id.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut moved = Vec::new();
             for (id, path) in left {
                 let id = decode("conversations", "id", ConversationId::try_from(id.as_str()))?;
-                let workspace = super::conversation_index::conversation_workspace(&transaction, &id)?.ok_or_else(|| {
-                    StorageError::Corrupt {
-                        table: "conversations",
-                        column: "id",
-                        reason: "a conversation just listed is missing".into(),
-                    }
+                let canonical = resolved.get(&path).cloned().unwrap_or_else(|| directory(paths, &path));
+                let selected = select_directory(&id, &device, &canonical).map_err(|reason| StorageError::Corrupt {
+                    table: "devices",
+                    column: "home",
+                    reason: format!("a directory of a device that reported its home is unselectable: {reason:?}"),
                 })?;
-                let selected = select_directory(&transaction, &workspace, &id, &device, &canonical(&path), now)?.map_err(|reason| {
-                    StorageError::Corrupt {
-                        table: "devices",
-                        column: "home",
-                        reason: format!("a directory of a device that reported its home is unselectable: {reason:?}"),
-                    }
-                })?;
-                set_selection(&transaction, &id, &selected.selection)?;
-                if let Selection::Project { project_id, .. } = &selected.selection {
-                    super::saved::moved(&transaction, &id, None, Some(project_id), now)?;
+                if matches!(&selected, Selection::Directory { path: named, .. } if *named == path) {
+                    continue;
                 }
-                settled.projects_changed |= selected.made.is_some();
-                settled.moved.push(id);
-            }
-            settled.moved.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-            settled.moved.dedup();
-            // Each moved conversation's agent reads where it runs now.
-            for id in &settled.moved {
-                transaction.execute(
-                    "UPDATE conversations SET context_version = context_version + 1 WHERE id = ?1",
-                    [id.as_str()],
-                )?;
+                set_selection(&transaction, &id, &selected)?;
+                // Its agents read where it runs now.
+                advance_context(&transaction, &id)?;
+                moved.push(id);
             }
             transaction.commit()?;
-            Ok(settled)
+            Ok(moved)
         })
         .await
     }
@@ -1106,7 +965,6 @@ impl CoreStore {
                            devices_revision = devices_revision + 1
                          WHERE id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
                            OR target_device_id = ?1
-                           OR target_project_id IN (SELECT id FROM projects WHERE device_id = ?1)
                          RETURNING id",
                     )?
                     .query_map([device.as_str()], |row| row.get::<_, String>(0))?
@@ -1250,44 +1108,22 @@ fn machine_in_or_create(
     })
 }
 
+/// The directories of the paired device `device` that conversations work in,
+/// each once.
+fn left_directories(connection: &Connection, device: &DeviceId) -> Result<BTreeSet<String>, StorageError> {
+    Ok(connection
+        .prepare("SELECT target_path FROM conversations WHERE target_kind = 'device' AND target_device_id = ?1")?
+        .query_map([device.as_str()], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Writes `selection` as the conversation's, changing nothing else: a selection of
 /// the directory it works in already.
-/// The directories an earlier release left on the paired device `device`: its
-/// projects' and those of its conversations outside projects, each once.
-fn left_directories(connection: &Connection, device: &DeviceId) -> Result<Vec<String>, StorageError> {
-    Ok(connection
-        .prepare(
-            "SELECT path FROM projects WHERE device_id = ?1
-             UNION SELECT target_path FROM conversations WHERE target_kind = 'device' AND target_device_id = ?1",
-        )?
-        .query_map([device.as_str()], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-/// The conversations that run in the project `project`.
-fn project_conversations(connection: &Connection, project: &str) -> Result<Vec<ConversationId>, StorageError> {
-    connection
-        .prepare("SELECT id FROM conversations WHERE target_project_id = ?1")?
-        .query_map([project], |row| row.get::<_, String>(0))?
-        .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
-        .collect()
-}
-
 pub(crate) fn set_selection(connection: &Connection, id: &ConversationId, selection: &Selection) -> Result<(), StorageError> {
     let columns = TargetColumns::of(selection);
     connection.execute(
-        "UPDATE conversations SET target_kind = ?2, target_device_id = ?3, target_path = ?4, target_project_id = ?5,
-           target_worktree_name = ?6, target_worktree_path = ?7
-         WHERE id = ?1",
-        params![
-            id.as_str(),
-            columns.kind,
-            columns.device,
-            columns.path,
-            columns.project,
-            columns.worktree_name,
-            columns.worktree_path
-        ],
+        "UPDATE conversations SET target_kind = ?2, target_device_id = ?3, target_path = ?4 WHERE id = ?1",
+        params![id.as_str(), columns.kind, columns.device, columns.path],
     )?;
     Ok(())
 }

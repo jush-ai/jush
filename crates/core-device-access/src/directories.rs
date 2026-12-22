@@ -1,5 +1,5 @@
-//! A directory as the user types it, which a move, a new conversation and a
-//! new project store at once, and as its device first names it
+//! A directory as the user types it, which a move and a new conversation
+//! store at once, and as its device first names it
 //! (`crates/core-device-access/src/access.rs`).
 //!
 //! A destination is stored as typed, with `~` expanded to the device's home and a
@@ -7,8 +7,7 @@
 //! asking a device: a device that is slow, offline or a stopped Cloud holds nothing.
 //! The first use of the directory on a connection asks its runner to create
 //! it with its parents and name it as its file system keeps it, links followed;
-//! the name then replaces what was typed, and the project of a directory that
-//! another project has is that project.
+//! the name then replaces what was typed, for every conversation there.
 
 use jush_core_store::devices::DeviceRecord;
 use jush_web_api_protocol::conversations::ConversationTarget;
@@ -20,10 +19,9 @@ use crate::transition::ChangeRefusal;
 
 impl dyn DeviceCore + '_ {
     /// `to` with its directory as typed, as a new conversation starts there.
-    /// The Cloud's directory of a conversation, a Fork's source's or a Cloud
-    /// project's is one the backend made and names as it is, and a project's
-    /// is its own. The Cloud is a destination only where whoever runs the
-    /// core runs one, as a device is only while it exists.
+    /// The Cloud's directory of a conversation or a Fork's source's is one the
+    /// core made and names as it is. The Cloud is a destination only where
+    /// whoever runs the core runs one, as a device is only while it exists.
     pub async fn resolved_destination(
         &self,
         to: ConversationTarget,
@@ -37,7 +35,6 @@ impl dyn DeviceCore + '_ {
                 crate::cloud::cloud_of(self)?;
                 Ok(to)
             }
-            ConversationTarget::Project { .. } => Ok(to),
         }
     }
 
@@ -58,12 +55,10 @@ impl dyn DeviceCore + '_ {
 
     /// A move's destination `to` as typed, for the move to store and answer:
     ///
-    /// - A directory of a paired device, given or a project's, is stored as it
-    ///   is; a project keeps its own id.
+    /// - A directory of a paired device is stored as it is typed.
     /// - A Cloud directory a move names, as `jush device move` does, is stored
     ///   as typed, and the Cloud is not woken for it.
-    /// - The Cloud's directory of a conversation and a Cloud project's are ones
-    ///   the backend made.
+    /// - The Cloud's directory of a conversation is one the core made.
     pub async fn move_destination(
         &self,
         to: ConversationTarget,
@@ -73,13 +68,6 @@ impl dyn DeviceCore + '_ {
                 let device = self.paired_device(&device_id).await?;
                 let path = typed_directory(&device, &path)?;
                 Ok(ConversationTarget::Device { device_id, path })
-            }
-            ConversationTarget::Project { project_id } => {
-                self.store()
-                    .project(project_id.clone())
-                    .await?
-                    .ok_or(ChangeRefusal::ProjectNotFound)?;
-                Ok(ConversationTarget::Project { project_id })
             }
             ConversationTarget::Cloud { path: Some(path) } => {
                 let device = crate::cloud::cloud_of(self)?.cloud_device().await?;

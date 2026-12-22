@@ -20,14 +20,15 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmallRequest {
     /// The whole system prompt.
-    pub instruction: &'static str,
+    pub instruction: String,
     /// The one user message.
     pub message: String,
     /// The request's cap on its output; a model whose own output limit is
     /// lower sends that one (`crates/provider-common/src/contract.rs`).
     pub output_cap: NonZeroU32,
-    /// What the usage ledger counts the request under.
-    pub purpose: RequestPurpose,
+    /// What the request is for, such as `title`, which the usage ledger
+    /// counts it under.
+    pub purpose: String,
 }
 
 /// Why a small request answered nothing.
@@ -54,14 +55,14 @@ pub async fn run_small_request(
         session_id: session.to_owned(),
         affinity: None,
         conversation: Some(session.to_owned()),
-        turn_id: format!("{}:{request_id}", request.purpose.as_str()),
+        turn_id: format!("{}:{request_id}", request.purpose),
         labels: Labels::new(),
         assignment_id: None,
         request_id,
         model_id: selection.model.id.clone(),
         output_limit: selection.model.output_limit.and_then(NonZeroU32::new),
         output_cap: Some(request.output_cap),
-        system_prompt: request.instruction.to_owned(),
+        system_prompt: request.instruction,
         items: Arc::from([InferenceItem::UserMessage {
             content: vec![UserPart::Text(request.message)],
         }]),
@@ -75,7 +76,7 @@ pub async fn run_small_request(
         cancel: cancel.clone(),
         // No agent's: the entry's rotation picks one for this request alone.
         account: None,
-        purpose: request.purpose,
+        purpose: RequestPurpose::Small(request.purpose),
         agent: None,
         web_search: false,
     };

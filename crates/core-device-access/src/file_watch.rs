@@ -80,9 +80,6 @@ impl dyn DeviceCore + '_ {
         id: &ConversationId,
     ) -> Result<FileWatchChannel, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
-        if record.archived() {
-            return Err(Refusal::Archived.into());
-        }
         let open = self
             .conversations()
             .slot(&record.id)
@@ -343,7 +340,7 @@ impl Relay {
             }
             Err(
                 DeviceAccessError::Missing
-                | DeviceAccessError::Refused(Refusal::Archived | Refusal::Busy),
+                | DeviceAccessError::Refused(Refusal::Busy),
             ) => return Admission::Over(End::Changed),
             Err(DeviceAccessError::Cancelled) => return Admission::Over(End::Released),
             Err(error) => return Admission::Unavailable(error.to_string()),

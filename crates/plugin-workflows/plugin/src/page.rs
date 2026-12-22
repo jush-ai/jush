@@ -9,7 +9,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use garde::Validate as _;
-use jush_plugin_interface::{ConversationFacts, PluginError, PluginPort, PortFailure, PortRefusal, Reply, Scope, WatchSubject};
+use jush_conversation_list_protocol::{ListedProject, listed};
+use jush_plugin_interface::{PluginError, PluginPort, PortFailure, PortRefusal, Reply, Scope, WatchSubject};
 use jush_device_paths::DevicePaths;
 use jush_shared_types::{Clock as _, SystemClock, Timestamp};
 use jush_web_api_protocol::error::ErrorCode;
@@ -31,13 +32,31 @@ pub(crate) fn checked(choice: WorkflowChoice) -> Result<WorkflowChoice, PluginEr
     Ok(choice)
 }
 
-pub(crate) async fn facts(port: &PluginPort, conversation: &ConversationId) -> Result<ConversationFacts, PluginError> {
-    port.conversation(conversation.clone()).await?.ok_or_else(|| PluginError::failed("the conversation is gone"))
+/// Where a conversation works.
+pub(crate) struct Place {
+    /// Its main agent's directory.
+    directory: String,
+    /// The project it is in; none outside projects.
+    project: Option<ListedProject>,
 }
 
-/// The project a conversation is in.
-fn project_of(facts: &ConversationFacts) -> Option<ProjectId> {
-    facts.project.clone().and_then(|project| ProjectId::try_from(project).ok())
+impl Place {
+    /// The project's own directory, when the conversation works in a linked
+    /// worktree of it.
+    pub(crate) fn worktree_of(&self) -> Option<&str> {
+        self.project.as_ref().filter(|project| project.worktree).map(|project| project.directory.as_str())
+    }
+
+    fn project_id(&self) -> Option<&ProjectId> {
+        self.project.as_ref().map(|project| &project.id)
+    }
+}
+
+pub(crate) async fn place(port: &PluginPort, conversation: &ConversationId) -> Result<Place, PluginError> {
+    let gone = || PluginError::failed("the conversation is gone");
+    let facts = port.conversation(conversation.clone()).await?.ok_or_else(gone)?;
+    let project = listed(port, conversation).await?.ok_or_else(gone)?.project;
+    Ok(Place { directory: facts.directory, project })
 }
 
 /// The directories' lists of one user, as the searches store them.
@@ -143,17 +162,17 @@ impl Lists {
         conversation: &ConversationId,
     ) -> Result<WorkflowsState, PluginError> {
         let kept = store.conversation(port, conversation).await?;
-        let facts = facts(port, conversation).await?;
+        let place = place(port, conversation).await?;
         let Some(device) = port.device().await? else {
             let board = board(None, kept.board);
             return Ok(WorkflowsState { choice: kept.choice, list: KeptWorkflowList::Unknown, worktree: None, board });
         };
-        let project = facts.project_directory.as_ref().unwrap_or(&facts.directory);
+        let project = place.worktree_of().unwrap_or(&place.directory);
         let (list, project_list) = self.kept(store, port, &device, project).await?;
         let mut worktree = None;
         let mut own_list = None;
-        if facts.project_directory.is_some() {
-            let (list, own) = self.kept(store, port, &device, &facts.directory).await?;
+        if place.worktree_of().is_some() {
+            let (list, own) = self.kept(store, port, &device, &place.directory).await?;
             let same = match (&project_list, &own) {
                 (Some(project), Some(own)) => project.offers_same(own),
                 _ => false,
@@ -229,19 +248,19 @@ impl Lists {
     /// What `conversation`, just created with `choice`, starts with: a
     /// workflow its directory does not have is No Subagents. The choice
     /// stays while nothing says so.
-    async fn listed(
+    async fn starting_in(
         &self,
         store: &Store,
         port: &PluginPort,
-        facts: &ConversationFacts,
+        directory: &str,
         choice: WorkflowChoice,
     ) -> Result<WorkflowChoice, PluginError> {
         let Some(device) = port.device().await? else {
             return Ok(choice);
         };
-        let kept = match store.list(port, &device, &facts.directory).await? {
+        let kept = match store.list(port, &device, directory).await? {
             Some(kept) => Some(kept),
-            None => self.first(store, port, &device, &facts.directory).await?.ok(),
+            None => self.first(store, port, &device, directory).await?.ok(),
         };
         Ok(kept.map_or(choice.clone(), |kept| starting(choice, &kept.list)))
     }
@@ -257,13 +276,13 @@ impl Lists {
         options: Option<Value>,
         started_by: Option<ConversationId>,
     ) -> Result<(), PluginError> {
-        let facts = facts(port, conversation).await?;
+        let place = place(port, conversation).await?;
         // Before it exists, a conversation's menu lists its directory's
         // workflows, so in a linked worktree its choice is the worktree's
         // file.
         let of_directory = |choice| match choice {
             WorkflowChoice::Workflow { id, .. } => {
-                WorkflowChoice::Workflow { id, worktree: facts.project_directory.is_some() }
+                WorkflowChoice::Workflow { id, worktree: place.worktree_of().is_some() }
             }
             choice => choice,
         };
@@ -273,20 +292,24 @@ impl Lists {
             of_directory(checked(choice)?)
         } else if let Some(from) = started_by {
             let choice = store.conversation(port, &from).await?.choice;
-            let from = port.conversation(from).await?.and_then(|facts| facts.project);
+            let from = listed(port, &from).await?.and_then(|facts| facts.project).map(|project| project.id);
             match choice {
                 // A workflow is a file of its project: another project's
                 // conversation takes the user's settings instead, unless
                 // subagents were off.
-                WorkflowChoice::Workflow { .. } if facts.project.is_some() && facts.project != from => WorkflowChoice::Default,
+                WorkflowChoice::Workflow { .. } if place.project.is_some() && place.project_id() != from.as_ref() => {
+                    WorkflowChoice::Default
+                }
                 choice => choice,
             }
         } else {
             let last = store.last_choices(port).await?;
-            let project = project_of(&facts).and_then(|project| last.projects.get(&project).cloned());
+            let project = place.project_id().and_then(|project| last.projects.get(project).cloned());
             let choice = project.or(last.outside).unwrap_or(WorkflowChoice::None);
             match choice {
-                WorkflowChoice::Workflow { .. } => of_directory(self.listed(store, port, &facts, choice).await?),
+                WorkflowChoice::Workflow { .. } => {
+                    of_directory(self.starting_in(store, port, &place.directory, choice).await?)
+                }
                 choice => choice,
             }
         };
@@ -336,14 +359,14 @@ pub(crate) async fn user_chooses(
     choice: WorkflowChoice,
 ) -> Result<(), PluginError> {
     let choice = checked(choice)?;
-    let facts = facts(port, conversation).await?;
+    let facts = listed(port, conversation).await?.ok_or_else(|| PluginError::failed("the conversation is gone"))?;
     if facts.archived {
         return Err(PluginError::Refused {
             reason: "conversation_archived".to_owned(),
             message: "The conversation is archived".to_owned(),
         });
     }
-    remember(store, port, project_of(&facts), choice.clone()).await?;
+    remember(store, port, facts.project.map(|project| project.id), choice.clone()).await?;
     choose(store, port, conversation, choice, Picker::User).await?;
     Ok(())
 }

@@ -1,0 +1,150 @@
+//! Which project each conversation is in, found from the directory it works
+//! in.
+//!
+//! The core's store says the directory (`CoreStore::conversation_directories`)
+//! of each conversation that works in one other than a device's home. Before
+//! an operation that asks for projects, [`enter`] puts what it says into the
+//! connection's own table `places`, and the view `members` names the project
+//! of each conversation there:
+//!
+//! 1. its workspace's project of that directory;
+//! 2. or else its workspace's project whose repository has the directory as a
+//!    linked worktree (§ Worktrees).
+//!
+//! A conversation in a device's home or in a directory of the Cloud's own,
+//! and one whose device is gone, is in no project. The view reads the
+//! projects as they are, so an operation that changes them sees each
+//! conversation's project change with it.
+//!
+//! # Worktrees
+//!
+//! A linked worktree of a project's repository is never a project of its own:
+//! a conversation that works in one is in the project of the repository's main
+//! worktree. For example, `~/app` is a project, and `git worktree add
+//! ../app-2` made the worktree `app-2` of its repository; a conversation moved
+//! to `~/app-2` is in `app`, with the worktree `app-2`.
+//!
+//! - The project's device reports the worktrees of each project's repository
+//!   (`crates/runner-device/src/worktrees.rs`), and `directory_worktrees`
+//!   keeps them as last reported, with the device away. One the device
+//!   reports no longer stays there while a conversation works in it, so
+//!   `git worktree remove` takes no conversation out of its project.
+//! - A report that lists a worktree whose directory is a project of its own,
+//!   made before the report, deletes that project, which puts its
+//!   conversations into the repository's (`ListStore::store_worktrees`).
+
+use std::collections::BTreeMap;
+
+use jush_core_store::StorageError;
+use jush_core_store::columns::decode;
+use jush_core_store::WorkPlace;
+use jush_shared_types::Timestamp;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::projects::{insert_project, new_project_id, revive};
+
+/// Where each conversation that works in a directory of a device other than
+/// its home does, by its id.
+pub(crate) type Places = BTreeMap<ConversationId, WorkPlace>;
+
+/// The connection's own table and view, made once as it opens.
+const TEMPORARY: &str = "
+CREATE TEMP TABLE places (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE,
+  device_id       TEXT NOT NULL,
+  path            TEXT NOT NULL,
+  updated_at      INTEGER NOT NULL
+) STRICT;
+CREATE TEMP VIEW members AS
+SELECT * FROM (
+  SELECT
+    conversation.id AS conversation_id,
+    place.device_id AS device_id,
+    place.path AS path,
+    place.updated_at AS updated_at,
+    COALESCE(
+      (SELECT project.id FROM projects project
+       WHERE project.workspace_id = conversation.workspace_id
+         AND project.device_id = place.device_id AND project.path = place.path),
+      (SELECT MIN(project.id) FROM directory_worktrees worktree
+         JOIN projects project ON project.device_id = worktree.device_id AND project.path = worktree.path
+       WHERE project.workspace_id = conversation.workspace_id
+         AND worktree.device_id = place.device_id AND worktree.worktree_path = place.path)
+    ) AS project_id
+  FROM places place JOIN conversations conversation ON conversation.id = place.conversation_id
+) WHERE project_id IS NOT NULL;
+";
+
+pub(crate) fn prepare(connection: &Connection) -> Result<(), StorageError> {
+    // The table holds a row for each conversation at most, written anew
+    // before each operation that reads it.
+    connection.pragma_update(None, "temp_store", "MEMORY")?;
+    connection.execute_batch(TEMPORARY)?;
+    Ok(())
+}
+
+/// Makes `places` what the view `members` finds the projects by.
+pub(crate) fn enter(connection: &mut Connection, places: &Places) -> Result<(), StorageError> {
+    let transaction = connection.transaction()?;
+    transaction.execute("DELETE FROM places", [])?;
+    {
+        let mut insert = transaction
+            .prepare_cached("INSERT INTO places (conversation_id, device_id, path, updated_at) VALUES (?1, ?2, ?3, ?4)")?;
+        for (conversation, place) in places {
+            insert.execute(params![
+                conversation.as_str(),
+                place.device.as_str(),
+                place.path,
+                place.updated_at.as_millisecond()
+            ])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// The project `conversation` is in, deleted or not.
+pub(crate) fn project_of(connection: &Connection, conversation: &ConversationId) -> Result<Option<ProjectId>, StorageError> {
+    connection
+        .prepare_cached("SELECT project_id FROM members WHERE conversation_id = ?1")?
+        .query_row([conversation.as_str()], |row| row.get::<_, String>(0))
+        .optional()?
+        .map(|id| decode("projects", "id", ProjectId::try_from(id)))
+        .transpose()
+}
+
+/// The conversations in the project `project`, archived ones included.
+pub(crate) fn members(connection: &Connection, project: &ProjectId) -> Result<Vec<ConversationId>, StorageError> {
+    connection
+        .prepare_cached("SELECT conversation_id FROM members WHERE project_id = ?1 ORDER BY conversation_id")?
+        .query_map([project.as_str()], |row| row.get::<_, String>(0))?
+        .map(|id| decode("conversations", "id", ConversationId::try_from(id?)))
+        .collect()
+}
+
+/// Gives `conversation`, which the sidebar shows, the project of the
+/// directory it works in: made when there is none, and brought back when the
+/// user deleted it. Answers whether it was made or brought back.
+pub(crate) fn join(connection: &Connection, conversation: &ConversationId, now: Timestamp) -> Result<bool, StorageError> {
+    if let Some(project) = project_of(connection, conversation)? {
+        return revive(connection, &project);
+    }
+    let place = connection
+        .prepare_cached(
+            "SELECT conversation.workspace_id, place.device_id, place.path
+             FROM places place JOIN conversations conversation ON conversation.id = place.conversation_id
+             WHERE conversation.id = ?1",
+        )?
+        .query_row([conversation.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })
+        .optional()?;
+    let Some((workspace, device, path)) = place else {
+        return Ok(false);
+    };
+    let workspace = decode("conversations", "workspace_id", WorkspaceId::try_from(workspace))?;
+    let device = decode("conversations", "target_device_id", DeviceId::try_from(device))?;
+    insert_project(connection, new_project_id(), &workspace, &device, &path, now)?;
+    Ok(true)
+}

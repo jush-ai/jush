@@ -12,8 +12,8 @@ use jush_core_blobs::blobs::UserBlobs;
 use jush_core_device_access::cloud::CloudDevice;
 use jush_core_store::store::CoreStore;
 use jush_core_store::conversation_index::ConversationChange;
+use jush_core_store::StorageError;
 use jush_core_store::conversations::ConversationDb;
-use jush_core_store::projects::DirectoryNamed;
 use jush_core_device_access::{conversation_of, root_of};
 use jush_core_device_access::transition::{ChangeRefusal, Switched};
 use jush_core_sync::Part;
@@ -24,7 +24,6 @@ use jush_core_device_access::plugin_files::{DirectorySets, PluginInstalls};
 use jush_runner_client::Pipes;
 use jush_core_devices::claims::ClaimOptions;
 use jush_core_devices::devices::Devices;
-use jush_core_store::devices::DeviceRemoval;
 use jush_core_devices::packages::Packages;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_core_devices::router::CommandRouter;
@@ -81,7 +80,7 @@ impl DeviceCore for Core {
         self.starter().pair(code, options)
     }
 
-    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<DeviceRemoval, String>> {
+    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<Vec<String>, String>> {
         let core = Core::this(self);
         Box::pin(async move { core.revoke_device(device).await.map_err(|error| error.to_string()) })
     }
@@ -145,6 +144,10 @@ impl DeviceCore for Core {
         &self.plugin_installs
     }
 
+    fn device_scopes<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
+        self.starter().device_scopes(device)
+    }
+
     fn transition<'a>(
         &'a self,
         conversation: &'a ConversationId,
@@ -157,22 +160,23 @@ impl DeviceCore for Core {
         self.mark(Part::Conversation(conversation.clone()));
     }
 
-    fn directory_named(&self, conversation: &ConversationId, named: DirectoryNamed) {
-        if named.projects {
-            self.mark(Part::Projects);
-        }
-        for sharer in &named.saved {
-            self.mark(Part::Metadata(sharer.clone()));
-        }
+    fn directory_renamed<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        from: &'a str,
+        to: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
+        self.starter().directory_named(device, from, to)
+    }
+
+    fn directory_named(&self, conversations: Vec<ConversationId>) {
         let core = Core::this(self);
-        let conversations = named.conversations;
-        let first = conversation.clone();
         self.tasks().spawn_local(async move {
-            for conversation in std::iter::once(&first).chain(conversations.iter().filter(|other| **other != first)) {
+            for conversation in &conversations {
                 core.mark(Part::Conversation(conversation.clone()));
-                // What it kept of its project's files and instructions where
-                // its directory was spelled otherwise is let go, and its
-                // next request names the directory as it is now.
+                // What it kept of its directory's files and instructions
+                // where the directory was spelled otherwise is let go, and
+                // its next request names the directory as it is now.
                 core.project_files().release(conversation);
                 core.agent().placement_changed(&root_of(conversation)).await;
             }

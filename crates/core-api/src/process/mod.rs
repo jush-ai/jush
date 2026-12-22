@@ -214,7 +214,8 @@ impl Process {
         let claims = Arc::new(PendingClaims::new(RecordedTokens, runners.claims_per_minute));
         // The process keeps no directory of its own, and several may run on
         // one machine: each takes a directory of its own for its plugins.
-        let plugins = builtins::plugins(&std::env::temp_dir().join(format!("jush-core-{}", std::process::id())));
+        let own = std::env::temp_dir().join(format!("jush-core-{}", std::process::id()));
+        let plugins = builtins::plugins(builtins::Skills::new(own.join("tmp/skill-fetches")));
         let settings = CoreSettings {
             families: builtins::families(subscriptions_machine.clone())
                 .with(jush_provider_relay::borrow::FAMILY, RelayFamily(public.clone())),
@@ -335,6 +336,7 @@ impl Process {
 /// program's page calls them of one conversation, through the page's gate.
 fn core_routes(api: Api, release: Arc<ReleaseFiles>, closing: CancellationToken) -> Router {
     crate::routes()
+        .merge(crate::program_routes())
         .route("/state", get(crate::state::read))
         // The reads' caching (`revalidate.rs`): the routes' answers only.
         .layer(middleware::from_fn(crate::revalidate::reads))

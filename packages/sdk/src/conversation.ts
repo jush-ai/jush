@@ -312,6 +312,17 @@ export class Conversation {
     return this.routes.json('GET', `/conversations/${segment(this.id)}`, conversationDetailSchema)
   }
 
+  /**
+   * Frees what the conversation holds on its devices while it is at rest:
+   * its open transfers end, its browser closes, its sign-ins included, and
+   * its scratch files go, on a device that is away once it is back. The
+   * history stays, and the next message goes on as usual. One that runs is
+   * refused.
+   */
+  async release(): Promise<void> {
+    await this.routes.send('POST', `/conversations/${segment(this.id)}/release`)
+  }
+
   /** Deletes the conversation, with its history and its files. */
   async remove(): Promise<void> {
     await this.routes.send('DELETE', `/conversations/${segment(this.id)}`)

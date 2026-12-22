@@ -7,13 +7,12 @@
 //! record publishes it, in the transaction that ends the reservation. A
 //! reservation without a record at a start is a creation a crash cut short.
 
-use jush_web_api_protocol::ids::{ConversationId, WorkspaceId};
+use jush_web_api_protocol::ids::ConversationId;
 use rusqlite::params;
 
 use super::StorageError;
 use super::columns::decode;
 use super::conversation_index::{ConversationRecord, ConversationStart, Creation, conversation_by_id, create_in, reserved};
-use super::projects::ProjectRecord;
 use super::store::CoreStore;
 
 /// How a creation with a history found its id.
@@ -25,17 +24,11 @@ pub enum Reservation {
     Existing(ConversationRecord),
     /// A Fork, another creation or an unfinished deletion keeps the id.
     Unavailable,
-    /// The creation names a workspace the owner does not have.
-    WorkspaceNotFound,
 }
 
 impl CoreStore {
-    /// Keeps `id` for a creation with a history in `workspace`.
-    pub async fn reserve_history_creation(
-        &self,
-        id: ConversationId,
-        workspace: WorkspaceId,
-    ) -> Result<Reservation, StorageError> {
+    /// Keeps `id` for a creation with a history.
+    pub async fn reserve_history_creation(&self, id: ConversationId) -> Result<Reservation, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             if let Some(record) = conversation_by_id(&transaction, &id)? {
@@ -43,9 +36,6 @@ impl CoreStore {
             }
             if reserved(&transaction, &id)? {
                 return Ok(Reservation::Unavailable);
-            }
-            if !super::workspaces::owns(&transaction, &workspace)? {
-                return Ok(Reservation::WorkspaceNotFound);
             }
             transaction.execute(
                 "INSERT INTO conversation_history_creations (id) VALUES (?1)",
@@ -65,7 +55,7 @@ impl CoreStore {
         &self,
         id: ConversationId,
         start: ConversationStart,
-    ) -> Result<(Creation, Option<ProjectRecord>), StorageError> {
+    ) -> Result<Creation, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
             transaction.execute(
@@ -73,7 +63,7 @@ impl CoreStore {
                 params![id.as_str()],
             )?;
             let created = create_in(&transaction, &id, &start, now)?;
-            if matches!(created.0, Creation::Created(_)) {
+            if matches!(created, Creation::Created(_)) {
                 transaction.commit()?;
             }
             Ok(created)

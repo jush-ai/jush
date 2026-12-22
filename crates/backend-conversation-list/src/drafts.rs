@@ -12,10 +12,10 @@ use jush_web_api_protocol::ids::{AttachmentId, ConversationId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::StorageError;
-use super::attachments::attachment_by_id;
-use super::columns::{decode, json, to_json};
-use super::store::CoreStore;
+use jush_core_store::StorageError;
+use crate::conversations::archived;
+use jush_core_store::columns::{decode, json, to_json};
+use crate::store::ListStore;
 
 const TABLE: &str = "conversation_drafts";
 
@@ -38,6 +38,8 @@ impl CommentStage for Staged {
 /// Why a draft was left as it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftRefusal {
+    /// The list has no such conversation.
+    NotFound,
     /// The conversation is archived.
     Archived,
     /// The caller has no upload of this id.
@@ -50,18 +52,18 @@ pub enum DraftRefusal {
 /// version omits them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Version {
+pub(crate) struct Version {
     #[garde(skip)]
-    pub(super) text: String,
+    pub(crate) text: String,
     #[garde(skip)]
-    pub(super) files: Vec<DraftFile>,
+    pub(crate) files: Vec<DraftFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(skip)]
-    pub(super) comments: Vec<DraftComment>,
+    pub(crate) comments: Vec<DraftComment>,
 }
 
 impl Version {
-    pub(super) fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             text: String::new(),
             files: Vec::new(),
@@ -71,18 +73,18 @@ impl Version {
 }
 
 /// A draft's row.
-pub(super) struct Stored {
-    pub(super) revision: u64,
-    pub(super) version: Version,
+pub(crate) struct Stored {
+    pub(crate) revision: u64,
+    pub(crate) version: Version,
     /// The revision of the conversation's messages saved for later, which
     /// the row keeps beside the draft's.
-    pub(super) saved_revision: u64,
+    pub(crate) saved_revision: u64,
 }
 
 impl Stored {
     /// The row with `version` as the draft, written now, and the list's
     /// revision as it was: the next revision of `current`, or the first.
-    pub(super) fn written(current: Option<Self>, version: Version) -> Self {
+    pub(crate) fn written(current: Option<Self>, version: Version) -> Self {
         match current {
             None => Self {
                 revision: 1,
@@ -98,7 +100,7 @@ impl Stored {
     }
 
     /// The draft's revision and the list's, as a write's answer names them.
-    pub(super) fn revisions(&self) -> Revisions {
+    pub(crate) fn revisions(&self) -> Revisions {
         Revisions {
             draft: self.revision,
             saved: self.saved_revision,
@@ -106,14 +108,14 @@ impl Stored {
     }
 
     /// The draft as a write's answer carries it, with the revisions.
-    pub(super) fn written_answer(self) -> DraftWritten {
+    pub(crate) fn written_answer(self) -> DraftWritten {
         DraftWritten {
             revisions: self.revisions(),
             draft: self.present(),
         }
     }
 
-    pub(super) fn present(self) -> ConversationDraft {
+    pub(crate) fn present(self) -> ConversationDraft {
         ConversationDraft {
             revision: self.revision,
             text: self.version.text,
@@ -123,7 +125,7 @@ impl Stored {
     }
 }
 
-impl CoreStore {
+impl ListStore {
     /// The conversation's draft: the empty one at revision 0 before its first
     /// save.
     pub async fn draft(
@@ -148,25 +150,27 @@ impl CoreStore {
         files: Vec<StagedFile>,
         comments: Vec<Comment<Staged>>,
     ) -> Result<Result<DraftWritten, DraftRefusal>, StorageError> {
-        self.call(move |connection, now| {
-            let transaction = connection.transaction()?;
-            if archived(&transaction, &conversation)? {
-                return Ok(Err(DraftRefusal::Archived));
-            }
-            let version = match staged_version(&transaction, text, files)? {
-                Ok(version) => version,
+        let version = match self.staged_version(text, files).await? {
+            Ok(version) => version,
+            Err(missing) => return Ok(Err(DraftRefusal::UploadNotFound(missing))),
+        };
+        let mut presented = Vec::with_capacity(comments.len());
+        for comment in comments {
+            let DraftMessage { text, files } = comment.content.clone();
+            let files = match self.present(files).await? {
+                Ok(files) => files,
                 Err(missing) => return Ok(Err(DraftRefusal::UploadNotFound(missing))),
             };
-            let mut presented = Vec::with_capacity(comments.len());
-            for comment in comments {
-                let DraftMessage { text, files } = comment.content.clone();
-                let files = match present_files(&transaction, files)? {
-                    Ok(files) => files,
-                    Err(missing) => return Ok(Err(DraftRefusal::UploadNotFound(missing))),
-                };
-                presented.push(comment.with_content::<Draft>(DraftMessage { text, files }));
+            presented.push(comment.with_content::<Draft>(DraftMessage { text, files }));
+        }
+        let version = Version { comments: presented, ..version };
+        self.call(move |connection, now| {
+            let transaction = connection.transaction()?;
+            match archived(&transaction, &conversation)? {
+                None => return Ok(Err(DraftRefusal::NotFound)),
+                Some(true) => return Ok(Err(DraftRefusal::Archived)),
+                Some(false) => {}
             }
-            let version = Version { comments: presented, ..version };
             let next = Stored::written(stored(&transaction, &conversation)?, version);
             write(&transaction, &conversation, &next, now.as_millisecond())?;
             transaction.commit()?;
@@ -174,141 +178,78 @@ impl CoreStore {
         })
         .await
     }
-}
 
-/// The text and the files a save names, each upload presented with what its
-/// record holds; the id of an upload there is none of.
-pub(super) fn staged_version(
-    connection: &Connection,
-    text: String,
-    files: Vec<StagedFile>,
-) -> Result<Result<Version, AttachmentId>, StorageError> {
-    let presented = match present_files(connection, files)? {
-        Ok(files) => files,
-        Err(missing) => return Ok(Err(missing)),
-    };
-    Ok(Ok(Version {
-        text,
-        files: presented,
-        comments: Vec::new(),
-    }))
-}
-
-/// The files a save names as a draft shows them, the composer's or a
-/// waiting comment's; the id of an upload there is none of.
-fn present_files(
-    connection: &Connection,
-    files: Vec<StagedFile>,
-) -> Result<Result<Vec<DraftFile>, AttachmentId>, StorageError> {
-    let mut presented = Vec::with_capacity(files.len());
-    for file in files {
-        match present(connection, file)? {
-            Ok(file) => presented.push(file),
-            Err(missing) => return Ok(Err(missing)),
-        }
+    /// The text and the files a save names, each upload presented with what
+    /// its record holds; the id of an upload there is none of.
+    pub(crate) async fn staged_version(
+        &self,
+        text: String,
+        files: Vec<StagedFile>,
+    ) -> Result<Result<Version, AttachmentId>, StorageError> {
+        Ok(self.present(files).await?.map(|files| Version { text, files, comments: Vec::new() }))
     }
-    Ok(Ok(presented))
-}
 
-/// A file a save names as a draft shows it, an upload with what its record
-/// holds; the id of an upload there is none of.
-fn present(
-    connection: &Connection,
-    file: StagedFile,
-) -> Result<Result<DraftFile, AttachmentId>, StorageError> {
-    Ok(Ok(match file {
-        StagedFile::Upload { id, file_name } => {
-            let Some(upload) = attachment_by_id(connection, &id)? else {
-                return Ok(Err(id));
-            };
-            DraftFile::Upload {
-                r#ref: id,
-                file_name,
-                media_type: upload.media_type,
-                sha256: upload.sha256,
-                snippet: upload.snippet,
+    /// The files a save names as a draft shows them, the composer's or a
+    /// waiting comment's, each upload with what the core's record of it
+    /// holds; the id of an upload there is none of.
+    async fn present(&self, files: Vec<StagedFile>) -> Result<Result<Vec<DraftFile>, AttachmentId>, StorageError> {
+        let mut presented = Vec::with_capacity(files.len());
+        for file in files {
+            presented.push(match file {
+                StagedFile::Upload { id, file_name } => {
+                    let Some(upload) = self.core().attachment(id.clone()).await? else {
+                        return Ok(Err(id));
+                    };
+                    DraftFile::Upload {
+                        r#ref: id,
+                        file_name,
+                        media_type: upload.media_type,
+                        sha256: upload.sha256,
+                        snippet: upload.snippet,
+                    }
+                }
+                StagedFile::Remote { device_id, path } => DraftFile::RemoteFile { device_id, path },
+            });
+        }
+        Ok(Ok(presented))
+    }
+
+    /// The blobs the drafts and the messages saved for later name, those of
+    /// deleted projects' lists included: each upload's bytes.
+    pub async fn named_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
+        self.call(|connection, _| {
+            let mut statement =
+                connection.prepare("SELECT document FROM conversation_drafts UNION ALL SELECT document FROM saved_messages")?;
+            let mut rows = statement.query([])?;
+            let mut blobs = Vec::new();
+            while let Some(row) = rows.next()? {
+                blobs.extend(version_blobs(&json::<Version>(TABLE, "document", &row.get::<_, String>(0)?)?));
             }
-        }
-        StagedFile::Remote { device_id, path } => DraftFile::RemoteFile { device_id, path },
-    }))
+            Ok(blobs)
+        })
+        .await
+    }
 }
 
-/// The blobs the drafts of the conversations name, and the messages saved
-/// for later of their lists and of their projects' lists, deleted projects'
-/// included: each upload's bytes. With `of`, those of that conversation
-/// alone: its draft, its list and its project's list.
-pub(crate) fn draft_blobs(
-    connection: &Connection,
-    of: Option<&ConversationId>,
-) -> Result<Vec<BlobRef>, StorageError> {
-    let of = of.map(ConversationId::as_str);
-    let mut versions = Vec::new();
-    {
-        let mut statement = connection.prepare(
-            "SELECT d.revision, d.document, d.saved_revision
-             FROM conversation_drafts d JOIN conversations c ON c.id = d.conversation_id
-             WHERE ?1 IS NULL OR c.id = ?1",
-        )?;
-        let mut rows = statement.query(params![of])?;
-        while let Some(row) = rows.next()? {
-            let draft = stored_row(row)?;
-            versions.push(draft.version);
-        }
-    }
-    let mut statement = connection.prepare(
-        "SELECT s.document FROM saved_messages s JOIN conversations c ON c.id = s.conversation_id
-         WHERE ?1 IS NULL OR c.id = ?1
-         UNION ALL
-         SELECT s.document FROM saved_messages s JOIN projects w ON w.id = s.project_id
-         WHERE ?1 IS NULL OR w.id = (SELECT target_project_id FROM conversations WHERE id = ?1)",
-    )?;
-    let mut rows = statement.query(params![of])?;
-    while let Some(row) = rows.next()? {
-        versions.push(json::<Version>(
-            "saved_messages",
-            "document",
-            &row.get::<_, String>(0)?,
-        )?);
-    }
-    // A file the draft holds, or one of its waiting comments', or a picture
-    // one of them quotes.
+/// The bytes `version` names: each file's it holds, or one of its waiting
+/// comments', and each picture one of them quotes.
+fn version_blobs(version: &Version) -> Vec<BlobRef> {
     let upload = |file: &DraftFile| match file {
         DraftFile::Upload { sha256, .. } => Some(sha256.clone()),
         DraftFile::RemoteFile { .. } => None,
     };
-    Ok(versions
-        .into_iter()
-        .flat_map(|version| {
-            let comments: Vec<BlobRef> = version
-                .comments
-                .iter()
-                .flat_map(|comment| {
-                    let picture = match &comment.picture {
-                        Some(MediaSource::Ref { r#ref, .. }) => Some(r#ref.clone()),
-                        _ => None,
-                    };
-                    picture.into_iter().chain(comment.content.files.iter().filter_map(upload))
-                })
-                .collect();
-            version.files.iter().filter_map(upload).collect::<Vec<_>>().into_iter().chain(comments)
-        })
-        .collect())
-}
-
-/// Whether the conversation is archived.
-pub(crate) fn archived(
-    connection: &Connection,
-    conversation: &ConversationId,
-) -> Result<bool, StorageError> {
-    Ok(connection.query_row(
-        "SELECT archived_at IS NOT NULL FROM conversations WHERE id = ?1",
-        [conversation.as_str()],
-        |row| row.get(0),
-    )?)
+    let comments = version.comments.iter().flat_map(|comment| {
+        let picture = match &comment.picture {
+            Some(MediaSource::Ref { r#ref, .. }) => Some(r#ref.clone()),
+            _ => None,
+        };
+        picture.into_iter().chain(comment.content.files.iter().filter_map(upload))
+    });
+    version.files.iter().filter_map(upload).chain(comments).collect()
 }
 
 /// The conversation's draft row, when it has one.
-pub(super) fn stored(
+pub(crate) fn stored(
     connection: &Connection,
     conversation: &ConversationId,
 ) -> Result<Option<Stored>, StorageError> {
@@ -342,7 +283,7 @@ fn stored_row(row: &Row<'_>) -> Result<Stored, StorageError> {
     })
 }
 
-pub(super) fn write(
+pub(crate) fn write(
     connection: &Connection,
     conversation: &ConversationId,
     draft: &Stored,

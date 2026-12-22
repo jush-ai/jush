@@ -3,8 +3,8 @@
 //!
 //! The crate holds:
 //!
-//! - Target resolution, and the transitions that end a target (switch, archive,
-//!   detach).
+//! - Target resolution, and the transitions that end what a conversation holds
+//!   on a device (a switch, a release, a detach).
 //! - File transfers, uploads, remote files, user streams and the file watch.
 //! - The shell environments of the agent's nodes over the access.
 //! - The owner's scripts on a device, which no transcript holds.
@@ -20,11 +20,11 @@
 //! file for the web app. For every kind of target, device access:
 //!
 //! - Resolves the target.
-//! - Refuses an archived conversation.
+//! - Has a released conversation hold its devices again.
 //! - Wakes a stopped Cloud and holds it for the operation, unless the user
 //!   only reads (`with_unheld_device`, `with_reading_device`) or the operation is a
 //!   restore's, which wakes none.
-//! - Takes the conversation's file gate, so the operation excludes an archive
+//! - Takes the conversation's file gate, so the operation excludes a release
 //!   or a target switch; `with_unheld_device` lets it go before it calls the
 //!   device, so a device slow to answer a read holds nothing behind it.
 //!
@@ -103,12 +103,11 @@ use std::sync::Arc;
 
 use jush_core_blobs::blobs::UserBlobs;
 use jush_core_store::store::CoreStore;
+use jush_core_store::StorageError;
 use jush_core_store::conversations::ConversationDb;
-use jush_core_store::projects::DirectoryNamed;
 use jush_runner_client::Pipes;
 use jush_core_devices::claims::ClaimOptions;
 use jush_core_devices::devices::Devices;
-use jush_core_store::devices::DeviceRemoval;
 use jush_core_devices::packages::Packages;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_core_devices::router::CommandRouter;
@@ -153,8 +152,9 @@ pub trait DeviceCore {
     /// device pair` asks; a refusal says why in the words the agent reads.
     fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
     /// Revokes the paired device `device`, as `jush device revoke` asks: its
-    /// projects go, and its runner removes itself.
-    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<DeviceRemoval, String>>;
+    /// runner removes itself. Answers the names of the projects that went
+    /// with it.
+    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<Vec<String>, String>>;
     /// The commands that install a runner that connects here, which
     /// `jush device install-command` prints; none while nothing serves the
     /// installers.
@@ -186,6 +186,10 @@ pub trait DeviceCore {
     fn directory_sets(&self) -> LocalBoxFuture<'_, Result<DirectorySets, String>>;
     /// What the core remembers of its devices' directories.
     fn plugin_installs(&self) -> &PluginInstalls;
+    /// The scopes of plugins' directories the commands on `device` read
+    /// (`DeviceDirectory::scope`), beside every conversation's: whoever runs
+    /// the core groups its conversations, and names each group's.
+    fn device_scopes<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>>;
     /// Applies `change` to the conversation through the core's one entry
     /// for its changes, and shows it on the user's pages, as a change the
     /// user makes.
@@ -221,12 +225,20 @@ pub trait DeviceCore {
         node: &'a NodeId,
         placement: Placement,
     ) -> LocalBoxFuture<'a, Result<(), String>>;
+    /// Tells whoever runs the core that `device` names the directory `from`,
+    /// as it was typed, `to`, before the conversations there take the name
+    /// (`CoreStore::name_directory`).
+    fn directory_renamed<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        from: &'a str,
+        to: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), StorageError>>;
     /// Tells the user's pages and the agents that a directory a device named
-    /// at its first use replaced the one typed, for `conversation` and each
-    /// conversation `named` lists (`CoreStore::name_directory`).
-    /// Never waits: the operation that named it holds the conversation's
-    /// file gate.
-    fn directory_named(&self, conversation: &ConversationId, named: DirectoryNamed);
+    /// at its first use replaced the one typed, for each of `conversations`
+    /// (`CoreStore::name_directory`). Never waits: the operation that named
+    /// it holds a conversation's file gate.
+    fn directory_named(&self, conversations: Vec<ConversationId>);
     /// The user's port forwards, as `jush device forward list` names them.
     fn port_forwards(&self) -> LocalBoxFuture<'_, Result<Vec<jush_web_api_protocol::port_forwards::PortForwardDto>, String>>;
     /// Adds a port forward from its defaults with `patch` over them.

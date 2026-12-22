@@ -1,0 +1,46 @@
+//! The list of a user's conversations, which Jush's server keeps for the web
+//! app: what the sidebar shows of each beside what its core says.
+//!
+//! A core runs conversations and names each by its id alone. This crate keeps
+//! the rest in the user's `list.sqlite`, beside the core's own databases:
+//!
+//! ```text
+//!  workspaces.rs          projects.rs
+//!  the parts of an        a directory on a device, which groups
+//!  account                the conversations that work in it
+//!       |                      |
+//!       +--------+-------------+
+//!                |
+//!        conversations.rs     title, archive, pin, place in the
+//!                |            order, what the user has read
+//!                |
+//!     drafts.rs, saved.rs, suggested_replies.rs
+//!     what the user wrote and did not send, and what
+//!     the user may send next
+//! ```
+//!
+//! # The project follows from the directory
+//!
+//! The core says where a conversation works, and the list finds its project
+//! by that ([`ListStore`] reads the core's store for it, `places.rs`), so the
+//! two never disagree about it.
+//!
+//! # Two databases
+//!
+//! No transaction spans the list and the core's store. The server writes a
+//! conversation's row before the core makes the conversation, and removes it
+//! after the core deleted it. What a crash left between the two,
+//! [`ListStore::settle`] puts right as the user's core opens.
+
+pub mod conversations;
+pub mod drafts;
+pub mod order;
+mod places;
+pub mod projects;
+pub mod saved;
+pub mod schema;
+mod store;
+pub mod suggested_replies;
+pub mod workspaces;
+
+pub use store::{LIST_DATABASE, ListStore, Settled};

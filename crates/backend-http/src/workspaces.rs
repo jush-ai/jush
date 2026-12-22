@@ -7,42 +7,42 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_core_store::workspaces::{MoveRefusal, WorkspaceChange};
+use jush_backend_conversation_list::workspaces::{MoveRefusal, WorkspaceChange};
 use jush_core_sync::Part;
-use jush_core::services::CoreServices;
-use jush_core::workspaces::WorkspaceRefusal;
+use jush_backend_user_shard::services::Services;
+use jush_backend_user_shard::list::workspaces::{WorkspaceRefusal, delete as delete_workspace, move_into};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::WorkspaceId;
 use jush_web_api_protocol::workspaces::{
     ChangeWorkspace, CreateWorkspace, WorkspaceAnswer, WorkspaceMove, WorkspaceOrder, Workspaces,
 };
 
-use crate::api::Api;
-use crate::body::JsonBody;
-use crate::error::ApiError;
-use crate::caller::Principal;
+use super::AppState;
+use jush_core_api::body::JsonBody;
+use jush_core_api::error::ApiError;
+use jush_core_api::caller::Principal;
 use crate::projects::workspace_not_found;
 
 pub(crate) async fn list(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
 ) -> Result<Json<Workspaces>, ApiError> {
-    let workspaces = services.vault.stores().store_of(&user).await?.workspaces().await?;
+    let workspaces = services.lists.of(&user).await?.workspaces().await?;
     Ok(Json(Workspaces { workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect() }))
 }
 
 pub(crate) async fn create(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     JsonBody(request): JsonBody<CreateWorkspace>,
 ) -> Result<(StatusCode, Json<WorkspaceAnswer>), ApiError> {
-    let workspace = services.vault.stores().store_of(&user).await?.create_workspace(request.name.into_string()).await?;
+    let workspace = services.lists.of(&user).await?.create_workspace(request.name.into_string()).await?;
     services.sync.mark(&user, Part::Workspaces);
     Ok((StatusCode::CREATED, Json(WorkspaceAnswer { workspace: workspace.dto() })))
 }
 
 pub(crate) async fn change(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
     JsonBody(change): JsonBody<ChangeWorkspace>,
@@ -53,7 +53,7 @@ pub(crate) async fn change(
         icon: change.icon,
         color: change.color,
     };
-    let workspace = services.vault.stores().store_of(&user).await?.change_workspace(id, change)
+    let workspace = services.lists.of(&user).await?.change_workspace(id, change)
         .await?
         .ok_or_else(workspace_not_found)?;
     services.sync.mark(&user, Part::Workspaces);
@@ -61,11 +61,11 @@ pub(crate) async fn change(
 }
 
 pub(crate) async fn order(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     JsonBody(order): JsonBody<WorkspaceOrder>,
 ) -> Result<StatusCode, ApiError> {
-    if !services.vault.stores().store_of(&user).await?.order_workspaces(order.ids).await? {
+    if !services.lists.of(&user).await?.order_workspaces(order.ids).await? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::InvalidOrder,
@@ -79,15 +79,16 @@ pub(crate) async fn order(
 /// Deletes the workspace and its conversations, as one step the user's
 /// core takes.
 pub(crate) async fn delete(
-    State(state): State<Api>,
+    State(state): State<AppState>,
     Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = workspace_id(id)?;
     state
+        .api
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.delete_workspace(&id).await })
+        .call(move |core, _| async move { delete_workspace(&core, &id).await })
         .await?
         .map_err(|refusal| match refusal {
             WorkspaceRefusal::NotFound => workspace_not_found(),
@@ -107,18 +108,17 @@ pub(crate) async fn delete(
 /// Moves conversations and projects of the user's other workspaces into
 /// this one.
 pub(crate) async fn moves(
-    State(state): State<Api>,
+    State(state): State<AppState>,
     Principal(user): Principal,
     Path(id): Path<String>,
     JsonBody(request): JsonBody<WorkspaceMove>,
 ) -> Result<StatusCode, ApiError> {
     let id = workspace_id(id)?;
     state
+        .api
         .shards
         .of(&user)
-        .call(move |core, _| async move {
-            core.move_to_workspace(&id, request.conversations, request.projects).await
-        })
+        .call(move |core, _| async move { move_into(&core, &id, request.conversations, request.projects).await })
         .await??
         .map_err(|refusal| match refusal {
             MoveRefusal::WorkspaceNotFound => workspace_not_found(),

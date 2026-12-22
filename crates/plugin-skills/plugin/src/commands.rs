@@ -9,6 +9,7 @@ use jush_shared_types::output::{Cell, Table, warning};
 use jush_plugin_interface::{
     CommandPlugin, Placement, PluginError, PluginPort, PortHandled,
 };
+use jush_web_api_protocol::ids::ConversationId;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -18,7 +19,12 @@ use crate::origin::Origin;
 use crate::sources::{self, Source, SourceState};
 use crate::{Fetched, State};
 
-const SUMMARY: &str = "The user's skills: list, add, update, remove, enable, disable. A source is Global, whose skills every conversation receives, or a workspace's, whose skills that workspace's conversations receive; these commands see Global's and this conversation's workspace's. A skill another tool installs reaches no other device, and this conversation only from ~/.agents/skills of its device while the user has device skills on in Settings › Skills. Name a source by its repository, owner/repo for GitHub or an https URL; any spelling of one repository names the same source.";
+/// What the group's summary says of a source's place, where the user has
+/// workspaces.
+const PLACES: &str = "A source is Global, whose skills every conversation receives, or a workspace's, whose skills that workspace's conversations receive; these commands see Global's and this conversation's workspace's.";
+
+/// The same where there are none.
+const EVERYWHERE: &str = "Every conversation receives a source's skills.";
 
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "The user's skills: list, add, update, remove, enable, disable; a skill another tool installs reaches no other device.";
@@ -50,8 +56,7 @@ struct AddArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SkillsArgs {
-    /// A source of Global or of this conversation's workspace, as
-    /// `jush skills list` names it
+    /// A source, as `jush skills list` names it
     repository: String,
     /// A skill of the source, by name; every skill when none is given
     skill: Option<Vec<String>>,
@@ -61,26 +66,30 @@ struct SkillsArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RepositoryArgs {
-    /// A source of Global or of this conversation's workspace, as
-    /// `jush skills list` names it
+    /// A source, as `jush skills list` names it
     repository: String,
 }
 
-/// The `skills` group, whose leaves the plugin answers with its port.
-pub(crate) fn commands() -> CommandPlugin {
-    let group = GroupBuilder::new("skills", SUMMARY)
+/// The `skills` group, whose leaves the plugin answers with its port, with
+/// `--workspace` where a source may be in one of the user's `workspaces`.
+pub(crate) fn commands(workspaces: bool) -> CommandPlugin {
+    let places = if workspaces { PLACES } else { EVERYWHERE };
+    let summary = format!("The user's skills: list, add, update, remove, enable, disable. {places} A skill another tool installs reaches no other device, and this conversation only from ~/.agents/skills of its device while the user has device skills on in Settings › Skills. Name a source by its repository, owner/repo for GitHub or an https URL; any spelling of one repository names the same source.");
+    let place = if workspaces { " to Global, or with --workspace to this conversation's workspace," } else { "" };
+    let add = LeafBuilder::rpc("add", format!("Add a skill source{place} and wait for its first fetch; its skills start on, or only those --skill names. The server fetches it, or with --fetch-with a paired device with its own git, keys and network, which an SSH address needs."))
+        .input::<AddArgs>();
+    let add = if workspaces { add } else { add.without("workspace") };
+    let group = GroupBuilder::new("skills", summary)
         .index_entry(ENTRY)
         .leaf(
-            LeafBuilder::rpc("list", "The skill sources of Global and of this conversation's workspace with their skills, whether each is on, and whether an update is available.")
+            LeafBuilder::rpc("list", "The skill sources with their skills, whether each is on, and whether an update is available.")
                 .input::<ListArgs>()
                 .json_output::<Vec<SourceState>>()
                 .output("a table of the skills of those sources: name, source, place (Global or the workspace's name), what fetches it (server or a device's name), commit, whether it is on, the source whose skill of that name is on and its place, and description; on stderr, a source that is updating, failed, has an update, or waits for its offline device; with --json, the sources with their skills, each with its workspace's id or none for Global and its fetching device's id or none for the server")
                 .bind(PortHandled),
         )
         .leaf(
-            LeafBuilder::rpc("add", "Add a skill source to Global, or with --workspace to this conversation's workspace, and wait for its first fetch; its skills start on, or only those --skill names. The server fetches it, or with --fetch-with a paired device with its own git, keys and network, which an SSH address needs.")
-                .input::<AddArgs>()
-                .positionals(["repository"])
+            add.positionals(["repository"])
                 .describe("skill", "A skill of the source to turn on, one its commit has and whose name no skill that is on has; the others stay off")
                 .output("the commit pinned and the skills turned on and left off")
                 .failure(format!("{FAILURE}; a source whose fetch began stays added, showing a failed fetch, or with its skills as a new source's start when a --skill could not turn on"))
@@ -135,13 +144,15 @@ pub(crate) async fn run(
     port: &PluginPort,
 ) -> Result<u8, PluginError> {
     let leaf = invocation.path.last().cloned().unwrap_or_default();
+    let here = &ConversationId::try_from(invocation.context.conversation.as_str())
+        .map_err(|_| PluginError::failed("the command runs for no conversation"))?;
     let printed = match leaf.as_str() {
-        "list" => list(state, &invocation, port).await?,
-        "add" => refusal(add(state, args(&invocation)?, port).await)?,
-        "update" => refusal(update(state, args(&invocation)?, port).await)?,
-        "remove" => refusal(remove(state, args(&invocation)?, port).await)?,
-        "enable" => refusal(switch(state, args(&invocation)?, port, true).await)?,
-        "disable" => refusal(switch(state, args(&invocation)?, port, false).await)?,
+        "list" => list(state, &invocation, port, here).await?,
+        "add" => refusal(add(state, args(&invocation)?, port, here).await)?,
+        "update" => refusal(update(state, args(&invocation)?, port, here).await)?,
+        "remove" => refusal(remove(state, args(&invocation)?, port, here).await)?,
+        "enable" => refusal(switch(state, args(&invocation)?, port, here, true).await)?,
+        "disable" => refusal(switch(state, args(&invocation)?, port, here, false).await)?,
         _ => return Err(PluginError::failed("no such skills command")),
     };
     let rpc = port.rpc();
@@ -174,11 +185,11 @@ fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginErro
 /// The id of the source `repository` names, which must be in Global or in
 /// the conversation's workspace: a command never reaches another
 /// workspace's sources.
-async fn source_id(state: &State, port: &PluginPort, repository: &str) -> Result<String, PluginError> {
+async fn source_id(state: &State, port: &PluginPort, here: &ConversationId, repository: &str) -> Result<String, PluginError> {
     let id = Origin::parse(repository)
         .map(|origin| origin.id())
         .map_err(|message| PluginError::refused("invalid_origin", message))?;
-    let (all, places) = state.sources(port).await?;
+    let (all, places) = state.sources(port, Some(here)).await?;
     match all.get(&id) {
         Some((source, _)) if places.offered(source.workspace.as_ref()) => Ok(id),
         _ => Err(sources::not_found(repository)),
@@ -189,8 +200,9 @@ async fn list(
     state: &Rc<State>,
     invocation: &RpcInvocation,
     port: &PluginPort,
+    here: &ConversationId,
 ) -> Result<Printed, PluginError> {
-    let (_, places) = state.sources(port).await?;
+    let (_, places) = state.sources(port, Some(here)).await?;
     let mut listed = state.state(port).await?;
     listed.sources.retain(|source| places.offered(source.workspace.as_ref()));
     let devices = if listed.sources.iter().any(|source| source.fetcher.is_some()) {
@@ -262,9 +274,9 @@ async fn list(
     Ok(Ok(table.render()))
 }
 
-async fn add(state: &Rc<State>, args: AddArgs, port: &PluginPort) -> Result<Printed, PluginError> {
+async fn add(state: &Rc<State>, args: AddArgs, port: &PluginPort, here: &ConversationId) -> Result<Printed, PluginError> {
     let workspace = if args.workspace.unwrap_or(false) {
-        let (_, places) = state.sources(port).await?;
+        let (_, places) = state.sources(port, Some(here)).await?;
         let Some(current) = places.current() else {
             return Ok(Err("--workspace needs a conversation's workspace".into()));
         };
@@ -297,7 +309,7 @@ async fn add(state: &Rc<State>, args: AddArgs, port: &PluginPort) -> Result<Prin
         )));
     };
     let named: BTreeSet<String> = named.into_iter().collect();
-    let (all, places) = state.sources(port).await?;
+    let (all, places) = state.sources(port, Some(here)).await?;
     let mut problems = Vec::new();
     for name in &named {
         if !source.skills.iter().any(|skill| skill.name == *name) {
@@ -323,8 +335,9 @@ async fn update(
     state: &Rc<State>,
     args: RepositoryArgs,
     port: &PluginPort,
+    here: &ConversationId,
 ) -> Result<Printed, PluginError> {
-    let id = source_id(state, port, &args.repository).await?;
+    let id = source_id(state, port, here, &args.repository).await?;
     let (before, _) = sources::read_one(port, &id).await?;
     state.ready_to_fetch(port, &id).await?;
     let fetched = state.wait_fetch(port, &id).await?;
@@ -350,8 +363,9 @@ async fn remove(
     state: &Rc<State>,
     args: RepositoryArgs,
     port: &PluginPort,
+    here: &ConversationId,
 ) -> Result<Printed, PluginError> {
-    let id = source_id(state, port, &args.repository).await?;
+    let id = source_id(state, port, here, &args.repository).await?;
     let (source, _) = sources::read_one(port, &id).await?;
     state.remove_source(port, &id).await?;
     let names: Vec<&str> = source.skills.iter().map(|skill| skill.name.as_str()).collect();
@@ -367,9 +381,10 @@ async fn switch(
     state: &Rc<State>,
     args: SkillsArgs,
     port: &PluginPort,
+    here: &ConversationId,
     enabled: bool,
 ) -> Result<Printed, PluginError> {
-    let id = source_id(state, port, &args.repository).await?;
+    let id = source_id(state, port, here, &args.repository).await?;
     let (before, _) = sources::read_one(port, &id).await?;
     let named = args.skill.map(|names| names.into_iter().collect::<BTreeSet<_>>());
     let chosen = |source: &Source| match &named {
@@ -480,7 +495,7 @@ impl State {
         named: &BTreeSet<String>,
     ) -> Result<Source, PluginError> {
         let chosen = loop {
-            let (mut all, places) = self.sources(port).await?;
+            let (mut all, places) = self.sources(port, None).await?;
             let (source, revision) = all.get(id).cloned().ok_or_else(|| sources::not_found(id))?;
             let others: BTreeSet<String> = source
                 .skills

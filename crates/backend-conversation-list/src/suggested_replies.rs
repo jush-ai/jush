@@ -1,17 +1,17 @@
 //! Each answer of a suggested replies request
-//! (`crates/agent-server/src/suggested_replies.rs`), with what answered and
+//! (`crates/backend-user-shard/src/list/suggested_replies.rs`), with what answered and
 //! what the user did with it, which stays to measure the replies by. A
 //! conversation offers its newest, so a restart of the backend offers it still.
 
 use jush_shared_types::BlockId;
-use jush_web_api_protocol::conversations::{SuggestedReplies, SuggestedReplyUse, SuggestedReplyUsed};
 use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::listed::{SuggestedReplies, SuggestedReplyUse, SuggestedReplyUsed};
 use rusqlite::{OptionalExtension as _, params};
 use serde::Deserialize;
 
-use super::StorageError;
-use super::columns::{decode, json, to_json};
-use super::store::CoreStore;
+use jush_core_store::StorageError;
+use jush_core_store::columns::{decode, json, to_json};
+use crate::store::ListStore;
 
 const TABLE: &str = "conversation_suggested_replies";
 
@@ -36,7 +36,7 @@ pub struct AnsweredReplies {
     pub replies: Vec<String>,
 }
 
-impl CoreStore {
+impl ListStore {
     /// What the newest answer of `conversation` offers, none before the
     /// first request answered.
     pub async fn suggested_replies(&self, conversation: ConversationId) -> Result<Option<SuggestedReplies>, StorageError> {

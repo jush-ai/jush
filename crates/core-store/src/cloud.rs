@@ -55,18 +55,18 @@ impl CoreStore {
         .await
     }
 
-    /// The conversations that are not archived, as the Cloud's lifecycle
+    /// The conversations that are not released, as the Cloud's lifecycle
     /// weighs them; `cloud` is the Cloud device, once its first use made it.
     pub async fn cloud_uses(&self, cloud: Option<DeviceId>) -> Result<Vec<CloudUseRecord>, StorageError> {
         const TABLE: &str = "conversations";
         self.call(move |connection, _| {
             let cloud = cloud.as_ref().map(DeviceId::as_str);
             let mut statement = connection.prepare_cached(
-                "SELECT c.id, c.target_kind, c.target_device_id, w.device_id AS project_device, c.model,
+                "SELECT c.id, c.target_kind, c.target_device_id, c.model,
                         EXISTS (SELECT 1 FROM conversation_devices h
                                 WHERE h.conversation_id = c.id AND h.device_id = ?1) AS attached
-                 FROM conversations c LEFT JOIN projects w ON w.id = c.target_project_id
-                 WHERE c.archived_at IS NULL
+                 FROM conversations c
+                 WHERE NOT c.released
                  ORDER BY c.id",
             )?;
             let mut rows = statement.query(params![cloud])?;
@@ -74,9 +74,7 @@ impl CoreStore {
             while let Some(row) = rows.next()? {
                 let kind: String = row.get("target_kind")?;
                 let device: Option<String> = row.get("target_device_id")?;
-                let project_device: Option<String> = row.get("project_device")?;
-                let target_device = device.or(project_device);
-                let on_cloud = kind == "cloud" || (cloud.is_some() && target_device.as_deref() == cloud);
+                let on_cloud = kind == "cloud" || (cloud.is_some() && device.as_deref() == cloud);
                 let provider = row
                     .get::<_, Option<String>>("model")?
                     .map(|model| {

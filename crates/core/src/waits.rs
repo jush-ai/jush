@@ -1,7 +1,6 @@
 //! What the calls of a conversation's plugins wait for the user for
-//! (`crates/core-store/src/waits.rs`): a wait marks the conversation in the
-//! sidebar until the user reads it, and an ACP client that follows the
-//! conversation on the server is told of it.
+//! (`crates/core-store/src/waits.rs`): the conversation's summary says since
+//! when each waits, and whoever follows the conversation hears of it.
 
 use jush_core_store::StorageError;
 use jush_core_sync::Part;
@@ -11,8 +10,7 @@ use super::Core;
 
 impl Core {
     /// The call `call` of the plugin `plugin` waits for the user of
-    /// `conversation` for `title`, or with none no longer does: the pages
-    /// and ACP clients that show the conversation hear of each change.
+    /// `conversation` for `title`, or with none no longer does.
     pub(crate) async fn wait_for_user(
         &self,
         plugin: &str,

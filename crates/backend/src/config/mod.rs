@@ -82,6 +82,7 @@ use jush_plugin_interface::PluginFactory;
 use jush_provider_common::media_catalog;
 use jush_provider_common::models_dev::ModelsDevClient;
 
+use jush_core::builtins::Skills;
 use jush_core::pool::ShardPlacement;
 use jush_core_api::connection::PageTuning;
 use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, RunnerTuning};
@@ -93,7 +94,8 @@ use self::secret::InstanceSecret;
 /// its program, such as the user's instructions, credentials and schedules.
 /// The context sources among them are asked in this order.
 pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
-    let mut plugins = jush_core::builtins::plugins(data_dir);
+    let skills = Skills::new(data_dir.join("tmp/skill-fetches")).with_workspaces();
+    let mut plugins = jush_core::builtins::plugins(skills);
     plugins.push(Box::new(jush_plugin_conversations::Conversations::new()));
     plugins.push(Box::new(jush_plugin_instructions::Instructions::new()));
     plugins.push(Box::new(jush_plugin_pins::Pins::new()));

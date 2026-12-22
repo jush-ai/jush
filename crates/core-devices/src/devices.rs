@@ -1191,8 +1191,9 @@ impl DeviceRecorder {
     /// (`crates/core-store/src/selection.rs`).
     ///
     /// Answers the directories the runner resolves before a paired device's
-    /// first home is recorded, when an earlier release left any
-    /// (`crates/server/src/main.rs`).
+    /// first home is recorded, when an earlier release left any: its
+    /// conversations' and `listed`, those the list of whoever runs the core
+    /// keeps.
     pub async fn hello(
         &self,
         device: DeviceId,
@@ -1204,10 +1205,11 @@ impl DeviceRecorder {
         home: String,
         autostart_unavailable: Option<AutostartUnavailable>,
         elevation: Option<Elevation>,
+        listed: Vec<String>,
     ) -> Option<FirstHome> {
         let first = match self
             .store
-            .set_device_runner(device.clone(), platform, os, hardware, version, instance, home, autostart_unavailable, elevation)
+            .set_device_runner(device.clone(), platform, os, hardware, version, instance, home, autostart_unavailable, elevation, listed)
             .await
         {
             Ok(first) => first,
@@ -1227,18 +1229,12 @@ impl DeviceRecorder {
 
     /// Records `first`'s home as `device`'s once its runner resolved each
     /// of `first`'s directories, `resolved`, and shows the pages the
-    /// conversations and projects that moved.
+    /// conversations that moved.
     pub async fn settle_first_home(&self, device: DeviceId, first: FirstHome, resolved: HashMap<String, String>) {
         match self.store.settle_first_home(device.clone(), first.home, resolved).await {
-            Ok(settled) => {
-                if settled.projects_changed {
-                    self.marks.mark(Part::Projects);
-                }
-                for conversation in settled.moved {
+            Ok(moved) => {
+                for conversation in moved {
                     self.marks.mark(Part::Conversation(conversation));
-                }
-                for conversation in settled.saved {
-                    self.marks.mark(Part::Metadata(conversation));
                 }
                 self.marks.mark(Part::Devices);
             }

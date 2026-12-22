@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::unwrap_or_skip;
 
-use crate::ids::{DeviceId, ProjectId};
+use crate::ids::DeviceId;
 use crate::text::Trimmed;
 
 /// How a device came to be: `user` for one its user paired, `managed` for
@@ -288,13 +288,6 @@ pub struct ExecOutput {
     /// 16 MiB of a job's output it keeps, and what could not be read from it.
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub left_out_bytes: u64,
-}
-
-/// `{ removed }`: the answer of a revocation, the ids of the projects
-/// that went with the device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RevokedDevice {
-    pub removed: Vec<ProjectId>,
 }
 
 /// Which of the page's two peers with a device a signaling message is about

@@ -164,7 +164,7 @@ impl KeptUsage {
             turn: self.turn,
             labels: self.labels,
             assignment_id: self.assignment_id,
-            purpose: purpose(kind),
+            purpose: purpose(kind).to_owned(),
             provider: self.provider,
             account: self.account,
             model: self.model,

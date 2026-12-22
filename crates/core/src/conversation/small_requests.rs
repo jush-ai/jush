@@ -5,7 +5,12 @@
 //! catalogs of the user's entries and the user's preferences when it starts. It
 //! goes through the same metered runtime a turn uses, so it counts in the usage
 //! ledger under its purpose and obeys the same limits.
+//!
+//! The core asks for the titles of its side questions' cards. A program, a
+//! plugin and Jush's server ask for what they need beside a conversation, such
+//! as its title ([`Core::ask_model`]).
 
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,10 +21,17 @@ use jush_core_device_access::root_of;
 use jush_provider_registry::small_model::small_model;
 use jush_shared_types::ModelSelection;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
+use jush_web_api_protocol::small_requests::SmallAsk;
 use tokio_util::sync::CancellationToken;
 
 use super::providers::ConversationProviders;
+use crate::Core;
 use crate::services::CoreServices;
+
+/// The most an asked request's answer holds: room for a paragraph or a short
+/// list with the thinking before it, and a bound on what one small request
+/// costs.
+const ASKED_OUTPUT_CAP: NonZeroU32 = NonZeroU32::new(4_096).expect("the cap is not zero");
 
 /// Where a core's small jobs send their requests.
 pub(crate) struct SmallRequests {
@@ -30,7 +42,14 @@ pub(crate) struct SmallRequests {
 
 /// Why a small request answered nothing.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SmallRequestFailure {
+pub enum SmallRequestFailure {
+    #[error("No such conversation")]
+    ConversationNotFound,
+    /// The small model is picked beside the conversation's own.
+    #[error("Choose a model for the conversation first")]
+    ModelNotSelected,
+    #[error("The request was stopped")]
+    Stopped,
     #[error(transparent)]
     Provider(#[from] jush_agent_server::ResolveError),
     #[error(transparent)]
@@ -81,5 +100,45 @@ impl SmallRequests {
         .await;
         runtime.close().await;
         Ok(answer?)
+    }
+}
+
+impl Core {
+    /// Runs `request` beside the conversation `id` on the user's small model,
+    /// which `answering` names from when it is resolved, and answers the text
+    /// of its response; none when `cancel` stopped it.
+    pub async fn small_request(
+        &self,
+        id: &ConversationId,
+        request: SmallRequest,
+        answering: &mut Option<ModelSelection>,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, SmallRequestFailure> {
+        let record = self
+            .store()
+            .conversation(id.clone())
+            .await?
+            .ok_or(SmallRequestFailure::ConversationNotFound)?;
+        let selection = record.model.ok_or(SmallRequestFailure::ModelNotSelected)?;
+        let requests = self.small_requests();
+        let small = answering.insert(requests.resolve(&selection).await?);
+        requests.run_on(&record.id, small, request, cancel).await
+    }
+
+    /// What the user's small model writes to `ask`, beside the conversation
+    /// `id`.
+    pub async fn ask_model(
+        &self,
+        id: &ConversationId,
+        ask: SmallAsk,
+        cancel: CancellationToken,
+    ) -> Result<String, SmallRequestFailure> {
+        let request = SmallRequest {
+            instruction: ask.instructions,
+            message: ask.input,
+            output_cap: ASKED_OUTPUT_CAP,
+            purpose: ask.purpose,
+        };
+        self.small_request(id, request, &mut None, cancel).await?.ok_or(SmallRequestFailure::Stopped)
     }
 }

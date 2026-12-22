@@ -107,50 +107,6 @@ CREATE UNIQUE INDEX devices_one_machine ON devices (machine)
 
 CREATE UNIQUE INDEX devices_token_hash ON devices (token_hash) WHERE token_hash IS NOT NULL;
 
-CREATE TABLE workspaces (
-  id         TEXT PRIMARY KEY,
-  name       TEXT CHECK (name <> ''),
-  icon       TEXT NOT NULL,
-  color      TEXT NOT NULL,
-  sort_order INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX workspaces_order ON workspaces (sort_order);
-
-CREATE TABLE projects (
-  id         TEXT PRIMARY KEY,
-  device_id  TEXT NOT NULL REFERENCES devices (id),
-  path       TEXT NOT NULL,
-  sort_order INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  -- The model settings the project's next conversation starts with, as the
-  -- user last chose them there, as JSON; none before the first choice.
-  last_model TEXT,
-  -- Whose list a message saved for later in one of its conversations joins:
-  -- the conversation's own, or the project's, which all of them share.
-  saved_scope TEXT NOT NULL DEFAULT 'conversation' CHECK (saved_scope IN ('conversation', 'project')),
-  -- When the user deleted it; null for a project in the sidebar.
-  deleted_at INTEGER,
-  workspace_id TEXT NOT NULL REFERENCES workspaces (id)
-) STRICT;
-
-CREATE INDEX projects_order ON projects (sort_order);
-
-CREATE UNIQUE INDEX projects_directory ON projects (workspace_id, device_id, path);
-
-CREATE UNIQUE INDEX projects_of_workspace ON projects (id, workspace_id);
-
-CREATE TABLE directory_worktrees (
-  device_id     TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
-  path          TEXT NOT NULL,
-  name          TEXT NOT NULL,
-  worktree_path TEXT NOT NULL,
-  PRIMARY KEY (device_id, path, name)
-) STRICT;
-
-CREATE INDEX directory_worktrees_path ON directory_worktrees (device_id, worktree_path);
-
 CREATE TABLE port_forwards (
   id                TEXT PRIMARY KEY,
   listen_device_id  TEXT NOT NULL REFERENCES devices (id),
@@ -190,7 +146,9 @@ CREATE TABLE plugin_directories (
   name         TEXT NOT NULL,
   digest       TEXT NOT NULL,
   files        TEXT NOT NULL,
-  workspace_id TEXT REFERENCES workspaces (id),
+  -- Whose devices receive it, a name of the core's starter, such as a
+  -- workspace's id; null for every device.
+  scope        TEXT,
   PRIMARY KEY (plugin, name)
 ) STRICT, WITHOUT ROWID;
 
@@ -212,91 +170,56 @@ CREATE TABLE plugin_oauth_clients (
 
 CREATE TABLE conversations (
   id                  TEXT PRIMARY KEY COLLATE NOCASE,
-  -- title: empty exactly while title_origin is 'placeholder', a title that
-  -- holds no words (conversations.md § Conversation titles).
-  title               TEXT NOT NULL,
-  title_origin        TEXT NOT NULL
-                        CHECK (title_origin IN ('placeholder', 'message', 'generated', 'user')),
-  -- When it was archived; none while it is not.
-  archived_at         INTEGER,
-  pinned              INTEGER NOT NULL CHECK (pinned IN (0, 1)),
-  sort_order          INTEGER NOT NULL,
-  read_revision       INTEGER NOT NULL,
-  -- target: where it runs (sessions-and-targets.md § Resolve a target): the
+  -- target: where it runs (`crates/core-store/src/selection.rs`): the
   -- Cloud's directory of a conversation, its own without a path; a device's
-  -- home, by its device; a project, with the device and directory it
-  -- names; or a device's directory as a release before projects by
-  -- directory kept it, until that device's runner first reports its home,
-  -- and of a conversation whose device was revoked.
-  target_kind         TEXT NOT NULL CHECK (target_kind IN ('cloud', 'home', 'project', 'device')),
+  -- home, by its device; or another directory of a device, also of one that
+  -- was revoked since.
+  target_kind         TEXT NOT NULL CHECK (target_kind IN ('cloud', 'home', 'device')),
   target_device_id    TEXT,
   target_path         TEXT,
-  target_project_id   TEXT,
-  -- last_switch: the latest target switch, TargetSwitch as JSON; with
-  -- last_switch_revision, the execution-context revision it made, both null
-  -- before the first. A CHECK would tie them, but SQLite tests one an added
-  -- column brings against the rows before the migration fills it.
+  -- last_switch: the latest target switch, TargetSwitch as JSON, with the
+  -- execution-context revision it made; both null before the first.
   last_switch         TEXT,
+  last_switch_revision INTEGER,
   cloud_reset_id      TEXT,
   context_version     INTEGER NOT NULL,
   model               TEXT,
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
+  -- Whether its devices hold nothing of it: released, and not used since.
+  released            INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
   -- The revision of its attached devices, raised by each change of them; 0
   -- before the first.
   devices_revision    INTEGER NOT NULL DEFAULT 0 CHECK (devices_revision >= 0),
-  last_switch_revision INTEGER,
-  -- The linked worktree of its project it works in, by git's name and its
-  -- directory, in place of the project's directory; both null outside one
-  -- (`crates/core-store/src/selection.rs` § Worktrees).
-  target_worktree_name TEXT,
-  target_worktree_path TEXT
-    CHECK ((target_worktree_name IS NULL) = (target_worktree_path IS NULL)
-      AND (target_worktree_path IS NULL OR target_kind = 'project')),
-  -- The workspace it is in: its project's, when it is in one.
-  workspace_id TEXT NOT NULL REFERENCES workspaces (id),
-  -- The latest end of a turn the user asked for: the output revision at the
-  -- rest after it, 0 before the first, and whether it ended with an error.
-  -- The conversation is unread while it is above read_revision.
-  asked_end_revision INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_revision >= 0),
-  asked_end_failed INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_failed IN (0, 1)),
   -- The browser profile it names, whose Chrome its browser shares with every
   -- conversation that names it on the device; null for a profile of its own.
   -- How many times that changed, which tells a command of a job that saw an
   -- earlier one from a later one's.
-  browser_profile TEXT,
+  browser_profile     TEXT,
   browser_profile_revision INTEGER NOT NULL DEFAULT 0 CHECK (browser_profile_revision >= 0),
   -- The system prompt its agents read in place of Jush's; null for Jush's.
-  system_prompt TEXT,
+  system_prompt       TEXT,
   -- The commands its agents have, a JSON array of their paths without
   -- `jush`; null for every command.
-  commands TEXT,
+  commands            TEXT,
   -- The versions it names of the program's plugins, a JSON object of each
   -- version by its plugin's id; null for none, each plugin on its current
   -- version.
-  plugin_versions TEXT,
+  plugin_versions     TEXT,
   -- The tokens of the context window its agents use; null for the limit the
   -- user set on their model.
-  context_limit INTEGER CHECK (context_limit >= 1),
+  context_limit       INTEGER CHECK (context_limit >= 1),
   CHECK (
-    (target_kind = 'cloud'
-      AND target_device_id IS NULL AND target_project_id IS NULL)
-    OR (target_kind = 'home'
-      AND target_device_id IS NOT NULL AND target_path IS NULL AND target_project_id IS NULL)
-    OR (target_kind = 'device'
-      AND target_device_id IS NOT NULL AND target_path IS NOT NULL AND target_project_id IS NULL)
-    OR (target_kind = 'project'
-      AND target_project_id IS NOT NULL AND target_device_id IS NOT NULL AND target_path IS NOT NULL)
+    (target_kind = 'cloud' AND target_device_id IS NULL)
+    OR (target_kind = 'home' AND target_device_id IS NOT NULL AND target_path IS NULL)
+    OR (target_kind = 'device' AND target_device_id IS NOT NULL AND target_path IS NOT NULL)
   ),
-  -- A project's move to another workspace takes its conversations along.
-  FOREIGN KEY (target_project_id, workspace_id) REFERENCES projects (id, workspace_id) ON UPDATE CASCADE
+  CHECK ((last_switch IS NULL) = (last_switch_revision IS NULL))
 ) STRICT;
 
-CREATE INDEX conversations_sidebar ON conversations (archived_at, pinned, sort_order);
+CREATE INDEX conversations_by_use ON conversations (updated_at);
 
-CREATE INDEX conversations_project ON conversations (target_project_id);
-
-CREATE INDEX conversations_of_workspace ON conversations (workspace_id);
+CREATE INDEX conversations_directory ON conversations (target_device_id, target_path);
 
 CREATE TABLE running_jobs (
   job_id          TEXT PRIMARY KEY,
@@ -340,72 +263,19 @@ CREATE TABLE plugin_reports (
   PRIMARY KEY (plugin_id, conversation_id, device_id)
 ) STRICT;
 
-CREATE TABLE conversation_drafts (
-  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  revision        INTEGER NOT NULL CHECK (revision >= 1),
-  document        TEXT NOT NULL,
-  saved_revision  INTEGER NOT NULL CHECK (saved_revision >= 0),
-  updated_at      INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE conversation_suggested_replies (
-  id              INTEGER PRIMARY KEY,
-  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  block_id        TEXT NOT NULL,
-  answered_at     INTEGER NOT NULL,
-  -- The small model that answered, a hash of the instruction it read and its
-  -- whole answer; null on a row a release before them kept.
-  provider_id     TEXT,
-  model           TEXT,
-  instruction_hash TEXT,
-  response        TEXT,
-  replies         TEXT NOT NULL,
-  -- The reply the user last took, by its place in replies, and how.
-  used_reply      INTEGER,
-  used_as         TEXT CHECK (used_as IN ('sent', 'edited')),
-  used_at         INTEGER
-) STRICT;
-
-CREATE INDEX conversation_suggested_replies_latest ON conversation_suggested_replies (conversation_id, id);
-
-CREATE TABLE saved_messages (
-  id              TEXT PRIMARY KEY,
-  conversation_id TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  project_id      TEXT REFERENCES projects (id) ON DELETE CASCADE,
-  saved_at        INTEGER NOT NULL,
-  document        TEXT NOT NULL,
-  CHECK ((conversation_id IS NULL) != (project_id IS NULL))
-) STRICT;
-
-CREATE INDEX saved_messages_of_conversation ON saved_messages (conversation_id, saved_at);
-
-CREATE INDEX saved_messages_of_project ON saved_messages (project_id, saved_at);
-
-CREATE TABLE saved_sends (
-  id              TEXT PRIMARY KEY,
-  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  turn_id         TEXT NOT NULL,
-  saved_at        INTEGER NOT NULL,
-  document        TEXT NOT NULL,
-  sent_at         INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX saved_sends_by_age ON saved_sends (sent_at);
-
 -- What a plugin's call waits for the user for, by the plugin and the call
--- (`crates/core-store/src/waits.rs`): the conversation, the plugin's title,
--- when, and whether the user has read the conversation since.
+-- (`crates/core-store/src/waits.rs`): the conversation, the plugin's title
+-- and when it said so.
 CREATE TABLE waits_for_user (
   plugin          TEXT NOT NULL,
   call            TEXT NOT NULL,
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
   title           TEXT NOT NULL,
-  created_at      INTEGER NOT NULL,
-  read            INTEGER NOT NULL CHECK (read IN (0, 1)),
+  said_at         INTEGER NOT NULL,
   PRIMARY KEY (plugin, call)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX waits_for_user_of_conversation ON waits_for_user (conversation_id, created_at);
+CREATE INDEX waits_for_user_of_conversation ON waits_for_user (conversation_id, said_at);
 
 CREATE TABLE interrupted_turns (
   conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
@@ -553,7 +423,10 @@ CREATE TABLE usage_ledger (
   -- Null for a request outside a session, such as a title.
   agent                 INTEGER CHECK (agent >= 0),
   turn_id               TEXT,
-  purpose               TEXT CHECK (purpose IN ('turn', 'compaction', 'title', 'suggested_replies', 'image', 'video', 'audio')),
+  -- What the call was for: a session's 'turn' or 'compaction'; the name a
+  -- request beside a conversation gives, such as 'title'; or what a media
+  -- call made, 'image', 'video' or 'audio'.
+  purpose               TEXT,
   provider_id           TEXT NOT NULL,
   -- Null for an API key.
   account_id            TEXT,

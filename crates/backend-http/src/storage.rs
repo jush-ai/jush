@@ -1,8 +1,8 @@
 //! `/api/storage`: what Jush keeps on the server and on the caller's devices,
 //! the rules that clean it up, and the cleanups the caller makes by hand. The
 //! caller's core answers for its devices and conversations
-//! (`crates/core/src/storage.rs`); the server adds what it keeps
-//! (`crates/backend-user-shard/src/server_storage.rs`).
+//! (`crates/core/src/storage.rs`); the server adds their titles and what it
+//! keeps (`crates/backend-user-shard/src/server_storage.rs`).
 //!
 //! A device's request reaches its runner, which takes minutes to walk its
 //! files; a device whose runner is not connected answers 409
@@ -11,12 +11,12 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_core::storage::StorageRequestError;
+use jush_core::storage::{ReportedConversation, StorageRequestError};
 use jush_web_api_protocol::auth::Role;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::DeviceId;
 use jush_web_api_protocol::storage::{
-    DeviceStorageReport, LogRetention, ServerStorage, Storage, StorageAction, StorageRules,
+    DeviceStorageReport, LogRetention, ServerStorage, Storage, StorageAction, StorageConversation, StorageRules,
 };
 
 use jush_core_api::body::JsonBody;
@@ -36,6 +36,20 @@ pub(super) async fn read(State(state): State<AppState>, AuthUser(user): AuthUser
         .call(move |core, _| async move { core.storage().await })
         .await??;
     let services = &state.services;
+    let list = services.lists.of(&user.id).await?;
+    let mut conversations = Vec::with_capacity(core.conversations.len());
+    for ReportedConversation { name, id, running } in core.conversations {
+        // One deleted meanwhile has files without a row to show them by.
+        if let Some(row) = list.conversation(id.clone()).await? {
+            conversations.push(StorageConversation {
+                archived: row.archived(),
+                title: row.title.unwrap_or_default(),
+                name,
+                id,
+                running,
+            });
+        }
+    }
     let measured = services.server_storage.measured(services).await;
     let server = if administrator {
         ServerStorage {
@@ -70,7 +84,7 @@ pub(super) async fn read(State(state): State<AppState>, AuthUser(user): AuthUser
         server,
         rules: core.rules,
         devices: core.devices,
-        conversations: core.conversations,
+        conversations,
     }))
 }
 

@@ -7,6 +7,9 @@
 //! follows on the channel. The server answers its own `GET /api/state`, this
 //! one with its own parts beside it.
 //!
+//! A server that lists its core's conversations itself answers the state
+//! from [`shared_state`], with its list in the place of the core's.
+//!
 //! The core reads each part from its store and its own state when the channel
 //! sends it. The state is not one atomic read across databases, and need not
 //! be: its version is taken before it is read, so a change made while it is
@@ -18,7 +21,6 @@ use axum::Json;
 use axum::extract::State;
 use jush_conversation_lane_protocol::Version;
 use jush_core::Core;
-use jush_core::conversation::starting::starting_choices_by_place;
 use jush_core::provider_settings::CatalogError;
 use jush_core_providers::vault::entries::Vault;
 use jush_core_store::StorageError;
@@ -26,7 +28,7 @@ use jush_core_sync::{Part, etag_of};
 use jush_plugin_interface::PluginError;
 use jush_web_api_protocol::port_forwards::PortForwardList;
 use jush_web_api_protocol::providers::{ProviderReading, ProviderState};
-use jush_web_api_protocol::state::{CoreState, SyncEvent};
+use jush_web_api_protocol::state::{CoreState, SharedState, SyncEvent};
 use futures_util::future::join_all;
 
 use crate::api::Api;
@@ -71,11 +73,7 @@ struct PartTimes {
     preferences: u64,
     providers: u64,
     models: u64,
-    workspaces: u64,
-    projects: u64,
     devices: u64,
-    conversations: u64,
-    archived: u64,
     plugins: u64,
     plugin_states: u64,
     manages: u64,
@@ -93,11 +91,27 @@ pub fn millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The core's part of the product state, read on `core`.
+/// The state a program's core answers, read on `core`.
+pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
+    // It names its version before the conversations are read.
+    let shared = shared_state(core).await?;
+    let started = Instant::now();
+    let conversations = core.conversation_summaries().await?;
+    tracing::info!(
+        event = "state.conversations_read",
+        ms = millis(started),
+        conversations = conversations.len(),
+        "the core's conversations were read"
+    );
+    Ok(CoreState { shared, conversations })
+}
+
+/// The core's part of the product state without its conversations, read on
+/// `core`.
 ///
 /// It logs how long each part took, which a page with no offline copy waits
 /// for before it shows anything.
-pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
+pub async fn shared_state(core: &Core) -> Result<SharedState, StateError> {
     let services = core.services();
     let started = Instant::now();
     let mut ms = PartTimes::default();
@@ -111,12 +125,7 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
     let preferences = timed(&mut ms.preferences, core.store().preferences()).await?;
     let providers = timed(&mut ms.providers, provider_states(core)).await?;
     let models = timed(&mut ms.models, services.known_model_catalog(core.user())).await?;
-    let workspaces = timed(&mut ms.workspaces, core.store().workspaces()).await?;
-    let projects = timed(&mut ms.projects, core.store().projects()).await?;
     let devices = timed(&mut ms.devices, core.device_list()).await?;
-    let mut conversations = timed(&mut ms.conversations, core.conversation_summaries(false)).await?;
-    let active = conversations.len();
-    conversations.extend(timed(&mut ms.archived, core.conversation_summaries(true)).await?);
     let plugins = timed(&mut ms.plugins, core.plugins().entries()).await.map_err(StorageError::from)?;
     let plugin_states = timed(&mut ms.plugin_states, core.plugins().page_states()).await?;
     let manages = timed(&mut ms.manages, services.vault.managed_kinds(core.user())).await?;
@@ -127,13 +136,7 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
         providers_ms = ms.providers,
         providers = providers.len(),
         models_ms = ms.models,
-        workspaces_ms = ms.workspaces,
-        projects_ms = ms.projects,
         devices_ms = ms.devices,
-        conversations_ms = ms.conversations,
-        conversations = active,
-        archived_ms = ms.archived,
-        archived = conversations.len() - active,
         plugins_ms = ms.plugins,
         plugins = plugins.len(),
         plugin_states_ms = ms.plugin_states,
@@ -141,19 +144,15 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
         manages_ms = ms.manages,
         "the core's state was read"
     );
-    Ok(CoreState {
+    Ok(SharedState {
         mode: services.vault.mode(),
         shared_subscriptions: services.vault.shared_subscriptions(),
         manages,
-        starting_choices: starting_choices_by_place(&preferences, &projects),
         preferences,
         providers,
         models,
-        workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect(),
-        projects: projects.into_iter().map(|project| project.dto()).collect(),
         devices,
         stun_urls: services.stun.clone(),
-        conversations,
         logins,
         plugins,
         plugin_states,
@@ -165,18 +164,14 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
     })
 }
 
-/// Whether `part` is one of the core's own, which [`read_core_part`] reads;
-/// the others are the mount's.
+/// Whether `part` is one of the core's own, which [`read_core_part`] reads
+/// unless the mount reads it in its place; the others are the mount's.
 pub fn is_core_part(part: &Part) -> bool {
     match part {
         Part::Conversation(_)
         | Part::Metadata(_)
-        | Part::ConversationOrder
         | Part::Instance
         | Part::Preferences
-        | Part::Workspaces
-        | Part::Projects
-        | Part::StartingChoices
         | Part::Devices
         | Part::Subagents
         | Part::PortForwards
@@ -185,7 +180,11 @@ pub fn is_core_part(part: &Part) -> bool {
         | Part::Providers
         | Part::Models
         | Part::Logins => true,
-        Part::User
+        Part::ConversationOrder
+        | Part::Workspaces
+        | Part::Projects
+        | Part::StartingChoices
+        | Part::User
         | Part::Passkeys
         | Part::Sessions
         | Part::Users
@@ -214,24 +213,12 @@ pub async fn read_core_part(core: &Core, part: &Part) -> Result<Option<SyncEvent
                 conversation: Box::new(core.conversation_summary(record).await?),
             }
         }
-        Part::ConversationOrder => SyncEvent::ConversationOrder {
-            ids: store.conversation_order().await?,
-        },
         Part::Instance => SyncEvent::Instance {
             mode: services.vault.mode(),
             manages: services.vault.managed_kinds(core.user()).await?,
         },
         Part::Preferences => SyncEvent::Preferences {
             preferences: store.preferences().await?,
-        },
-        Part::Workspaces => SyncEvent::Workspaces {
-            workspaces: store.workspaces().await?.into_iter().map(|workspace| workspace.dto()).collect(),
-        },
-        Part::Projects => SyncEvent::Projects {
-            projects: store.projects().await?.into_iter().map(|project| project.dto()).collect(),
-        },
-        Part::StartingChoices => SyncEvent::StartingChoices {
-            starting_choices: starting_choices_by_place(&store.preferences().await?, &store.projects().await?),
         },
         Part::Devices => SyncEvent::Devices {
             devices: core.device_list().await?,
@@ -272,7 +259,11 @@ pub async fn read_core_part(core: &Core, part: &Part) -> Result<Option<SyncEvent
         Part::Logins => SyncEvent::Logins {
             logins: services.logins.listed(core.user()),
         },
-        Part::User
+        Part::ConversationOrder
+        | Part::Workspaces
+        | Part::Projects
+        | Part::StartingChoices
+        | Part::User
         | Part::Passkeys
         | Part::Sessions
         | Part::Users

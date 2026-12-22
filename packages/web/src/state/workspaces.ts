@@ -8,7 +8,7 @@ import { apiRequest, jsonBody, readResponse } from '../api/client'
 import {
   workspaceAnswerSchema,
   known,
-  type ConversationTarget,
+  type ListedTarget,
   type ChangeWorkspace,
   type CreateWorkspace,
   type WorkspaceMove,
@@ -212,7 +212,7 @@ export const useWorkspaces = defineStore('workspaces', () => {
   }
 
   /** The directory of the project `id` as a target that names no project; none for none. */
-  function directoryOf(id: string | null): ConversationTarget | null {
+  function directoryOf(id: string | null): ListedTarget | null {
     const project = resources.projects.find((candidate) => candidate.id === id)
     if (!project) {
       return null

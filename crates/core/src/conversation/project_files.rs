@@ -1,6 +1,7 @@
 //! What the core keeps of its conversations' project files: what each plugin's
-//! searches found, per device and directory, of each conversation's project, of
-//! the directories its agents work in, and of the device's home.
+//! searches found, per device and directory, of the directory each
+//! conversation works in, unless it is the device's home, of the directories
+//! its agents work in, and of the device's home.
 //!
 //! The runner's file watch keeps them current through device access ([`Kept`]). An
 //! agent's request takes what is held; only a directory's first search holds
@@ -12,11 +13,12 @@ use std::rc::{Rc, Weak};
 
 use jush_agent_store::Placement;
 use jush_core_store::Selection;
-use jush_core_store::conversation_index::ExecutionTarget;
 use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::conversation_of;
 use jush_core_device_access::kept::{Found, Kept, SearchError, Subscribe};
 use jush_plugin_host::{Found as PluginFound, Searches};
+use jush_device_interface::DeviceFs as _;
+use jush_device_paths::DevicePaths;
 use jush_plugin_interface::{PluginId, WatchSubject};
 use jush_runner_protocol::files::Subject;
 use jush_shared_types::NodeId;
@@ -37,11 +39,11 @@ pub(crate) struct ProjectFiles {
 /// or for a working directory the one its agent works on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Searched {
-    /// The conversation's project directory.
+    /// The conversation's project directory: the one it works in, of its own
+    /// on the device.
     Project(String),
-    /// A directory an agent works in, with the project's own directory when
-    /// it is the linked worktree the conversation works in.
-    WorkingDirectory { directory: String, project: Option<String> },
+    /// A directory an agent works in.
+    WorkingDirectory(String),
     /// The device's home.
     Home,
 }
@@ -59,7 +61,7 @@ impl ProjectFiles {
                         let core = core.upgrade().ok_or_else(closing)?;
                         let paths = match &searched {
                             Searched::Project(_) | Searched::Home => core.primary_device_paths(&conversation).await,
-                            Searched::WorkingDirectory { .. } => core.device_paths(&device).await,
+                            Searched::WorkingDirectory(_) => core.device_paths(&device).await,
                         }
                         .map_err(|error| SearchError::Failed(error.to_string()))?;
                         let plugins = core.plugins();
@@ -68,7 +70,8 @@ impl ProjectFiles {
                             Searched::Project(directory) => {
                                 plugins.project_search(&plugin, &conversation, &device, directory, paths, cancel).await
                             }
-                            Searched::WorkingDirectory { directory, project } => {
+                            Searched::WorkingDirectory(directory) => {
+                                let project = core.main_worktree(&device, &directory, paths).await;
                                 plugins
                                     .working_directory_search(&plugin, &conversation, &device, directory, project, paths, cancel)
                                     .await
@@ -123,41 +126,38 @@ struct KeptAt {
     device: Option<DeviceId>,
     /// The directory it works in there.
     directory: String,
-    /// Its project's directory, while it works in a linked worktree of the
-    /// project's repository in place of it.
-    project_directory: Option<String>,
-    /// Whether it is in a project.
+    /// Whether that is a project's: a directory of the device other than its
+    /// home and the Cloud's directories of conversations.
     in_project: bool,
     /// Whether its tree is loaded.
     loaded: bool,
 }
 
-impl KeptAt {
-    /// The search of the working directory `directory` on `device`, the
-    /// conversation's own or another one of its agents works in.
-    fn working_directory(&self, device: &DeviceId, directory: String) -> Searched {
-        let own = self.device.as_ref() == Some(device) && directory == self.directory;
-        let project = self.project_directory.clone().filter(|_| own);
-        Searched::WorkingDirectory { directory, project }
-    }
-}
-
 impl Core {
+    /// The main directory of the repository whose linked worktree `directory`
+    /// on `device` is, as git names it in the worktree's `.git` file, `gitdir:
+    /// <main>/.git/worktrees/<name>`; none for any other directory, and for
+    /// one whose device does not answer, which the search itself then meets.
+    async fn main_worktree(&self, device: &DeviceId, directory: &str, paths: DevicePaths) -> Option<String> {
+        let remote = self.devices().device_access(device).await?;
+        let file = remote.read_file(&paths.join(directory, ".git")).await.ok()?;
+        let named = std::str::from_utf8(&file).ok()?.strip_prefix("gitdir:")?.trim();
+        let worktrees = paths.parent(&paths.resolve(directory, named))?;
+        let git = paths.parent(&worktrees)?;
+        let main = paths.parent(&git)?;
+        (worktrees == paths.join(&git, "worktrees") && git == paths.join(&main, ".git")).then_some(main)
+    }
+
     /// Where the conversation `id`'s project files are kept, read without
     /// reaching its device.
     async fn kept_at(&self, id: &ConversationId) -> Result<KeptAt, DeviceAccessError> {
         let access = self.device_core();
         let record = access.owned_conversation(id).await?;
         let target = access.resolve_target(&record).await?;
-        let project_directory = match &record.target {
-            Selection::Project { path, worktree: Some(_), .. } => Some(path.clone()),
-            _ => None,
-        };
         Ok(KeptAt {
             device: target.device().cloned(),
             directory: target.path().to_owned(),
-            project_directory,
-            in_project: matches!(target, ExecutionTarget::Project { .. }),
+            in_project: matches!(record.target, Selection::Directory { .. }),
             loaded: self.agent().tree(&jush_core_device_access::root_of(id)).is_some(),
         })
     }
@@ -174,7 +174,7 @@ impl Core {
         let Some(device) = at.device.clone() else {
             return Ok(None);
         };
-        let key = (plugin.clone(), at.working_directory(&device, at.directory.clone()));
+        let key = (plugin.clone(), Searched::WorkingDirectory(at.directory.clone()));
         self.project_files().plugins.get(id, &device, key, at.loaded).await
     }
 
@@ -202,7 +202,7 @@ impl Core {
         };
         if let Some(device) = at.device.as_ref().filter(|_| at.loaded) {
             for plugin in shown {
-                let key = (plugin, at.working_directory(device, at.directory.clone()));
+                let key = (plugin, Searched::WorkingDirectory(at.directory.clone()));
                 self.project_files().plugins.keep(id, device, key);
             }
         }
@@ -268,10 +268,7 @@ impl Core {
         };
         let working_directory = async {
             match own.filter(|_| searches.working_directory) {
-                Some(device) => {
-                    let searched = at.working_directory(&device, placement.directory.clone());
-                    held(device, searched).await
-                }
+                Some(device) => held(device, Searched::WorkingDirectory(placement.directory.clone())).await,
                 None => None,
             }
         };

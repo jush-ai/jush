@@ -102,23 +102,10 @@ impl Registered {
         self.current || !self.versions.is_empty()
     }
 
-    /// Whether it decides on the agents' commands, in some version of it.
-    pub(crate) fn decides_commands(&self) -> bool {
-        let decides = |declared: &Registered| declared.factory.manifest().before_command;
-        (self.current && decides(self)) || self.versions.values().any(decides)
-    }
-
-    /// Whether it gives conversations their subagents, in some version of it.
-    pub(crate) fn gives_subagents(&self) -> bool {
-        let gives = |declared: &Registered| declared.factory.manifest().subagents;
-        (self.current && gives(self)) || self.versions.values().any(gives)
-    }
-
-    /// Whether it lets agents read other conversations' history, in some
-    /// version of it.
-    pub(crate) fn opens_histories(&self) -> bool {
-        let opens = |declared: &Registered| declared.factory.manifest().readable_history;
-        (self.current && opens(self)) || self.versions.values().any(opens)
+    /// Whether some version of it says `declares` in its manifest.
+    pub(crate) fn declares(&self, declares: fn(&Manifest) -> bool) -> bool {
+        let says = |declared: &Registered| declares(declared.factory.manifest());
+        (self.current && says(self)) || self.versions.values().any(says)
     }
 
     /// Its page's state of `scope`, if it declares one.

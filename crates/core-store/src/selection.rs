@@ -1,23 +1,23 @@
-//! Where a conversation runs, as the control store keeps it: the Cloud's
-//! directory of a conversation, a device's home, or a project.
+//! Where a conversation runs, as the core's store keeps it: the Cloud's
+//! directory of a conversation, a device's home, or another directory of a
+//! device.
 //!
-//! One rule turns a destination, a directory on a device or a project, into one of
-//! them. Every move, a conversation's creation, a restore whose project was
-//! deleted and the upgrade's leftovers go through [`select`], in the transaction
-//! that writes the selection, which makes the directory's project when the user
-//! has none.
+//! One rule turns a destination, a directory on a device, into one of them.
+//! Every move and a conversation's creation go through [`select`], in the
+//! transaction that writes the selection.
 //!
 //! # Directories
 //!
-//! A move names a directory, never a selection kind, so no conversation runs
-//! outside a project in a project's directory, or in a project in its device's home.
+//! A move names a directory, never a selection kind, so no conversation is
+//! kept as one in a directory while it runs in its device's home.
 //!
 //! A directory is known by its canonical path on its device, as the device resolves it
 //! when the move checks the directory: links followed, no trailing separator, the
 //! spelling the file system keeps (on Windows `C:/Users/alex/` and
 //! `c:\users\alex` are the one directory `C:\Users\alex`). The runner reports its
-//! home the same way, so two spellings of a directory are never two projects and a
-//! home reached through a link is still the home.
+//! home the same way, so a home reached through a link is still the home. A
+//! directory is kept as typed until its device names it at its first use
+//! (`CoreStore::name_directory`).
 //!
 //! # Homes
 //!
@@ -29,49 +29,21 @@
 //! - When a report changes what an execution context said, the context advances,
 //!   so a node's next inference names the directory its shells really start in and
 //!   never hands on a path that does not exist on its device.
-//!
-//! # Projects
-//!
-//! A project is a `(workspace, device, path)` record, one per workspace,
-//! device and directory, named by the directory. It groups conversations and owns no
-//! sandbox: it restricts no filesystem access. A selection of a deleted one's
-//! directory, or of a worktree it lists, brings it back.
-//!
-//! # Worktrees
-//!
-//! A linked worktree of a project's repository is never a project of its own:
-//! a conversation that works in one is in the project of the repository's main
-//! worktree, with the worktree, which it works in in place of the project's
-//! directory. For example, `~/app` is a project, and `git worktree add
-//! ../app-2` made the worktree `app-2` of its repository; a conversation moved
-//! to `~/app-2` is in `app`, with the worktree `app-2`.
-//!
-//! - The project's device reports the worktrees of each project's repository
-//!   (`crates/runner-device/src/worktrees.rs`), before any message that could
-//!   follow a change of them, and its directory keeps them as last reported,
-//!   for each workspace's project of it, so
-//!   a move selects by them in its own transaction, with the device away.
-//! - A directory selects, in order: the project of that directory; the
-//!   project that lists it as a worktree, with the worktree; a project made for
-//!   it.
-//! - A report that lists a worktree whose directory is a project of its own,
-//!   made before the report or before worktrees were known, moves that
-//!   project's conversations into the repository's project, with the
-//!   worktree, and deletes it, as a second spelling of a project's directory
-//!   goes into the project (`CoreStore::name_directory`).
+
+use std::collections::BTreeMap;
 
 use jush_device_paths::DevicePaths;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::devices::DeviceKind;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, params};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
+use rusqlite::{Connection, params};
 
 use super::StorageError;
+use super::columns::{decode, instant};
+use super::conversation_index::{ExecutionTarget, advance_context};
+use super::devices::{DeviceRecord, cloud_device_in, device_in, managed_device_in, set_selection};
 use super::store::CoreStore;
-use super::conversation_index::ExecutionTarget;
-use super::devices::{DeviceRecord, cloud_device_in, device_in, managed_device_in};
-use super::projects::{ProjectRecord, new_project_id, project_at};
 
 /// The Cloud's home directory, before its runner reports one.
 pub const CLOUD_HOME: &str = "/home/jush";
@@ -85,61 +57,26 @@ pub enum Selection {
     Cloud { path: Option<String> },
     /// A device's home: a paired device's or the Cloud's.
     Home { device_id: DeviceId },
-    /// A project, with the device and directory its project names, kept
-    /// so a conversation whose project was deleted is restored to its
-    /// directory, and the linked worktree of the project's repository it
-    /// works in, if it does (§ Worktrees).
-    Project {
-        project_id: ProjectId,
-        device_id: DeviceId,
-        path: String,
-        worktree: Option<Worktree>,
-    },
-    /// A directory on a paired device as a release before projects by
-    /// directory kept it, until the device's runner first reports its home
-    /// (`crates/server/src/main.rs`); and the directory of a conversation
-    /// whose device was revoked, which no longer runs. No move selects it.
+    /// Another directory of a device, a paired one or the Cloud. A
+    /// conversation whose device was revoked keeps its directory there, and
+    /// no longer runs.
     Directory { device_id: DeviceId, path: String },
 }
 
-/// A linked worktree of a project's repository (§ Worktrees).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Worktree {
-    /// The name git gave it: its directory's under `.git/worktrees/`.
-    pub name: String,
-    /// Its directory, as its device reported it.
-    pub path: String,
-}
-
 impl Selection {
-    /// The directory the selection's work starts in, where it names one: a
-    /// project's worktree's in place of the project's.
-    pub fn worktree(&self) -> Option<&Worktree> {
-        match self {
-            Self::Project { worktree, .. } => worktree.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// The selection as the web app reads a conversation's target, from
-    /// `resolved`, what it resolves to: a project by its project, the
-    /// Cloud's directory of a conversation as it was asked for, and a home
-    /// or a directory as the device and directory it is.
+    /// The selection as a conversation's target reads, from `resolved`, what
+    /// it resolves to: the Cloud's directory of a conversation as it was
+    /// asked for, any other as the directory it is.
     pub fn shown(&self, resolved: &ExecutionTarget) -> ConversationTarget {
         match (self, resolved) {
             (Self::Cloud { path }, _) => ConversationTarget::Cloud { path: path.clone() },
-            (Self::Project { project_id, .. }, _) => ConversationTarget::Project {
-                project_id: project_id.clone(),
-            },
             (_, ExecutionTarget::Cloud { path, .. }) => ConversationTarget::Cloud {
                 path: Some(path.clone()),
             },
-            (_, ExecutionTarget::Device { device_id, path } | ExecutionTarget::Project { device_id, path, .. }) => {
-                ConversationTarget::Device {
-                    device_id: device_id.clone(),
-                    path: path.clone(),
-                }
-            }
+            (_, ExecutionTarget::Device { device_id, path }) => ConversationTarget::Device {
+                device_id: device_id.clone(),
+                path: path.clone(),
+            },
         }
     }
 }
@@ -147,10 +84,6 @@ impl Selection {
 /// Why a destination selects nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unselectable {
-    /// The user has no project of the id in the conversation's workspace.
-    ProjectNotFound,
-    /// The user has no workspace of the id.
-    WorkspaceNotFound,
     /// The user paired no device of the id.
     DeviceNotFound,
     /// The device's runner never reported its home, so whether the
@@ -158,115 +91,37 @@ pub enum Unselectable {
     HomeUnknown,
 }
 
-/// A destination's selection, and the project selecting it made, if it
-/// did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Selected {
-    pub selection: Selection,
-    pub made: Option<ProjectRecord>,
-}
-
-impl Selected {
-    fn kept(selection: Selection) -> Result<Self, Unselectable> {
-        Ok(Self {
-            selection,
-            made: None,
-        })
-    }
-}
-
-/// The selection `to` names for `owner`'s conversation `conversation` in
-/// `workspace`, by its directory: the Cloud's directory of a conversation, the
-/// device's home, or else the workspace's project of that device and directory,
-/// made now when it has none.
+/// The selection `to` names for the conversation `conversation`, by its
+/// directory: the Cloud's directory of a conversation, the device's home, or
+/// else the directory.
 ///
 /// A Cloud directory makes the user's Cloud device when it was never made.
 pub(crate) fn select(
     connection: &Connection,
-    workspace: &WorkspaceId,
     conversation: &ConversationId,
     to: &ConversationTarget,
     now: Timestamp,
-) -> Result<Result<Selected, Unselectable>, StorageError> {
+) -> Result<Result<Selection, Unselectable>, StorageError> {
     match to {
-        ConversationTarget::Cloud { path: None } => Ok(Selected::kept(Selection::Cloud { path: None })),
+        ConversationTarget::Cloud { path: None } => Ok(Ok(Selection::Cloud { path: None })),
         ConversationTarget::Cloud { path: Some(path) } => {
             let cloud = cloud_device_in(connection, now)?;
-            select_directory(connection, workspace, conversation, &cloud, path, now)
+            Ok(select_directory(conversation, &cloud, path))
         }
-        ConversationTarget::Device { device_id, path } => {
-            match device_in(connection, device_id)? {
-                Some(device) if device.kind == DeviceKind::User => {
-                    select_directory(connection, workspace, conversation, &device, path, now)
-                }
-                _ => Ok(Err(Unselectable::DeviceNotFound)),
-            }
-        }
-        ConversationTarget::Project { project_id } => {
-            let project = super::projects::project_in(connection, project_id)?;
-            Ok(match project {
-                Some(project) if project.workspace == *workspace && !project.deleted => {
-                    Selected::kept(Selection::Project {
-                        project_id: project.id,
-                        device_id: project.device,
-                        path: project.path,
-                        worktree: None,
-                    })
-                }
-                _ => Err(Unselectable::ProjectNotFound),
-            })
-        }
-    }
-}
-
-impl CoreStore {
-    /// The project a new conversation in `path` on the paired
-    /// device `device` would be in, by [`select`]'s rule for a directory,
-    /// looked for in each of the user's workspaces in their order and making
-    /// nothing: none for the device's home, and for a directory no project
-    /// has yet.
-    pub async fn directory_project(
-        &self,
-        device: DeviceId,
-        path: String,
-    ) -> Result<Option<ProjectRecord>, StorageError> {
-        self.call(move |connection, _| {
-            let Some(device) = device_in(connection, &device)?
-                .filter(|device| device.kind == DeviceKind::User)
-            else {
-                return Ok(None);
-            };
-            let paths = device.platform.paths();
-            let path = directory(paths, &path);
-            if device.home.as_deref().is_some_and(|home| directory(paths, home) == path) {
-                return Ok(None);
-            }
-            for workspace in super::workspaces::workspaces_of(connection)? {
-                if let Some(project) = project_at(connection, &workspace.id, &device.id, &path)? {
-                    return Ok(Some(project));
-                }
-                if let Some(Selection::Project { project_id, .. }) =
-                    worktree_at(connection, &workspace.id, &device, &path)?
-                {
-                    return super::projects::project_in(connection, &project_id);
-                }
-            }
-            Ok(None)
-        })
-        .await
+        ConversationTarget::Device { device_id, path } => Ok(match device_in(connection, device_id)? {
+            Some(device) => select_directory(conversation, &device, path),
+            None => Err(Unselectable::DeviceNotFound),
+        }),
     }
 }
 
 /// The selection of `path` on `device` for `conversation`: [`select`]'s
 /// rule for a directory.
 pub(crate) fn select_directory(
-    connection: &Connection,
-    workspace: &WorkspaceId,
     conversation: &ConversationId,
     device: &DeviceRecord,
     path: &str,
-    now: Timestamp,
-) -> Result<Result<Selected, Unselectable>, StorageError> {
+) -> Result<Selection, Unselectable> {
     let paths = device.platform.paths();
     let path = directory(paths, path);
     let home = match device.kind {
@@ -276,105 +131,20 @@ pub(crate) fn select_directory(
             if paths.parent(&path).as_deref() == Some(sessions.as_str()) {
                 let own = paths.join(&sessions, conversation.as_str());
                 let path = (path != own).then_some(path);
-                return Ok(Selected::kept(Selection::Cloud { path }));
+                return Ok(Selection::Cloud { path });
             }
             home
         }
-        DeviceKind::User => match device.home.as_deref() {
-            Some(home) => home,
-            None => return Ok(Err(Unselectable::HomeUnknown)),
-        },
+        DeviceKind::User => device.home.as_deref().ok_or(Unselectable::HomeUnknown)?,
     };
     if path == directory(paths, home) {
-        return Ok(Selected::kept(Selection::Home {
+        return Ok(Selection::Home {
             device_id: device.id.clone(),
-        }));
-    }
-    if project_at(connection, workspace, &device.id, &path)?.is_none()
-        && let Some(selection) = worktree_at(connection, workspace, device, &path)?
-    {
-        let made = match &selection {
-            Selection::Project { project_id, .. } if super::projects::revive(connection, project_id)? => {
-                super::projects::project_in(connection, project_id)?
-            }
-            _ => None,
-        };
-        return Ok(Ok(Selected { selection, made }));
-    }
-    Ok(Ok(project_of(connection, workspace, device, &path, now)?))
-}
-
-/// The selection of the linked worktree at `path` on `device`, in the
-/// workspace's project of the repository that lists it (§ Worktrees); none
-/// when no project of the workspace's does.
-pub(crate) fn worktree_at(
-    connection: &Connection,
-    workspace: &WorkspaceId,
-    device: &DeviceRecord,
-    path: &str,
-) -> Result<Option<Selection>, StorageError> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT project.id, project.path, worktree.name, worktree.worktree_path
-             FROM directory_worktrees worktree
-               JOIN projects project ON project.device_id = worktree.device_id AND project.path = worktree.path
-             WHERE project.workspace_id = ?1 AND worktree.device_id = ?2 AND worktree.worktree_path = ?3
-             ORDER BY project.id LIMIT 1",
-        )?
-        .query_row(params![workspace.as_str(), device.id.as_str(), path], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
-        })
-        .optional()?
-        .map(|(id, project, name, path)| -> Result<Selection, StorageError> {
-            Ok(Selection::Project {
-                project_id: super::columns::decode("projects", "id", ProjectId::try_from(id))?,
-                device_id: device.id.clone(),
-                path: project,
-                worktree: Some(Worktree { name, path }),
-            })
-        })
-        .transpose()?)
-}
-
-/// The workspace's project of `path` on `device`, made now when it has none,
-/// and brought back when the user deleted it.
-///
-/// A restore of a conversation whose project was deleted selects it alone, since a
-/// project's directory is never a home.
-pub(crate) fn project_of(
-    connection: &Connection,
-    workspace: &WorkspaceId,
-    device: &DeviceRecord,
-    path: &str,
-    now: Timestamp,
-) -> Result<Selected, StorageError> {
-    let paths = device.platform.paths();
-    let path = directory(paths, path);
-    if let Some(project) = project_at(connection, workspace, &device.id, &path)? {
-        let made = if super::projects::revive(connection, &project.id)? {
-            super::projects::project_in(connection, &project.id)?
-        } else {
-            None
-        };
-        return Ok(Selected {
-            selection: Selection::Project {
-                project_id: project.id,
-                device_id: project.device,
-                path: project.path,
-                worktree: None,
-            },
-            made,
         });
     }
-    let project = super::projects::insert_project(connection, new_project_id(), workspace, &device.id, &path, now)?;
-    Ok(Selected {
-        selection: Selection::Project {
-            project_id: project.id.clone(),
-            device_id: project.device.clone(),
-            path: project.path.clone(),
-            worktree: None,
-        },
-        made: Some(project),
+    Ok(Selection::Directory {
+        device_id: device.id.clone(),
+        path,
     })
 }
 
@@ -431,19 +201,146 @@ pub(crate) fn execution_target(
                 },
             }
         }
-        Selection::Project {
-            project_id,
-            device_id,
-            path,
-            worktree,
-        } => ExecutionTarget::Project {
-            project_id: project_id.clone(),
-            device_id: device_id.clone(),
-            path: worktree.as_ref().map_or(path, |worktree| &worktree.path).clone(),
-        },
         Selection::Directory { device_id, path } => ExecutionTarget::Device {
             device_id: device_id.clone(),
             path: path.clone(),
         },
     })
+}
+
+/// The directory a conversation's target stores as typed, which its device
+/// names on its first use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedDirectory {
+    /// A directory on a device, which every conversation that works in it
+    /// shares.
+    Device { device: DeviceId, path: String },
+    /// A conversation's directory on the Cloud, the conversation's own
+    /// selection.
+    Cloud(String),
+}
+
+/// Where a conversation works, for one in a directory of a device other than
+/// the device's home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkPlace {
+    pub device: DeviceId,
+    pub path: String,
+    /// When something last happened in the conversation.
+    pub updated_at: Timestamp,
+}
+
+impl CoreStore {
+    /// Replaces the directory `typed` with `canonical`, as its device names
+    /// it: for each conversation that works in it, or for `conversation`
+    /// alone when it is its own selection on the Cloud. A directory that is
+    /// the device's home stays as typed. Answers the conversations whose
+    /// directory is now spelled otherwise, which their pages and agents
+    /// learn.
+    pub async fn name_directory(
+        &self,
+        conversation: ConversationId,
+        typed: TypedDirectory,
+        canonical: String,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            let transaction = connection.transaction()?;
+            let named = match typed {
+                TypedDirectory::Cloud(path) => {
+                    let Some(record) = super::conversation_index::conversation_by_id(&transaction, &conversation)? else {
+                        return Ok(Vec::new());
+                    };
+                    let current = matches!(&record.target, Selection::Cloud { path: Some(current) } if *current == path);
+                    let canonical = DevicePaths::Posix.trimmed(&canonical).to_owned();
+                    if !current || canonical == path {
+                        return Ok(Vec::new());
+                    }
+                    set_selection(&transaction, &conversation, &Selection::Cloud { path: Some(canonical) })?;
+                    advance_context(&transaction, &conversation)?;
+                    vec![conversation]
+                }
+                TypedDirectory::Device { device, path } => {
+                    let Some(device) = device_in(&transaction, &device)? else {
+                        return Ok(Vec::new());
+                    };
+                    let paths = device.platform.paths();
+                    let canonical = paths.trimmed(&canonical).to_owned();
+                    let home = device.home.as_deref().map(|home| paths.trimmed(home));
+                    if canonical == path || home == Some(canonical.as_str()) {
+                        return Ok(Vec::new());
+                    }
+                    rename_directory(&transaction, &device.id, &path, &canonical)?
+                }
+            };
+            transaction.commit()?;
+            Ok(named)
+        })
+        .await
+    }
+
+    /// Where each conversation that works in a directory of a device other
+    /// than its home does, by its id, or `of` alone: what groups the
+    /// conversations of one directory. One whose device was revoked has no
+    /// place.
+    pub async fn conversation_directories(
+        &self,
+        of: Option<ConversationId>,
+    ) -> Result<BTreeMap<ConversationId, WorkPlace>, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(
+                "SELECT id, target_device_id, target_path, updated_at FROM conversations
+                 WHERE target_kind = 'device' AND target_device_id IN (SELECT id FROM devices)
+                   AND (?1 IS NULL OR id = ?1)",
+            )?;
+            let mut rows = statement.query([of.as_ref().map(ConversationId::as_str)])?;
+            let mut directories = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let id = decode("conversations", "id", ConversationId::try_from(row.get::<_, String>(0)?))?;
+                let place = WorkPlace {
+                    device: decode("conversations", "target_device_id", DeviceId::try_from(row.get::<_, String>(1)?))?,
+                    path: row.get(2)?,
+                    updated_at: instant(row, "conversations", "updated_at")?,
+                };
+                directories.insert(id, place);
+            }
+            Ok(directories)
+        })
+        .await
+    }
+
+    /// Whether `path` on the device `device` is its home, as far as the store
+    /// knows it; none for a device that is not there or never reported one.
+    pub async fn is_home(&self, device: DeviceId, path: String) -> Result<Option<bool>, StorageError> {
+        self.call(move |connection, _| {
+            let Some(device) = device_in(connection, &device)? else {
+                return Ok(None);
+            };
+            let paths = device.platform.paths();
+            let home = match device.kind {
+                DeviceKind::Managed => Some(device.home.as_deref().unwrap_or(CLOUD_HOME)),
+                DeviceKind::User => device.home.as_deref(),
+            };
+            Ok(home.map(|home| directory(paths, home) == directory(paths, &path)))
+        })
+        .await
+    }
+}
+
+/// Spells the directory `from` on `device` as `to`, for each conversation that
+/// works in it, whose agents read it named anew; answers them.
+pub(crate) fn rename_directory(
+    connection: &Connection,
+    device: &DeviceId,
+    from: &str,
+    to: &str,
+) -> Result<Vec<ConversationId>, StorageError> {
+    connection
+        .prepare_cached(
+            "UPDATE conversations SET target_path = ?3, context_version = context_version + 1
+             WHERE target_kind = 'device' AND target_device_id = ?1 AND target_path = ?2
+             RETURNING id",
+        )?
+        .query_map(params![device.as_str(), from, to], |row| row.get::<_, String>(0))?
+        .map(|id| decode("conversations", "id", ConversationId::try_from(id?)))
+        .collect()
 }

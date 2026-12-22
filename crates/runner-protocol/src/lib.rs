@@ -5,7 +5,7 @@
 //!
 //! - A job's and a resident stream's messages carry the command context.
 //! - `conversation_release` is the one generic release of a conversation, which
-//!   says whether the conversation is over, archived or deleted,
+//!   says whether the conversation is over, put away or deleted,
 //!   `package_release` the one of a package's residents for every
 //!   conversation, and `numbers_reserve` the one generic request for a
 //!   conversation's numbers.

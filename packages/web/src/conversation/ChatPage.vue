@@ -411,6 +411,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     v-if="pageKind === 'session' && conversation"
     ref="session"
     :conversation="conversation"
+    :titled="programPage() === null"
     :work="sessionWork"
     :catching-up="catchingUp"
     :has-provider="hasProvider"

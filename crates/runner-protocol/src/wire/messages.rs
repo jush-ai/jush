@@ -41,7 +41,7 @@ pub enum Inbound {
     /// Ends what the runner's residents hold for the conversation
     /// (`crates/core/src/lifecycle/conversations.rs`).
     ///
-    /// `over` says the conversation is archived or deleted, which also ends
+    /// `over` says the conversation is put away or deleted, which also ends
     /// what the runner itself keeps for it besides its residents' state: its
     /// scratch directory.
     ConversationRelease {
@@ -59,9 +59,9 @@ pub enum Inbound {
         packages: Vec<String>,
     },
     /// The device the hello's token names, by its id and the name the
-    /// user sees, and the user's conversations that still exist, archived
-    /// ones included, whose scratch directories the runner keeps, and which of
-    /// them are archived, whose scratch directories it removes
+    /// user sees, and the user's conversations that still exist, those put away
+    /// included, whose scratch directories the runner keeps, and which of
+    /// them are over, put away, whose scratch directories it removes
     /// (`crates/runner-jobs/src/scratch.rs`), which of them it is to hold
     /// residents for, and the packages whose residents it is to hold none of
     /// (`crates/runner/src/connection/owner.rs`).
@@ -71,10 +71,10 @@ pub enum Inbound {
         #[garde(inner(custom(conversation_name)))]
         conversations: Vec<String>,
         #[garde(inner(custom(conversation_name)))]
-        archived: Vec<String>,
+        over: Vec<String>,
         /// The conversations the device is to hold residents for: those that
         /// reach it, and those a restart is resuming, whose trees are not open
-        /// yet, but none archived or released after idling. The runner
+        /// yet, but none put away or released after idling. The runner
         /// releases every other it holds one for.
         #[garde(inner(custom(conversation_name)))]
         held: Vec<String>,

@@ -15,8 +15,7 @@ use crate::ids::ConversationId;
 )]
 #[serde(rename_all = "camelCase")]
 pub enum PageOperation {
-    /// Sends a message, queues one and takes it back, keeps a draft and
-    /// saved messages.
+    /// Sends a message, queues one and takes it back.
     Send,
     /// Attaches files to a message.
     Attach,
@@ -41,8 +40,6 @@ pub enum PageOperation {
     Fork,
     /// Deletes the conversation.
     Delete,
-    /// Changes the title.
-    Rename,
     /// Chooses the model, its reasoning effort and its service tier.
     ChooseModel,
     /// Chooses where it runs, detaches a device.

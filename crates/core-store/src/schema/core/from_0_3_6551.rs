@@ -15,6 +15,14 @@
 //!   names it so, also in a Fork that is under way.
 //! - A conversation may have a context limit of its own, which no
 //!   conversation kept had.
+//! - The list of conversations is Jush's server's: titles, workspaces,
+//!   projects with their worktrees, archives, pins, the order, what the user
+//!   read, drafts, messages saved for later and suggested replies go. A
+//!   conversation in a project works in the project's directory, or in its
+//!   worktree, and an archived one is released. A skill source of a
+//!   workspace, of which a program's core had one, is every conversation's.
+//! - What a request beside a conversation is for is the name its program
+//!   gives.
 
 use super::Migration;
 
@@ -55,5 +63,161 @@ SET metadata = json_set(metadata, '$.commands', json((
     END)
   FROM json_each(metadata, '$.commands'))))
 WHERE metadata -> '$.commands' LIKE '%conversation%';
-ALTER TABLE conversations ADD COLUMN context_limit INTEGER CHECK (context_limit >= 1);",
+ALTER TABLE conversations ADD COLUMN context_limit INTEGER CHECK (context_limit >= 1);
+UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.title');
+UPDATE conversation_fork_operations
+SET metadata = json_set(metadata, '$.target', json(COALESCE(
+  (SELECT json_object('kind', 'device', 'deviceId', device_id, 'path', path)
+   FROM projects WHERE id = metadata ->> '$.target.projectId'),
+  json_object('kind', 'cloud'))))
+WHERE metadata ->> '$.target.kind' = 'project';
+UPDATE plugin_values SET document = json_remove(document, '$.workspace') WHERE plugin = 'skills';
+ALTER TABLE plugin_directories ADD COLUMN scope TEXT;
+ALTER TABLE plugin_directories DROP COLUMN workspace_id;
+DROP TABLE saved_messages;
+DROP TABLE saved_sends;
+DROP TABLE conversation_drafts;
+DROP TABLE conversation_suggested_replies;
+DROP TABLE directory_worktrees;
+DROP TABLE waits_for_user;
+CREATE TABLE conversations_next (
+  id                  TEXT PRIMARY KEY COLLATE NOCASE,
+  target_kind         TEXT NOT NULL CHECK (target_kind IN ('cloud', 'home', 'device')),
+  target_device_id    TEXT,
+  target_path         TEXT,
+  last_switch         TEXT,
+  last_switch_revision INTEGER,
+  cloud_reset_id      TEXT,
+  context_version     INTEGER NOT NULL,
+  model               TEXT,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  released            INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
+  devices_revision    INTEGER NOT NULL DEFAULT 0 CHECK (devices_revision >= 0),
+  browser_profile     TEXT,
+  browser_profile_revision INTEGER NOT NULL DEFAULT 0 CHECK (browser_profile_revision >= 0),
+  system_prompt       TEXT,
+  commands            TEXT,
+  plugin_versions     TEXT,
+  context_limit       INTEGER CHECK (context_limit >= 1),
+  CHECK (
+    (target_kind = 'cloud' AND target_device_id IS NULL)
+    OR (target_kind = 'home' AND target_device_id IS NOT NULL AND target_path IS NULL)
+    OR (target_kind = 'device' AND target_device_id IS NOT NULL AND target_path IS NOT NULL)
+  ),
+  CHECK ((last_switch IS NULL) = (last_switch_revision IS NULL))
+) STRICT;
+INSERT INTO conversations_next (id, target_kind, target_device_id, target_path, last_switch,
+  last_switch_revision, cloud_reset_id, context_version, model, created_at, updated_at, released,
+  devices_revision, browser_profile, browser_profile_revision, system_prompt, commands, plugin_versions, context_limit)
+SELECT id, CASE target_kind WHEN 'project' THEN 'device' ELSE target_kind END, target_device_id,
+  COALESCE(target_worktree_path, target_path), last_switch, last_switch_revision, cloud_reset_id,
+  context_version, model, created_at, updated_at, archived_at IS NOT NULL, devices_revision,
+  browser_profile, browser_profile_revision, system_prompt, commands, plugin_versions, context_limit
+FROM conversations;
+UPDATE conversations_next
+SET last_switch = json_set(json_remove(last_switch, '$.from.projectId'), '$.from.kind', 'device')
+WHERE last_switch ->> '$.from.kind' = 'project';
+UPDATE conversations_next
+SET last_switch = json_set(json_remove(last_switch, '$.to.projectId'), '$.to.kind', 'device')
+WHERE last_switch ->> '$.to.kind' = 'project';
+CREATE TABLE running_jobs_kept AS SELECT * FROM running_jobs;
+CREATE TABLE conversation_devices_kept AS SELECT * FROM conversation_devices;
+CREATE TABLE conversation_work_kept AS SELECT * FROM conversation_work;
+CREATE TABLE plugin_reports_kept AS SELECT * FROM plugin_reports;
+CREATE TABLE interrupted_turns_kept AS SELECT * FROM interrupted_turns;
+CREATE TABLE idle_compactions_kept AS SELECT * FROM idle_compactions;
+CREATE TABLE media_jobs_kept AS SELECT * FROM media_jobs;
+DELETE FROM conversation_devices;
+DROP TABLE conversations;
+ALTER TABLE conversations_next RENAME TO conversations;
+CREATE INDEX conversations_by_use ON conversations (updated_at);
+CREATE INDEX conversations_directory ON conversations (target_device_id, target_path);
+DROP TABLE projects;
+DROP TABLE workspaces;
+INSERT INTO running_jobs SELECT * FROM running_jobs_kept;
+DROP TABLE running_jobs_kept;
+INSERT INTO conversation_devices SELECT * FROM conversation_devices_kept;
+DROP TABLE conversation_devices_kept;
+INSERT INTO conversation_work SELECT * FROM conversation_work_kept;
+DROP TABLE conversation_work_kept;
+INSERT INTO plugin_reports SELECT * FROM plugin_reports_kept;
+DROP TABLE plugin_reports_kept;
+INSERT INTO interrupted_turns SELECT * FROM interrupted_turns_kept;
+DROP TABLE interrupted_turns_kept;
+INSERT INTO idle_compactions SELECT * FROM idle_compactions_kept;
+DROP TABLE idle_compactions_kept;
+INSERT INTO media_jobs SELECT * FROM media_jobs_kept;
+DROP TABLE media_jobs_kept;
+CREATE TABLE waits_for_user (
+  plugin          TEXT NOT NULL,
+  call            TEXT NOT NULL,
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  title           TEXT NOT NULL,
+  said_at         INTEGER NOT NULL,
+  PRIMARY KEY (plugin, call)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX waits_for_user_of_conversation ON waits_for_user (conversation_id, said_at);
+CREATE TABLE usage_ledger_next (
+  id                    TEXT PRIMARY KEY,
+  conversation_id       TEXT NOT NULL,
+  agent                 INTEGER CHECK (agent >= 0),
+  turn_id               TEXT,
+  purpose               TEXT,
+  provider_id           TEXT NOT NULL,
+  account_id            TEXT,
+  model_id              TEXT NOT NULL,
+  request_id            TEXT,
+  vendor_id             TEXT,
+  input_tokens          INTEGER,
+  output_tokens         INTEGER,
+  cache_read_tokens     INTEGER,
+  cache_write_tokens    INTEGER,
+  cache_write_1h_tokens INTEGER,
+  outcome               TEXT,
+  quota                 TEXT,
+  started_at            INTEGER,
+  ended_at              INTEGER NOT NULL,
+  media_seconds         REAL CHECK (media_seconds >= 0),
+  cost                  REAL CHECK (cost >= 0),
+  cost_currency         TEXT CHECK (cost_currency IN ('usd', 'cny')),
+  api_price_input       REAL CHECK (api_price_input >= 0),
+  api_price_cache_write REAL CHECK (api_price_cache_write >= 0),
+  api_price_cache_read  REAL CHECK (api_price_cache_read >= 0),
+  api_price_output      REAL CHECK (api_price_output >= 0),
+  system_hash           TEXT,
+  tools_hash            TEXT,
+  call_number           INTEGER CHECK (call_number >= 1),
+  after_compaction      INTEGER CHECK (after_compaction IN (0, 1)),
+  miss                  TEXT CHECK (miss IN ('model_changed', 'tools_changed', 'system_prompt_changed', 'cache_expired', 'not_cached')),
+  media_digest          TEXT,
+  labels                TEXT,
+  assignment_id         TEXT,
+  CHECK ((cost IS NULL) = (cost_currency IS NULL))
+) STRICT;
+INSERT INTO usage_ledger_next (
+  id, conversation_id, agent, turn_id, purpose, provider_id, account_id, model_id,
+  request_id, vendor_id, input_tokens, output_tokens, cache_read_tokens,
+  cache_write_tokens, cache_write_1h_tokens, outcome, quota, started_at, ended_at,
+  media_seconds, cost, cost_currency, api_price_input, api_price_cache_write,
+  api_price_cache_read, api_price_output, system_hash, tools_hash, call_number,
+  after_compaction, miss, media_digest, labels, assignment_id)
+SELECT
+  id, conversation_id, agent, turn_id, purpose, provider_id, account_id, model_id,
+  request_id, vendor_id, input_tokens, output_tokens, cache_read_tokens,
+  cache_write_tokens, cache_write_1h_tokens, outcome, quota, started_at, ended_at,
+  media_seconds, cost, cost_currency, api_price_input, api_price_cache_write,
+  api_price_cache_read, api_price_output, system_hash, tools_hash, call_number,
+  after_compaction, miss, media_digest, labels, assignment_id
+FROM usage_ledger;
+DROP TABLE usage_ledger;
+ALTER TABLE usage_ledger_next RENAME TO usage_ledger;
+CREATE INDEX usage_ledger_time ON usage_ledger (ended_at);
+CREATE INDEX usage_ledger_media_digest ON usage_ledger (media_digest) WHERE media_digest IS NOT NULL;
+CREATE INDEX usage_ledger_conversation ON usage_ledger (conversation_id, ended_at);
+CREATE INDEX usage_ledger_agent ON usage_ledger (conversation_id, agent);
+CREATE INDEX usage_ledger_cache_writes ON usage_ledger (conversation_id, agent, model_id)
+  WHERE call_number IS NOT NULL AND cache_write_tokens > 0;
+CREATE INDEX usage_ledger_turn ON usage_ledger (conversation_id, turn_id)
+  WHERE turn_id IS NOT NULL;",
 );

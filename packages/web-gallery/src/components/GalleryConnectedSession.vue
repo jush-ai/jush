@@ -18,6 +18,7 @@ import { galleryTerminals } from '../fixtures/terminals'
 import { createGalleryFileDevices } from '../fixtures/files'
 import { PROJECT_ROOT } from '../fixtures/project'
 import GalleryComposer from './GalleryComposer.vue'
+import { onProgramPage } from '../gallery-page'
 import { productWould } from '../product-would'
 import { useLiveGalleryCommand } from '../live-command'
 import { useTurnFlow } from '../turn-flow'
@@ -181,6 +182,7 @@ function detach(id: string): void {
       </template>
       <ChatSession @show-subagent="() => {}"
         :conversation="session"
+        :titled="!onProgramPage"
         :files="messageFiles()"
         @rename="session.title = $event"
         has-provider

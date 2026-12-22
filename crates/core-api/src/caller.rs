@@ -9,11 +9,13 @@
 //! to choose its password, the account's own parts of the product state,
 //! is the caller's to answer; a program's caller has none of it.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use jush_core::Core;
+use jush_core::conversation::{LaneSide, PlainLane};
 use jush_core_sync::Part;
 use jush_web_api_protocol::connection::LaneTarget;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
@@ -23,7 +25,7 @@ use futures_util::future::{BoxFuture, LocalBoxFuture};
 use crate::error::ApiError;
 use crate::page::PageScope;
 use crate::plugin_lanes::PluginLanes;
-use crate::state::StateError;
+use crate::state::{StateError, is_core_part};
 
 /// Who calls a core's routes.
 pub trait Caller: Send + Sync + 'static {
@@ -37,6 +39,13 @@ pub trait Caller: Send + Sync + 'static {
     /// Whether the caller is still there, asked for a request that carries
     /// only a grant the caller was given, as the File view's.
     fn present(&self) -> BoxFuture<'_, Result<bool, ApiError>>;
+
+    /// Refuses a read of a file of `conversation` by a request that carries
+    /// only a grant the caller was given, where the caller's own request for
+    /// it would be refused before a route of this crate sees it.
+    fn reads_files(&self, _conversation: &ConversationId) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 
     /// Refuses an act the caller must have proved itself for lately, such
     /// as revealing a secret's value.
@@ -60,6 +69,15 @@ pub trait Caller: Send + Sync + 'static {
     /// The caller's page as its synchronization channel serves it, on the
     /// caller's core.
     fn page(&self, core: &Core) -> Box<dyn CallerPage>;
+
+    /// What the caller adds to a lane of `conversation` on `core` and
+    /// withholds from it.
+    fn lane_side(&self, _core: &Rc<Core>, _conversation: &ConversationId) -> Rc<dyn LaneSide> {
+        match self.scope() {
+            Some(scope) => Rc::new(scope.clone()),
+            None => Rc::new(PlainLane),
+        }
+    }
 
     /// The lanes of the programs' plugins in the caller's core, for a
     /// program; none for any other caller, who may not open one.
@@ -91,7 +109,13 @@ pub trait CallerPage {
     /// follows.
     fn only(&self) -> Option<Part>;
 
-    /// `part`, one of the mount's own, as the message that carries it now;
+    /// Whether the mount reads `part`, one of its own or one it reads in the
+    /// place of the core.
+    fn reads(&self, part: &Part) -> bool {
+        !is_core_part(part)
+    }
+
+    /// `part`, which the mount reads, as the message that carries it now;
     /// none when the page is sent nothing of it.
     fn read<'a>(&'a self, core: &'a Core, part: &'a Part) -> LocalBoxFuture<'a, Result<Option<SyncEvent>, StateError>>;
 

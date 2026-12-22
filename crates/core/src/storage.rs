@@ -12,8 +12,7 @@ use jush_device_interface::DeviceError;
 use jush_runner_protocol::wire;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::storage::{
-    CleanupCause, ConversationFiles, DeviceStorage, DeviceStorageReport, StorageAction, StorageCleanup,
-    StorageConversation, StorageRule, StorageRules,
+    CleanupCause, ConversationFiles, DeviceStorage, DeviceStorageReport, StorageAction, StorageCleanup, StorageRule, StorageRules,
 };
 
 use crate::Core;
@@ -36,9 +35,18 @@ pub struct CoreStorage {
     pub rules: StorageRules,
     pub devices: Vec<DeviceStorage>,
     /// The conversations whose files a device reported.
-    pub conversations: Vec<StorageConversation>,
-    /// Every conversation of the core, archived or not.
+    pub conversations: Vec<ReportedConversation>,
+    /// Every conversation of the core.
     pub owned: Vec<ConversationId>,
+}
+
+/// A conversation whose files a device reported.
+pub struct ReportedConversation {
+    /// The name the report gives it.
+    pub name: String,
+    pub id: ConversationId,
+    /// Whether an agent of it works now.
+    pub running: bool,
 }
 
 impl Core {
@@ -109,7 +117,7 @@ impl Core {
     pub async fn storage(&self) -> Result<CoreStorage, StorageError> {
         let rules = self.storage_rules().await?;
         let reports = self.store().device_storage().await?;
-        let records = self.store().conversations(None).await?;
+        let records = self.store().conversations().await?;
         let named: HashSet<&str> = reports
             .iter()
             .flat_map(|(_, report)| report.conversations.iter().map(|files| files.name.as_str()))
@@ -117,11 +125,9 @@ impl Core {
         let conversations = records
             .iter()
             .filter(|record| named.contains(scratch_name(record.id.as_str()).as_str()))
-            .map(|record| StorageConversation {
+            .map(|record| ReportedConversation {
                 name: scratch_name(record.id.as_str()),
                 id: record.id.clone(),
-                title: record.title.clone().unwrap_or_default(),
-                archived: record.archived_at.is_some(),
                 running: self.conversation_running(&record.id),
             })
             .collect();

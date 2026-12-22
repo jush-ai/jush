@@ -7,6 +7,12 @@
 //! `users/<id>/search.sqlite`. The blobs stay in the object store, in the
 //! namespace each user has.
 //!
+//! What the web app's list shows of the conversations, with the workspaces,
+//! the projects and what the user wrote and did not send, leaves for
+//! `users/<id>/list.sqlite`, which the server keeps beside the core. The core
+//! keeps the directory a conversation works in, in place of its project, and
+//! that one that was archived is released.
+//!
 //! The user's credentials become the values and secrets of the server's
 //! credentials plugin, each one's values sealed again for the plugin's
 //! secret; their requests, whose commands ended with the server, go.
@@ -24,10 +30,10 @@
 //! become values of its workflows plugin. The wakes that messages between
 //! conversations asked for become values of its conversations plugin.
 //!
-//! A core's database is written under another name and takes its own name when
-//! it is whole. The control database commits last, so a start that stops
-//! anywhere runs the step again: it writes each core's database anew and moves
-//! the files it has not moved.
+//! Each database is written under another name and takes its own name when it
+//! is whole. The control database commits last, so a start that stops anywhere
+//! runs the step again: it writes each user's databases anew and moves the
+//! files it has not moved.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -45,6 +51,9 @@ pub(super) const MIGRATION: Migration = Migration::Code(control_from_0_1_65_one_
 /// The schema of a core's database as this step writes it.
 const CORE_SCHEMA: &str = include_str!("core_at_one_core_per_user.sql");
 
+/// The schema of a list's database as this step writes it.
+const LIST_SCHEMA: &str = include_str!("list_at_one_core_per_user.sql");
+
 /// A conversation of the user, in a condition on a table's `conversation_id`.
 const OF_CONVERSATIONS: &str = "conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)";
 /// A provider entry of the user, in a condition on a table's `provider_id`.
@@ -54,53 +63,83 @@ const OF_DEVICES: &str = "device_id IN (SELECT id FROM devices WHERE user_id = ?
 /// The row of the user, in a condition on a table's `user_id`.
 const OF_USER: &str = "user_id = ?1";
 
-/// The tables a core's database takes, each before those that name it, with
+/// The database of a user's that takes a table's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keeper {
+    Core,
+    List,
+    /// Each takes the columns its own table has.
+    Both,
+}
+
+/// The tables a user's databases take, each before those that name it, with
 /// the condition that picks the rows of the user `?1`.
-const TABLES: &[(&str, &str)] = &[
-    ("user_preferences", OF_USER),
-    ("user_subagents", OF_USER),
-    ("subagent_profiles", OF_USER),
-    ("devices", OF_USER),
-    ("workspaces", OF_USER),
-    ("projects", OF_USER),
-    ("directory_worktrees", OF_DEVICES),
-    ("port_forwards", OF_USER),
-    ("user_plugins", OF_USER),
-    ("user_plugin_features", OF_USER),
-    ("plugin_values", OF_USER),
-    ("plugin_directories", OF_USER),
-    ("plugin_secrets", OF_USER),
+const TABLES: &[(&str, Keeper, &str)] = &[
+    ("user_preferences", Keeper::Core, OF_USER),
+    ("user_subagents", Keeper::Core, OF_USER),
+    ("subagent_profiles", Keeper::Core, OF_USER),
+    ("devices", Keeper::Core, OF_USER),
+    ("workspaces", Keeper::List, OF_USER),
+    ("projects", Keeper::List, OF_USER),
+    ("port_forwards", Keeper::Core, OF_USER),
+    ("user_plugins", Keeper::Core, OF_USER),
+    ("user_plugin_features", Keeper::Core, OF_USER),
+    ("plugin_values", Keeper::Core, OF_USER),
+    ("plugin_directories", Keeper::Core, OF_USER),
+    ("plugin_secrets", Keeper::Core, OF_USER),
     // A client an issuer gave the whole server: each core keeps using it.
-    ("plugin_oauth_clients", "?1 = ?1"),
-    ("conversations", OF_USER),
-    ("running_jobs", OF_CONVERSATIONS),
-    ("conversation_devices", OF_CONVERSATIONS),
-    ("conversation_work", OF_CONVERSATIONS),
-    ("plugin_reports", OF_CONVERSATIONS),
-    ("conversation_drafts", OF_CONVERSATIONS),
-    ("conversation_suggested_replies", OF_CONVERSATIONS),
+    ("plugin_oauth_clients", Keeper::Core, "?1 = ?1"),
+    ("conversations", Keeper::Both, OF_USER),
+    ("running_jobs", Keeper::Core, OF_CONVERSATIONS),
+    ("conversation_devices", Keeper::Core, OF_CONVERSATIONS),
+    ("conversation_work", Keeper::Core, OF_CONVERSATIONS),
+    ("plugin_reports", Keeper::Core, OF_CONVERSATIONS),
+    ("conversation_drafts", Keeper::List, OF_CONVERSATIONS),
+    ("conversation_suggested_replies", Keeper::List, OF_CONVERSATIONS),
     (
         "saved_messages",
+        Keeper::List,
         "conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)
          OR project_id IN (SELECT id FROM projects WHERE user_id = ?1)",
     ),
-    ("saved_sends", OF_CONVERSATIONS),
-    ("interrupted_turns", OF_CONVERSATIONS),
-    ("idle_compactions", OF_CONVERSATIONS),
-    ("conversation_deletions", OF_USER),
-    ("conversation_fork_operations", OF_USER),
-    ("providers", "owner_user_id = ?1"),
-    ("provider_credentials", OF_PROVIDERS),
-    ("model_catalogs", OF_PROVIDERS),
-    ("retired_models", OF_PROVIDERS),
-    ("usage_ledger", OF_USER),
+    ("saved_sends", Keeper::List, OF_CONVERSATIONS),
+    ("interrupted_turns", Keeper::Core, OF_CONVERSATIONS),
+    ("idle_compactions", Keeper::Core, OF_CONVERSATIONS),
+    ("conversation_deletions", Keeper::Core, OF_USER),
+    ("conversation_fork_operations", Keeper::Core, OF_USER),
+    ("providers", Keeper::Core, "owner_user_id = ?1"),
+    ("provider_credentials", Keeper::Core, OF_PROVIDERS),
+    ("model_catalogs", Keeper::Core, OF_PROVIDERS),
+    ("retired_models", Keeper::Core, OF_PROVIDERS),
+    ("usage_ledger", Keeper::Core, OF_USER),
     // A deleted conversation's cost stays with its rows of the ledger.
     (
         "usage_costs",
+        Keeper::Core,
         "conversation_id IN (SELECT conversation_id FROM usage_ledger WHERE user_id = ?1)",
     ),
-    ("media_jobs", OF_CONVERSATIONS),
-    ("attachments", OF_USER),
+    ("media_jobs", Keeper::Core, OF_CONVERSATIONS),
+    ("attachments", Keeper::Core, OF_USER),
+];
+
+/// The columns a user's databases have in other words than the control
+/// database, by their table, with what each holds. A conversation of a
+/// project works in the project's directory, or in its worktree's.
+const COMPUTED: &[(&str, &str, &str)] = &[
+    ("conversations", "target_kind", "CASE target_kind WHEN 'project' THEN 'device' ELSE target_kind END"),
+    ("conversations", "target_path", "COALESCE(target_worktree_path, target_path)"),
+    ("conversations", "released", "archived_at IS NOT NULL"),
+    ("plugin_directories", "scope", "workspace_id"),
+    (
+        "conversation_fork_operations",
+        "metadata",
+        "CASE metadata ->> '$.target.kind' WHEN 'project' THEN
+           json_set(metadata, '$.target', json(COALESCE(
+             (SELECT json_object('kind', 'device', 'deviceId', device_id, 'path', path)
+                FROM projects WHERE projects.id = metadata ->> '$.target.projectId'),
+             json_object('kind', 'cloud'))))
+         ELSE metadata END",
+    ),
 ];
 
 fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
@@ -111,7 +150,9 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
         .collect::<rusqlite::Result<_>>()?;
     for user in &users {
         let directory = data.join("users").join(user);
+        std::fs::create_dir_all(&directory).map_err(corrupt)?;
         write_core(transaction, user, &directory, steps)?;
+        write_list(transaction, user, &directory)?;
         move_conversations(transaction, user, data, &directory)?;
         move_database(&data.join("search").join(format!("{user}.sqlite")), &directory.join("search.sqlite"))?;
     }
@@ -120,7 +161,7 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
     for left in ["conversations", "search"] {
         remove_empty_directory(&data.join(left))?;
     }
-    // The cores' databases and the moves are on disk before the control
+    // The users' databases and the moves are on disk before the control
     // database commits, which leaves them the records' only place: a power
     // loss may keep a commit and lose a rename that no directory's sync
     // wrote.
@@ -140,9 +181,10 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
     transaction.execute_batch(
         "DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;
          DROP TABLE pending_wakes; DROP TABLE conversation_pins; DROP TABLE user_instructions;
-         DROP TABLE conversation_board_rows; DROP TABLE conversation_boards; DROP TABLE device_workflows;",
+         DROP TABLE conversation_board_rows; DROP TABLE conversation_boards; DROP TABLE device_workflows;
+         DROP TABLE directory_worktrees;",
     )?;
-    for (table, _) in TABLES.iter().rev() {
+    for (table, ..) in TABLES.iter().rev() {
         transaction.execute_batch(&format!("DROP TABLE {table};"))?;
     }
     transaction.execute_batch("DROP TABLE credential_requests; DROP TABLE user_credentials;")?;
@@ -223,42 +265,124 @@ CREATE INDEX provider_share_keys_provider ON provider_share_keys (owner_id, prov
 ";
 
 /// Writes the core database of `user` in `directory` from the rows of the
-/// control database, in place of one a stopped start left.
+/// control database.
 fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
-    std::fs::create_dir_all(directory).map_err(corrupt)?;
-    let writing = directory.join("core.sqlite.writing");
+    write_database(&directory.join("core.sqlite"), CORE_SCHEMA, |written| {
+        copy_tables(transaction, written, user, Keeper::Core)?;
+        copy_credentials(transaction, written, user, steps)?;
+        copy_schedules(transaction, written, user, steps)?;
+        copy_notifications_cards(transaction, written, user)?;
+        copy_instructions(transaction, written, user)?;
+        copy_pins(transaction, written, user)?;
+        copy_workflows(transaction, written, user)?;
+        copy_wakes(transaction, written, user)?;
+        // A usage row a media job keeps for its end named its user, a
+        // conversation's last move the projects it went between, and a Fork
+        // under way its title, which the list has, and its source's pins and
+        // workflow, which their plugins copy as it is retried; one whose root
+        // had committed goes without them.
+        written.execute_batch(
+            "UPDATE media_jobs SET usage = json_remove(usage, '$.user');
+             UPDATE user_preferences SET preferences = json_remove(preferences, '$.lastWorkflow');
+             UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.title', '$.pins', '$.workflow');
+             UPDATE conversations
+             SET last_switch = json_set(json_remove(last_switch, '$.from.projectId'), '$.from.kind', 'device')
+             WHERE last_switch ->> '$.from.kind' = 'project';
+             UPDATE conversations
+             SET last_switch = json_set(json_remove(last_switch, '$.to.projectId'), '$.to.kind', 'device')
+             WHERE last_switch ->> '$.to.kind' = 'project';",
+        )
+    })
+}
+
+/// Writes the list's database of `user` in `directory` from the rows of the
+/// control database.
+fn write_list(transaction: &Transaction<'_>, user: &str, directory: &Path) -> rusqlite::Result<()> {
+    write_database(&directory.join("list.sqlite"), LIST_SCHEMA, |written| {
+        copy_tables(transaction, written, user, Keeper::List)?;
+        copy_worktrees(transaction, written, user)?;
+        copy_forks(transaction, written, user)
+    })
+}
+
+/// Writes the database `path` of `schema` with `write`, in place of one a
+/// stopped start left.
+fn write_database(
+    path: &Path,
+    schema: &str,
+    write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let writing = with_suffix(path, ".writing");
     remove_file(&writing)?;
-    let mut core = Connection::open(&writing)?;
-    let version: i32 = jush_core_store::schema::version_of(CORE_SCHEMA);
-    let written = core.transaction()?;
-    written.execute_batch(CORE_SCHEMA)?;
-    for (table, condition) in TABLES {
-        copy_rows(transaction, &written, user, table, condition)?;
-    }
-    copy_credentials(transaction, &written, user, steps)?;
-    copy_schedules(transaction, &written, user, steps)?;
-    copy_notifications_cards(transaction, &written, user)?;
-    copy_instructions(transaction, &written, user)?;
-    copy_pins(transaction, &written, user)?;
-    copy_workflows(transaction, &written, user)?;
-    copy_wakes(transaction, &written, user)?;
-    // A usage row a media job keeps for its end named its user, and a Fork
-    // under way its source's pins and workflow, which their plugins copy as
-    // it is retried; one whose root had committed goes without them.
-    written.execute_batch(
-        "UPDATE media_jobs SET usage = json_remove(usage, '$.user');
-         UPDATE user_preferences SET preferences = json_remove(preferences, '$.lastWorkflow');
-         UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.pins', '$.workflow');",
-    )?;
+    let mut database = Connection::open(&writing)?;
+    let written = database.transaction()?;
+    written.execute_batch(schema)?;
+    write(&written)?;
+    let version: i32 = jush_core_store::schema::version_of(schema);
     written.pragma_update(None, "user_version", version)?;
     written.commit()?;
-    drop(core);
-    let path = directory.join("core.sqlite");
-    // An earlier run, which a rollback undid, may have left its core's log.
+    drop(database);
+    // An earlier run, which a rollback undid, may have left its log.
     for sidecar in ["-wal", "-shm"] {
-        remove_file(&with_suffix(&path, sidecar))?;
+        remove_file(&with_suffix(path, sidecar))?;
     }
     std::fs::rename(&writing, path).map_err(corrupt)
+}
+
+/// Copies the rows of `user` in each table that `keeper` takes.
+fn copy_tables(from: &Connection, to: &Connection, user: &str, keeper: Keeper) -> rusqlite::Result<()> {
+    for (table, kept_by, condition) in TABLES {
+        if *kept_by == keeper || *kept_by == Keeper::Both {
+            copy_rows(from, to, user, table, condition)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the linked worktrees of the user's projects, as their devices last
+/// reported them, with each that a conversation works in, which finds its
+/// project by it.
+fn copy_worktrees(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(&format!(
+        "SELECT device_id, path, name, worktree_path FROM directory_worktrees WHERE {OF_DEVICES}
+         UNION ALL
+         SELECT target_device_id, target_path, target_worktree_name, target_worktree_path FROM conversations
+          WHERE user_id = ?1 AND target_worktree_path IS NOT NULL"
+    ))?;
+    let mut rows = rows.query([user])?;
+    while let Some(row) = rows.next()? {
+        to.execute(
+            "INSERT OR IGNORE INTO directory_worktrees (device_id, path, name, worktree_path) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Writes a row for each Fork under way, whose conversation the core makes as
+/// it opens: in its source's workspace, first in the sidebar, under its title.
+fn copy_forks(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(
+        "SELECT fork.id, source.workspace_id, COALESCE(fork.metadata ->> '$.title', '') AS title
+           FROM conversation_fork_operations fork JOIN conversations source ON source.id = fork.source_id
+          WHERE fork.user_id = ?1 AND fork.id NOT IN (SELECT id FROM conversations) ORDER BY fork.rowid",
+    )?;
+    let mut rows = rows.query([user])?;
+    while let Some(row) = rows.next()? {
+        let title: String = row.get("title")?;
+        let origin = if title.is_empty() { "placeholder" } else { "user" };
+        to.execute(
+            "INSERT INTO conversations (id, workspace_id, title, title_origin, pinned, sort_order)
+             VALUES (?1, ?2, ?3, ?4, 0, (SELECT COALESCE(MIN(sort_order), 1) - 1 FROM conversations))",
+            params![row.get::<_, String>("id")?, row.get::<_, String>("workspace_id")?, title, origin],
+        )?;
+    }
+    Ok(())
 }
 
 /// The plugin the server keeps its users' credentials in.
@@ -775,9 +899,9 @@ fn copy_wakes(from: &Connection, to: &Connection, user: &str) -> rusqlite::Resul
 }
 
 /// Copies `table`'s rows that `condition` picks for `user`, in the columns the
-/// core's table has. A core's one-row table numbers its row 1, and a column
-/// the server's table lacks, such as a conversation's browser profile, takes
-/// the core's default.
+/// table has at `to`. A column [`COMPUTED`] names holds what it says there, a
+/// core's one-row table numbers its row 1, and a column the server's table
+/// lacks, such as a conversation's browser profile, takes its default.
 fn copy_rows(from: &Connection, to: &Connection, user: &str, table: &str, condition: &str) -> rusqlite::Result<()> {
     let held: Vec<String> = from
         .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
@@ -791,11 +915,15 @@ fn copy_rows(from: &Connection, to: &Connection, user: &str, table: &str, condit
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?
         .into_iter()
-        .filter(|column| column == "id" || held.contains(column))
+        .filter(|column| column == "id" || held.contains(column) || computed(table, column).is_some())
         .collect();
     let read: Vec<String> = columns
         .iter()
-        .map(|column| if held.contains(column) { format!("\"{column}\"") } else { "1".to_owned() })
+        .map(|column| match computed(table, column) {
+            Some(expression) => expression.to_owned(),
+            None if held.contains(column) => format!("\"{column}\""),
+            None => "1".to_owned(),
+        })
         .collect();
     let mut rows = from.prepare(&format!("SELECT {} FROM {table} WHERE {condition}", read.join(", ")))?;
     let mut rows = rows.query([user])?;
@@ -807,6 +935,15 @@ fn copy_rows(from: &Connection, to: &Connection, user: &str, table: &str, condit
         insert.execute(params_from_iter(values))?;
     }
     Ok(())
+}
+
+/// What `column` of `table` holds in place of the server's column, if
+/// [`COMPUTED`] says.
+fn computed(table: &str, column: &str) -> Option<&'static str> {
+    COMPUTED
+        .iter()
+        .find(|(of, name, _)| *of == table && *name == column)
+        .map(|(_, _, expression)| *expression)
 }
 
 /// The columns of a server's rows that stay in the control database alone:

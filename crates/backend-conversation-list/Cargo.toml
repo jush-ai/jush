@@ -1,0 +1,26 @@
+[package]
+name = "jush-backend-conversation-list"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+jush-core-store = { path = "../core-store" }
+jush-device-paths = { path = "../device-paths" }
+jush-shared-types = { path = "../shared-types" }
+jush-web-api-protocol = { path = "../web-api-protocol" }
+garde.workspace = true
+jiff.workspace = true
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rusqlite = "0.8"
+uuid = { version = "1", features = ["v4"] }

@@ -249,8 +249,7 @@ impl From<DeviceAccessError> for DeviceError {
             DeviceAccessError::Missing
             | DeviceAccessError::Cloud(_)
             | DeviceAccessError::Refused(
-                Refusal::Archived
-                | Refusal::NotAttached
+                Refusal::NotAttached
                 | Refusal::Busy
                 | Refusal::Stopped
                 | Refusal::DeviceGone

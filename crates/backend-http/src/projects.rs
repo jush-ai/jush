@@ -10,8 +10,8 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_core_store::saved::ScopeSwitch;
-use jush_core_store::projects::{ProjectChange, ProjectCreation, new_project_id};
+use jush_backend_conversation_list::saved::ScopeSwitch;
+use jush_backend_conversation_list::projects::ProjectCreation;
 use jush_core_sync::Part;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::ProjectId;
@@ -19,18 +19,20 @@ use jush_web_api_protocol::projects::{
     ChangeProject, CreateProject, SavedScopeSwitch, ProjectAnswer, Projects,
 };
 
-use crate::api::Api;
-use crate::body::JsonBody;
-use crate::error::ApiError;
-use crate::caller::Principal;
-use jush_core::conversation::CloudProject;
-use jush_core::services::CoreServices;
+use super::AppState;
+use jush_core_api::body::JsonBody;
+use jush_core_api::error::ApiError;
+use jush_core_api::caller::Principal;
+use jush_backend_user_shard::list::cloud_project::{CloudProject, create as create_on_cloud};
+use jush_backend_user_shard::list::projects::delete as delete_project;
+use jush_backend_user_shard::list::projects_marked;
+use jush_backend_user_shard::services::Services;
 
 pub(crate) async fn list(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
 ) -> Result<Json<Projects>, ApiError> {
-    let projects = services.vault.stores().store_of(&user).await?.projects().await?;
+    let projects = services.lists.of(&user).await?.projects().await?;
     Ok(Json(Projects {
         projects: projects
             .into_iter()
@@ -42,60 +44,58 @@ pub(crate) async fn list(
 /// A directory on one of the user's devices, or a new project on the
 /// user's Cloud.
 pub(crate) async fn create(
-    State(state): State<Api>,
+    State(state): State<AppState>,
     Principal(user): Principal,
     JsonBody(request): JsonBody<CreateProject>,
 ) -> Result<(StatusCode, Json<ProjectAnswer>), ApiError> {
     let project = match request {
         CreateProject::Device { workspace_id, device_id, path } => {
-            // The directory as its device names it, so two spellings of one
-            // directory are one project (`crates/core-store/src/selection.rs`).
+            // The directory as it is stored for a conversation there, so two
+            // spellings of one directory are one project
+            // (`crates/core-device-access/src/directories.rs`).
             let resolving = device_id.clone();
             let path = state
+                .api
                 .shards
                 .of(&user)
                 .call(move |core, _| async move {
                     core.device_core().device_directory(&resolving, path.as_str()).await
                 })
                 .await?
-                .map_err(crate::attached_devices::refused)?;
-            match state
-            .services.vault.stores().store_of(&user).await?.create_project(new_project_id(), workspace_id, device_id, path)
-            .await?
-        {
-            ProjectCreation::Created(project) => project,
-            ProjectCreation::Exists(project) => {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    ErrorCode::ProjectExists,
-                    format!("The project {} has this directory", project.name),
-                )
-                .with_project(project.dto()));
+                .map_err(jush_core_api::attached_devices::refused)?;
+            let home = state.services.stores.of(&user).await?.is_home(device_id.clone(), path.clone()).await?;
+            // A device removed while it resolved the directory.
+            if home.is_none() {
+                return Err(ApiError::new(StatusCode::NOT_FOUND, ErrorCode::DeviceNotFound, "No such device"));
             }
-            ProjectCreation::Home => {
+            if home == Some(true) {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     ErrorCode::ProjectIsHome,
                     "Your home folder holds the conversations outside projects. Choose a folder in it.",
                 ));
             }
-            ProjectCreation::DeviceNotFound => {
-                return Err(ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    ErrorCode::DeviceNotFound,
-                    "No such device",
-                ));
+            match state.services.lists.of(&user).await?.create_project(workspace_id, device_id, path).await? {
+                ProjectCreation::Created(project) => project,
+                ProjectCreation::Exists(project) => {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        ErrorCode::ProjectExists,
+                        format!("The project {} has this directory", project.name),
+                    )
+                    .with_project(project.dto()));
+                }
+                ProjectCreation::WorkspaceNotFound => return Err(workspace_not_found()),
             }
-            ProjectCreation::WorkspaceNotFound => return Err(workspace_not_found()),
-        }
         }
         CreateProject::Cloud { workspace_id, name } => {
             let name = name.into_string();
             let shown = name.clone();
             match state
+                .api
                 .shards
                 .of(&user)
-                .call(move |core, _| async move { core.create_cloud_project(workspace_id, name).await })
+                .call(move |core, _| async move { create_on_cloud(&core, workspace_id, name).await })
                 .await??
             {
                 CloudProject::Made(project) => project,
@@ -121,9 +121,10 @@ pub(crate) async fn create(
     // Through the core, which also tells the device's runner the new
     // project's directory, whose worktrees it reports.
     state
+        .api
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.mark(Part::Projects) })
+        .call(move |core, _| async move { projects_marked(&core) })
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -135,18 +136,18 @@ pub(crate) async fn create(
 
 /// What the project's next conversation starts with.
 pub(crate) async fn change(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
     JsonBody(change): JsonBody<ChangeProject>,
 ) -> Result<Json<ProjectAnswer>, ApiError> {
     let id = project_id(id)?;
-    let change = ProjectChange {
-        last_model: change.last_model,
+    let list = services.lists.of(&user).await?;
+    let project = match change.last_model {
+        Some(model) => list.remember_project_model(id, model).await?,
+        None => list.project(id).await?.filter(|project| !project.deleted),
     };
-    let project = services.vault.stores().store_of(&user).await?.change_project(id, change)
-        .await?
-        .ok_or_else(not_found)?;
+    let project = project.ok_or_else(not_found)?;
     services.sync.mark(&user, Part::Projects);
     Ok(Json(ProjectAnswer {
         project: project.dto(),
@@ -157,13 +158,13 @@ pub(crate) async fn change(
 /// moving them in the same step; every page that shows one of the
 /// conversations whose list changed receives its new list.
 pub(crate) async fn switch_saved_scope(
-    State(services): State<Arc<CoreServices>>,
+    State(services): State<Arc<Services>>,
     Principal(user): Principal,
     Path(id): Path<String>,
     JsonBody(switch): JsonBody<SavedScopeSwitch>,
 ) -> Result<Json<ProjectAnswer>, ApiError> {
     let id = project_id(id)?;
-    let switched = services.vault.stores().store_of(&user).await?.switch_saved_scope(id.clone(), switch.scope, switch.to)
+    let switched = services.lists.of(&user).await?.switch_saved_scope(id.clone(), switch.scope, switch.to)
         .await?;
     let changed = match switched {
         ScopeSwitch::Switched(changed) => changed,
@@ -187,26 +188,27 @@ pub(crate) async fn switch_saved_scope(
         services.sync.mark(&user, Part::Metadata(conversation));
     }
     services.sync.mark(&user, Part::Projects);
-    let project = services.vault.stores().store_of(&user).await?.project(id).await?.ok_or_else(not_found)?;
+    let project = services.lists.of(&user).await?.project(id).await?.ok_or_else(not_found)?;
     Ok(Json(ProjectAnswer {
         project: project.dto(),
     }))
 }
 
-/// Archives the project's conversations and deletes it, as one transition
-/// the user's core makes.
+/// Archives the project's conversations and deletes it, as one change
+/// (`crates/backend-user-shard/src/list/projects.rs`).
 pub(crate) async fn delete(
-    State(state): State<Api>,
+    State(state): State<AppState>,
     Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = project_id(id)?;
     state
+        .api
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.delete_project(&id).await })
+        .call(move |core, _| async move { delete_project(&core, &id).await })
         .await?
-        .map_err(crate::attached_devices::refused)?;
+        .map_err(super::conversations::refused)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

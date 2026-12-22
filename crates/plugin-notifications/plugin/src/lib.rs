@@ -39,8 +39,9 @@ pub mod protocol;
 use std::rc::Rc;
 
 use futures_util::future::LocalBoxFuture;
+use jush_conversation_list_protocol::{ListedFacts, listed};
 use jush_plugin_interface::{
-    CommandPlugin, ConversationFacts, EndedTurn, Manifest, Method, Page, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply,
+    CommandPlugin, EndedTurn, Manifest, Method, Page, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply,
     Request, Scope, State as PageState, UserId,
 };
 use jush_shared_types::SentBy;
@@ -189,7 +190,7 @@ async fn turn_ended(port: &PluginPort, conversation: ConversationId, ended: Ende
     if ended.outcome == TurnOutcome::Stopped {
         return Ok(());
     }
-    let Some(ConversationFacts { title, .. }) = port.conversation(conversation.clone()).await? else {
+    let Some(ListedFacts { title, .. }) = listed(port, &conversation).await? else {
         return Ok(());
     };
     let turn = ended.id.as_str().to_owned();
@@ -249,9 +250,10 @@ impl Plugin for Instance {
                 // conversation keeps its card.
                 Request::ConversationCreated { .. }
                 | Request::ConversationForked { .. }
-                | Request::ConversationArchived { .. } => Ok(Reply::Done),
+                | Request::ConversationMoved { .. } => Ok(Reply::Done),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),

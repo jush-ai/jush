@@ -7,7 +7,7 @@
 //!   it released.
 //! - A won target switch starts it again, so a deadline of the old binding never
 //!   releases the new one.
-//! - An archive ends it.
+//! - A release its keeper asked for, as an archive does, ends it.
 //!
 //! # The release
 //!
@@ -15,21 +15,21 @@
 //! runner (`crates/core-device-access/src/access.rs`). Telling takes no file
 //! gate beyond the transition's own commit, wakes nothing, stores nothing and
 //! waits for no device. It also goes to the device a conversation stops using (a
-//! target switch, a detach) and to every device when the conversation is
-//! archived or deleted.
+//! target switch, a detach) and to every device when the conversation's keeper
+//! releases it (`Core::release`) or it is deleted.
 //!
 //! The runner forwards it to each resident on the device, which ends
 //! whatever it holds for the conversation (the browser closes its Chrome and
 //! its tabs).
 //!
-//! It says whether the conversation is over: an archive and a deletion say so,
-//! the idle clock, a target switch and a detach do not. The runner removes the
-//! conversation's recordings only when it is, and a runner that was offline
-//! then learns it from its hello, which names the archived conversations
-//! (`crates/runner-jobs/src/scratch.rs`).
+//! It says whether the conversation is over: its keeper's release and a
+//! deletion say so, the idle clock, a target switch and a detach do not. The
+//! runner removes the conversation's recordings only when it is, and a runner
+//! that was offline then learns it from its hello, which names the released
+//! conversations (`crates/runner-jobs/src/scratch.rs`).
 //!
 //! It can be sent without checking what runs there because no job of the
-//! conversation runs there when it is sent: an archive and the idle clock
+//! conversation runs there when it is sent: the keeper's and the idle clock
 //! send it only while the backend holds the conversation's file gate, and
 //! every job runs in a lease of that gate; a move and a detach send it once
 //! the jobs of the conversation on the device they left ended
@@ -42,10 +42,10 @@
 //! keeps what it holds until its next connection, whose hello names the
 //! conversations it is to hold (`crates/core/src/adoption.rs`)
 //! and has it release every other. A device is to hold a conversation that is not
-//! archived, deleted or detached from it, and that the idle clock did not
+//! released, deleted or detached from it, and that the idle clock did not
 //! release; a conversation used on a device again is held there again, since its
-//! next admission starts the watch afresh and takes it off the idle-released
-//! ones. The idle-released conversations are kept in memory only: after a
+//! next admission ends its release, starts the watch afresh and takes it off
+//! the idle-released ones. The idle-released conversations are kept in memory only: after a
 //! restart of the backend a runner told nothing meanwhile is named them again,
 //! which releases nothing it still holds for a conversation in use, as a
 //! release never starts a resident and the next use starts them.
@@ -54,9 +54,8 @@
 //! reason, and changes nothing. A release has no time limit; the connection's
 //! own liveness ends it when the device is gone.
 //!
-//! An archive, a move and a detach are the user's changes to their own
-//! conversation, and none waits for a device's cleanup, so the watch ends as soon
-//! as its release is sent.
+//! A release, a move and a detach are changes a user waits for, and none waits
+//! for a device's cleanup, so the watch ends as soon as its release is sent.
 //!
 //! Forking releases nothing.
 
@@ -143,8 +142,8 @@ impl Core {
         self.idle_watches().released.borrow().clone()
     }
 
-    /// Ends the conversation's idle watch, as an archive does; a release
-    /// already running finishes.
+    /// Ends the conversation's idle watch, as its keeper's release does; an
+    /// idle release already running finishes.
     pub(crate) fn stop_idle(&self, id: &ConversationId) {
         self.idle_watches().watches.borrow_mut().remove(id);
     }

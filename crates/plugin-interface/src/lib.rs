@@ -66,14 +66,14 @@ pub use web::{
     WebResponse,
 };
 pub use conversations::{
-    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Reach, ScratchFile, TurnError,
-    TurnStanding,
+    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Reach, ScratchFile, TranscriptAt,
+    TurnError, TurnStanding,
     conversation_name, first_bytes, turn_end_words,
 };
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled};
 pub use port::{
     CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
-    WorkspaceName, UserWorkspaces, DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,
+    DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,
     DeviceReport, StoredReport, StoredValue,
 };
 pub use providers::{
@@ -83,9 +83,11 @@ pub use providers::{
     MadeVideo, MediaListing, MediaModel, MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PriceRate, Unable,
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };
-pub use request::{PluginError, Reply, Request, SourceBlock, WatchSubject};
+pub use request::{PluginError, Reply, Request, RunAction, RunMessage, SourceBlock, WatchSubject};
 pub use subagents::{OfferedModel, OfferedProfile, SubagentOffer};
 /// What a project or home search names to watch (`Reply::Search`).
 pub use jush_web_api_protocol::files::SubscriptionKind;
+/// What a plugin asks the user's small model ([`PortMessage::AskModel`]).
+pub use jush_web_api_protocol::small_requests::SmallAsk;
 /// Whose core an instance serves (`PluginFactory::instance`).
 pub use jush_web_api_protocol::ids::UserId;

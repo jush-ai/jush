@@ -1,12 +1,10 @@
-//! The ends of the turns the user asked for, which mark a conversation
-//! unread.
+//! The ends of the turns the user asked for.
 //!
 //! Such an end is a turn of the root that the user asked for and that ends,
 //! with an answer or an error, judged once the conversation no longer runs.
-//! It is kept on the conversation's row, which marks the conversation unread
-//! in the sidebar, and handed to the plugins that follow the conversation
-//! (`Request::ConversationRunning`), one of which may tell the user: a dot
-//! and what a plugin tells never disagree.
+//! It is handed to the plugins that follow the conversation
+//! (`Request::ConversationRunning`): one may tell the user, another mark the
+//! conversation unread, and the two never disagree.
 //!
 //! A turn that a plugin's message or another conversation's started is none
 //! (`jush_agent_session::AgentSession::take_turn_ends_asked_by_user`). A
@@ -36,8 +34,6 @@ use std::collections::HashMap;
 
 use jush_agent_session::AgentSession;
 use jush_core_device_access::root_of;
-use jush_core_store::conversation_index::AskedEnd;
-use jush_core_sync::Part;
 use jush_plugin_interface::{EndedTurn, TurnError};
 use jush_shared_types::BlockId;
 use jush_web_api_protocol::conversations::TurnOutcome;
@@ -62,10 +58,9 @@ impl Core {
 
     /// Follows the conversation's status: as its tree starts to run, notes
     /// the turn that had ended last; as it rests after work that ended a
-    /// turn, marks the conversation unread by the latest turn the user asked
-    /// for that ended since and no client of the starter's shows, unless the user stopped
-    /// the last one, and answers that turn. Called on each change of the
-    /// tree's status.
+    /// turn, answers the latest turn the user asked for that ended since and
+    /// no client of the starter's shows, unless the user stopped the last
+    /// one. Called on each change of the tree's status.
     pub(crate) fn follow_turn_end(&self, conversation: &ConversationId) -> Option<EndedTurn> {
         if self.is_closing() {
             return None;
@@ -105,35 +100,8 @@ impl Core {
                 if last.outcome == TurnOutcome::Stopped {
                     return None;
                 }
-                let ended = ended_turn(asked?.end);
-                let failed = ended.outcome == TurnOutcome::Failed;
-                let this = self.this();
-                let conversation = conversation.clone();
-                self.tasks().spawn_local(async move {
-                    this.mark_asked_end(&conversation, failed).await;
-                });
-                Some(ended)
+                Some(ended_turn(asked?.end))
             }
-        }
-    }
-
-    /// Keeps the end of a turn the user asked for, `failed` or answered, on
-    /// the conversation's row, which marks it unread until the user reads
-    /// it: the output revision at this rest holds the turn's end.
-    async fn mark_asked_end(&self, conversation: &ConversationId, failed: bool) {
-        let end = AskedEnd {
-            revision: self.summary_facts(conversation).await.revision,
-            failed,
-        };
-        match self.store().keep_asked_end(conversation.clone(), end).await {
-            Ok(true) => self.mark(Part::Conversation(conversation.clone())),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                event = "conversation.asked_end_unsaved",
-                %conversation,
-                %error,
-                "the end of a turn the user asked for was not kept, so it shows as read"
-            ),
         }
     }
 }

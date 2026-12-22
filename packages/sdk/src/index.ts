@@ -30,8 +30,7 @@
 // The routes and lanes are how the SDK reaches its core, and a program calls
 // none of them itself. Every capability of a core a program can use is a
 // method here, on the object it acts on, its input and answer typed and
-// exported below; a route that serves only the web app's own screens, such
-// as the sidebar's order or a composer's draft, has no method.
+// exported below.
 
 export {
   Jush,
@@ -67,7 +66,6 @@ export type { ConversationHistory, TranscriptPageOptions } from './history'
 export type { Input, MessageOptions } from './input'
 export type { Models, Usage, UsageReportOptions } from './models'
 export type { CommandHistoryOptions, CoreCommands, CoreHistory, HistorySearchOptions } from './commands'
-export type { Projects, Workspaces } from './organize'
 export type { PortForwards } from './port-forwards'
 export type { CorePlugins, Subagents } from './settings'
 export type { SideQuestionAsk, SideQuestions } from './side-questions'
@@ -90,6 +88,7 @@ export {
   type Plugin,
   type PluginDefinition,
   type PluginPort,
+  type RunRefusal,
   type SearchReply,
 } from './plugin'
 export { JushError } from './routes'

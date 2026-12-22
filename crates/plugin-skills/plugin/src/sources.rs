@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jush_plugin_interface::{
     DirectoryFile, DeviceDirectory, PluginError, PluginId, PluginPort, PortFailure, PortRefusal,
-    StoredValue, UserWorkspaces,
+    StoredValue,
 };
+use jush_conversation_list_protocol::UserWorkspaces;
 use jush_web_api_protocol::ids::{DeviceId, WorkspaceId};
 use jush_shared_types::{BlobRef, Timestamp};
 use schemars::JsonSchema;
@@ -335,7 +336,7 @@ pub(crate) fn directories(sources: &Sources) -> Vec<DeviceDirectory> {
             directories.push(DeviceDirectory {
                 name: directory_name(&skill.name),
                 files: skill.files.clone(),
-                workspace: source.workspace.clone(),
+                scope: source.workspace.as_ref().map(|workspace| workspace.as_str().to_owned()),
             });
         }
     }
@@ -371,7 +372,7 @@ pub(crate) fn location(plugin: &PluginId, skill: &UserSkill) -> String {
     let directory = DeviceDirectory {
         name: directory_name(&skill.name),
         files: skill.files.clone(),
-        workspace: None,
+        scope: None,
     };
     format!("{}/SKILL.md", directory.path(plugin))
 }

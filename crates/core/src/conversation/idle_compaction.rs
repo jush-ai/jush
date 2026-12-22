@@ -21,13 +21,14 @@
 //!   user who has one, which arms their timers again without opening any
 //!   conversation.
 //! - A time that came after its cache expired, as for a backend that was down
-//!   meanwhile, compacts nothing.
+//!   meanwhile, compacts nothing, nor does that of a conversation released
+//!   since, which does nothing until its next work.
 //! - The preferences are read as the time comes, so the switch and the
 //!   minimums apply to the times stored before they changed.
 //!
-//! Nobody asked for the pass, so it changes nothing the sidebar shows: the
-//! tree does not count it as running, and it ends no turn the user asked
-//! for, which alone marks a conversation unread.
+//! Nobody asked for the pass, so it changes nothing a list of conversations
+//! shows: the tree does not count it as running, and it ends no turn the user
+//! asked for.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -155,6 +156,14 @@ impl Core {
         // pass would pay for the whole history it was to spare.
         if self.services().clock.now() >= reported.expires_at() {
             return "expired";
+        }
+        match store.conversation(conversation.clone()).await {
+            Ok(Some(record)) if record.released => return "released",
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(event = "idle_compaction.conversation_read_failed", %conversation, %error, "a conversation was not read for its idle compaction");
+                return "failed";
+            }
         }
         let preferences = match store.preferences().await {
             Ok(preferences) => preferences,

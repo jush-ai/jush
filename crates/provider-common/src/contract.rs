@@ -640,33 +640,30 @@ impl InferenceRequest {
 }
 
 /// What a request is for (`crates/core-store/src/usage.rs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum RequestPurpose {
     /// A request of a session's turn: its first, a continuation or a retry.
     Turn,
     /// A compaction pass's summary request.
     Compaction,
-    /// A conversation's title request.
-    Title,
-    /// The request for the replies the user is likely to send after an
-    /// answer (`crates/agent-server/src/suggested_replies.rs`).
-    SuggestedReplies,
+    /// A small request beside a conversation, by the name whoever asks gives
+    /// what it is for, such as `title`.
+    Small(String),
 }
 
 impl RequestPurpose {
     /// The purpose as the ledger stores it.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Turn => "turn",
             Self::Compaction => "compaction",
-            Self::Title => "title",
-            Self::SuggestedReplies => "suggested_replies",
+            Self::Small(name) => name,
         }
     }
 
     /// Whether a request of this purpose is one of its session's turn's:
     /// a small request beside the conversation belongs to none.
-    pub fn belongs_to_turn(self) -> bool {
+    pub fn belongs_to_turn(&self) -> bool {
         matches!(self, Self::Turn | Self::Compaction)
     }
 }

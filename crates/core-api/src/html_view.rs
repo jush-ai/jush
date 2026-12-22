@@ -181,6 +181,7 @@ async fn answer(
         state.html.end(grant.caller.key());
         return Err(not_found());
     }
+    grant.caller.reads_files(&grant.conversation).await?;
     // A folder is its `index.html`, once: a folder named so is no file.
     for _ in 0..2 {
         let conversation = grant.conversation.clone();

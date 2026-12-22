@@ -147,8 +147,8 @@ export interface PluginDefinition {
   onConversationCreated?(request: Extract<PluginRequest, { type: 'conversation_created' }>, port: PluginPort): Promise<void>
   onConversationDeleted?(request: Extract<PluginRequest, { type: 'conversation_deleted' }>, port: PluginPort): Promise<void>
   onConversationForked?(request: Extract<PluginRequest, { type: 'conversation_forked' }>, port: PluginPort): Promise<void>
-  /** The user archived or restored a conversation. */
-  onConversationArchived?(request: Extract<PluginRequest, { type: 'conversation_archived' }>, port: PluginPort): Promise<void>
+  /** A conversation works in another directory from now on, `directory` on `device`, such as after `jush device move`. */
+  onConversationMoved?(request: Extract<PluginRequest, { type: 'conversation_moved' }>, port: PluginPort): Promise<void>
   /**
    * A conversation started or stopped running, with the main agent's latest
    * ended turn; `askedTurn` is the turn the user asked for that ended before
@@ -172,6 +172,20 @@ export interface PluginDefinition {
     request: Extract<PluginRequest, { type: 'before_command' }>,
     port: PluginPort,
   ): Promise<CommandRefusal | void> | CommandRefusal | void
+  /**
+   * Called before work starts in a conversation, wherever it comes from, a
+   * page, the program or a plugin: a message, a stopped turn that goes on, a
+   * failed one tried again, a compaction or a side question. `{ refuse:
+   * reason }` refuses it, and whoever starts it reads the reason; returning
+   * nothing lets it start. An error it throws refuses with the error's
+   * message, and so does no answer within 10 seconds. What the conversation
+   * does of its own while it works, such as going on after a command ended,
+   * is not asked about.
+   */
+  beforeRun?(
+    request: Extract<PluginRequest, { type: 'before_run' }>,
+    port: PluginPort,
+  ): Promise<RunRefusal | void> | RunRefusal | void
   /**
    * Whether an agent of `conversation` may read the history of `other`,
    * another conversation of the core. While a plugin has it, `jush history`
@@ -203,6 +217,11 @@ export interface CommandRefusal {
   refuse: string
 }
 
+/** Why work does not start in a conversation, as whoever starts it reads it. */
+export interface RunRefusal {
+  refuse: string
+}
+
 /** A plugin: its manifest, and the definition that answers its requests. */
 export interface Plugin {
   readonly manifest: Manifest
@@ -228,7 +247,7 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     conversations: definition.onConversationCreated !== undefined
       || definition.onConversationDeleted !== undefined
       || definition.onConversationForked !== undefined
-      || definition.onConversationArchived !== undefined,
+      || definition.onConversationMoved !== undefined,
     running: definition.onConversationRunning !== undefined,
     streams: [],
     fixed: definition.fixed === true,
@@ -236,6 +255,7 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     // Only when it is defined: a process of a release before it refuses a
     // plugin that asks for it, and serves the others.
     ...(definition.beforeCommand === undefined ? {} : { beforeCommand: true }),
+    ...(definition.beforeRun === undefined ? {} : { beforeRun: true }),
     ...(definition.subagents === undefined ? {} : { subagents: true }),
     ...(definition.readableHistory === undefined ? {} : { readableHistory: true }),
   }
@@ -539,8 +559,8 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
     case 'conversation_forked':
       await definition.onConversationForked?.(call, port)
       return { type: 'done' }
-    case 'conversation_archived':
-      await definition.onConversationArchived?.(call, port)
+    case 'conversation_moved':
+      await definition.onConversationMoved?.(call, port)
       return { type: 'done' }
     case 'conversation_running':
       await definition.onConversationRunning?.(call, port)
@@ -554,6 +574,13 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
       }
       const decision = await definition.beforeCommand(call, port)
       return { type: 'command_decision', ...(decision ? { refusal: decision.refuse } : {}) }
+    }
+    case 'before_run': {
+      if (definition.beforeRun === undefined) {
+        throw undeclared('check before a run')
+      }
+      const decision = await definition.beforeRun(call, port)
+      return { type: 'run_decision', ...(decision ? { refusal: decision.refuse } : {}) }
     }
     case 'readable_history':
       if (definition.readableHistory === undefined) {

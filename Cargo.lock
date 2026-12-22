@@ -5095,6 +5095,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-backend-conversation-list"
+version = "0.1.65"
+dependencies = [
+ "garde",
+ "jiff",
+ "jush-core-store",
+ "jush-device-paths",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rusqlite",
+ "uuid",
+]
+
+[[package]]
 name = "jush-backend-database"
 version = "0.1.65"
 dependencies = [
@@ -5108,6 +5126,7 @@ dependencies = [
  "hmac 0.12.1",
  "jiff",
  "jush-agent-store",
+ "jush-backend-conversation-list",
  "jush-backend-database",
  "jush-conversation-lane-protocol",
  "jush-core-store",
@@ -5155,6 +5174,7 @@ dependencies = [
  "hyper-util",
  "jush-backend-accounts",
  "jush-backend-cloud",
+ "jush-backend-conversation-list",
  "jush-backend-database",
  "jush-backend-runners",
  "jush-backend-user-shard",
@@ -5241,9 +5261,11 @@ dependencies = [
  "jush-agent-transcript",
  "jush-backend-accounts",
  "jush-backend-cloud",
+ "jush-backend-conversation-list",
  "jush-backend-database",
  "jush-backend-runners",
  "jush-conversation-lane-protocol",
+ "jush-conversation-list-protocol",
  "jush-core",
  "jush-core-api",
  "jush-core-blobs",
@@ -5252,6 +5274,7 @@ dependencies = [
  "jush-core-providers",
  "jush-core-store",
  "jush-core-sync",
+ "jush-device-interface",
  "jush-machine-manager-protocol",
  "jush-plugin-conversations",
  "jush-plugin-credentials",
@@ -5265,6 +5288,7 @@ dependencies = [
  "jush-runner-client",
  "jush-runner-protocol",
  "jush-shared-artifacts",
+ "jush-shared-gates",
  "jush-shared-types",
  "jush-web-api-protocol",
  "object_store",
@@ -5486,6 +5510,16 @@ dependencies = [
  "serde_plain",
  "serde_with",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "jush-conversation-list-protocol"
+version = "0.1.65"
+dependencies = [
+ "jush-plugin-interface",
+ "jush-web-api-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6067,6 +6101,7 @@ version = "0.1.65"
 dependencies = [
  "futures-util",
  "jush-conversation-lane-protocol",
+ "jush-conversation-list-protocol",
  "jush-device-interface",
  "jush-plugin-interface",
  "jush-shared-types",
@@ -6234,6 +6269,7 @@ name = "jush-plugin-notifications"
 version = "0.1.65"
 dependencies = [
  "futures-util",
+ "jush-conversation-list-protocol",
  "jush-device-interface",
  "jush-plugin-interface",
  "jush-shared-types",
@@ -6282,6 +6318,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "jiff",
+ "jush-conversation-list-protocol",
  "jush-device-interface",
  "jush-plugin-interface",
  "jush-shared-types",
@@ -6307,6 +6344,7 @@ version = "0.1.65"
 dependencies = [
  "futures-util",
  "gix",
+ "jush-conversation-list-protocol",
  "jush-device-interface",
  "jush-device-paths",
  "jush-plugin-interface",
@@ -6381,6 +6419,7 @@ dependencies = [
  "garde",
  "hex",
  "jiff",
+ "jush-conversation-list-protocol",
  "jush-device-interface",
  "jush-device-paths",
  "jush-plugin-interface",

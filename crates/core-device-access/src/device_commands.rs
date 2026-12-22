@@ -59,7 +59,7 @@ use std::rc::{Rc, Weak};
 
 use jush_runner_protocol::pairs::PairRoute;
 use jush_core_store::conversation_index::{
-    AttachedDeviceRecord, ExecutionTarget, RecordChange,
+    AttachedDeviceRecord, RecordChange,
 };
 use jush_runner_client::{JobEnd, JobStart, Pipe, RemoteJob, Withdrawal};
 use jush_command_declarations::MAX_STDIN_BODY;
@@ -108,7 +108,7 @@ const LIST_SUMMARY: &str = "List the user's devices and the Cloud, each with wha
 
 const SHOW_SUMMARY: &str = "Show one device of `jush device list`, by name or id, in full: its system, processor, GPUs, memory, disk, uptime and runner release, with how busy it is now.";
 
-const CURRENT_SUMMARY: &str = "Show the primary device, where a `shell` call without `device` runs: its name, id, status, project and directory.";
+const CURRENT_SUMMARY: &str = "Show the primary device, where a `shell` call without `device` runs: its name, id, status and directory.";
 
 const SHELL_SUMMARY: &str = "Stream bytes between this device and another one's bash, as ssh does; to run a script on a device, a `shell` call with `device` runs it without this device in between. `jush device shell --device <name|id> <script>`, or without the script argument, the script on stdin, so one with quotes of its own needs no escaping (`jush device shell --device ci <<'EOF'` … `EOF`). Any device `jush device list` shows: one this conversation does not reach is attached first. The script starts in that device's directory, which `jush device list` shows and no `cd` changes. With a script argument, this command's stdin and stdout are the script's, byte-faithfully and streaming, so archives pipe cleanly both ways (`jush device shell --device ci \"tar c -C /work .\" | tar x`, `tar c . | jush device shell --device ci \"tar x -C /work\"`); a script read from stdin has no stdin of its own. stderr and the exit code pass through.";
 
@@ -903,11 +903,11 @@ async fn revoke(
             named.name
         )));
     }
-    let removal = core
+    let projects = core
         .revoke_device(named.device.clone())
         .await
         .map_err(RpcError::Failed)?;
-    let count = removal.projects.len();
+    let count = projects.len();
     if count > 0 {
         let noun = if count == 1 { "project" } else { "projects" };
         port.stdout(format!(
@@ -1088,7 +1088,6 @@ async fn current(
             name: "Cloud".to_owned(),
             id: None,
             status: "not allocated",
-            project: None,
             directory,
         },
         Some(device) => {
@@ -1097,21 +1096,10 @@ async fn current(
                 .await
                 .map_err(|error| RpcError::Failed(error.to_string()))?
                 .map_or_else(|| device.to_string(), |device| device.name);
-            let project = match &target {
-                ExecutionTarget::Project { project_id, .. } => Some(
-                    store
-                        .project(project_id.clone())
-                        .await
-                        .map_err(|error| RpcError::Failed(error.to_string()))?
-                        .map_or_else(|| project_id.to_string(), |project| project.name),
-                ),
-                ExecutionTarget::Cloud { .. } | ExecutionTarget::Device { .. } => None,
-            };
             CurrentDevice {
                 name,
                 id: Some(device.to_string()),
                 status: if core.devices().online(device) { "online" } else { "offline" },
-                project,
                 directory,
             }
         }
@@ -1124,7 +1112,6 @@ async fn current(
         .field("Name", shown.name.as_str())
         .field("ID", shown.id.as_deref())
         .field("Status", shown.status)
-        .field("Project", shown.project.as_deref())
         .field("Directory", shown.directory.as_deref());
     port.stdout(fields.render()).await?;
     Ok(0)
@@ -1138,8 +1125,6 @@ struct CurrentDevice {
     id: Option<String>,
     /// `online`, `offline` or `not allocated`.
     status: &'static str,
-    /// The project the conversation is in; null for none.
-    project: Option<String>,
     /// Where its commands start; null for the home directory.
     directory: Option<String>,
 }

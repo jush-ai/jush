@@ -41,7 +41,7 @@ use jush_core_api::error::ApiError;
 use super::gate::AuthUser;
 use jush_core_api::history::block_answer;
 use jush_core_api::query::QueryParams;
-use jush_backend_user_shard::shares::ConversationSharing;
+use jush_backend_user_shard::shares::{ConversationSharing, shares_of};
 
 /// `POST /conversations/:id/shares { kind, blockId? }`: the conversation's
 /// share of that target, the one it has or a new one.
@@ -53,12 +53,7 @@ pub(super) async fn list(
     Path(id): Path<String>,
 ) -> Result<Json<ConversationShares>, ApiError> {
     let record = owned(&state.services, &user.id, &id).await?;
-    let shares = state
-        .api.shards
-        .of(&user.id)
-        .call(move |core, _| async move { core.starter().conversation_shares(&record.id).await })
-        .await??;
-    Ok(Json(shares))
+    Ok(Json(shares_of(&state.services, &user.id, &record.id).await?))
 }
 
 pub(super) async fn create(

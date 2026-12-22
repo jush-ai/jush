@@ -34,9 +34,6 @@ impl Core {
             .store().conversation(id.clone())
             .await?
             .ok_or(ChangeRefusal::NotFound)?;
-        if record.archived() {
-            return Err(ChangeRefusal::Archived);
-        }
         let selection = self
             .settings_selection(record.model.as_ref(), change)
             .await?;

@@ -285,7 +285,7 @@ impl Follows {
         match value {
             Followed::Agents => self.follow_agents(),
             Followed::Transcript { node } => self.follow_node(node.clone()),
-            Followed::Metadata | Followed::Saved | Followed::Shares => {}
+            Followed::Metadata | Followed::Saved | Followed::Shares | Followed::SuggestedReplies => {}
         }
     }
 
@@ -294,7 +294,7 @@ impl Follows {
         match value {
             Followed::Agents => self.unfollow_agents(),
             Followed::Transcript { node } => self.unfollow_node(node),
-            Followed::Metadata | Followed::Saved | Followed::Shares => {}
+            Followed::Metadata | Followed::Saved | Followed::Shares | Followed::SuggestedReplies => {}
         }
     }
 }

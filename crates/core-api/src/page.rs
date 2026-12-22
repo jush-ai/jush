@@ -34,18 +34,19 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use jush_conversation_lane_protocol::{ClientFrame, ClientFrameKind, SavedDelivery};
 use jush_core::Core;
-use jush_core::conversation::LaneGate;
+use jush_core::conversation::LaneSide;
 use jush_core::services::CoreServices;
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::connection::{CONNECT_ROUTE, LaneTarget};
 use jush_web_api_protocol::conversations::{ConversationMetadata, ConversationPatch, ConversationSummary, ConversationTarget};
 use jush_web_api_protocol::error::ErrorCode;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, ProviderId, UserId, WorkspaceId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
 use jush_web_api_protocol::page::{PageAnswer, PageOperation};
 use jush_web_api_protocol::providers::{ModelCatalog, ProviderReading, ProviderState};
-use jush_web_api_protocol::starting::StartingChoicesByPlace;
-use jush_web_api_protocol::state::{CoreState, SyncEvent};
+use jush_web_api_protocol::state::{CoreState, SharedState, SyncEvent};
 use jush_web_api_protocol::work::{Work, WorkChange};
+
+use futures_util::future::LocalBoxFuture;
 
 use crate::caller::CallerOf;
 use crate::error::ApiError;
@@ -169,28 +170,17 @@ const ROUTES: &[(Option<Method>, &str, Needs)] = &[
     (Some(Method::POST), "/conversations/{id}/side-questions/{side}/messages", Operation(Ask)),
     (Some(Method::POST), "/conversations/{id}/side-questions/{side}/retry", Operation(Ask)),
     (Some(Method::POST), "/conversations/{id}/side-questions/{side}/stop", Operation(Ask)),
-    // The views read the conversation's lists and draft as they open it.
     (Some(Method::GET), "/conversations/{id}/agents/{node}/transcript", Reading),
     (Some(Method::POST), "/conversations/{id}/agents/{node}/messages", Operation(MessageAgents)),
     (Some(Method::GET), "/conversations/{id}/agents/{node}/blocks/{block}", Reading),
     (Some(Method::GET), "/conversations/{id}/turns/{turn}", Reading),
     (Some(Method::GET), "/conversations/{id}/commands/{command}", Reading),
     (Some(Method::GET), "/conversations/{id}/commands/{command}/output", Reading),
-    (Some(Method::POST), "/conversations/{id}/read", Reading),
     (Some(Method::GET), "/conversations/{id}/attachments/{attachment}/file", Reading),
     (Some(Method::GET), "/conversations/{id}/cost/recent", Reading),
     (Some(Method::GET), "/conversations/{id}/search", Reading),
     // The windows each change needs (`work`).
     (Some(Method::POST), "/conversations/{id}/work/changes", Reading),
-    (Some(Method::POST), "/conversations/{id}/suggested-replies/used", Operation(Send)),
-    (Some(Method::GET), "/conversations/{id}/draft", Reading),
-    (Some(Method::PUT), "/conversations/{id}/draft", Operation(Send)),
-    (Some(Method::GET), "/conversations/{id}/saved", Reading),
-    (Some(Method::POST), "/conversations/{id}/saved", Operation(Send)),
-    (Some(Method::POST), "/conversations/{id}/saved/from-draft", Operation(Send)),
-    (Some(Method::GET), "/conversations/{id}/saved/{message}", Reading),
-    (Some(Method::PUT), "/conversations/{id}/saved/{message}", Operation(Send)),
-    (Some(Method::DELETE), "/conversations/{id}/saved/{message}", Operation(Send)),
     (Some(Method::POST), "/conversations/{id}/plugins/{plugin}/calls/{method}", Plugin),
     (Some(Method::GET), "/conversations/{id}/plugins/{plugin}/state", PluginState),
     (Some(Method::GET), "/conversations/{id}/fs", Operation(Files)),
@@ -369,9 +359,11 @@ pub fn frame_operations(frame: &ClientFrame) -> &'static [PageOperation] {
     }
 }
 
-impl LaneGate for PageScope {
-    fn admits(&self, frame: &ClientFrame) -> bool {
-        frame_operations(frame).iter().all(|operation| self.allows(*operation))
+impl LaneSide for PageScope {
+    fn refuses<'a>(&'a self, frame: &'a ClientFrame) -> LocalBoxFuture<'a, Option<(ErrorCode, String)>> {
+        let refused = !frame_operations(frame).iter().all(|operation| self.allows(*operation));
+        let refusal = refused.then(|| (ErrorCode::Forbidden, "This page may not do that in the conversation".to_owned()));
+        Box::pin(std::future::ready(refusal))
     }
 
     fn shown(&self, metadata: &mut ConversationMetadata) {
@@ -409,13 +401,9 @@ impl PageScope {
 }
 
 /// Refuses a change of the conversation's settings the page may not make:
-/// one of the program's or the sidebar's, or one of an operation it was not
-/// given.
+/// one of the program's, or one of an operation it was not given.
 pub(crate) fn patch(scope: &PageScope, patch: &ConversationPatch) -> Result<(), ApiError> {
     let ConversationPatch {
-        title,
-        archived,
-        pinned,
         model,
         thinking_effort,
         service_tier_id,
@@ -426,20 +414,15 @@ pub(crate) fn patch(scope: &PageScope, patch: &ConversationPatch) -> Result<(), 
         context_limit,
         target,
     } = patch;
-    if archived.is_some()
-        || pinned.is_some()
-        || browser_profile.is_some()
+    if browser_profile.is_some()
         || system_prompt.is_some()
         || commands.is_some()
         || plugin_versions.is_some()
         || context_limit.is_some()
     {
         return Err(ApiError::forbidden(
-            "A program's page does not change the program's settings of its conversation, nor the sidebar's",
+            "A program's page does not change the program's settings of its conversation",
         ));
-    }
-    if title.is_some() {
-        scope.needs(Some(PageOperation::Rename))?;
     }
     if model.is_some() || thinking_effort.is_some() || service_tier_id.is_some() {
         scope.needs(Some(PageOperation::ChooseModel))?;
@@ -477,12 +460,10 @@ pub(crate) fn work(scope: &PageScope, work: &Work, changes: &[WorkChange], servi
     Ok(())
 }
 
-/// What a page's views show of the core beside its conversation: its
-/// workspace and project, the devices it runs on and its model.
+/// What a page's views show of the core beside its conversation: the devices
+/// it runs on and its model.
 #[derive(Default)]
 struct Beside {
-    workspace: Option<WorkspaceId>,
-    project: Option<ProjectId>,
     devices: BTreeSet<DeviceId>,
     provider: Option<ProviderId>,
     model: Option<String>,
@@ -496,23 +477,12 @@ impl Beside {
         let summary = core.conversation_summary(record.clone()).await?;
         let metadata = core.conversation_metadata(record).await?;
         let mut beside = Self {
-            workspace: Some(summary.workspace_id.clone()),
             devices: metadata.devices.devices.iter().map(|attached| attached.device_id.clone()).collect(),
             provider: metadata.model.as_ref().map(|model| model.provider_id.clone()),
             model: metadata.model.as_ref().map(|model| model.model_id.clone()),
-            ..Self::default()
         };
-        match &summary.target {
-            ConversationTarget::Device { device_id, .. } => {
-                beside.devices.insert(device_id.clone());
-            }
-            ConversationTarget::Project { project_id } => {
-                if let Some(project) = core.store().projects().await?.into_iter().find(|project| project.id == *project_id) {
-                    beside.devices.insert(project.device);
-                }
-                beside.project = Some(project_id.clone());
-            }
-            ConversationTarget::Cloud { .. } => {}
+        if let ConversationTarget::Device { device_id, .. } = &summary.target {
+            beside.devices.insert(device_id.clone());
         }
         Ok(beside)
     }
@@ -527,22 +497,22 @@ pub async fn state(scope: &PageScope, core: &Core, state: CoreState) -> Result<C
     for conversation in &mut conversations {
         scope.hide_tabs(conversation, core.services());
     }
+    let shared = state.shared;
     Ok(CoreState {
         conversations,
-        workspaces: state.workspaces.into_iter().filter(|workspace| beside.workspace.as_ref() == Some(&workspace.id)).collect(),
-        projects: state.projects.into_iter().filter(|project| beside.project.as_ref() == Some(&project.id)).collect(),
-        devices: if scope.allows(PageOperation::ChooseDevice) {
-            state.devices
-        } else {
-            state.devices.into_iter().filter(|device| beside.devices.contains(&device.id)).collect()
+        shared: SharedState {
+            devices: if scope.allows(PageOperation::ChooseDevice) {
+                shared.devices
+            } else {
+                shared.devices.into_iter().filter(|device| beside.devices.contains(&device.id)).collect()
+            },
+            providers: providers(scope, &beside, shared.providers),
+            models: models(scope, &beside, shared.models),
+            plugin_states: plugin_states(scope, shared.plugin_states),
+            logins: Vec::new(),
+            stun_urls: Vec::new(),
+            ..shared
         },
-        providers: providers(scope, &beside, state.providers),
-        models: models(scope, &beside, state.models),
-        plugin_states: plugin_states(scope, state.plugin_states),
-        starting_choices: starting_choices(&beside, state.starting_choices),
-        logins: Vec::new(),
-        stun_urls: Vec::new(),
-        ..state
     })
 }
 
@@ -551,12 +521,7 @@ pub async fn state(scope: &PageScope, core: &Core, state: CoreState) -> Result<C
 pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<Option<SyncEvent>, StateError> {
     let needs_beside = matches!(
         event,
-        SyncEvent::Workspaces { .. }
-            | SyncEvent::Projects { .. }
-            | SyncEvent::Devices { .. }
-            | SyncEvent::Providers { .. }
-            | SyncEvent::Models { .. }
-            | SyncEvent::StartingChoices { .. }
+        SyncEvent::Devices { .. } | SyncEvent::Providers { .. } | SyncEvent::Models { .. }
     );
     let beside = if needs_beside { Beside::of(scope, core).await? } else { Beside::default() };
     Ok(match event {
@@ -566,12 +531,6 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
             SyncEvent::Conversation { conversation }
         }),
         SyncEvent::ConversationDeleted { id } => (id == scope.conversation).then_some(SyncEvent::ConversationDeleted { id }),
-        SyncEvent::Workspaces { workspaces } => Some(SyncEvent::Workspaces {
-            workspaces: workspaces.into_iter().filter(|workspace| beside.workspace.as_ref() == Some(&workspace.id)).collect(),
-        }),
-        SyncEvent::Projects { projects } => Some(SyncEvent::Projects {
-            projects: projects.into_iter().filter(|project| beside.project.as_ref() == Some(&project.id)).collect(),
-        }),
         SyncEvent::Devices { devices } => Some(SyncEvent::Devices {
             devices: if scope.allows(PageOperation::ChooseDevice) {
                 devices
@@ -588,10 +547,11 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
         SyncEvent::Models { models: catalog } => Some(SyncEvent::Models {
             models: models(scope, &beside, catalog),
         }),
-        SyncEvent::StartingChoices { starting_choices: choices } => Some(SyncEvent::StartingChoices {
-            starting_choices: starting_choices(&beside, choices),
-        }),
-        SyncEvent::ConversationOrder { .. }
+        SyncEvent::ListedConversation { .. }
+        | SyncEvent::ConversationOrder { .. }
+        | SyncEvent::Workspaces { .. }
+        | SyncEvent::Projects { .. }
+        | SyncEvent::StartingChoices { .. }
         | SyncEvent::User { .. }
         | SyncEvent::Cloud { .. }
         | SyncEvent::Logins { .. }
@@ -604,19 +564,6 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
         | SyncEvent::ServerUpgrade { .. }
         | SyncEvent::Update { .. } => None,
     })
-}
-
-/// What a new conversation starts with, of the places the page's views
-/// show: outside projects, and in its conversation's project.
-fn starting_choices(beside: &Beside, choices: StartingChoicesByPlace) -> StartingChoicesByPlace {
-    StartingChoicesByPlace {
-        projects: choices
-            .projects
-            .into_iter()
-            .filter(|(project, _)| beside.project.as_ref() == Some(project))
-            .collect(),
-        ..choices
-    }
 }
 
 /// The entries the page's model menu shows: every one with `chooseModel`,

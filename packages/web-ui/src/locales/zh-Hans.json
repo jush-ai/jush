@@ -340,6 +340,7 @@
     "save": "保存"
   },
   "conversation": {
+    "one": "对话",
     "untitled": "新对话"
   },
   "markdown": {

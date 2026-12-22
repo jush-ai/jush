@@ -436,10 +436,11 @@ agent-tools -> conversation-lane-protocol, agent-session, agent-store, agent-tra
 agent-server -> conversation-lane-protocol, agent-session, agent-store, agent-tools, agent-transcript, shared-types, shared-gates, provider-common, device-interface, device-paths
 plugin-interface -> command-declarations, shared-types, device-interface, device-paths, web-api-protocol
 plugin-host -> plugin-interface, command-declarations, shared-types, device-interface, device-paths, web-api-protocol, provider-common
+conversation-list-protocol -> plugin-interface, web-api-protocol
 plugin-file -> plugin-interface, command-declarations, command-package-file-protocol, device-interface
 plugin-browser -> plugin-interface, command-declarations, command-package-browser-protocol, device-interface, web-api-protocol
 plugin-mobile -> plugin-interface, command-declarations, command-package-mobile-protocol, device-interface, live-view-protocol, web-api-protocol
-plugin-skills -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol
+plugin-skills -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol, conversation-list-protocol
 plugin-web -> plugin-interface, command-declarations, command-package-fetch-protocol, device-interface
 plugin-media -> plugin-interface, device-interface, shared-types
 plugin-image -> plugin-media, plugin-interface, device-interface, shared-types
@@ -448,14 +449,14 @@ plugin-audio -> plugin-media, plugin-interface, device-interface, shared-types
 plugin-changes -> plugin-interface
 plugin-file-browser -> plugin-interface
 plugin-widget -> plugin-interface, command-declarations, command-package-browser-protocol, command-protocol, device-interface, shared-types
-plugin-conversations -> plugin-interface, conversation-lane-protocol, device-interface, shared-types, web-api-protocol
+plugin-conversations -> plugin-interface, conversation-lane-protocol, device-interface, shared-types, web-api-protocol, conversation-list-protocol
 plugin-credentials -> plugin-interface, device-interface, shared-types, web-api-protocol
 plugin-instructions -> plugin-interface, device-interface, device-paths, shared-types
-plugin-notifications -> plugin-interface, device-interface, shared-types, web-api-protocol
+plugin-notifications -> plugin-interface, device-interface, shared-types, web-api-protocol, conversation-list-protocol
 plugin-persistent-mode -> plugin-interface, shared-types
 plugin-pins -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol
-plugin-schedules -> plugin-interface, device-interface, shared-types, web-api-protocol
-plugin-workflows -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol
+plugin-schedules -> plugin-interface, device-interface, shared-types, web-api-protocol, conversation-list-protocol
+plugin-workflows -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol, conversation-list-protocol
 runner-client -> command-protocol, command-declarations, shared-types, shared-gates, runner-protocol, device-interface, device-paths
 core-store -> agent-store, conversation-lane-protocol, device-interface, device-paths, plugin-host, plugin-interface, runner-client, runner-protocol, shared-artifacts, shared-gates, shared-types, web-api-protocol
 runner-process -> shared-artifacts, command-protocol, command-sdk, runner-protocol, shared-lanes
@@ -469,6 +470,7 @@ command-package-browser-chrome -> command-package-browser-protocol, command-prot
 core-sync -> web-api-protocol, plugin-host, core-store
 core-devices -> command-protocol, core-store, core-sync, device-interface, runner-client, runner-protocol, shared-gates, web-api-protocol
 backend-database -> shared-artifacts, agent-store, conversation-lane-protocol, shared-types, shared-gates, runner-client, machine-manager-protocol, runner-protocol, device-interface, device-paths, web-api-protocol, plugin-interface, plugin-host, core-store
+backend-conversation-list -> core-store, device-paths, shared-types, web-api-protocol
 core-blobs -> agent-store, shared-types, web-api-protocol
 backend-accounts -> backend-database, command-protocol, shared-types, web-api-protocol, core-store
 core-providers -> core-sync, shared-types, provider-common, provider-registry, web-api-protocol, core-store, machine-manager-protocol
@@ -478,8 +480,8 @@ backend-cloud -> core-idle-watch, core-providers, backend-database, core-sync, s
 core-device-access -> agent-store, agent-tools, core-blobs, command-protocol, command-declarations, shared-types, shared-gates, runner-client, runner-protocol, device-interface, web-api-protocol, plugin-interface, device-paths, core-devices, core-store
 core -> agent-server, agent-session, agent-store, agent-tools, agent-transcript, command-declarations, command-package-subscription-cli-protocol, command-protocol, conversation-lane-protocol, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, device-paths, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-gates, shared-types, web-api-protocol, plugin-audio, plugin-browser, plugin-changes, plugin-file, plugin-file-browser, plugin-image, plugin-mobile, plugin-skills, plugin-video, plugin-web, plugin-widget, provider-anthropic-api, provider-bytedance, provider-codex, provider-elevenlabs, provider-google, provider-grok-build, provider-minimax, provider-openai-api, provider-subscription-cli, provider-antigravity
 core-api -> agent-session, agent-store, command-protocol, conversation-lane-protocol, core, core-blobs, core-device-access, core-devices, core-providers, core-store, core-sync, device-interface, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-artifacts, shared-cli, shared-lanes, shared-types, web-api-protocol, provider-subscription-cli, provider-antigravity
-backend-user-shard -> agent-server, agent-session, agent-tools, agent-transcript, conversation-lane-protocol, backend-accounts, backend-cloud, core-device-access, core-blobs, plugin-host, core-providers, backend-runners, backend-database, core-sync, shared-artifacts, shared-types, plugin-interface, plugin-conversations, plugin-credentials, plugin-notifications, plugin-schedules, runner-client, machine-manager-protocol, provider-common, runner-protocol, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api
-backend-http -> conversation-lane-protocol, shared-artifacts, backend-accounts, backend-cloud, backend-runners, backend-user-shard, backend-database, core-sync, command-protocol, shared-types, runner-client, provider-common, runner-protocol, shared-lanes, web-api-protocol, plugin-host, plugin-notifications, plugin-schedules, provider-relay, core, core-devices, core-store, core-api, core-providers, machine-manager-protocol
+backend-user-shard -> agent-server, agent-session, agent-tools, agent-transcript, conversation-lane-protocol, backend-accounts, backend-cloud, core-device-access, core-blobs, plugin-host, core-providers, backend-runners, backend-database, core-sync, shared-artifacts, shared-types, plugin-interface, plugin-conversations, plugin-credentials, plugin-notifications, plugin-schedules, runner-client, machine-manager-protocol, provider-common, runner-protocol, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api, backend-conversation-list, conversation-list-protocol, device-interface, shared-gates
+backend-http -> conversation-lane-protocol, shared-artifacts, backend-accounts, backend-cloud, backend-runners, backend-user-shard, backend-database, core-sync, command-protocol, shared-types, runner-client, provider-common, runner-protocol, shared-lanes, web-api-protocol, plugin-host, plugin-notifications, plugin-schedules, provider-relay, core, core-devices, core-store, core-api, core-providers, machine-manager-protocol, backend-conversation-list
 backend -> backend-accounts, core-blobs, backend-cloud, backend-database, core-device-access, backend-http, core-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, plugin-interface, plugin-conversations, plugin-credentials, plugin-instructions, plugin-notifications, plugin-persistent-mode, plugin-pins, plugin-schedules, plugin-workflows, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-minimax, provider-google, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api
 machine-manager -> shared-artifacts, shared-cli, shared-processes, shared-types, machine-manager-protocol, runner-protocol, supervisor-protocol
 server -> backend-database, machine-manager-protocol, runner-protocol, shared-artifacts, shared-cli, shared-processes, shared-types, supervisor-protocol, web-api-protocol, core-store

@@ -29,18 +29,24 @@ use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceErrorKind, JobCaller, PortError};
 use jush_plugin_interface::{
     AgentFacts, AskedVideo, AudioAsk, AudioVoices, CallKind, CommandRun, ConversationFacts, Delivery, ImageAsk, MadeAudio,
-    EndedTurn, MediaListing, MadeImage, PluginId, PortFailure, PortRefusal, Reach, ScratchFile, TurnStanding, VideoAsk,
+    EndedTurn, MediaListing, MadeImage, PluginId, PortFailure, PortRefusal, Reach, ScratchFile, SmallAsk, TranscriptAt, TurnStanding,
+    VideoAsk,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, Timestamp, TurnId};
+use jush_web_api_protocol::conversations::{TranscriptPage, TranscriptQuery};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
+use jush_web_api_protocol::query::StrictBool;
 use futures_util::future::LocalBoxFuture;
+use garde::Validate as _;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::Core;
+use crate::conversation::TranscriptRefusal;
 use crate::conversation::project_files::Searched;
+use crate::conversation::small_requests::SmallRequestFailure;
 use crate::services::CoreServices;
 
 /// The most bytes of a package call's JSON answer.
@@ -474,6 +480,51 @@ impl ProductPort for CorePort {
         conversation: &'a ConversationId,
     ) -> LocalBoxFuture<'a, Result<Option<ConversationFacts>, PortFailure>> {
         Box::pin(async move { self.core()?.plugin_conversation(conversation).await })
+    }
+
+    fn transcript<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        agent: Option<NodeId>,
+        at: TranscriptAt,
+    ) -> LocalBoxFuture<'a, Result<TranscriptPage, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let record = core.store().conversation(conversation.clone()).await.map_err(failed)?;
+            let record = record.ok_or(PortFailure::Refused(PortRefusal::NoSuchConversation))?;
+            let query = match at {
+                TranscriptAt::Latest => TranscriptQuery { latest: StrictBool(true), ..TranscriptQuery::default() },
+                TranscriptAt::Before { index, edge } => {
+                    TranscriptQuery { before: Some(index), edge: Some(edge), ..TranscriptQuery::default() }
+                }
+                TranscriptAt::After { index, edge } => {
+                    TranscriptQuery { after: Some(index), edge: Some(edge), ..TranscriptQuery::default() }
+                }
+                TranscriptAt::Around { block } => TranscriptQuery { around: Some(block), ..TranscriptQuery::default() },
+            };
+            let node = agent.unwrap_or_else(|| root_of(&record.id));
+            core.transcript(&record.id, &node, query).await.map_err(|refusal| match refusal {
+                TranscriptRefusal::Storage(_) | TranscriptRefusal::CacheChart(_) => failed(refusal),
+                refusal => PortFailure::Refused(PortRefusal::Conversation { message: refusal.to_string() }),
+            })
+        })
+    }
+
+    fn ask_model<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        ask: SmallAsk,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<String, PortFailure>> {
+        Box::pin(async move {
+            ask.validate().map_err(|report| {
+                PortFailure::Refused(PortRefusal::Conversation { message: report.to_string().trim_end().to_owned() })
+            })?;
+            self.core()?.ask_model(conversation, ask, cancel.child_token()).await.map_err(|failure| match failure {
+                SmallRequestFailure::ConversationNotFound => PortFailure::Refused(PortRefusal::NoSuchConversation),
+                failure => PortFailure::Refused(PortRefusal::Conversation { message: failure.to_string() }),
+            })
+        })
     }
 
     fn reach<'a>(

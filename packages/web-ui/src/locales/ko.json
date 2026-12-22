@@ -340,6 +340,7 @@
     "save": "저장"
   },
   "conversation": {
+    "one": "대화",
     "untitled": "새 대화"
   },
   "markdown": {

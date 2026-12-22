@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use base64::Engine;
+use jush_conversation_list_protocol::listed;
 use jush_plugin_interface::{AgentFacts, EndedTurn, PluginError, PluginPort, Scope, conversation_name};
 use jush_shared_types::{Attribution, NodeId, ScheduleId, ScheduleRunId, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
@@ -138,7 +139,7 @@ pub(crate) fn same(a: &ConversationId, b: &ConversationId) -> bool {
 
 /// Whether `conversation` is archived; none when it is gone.
 pub(crate) async fn archived(port: &PluginPort, conversation: &ConversationId) -> Result<Option<bool>, PluginError> {
-    Ok(port.conversation(conversation.clone()).await?.map(|facts| facts.archived))
+    Ok(listed(port, conversation).await?.map(|facts| facts.archived))
 }
 
 /// The start of the day that holds `now` in the schedule's time zone, and of
@@ -635,7 +636,7 @@ impl State {
         if let Trigger::Done { conversation } = &schedule.trigger
             && before.trigger != schedule.trigger
         {
-            let facts = port.conversation(conversation.clone()).await.map_err(PluginError::from)?;
+            let facts = listed(port, conversation).await.map_err(PluginError::from)?;
             let conversation = match facts {
                 Some(facts) if !facts.archived => facts.id,
                 Some(_) => {
@@ -1022,8 +1023,7 @@ impl State {
             return Ok(());
         }
         let done_of = match &record.trigger {
-            Trigger::Done { conversation } => port
-                .conversation(conversation.clone())
+            Trigger::Done { conversation } => listed(port, conversation)
                 .await
                 .ok()
                 .flatten()
@@ -1112,7 +1112,7 @@ impl State {
         if waiting.is_empty() {
             return Ok(());
         }
-        let title = port.conversation(conversation.clone()).await?.and_then(|facts| facts.title);
+        let title = listed(port, conversation).await?.and_then(|facts| facts.title);
         let finished = message::Finished { conversation: conversation.clone(), title, end: turn.clone() };
         for stored in waiting {
             let Some(archived) = archived(port, &stored.record.conversation).await? else {

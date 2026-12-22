@@ -340,6 +340,7 @@
     "save": "Guardar"
   },
   "conversation": {
+    "one": "Chat",
     "untitled": "Nuevo chat"
   },
   "markdown": {
