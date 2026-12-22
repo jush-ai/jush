@@ -8,7 +8,7 @@
 //!   body's file, with the bodies' first 16 KB in all, newest first, inside the
 //!   frame `jush web` puts around a page.
 //! - Another conversation's finish adds how its last turn ended and its last
-//!   answer, worded as the notice of a wake words them
+//!   answer, worded as every message to an agent words them
 //!   ([`turn_end_words`]).
 //! - Its end says so in the first line instead, with how often it woke the
 //!   conversation and what it waited for, so an agent whose conversation was

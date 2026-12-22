@@ -79,7 +79,7 @@ impl Core {
     }
 
     /// Where the conversation `id` stands, as its sidebar row shows it.
-    pub(crate) async fn conversation_status(&self, id: &ConversationId) -> ConversationStatus {
+    pub async fn conversation_status(&self, id: &ConversationId) -> ConversationStatus {
         self.standing(id).await.0
     }
 

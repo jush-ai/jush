@@ -38,7 +38,7 @@ import IndeterminateSpinner from '../../ui/IndeterminateSpinner.vue'
 import { useTranscript } from '../edit-selection'
 import { childBrief } from '../subagents'
 import { blockMessageFiles } from '../working-directory'
-import { bubbleName, receiptOrigin, receivedAsBubble, useOriginRevealer } from '../agent-receipts'
+import { bubbleName, fromConversation, receiptOrigin, receivedAsBubble, useOriginRevealer } from '../agent-receipts'
 import { provideMessageFiles, useMessageFiles } from '../../markdown/message-files'
 
 defineOptions({ inheritAttrs: false })
@@ -137,7 +137,7 @@ const bubble = computed(() => {
     brief: message.content,
     sender: name === null
       ? null
-      : { name, go: origin ? revealOrigin(origin) : undefined, conversation: message.sender?.conversation != null },
+      : { name, go: origin ? revealOrigin(origin) : undefined, conversation: fromConversation(message) !== null },
   }
 })
 

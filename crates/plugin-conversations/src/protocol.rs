@@ -1,0 +1,226 @@
+//! What the plugin and the server that runs it say to each other
+//! (`PortMessage::Starter`): the conversation list and the usage ledger are
+//! the core's, which the server reads and changes for the plugin.
+
+use jush_conversation_lane_protocol::CacheMiss;
+use jush_shared_types::{Currency, Timestamp};
+use jush_web_api_protocol::conversations::{ConversationStatus, CostWindow};
+use jush_web_api_protocol::ids::{ConversationId, ProjectId};
+use jush_web_api_protocol::usage::CallSum;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// What the plugin asks of the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ToServer {
+    /// A page of the user's conversations, those `query` finds as the app's
+    /// Search does, or every one without it; answered with a
+    /// [`ListedPage`].
+    List {
+        query: Option<String>,
+        /// Only the archived ones, last archived first.
+        archived: bool,
+        /// From 1.
+        page: u64,
+    },
+    /// The user's projects, answered as a list of [`ListedProject`].
+    Projects {},
+    /// Titles `conversation`; answered with null.
+    Rename { conversation: ConversationId, title: String },
+    /// Creates a conversation that starts where `from`, whose agent asked for
+    /// it, works, or in `project`, with `from`'s settings. Without `title` it
+    /// is titled from `brief`, its first message, which the plugin sends.
+    /// Answered with [`Created`].
+    New {
+        from: ConversationId,
+        project: Option<ProjectId>,
+        title: Option<String>,
+        brief: String,
+    },
+    /// What `conversation`'s calls to model vendors cost; answered with a
+    /// [`CostAnswer`], null for a conversation the user does not have.
+    Cost { conversation: ConversationId },
+}
+
+/// The conversation a [`ToServer::New`] created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Created {
+    pub conversation: ConversationId,
+    /// Its title by then; none while it has none.
+    pub title: Option<String>,
+}
+
+/// A page of conversations, twenty at most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListedPage {
+    /// None past the last page.
+    pub conversations: Vec<ListedConversation>,
+    pub pages: u64,
+    /// The most the search finds, when it found that many: more may match.
+    pub capped: Option<u64>,
+}
+
+/// A conversation as `jush conversation list` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListedConversation {
+    pub id: ConversationId,
+    /// Null while it has none.
+    pub title: Option<String>,
+    /// The name of the workspace it is in.
+    pub workspace: String,
+    /// The name of its project; null when it runs in none.
+    pub project: Option<String>,
+    /// Where it stands, as its sidebar row shows it.
+    pub status: ConversationStatus,
+    /// When it was archived; null while it is not.
+    pub archived_at: Option<Timestamp>,
+    /// When it last changed.
+    pub changed_at: Timestamp,
+}
+
+/// A project as `jush conversation projects` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListedProject {
+    pub id: String,
+    pub name: String,
+    /// The name of the workspace it is in.
+    pub workspace: String,
+    /// The name of the device it is on.
+    pub device: String,
+    /// Its directory on that device.
+    pub directory: String,
+}
+
+/// A conversation's cost, with whether its price leaves out calls whose price
+/// was not recorded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CostAnswer {
+    pub cost: ConversationCost,
+    pub unpriced: bool,
+}
+
+/// A conversation's cost, as `jush conversation cost --json` prints it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationCost {
+    pub conversation: ConversationId,
+    pub title: Option<String>,
+    #[serde(flatten)]
+    pub sum: CallSum,
+    /// The share of the turn calls' prompt tokens the cache served.
+    pub hit_rate: Option<f64>,
+    /// The calls that ended in the last day and the last hour.
+    pub windows: Vec<WindowCost>,
+    /// Each agent that made a call, by number, 0 the main agent.
+    pub agents: Vec<AgentRow>,
+    pub models: Vec<ModelRow>,
+    pub purposes: Vec<PurposeRow>,
+    pub media: Vec<MediaRow>,
+    /// The subscription accounts that answered calls, in the order they
+    /// first did.
+    pub accounts: Vec<AccountRow>,
+    /// How many times an agent's turn call was answered by another account
+    /// than its previous one.
+    pub account_switches: u64,
+    /// The turn calls that missed the cache, by why.
+    pub misses: Vec<MissRow>,
+    /// The calls not answered, by how they ended.
+    pub not_answered: Vec<OutcomeRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowCost {
+    pub window: CostWindow,
+    #[serde(flatten)]
+    pub sum: CallSum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRow {
+    pub agent: u64,
+    /// The subagent's profile; null for the main agent and a subagent of
+    /// none.
+    pub profile: Option<String>,
+    #[serde(flatten)]
+    pub sum: CallSum,
+    pub hit_rate: Option<f64>,
+    /// Its share of the conversation's price.
+    pub share: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRow {
+    pub model: String,
+    /// The provider entry's name in Settings, or its id once it is gone.
+    pub entry: String,
+    #[serde(flatten)]
+    pub sum: CallSum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PurposeRow {
+    /// `turn`, `compaction`, `title`, `suggested_replies`, `image`, `video`
+    /// or `audio`.
+    pub purpose: String,
+    #[serde(flatten)]
+    pub sum: CallSum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaRow {
+    /// `image`, `video` or `audio`.
+    pub kind: String,
+    pub requests: u64,
+    pub answered: u64,
+    /// The seconds of video or audio made.
+    pub seconds: Option<f64>,
+    /// What the vendor said the calls cost, in `currency`; null for calls
+    /// it said nothing of.
+    pub vendor_cost: Option<f64>,
+    pub currency: Option<Currency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRow {
+    pub entry: String,
+    /// What the user knows the account by; null for the accounts of an
+    /// entry that only the user who configures it sees, which count as one.
+    pub account: Option<String>,
+    #[serde(flatten)]
+    pub sum: CallSum,
+    pub first_call_at: Timestamp,
+    pub last_call_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MissRow {
+    pub miss: CacheMiss,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeRow {
+    /// `cancelled` or the failure code of a refused call.
+    pub outcome: String,
+    #[serde(flatten)]
+    pub sum: CallSum,
+}

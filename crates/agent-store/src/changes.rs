@@ -80,17 +80,18 @@ fn place(block: &Block, sender_below: bool) -> Place {
                 Place::Passes
             }
         }
-        // A child's end, another conversation's end it asked to hear of,
-        // and a message from below, are results the agent reads among its
-        // steps. A message from above or beside, such as
+        // A child's end, a plugin's notice of what the agent's work waited
+        // for, and a message from below, are results the agent reads among
+        // its steps. A message from above or beside, such as
         // its parent's or a sibling's, is an instruction it works from and
-        // ends a run, as the user's words do; so do the receipts of the
-        // user's decisions and Jush's notices.
+        // ends a run, as the user's words do; so do a plugin's other
+        // messages, the receipts of the user's decisions and Jush's notices.
         Block::AgentMessage(message) => match message.message.event {
-            AgentMessageEvent::Completion { .. } => Place::Step,
+            AgentMessageEvent::Completion { .. } | AgentMessageEvent::Plugin { continues: true, .. } => Place::Step,
             AgentMessageEvent::Message {} if sender_below => Place::Step,
             AgentMessageEvent::Message {} => Place::Ends,
-            AgentMessageEvent::Permission { .. }
+            AgentMessageEvent::Plugin { continues: false, .. }
+            | AgentMessageEvent::Permission { .. }
             | AgentMessageEvent::Moved { .. }
             | AgentMessageEvent::MoveFailed { .. } => Place::Ends,
         },

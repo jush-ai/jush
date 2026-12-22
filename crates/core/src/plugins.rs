@@ -22,17 +22,17 @@ use jush_core_device_access::plugin_files::{ReadFilesError, look_files};
 use jush_core_device_access::root_of;
 use jush_core_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
 use jush_core_device_access::device_commands::reachable;
-use jush_plugin_host::{CommandToRun, Lost, MediaCall, ProductPort, ReadOn, VideoJob};
+use jush_plugin_host::{CommandToRun, Lost, MediaCall, PluginMessage, ProductPort, ReadOn, VideoJob};
 use jush_core_store::seal::{Row, VaultKey};
 use jush_runner_client::ResidentCallError;
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceErrorKind, JobCaller, PortError};
 use jush_plugin_interface::{
-    AgentFacts, AskedVideo, AudioAsk, AudioVoices, CallKind, CommandRun, ConversationFacts, ImageAsk, MadeAudio,
-    MediaListing, MadeImage, PluginId, PortFailure, PortRefusal, Reach, ScratchFile, TurnStanding, VideoAsk,
+    AgentFacts, AskedVideo, AudioAsk, AudioVoices, CallKind, CommandRun, ConversationFacts, Delivery, ImageAsk, MadeAudio,
+    EndedTurn, MediaListing, MadeImage, PluginId, PortFailure, PortRefusal, Reach, ScratchFile, TurnStanding, VideoAsk,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, QueuedMessage, Timestamp, TurnId};
+use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, Timestamp, TurnId};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use futures_util::future::LocalBoxFuture;
@@ -423,10 +423,10 @@ impl ProductPort for CorePort {
         &'a self,
         conversation: &'a ConversationId,
         agent: Option<NodeId>,
-        steer: bool,
-        message: QueuedMessage,
+        delivery: Delivery,
+        message: PluginMessage,
     ) -> LocalBoxFuture<'a, Result<NodeId, PortFailure>> {
-        Box::pin(async move { self.core()?.plugin_send(conversation, agent, steer, message).await })
+        Box::pin(async move { self.core()?.plugin_send(conversation, agent, delivery, message).await })
     }
 
     fn turn<'a>(
@@ -436,6 +436,13 @@ impl ProductPort for CorePort {
         turn: TurnId,
     ) -> LocalBoxFuture<'a, Result<Option<TurnStanding>, PortFailure>> {
         Box::pin(async move { self.core()?.plugin_turn(conversation, agent, &turn).await })
+    }
+
+    fn running<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<(bool, Option<EndedTurn>), PortFailure>> {
+        Box::pin(async move { self.core()?.plugin_running(conversation).await })
     }
 
     fn agents<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, Result<Vec<AgentFacts>, PortFailure>> {
@@ -659,4 +666,16 @@ fn git_refusal(error: DeviceGitError) -> PortFailure {
         DeviceGitError::Failed(message) => GitRefusal::Failed { message },
     };
     PortFailure::Refused(PortRefusal::Git { refusal })
+}
+
+impl Core {
+    /// A device's name, or Cloud for the user's Cloud, as Jush's commands
+    /// name it.
+    pub async fn device_name(&self, device: &DeviceId) -> String {
+        match self.store().device(device.clone()).await {
+            Ok(Some(record)) if record.kind == DeviceKind::Managed => "Cloud".to_owned(),
+            Ok(Some(record)) => record.name,
+            _ => device.to_string(),
+        }
+    }
 }

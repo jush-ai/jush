@@ -1362,32 +1362,26 @@ fn turn_position(connection: &Connection, node: &NodeId, turn: &TurnId) -> Resul
 /// ([`SessionStore::earlier`]).
 fn earlier_rows(connection: &Connection, node: &NodeId, path: &Path, end: i64) -> Result<EarlierRows, StorageError> {
     let (user_turns, calls, steers) = earlier_ids(connection, node, end)?;
+    // The index finds the agent messages of every event, of which a kind may
+    // hold only some: the search goes on before any other.
     let last = |kind: Kind| -> Result<Option<Block>, StorageError> {
-        match last_of(connection, node, path, kind, end)? {
-            Some(at) => Ok(path_blocks(connection, node, path, count(at)..count(at) + 1)?.pop()),
-            None => Ok(None),
+        let mut before = end;
+        while let Some(at) = last_of(connection, node, path, kind, before)? {
+            let block = path_blocks(connection, node, path, count(at)..count(at) + 1)?.pop();
+            if block.as_ref().is_some_and(|block| kind.holds(block)) {
+                return Ok(block);
+            }
+            before = count(at);
         }
+        Ok(None)
     };
-    // The index finds agent messages of every event, and only an explicit
-    // message, or a notice of an end that opened its turn, hands the agent
-    // work: the search goes on before any other.
-    let mut last_work = None;
-    let mut before = end;
-    while let Some(at) = last_of(connection, node, path, Kind::Work, before)? {
-        let block = path_blocks(connection, node, path, count(at)..count(at) + 1)?.pop();
-        if block.as_ref().is_some_and(|block| Kind::Work.holds(block)) {
-            last_work = block;
-            break;
-        }
-        before = count(at);
-    }
     Ok(EarlierRows {
         user_turns,
         calls,
         steers,
         last_input: last(Kind::Input)?,
         last_user_input: last(Kind::UserInput)?,
-        last_work,
+        last_work: last(Kind::Work)?,
         last_record: last(Kind::Record)?,
     })
 }
@@ -1431,15 +1425,6 @@ pub(crate) fn path_blocks(
         ControlFlow::Continue(())
     })?;
     Ok(blocks)
-}
-
-/// Whether `node`'s current path holds the block `id`, read from the store,
-/// as an agent that has ended has it (`SessionStore::position` reads a live
-/// one's).
-pub fn holds_block(connection: &Connection, node: &NodeId, id: &BlockId) -> Result<bool, StorageError> {
-    let path = Path::read(connection, node.as_str())?;
-    let length = decode("path_runs", "length", usize::try_from(path.len()))?;
-    Ok(Transcript::Agent(node.clone()).block_index(connection, id, length)?.is_some())
 }
 
 /// The blocks at the positions `range` of `node`'s current path, all of
@@ -1843,7 +1828,8 @@ pub struct EndedTurn {
 /// Where a turn of an agent stands ([`turn`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnState {
-    /// Its message waits in the agent's queue.
+    /// Its message waits for the agent to take it, or in a failed turn that
+    /// may go on.
     Queued,
     /// The agent runs it.
     Running,
@@ -2107,7 +2093,20 @@ fn ended_turn(
 /// None when the agent holds no turn of it: no `user` block opened it, as
 /// for a message taken out of the queue, or it never ended, as a message
 /// stopped before its turn wrote anything.
-pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -> Result<Option<TurnState>, StorageError> {
+///
+/// A message that joined a turn, as an agent's or a plugin's does, stands as
+/// the turn whose input it is, as it goes on after the message. One written
+/// into a turn that had failed waits there until the turn goes on, and stands
+/// as the next turn once another follows.
+///
+/// `running` is the turn a session that holds the agent runs.
+pub fn turn(
+    connection: &Connection,
+    node: &NodeId,
+    turn: &TurnId,
+    live: bool,
+    running: Option<&TurnId>,
+) -> Result<Option<TurnState>, StorageError> {
     let row: Option<(String, bool)> = connection
         .query_row("SELECT state, closed_phase IS NOT NULL FROM nodes WHERE id = ?1", [node.as_str()], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -2117,31 +2116,92 @@ pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -
         return Ok(None);
     };
     let state: CheckpointState = json("nodes", "state", &state)?;
-    let Some(start) = turn_position(connection, node, turn)? else {
-        let queued = !ended && state.queue.iter().any(|message| message.id == *turn);
-        return Ok(queued.then_some(TurnState::Queued));
-    };
     let path = Path::read(connection, node.as_str())?;
-    let mut from = count(start) + 1;
-    let next = loop {
-        match next_of(connection, node, &path, Kind::Input, from)? {
-            Some(at) if turn_at(connection, node, &path, count(at))? == *turn => from = count(at) + 1,
-            found => break found,
-        }
+    let Some(start) = turn_position(connection, node, turn)? else {
+        let Some(joined) = joined_position(connection, node, &path, turn)? else {
+            return Ok((!ended && waits(&state, turn)).then_some(TurnState::Queued));
+        };
+        // The turn the message is an input of, or the next one that ended
+        // after it.
+        let mut from = count(joined);
+        return Ok(Some(loop {
+            let reading = turn_at(connection, node, &path, from)?;
+            let next = next_turn(connection, node, &path, &reading, from + 1)?;
+            let works = !live && !ended && next.is_none() && state.phase != SessionPhase::Idle;
+            if works || running == Some(&reading) {
+                break TurnState::Running;
+            }
+            let until = next.unwrap_or_else(|| path.len());
+            match (last_of(connection, node, &path, Kind::TurnEnd, until)?.filter(|end| *end > joined), next) {
+                (Some(end), _) => break turn_ended(connection, node, &path, joined, end)?,
+                (None, Some(next)) => from = next,
+                (None, None) => break TurnState::Queued,
+            }
+        }));
     };
+    let next = next_turn(connection, node, &path, turn, count(start) + 1)?;
     if !live && !ended && next.is_none() && state.phase != SessionPhase::Idle {
         return Ok(Some(TurnState::Running));
     }
-    let until = next.map_or(path.len(), count);
+    let until = next.unwrap_or_else(|| path.len());
     let Some(end) = last_of(connection, node, &path, Kind::TurnEnd, until)?.filter(|end| *end > start) else {
         return Ok(None);
     };
+    Ok(Some(turn_ended(connection, node, &path, start, end)?))
+}
+
+/// Whether the agent `node` has taken input under `id`: a message that waits
+/// for it, or one its current path holds, whatever became of its turn.
+pub fn took(connection: &Connection, node: &NodeId, id: &TurnId) -> Result<bool, StorageError> {
+    let state: Option<String> = connection
+        .query_row("SELECT state FROM nodes WHERE id = ?1", [node.as_str()], |row| row.get(0))
+        .optional()?;
+    let Some(state) = state else {
+        return Ok(false);
+    };
+    let path = Path::read(connection, node.as_str())?;
+    Ok(waits(&json("nodes", "state", &state)?, id)
+        || turn_position(connection, node, id)?.is_some()
+        || joined_position(connection, node, &path, id)?.is_some())
+}
+
+/// Whether the message `id` waits in the checkpoint `state`.
+fn waits(state: &CheckpointState, id: &TurnId) -> bool {
+    state.queue.iter().any(|queued| queued.id == *id)
+        || state.agent_inputs.iter().any(|input| input.message.id.as_str() == id.as_str())
+}
+
+/// The position of the message `id` that joined a turn on `node`'s `path`.
+fn joined_position(connection: &Connection, node: &NodeId, path: &Path, id: &TurnId) -> Result<Option<usize>, StorageError> {
+    let message = BlockId::try_from(id.as_str()).expect("a turn id is not empty");
+    let length = decode("path_runs", "length", usize::try_from(path.len()))?;
+    let Some(at) = Transcript::Agent(node.clone()).block_index(connection, &message, length)? else {
+        return Ok(None);
+    };
+    Ok(matches!(block_at(connection, node, path, count(at))?, Block::AgentMessage(_)).then_some(at))
+}
+
+/// The position of the first input at or after `from` of another turn than
+/// `turn`.
+fn next_turn(connection: &Connection, node: &NodeId, path: &Path, turn: &TurnId, mut from: i64) -> Result<Option<i64>, StorageError> {
+    while let Some(at) = next_of(connection, node, path, Kind::Input, from)? {
+        if turn_at(connection, node, path, count(at))? != *turn {
+            return Ok(Some(count(at)));
+        }
+        from = count(at) + 1;
+    }
+    Ok(None)
+}
+
+/// A turn that ended at the position `end` of `node`'s `path`, with its last
+/// text after its message at `start`.
+fn turn_ended(connection: &Connection, node: &NodeId, path: &Path, start: usize, end: usize) -> Result<TurnState, StorageError> {
     // The last text before the end that is not blank, read back one at a
     // time through the index: a blank one is rare.
     let mut answer = None;
     let mut before = count(end);
-    while let Some(at) = last_of(connection, node, &path, Kind::Text, before)?.filter(|at| *at > start) {
-        if let Block::Text(text) = block_at(connection, node, &path, count(at))?
+    while let Some(at) = last_of(connection, node, path, Kind::Text, before)?.filter(|at| *at > start) {
+        if let Block::Text(text) = block_at(connection, node, path, count(at))?
             && !is_blank(&text.text)
         {
             answer = Some(text.text);
@@ -2149,10 +2209,10 @@ pub fn turn(connection: &Connection, node: &NodeId, turn: &TurnId, live: bool) -
         }
         before = count(at);
     }
-    Ok(Some(TurnState::Ended {
-        end: block_at(connection, node, &path, count(end))?,
+    Ok(TurnState::Ended {
+        end: block_at(connection, node, path, count(end))?,
         answer,
-    }))
+    })
 }
 
 /// The turn of the input block at the position `at` of `node`'s `path`.

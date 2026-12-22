@@ -30,7 +30,7 @@ use super::runs_on::runs_on;
 use jush_core_device_access::attachment_commands::attachment_group;
 use jush_core_device_access::device_commands::device_group;
 
-use super::organize::conversation_group;
+use super::history::history_group;
 use crate::provider_commands::providers_group;
 use jush_core_device_access::access::DeviceRole;
 use jush_core_device_access::device_commands::{call_device, resolve_device};
@@ -132,18 +132,20 @@ impl Core {
     }
 }
 
-/// A toolset's revision: the plugins' and, when the conversation names its
-/// commands, the list, so two conversations of two lists never share a set.
-pub(crate) fn toolset_revision(plugins: String, commands: Option<&CommandList>) -> String {
+/// A toolset's revision: the plugins'; whether a plugin lets agents read other
+/// conversations' histories; and, when the conversation names its commands, the
+/// list, so two conversations of two lists never share a set.
+pub(crate) fn toolset_revision(plugins: String, histories: bool, commands: Option<&CommandList>) -> String {
+    let histories = if histories { ";histories" } else { "" };
     match commands {
-        Some(list) => format!("{plugins};{list}"),
-        None => plugins,
+        Some(list) => format!("{plugins}{histories};{list}"),
+        None => format!("{plugins}{histories}"),
     }
 }
 
 /// What a conversation's tree opens with: the commands of the plugins the
 /// user has on, with the product's `jush device`, `jush attachment`, `jush
-/// conversation` and `jush providers` groups.
+/// history` and `jush providers` groups.
 pub(crate) struct CoreToolsets {
     /// Weak: the core owns the agent server that holds the source.
     pub(crate) core: Weak<Core>,
@@ -162,7 +164,8 @@ impl ToolsetSource for CoreToolsets {
                 .revision(named.as_ref(), &versions)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(Rc::from(toolset_revision(revision, named.as_ref())))
+            let histories = core.plugins().opens_histories(&versions).await.map_err(|error| error.to_string())?;
+            Ok(Rc::from(toolset_revision(revision, histories, named.as_ref())))
         })
     }
 
@@ -174,17 +177,18 @@ impl ToolsetSource for CoreToolsets {
                 .ok_or_else(|| "the backend is shutting down".to_owned())?;
             let (named, versions) = core.tools_named(root).await.map_err(|error| error.to_string())?;
             let devices: Weak<dyn DeviceCore> = self.core.clone();
+            let histories = core.plugins().opens_histories(&versions).await.map_err(|error| error.to_string())?;
             let toolset = core
                 .plugins()
                 .toolset(vec![
                     device_group(devices.clone()),
                     attachment_group(devices),
-                    conversation_group(self.core.clone()),
+                    history_group(self.core.clone(), histories),
                     providers_group(self.core.clone()),
                 ], named.as_ref(), &versions)
                 .await
                 .map_err(|error| error.to_string())?;
-            let revision = toolset_revision(toolset.revision, named.as_ref());
+            let revision = toolset_revision(toolset.revision, histories, named.as_ref());
             let commands = match named {
                 Some(list) => toolset.commands.named(Rc::new(list)),
                 None => toolset.commands,

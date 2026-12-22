@@ -224,12 +224,19 @@ fn light_block(block: &Block) -> Block {
             thinking.signature = None;
         }
         // An agent's message outside a run came from above or beside its
-        // receiver and shows as a bubble with its words
-        // (`crates/agent-store/src/changes.rs`); any other shows as a row,
-        // which shows none of them.
+        // receiver and shows as a bubble with its words, as a plugin's
+        // does (`crates/agent-store/src/changes.rs`); any other shows as a
+        // row, which shows none of them. No page shows a lead.
         Block::AgentMessage(message) => {
-            if message.run.is_some() || !matches!(message.message.event, AgentMessageEvent::Message {}) {
+            let bubble = matches!(
+                message.message.event,
+                AgentMessageEvent::Message {} | AgentMessageEvent::Plugin { continues: false, .. }
+            );
+            if message.run.is_some() || !bubble {
                 message.message.content.clear();
+            }
+            if let AgentMessageEvent::Plugin { lead, .. } = &mut message.message.event {
+                *lead = None;
             }
         }
         Block::Wakeup(wakeup) => {

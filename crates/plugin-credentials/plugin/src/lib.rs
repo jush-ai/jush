@@ -186,6 +186,7 @@ impl Plugin for Instance {
                 }
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
+                Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::PageState { conversation: None, .. } => Ok(Reply::State {
                     state: serde_json::to_value(page::user_state(&port).await?).expect("the state encodes as JSON"),
                 }),

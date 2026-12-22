@@ -191,6 +191,29 @@ impl LeafBuilder {
         self
     }
 
+    /// Leaves the optional `field` out of the input, for an option the command
+    /// has only where it is built with it: naming it is an unknown option.
+    pub fn without(mut self, field: &str) -> Self {
+        let Some(input) = &self.leaf.input else {
+            self.refuse(format!("leaves out {field} before its input"));
+            return self;
+        };
+        let mut value = input.value().clone();
+        let removed = value
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .and_then(|properties| properties.shift_remove(field));
+        if removed.is_none() {
+            self.refuse(format!("leaves out {field}, which its input does not have"));
+            return self;
+        }
+        match Schema::new(value) {
+            Ok(schema) => self.leaf.input = Some(schema),
+            Err(error) => self.refuse(error.to_string()),
+        }
+        self
+    }
+
     /// The fields given as positional arguments, in order.
     pub fn positionals<I, S>(mut self, fields: I) -> Self
     where

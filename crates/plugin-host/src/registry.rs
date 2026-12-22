@@ -114,6 +114,13 @@ impl Registered {
         (self.current && gives(self)) || self.versions.values().any(gives)
     }
 
+    /// Whether it lets agents read other conversations' history, in some
+    /// version of it.
+    pub(crate) fn opens_histories(&self) -> bool {
+        let opens = |declared: &Registered| declared.factory.manifest().readable_history;
+        (self.current && opens(self)) || self.versions.values().any(opens)
+    }
+
     /// Its page's state of `scope`, if it declares one.
     pub(crate) fn state(&self, scope: Scope) -> Option<&State> {
         self.page.as_ref().and_then(|page| page.state(scope))

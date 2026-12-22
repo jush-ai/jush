@@ -50,6 +50,7 @@
       "mainAgent": "메인 에이전트",
       "fromAgent": "에이전트의 메시지",
       "fromConversation": "대화의 메시지",
+      "fromPlugin": "플러그인의 메시지",
       "finished": "에이전트가 작업을 마쳤습니다",
       "failed": "에이전트가 실패했습니다",
       "stopped": "에이전트가 중지되었습니다",

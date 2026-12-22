@@ -210,29 +210,6 @@ CREATE TABLE plugin_oauth_clients (
   PRIMARY KEY (plugin, issuer)
 ) STRICT, WITHOUT ROWID;
 
--- The wakes a message to another conversation asked for (`jush conversation
--- send --wake-when-done`), each kept until its sender is woken: the
--- recipient and the message's block there, the sending conversation and
--- agent, which the end of the work the message started wakes, the labels,
--- a JSON object of its program's keys and values, and the assignment of the
--- message's work, null when it named none or the wake was kept before wakes
--- kept them, once that work ended, the notice to deliver, as JSON, an agent
--- message of the shared types, which a failed delivery keeps for the next
--- try, and the node of the recipient's agent the message reached, null for
--- its main agent. Either conversation's deletion drops it.
-CREATE TABLE pending_wakes (
-  recipient_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  message_id   TEXT NOT NULL,
-  sender_id    TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  sender_node  TEXT NOT NULL,
-  notice       TEXT,
-  recipient_node TEXT,
-  message_labels TEXT,
-  message_assignment_id TEXT,
-  PRIMARY KEY (recipient_id, message_id)
-) STRICT;
-CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
-
 CREATE TABLE conversations (
   id                  TEXT PRIMARY KEY COLLATE NOCASE,
   -- title: empty exactly while title_origin is 'placeholder', a title that

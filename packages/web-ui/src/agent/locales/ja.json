@@ -50,6 +50,7 @@
       "mainAgent": "メインエージェント",
       "fromAgent": "エージェントからのメッセージ",
       "fromConversation": "チャットからのメッセージ",
+      "fromPlugin": "プラグインからのメッセージ",
       "finished": "エージェントが完了しました",
       "failed": "エージェントが失敗しました",
       "stopped": "エージェントが停止しました",

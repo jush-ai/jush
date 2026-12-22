@@ -40,11 +40,11 @@ use crate::Core;
 
 /// What the plugins hear of a new conversation.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ToldPlugins {
+pub struct ToldPlugins {
     /// What the creation says to each plugin, by its id.
-    pub(crate) options: BTreeMap<String, Value>,
+    pub options: BTreeMap<String, Value>,
     /// The conversation whose agent created it.
-    pub(crate) started_by: Option<ConversationId>,
+    pub started_by: Option<ConversationId>,
 }
 
 impl Core {
@@ -99,9 +99,9 @@ impl Core {
     }
 
     /// Creates the user's conversation `id` with what `start` says, checked:
-    /// the page's request, or an agent's `jush conversation new`
-    /// (`organize.rs`).
-    pub(crate) async fn create_started(
+    /// the page's request, or an agent's, which the server asks for its
+    /// `conversations` plugin.
+    pub async fn create_started(
         &self,
         id: ConversationId,
         mut start: ConversationStart,
@@ -170,7 +170,7 @@ impl Core {
         self.plugins().check_options(&request.plugin_options).map_err(|plugin| {
             ChangeRefusal::PluginOptions(format!("No plugin \"{plugin}\" keeps something of a conversation, so it takes no options"))
         })?;
-        let told = ToldPlugins { options: request.plugin_options, started_by: None };
+        let told = ToldPlugins { options: request.plugin_options, started_by: request.started_by };
         let target = request
             .target
             .unwrap_or(ConversationTarget::Cloud { path: None });

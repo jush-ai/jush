@@ -50,6 +50,7 @@
       "mainAgent": "Hauptagent",
       "fromAgent": "Nachricht von einem Agenten",
       "fromConversation": "Nachricht aus einem Chat",
+      "fromPlugin": "Nachricht von einem Plug-in",
       "finished": "Agent fertig",
       "failed": "Agent fehlgeschlagen",
       "stopped": "Agent gestoppt",

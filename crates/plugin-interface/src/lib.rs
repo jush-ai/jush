@@ -66,7 +66,8 @@ pub use web::{
     WebResponse,
 };
 pub use conversations::{
-    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, TurnError, TurnStanding,
+    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Reach, ScratchFile, TurnError,
+    TurnStanding,
     conversation_name, first_bytes, turn_end_words,
 };
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled};

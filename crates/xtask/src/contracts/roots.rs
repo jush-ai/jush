@@ -301,6 +301,7 @@ pub fn web() -> Vec<Root> {
         receives::<usage::UsageTotals>(),
         receives::<usage::UsageReport>(),
         receives::<usage::UsageBuckets>(),
+        receives::<usage::UsageCalls>(),
         receives::<command_history::CommandHistory>(),
         sends::<usage::UsageBucketSize>(),
         sends::<usage::UsageDimension>(),

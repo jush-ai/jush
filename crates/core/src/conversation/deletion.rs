@@ -64,10 +64,9 @@ impl Core {
                 slot.leave_jobs_on(device, Leaving::Every);
             }
         }
-        // A sender waiting for work here hears how it ended, or that the
-        // conversation was deleted, once it is: read before the stop below
-        // ends the work, delivered after the commit, on their own.
-        let wakes = self.wakes_of_deleted(&record.id).await;
+        // A plugin that waits for work here hears of the deletion, not that
+        // the stop below ended the work.
+        let _deleting = Deleting::of(self, &record.id);
         // The work stops first: the tree takes no action, the root's stops as
         // Stop stops it, its children are aborted and its commands end, so
         // the file gate their jobs hold comes free.
@@ -95,14 +94,6 @@ impl Core {
             return Ok(false);
         };
         self.mark(Part::Conversation(id.clone()));
-        if !wakes.is_empty() {
-            let core = self.this();
-            self.tasks().spawn_local(async move {
-                for (wake, notice) in wakes {
-                    core.deliver_wake(&wake, notice).await;
-                }
-            });
-        }
         self.agent().close_tree(&root).await;
         drop(stopped);
         self.titles().abort(&id);
@@ -142,6 +133,27 @@ impl Core {
         self.starter().conversation_deleted(id).await?;
         self.store().databases().remove(id).await?;
         Ok(self.store().finish_deletion(id.clone()).await?)
+    }
+}
+
+/// Marks a conversation as being deleted until its plugins were told, or the
+/// deletion failed: no plugin reads a turn of it meanwhile
+/// (`Core::plugin_turn`).
+struct Deleting<'a> {
+    core: &'a Core,
+    conversation: ConversationId,
+}
+
+impl<'a> Deleting<'a> {
+    fn of(core: &'a Core, conversation: &ConversationId) -> Self {
+        core.deleting.borrow_mut().insert(conversation.clone());
+        Self { core, conversation: conversation.clone() }
+    }
+}
+
+impl Drop for Deleting<'_> {
+    fn drop(&mut self) {
+        self.core.deleting.borrow_mut().remove(&self.conversation);
     }
 }
 

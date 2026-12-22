@@ -102,6 +102,17 @@ pub struct RpcInvocation {
         with = "unwrap_or_skip"
     )]
     pub woken_by: Option<jush_shared_types::SentBy>,
+    /// The block of the call that started the job, in its agent's transcript,
+    /// which a message the command sends can name as where it came from; none
+    /// while the agent's session is not open, and for a job no agent started.
+    /// The core fills it as it dispatches the call.
+    #[schemars(with = "jush_shared_types::BlockId")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    pub call_block: Option<jush_shared_types::BlockId>,
 }
 
 /// The ids of a call's relayed pipes.

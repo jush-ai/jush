@@ -50,6 +50,7 @@
       "mainAgent": "主智能体",
       "fromAgent": "来自智能体的消息",
       "fromConversation": "来自对话的消息",
+      "fromPlugin": "来自插件的消息",
       "finished": "智能体已完成",
       "failed": "智能体失败",
       "stopped": "智能体已停止",

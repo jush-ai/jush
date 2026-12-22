@@ -253,6 +253,7 @@ impl Plugin for Instance {
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
+                Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),

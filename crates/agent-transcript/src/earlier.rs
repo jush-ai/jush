@@ -7,8 +7,8 @@
 
 use std::collections::HashSet;
 
-use jush_agent_store::{EarlierRows, SessionStore, StoreError};
-use jush_shared_types::{SentBy, Block, BlockId, ErrorBlock, Labels, TurnId};
+use jush_agent_store::{EarlierRows, Kind, SessionStore, StoreError};
+use jush_shared_types::{AgentMessageEvent, SentBy, Block, BlockId, ErrorBlock, Labels, TurnId};
 
 use super::cut::{turn_of, turn_record};
 
@@ -158,11 +158,18 @@ fn failure(record: &Block) -> Option<ErrorBlock> {
     }
 }
 
-/// What a `user` block or a steer tells of who wrote it.
+/// What a block of [`Kind::UserInput`] tells of who sent it; none for any
+/// other.
 pub fn user_input(block: &Block) -> Option<UserInput> {
+    if !Kind::UserInput.holds(block) {
+        return None;
+    }
     match block {
         Block::User(user) => Some(user.sent_by.clone()),
-        Block::Steer(_) => Some(None),
-        _ => None,
+        Block::AgentMessage(agent) => match &agent.message.event {
+            AgentMessageEvent::Plugin { sent_by, .. } => Some(Some(sent_by.clone())),
+            _ => None,
+        },
+        _ => Some(None),
     }
 }

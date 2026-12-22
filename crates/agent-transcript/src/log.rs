@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::{
     PatchBatch, is_interruption, reply_markdown::named_pictures,
-    cut::{ended_turn_answer, from_another_conversation, turn_of},
+    cut::{ended_turn_answer, turn_of},
     earlier::Earlier,
     journal::{DirtyRows, Journal, patch_index},
 };
@@ -1211,19 +1211,17 @@ pub fn kept(old: &[Block], new: &[Block]) -> usize {
 }
 
 /// Whether the user asked for the turn `block`, its first input, opens: the
-/// user's own message or steer did, a plugin's message or another
-/// conversation's did not, and any other input, a command's report, a
-/// subagent's message, another conversation's notice that the work this one
-/// asked of it ended, a resume, opens a turn of the work it continues, which
-/// `continues_users` tells: whether the latest message of the user or a
-/// plugin before it is the user's.
+/// user's own message or steer did, a plugin's message did not, and any other
+/// input, a command's report, a subagent's message, a plugin's notice that
+/// something the work waited for ended, a resume, opens a turn of the work it
+/// continues, which `continues_users` tells: whether the latest message of
+/// the user or a plugin before it is the user's.
 fn opens_asked(block: &Block, continues_users: impl FnOnce() -> bool) -> bool {
     match block {
         Block::Steer(_) => true,
         Block::User(user) => user.sent_by.is_none(),
         Block::AgentMessage(message)
-            if from_another_conversation(message)
-                && !matches!(message.message.event, jush_shared_types::AgentMessageEvent::Completion { .. }) =>
+            if matches!(message.message.event, jush_shared_types::AgentMessageEvent::Plugin { continues: false, .. }) =>
         {
             false
         }

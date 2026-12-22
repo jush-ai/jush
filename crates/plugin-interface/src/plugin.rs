@@ -199,6 +199,7 @@ impl Plugin for CommandPlugin {
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
+                Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {
                     Err(PluginError::undeclared("package messages"))
                 }
@@ -241,6 +242,7 @@ impl Plugin for NoRequests {
             Request::Opened { .. } => "opened",
             Request::BeforeCommand { .. } => "before command",
             Request::Subagents { .. } => "subagents",
+            Request::ReadableHistory { .. } => "readable_history",
             Request::PackageMessage { .. } | Request::PackageLost { .. } => "package messages",
         };
         Box::pin(async move { Err(PluginError::undeclared(what)) })

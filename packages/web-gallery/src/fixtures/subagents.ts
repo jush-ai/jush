@@ -601,7 +601,7 @@ export const BUBBLES_ROOT = 'gallery-bubbles'
  */
 function agentSays(
   id: string,
-  sender: { id: string, number: number, description: string, conversation?: { id: string, title: string } },
+  sender: { id: string, number: number, description: string },
   recipient: string,
   createdAt: string,
   content: string,
@@ -623,12 +623,26 @@ const NOTES = { id: 'ag-notes', number: 3, description: 'Tidy the release notes'
 const REVIEW = { id: 'ag-review', number: 4, description: 'Review the notes' }
 const LINKS = { id: 'ag-links', number: 5, description: 'Check the links' }
 const MAIN = { id: BUBBLES_ROOT, number: 0, description: 'root session' }
-/** The main agent of another conversation of the user, which messages this one. */
-const COORDINATOR = {
-  id: 'gallery-coordinate',
-  number: 0,
-  description: 'root session',
-  conversation: { id: 'gallery-coordinate', title: 'Coordinate the release' },
+/** Another conversation of the user, whose main agent messages this one. */
+const COORDINATE = { conversation: 'gallery-coordinate', title: 'Coordinate the release' }
+
+/** A message the conversations plugin brings from another conversation, with what it says of it as `facts`. */
+function conversationSays(
+  id: string,
+  facts: Record<string, string | number>,
+  createdAt: string,
+  content: string,
+  continues = false,
+): Block {
+  const message: AgentMessage = {
+    id,
+    sender: null,
+    recipientId: BUBBLES_ROOT,
+    timestamp: createdAt,
+    content,
+    event: { type: 'plugin', sentBy: { plugin: 'conversations', facts }, ...(continues ? { continues } : {}) },
+  }
+  return { type: 'agent_message', id, turnId: `${id}-turn`, createdAt, model: demoModel, message }
 }
 
 /**
@@ -715,13 +729,8 @@ export function bubbleAgents(report: boolean): SubagentRecord[] {
   ]
 }
 
-/** The main agent of another conversation, which this one asked to wake it when done. */
-const LOGIN = {
-  id: 'gallery-login',
-  number: 0,
-  description: 'root session',
-  conversation: { id: 'gallery-login', title: 'Stabilize the login test' },
-}
+/** Another conversation, which this one asked to wake it when done. */
+const LOGIN = { conversation: 'gallery-login', title: 'Stabilize the login test' }
 
 /**
  * The end of a turn of Stabilize the login test, which this conversation's
@@ -729,17 +738,13 @@ const LOGIN = {
  * a receipt row whose title opens that conversation at the turn's end.
  */
 function loginDone(createdAt: string): Block {
-  const id = `done:${LOGIN.id}:login-end:${BUBBLES_ROOT}`
-  const message: AgentMessage = {
-    id,
-    sender: { ...LOGIN, round: 1 },
-    recipientId: BUBBLES_ROOT,
-    timestamp: createdAt,
-    content: 'The work a message from this agent started in conversation “Stabilize the login test” (gallery-login) ended; its last turn ended with an answer:\n\nThe login test passed 20 runs in a row after the cookie rename.',
-    event: { type: 'completion', outcome: 'completed' },
-    origin: null,
-  }
-  return { type: 'agent_message', id, turnId: `${id}-turn`, createdAt, model: demoModel, message }
+  return conversationSays(
+    `done:${LOGIN.conversation}:login-end:${BUBBLES_ROOT}`,
+    { ...LOGIN, ended: 'finished' },
+    createdAt,
+    'The work a message from this agent started in conversation “Stabilize the login test” (gallery-login) ended; its last turn ended with an answer:\n\nThe login test passed 20 runs in a row after the cookie rename.',
+    true,
+  )
 }
 
 /**
@@ -758,13 +763,11 @@ export function bubblesMainBlocks(): Block[] {
     text('bubbles-started', ago(195_000), 'Tidy the release notes and Review the notes are at work. I asked the tidy to keep the Upgrading heading.'),
     ...inRun(agentSays('bubbles-from-notes', NOTES, BUBBLES_ROOT, ago(180_000), 'I will keep the Upgrading heading.', 'ag-notes-ack')),
     text('bubbles-text', ago(90_000), 'The release notes are tidied, and the review found one broken table, now fixed.'),
-    agentSays(
+    conversationSays(
       'bubbles-from-coordinator',
-      COORDINATOR,
-      BUBBLES_ROOT,
+      { ...COORDINATE, agent: 0, origin: 'coordinate-send' },
       ago(60_000),
       'The checkout fix is merged. Check that the release notes mention it.',
-      'coordinate-send',
     ),
     ...inRun(
       shell('bubbles-answer', ago(40_000), 'Tell Coordinate the release the notes mention the fix', 'Sent to “Coordinate the release”', 'completed', 'jush conversation send gallery-coordinate'),

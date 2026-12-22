@@ -36,7 +36,7 @@ use jush_provider_common::{
     ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits, RequestPurpose, ToolDefinition,
 };
 use jush_shared_types::{Attribution, Labels, opened_assignment, SentBy, MessageComment,
-    AgentAccount, AgentMessage, BlobRef, Block, BlockId, Clock, CommandId, CommandReport, FailureSource, ReportEvent,
+    AgentAccount, AgentMessage, AgentMessageEvent, BlobRef, Block, BlockId, Clock, CommandId, CommandReport, FailureSource, ReportEvent,
     ModelSelection, NodeId, PendingCall, PendingSteer, ProviderErrorDiagnostics, QueuedMessage, SessionPhase,
     ShellToolView, ShellViewStatus, Timestamp, ToolResultContentBlock, ToolView, TurnId, UserContentBlock,
     WakeupPlacement,
@@ -1129,15 +1129,19 @@ impl SessionCore {
             || self.transcript.has_user_turn(id)
     }
 
-    /// Whether the session took input under `id` already, sent either way:
-    /// a message running, queued or written as its turn's `user` block, or
-    /// a steer pending or written as its block. Messages and steers share
-    /// one id space, as a steer opens a turn under its id and a pending one
-    /// becomes a queued message under it when the session closes; input
-    /// sent again under an id, after its answer was lost, is taken once.
+    /// Whether the session took input under `id` already, sent any way: a
+    /// message running, queued or written as its turn's `user` block, or a
+    /// steer or an agent message pending or written as its block. Messages
+    /// and steers share one id space, as a steer opens a turn under its id
+    /// and a pending one becomes a queued message under it when the session
+    /// closes; input sent again under an id, after its answer was lost, is
+    /// taken once.
     pub(super) fn took(&self, id: &BlockId) -> bool {
         let turn = TurnId::try_from(id.as_str().to_owned()).expect("a block id is not empty");
-        self.inputs.has_steer(id) || self.transcript.holds_steer(id) || self.knows_turn(&turn)
+        self.inputs.contains(id.as_str())
+            || self.transcript.holds_steer(id)
+            || matches!(self.transcript.find(id), Some(Block::AgentMessage(_)))
+            || self.knows_turn(&turn)
     }
 
     /// Starts the next turn with the first human steer that waits, which no
@@ -1503,6 +1507,15 @@ impl SessionCore {
     /// retry and a rerun start an action of their own, as a turn does.
     pub(super) fn action_wrote(&self, id: &BlockId) -> bool {
         matches!(&self.activity, Activity::Running(run) if run.contexts.contains(id))
+    }
+
+    /// The turn [`Self::runs_turn`] tells of while the session is open.
+    pub(super) fn unfinished_turn(&self) -> Option<&TurnId> {
+        match &self.activity {
+            Activity::Running(run) => Some(&run.turn),
+            Activity::Finishing { turn, .. } => Some(turn),
+            _ => self.unstored_interruption.as_ref(),
+        }
     }
 
     /// Whether the turn `turn` runs as clients see it: its action runs, or
@@ -2258,7 +2271,8 @@ impl SessionCore {
     ///
     /// A message the session already has, pending or written, is admitted once:
     /// the same content counts as admitted, other content under its id is
-    /// refused. `stored` is the block of the message's id before the window, as
+    /// refused, except a plugin's, whose id alone names it. `stored` is the
+    /// block of the message's id before the window, as
     /// the store holds it, when there is one.
     pub(super) fn admit_agent_message(
         &mut self,
@@ -2282,7 +2296,8 @@ impl SessionCore {
             })
         });
         if let Some(existing) = existing {
-            if existing != &message {
+            let plugins = |message: &AgentMessage| matches!(message.event, AgentMessageEvent::Plugin { .. });
+            if existing != &message && !(plugins(existing) && plugins(&message)) {
                 return Err(AgentMessageError::DifferentContent);
             }
             self.wake();

@@ -33,6 +33,7 @@ jush-core = { path = "../core" }
 jush-backend-database = { path = "../backend-database" }
 jush-core-store = { path = "../core-store" }
 jush-plugin-interface = { path = "../plugin-interface" }
+jush-plugin-conversations = { path = "../plugin-conversations" }
 jush-plugin-credentials = { path = "../plugin-credentials/plugin" }
 jush-plugin-instructions = { path = "../plugin-instructions/plugin" }
 jush-plugin-notifications = { path = "../plugin-notifications/plugin" }

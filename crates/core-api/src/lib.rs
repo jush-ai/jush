@@ -131,6 +131,7 @@ pub fn routes() -> Router<Api> {
         .route("/history/search", get(search::history))
         .route("/usage/totals", get(usage::totals))
         .route("/usage/report", get(usage::report))
+        .route("/usage/calls", get(usage::calls))
         .route("/commands/history", get(command_history::read))
         .route("/conversations", get(conversations::list).post(conversations::create))
         .route("/conversations/batch", post(conversations::batch))

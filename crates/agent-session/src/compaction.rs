@@ -59,7 +59,7 @@ use super::{
 /// there is one.
 pub const COMPACTION_SUMMARY_INSTRUCTION: &str = "Summarize the conversation above as a concise working-memory checkpoint another model continues the work from. Output only the summary: do not continue the conversation, answer anything in it, or call a tool.
 
-This is working memory, not an archive. The resuming model still has its system instructions, the context that comes again after this summary, such as project instructions, the device's files, the user's recent messages as they were written beside this summary, and `jush conversation history` to search, read, or open anything left out. Capture what the user's messages mean for the work, not their words. Keep only what the next turns actively need; omit rules already in the system instructions, detail easily re-read from the device or history, and anything inactive or superseded.
+This is working memory, not an archive. The resuming model still has its system instructions, the context that comes again after this summary, such as project instructions, the device's files, the user's recent messages as they were written beside this summary, and `jush history` to search, read, or open anything left out. Capture what the user's messages mean for the work, not their words. Keep only what the next turns actively need; omit rules already in the system instructions, detail easily re-read from the device or history, and anything inactive or superseded.
 
 ## Goal
 ## The user's constraints and preferences
@@ -67,7 +67,7 @@ This is working memory, not an archive. The resuming model still has its system 
 Active decisions, why, and what was ruled out.
 ## Progress
 ### Done
-Active-task milestones; condense finished earlier tasks to a one-line cue for `jush conversation history`.
+Active-task milestones; condense finished earlier tasks to a one-line cue for `jush history`.
 ### In progress
 ## Next steps
 Short ordered steps, high-level for later phases.

@@ -1,12 +1,13 @@
-//! Input one agent of a tree sends another.
+//! Input an agent takes at its next boundary: another agent of its tree sends
+//! it, or a plugin, the user or Jush does.
 //!
 //! The input is one of:
 //!
 //! - an explicit message, or the notice of a child's end, which carries what the
-//!   child wrote; an explicit message may come from an agent of another
-//!   conversation of the user (`jush conversation send`), and so may the notice
-//!   that the turn such a message asked about ended, which carries the turn's
-//!   last answer (`--wake-when-done`);
+//!   child wrote;
+//! - a plugin's message, which joins the running turn as an agent's does
+//!   (`PortMessage::Send` of `crates/plugin-interface`), such as one from an
+//!   agent of another conversation;
 //! - the user's decision on a permission request, which reaches the agent that
 //!   asked the same way;
 //! - the user's move of the conversation, which the user tells the root of;
@@ -31,7 +32,7 @@ use std::{fmt, str::FromStr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockId, MAX_SAFE_INTEGER, NodeId, Timestamp, TurnId, is_blank};
+use crate::{BlockId, MAX_SAFE_INTEGER, NodeId, SentBy, Timestamp, TurnId, is_blank};
 
 /// A message between agents. The supervisor supplies the sender from the
 /// invoking node, so a model cannot impersonate another sender.
@@ -39,17 +40,17 @@ use crate::{BlockId, MAX_SAFE_INTEGER, NodeId, Timestamp, TurnId, is_blank};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentMessage {
     /// The id of the `agent_message` block the message becomes. A
-    /// completion's id is its [`CompletionId`], or for the end of another
-    /// conversation's turn, its [`done_id`]; a permission decision's is
+    /// completion's id is its [`CompletionId`]; a plugin's message's is the
+    /// one the plugin gave it; a permission decision's is
     /// `permission:<request id>`; a move the user told of `moved:<revision>`,
     /// the execution-context revision the move made; a failed move's
     /// `move-failed:<move id>`.
     #[garde(custom(names_completed_round(&self.sender, &self.event)))]
     pub id: BlockId,
-    /// The agent that sent it; none for the user's permission decision and
-    /// move, and Jush's notice of a failed move.
+    /// The agent that sent it; none for a plugin's message, the user's
+    /// permission decision and move, and Jush's notice of a failed move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[garde(custom(sent_by_an_agent_unless_the_products(&self.event)), dive)]
+    #[garde(custom(sent_by_an_agent_unless_another_did(&self.event)), dive)]
     pub sender: Option<Sender>,
     #[garde(skip)]
     pub recipient_id: NodeId,
@@ -75,8 +76,8 @@ pub struct AgentMessage {
     /// The program's labels of the work the message hands or tells of
     /// (`crate::UserBlock`'s `labels`): for an explicit message, those of the
     /// sending agent's work (`crate::Block::labels`); for a child's end, those
-    /// of its work as it closed; for the end of another conversation's work,
-    /// those of the message that asked for it. Omitted when there are none.
+    /// of its work as it closed; for a plugin's message, those the plugin
+    /// gave it. Omitted when there are none.
     #[serde(default, skip_serializing_if = "crate::Labels::is_empty")]
     #[garde(custom(crate::check_labels))]
     pub labels: crate::Labels,
@@ -103,36 +104,11 @@ pub struct Sender {
     /// The sender's round: 1 for its first run, one more at each reopen.
     #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
     pub round: u64,
-    /// The conversation the sender is an agent of, when it is not the
-    /// recipient's: `jush conversation send` reached the recipient from it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[garde(dive)]
-    pub conversation: Option<SenderConversation>,
-}
-
-/// Another conversation of the user a message came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SenderConversation {
-    /// The conversation's id, which also names its tree's root.
-    #[garde(skip)]
-    pub id: NodeId,
-    /// Its title when the message was sent, as the recipient read it; none
-    /// for a conversation that had none yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[garde(skip)]
-    pub title: Option<String>,
-    /// The sending agent wakes when the turn this message starts or joins
-    /// ends (`jush conversation send --wake-when-done`), with that turn's
-    /// last answer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[garde(skip)]
-    pub wakes: bool,
 }
 
 /// What an agent message is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum AgentMessageEvent {
     /// An explicit communication between live agents.
     Message {},
@@ -140,6 +116,24 @@ pub enum AgentMessageEvent {
     Completion {
         #[garde(skip)]
         outcome: CompletionOutcome,
+    },
+    /// A plugin's message, which joins the turn that runs or opens one.
+    Plugin {
+        /// The plugin, and what it says of the message for the page.
+        #[garde(dive)]
+        sent_by: SentBy,
+        /// What the model reads before the body, such as who sent it; the
+        /// page does not show it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(skip)]
+        lead: Option<String>,
+        /// It tells of the end of something the agent's work waited for, as
+        /// a child's end does, so the turn it opens is one the user asked
+        /// for when that work was; the turn any other message of a plugin
+        /// opens is not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[garde(skip)]
+        continues: bool,
     },
     /// The decision on a permission request the recipient, or a subagent of
     /// it that closed since, raised. Only releases that asked the user for
@@ -251,16 +245,6 @@ pub struct CompletionId {
 
 const COMPLETION_PREFIX: &str = "subagent:";
 
-const DONE_PREFIX: &str = "done:";
-
-/// The id of the notice that the turn of `conversation`'s root ending at
-/// `end` ended, for the agent `waking` of another conversation, whose
-/// message asked about it: `done:<conversation>:<end>:<waking>`. One agent
-/// hears of one end once, however many of its messages the turn took.
-pub fn done_id(conversation: &NodeId, end: &BlockId, waking: &NodeId) -> BlockId {
-    BlockId::try_from(format!("{DONE_PREFIX}{conversation}:{end}:{waking}")).expect("a done id is never empty")
-}
-
 impl CompletionId {
     /// The id of the block the receipt becomes.
     pub fn block_id(&self) -> BlockId {
@@ -303,14 +287,14 @@ impl FromStr for CompletionId {
 }
 
 /// The user sends a permission decision and a move, Jush a failed move's
-/// notice, and an agent every other message.
-fn sent_by_an_agent_unless_the_products(
+/// notice, a plugin its own, and an agent every other message.
+fn sent_by_an_agent_unless_another_did(
     event: &AgentMessageEvent,
 ) -> impl FnOnce(&Option<Sender>, &()) -> garde::Result + '_ {
     move |sender, _| {
-        match (sender, event.is_from_product()) {
+        match (sender, event.is_from_product() || matches!(event, AgentMessageEvent::Plugin { .. })) {
             (Some(_), true) => Err(garde::Error::new(
-                "a permission decision, a move or a failed move's notice names no agent sender",
+                "a plugin's message, a permission decision, a move or a failed move's notice names no agent sender",
             )),
             (None, false) => Err(garde::Error::new("an agent message names its sender")),
             _ => Ok(()),
@@ -330,8 +314,7 @@ fn comes_from_its_sender(
     }
 }
 
-/// A completion's id names the round of its sender that it completes, or
-/// for another conversation's turn, the end it tells of ([`done_id`]).
+/// A completion's id names the round of its sender that it completes.
 fn names_completed_round<'a>(
     sender: &'a Option<Sender>,
     event: &'a AgentMessageEvent,
@@ -343,15 +326,6 @@ fn names_completed_round<'a>(
         let Some(sender) = sender else {
             return Ok(());
         };
-        if let Some(conversation) = &sender.conversation {
-            let prefix = format!("{DONE_PREFIX}{}:", conversation.id);
-            if !id.as_str().starts_with(&prefix) {
-                return Err(garde::Error::new(format!(
-                    "the end of another conversation's turn has an id that starts {prefix}"
-                )));
-            }
-            return Ok(());
-        }
         let expected = CompletionId {
             child: sender.id.clone(),
             round: sender.round,
@@ -365,7 +339,7 @@ fn names_completed_round<'a>(
     }
 }
 
-/// An explicit message, a permission decision and a move have a body.
+/// Every message but a completion has a body.
 fn has_body_when_explicit(
     event: &AgentMessageEvent,
 ) -> impl FnOnce(&str, &()) -> garde::Result + '_ {

@@ -172,6 +172,18 @@ export interface PluginDefinition {
     request: Extract<PluginRequest, { type: 'before_command' }>,
     port: PluginPort,
   ): Promise<CommandRefusal | void> | CommandRefusal | void
+  /**
+   * Whether an agent of `conversation` may read the history of `other`,
+   * another conversation of the core. While a plugin has it, `jush history`
+   * takes `--conversation <id>`, and each use asks, also about an ID that no
+   * conversation has; one plugin that answers true is enough. False, an error
+   * and no answer within 10 seconds let the agent read what it reads for a
+   * conversation that does not exist.
+   */
+  readableHistory?(
+    request: Extract<PluginRequest, { type: 'readable_history' }>,
+    port: PluginPort,
+  ): Promise<boolean> | boolean
   /** Every user has it on, and no one can turn it off. */
   fixed?: boolean
 }
@@ -225,6 +237,7 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     // plugin that asks for it, and serves the others.
     ...(definition.beforeCommand === undefined ? {} : { beforeCommand: true }),
     ...(definition.subagents === undefined ? {} : { subagents: true }),
+    ...(definition.readableHistory === undefined ? {} : { readableHistory: true }),
   }
   return { manifest, definition }
 }
@@ -542,6 +555,11 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
       const decision = await definition.beforeCommand(call, port)
       return { type: 'command_decision', ...(decision ? { refusal: decision.refuse } : {}) }
     }
+    case 'readable_history':
+      if (definition.readableHistory === undefined) {
+        throw undeclared('answer to whether a history may be read')
+      }
+      return { type: 'readable_history', readable: await definition.readableHistory(call, port) }
     default:
       throw undeclared(call.type)
   }

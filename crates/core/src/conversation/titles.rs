@@ -250,7 +250,7 @@ impl Core {
     /// Titles the user's conversation `record` after its first message, when
     /// its title is still the placeholder: the message's start at once, and
     /// a request beside the first turn to the user's small model.
-    pub(crate) async fn title_first_message(
+    pub async fn title_first_message(
         &self,
         record: &ConversationRecord,
         content: &[ClientContent],

@@ -111,6 +111,18 @@ pub enum Request {
         user: UserId,
         conversation: ConversationId,
     },
+    /// An agent of `conversation` is about to read the history of `other`,
+    /// another conversation of the core, and the plugin, which declares
+    /// [`crate::Manifest::readable_history`] and the user has on, says with
+    /// [`Reply::ReadableHistory`] whether it may. One plugin that allows it is
+    /// enough. Refused, the agent reads what it reads for a conversation that
+    /// does not exist. `other` may be an ID that no conversation has, so the
+    /// time an answer takes does not tell which exist.
+    ReadableHistory {
+        user: UserId,
+        conversation: ConversationId,
+        other: ConversationId,
+    },
     /// The plugin declares a project search: it searches `directory`, the
     /// conversation's project directory, on its primary device, with the port's
     /// reads, and answers what it found and what tells of a change to it.
@@ -359,6 +371,8 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offer: Option<SubagentOffer>,
     },
+    /// Whether an agent may read another conversation's history.
+    ReadableHistory { readable: bool },
     /// The page state, valid against its scope's declared schema.
     State { state: Value },
     /// A page call's result, valid against the method's result schema.

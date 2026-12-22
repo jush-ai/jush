@@ -1108,17 +1108,29 @@ impl AgentSession {
 
     /// Where the turn `turn` stands while the session alone tells it: its
     /// message queued, or its action running until its closing save has
-    /// committed. None otherwise: the store then holds the turn as it stands.
+    /// committed. For the id of a message that joins a turn, the message
+    /// waiting for a boundary, or the turn that read it running. None
+    /// otherwise: the store then holds the turn as it stands.
     pub fn live_turn(&self, turn: &TurnId) -> Option<LiveTurn> {
+        let message = BlockId::try_from(turn.as_str()).expect("a turn id is not empty");
         self.shared.read(|core| {
-            if core.queued_messages().iter().any(|message| message.id == *turn) {
-                Some(LiveTurn::Queued)
-            } else if core.runs_turn(turn) {
-                Some(LiveTurn::Running)
-            } else {
-                None
+            if core.queued_messages().iter().any(|queued| queued.id == *turn) {
+                return Some(LiveTurn::Queued);
+            }
+            if core.runs_turn(turn) {
+                return Some(LiveTurn::Running);
+            }
+            match core.transcript.find(&message) {
+                Some(Block::AgentMessage(joined)) => core.runs_turn(&joined.turn_id).then_some(LiveTurn::Running),
+                Some(_) => None,
+                None => core.inputs.contains(message.as_str()).then_some(LiveTurn::Queued),
             }
         })
+    }
+
+    /// The turn that runs, until its closing save has committed.
+    pub fn unfinished_turn(&self) -> Option<TurnId> {
+        self.shared.read(|core| core.unfinished_turn().cloned())
     }
 
     /// Takes the turns the user asked for that ended with an answer or an

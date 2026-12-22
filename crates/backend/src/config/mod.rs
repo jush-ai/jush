@@ -94,6 +94,7 @@ use self::secret::InstanceSecret;
 /// The context sources among them are asked in this order.
 pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
     let mut plugins = jush_core::builtins::plugins(data_dir);
+    plugins.push(Box::new(jush_plugin_conversations::Conversations::new()));
     plugins.push(Box::new(jush_plugin_instructions::Instructions::new()));
     plugins.push(Box::new(jush_plugin_pins::Pins::new()));
     plugins.push(Box::new(jush_plugin_workflows::Workflows::new()));

@@ -337,6 +337,8 @@ function receiptVariant(message: AgentMessage): string {
       return 'move failed'
     case 'permission':
       return event.action.includes(' and ') ? `${event.outcome}, two categories` : event.outcome
+    case 'plugin':
+      return `from the plugin ${event.sentBy.plugin}`
     default:
       return event.outcome
   }

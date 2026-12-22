@@ -11,7 +11,7 @@ use jush_agent_session::LiveTurn;
 use jush_core_store::StorageError;
 use jush_core_store::{tree::{self, Terminal, Transcript}};
 use jush_conversation_lane_protocol::{CacheChart, ShellStatus, index_u32};
-use jush_shared_types::{NodeId, TurnId};
+use jush_shared_types::{NodeId, SessionPhase, TurnId};
 use jush_web_api_protocol::conversations::{TranscriptPage, TurnState};
 use jush_web_api_protocol::ids::ConversationId;
 
@@ -23,7 +23,7 @@ use jush_core_device_access::root_of;
 impl Core {
     /// Where the turn `turn` of the conversation `id`'s agent `node`, the
     /// main agent for none, stands, by the id of the message that started
-    /// it: queued or running as the agent's session tells while it is live,
+    /// or joined it: queued or running as the agent's session tells while it is live,
     /// and otherwise as the store holds it, the turn's end and answer
     /// included; none when the agent holds no turn of it.
     pub(crate) async fn agent_turn(
@@ -40,12 +40,21 @@ impl Core {
             Some(LiveTurn::Running) => return Ok(Some(tree::TurnState::Running)),
             None => {}
         }
-        let live = live.is_some();
+        let held = live.is_some();
+        let running = live.as_ref().and_then(|live| live.session().unfinished_turn());
         let turn = turn.clone();
-        Ok(self.store().databases()
-            .read(id, move |connection| tree::turn(connection, &node, &turn, live))
+        let stored = self.store().databases()
+            .read(id, move |connection| tree::turn(connection, &node, &turn, held, running.as_ref()))
             .await?
-            .flatten())
+            .flatten();
+        // A checkpoint may be older than the session's phase.
+        Ok(match (stored, live) {
+            (Some(tree::TurnState::Queued | tree::TurnState::Running), Some(live)) => Some(match live.session().phase() {
+                SessionPhase::Idle => tree::TurnState::Queued,
+                _ => tree::TurnState::Running,
+            }),
+            (stored, _) => stored,
+        })
     }
 
     /// [`Core::agent_turn`] of the main agent as

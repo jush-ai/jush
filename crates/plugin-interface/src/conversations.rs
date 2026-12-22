@@ -8,7 +8,41 @@ use jush_web_api_protocol::ids::ConversationId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Where a turn stands, by the id of the message that started it.
+/// How a plugin's message reaches an agent ([`crate::PortMessage::Send`]).
+/// Each way opens a turn at once when none runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Delivery {
+    /// It waits behind the running turn and what waits there, and opens a
+    /// turn of its own, as a message from the composer does.
+    #[default]
+    Queue,
+    /// It ends the running turn at its next boundary and opens the next one,
+    /// as a waiting message the user sends now does.
+    Now,
+    /// It joins the running turn at its next boundary, as another agent's
+    /// message does, and cuts nothing short.
+    Join {
+        /// What the model reads before the text, such as who sent it, and
+        /// the page does not show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead: Option<String>,
+        /// It tells of the end of something the agent's work waited for. The
+        /// turn it opens is then one the user asked for when that work was;
+        /// the turn any other message of a plugin opens is not, and notifies
+        /// nobody.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continues: bool,
+    },
+}
+
+/// Where a turn stands, by the id of the message that started it, or that
+/// joined it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "state",
@@ -17,17 +51,13 @@ use serde::{Deserialize, Serialize};
     deny_unknown_fields
 )]
 pub enum TurnStanding {
-    /// Its message waits in the agent's queue.
+    /// Its message waits for the agent to take it, or for a failed turn that
+    /// took it to go on.
     Queued,
     Running,
-    /// It ended with an answer, the agent's last text, or an error; a turn
-    /// the user stopped tells what the agent wrote before the Stop.
-    Ended {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        answer: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<TurnError>,
-    },
+    /// It ended; a turn the user stopped tells what the agent wrote before the
+    /// Stop.
+    Ended { turn: EndedTurn },
 }
 
 /// The error that ended a turn, as its `error` block says it.
@@ -40,7 +70,7 @@ pub struct TurnError {
     pub code: Option<String>,
 }
 
-/// A turn of a conversation's main agent that ended.
+/// An agent's turn that ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EndedTurn {
@@ -82,7 +112,7 @@ pub fn turn_end_words(conversation: &ConversationId, turn: &EndedTurn) -> String
                 let mut text = format!("ended with an answer:\n\n{}", shown.trim_end());
                 if cut {
                     text.push_str(&format!(
-                        "\n\n(Its first 16 KB; `jush conversation history --conversation {conversation}` reads the rest.)"
+                        "\n\n(Its first 16 KB; `jush history search --conversation {conversation} --from agent <words of it>` finds its index, and `jush history read --conversation {conversation} <index>..<index>` prints it whole.)"
                     ));
                 }
                 text

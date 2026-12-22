@@ -344,7 +344,7 @@ impl Core {
 
 /// Which conversations a listing or search covers, and how they order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ListScope {
+pub enum ListScope {
     /// Active and archived conversations, newest change first.
     All,
     /// Archived conversations alone, last archived first.
@@ -352,7 +352,7 @@ pub(crate) enum ListScope {
 }
 
 impl ListScope {
-    pub(crate) async fn load(self, store: &CoreStore) -> Result<Vec<ConversationRecord>, StorageError> {
+    pub async fn load(self, store: &CoreStore) -> Result<Vec<ConversationRecord>, StorageError> {
         let archived = match self {
             Self::All => None,
             Self::Archived => Some(true),
@@ -360,7 +360,7 @@ impl ListScope {
         store.conversations(archived).await
     }
 
-    pub(crate) fn sort(self, records: &mut [ConversationRecord]) {
+    pub fn sort(self, records: &mut [ConversationRecord]) {
         match self {
             Self::All => records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id))),
             Self::Archived => records.sort_by(|a, b| b.archived_at.cmp(&a.archived_at).then_with(|| a.id.cmp(&b.id))),
@@ -433,7 +433,7 @@ pub async fn search(
 
 /// The records of the user's conversations in `scope` that match `query`, at most
 /// `RESULTS_MAX`, from the search index alone.
-pub(crate) async fn search_records(
+pub async fn search_records(
     store: &CoreStore,
     query: &SearchText,
     scope: ListScope,

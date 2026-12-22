@@ -7,6 +7,46 @@ import { around, find, t } from './locales/text'
 import { conversationTitle } from './conversation-title'
 import { agentName } from './subagents'
 
+/** The plugin whose messages come from the user's other conversations. */
+const CONVERSATIONS = 'conversations'
+
+/**
+ * What the conversations plugin says of its message: the other conversation,
+ * by its id and its title then, and either the agent of it that sent the
+ * message, with the block of the call that did, or how the work this
+ * conversation started there ended.
+ */
+interface OtherConversation {
+  id: string
+  title: string | null
+  /** The subagent that sent the message; null for the main agent, and for an end. */
+  node: string | null
+  origin: string | null
+  ended: 'finished' | 'failed' | 'stopped' | null
+}
+
+/** The other conversation `message` came from; null for any other message. */
+export function fromConversation(message: AgentMessage): OtherConversation | null {
+  const event = message.event
+  if (event.type !== 'plugin' || event.sentBy.plugin !== CONVERSATIONS) {
+    return null
+  }
+  const facts = event.sentBy.facts ?? {}
+  const text = (value: unknown): string | null => (typeof value === 'string' ? value : null)
+  const id = text(facts.conversation)
+  if (id === null) {
+    return null
+  }
+  const ended = facts.ended
+  return {
+    id,
+    title: text(facts.title),
+    node: text(facts.node),
+    origin: text(facts.origin),
+    ended: ended === 'finished' || ended === 'failed' || ended === 'stopped' ? ended : null,
+  }
+}
+
 /**
  * A receipt's row: what happened, in the user's words, and the agent it names
  * by its description. The description is an imperative title and so the
@@ -64,26 +104,36 @@ export function receiptRow(message: AgentMessage): ReceiptRow {
       return plain(t('transcript.receipt.moveFailed', {
         reason: (event.code ? codeText(event.code) : null) ?? event.reason,
       }))
-    // A message from another conversation of the user, from the main agent
-    // to one of its children, or between agents of the tree.
+    // A message from the main agent to one of its children, or between agents
+    // of the tree.
     case 'message':
-      if (message.sender?.conversation) {
-        return { notice: t('transcript.receipt.fromConversation'), title: senderName(message), inline: false, after: '', tag: null }
-      }
       return message.sender?.number === 0 ? mainAgentMessage() : named(t('transcript.receipt.fromAgent'))
-    // A child's end, or the end of another conversation's turn that a
-    // message of this agent asked to be woken for.
-    case 'completion': {
-      const conversation = message.sender?.conversation != null
+    // A child's end.
+    case 'completion':
       switch (event.outcome) {
         case 'completed':
-          return named(t(conversation ? 'transcript.receipt.conversationFinished' : 'transcript.receipt.finished'))
+          return named(t('transcript.receipt.finished'))
         case 'failed':
-          return named(t(conversation ? 'transcript.receipt.conversationFailed' : 'transcript.receipt.failed'), 'failed')
+          return named(t('transcript.receipt.failed'), 'failed')
         case 'aborted':
-          return named(t(conversation ? 'transcript.receipt.conversationStopped' : 'transcript.receipt.stopped'), 'stopped')
+          return named(t('transcript.receipt.stopped'), 'stopped')
       }
-    }
+    // A plugin's message: one from another conversation of the user, the end
+    // of the work that a message of this agent started there, or another
+    // plugin's, which the page knows by the plugin alone.
+    case 'plugin':
+      switch (fromConversation(message)?.ended) {
+        case undefined:
+          return named(t('transcript.receipt.fromPlugin'))
+        case null:
+          return named(t('transcript.receipt.fromConversation'))
+        case 'finished':
+          return named(t('transcript.receipt.conversationFinished'))
+        case 'failed':
+          return named(t('transcript.receipt.conversationFailed'), 'failed')
+        case 'stopped':
+          return named(t('transcript.receipt.conversationStopped'), 'stopped')
+      }
   }
 }
 
@@ -91,22 +141,26 @@ export function receiptRow(message: AgentMessage): ReceiptRow {
  * Whether an agent's message shows as a bubble with its words, as the brief
  * does, rather than as its receipt row: another agent's message that ended a
  * run, as the backend places one from above or beside its receiver, its parent
- * or a sibling (`crates/agent-store/src/changes.rs`). A message or a report
- * from below is a step of a run, a result the receiver reads, and keeps its
- * row, so the main agent's view shows only rows. A page's light form keeps the
- * words of such a message alone (`crates/conversation-lane-protocol/src/transcript.rs`).
+ * or a sibling (`crates/agent-store/src/changes.rs`), and a plugin's message
+ * that is no end the receiver waited for. A message or a report from below is
+ * a step of a run, a result the receiver reads, and keeps its row, so the main
+ * agent's view shows only rows. A page's light form keeps the words of such a
+ * message alone (`crates/conversation-lane-protocol/src/transcript.rs`).
  */
 export function receivedAsBubble(block: Pick<Extract<Block, { type: 'agent_message' }>, 'message' | 'run'>): boolean {
-  return block.message.event.type === 'message' && block.message.sender != null && block.run == null
+  const { event, sender } = block.message
+  const said = event.type === 'plugin' ? event.continues !== true : event.type === 'message' && sender != null
+  return said && block.run == null
 }
 
 /**
  * The name above a message's bubble, as a group chat names its members: none
  * for the main agent's, which reads as the brief does; another conversation's
- * title for a message from there, whichever of its agents sent it.
+ * title for a message from there, whichever of its agents sent it; the
+ * plugin's for any other message of one.
  */
 export function bubbleName(message: AgentMessage): string | null {
-  return message.sender?.number === 0 && !message.sender.conversation ? null : senderName(message)
+  return message.sender?.number === 0 ? null : senderName(message)
 }
 
 /**
@@ -145,13 +199,14 @@ function permissionAction(event: Extract<AgentMessage['event'], { type: 'permiss
 }
 
 /**
- * The sender a message names: the agent (`agentName`), or the conversation it
- * came from by its title then; none sent no named message.
+ * The sender a message names: the agent (`agentName`), the conversation it
+ * came from by its title then, or the plugin; none sent no named message.
  */
 function senderName(message: AgentMessage): string {
-  const sender = message.sender
-  if (sender?.conversation) {
-    return conversationTitle(sender.conversation.title ?? null)
+  const { event, sender } = message
+  if (event.type === 'plugin') {
+    const conversation = fromConversation(message)
+    return conversation ? conversationTitle(conversation.title) : event.sentBy.plugin
   }
   return sender ? agentName(sender.description, sender.number) : ''
 }
@@ -175,12 +230,16 @@ export interface ReceiptOrigin {
 
 /** Where `message` came from; none for a message no agent sent. */
 export function receiptOrigin(message: AgentMessage): ReceiptOrigin | null {
+  const conversation = fromConversation(message)
+  if (conversation) {
+    return { conversationId: conversation.id, node: conversation.node, blockId: conversation.origin }
+  }
   const sender = message.sender
   if (!sender) {
     return null
   }
   return {
-    conversationId: sender.conversation?.id ?? null,
+    conversationId: null,
     node: sender.number === 0 ? null : sender.id,
     blockId: message.origin ?? null,
   }

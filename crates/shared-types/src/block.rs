@@ -94,7 +94,7 @@ impl Block {
     /// message's, a steer's, or another agent's explicit message's, as their
     /// sender gave them; and those of the work whose end opens a turn of its
     /// own: command reports, by their first command's, and the notice of a
-    /// child's end or of another conversation's, by its message's. A call's
+    /// child's end or a plugin's of what the work waited for, by its message's. A call's
     /// labels are those of the latest such block its agent read
     /// (`crates/core-store/src/usage_report.rs`). None for any other block: a
     /// report or a notice read inside a running turn leaves the labels.
@@ -118,8 +118,12 @@ impl Block {
             Block::User(user) => (&user.labels, user.assignment_id.as_ref()),
             Block::Steer(steer) => (&steer.labels, steer.assignment_id.as_ref()),
             Block::AgentMessage(agent) => match agent.message.event {
-                crate::AgentMessageEvent::Message {} => (&agent.message.labels, agent.message.assignment_id.as_ref()),
-                crate::AgentMessageEvent::Completion { .. } if agent.opens_turn => {
+                crate::AgentMessageEvent::Message {} | crate::AgentMessageEvent::Plugin { continues: false, .. } => {
+                    (&agent.message.labels, agent.message.assignment_id.as_ref())
+                }
+                crate::AgentMessageEvent::Completion { .. } | crate::AgentMessageEvent::Plugin { continues: true, .. }
+                    if agent.opens_turn =>
+                {
                     (&agent.message.labels, agent.message.assignment_id.as_ref())
                 }
                 _ => return None,

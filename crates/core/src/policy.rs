@@ -187,6 +187,9 @@ impl LinkPolicy for CorePolicy {
                 let root = root_of(conversation);
                 let node = invocation.caller.as_ref().map_or(&root, |caller| &caller.node);
                 invocation.woken_by = core.woken_by(conversation, node);
+                invocation.call_block = invocation.caller.as_ref().and_then(|caller| {
+                    core.agent().node(&root, &caller.node)?.session().call_block(&caller.tool_use_id)
+                });
             }
             let path = invocation.path.clone();
             let handler = commands.check(&invocation).map_err(|error| commands.tell(&path, error))?.clone();

@@ -25,6 +25,7 @@ jush-backend-runners = { path = "../backend-runners" }
 jush-backend-database = { path = "../backend-database" }
 jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
+jush-plugin-conversations = { path = "../plugin-conversations" }
 jush-plugin-credentials = { path = "../plugin-credentials/plugin" }
 jush-plugin-notifications = { path = "../plugin-notifications/plugin" }
 jush-plugin-schedules = { path = "../plugin-schedules/plugin" }
@@ -51,6 +52,7 @@ rand = "0.9"
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 thiserror.workspace = true
 semver.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

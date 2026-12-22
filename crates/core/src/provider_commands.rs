@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Core;
 use super::agent_profiles::Scope;
-use crate::conversation::organize::verb;
+use crate::verbs::verb;
 use crate::conversation::product::entries;
 use crate::provider_settings::ProviderRefusal;
 

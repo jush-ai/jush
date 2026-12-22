@@ -272,14 +272,19 @@ impl Starter for ServerStarter {
 
     /// The server answers its own plugins alone: the notifications plugin's
     /// messages and the credentials plugin's requests reach the user's
-    /// browsers, and the schedules plugin names the owners of its URLs and
-    /// asks their addresses.
+    /// browsers, the schedules plugin names the owners of its URLs and asks
+    /// their addresses, and the conversations plugin reads and changes the
+    /// conversation list.
     fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
             match plugin {
                 jush_plugin_notifications::PLUGIN => self.notifications_message(message).await,
                 jush_plugin_credentials::PLUGIN => self.credentials_message(message).await,
                 jush_plugin_schedules::PLUGIN => self.schedules_message(message).await,
+                jush_plugin_conversations::PLUGIN => {
+                    let core = self.core.upgrade().ok_or("the core is closing")?;
+                    crate::conversation_list::answer(&core, message).await
+                }
                 plugin => Err(format!("the server takes no message from the plugin \"{plugin}\"")),
             }
         })

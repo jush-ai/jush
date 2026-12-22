@@ -1,8 +1,8 @@
-//! What the usage ledger's rows are called.
+//! What the usage ledger's rows are called, and what some of them add up to.
 //!
 //! A row of the ledger names its entry and account by id; [`EntryNames`] gives
-//! the names the user knows them by, for `jush conversation cost` and for
-//! Settings › Usage's report alike. The accounts of an entry another user
+//! the names the user knows them by, for the reports of a cost and for
+//! Settings › Usage's alike. The accounts of an entry another user
 //! configures are that user's, as Settings keeps them: no report names them
 //! or tells them apart.
 
@@ -10,11 +10,48 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jush_core_providers::vault::accounts as vault_accounts;
 use jush_core_providers::vault::entries::Vault;
-use jush_core_store::usage::LedgerCall;
+use jush_conversation_lane_protocol::AgentCost;
+use jush_core_store::usage::{LedgerCall, add_call};
 use jush_web_api_protocol::ids::{CredentialId, ProviderId};
+use jush_web_api_protocol::usage::{CallSum, CallTokens};
 
 use crate::Core;
 use crate::conversation::product::entries;
+
+/// A sum as it grows, call by call.
+#[derive(Default)]
+pub struct Tally {
+    requests: u64,
+    cost: AgentCost,
+}
+
+impl Tally {
+    pub fn add(&mut self, call: &LedgerCall) {
+        self.requests += 1;
+        add_call(&mut self.cost, call);
+    }
+
+    pub fn sum(&self) -> CallSum {
+        let totals = &self.cost.totals;
+        CallSum {
+            requests: self.requests,
+            tokens: CallTokens {
+                input_tokens: totals.input_tokens,
+                cache_write_tokens: totals.cache_write_tokens,
+                cache_read_tokens: totals.cache_read_tokens,
+                output_tokens: totals.output_tokens,
+                price: totals.price.total,
+            },
+        }
+    }
+}
+
+/// The calls of `calls` summed.
+pub fn sum_of<'a>(calls: impl IntoIterator<Item = &'a LedgerCall>) -> CallSum {
+    let mut tally = Tally::default();
+    calls.into_iter().for_each(|call| tally.add(call));
+    tally.sum()
+}
 
 /// What the user knows each entry and account by.
 #[derive(Default)]
@@ -102,4 +139,11 @@ impl EntryNames {
             None => self.entry(&provider),
         })
     }
+}
+
+/// The entries the user infers with that another user shares: whose accounts
+/// answer for them is the owner's to know.
+pub async fn shared_entries(core: &Core) -> BTreeSet<ProviderId> {
+    let entries = entries(core).await.unwrap_or_default();
+    entries.into_iter().filter(|entry| !Vault::manages(core.user(), entry)).map(|entry| entry.id).collect()
 }

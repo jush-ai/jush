@@ -175,6 +175,7 @@ impl Core {
                     service_tier_id: settings.service_tier_id.map(Some),
                     target: Some(draft.target.clone()),
                     plugin_options: BTreeMap::new(),
+                    started_by: None,
                     browser_profile: None,
                     system_prompt: None,
                     commands: None,

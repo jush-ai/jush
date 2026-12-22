@@ -482,7 +482,7 @@ impl CommandList {
     }
 }
 
-/// The list as its entries, a comma between two: `browser,conversation history`.
+/// The list as its entries, a comma between two: `browser,history read`.
 impl std::fmt::Display for CommandList {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let entries: Vec<String> = self.0.iter().map(|entry| entry.join(" ")).collect();

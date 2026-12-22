@@ -135,6 +135,17 @@ pub struct CreateConversation {
     #[schemars(with = "BTreeMap<String, Value>")]
     #[garde(skip)]
     pub plugin_options: BTreeMap<String, Value>,
+    /// The conversation whose agent asked for it, which the plugins that keep
+    /// something of a conversation read, such as to give it the same;
+    /// absent when no agent did.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "ConversationId")]
+    #[garde(skip)]
+    pub started_by: Option<ConversationId>,
     /// The browser profile it names, whose sign-ins it shares with every
     /// conversation that names it on its device; a profile of its own when
     /// absent.
@@ -157,7 +168,7 @@ pub struct CreateConversation {
     #[garde(inner(custom(crate::not_blank)))]
     pub system_prompt: Option<String>,
     /// The commands its agents have, by path without `jush`, such as
-    /// `browser` or `conversation history`; every command when absent.
+    /// `browser` or `history read`; every command when absent.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

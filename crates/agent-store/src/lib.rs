@@ -868,7 +868,9 @@ pub enum Kind {
     /// A block of a turn's input, which names its turn: `user`, `context`,
     /// `wakeup`, `steer`, `agent_message` or `resume`.
     Input,
-    /// What the user wrote: a `user` block or a `steer`.
+    /// What the user or a plugin sent the agent to work on: a `user` block, a
+    /// `steer`, or a plugin's message that opened its turn and continues no
+    /// earlier work.
     UserInput,
     /// A block that hands its agent work, whose labels the agent's calls
     /// carry ([`Block::labels`]): a `user` block, a `steer`, an
@@ -903,7 +905,7 @@ impl Kind {
             Self::WindowStart => &["compaction_boundary", "clear"],
             Self::Clear => &["clear"],
             Self::Input => &["user", "context", "wakeup", "steer", "agent_message", "resume"],
-            Self::UserInput => &["user", "steer"],
+            Self::UserInput => &["user", "steer", "agent_message"],
             Self::Work => &["user", "steer", "agent_message", "wakeup"],
             Self::User => &["user"],
             Self::ToolCall | Self::ExecutingCall => &["tool_call"],
@@ -932,7 +934,14 @@ impl Kind {
                     | Block::AgentMessage(_)
                     | Block::Resume(_)
             ),
-            Self::UserInput => matches!(block, Block::User(_) | Block::Steer(_)),
+            Self::UserInput => match block {
+                Block::User(_) | Block::Steer(_) => true,
+                Block::AgentMessage(agent) => {
+                    agent.opens_turn
+                        && matches!(agent.message.event, AgentMessageEvent::Plugin { continues: false, .. })
+                }
+                _ => false,
+            },
             Self::Work => block.labels().is_some(),
             Self::User => matches!(block, Block::User(_)),
             Self::ToolCall => matches!(block, Block::ToolCall(_)),
@@ -1030,7 +1039,7 @@ pub struct SwitchedBefore {
 impl CheckpointUpdate {
     /// The child rounds whose completion receipts this save carries, as
     /// waiting agent input or as `agent_message` blocks, which the save marks
-    /// delivered. The end of another conversation's turn is no child's.
+    /// delivered.
     pub fn carried_completions(&self) -> Result<Vec<CompletionId>, StoreError> {
         let waiting = self.state.agent_inputs.iter().map(|input| &input.message);
         let written = self
@@ -1045,9 +1054,6 @@ impl CheckpointUpdate {
             let AgentMessageEvent::Completion { .. } = message.event else {
                 continue;
             };
-            if message.sender.as_ref().is_some_and(|sender| sender.conversation.is_some()) {
-                continue;
-            }
             let round: CompletionId = message
                 .id
                 .as_str()

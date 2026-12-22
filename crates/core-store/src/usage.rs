@@ -36,11 +36,12 @@
 //!
 //! # A cost report
 //!
-//! `jush conversation cost` and `history cost` read a conversation's rows as
+//! `jush history cost` and Jush's server's report of a conversation read rows as
 //! [`LedgerCall`]s and sum them with [`add_call`], the sum that keeps a
 //! conversation's cost, so a report's totals are the card's. The whole
 //! conversation's rows are found by `usage_ledger_conversation`, a page of
-//! turns' by `usage_ledger_turn`.
+//! turns' by `usage_ledger_turn`. A program reads the rows one by one, a page
+//! at a time (`conversation_calls_after`).
 //!
 //! # A period's usage
 //!
@@ -70,6 +71,10 @@ use serde::{Deserialize, Serialize};
 use super::StorageError;
 use super::columns::{decode, instant, json, labels_column, to_json};
 use super::store::CoreStore;
+
+/// How many calls a page of a conversation's has: one answer holds them whole
+/// in memory.
+const CALLS_PER_PAGE: usize = 500;
 
 /// How far back the cost of a window counts.
 pub const fn window_ms(window: CostWindow) -> i64 {
@@ -445,6 +450,46 @@ impl CoreStore {
                 calls.push(ledger_call(row)?);
             }
             Ok((calls, now))
+        })
+        .await
+    }
+
+    /// A page of the conversation's rows, each with its id, in the order the
+    /// calls ended, after the row `after` or from the first, and whether more
+    /// follow; none when the conversation has no row `after`.
+    pub async fn conversation_calls_after(
+        &self,
+        conversation: ConversationId,
+        after: Option<String>,
+    ) -> Result<Option<(Vec<(String, LedgerCall)>, bool)>, StorageError> {
+        self.call(move |connection, _| {
+            let start: (i64, i64) = match after {
+                None => (i64::MIN, 0),
+                Some(after) => {
+                    let row = connection
+                        .prepare_cached("SELECT ended_at, rowid FROM usage_ledger WHERE id = ?1 AND conversation_id = ?2")?
+                        .query_row([after.as_str(), conversation.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?;
+                    let Some(row) = row else {
+                        return Ok(None);
+                    };
+                    row
+                }
+            };
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT id, {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
+                 WHERE conversation_id = ?1 AND (ended_at, rowid) > (?2, ?3)
+                 ORDER BY ended_at, rowid LIMIT ?4"
+            ))?;
+            let limit = i64::try_from(CALLS_PER_PAGE + 1).expect("a page is small");
+            let mut rows = statement.query(params![conversation.as_str(), start.0, start.1, limit])?;
+            let mut calls = Vec::new();
+            while let Some(row) = rows.next()? {
+                calls.push((row.get("id")?, ledger_call(row)?));
+            }
+            let more = calls.len() > CALLS_PER_PAGE;
+            calls.truncate(CALLS_PER_PAGE);
+            Ok(Some((calls, more)))
         })
         .await
     }

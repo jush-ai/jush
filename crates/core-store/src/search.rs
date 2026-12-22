@@ -6,7 +6,7 @@
 //! each agent's transcript it was built from.
 //!
 //! - The product's search finds titles and the root's messages and answers.
-//! - `jush conversation history search` finds an agent's own rows.
+//! - `jush history search` finds an agent's own rows.
 //! - A program's search of every conversation's history finds the rows of
 //!   every agent of every conversation, within a window of their time.
 //!
@@ -167,7 +167,7 @@ pub struct Searchable {
     pub time: Timestamp,
 }
 
-/// What `jush conversation history search` looks for in an agent's
+/// What `jush history search` looks for in an agent's
 /// rows.
 #[derive(Debug, Clone)]
 pub struct HistoryQuery {
@@ -538,7 +538,7 @@ impl SearchIndex {
     }
 
     /// The texts of the conversation's agent `agent` that `query` finds: what
-    /// `jush conversation history search` finds, and the search of one
+    /// `jush history search` finds, and the search of one
     /// conversation in the search window.
     ///
     /// They are those of its kinds and between its bounds that hold every one of

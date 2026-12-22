@@ -131,6 +131,30 @@ pub fn note(command: &str, what: &str) -> String {
     format!("{command}: note: {what}\n")
 }
 
+/// A word as a shell reads it back: as it is when it holds no character a
+/// shell treats specially, otherwise in single quotes.
+pub fn shell_word(word: &str) -> String {
+    let plain = word
+        .chars()
+        .all(|character| character.is_alphanumeric() || "-_./:@+,%=".contains(character));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// A price in dollars as a cell: to a hundredth of a cent, which a call
+/// costs at the least.
+pub fn dollars(price: Option<f64>) -> Cell {
+    price.map(|price| format!("{price:.4}")).into()
+}
+
+/// A share as a percentage cell, to a tenth.
+pub fn percent(share: Option<f64>) -> Cell {
+    share.map(|share| format!("{:.1}", share * 100.0)).into()
+}
+
 /// A span of milliseconds in whole seconds, rounded to the nearest, as a
 /// column or key named with `(S)` holds it.
 pub fn seconds(milliseconds: u64) -> u64 {

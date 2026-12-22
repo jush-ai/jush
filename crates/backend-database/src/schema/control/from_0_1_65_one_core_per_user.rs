@@ -21,7 +21,8 @@
 //! instructions one of its instructions plugin, and each conversation's pinned
 //! documents one of its pins plugin. The workflow each conversation chose, with
 //! its task board, the last choices and the workflows kept of each directory
-//! become values of its workflows plugin.
+//! become values of its workflows plugin. The wakes that messages between
+//! conversations asked for become values of its conversations plugin.
 //!
 //! A core's database is written under another name and takes its own name when
 //! it is whole. The control database commits last, so a start that stops
@@ -72,7 +73,6 @@ const TABLES: &[(&str, &str)] = &[
     // A client an issuer gave the whole server: each core keeps using it.
     ("plugin_oauth_clients", "?1 = ?1"),
     ("conversations", OF_USER),
-    ("pending_wakes", "recipient_id IN (SELECT id FROM conversations WHERE user_id = ?1)"),
     ("running_jobs", OF_CONVERSATIONS),
     ("conversation_devices", OF_CONVERSATIONS),
     ("conversation_work", OF_CONVERSATIONS),
@@ -139,7 +139,7 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
     transaction.execute_batch(CONTROL_RECORDS)?;
     transaction.execute_batch(
         "DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;
-         DROP TABLE conversation_pins; DROP TABLE user_instructions;
+         DROP TABLE pending_wakes; DROP TABLE conversation_pins; DROP TABLE user_instructions;
          DROP TABLE conversation_board_rows; DROP TABLE conversation_boards; DROP TABLE device_workflows;",
     )?;
     for (table, _) in TABLES.iter().rev() {
@@ -241,6 +241,7 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
     copy_instructions(transaction, &written, user)?;
     copy_pins(transaction, &written, user)?;
     copy_workflows(transaction, &written, user)?;
+    copy_wakes(transaction, &written, user)?;
     // A usage row a media job keeps for its end named its user, and a Fork
     // under way its source's pins and workflow, which their plugins copy as
     // it is retried; one whose root had committed goes without them.
@@ -711,6 +712,64 @@ fn copy_workflows(from: &Connection, to: &Connection, user: &str) -> rusqlite::R
             "digest": "",
         });
         keep(format!("list.{device}.{}", hex::encode(Sha256::digest(&directory))), document)?;
+    }
+    Ok(())
+}
+
+/// The conversations plugin's id (`crates/plugin-conversations/src/lib.rs`).
+const CONVERSATIONS_PLUGIN: &str = "conversations";
+
+/// Writes each wake that a message to one of the user's conversations asked
+/// for as the conversations plugin keeps it
+/// (`crates/plugin-conversations/src/wakes.rs`): the value
+/// `wake.<conversation>.<message>`, with the notice that was not delivered
+/// yet.
+fn copy_wakes(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(
+        "SELECT recipient.id AS recipient, recipient.title, wake.message_id, wake.recipient_node,
+                sender.id AS sender, wake.sender_node, wake.notice
+           FROM pending_wakes wake
+           JOIN conversations recipient ON recipient.id = wake.recipient_id
+           JOIN conversations sender ON sender.id = wake.sender_id
+          WHERE recipient.user_id = ?1 AND sender.user_id = ?1 ORDER BY wake.rowid",
+    )?;
+    let mut rows = rows.query([user])?;
+    while let Some(row) = rows.next()? {
+        let recipient: String = row.get("recipient")?;
+        let message: String = row.get("message_id")?;
+        let title: String = row.get("title")?;
+        let mut wake = serde_json::json!({
+            "recipient": recipient,
+            "message": message,
+            "sender": row.get::<_, String>("sender")?,
+            "senderAgent": row.get::<_, String>("sender_node")?,
+            "sent": true,
+        });
+        if !title.is_empty() {
+            wake["title"] = title.into();
+        }
+        if let Some(node) = row.get::<_, Option<String>>("recipient_node")? {
+            wake["agent"] = node.into();
+        }
+        if let Some(notice) = row.get::<_, Option<String>>("notice")? {
+            let notice: serde_json::Value = serde_json::from_str(&notice).map_err(corrupt)?;
+            let conversation = &notice["sender"]["conversation"];
+            let mut facts = serde_json::json!({ "conversation": recipient });
+            if let Some(title) = conversation.get("title") {
+                facts["title"] = title.clone();
+            }
+            facts["ended"] = match notice["event"]["outcome"].as_str() {
+                Some("completed") => "finished",
+                Some("failed") => "failed",
+                _ => "stopped",
+            }
+            .into();
+            wake["notice"] = serde_json::json!({ "id": notice["id"], "text": notice["content"], "facts": facts });
+        }
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
+            params![CONVERSATIONS_PLUGIN, format!("wake.{recipient}.{message}"), wake.to_string()],
+        )?;
     }
     Ok(())
 }

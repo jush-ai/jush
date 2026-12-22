@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use jush_agent_server::Wake;
+use jush_agent_server::{Tree, Wake};
 use jush_command_protocol::CommandCaller;
 use jush_core_device_access::access::ConversationDevice;
 use jush_core_device_access::root_of;
@@ -27,20 +27,23 @@ use jush_core_devices::device_key::device_of;
 use jush_core_store::Selection;
 use jush_core_store::tree::{self, TurnState};
 use jush_device_interface::{Device as _, FileContents, JobCaller, OutputRecord, WhenExists, WriteOptions};
-use jush_plugin_host::{CommandAsk, CommandToRun};
+use jush_plugin_host::{CommandAsk, CommandToRun, PluginMessage};
 use jush_plugin_interface::{
-    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, PortFailure, PortRefusal, Reach, ScratchFile,
-    TurnError, TurnStanding,
+    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, PortFailure, PortRefusal, Reach,
+    ScratchFile, TurnError, TurnStanding,
 };
 use jush_runner_client::JobOrigin;
-use jush_shared_types::{B64Bytes, Block, NodeId, QueuedMessage, SentBy, StreamKind, TurnId};
+use jush_shared_types::{
+    AgentMessage, AgentMessageEvent, B64Bytes, Block, BlockId, NodeId, QueuedMessage, SentBy, StreamKind, TurnId, UserContentBlock,
+};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::Core;
+use crate::{Core, CoreDevices};
+use crate::conversation::{last_ended_turn, outcome};
 use crate::plugins::access_refusal;
 
 /// The commands plugins run now, each by its conversation, the device it
@@ -95,20 +98,93 @@ impl Core {
     }
 
     /// Gives `message` to `agent` of `conversation`, the main agent for none,
-    /// steering its running turn with `steer`, once the conversation's tree is
-    /// open; answers the agent that took it (`AgentServer::wake`).
+    /// as `delivery` says, once the conversation's tree is open; answers the
+    /// agent that took it (`AgentServer::wake`).
     pub(crate) async fn plugin_send(
         &self,
         conversation: &ConversationId,
         agent: Option<NodeId>,
-        steer: bool,
-        message: QueuedMessage,
+        delivery: Delivery,
+        message: PluginMessage,
     ) -> Result<NodeId, PortFailure> {
         self.plugin_conversation(conversation).await?.ok_or(no_such_conversation())?;
-        self.restore_tree(conversation).await.map_err(|refusal| refused(refusal.to_string()))?;
         let root = root_of(conversation);
+        let _tree = self.open_for_plugin(conversation).await?;
         let agent = agent.unwrap_or_else(|| root.clone());
+        // Sent again after a lost answer, it is not taken again, neither by
+        // an agent that ended since nor by the one above it.
+        let (asked, id) = (agent.clone(), message.id.clone());
+        let took = self.store().databases().read(conversation, move |connection| tree::took(connection, &asked, &id)).await;
+        if took.map_err(failed)?.unwrap_or(false) {
+            return Ok(agent);
+        }
+        let steer = match delivery {
+            Delivery::Queue => false,
+            Delivery::Now => true,
+            Delivery::Join { lead, continues } => {
+                self.settle_failure_hold(conversation).await;
+                let timestamp = self.services().clock.now();
+                let joining = |recipient: &NodeId| AgentMessage {
+                    id: BlockId::try_from(message.id.as_str()).expect("a turn id is not empty"),
+                    sender: None,
+                    recipient_id: recipient.clone(),
+                    timestamp,
+                    content: message.text.clone(),
+                    event: AgentMessageEvent::Plugin {
+                        sent_by: message.sent_by.clone(),
+                        lead: lead.clone(),
+                        continues,
+                    },
+                    origin: None,
+                    labels: message.labels.clone(),
+                    assignment_id: message.assignment.clone(),
+                };
+                return self.agent().wake(&root, &agent, Wake::Notice(&joining)).await.map_err(refused);
+            }
+        };
+        let message = QueuedMessage {
+            id: message.id,
+            content: vec![UserContentBlock::Text { text: message.text }],
+            comments: Vec::new(),
+            sent_by: Some(message.sent_by),
+            labels: message.labels,
+            assignment_id: message.assignment,
+        };
         self.agent().wake(&root, &agent, Wake::Queued { message, steer }).await.map_err(refused)
+    }
+
+    /// The tree of `conversation`, opened unless it is open, once it has back
+    /// what a restore gives it.
+    async fn open_for_plugin(&self, conversation: &ConversationId) -> Result<Rc<Tree<CoreDevices>>, PortFailure> {
+        let root = root_of(conversation);
+        if let Some(tree) = self.agent().ready_tree(&root).await {
+            return Ok(tree);
+        }
+        if self.is_closing() {
+            return Err(refused("the backend is shutting down"));
+        }
+        // An open goes on to its end when the plugin's request is stopped, and
+        // the close waits for it before the agent shuts down.
+        let (core, opened) = (self.this(), conversation.clone());
+        let opening = self.tree_openers().spawn_local(async move { core.restore_tree(&opened).await });
+        opening.await.map_err(failed)?.map_err(|refusal| refused(refusal.to_string()))?;
+        self.agent().tree(&root).ok_or_else(|| refused("the conversation is closing"))
+    }
+
+    /// Whether `conversation` runs now, and its main agent's latest ended
+    /// turn. One whose turn a shutdown interrupted runs until the start took
+    /// it up or left it to the user (`conversation/restart_resume.rs`).
+    pub(crate) async fn plugin_running(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<(bool, Option<EndedTurn>), PortFailure> {
+        self.plugin_conversation(conversation).await?.ok_or(no_such_conversation())?;
+        let interrupted = self.store().interrupted_turns().await.map_err(failed)?;
+        let tree = self.open_for_plugin(conversation).await?;
+        let running = tree.is_running()
+            || self.restart_resumes().contains(conversation)
+            || interrupted.iter().any(|mark| mark.conversation == *conversation);
+        Ok((running, last_ended_turn(&tree.root().session())))
     }
 
     /// Where the turn `turn` of `agent` of `conversation` stands
@@ -121,10 +197,14 @@ impl Core {
         agent: Option<NodeId>,
         turn: &TurnId,
     ) -> Result<Option<TurnStanding>, PortFailure> {
+        // Its work is being stopped, and its deletion is told once it is done.
+        if self.deleting.borrow().contains(conversation) {
+            return Err(no_such_conversation());
+        }
         let state = self.agent_turn(conversation, agent.as_ref(), turn).await.map_err(failed)?;
         if matches!(state, Some(TurnState::Queued | TurnState::Running))
             && self.agent().tree(&root_of(conversation)).is_none()
-            && let Err(refusal) = self.restore_tree(conversation).await
+            && let Err(refusal) = self.open_for_plugin(conversation).await
         {
             tracing::warn!(event = "plugin_turn.open_failed", %conversation, %refusal, "a conversation whose turn a plugin follows did not open");
         }
@@ -132,10 +212,15 @@ impl Core {
             TurnState::Queued => TurnStanding::Queued,
             TurnState::Running => TurnStanding::Running,
             TurnState::Ended { end, answer } => TurnStanding::Ended {
-                answer,
-                error: match end {
-                    Block::Error(error) => Some(TurnError { message: error.message, code: error.code }),
-                    _ => None,
+                turn: EndedTurn {
+                    id: end.id().clone(),
+                    at: end.created_at(),
+                    outcome: outcome(tree::Terminal::of(&end)),
+                    answer,
+                    error: match end {
+                        Block::Error(error) => Some(TurnError { message: error.message, code: error.code }),
+                        _ => None,
+                    },
                 },
             },
         }))

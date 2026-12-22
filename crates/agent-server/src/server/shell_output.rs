@@ -584,7 +584,7 @@ async fn output<H: DeviceResolver>(
 }
 
 impl<H: DeviceResolver> AgentServer<H> {
-    /// Page `page`, from 1, of what `jush conversation history open` shows of
+    /// Page `page`, from 1, of what `jush history open` shows of
     /// the command `id` of the conversation `root`; also how many pages there
     /// are. The conversation need not be open: an ended command is read from
     /// its store.

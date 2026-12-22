@@ -20,7 +20,7 @@
 //! schedule, or one whose end it told, is deleted with it once its message
 //! reached the conversation.
 
-use jush_plugin_interface::{PluginPort, Reach, ScratchFile, TurnStanding};
+use jush_plugin_interface::{Delivery, EndedTurn, PluginPort, Reach, ScratchFile, TurnStanding};
 use jush_shared_types::{ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::ConversationId;
 use serde_json::{Map, Value};
@@ -298,7 +298,7 @@ impl State {
                 record.agent.clone(),
                 turn,
                 text,
-                record.if_busy == IfBusy::Steer,
+                if record.if_busy == IfBusy::Steer { Delivery::Now } else { Delivery::Queue },
                 record.labels.clone(),
                 record.assignment.clone(),
                 facts(id, record, run),
@@ -421,13 +421,13 @@ impl State {
                     Ok(Some(TurnStanding::Queued | TurnStanding::Running)) => continue,
                     // Its message left the queue without running.
                     Ok(None) => run.state = RunState::Skipped,
-                    Ok(Some(TurnStanding::Ended { error: Some(error), .. })) => {
+                    Ok(Some(TurnStanding::Ended { turn: EndedTurn { error: Some(error), .. } })) => {
                         run.state = RunState::Failed;
                         run.note = Some(RunNote::TurnFailed { message: error.message, code: error.code });
                     }
                     // A run whose agent ran `jush notify send` is Notified; a
                     // stopped one tells what it wrote before the Stop.
-                    Ok(Some(TurnStanding::Ended { answer, error: None })) => {
+                    Ok(Some(TurnStanding::Ended { turn: EndedTurn { answer, error: None, .. } })) => {
                         run.state = if run.notified { RunState::Notified } else { RunState::Done };
                         run.line = answer.map(|answer| {
                             answer.chars().take(jush_web_api_protocol::push::ANSWER_START_CHARS).collect()

@@ -4993,6 +4993,7 @@ dependencies = [
  "jush-core-store",
  "jush-device-interface",
  "jush-machine-manager-protocol",
+ "jush-plugin-conversations",
  "jush-plugin-credentials",
  "jush-plugin-image",
  "jush-plugin-instructions",
@@ -5248,6 +5249,7 @@ dependencies = [
  "jush-core-store",
  "jush-core-sync",
  "jush-machine-manager-protocol",
+ "jush-plugin-conversations",
  "jush-plugin-credentials",
  "jush-plugin-host",
  "jush-plugin-interface",
@@ -5266,6 +5268,7 @@ dependencies = [
  "reqwest",
  "rust-i18n",
  "semver",
+ "serde",
  "serde_json",
  "sysinfo",
  "thiserror 2.0.20",
@@ -6052,6 +6055,24 @@ name = "jush-plugin-changes"
 version = "0.1.65"
 dependencies = [
  "jush-plugin-interface",
+]
+
+[[package]]
+name = "jush-plugin-conversations"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-conversation-lane-protocol",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

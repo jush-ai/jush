@@ -35,15 +35,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use jush_agent_session::AgentSession;
 use jush_core_device_access::root_of;
 use jush_core_store::conversation_index::AskedEnd;
 use jush_core_sync::Part;
-use jush_plugin_interface::EndedTurn;
+use jush_plugin_interface::{EndedTurn, TurnError};
 use jush_shared_types::BlockId;
 use jush_web_api_protocol::conversations::TurnOutcome;
 use jush_web_api_protocol::ids::ConversationId;
 
-use super::wakes::{ended_turn, last_ended_turn};
 use crate::Core;
 
 /// What the core keeps to judge the ends of its conversations' turns.
@@ -63,10 +63,10 @@ impl Core {
 
     /// Follows the conversation's status: as its tree starts to run, notes
     /// the turn that had ended last; as it rests after work that ended a
-    /// turn, settles the wakes that wait for it, marks the conversation
-    /// unread by the latest turn the user asked for that ended since and no
-    /// ACP client shows, unless the user stopped the last one, and answers
-    /// that turn. Called on each change of the tree's status.
+    /// turn, marks the conversation unread by the latest turn the user asked
+    /// for that ended since and no ACP client shows, unless the user stopped
+    /// the last one, and answers that turn. Called on each change of the
+    /// tree's status.
     pub(crate) fn follow_turn_end(&self, conversation: &ConversationId) -> Option<EndedTurn> {
         if self.is_closing() {
             return None;
@@ -102,10 +102,8 @@ impl Core {
                 if before.as_ref() == Some(&last.id) {
                     return None;
                 }
-                let stopped = last.outcome == TurnOutcome::Stopped;
-                self.settle_wakes_at_rest(conversation, last);
                 // A turn the user stopped last says the user was there.
-                if stopped {
+                if last.outcome == TurnOutcome::Stopped {
                     return None;
                 }
                 let ended = ended_turn(asked?.end);
@@ -140,3 +138,25 @@ impl Core {
         }
     }
 }
+
+/// `session`'s last ended turn, a failed one with its error's message, as a
+/// plugin reads it.
+pub(crate) fn last_ended_turn(session: &AgentSession) -> Option<EndedTurn> {
+    session.ended_turn_result().map(ended_turn)
+}
+
+/// The end `end` of a turn as a plugin reads it.
+pub(crate) fn ended_turn(end: jush_agent_session::EndedTurn) -> EndedTurn {
+    EndedTurn {
+        id: end.id,
+        at: end.at,
+        outcome: match end.outcome {
+            jush_agent_session::TurnOutcome::Answered => TurnOutcome::Finished,
+            jush_agent_session::TurnOutcome::Failed => TurnOutcome::Failed,
+            jush_agent_session::TurnOutcome::Stopped => TurnOutcome::Stopped,
+        },
+        answer: end.answer,
+        error: end.error.map(|error| TurnError { message: error.message, code: error.code }),
+    }
+}
+

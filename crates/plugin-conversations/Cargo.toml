@@ -1,0 +1,26 @@
+[package]
+name = "jush-plugin-conversations"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+jush-conversation-lane-protocol = { path = "../conversation-lane-protocol" }
+jush-device-interface = { path = "../device-interface" }
+jush-plugin-interface = { path = "../plugin-interface" }
+jush-shared-types = { path = "../shared-types" }
+jush-web-api-protocol = { path = "../web-api-protocol" }
+futures-util.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }

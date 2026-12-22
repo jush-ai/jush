@@ -130,7 +130,6 @@ pub mod tree;
 pub mod usage;
 pub mod usage_report;
 pub mod waits;
-pub mod wakes;
 pub mod work;
 pub mod workspaces;
 

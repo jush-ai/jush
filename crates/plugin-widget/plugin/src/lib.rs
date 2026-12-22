@@ -132,6 +132,7 @@ impl Plugin for Instance {
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
+                Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::ConversationDeleted { conversation, .. } => {
                     store::deleted(&port, conversation.as_str()).await?;
                     Ok(Reply::Done)

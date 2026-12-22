@@ -34,7 +34,7 @@ pub use journal::{DirtyRows, PatchBatch};
 pub use log::{AskedEnd, PendingCall, RequestTimes, TranscriptLog, kept};
 pub use replay::{
     AudioEviction, REPLAY_CHARS, ReasoningWindow, Replay, ReplayedBlock, RequestView, TextBudget,
-    bound_text, has_audio, reasoning_window, replay, tool_input, uncached_audio_blobs,
+    agent_message_envelope, bound_text, has_audio, reasoning_window, replay, tool_input, uncached_audio_blobs,
 };
 pub use reply_markdown::{PicturePlace, has_scheme, markdown_options, named_pictures, picture_place};
 pub use reports::{duration, labelled_output, report_text, reports_text};
@@ -73,7 +73,7 @@ pub fn replay_start(blocks: &[Block]) -> usize {
 }
 
 /// What the model reads of a `clear`: the conversation goes on as a new one.
-pub const CLEAR_NOTE: &str = "The user cleared the context here: what came before is left out. `jush conversation history` reads it.";
+pub const CLEAR_NOTE: &str = "The user cleared the context here: what came before is left out. `jush history` reads it.";
 
 /// Whether the user has nothing to clear in `blocks`, a window: no block
 /// but `context` blocks since the last `clear`, or none at all.

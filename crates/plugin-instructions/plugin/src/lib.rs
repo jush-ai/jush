@@ -193,6 +193,7 @@ impl Plugin for Instance {
                 Request::Command { .. } => Err(PluginError::undeclared("commands")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
+                Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),

@@ -362,13 +362,8 @@ impl Taken {
                 if let Some(sender) = &message.message.sender {
                     self.name(Sequence::Agent, sender.number).map_err(refused)?;
                 }
-                // The root's sender below it is its own subagent, which no
-                // other conversation's agent is.
-                sender_below = message
-                    .message
-                    .sender
-                    .as_ref()
-                    .is_some_and(|sender| sender.conversation.is_none());
+                // The root's sender below it is its own subagent.
+                sender_below = message.message.sender.is_some();
             }
             Block::Text(text) => {
                 for number in block_attachments(text) {

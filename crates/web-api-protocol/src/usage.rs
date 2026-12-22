@@ -1,19 +1,19 @@
 //! What the user's calls used: the usage ledger's totals, one group per
 //! provider entry and model, in the order each pair was first used; over a
 //! period, as Settings › Usage shows it, the period's totals and one row per
-//! account, model or user with the period's bars; and a program's buckets of
-//! a period, grouped by what it names. All are summed from the usage ledger
-//! (`crates/core-store/src/usage.rs`).
+//! account, model or user with the period's bars; a program's buckets of a
+//! period, grouped by what it names; and a conversation's calls one by one.
+//! All are read from the usage ledger (`crates/core-store/src/usage.rs`).
 
 use std::collections::BTreeMap;
 
-use jush_conversation_lane_protocol::CostTotals;
-use jush_shared_types::{Cost, MAX_SAFE_INTEGER, Nullable, Timestamp};
+use jush_conversation_lane_protocol::{CacheMiss, CostTotals};
+use jush_shared_types::{Cost, MAX_SAFE_INTEGER, Nullable, Timestamp, TokenUsage};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::double_option;
 
-use crate::ids::{ProviderId, UserId};
+use crate::ids::{ConversationId, ProviderId, UserId};
 use crate::text::EmailAddress;
 
 /// `GET /usage/totals`: the caller's totals.
@@ -38,6 +38,30 @@ pub struct UsageGroup {
     pub cache_read_tokens: u64,
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub cache_write_tokens: u64,
+}
+
+/// What some calls to model vendors add up to, as the commands that report
+/// a cost print it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CallSum {
+    /// Every call to a vendor, answered or not, as Settings' usage counts
+    /// requests; the context card's calls are the turn calls alone.
+    pub requests: u64,
+    #[serde(flatten)]
+    pub tokens: CallTokens,
+}
+
+/// What some calls' tokens add up to, and their price.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CallTokens {
+    pub input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    /// In dollars at API prices; null when no call had a price.
+    pub price: Option<f64>,
 }
 
 /// `?from=&to=&bucket=&timeZone=&groupBy=&conversations=&agents=` of
@@ -175,6 +199,101 @@ pub struct UsageCosts {
     pub usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cny: Option<f64>,
+}
+
+/// `?conversation=&after=` of `GET /usage/calls`: the calls of
+/// `conversation`, a deleted one's included, after the call `after`, or from
+/// the first. Queries are the backend's alone and are not emitted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageCallsQuery {
+    pub conversation: ConversationId,
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// `GET /usage/calls`: a page of a conversation's calls to model vendors, in
+/// the order they ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCalls {
+    #[garde(dive)]
+    pub calls: Vec<UsageCall>,
+    /// The id of the page's last call, which `after` takes for the next page;
+    /// null on the last page.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub next: Option<String>,
+}
+
+/// One call to a model vendor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCall {
+    #[garde(skip)]
+    pub id: String,
+    /// The number the conversation knows its agent by, 0 for the main agent;
+    /// null for a side question's call and one no agent made, such as a
+    /// title's.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<u64>")]
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub agent: Option<u64>,
+    /// The turn it was made in; null outside a turn.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub turn: Option<String>,
+    /// Why it was made: `turn`, `compaction`, `title`, `suggested_replies`,
+    /// `image`, `video` or `audio`; null for a call of an early release.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub purpose: Option<String>,
+    /// The provider entry it went through, by its id.
+    #[garde(skip)]
+    pub provider: String,
+    /// The entry's account that answered it, by its id; null for an API key.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub account: Option<String>,
+    #[garde(skip)]
+    pub model: String,
+    /// Null when the vendor counted none, as for a refused call.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<TokenUsage>")]
+    #[garde(dive)]
+    pub tokens: Option<TokenUsage>,
+    /// `answered`, `cancelled` or the failure code of a refused call.
+    #[garde(skip)]
+    pub outcome: String,
+    /// Null for a call of an early release.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<Timestamp>")]
+    #[garde(skip)]
+    pub started_at: Option<Timestamp>,
+    #[garde(skip)]
+    pub ended_at: Timestamp,
+    /// What the vendor said it cost; null when it said nothing.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<Cost>")]
+    #[garde(skip)]
+    pub cost: Option<Cost>,
+    /// What its tokens would cost at the model's API prices, in dollars, as
+    /// fixed when it ended; null when the model has no price for a kind it
+    /// used, and for a call without tokens.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<f64>")]
+    #[garde(skip)]
+    pub api_price: Option<f64>,
+    /// Why a turn's call missed the cache; null for one that did not, and for
+    /// every other call.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<CacheMiss>")]
+    #[garde(skip)]
+    pub cache_miss: Option<CacheMiss>,
 }
 
 /// What a report's rows are, as `GET /usage`'s `split` query names it.

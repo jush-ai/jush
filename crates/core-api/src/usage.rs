@@ -1,6 +1,6 @@
 //! The usage ledger's totals of the caller's core
-//! (`crates/core-store/src/usage.rs`), and its report by period
-//! (`crates/core-store/src/usage_report.rs`).
+//! (`crates/core-store/src/usage.rs`), its report by period
+//! (`crates/core-store/src/usage_report.rs`), and a conversation's calls.
 
 use std::sync::Arc;
 
@@ -10,8 +10,11 @@ use jiff::tz::TimeZone;
 use jush_core_store::usage_report::{Grouping, Kept, ReportAsk};
 use jush_shared_types::check_label_key;
 use jush_web_api_protocol::ids::ConversationId;
-use jush_web_api_protocol::usage::{UsageDimension, UsageBuckets, UsageBucketsQuery, UsageTotals};
+use jush_web_api_protocol::usage::{
+    UsageBuckets, UsageBucketsQuery, UsageCall, UsageCalls, UsageCallsQuery, UsageDimension, UsageTotals,
+};
 
+use crate::Api;
 use crate::error::ApiError;
 use crate::caller::Principal;
 use crate::query::{QueryParams, comma_list};
@@ -23,6 +26,40 @@ pub(crate) async fn totals(
 ) -> Result<Json<UsageTotals>, ApiError> {
     let totals = services.vault.stores().store_of(&user).await?.usage_totals().await?;
     Ok(Json(UsageTotals { totals }))
+}
+
+/// `GET /usage/calls`: a page of a conversation's calls, one by one.
+pub(crate) async fn calls(
+    State(state): State<Api>,
+    Principal(user): Principal,
+    QueryParams(query): QueryParams<UsageCallsQuery>,
+) -> Result<Json<UsageCalls>, ApiError> {
+    let store = state.services.vault.stores().store_of(&user).await?;
+    let page = store.conversation_calls_after(query.conversation, query.after).await?;
+    let (calls, more) = page.ok_or_else(|| ApiError::invalid_query("after: names no call of the conversation"))?;
+    // An account of an entry another user shares is that user's to know.
+    let shared = state.shards.of(&user).call(|core, _| async move { jush_core::usage::shared_entries(&core).await }).await?;
+    let next = more.then(|| calls.last().map(|(id, _)| id.clone())).flatten();
+    let calls = calls
+        .into_iter()
+        .map(|(id, call)| UsageCall {
+            id,
+            agent: call.agent,
+            turn: call.turn,
+            purpose: call.purpose,
+            account: call.account.filter(|_| !shared.contains(&call.provider)).map(|account| account.to_string()),
+            provider: call.provider.to_string(),
+            model: call.model,
+            tokens: call.usage,
+            outcome: call.outcome,
+            started_at: call.started_at,
+            ended_at: call.ended_at,
+            cost: call.cost,
+            api_price: call.price.map(|price| price.total()),
+            cache_miss: call.miss,
+        })
+        .collect();
+    Ok(Json(UsageCalls { calls, next }))
 }
 
 /// `GET /usage/report`: the calls of a period, of the conversations and

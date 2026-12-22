@@ -2,10 +2,12 @@
 import {
   modelSearchResultsSchema,
   usageBucketsSchema,
+  usageCallsSchema,
   usageTotalsSchema,
   type ModelMatch,
   type UsageBuckets,
   type UsageBucketSize,
+  type UsageCalls,
   type UsageDimension,
   type UsageGroup,
 } from '@jush-agent/protocol'
@@ -57,6 +59,12 @@ export interface Usage {
    * grouped by what `groupBy` names.
    */
   report(options: UsageReportOptions): Promise<UsageBuckets>
+  /**
+   * A conversation's calls to model vendors one by one, in the order they
+   * ended, a page at a time: a page's `next` is the `after` of the one that
+   * follows it, and null on the last.
+   */
+  calls(options: { conversation: string; after?: string }): Promise<UsageCalls>
 }
 
 export function usage(routes: CoreRoutes): Usage {
@@ -74,6 +82,11 @@ export function usage(routes: CoreRoutes): Usage {
         agents: options.agents?.join(','),
       })}`,
       usageBucketsSchema,
+    ),
+    calls: (options) => routes.json(
+      'GET',
+      `/usage/calls${query({ conversation: options.conversation, after: options.after })}`,
+      usageCallsSchema,
     ),
   }
 }

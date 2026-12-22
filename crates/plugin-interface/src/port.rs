@@ -15,7 +15,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
 use jush_web_api_protocol::work::{CreateWorkTab, Work};
 
 use crate::{
-    AgentFacts, AskedVideo, AudioAsk, AudioVoices, CommandRun, ConversationFacts, ImageAsk, MadeAudio, MadeImage, MediaListing,
+    AgentFacts, AskedVideo, AudioAsk, AudioVoices, CommandRun, ConversationFacts, Delivery, EndedTurn, ImageAsk, MadeAudio, MadeImage, MediaListing,
     MediaRefusal, PluginId, Reach, Scope, ScratchFile, SecretName, StoredSecret, TurnStanding, VideoAsk, VideoStep, WebFailure,
     WebRequest, WebResponse,
 };
@@ -238,24 +238,23 @@ pub enum PortMessage {
     Starter {
         message: Value,
     },
-    /// Sends a message to an agent of `conversation`, as the SDK's `send`,
-    /// `steer` and `sendToAgent` do: with `steer`, it goes to the agent's
-    /// running turn as the composer's Steer sends one, and otherwise it
-    /// waits behind that turn. The main agent takes it when `agent` names
+    /// Sends a message to an agent of `conversation`, which reaches the
+    /// agent as `delivery` says. The main agent takes it when `agent` names
     /// none or a side question's node; a subagent that ended goes on with
-    /// it. The conversation takes a message under `id` once, and its turn
-    /// has that id. Its `user` block names the plugin, with `facts`
+    /// it. The conversation takes a message under `id` once, whatever a later
+    /// one of that id says. A message that waits or is sent now opens a turn
+    /// of that id. Its block names the plugin, with `facts`
     /// ([`jush_shared_types::SentBy`]), and the turn it opens is not one the
-    /// user asked for. Answers [`PortAnswer::Sent`] once the conversation
-    /// holds it.
+    /// user asked for, unless it continues one ([`Delivery::Join`]). Answers
+    /// [`PortAnswer::Sent`] once the conversation holds it.
     Send {
         conversation: ConversationId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<NodeId>,
         id: TurnId,
         text: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        steer: bool,
+        #[serde(default)]
+        delivery: Delivery,
         /// The message's labels, as `send` takes them.
         #[serde(default, skip_serializing_if = "Labels::is_empty")]
         labels: Labels,
@@ -265,12 +264,22 @@ pub enum PortMessage {
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         facts: Map<String, Value>,
     },
-    /// Where the turn `turn` of `agent`, the main agent for none, stands.
+    /// Where the turn `turn` of `agent`, the main agent for none, stands, by
+    /// the id of the message that opened it. For a message that joined a
+    /// turn, that turn as it goes on after the message. None once the agent
+    /// no longer holds the message, as after an edit before it.
     Turn {
         conversation: ConversationId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<NodeId>,
         turn: TurnId,
+    },
+    /// Whether `conversation` runs now, with its main agent's latest ended
+    /// turn, as [`crate::Request::ConversationRunning`] tells each change.
+    /// It opens the conversation, so work a closed core left goes on, and
+    /// its end is told.
+    Running {
+        conversation: ConversationId,
     },
     /// The agents of `conversation`, the main agent first.
     Agents {
@@ -495,6 +504,11 @@ pub enum PortAnswer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnStanding>,
     },
+    Running {
+        running: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_turn: Option<EndedTurn>,
+    },
     Agents {
         agents: Vec<AgentFacts>,
     },
@@ -555,6 +569,7 @@ impl PortAnswer {
             Self::Starter { .. } => "starter",
             Self::Sent { .. } => "sent",
             Self::Turn { .. } => "turn",
+            Self::Running { .. } => "running",
             Self::Agents { .. } => "agents",
             Self::Ran { .. } => "ran",
             Self::Paths { .. } => "paths",
@@ -1304,20 +1319,20 @@ impl PluginPort {
         agent: Option<NodeId>,
         id: TurnId,
         text: String,
-        steer: bool,
+        delivery: Delivery,
         labels: Labels,
         assignment: Option<TurnId>,
         facts: Map<String, Value>,
     ) -> Result<NodeId, PortFailure> {
-        let message = PortMessage::Send { conversation, agent, id, text, steer, labels, assignment, facts };
+        let message = PortMessage::Send { conversation, agent, id, text, delivery, labels, assignment, facts };
         match self.ask(message).await? {
             PortAnswer::Sent { agent } => Ok(agent),
             answer => Err(unexpected("send", &answer)),
         }
     }
 
-    /// Where a turn stands ([`PortMessage::Turn`]); none when its message
-    /// left the queue without running.
+    /// Where a turn stands ([`PortMessage::Turn`]); none when the agent does
+    /// not hold its message, as when it left the queue without running.
     pub async fn turn(
         &self,
         conversation: ConversationId,
@@ -1327,6 +1342,15 @@ impl PluginPort {
         match self.ask(PortMessage::Turn { conversation, agent, turn }).await? {
             PortAnswer::Turn { turn } => Ok(turn),
             answer => Err(unexpected("turn", &answer)),
+        }
+    }
+
+    /// Whether a conversation runs now, and its main agent's latest ended
+    /// turn ([`PortMessage::Running`]).
+    pub async fn running(&self, conversation: ConversationId) -> Result<(bool, Option<EndedTurn>), PortFailure> {
+        match self.ask(PortMessage::Running { conversation }).await? {
+            PortAnswer::Running { running, last_turn } => Ok((running, last_turn)),
+            answer => Err(unexpected("running", &answer)),
         }
     }
 

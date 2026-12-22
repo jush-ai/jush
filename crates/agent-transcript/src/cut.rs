@@ -3,7 +3,7 @@
 //! blocks; the window compaction summarizes is [`crate::compaction`]'s.
 
 use jush_shared_types::{
-    AgentMessageBlock, Block, BlockId, ErrorBlock, OpaqueView, TextBlock, ToolCallStatus, TurnId,
+    Block, BlockId, ErrorBlock, OpaqueView, TextBlock, ToolCallStatus, TurnId,
     WakeupPlacement, is_blank,
 };
 
@@ -356,12 +356,6 @@ pub fn ended_turn_answer(blocks: &[Block]) -> Option<(&Block, Option<&TextBlock>
     }
     // A text with no input of the turn before it belongs to none.
     Some((end, answer.filter(|_| turn.is_some())))
-}
-
-/// Whether another conversation of the user sent `message`
-/// (`jush conversation send`).
-pub(crate) fn from_another_conversation(message: &AgentMessageBlock) -> bool {
-    message.message.sender.as_ref().is_some_and(|sender| sender.conversation.is_some())
 }
 
 /// The turn the last block of a turn's input belongs to: the last turn.

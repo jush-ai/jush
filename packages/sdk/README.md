@@ -447,10 +447,9 @@ A model request that fails in a way waiting can fix, such as a gateway that
 refuses connections while it restarts, an HTTP 5xx or throttling, is sent
 again until it has spent 3 minutes failing, after random waits below a cap
 that doubles from 1 second to 30. A service still away then fails the turn,
-also one another conversation woke: the conversation's
-`status` in `core.state` becomes `error`, its `error` block's `code` says
-why, such as `overloaded`, and `resume()` finishes the turn once the
-service is back.
+also one a plugin's message started: the conversation's `status` in
+`core.state` becomes `error`, its `error` block's `code` says why, such as
+`overloaded`, and `resume()` finishes the turn once the service is back.
 
 `send` and `steer` take an id after the input. Give one when you may send
 the same message again, such as after a lost answer: while the conversation
@@ -726,13 +725,12 @@ or sends the title `null`.
 
 A core notifies no one: your program tells your users what they should hear.
 What an agent has to say is a command of your own, such as `jush chat send`
-above. The end of a turn reaches `onConversationRunning`: once a
-conversation stopped running, `askedTurn` is the turn the user asked for
-that ended meanwhile, with its `outcome`, its `answer` and its `error`. It
-is absent when a plugin's message or another conversation started the turn,
-and when the user stopped the last one. When your program stops during a
-call, the call comes again with `port.resent` true; `port.request` is its
-number, as for a command:
+above. The end of a turn reaches `onConversationRunning`: once a conversation
+stopped running, `askedTurn` is the turn the user asked for that ended
+meanwhile, with its `outcome`, its `answer` and its `error`. It is absent when
+a plugin's message started the turn, and when the user stopped the last one.
+When your program stops during a call, the call comes again with `port.resent`
+true; `port.request` is its number, as for a command:
 
 ```ts
 async onConversationRunning({ conversation, askedTurn }) {
@@ -877,9 +875,75 @@ const chat = await core.conversations.create({ model, target, pluginOptions: { t
   not have given. A request goes on without the answer.
 - `pluginOptions` gives each plugin, by its id, any JSON value as the
   conversation is created. `onConversationCreated` reads its plugin's value as
-  `options` before the first message. When an agent created the conversation,
-  `startedBy` is the agent's own. An error it throws refuses the creation, and
-  no conversation remains.
+  `options` before the first message. When you create the conversation for an
+  agent, such as in a command of your own, name the agent's conversation as
+  `startedBy`: the plugins read it as `startedBy` and can give the new one the
+  same. An error it throws refuses the creation, and no conversation remains.
+
+### Reading another conversation's history
+
+An agent reads the history of its own conversation with `jush history`, also
+what a compaction summarized. It reads another conversation's only when a
+plugin of yours allows it. The following plugin lets the chats of one team read
+each other:
+
+```ts
+const team = definePlugin({
+  id: 'team',
+  name: 'Team',
+  description: 'Lets the chats of one team read each other.',
+  fixed: true,
+  readableHistory: ({ conversation, other }) => sameTeam(conversation, other),
+})
+```
+
+The agent then has `jush history read --conversation <id> 0..`, and each use
+asks your plugin, also about an ID no conversation has, so `other` may name none.
+One plugin that answers true is enough. On false, on an error, or without an
+answer within 10 seconds, the agent reads what it reads for an ID that does not
+exist, so it does not learn that the conversation is there. How the agent learns
+of an ID is up to you, such as from a command of your own that lists the team's
+chats with `core.conversations.list()`.
+
+### Sending an agent a message
+
+`port.ask({ type: 'send', … })` gives an agent a message from your plugin. This
+one carries a note from one chat to another:
+
+```ts
+await port.ask({
+  type: 'send',
+  conversation: other,
+  id: `note-${note.id}`,
+  text: note.text,
+  delivery: { type: 'join', lead: `A note from the chat ${note.from}. Answer with \`acme note ${note.from}\`.` },
+  facts: { from: note.from },
+})
+```
+
+- `delivery` says when it arrives. `queue`, the default, waits behind the
+  running turn and opens a turn of its own. `now` ends the running turn at its
+  next step and opens the next one. `join` joins the running turn at its next
+  step and cuts nothing short. Each opens a turn at once when none runs, except
+  that `join` waits in a failed turn until your user goes on with it.
+- `lead` is what the model reads before the text, and a page does not show it.
+- `facts` are for your page, and the agent never sees them. The block of a
+  message that joins has them as `message.event.sentBy.facts`, a `user` block as
+  `sentBy.facts`.
+- `continues: true` beside `type: 'join'` says that the message tells the end
+  of something the agent waited for. The turn it opens then ends as one your
+  user asked for (`askedTurn`) when the work that waited was. The turn any other
+  message of a plugin opens does not.
+- The conversation takes an `id` once, so sending it again after a lost answer
+  is safe.
+- `port.ask({ type: 'turn', conversation, turn: id })` answers where the turn
+  stands that the message opened or joined: `queued`, `running`, or `ended`
+  with its `outcome`, its `answer` and its `error`. It answers no `turn` once
+  the conversation no longer holds the message, such as after an edit.
+- `port.ask({ type: 'running', conversation })` answers whether the conversation
+  still runs, a command it left running included, and how its main agent's last
+  turn ended (`lastTurn`). A message can end its turn while work it started goes
+  on.
 
 ### Deciding whether a command runs
 
@@ -1045,6 +1109,26 @@ const review = await core.usage.report({
 `agent` is null for a side question's call and for one no agent made, such
 as a title's, and `agents` keeps neither.
 
+`core.usage.calls` answers a conversation's calls one by one, in the order they
+ended, for sums of your own:
+
+```ts
+let after: string | undefined
+do {
+  const page = await core.usage.calls({ conversation: desk.id, after })
+  for (const call of page.calls) {
+    // call.agent, 0 for the main agent; call.turn; call.purpose, such as
+    // 'turn', 'compaction' or 'title'; call.model; call.outcome, 'answered',
+    // 'cancelled' or a failure's code; call.cacheMiss, why a turn's call
+    // missed the cache.
+    console.log(call.endedAt, call.model, call.tokens?.outputTokens, call.apiPrice)
+  }
+  after = page.next ?? undefined
+} while (after !== undefined)
+```
+
+It answers for a deleted conversation too, whose calls the core keeps.
+
 A call carries the labels of the latest message that handed its agent
 work: a message, a steer, a side question, or another agent's message; or
 those of the work whose end opened its turn.
@@ -1054,16 +1138,16 @@ those of the work whose end opened its turn.
   command it started ends.
 - A subagent the agent starts during that work carries Alice's labels, and
   so do its calls and the commands it runs. So does the work of a subagent
-  or a conversation the agent sends a message to then.
+  the agent sends a message to then.
 - A steer labeled `{ sender: 'bob' }` reaches the running turn: the calls
   after the agent read it carry Bob's labels, in place of Alice's rather
   than merged with them, so a `scene` Alice's message named is gone. A
   steer that names no labels leaves the calls after it none.
 - A turn that Alice's work wakes once it ends carries her labels, even
-  after Bob's message: a command started in her turn, a subagent of her
-  work, or another conversation her turn sent a message to with
-  `--wake-when-done`. What ends while Bob's turn runs joins that turn,
-  which keeps Bob's.
+  after Bob's message: a command started in her turn, or a subagent of her
+  work. What ends while Bob's turn runs joins that turn, which keeps Bob's.
+- A plugin's message carries the `labels` your plugin sends it with. With
+  `continues`, it joins a running turn without changing that turn's.
 
 After a message that names no labels, as one from the app, the calls carry
 none, and neither does a turn that the end of work it started opens. Nor
@@ -1075,8 +1159,8 @@ A call's `assignment` is the id of the message that handed its agent the
 work: the id you sent the message under, a side question's or its
 follow-up's (`sideQuestions.followUp(side, input, messageId)`). The turns
 that continue that work share it, as they share its labels: those a
-background command's end, a subagent's end or another conversation's end
-opens, a retry, a resume or a compaction. A steer joins the running
+background command's end or a subagent's end opens, a retry, a resume or a
+compaction. A steer joins the running
 turn's assignment. What continues work that names no assignment, such as
 work begun before assignments were kept, names none either. So a report
 grouped by `assignment` sums each piece of work, and a program that names
@@ -1219,7 +1303,7 @@ await core.subagents.update({ enabled: false })
 | `conversation.changes` | `status`, `file`, `committed`, `branches`, `repositories`, `log`, `show(commit)` |
 | `conversation.plugins` | `state(plugin)`, `call(plugin, method, input)` |
 | `core` | `search(text)`, `blob(sha256)`, `upload` |
-| `core.usage` | `totals()`, `report(options)` |
+| `core.usage` | `totals()`, `report(options)`, `calls({ conversation, after })` |
 | `core.commands` | `history(options)` |
 | `core.history` | `search(text, options)` |
 | `core.models` | `search(text)`, `refresh()` |

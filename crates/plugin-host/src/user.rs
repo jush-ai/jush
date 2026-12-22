@@ -39,14 +39,14 @@ use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
 use jush_plugin_interface::{
-    AgentFacts, CallingAgent, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, SubagentOffer, TurnStanding,
+    AgentFacts, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Reach, ScratchFile, SubagentOffer, TurnStanding,
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
     StoredReport, StoredValue, UserWorkspaces, DeviceFacts, DeviceName, GitTree, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, QueuedMessage, SentBy, Timestamp, TurnId, UserContentBlock, opened_assignment};
+use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, SentBy, Timestamp, TurnId, opened_assignment};
 use jush_web_api_protocol::conversations::PluginRevision;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -55,7 +55,7 @@ use jush_web_api_protocol::plugins::{PluginEntry, PluginStateAnswer};
 use jush_plugin_interface::WatchSubject;
 use futures_util::StreamExt as _;
 use futures_util::future::LocalBoxFuture;
-use futures_util::stream::{FuturesOrdered, LocalBoxStream};
+use futures_util::stream::{FuturesOrdered, FuturesUnordered, LocalBoxStream};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -289,14 +289,14 @@ pub trait ProductPort {
     fn starter<'a>(&'a self, plugin: &'a str, message: Value) -> LocalBoxFuture<'a, Result<Value, PortFailure>>;
 
     /// Sends `message`, a plugin's, to `agent` of `conversation`, the main
-    /// agent for none, steering its running turn with `steer`
-    /// ([`PortMessage::Send`]); answers the agent that took it.
+    /// agent for none, as `delivery` says ([`PortMessage::Send`]); answers the
+    /// agent that took it.
     fn send_message<'a>(
         &'a self,
         conversation: &'a ConversationId,
         agent: Option<NodeId>,
-        steer: bool,
-        message: QueuedMessage,
+        delivery: Delivery,
+        message: PluginMessage,
     ) -> LocalBoxFuture<'a, Result<NodeId, PortFailure>>;
 
     /// Where the turn `turn` of `agent` of `conversation` stands
@@ -307,6 +307,13 @@ pub trait ProductPort {
         agent: Option<NodeId>,
         turn: TurnId,
     ) -> LocalBoxFuture<'a, Result<Option<TurnStanding>, PortFailure>>;
+
+    /// Whether `conversation` runs now, and its main agent's latest ended
+    /// turn ([`PortMessage::Running`]).
+    fn running<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<(bool, Option<EndedTurn>), PortFailure>>;
 
     /// The agents of `conversation`, the main agent first.
     fn agents<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, Result<Vec<AgentFacts>, PortFailure>>;
@@ -346,6 +353,16 @@ pub trait ProductPort {
         agent: Option<NodeId>,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Reach, PortFailure>>;
+}
+
+/// A plugin's message to an agent ([`PortMessage::Send`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginMessage {
+    pub id: TurnId,
+    pub text: String,
+    pub sent_by: SentBy,
+    pub labels: Labels,
+    pub assignment: Option<TurnId>,
 }
 
 /// A command a plugin runs where an agent works ([`PortMessage::RunCommand`]).
@@ -638,6 +655,7 @@ impl Shared {
             Request::Command { .. }
                 | Request::BeforeCommand { .. }
                 | Request::Subagents { .. }
+                | Request::ReadableHistory { .. }
                 | Request::Context { .. }
                 | Request::ConversationRunning { .. }
         );
@@ -1536,6 +1554,67 @@ impl UserPlugins {
             Err(PluginError::Ended { message }) => undecided(&message),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    /// The plugins the user has on that let agents read other conversations'
+    /// history, by their indices, in the versions `versions` names.
+    async fn opening_histories(&self, registry: &Registry, versions: &BTreeMap<String, String>) -> Result<Vec<usize>, StoreError> {
+        if !registry.plugins.iter().any(Registered::opens_histories) {
+            return Ok(Vec::new());
+        }
+        let enabled = self.enabled(registry).await?;
+        Ok(registry
+            .chosen(versions)
+            .filter(|(index, chosen)| enabled[*index] && chosen.factory.manifest().readable_history)
+            .map(|(index, _)| index)
+            .collect())
+    }
+
+    /// Whether a plugin the user has on may let the agents of a conversation
+    /// that names `versions` read other conversations' history.
+    pub async fn opens_histories(&self, versions: &BTreeMap<String, String>) -> Result<bool, StoreError> {
+        Ok(!self.opening_histories(&self.0.registry(), versions).await?.is_empty())
+    }
+
+    /// Whether an agent of `conversation` may read the history of `other`: a
+    /// plugin that says so is enough. One that fails, or does not answer
+    /// within [`DECISION_LIMIT`], does not say so.
+    pub async fn readable_history(&self, conversation: &ConversationId, other: &ConversationId) -> Result<bool, StoreError> {
+        let versions = self.0.versions_of(conversation).await?;
+        let opening = self.opening_histories(&self.0.registry(), &versions).await?;
+        let deadline = tokio::time::Instant::now() + DECISION_LIMIT;
+        let mut answers: FuturesUnordered<_> = opening
+            .into_iter()
+            .map(|plugin| async move {
+                let request = Request::ReadableHistory {
+                    user: self.0.user.clone(),
+                    conversation: conversation.clone(),
+                    other: other.clone(),
+                };
+                let asked = self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new());
+                let reason = match tokio::time::timeout_at(deadline, asked).await {
+                    Ok(Ok(Reply::ReadableHistory { readable })) => return readable,
+                    Ok(Ok(reply)) => format!("the plugin answered with {reply:?}"),
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => "no answer in time".to_owned(),
+                };
+                tracing::warn!(
+                    event = "readable_history.missing",
+                    plugin = self.0.plugin_id(plugin),
+                    %conversation,
+                    %other,
+                    reason,
+                    "a plugin did not say whether a history may be read, which refuses it"
+                );
+                false
+            })
+            .collect();
+        while let Some(readable) = answers.next().await {
+            if readable {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The subagents the plugins that give them have for `conversation`: the
@@ -2907,22 +2986,25 @@ impl RequestPort {
                     answer: product.starter(&plugin, message).await?,
                 }
             }
-            PortMessage::Send { conversation, agent, id, text, steer, labels, assignment, facts } => {
-                let message = QueuedMessage {
-                    assignment_id: opened_assignment(assignment, &id),
+            PortMessage::Send { conversation, agent, id, text, delivery, labels, assignment, facts } => {
+                let message = PluginMessage {
+                    assignment: opened_assignment(assignment, &id),
                     id,
-                    content: vec![UserContentBlock::Text { text }],
-                    comments: Vec::new(),
-                    sent_by: Some(SentBy { plugin: shared.plugin_id(self.plugin), facts }),
+                    text,
+                    sent_by: SentBy { plugin: shared.plugin_id(self.plugin), facts },
                     labels,
                 };
                 PortAnswer::Sent {
-                    agent: product.send_message(&conversation, agent, steer, message).await?,
+                    agent: product.send_message(&conversation, agent, delivery, message).await?,
                 }
             }
             PortMessage::Turn { conversation, agent, turn } => PortAnswer::Turn {
                 turn: product.turn(&conversation, agent, turn).await?,
             },
+            PortMessage::Running { conversation } => {
+                let (running, last_turn) = product.running(&conversation).await?;
+                PortAnswer::Running { running, last_turn }
+            }
             PortMessage::Agents { conversation } => PortAnswer::Agents {
                 agents: product.agents(&conversation).await?,
             },

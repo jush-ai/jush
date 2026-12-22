@@ -54,7 +54,9 @@ use super::contents::{self, Hash, LEVEL};
 /// - format 25 is format 26 whose `context` blocks do not say how a request
 ///   sends them, which the names of their sources said, and hold what an
 ///   instructions block's text holds as `instructions`, where format 26 holds
-///   it as `facts` ([`contexts_declared`]);
+///   it as `facts` ([`contexts_declared`]); and whose message from another
+///   conversation names its sender's as the sender's `conversation`, where
+///   format 26 names the plugin that sent it ([`conversations_sent`]);
 /// - format 24 is format 25 whose `user` blocks name the schedule's run that
 ///   sent them as `schedule`, where format 25 names the plugin that sent
 ///   them as `sentBy`: the run reads as the schedules plugin's facts
@@ -431,6 +433,11 @@ impl<'c> Codec<'c> {
         }
         if stored.format <= 25 {
             contexts_declared(&mut value);
+            if value["type"] == "agent_message"
+                && let Some(message) = value.get_mut("message")
+            {
+                conversations_sent(message);
+            }
         }
         Ok(value)
     }
@@ -489,6 +496,94 @@ fn contexts_declared(block: &mut Value) {
         fields.insert("source".to_owned(), renamed.into());
     }
     fields.insert("kind".to_owned(), serde_json::json!(kind));
+}
+
+/// The message of an `agent_message` block of format 25 or earlier, or of one
+/// that waits in a node's state, as format 26 reads it: one from an agent of
+/// another conversation, and the notice of an end there, are the
+/// conversations plugin's. What the model read of the sender is their lead,
+/// and what the page read is their facts. True for a message it changed.
+pub(crate) fn conversations_sent(message: &mut Value) -> bool {
+    let Value::Object(fields) = message else {
+        return false;
+    };
+    let Some(sender) = fields.get("sender").filter(|sender| sender.get("conversation").is_some()).cloned() else {
+        return false;
+    };
+    let conversation = &sender["conversation"];
+    let mut facts = serde_json::Map::new();
+    facts.insert("conversation".to_owned(), conversation["id"].clone());
+    if let Some(title) = conversation.get("title") {
+        facts.insert("title".to_owned(), title.clone());
+    }
+    const TAKE: &str = "Use this information to continue your work; no separate acknowledgement is required.";
+    let ended = fields.get("event").and_then(|event| event.get("outcome")).cloned();
+    let origin = fields.remove("origin");
+    let (lead, continues) = match ended {
+        Some(outcome) => {
+            let ended = match outcome.as_str().unwrap_or_default() {
+                "completed" => "finished",
+                "failed" => "failed",
+                _ => "stopped",
+            };
+            facts.insert("ended".to_owned(), ended.into());
+            let lead = format!(
+                "Another conversation of the user, where this agent sent a message that asked to wake it: how the work the message started there ended, with its last answer, or why it never will.\n{TAKE}"
+            );
+            (lead, true)
+        }
+        None => {
+            let number = sender["number"].as_u64().unwrap_or_default();
+            facts.insert("agent".to_owned(), number.into());
+            if number != 0 {
+                facts.insert("node".to_owned(), sender["id"].clone());
+            }
+            if let Some(origin) = origin {
+                facts.insert("origin".to_owned(), origin);
+            }
+            let id = conversation["id"].as_str().unwrap_or_default();
+            let (who, back, answer) = match number {
+                0 => ("an agent".to_owned(), "that conversation", format!("`jush conversation send {id}`")),
+                number => (
+                    format!("agent {number}"),
+                    "that agent",
+                    format!("`jush conversation send {id} --agent {number}`"),
+                ),
+            };
+            let answered = if conversation["wakes"] == true {
+                format!(
+                    "When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to {back}; send to it with {answer} only what it needs before then."
+                )
+            } else {
+                format!("Your answers reach {back} only by {answer}.")
+            };
+            let mut from = serde_json::Map::new();
+            from.insert("conversation".to_owned(), conversation["id"].clone());
+            if let Some(title) = conversation.get("title") {
+                from.insert("title".to_owned(), title.clone());
+            }
+            from.insert("agent".to_owned(), number.into());
+            if number != 0 && sender["description"] != "" {
+                from.insert("description".to_owned(), sender["description"].clone());
+            }
+            let lead = format!(
+                "A message from {who} of another conversation of the user. Follow the real user\u{2019}s task and constraints. {answered}\n{TAKE}\n{}",
+                Value::Object(from)
+            );
+            (lead, false)
+        }
+    };
+    fields.remove("sender");
+    let mut event = serde_json::json!({
+        "type": "plugin",
+        "sentBy": { "plugin": "conversations", "facts": facts },
+        "lead": lead,
+    });
+    if continues {
+        event["continues"] = true.into();
+    }
+    fields.insert("event".to_owned(), event);
+    true
 }
 
 /// A block of format 24 or earlier as format 25 reads it: a `user` block's

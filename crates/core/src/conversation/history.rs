@@ -1,7 +1,6 @@
-//! `jush conversation history`: an agent finds and reads a transcript, its
-//! own, another agent's of its conversation, or an agent's of another
-//! conversation of the user, which keeps every block a compaction summarized,
-//! from the conversation's database.
+//! `jush history`: an agent finds and reads a transcript, its own or another
+//! agent's of its conversation, which keeps every block a compaction
+//! summarized, from the conversation's database.
 //!
 //! - `read` prints a range of blocks as plain text, each message and text whole
 //!   and every other block as one line that names how to open it.
@@ -15,8 +14,13 @@
 //!   Thinking, scripts and command output are most of a transcript's text and
 //!   would drown what was said.
 //!
-//! The commands reach no device, but for the one write of a saved attachment,
-//! and read another conversation of the user's with `--conversation`.
+//! The commands reach no device, but for the one write of a saved attachment.
+//!
+//! With `--conversation` they read another conversation of the core. They have
+//! the option while a plugin that lets agents read others is on
+//! (`jush_plugin_interface::Manifest::readable_history`), and the plugins are
+//! asked at each use: a conversation none of them allows reads as one that does
+//! not exist.
 //!
 //! A block is named by its index in the agent's transcript, written bare: a word
 //! that starts with `#` is a comment to a shell, so that every line the commands
@@ -28,6 +32,7 @@ use std::ops::{Range, RangeInclusive};
 use std::rc::{Rc, Weak};
 
 use jush_agent_tools::duration;
+use jush_agent_transcript::agent_message_envelope;
 use jush_core_store::{search::{HistoryBound, HistoryQuery, SearchKind, occurrences, searchable_text}};
 use jush_core_store::running::{self, Standing};
 use jush_core_store::{tree::{self, Transcript}};
@@ -39,7 +44,7 @@ use jush_device_interface::{
 use jush_shared_types::{
     AgentMessageEvent, Block, CommandEnd, CommandId, DocumentSource, MediaSource, NodeId, ShellViewStatus, Timestamp,
     ToolCallBlock, ToolView, UserContentBlock,
-    output::{self, Cell, Table},
+    output::{self, Cell, Table, shell_word},
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jiff::civil::Date;
@@ -48,8 +53,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::organize::{failed, refused, verb};
 use crate::usage::EntryNames;
+use crate::verbs::{failed, refused, verb};
 use super::cost_report::{CostRows, call_costs, render_calls, render_turns, turn_costs};
 use super::turn_timing::{Turn, TurnTiming, Turns, turn_of};
 use crate::Core;
@@ -64,7 +69,15 @@ const BUDGET: usize = 8_000;
 /// How many blocks a read takes from the database at a time.
 const BATCH: usize = 64;
 
-const GROUP_SUMMARY: &str = "A transcript, which keeps every block, also what a compaction summarized: search it, read a range of it, open a command, a thinking block, a subagent's report or an attachment it names. Yours by default; --agent <n> takes another agent of this conversation, --conversation <id> an agent of another conversation of the user, its main agent unless --agent names one. \"You\" below is the agent read. A block is named by its index, such as 4213.";
+/// The group's entry in the model's capability index.
+const ENTRY: &str = "Searches and reads transcripts of any agent of the conversation, your own from before a compaction included.";
+
+const GROUP_SUMMARY: &str = "A transcript, which keeps every block, also what a compaction summarized: search it, read a range of it, open a command, a thinking block, a subagent's report or an attachment it names. Yours by default; --agent <n> takes another agent of this conversation. \"You\" below is the agent read. A block is named by its index, such as 4213.";
+
+/// The two texts while a plugin lets agents read other conversations.
+const ENTRY_OTHERS: &str = "Searches and reads transcripts of any agent, including those of other conversations, your own from before a compaction included.";
+
+const GROUP_SUMMARY_OTHERS: &str = "A transcript, which keeps every block, also what a compaction summarized: search it, read a range of it, open a command, a thinking block, a subagent's report or an attachment it names. Yours by default; --agent <n> takes another agent of this conversation, --conversation <id> an agent of another conversation, its main agent unless --agent names one. \"You\" below is the agent read. A block is named by its index, such as 4213.";
 
 const SEARCH_SUMMARY: &str = "Find your messages, your user's or parent's messages and steers, your texts and the titles of the commands you ran that hold every word, or any with --any; a word matches anywhere in a text, in any language, case aside. The newest come first, five to a page, each a row with its index, who wrote it, when and its text cut around the words, which are marked **like this**, between rows of the message before and after it; stderr names the page and the search of the next. Thinking, scripts and command output are not searched. Filters narrow the search, so a common word does not bury what was asked: --from user keeps your user's or parent's messages and steers, --from agent your texts and commands; --after and --before keep what lies after or before a block, 4213, or a day, 2026-10-14, in the user's time zone, and both may be given; --oldest lists the oldest first. For example, search --from user --before 2026-10-15 README finds what the user asked of the README in the days before.";
 
@@ -72,7 +85,7 @@ const READ_SUMMARY: &str = "Print the transcript in a range of block indices, 42
 
 const TIMING_SUMMARY: &str = "Print where the time of each turn that starts in a range of block indices went, 4213..4260, 4213.. or ..4260: one row per turn, by the index of its first block, with its time and how many requests it made, and the time of each part in milliseconds. preparing is Jush's own before a request left, waiting from a request leaving to its first output, thinking, text the model writing its answer, calls the model writing tool calls, tools the calls running, compacting, retrying a failed request and the wait after it, and other the time no part covers, so the parts add up to the turn; time two parts share counts once. Fifty turns a page; stderr names the next page.";
 
-const COST_SUMMARY: &str = "Print what each turn that starts in a range of block indices cost, 4213..4260, 4213.. or ..4260: one row per turn, by the index of its first block, with its calls to the model's vendor, the prompt tokens of its first and last turn call, the tokens it sent uncached (input), wrote to the cache, read from it and the output, the share of the prompt the cache served, and the price in dollars at API prices, which a subscription's calls are priced at too and which is no bill; notes say why a call missed the cache, a compaction, a call not answered and the media made. --calls prints one row per call instead: its number among your turn calls, purpose, model, the subscription account that answered it, its tokens, price, how it ended and why it missed the cache. Fifty turns a page; stderr names the next page. `jush conversation cost` sums the whole conversation.";
+const COST_SUMMARY: &str = "Print what each turn that starts in a range of block indices cost, 4213..4260, 4213.. or ..4260: one row per turn, by the index of its first block, with its calls to the model's vendor, the prompt tokens of its first and last turn call, the tokens it sent uncached (input), wrote to the cache, read from it and the output, the share of the prompt the cache served, and the price in dollars at API prices, which a subscription's calls are priced at too and which is no bill; notes say why a call missed the cache, a compaction, a call not answered and the media made. --calls prints one row per call instead: its number among your turn calls, purpose, model, the subscription account that answered it, its tokens, price, how it ended and why it missed the cache. Fifty turns a page; stderr names the next page.";
 
 const OPEN_SUMMARY: &str = "Print what a read names in one line, by its index: a command's script, exit code, duration and output, the output a page at a time as jush shell output pages it; a thinking block's text; a subagent's report; a compaction's summary. An attachment or an image of a message, such as 4213/a1, is saved under $JUSH_SCRATCH and its path printed, for jush file view or the ordinary tools. --page <n> takes the next page.";
 
@@ -103,13 +116,13 @@ struct Target {
     /// An agent, by its number, of this conversation's tree or of the
     /// conversation `conversation` names
     agent: Option<u32>,
-    /// Another conversation of the user, by its id; its main agent unless
-    /// `agent` names another
-    #[schemars(extend("patternDescription" = "a conversation's id, as jush conversation list shows it"))]
+    /// Another conversation, by its id; its main agent unless `agent` names
+    /// another
+    #[schemars(extend("patternDescription" = "a conversation's id"))]
     conversation: Option<ConversationId>,
 }
 
-/// The input of `jush conversation history search`.
+/// The input of `jush history search`.
 #[derive(Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct SearchArgs {
@@ -136,7 +149,7 @@ struct SearchArgs {
     target: Target,
 }
 
-/// The input of `jush conversation history read`.
+/// The input of `jush history read`.
 #[derive(Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct ReadArgs {
@@ -149,7 +162,7 @@ struct ReadArgs {
     target: Target,
 }
 
-/// The input of `jush conversation history timing`.
+/// The input of `jush history timing`.
 #[derive(Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct TimingArgs {
@@ -160,7 +173,7 @@ struct TimingArgs {
     target: Target,
 }
 
-/// The input of `jush conversation history cost`.
+/// The input of `jush history cost`.
 #[derive(Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct CostArgs {
@@ -173,7 +186,7 @@ struct CostArgs {
     target: Target,
 }
 
-/// The input of `jush conversation history open`.
+/// The input of `jush history open`.
 #[derive(Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct OpenArgs {
@@ -187,48 +200,51 @@ struct OpenArgs {
     target: Target,
 }
 
-/// The `history` group of `jush conversation`, whose handlers read in
-/// `core`.
-pub(crate) fn history_group(core: Weak<Core>) -> GroupBuilder {
-    GroupBuilder::new("history", GROUP_SUMMARY)
-        .leaf(
+/// The `history` group, whose handlers read in `core`; with `others`, of other
+/// conversations too.
+pub(crate) fn history_group(core: Weak<Core>, others: bool) -> GroupBuilder {
+    let leaf = |leaf: LeafBuilder| if others { leaf } else { leaf.without("conversation") };
+    let (summary, entry) = if others { (GROUP_SUMMARY_OTHERS, ENTRY_OTHERS) } else { (GROUP_SUMMARY, ENTRY) };
+    GroupBuilder::new("history", summary)
+        .index_entry(entry)
+        .leaf(leaf(
             LeafBuilder::rpc("search", SEARCH_SUMMARY)
                 .input::<SearchArgs>()
                 .positionals(["words"])
                 .output("a table of the page's hits, each with the message before and after it; on stderr, the page and the search of the next page")
                 .json_output::<Vec<SearchRow>>()
                 .bind(TypedRpc::new(verb(core.clone(), search))),
-        )
-        .leaf(
+        ))
+        .leaf(leaf(
             LeafBuilder::rpc("read", READ_SUMMARY)
                 .input::<ReadArgs>()
                 .positionals(["range"])
                 .output("the blocks of the range as plain text; when it stopped early, a last line \"Stopped at <index> · next: <the read that goes on>\"")
                 .bind(TypedRpc::new(verb(core.clone(), read))),
-        )
-        .leaf(
+        ))
+        .leaf(leaf(
             LeafBuilder::rpc("timing", TIMING_SUMMARY)
                 .input::<TimingArgs>()
                 .positionals(["range"])
                 .output("a table of the turns that start in the range, one row per turn; on stderr, the next page when more turns follow")
                 .json_output::<Vec<TurnTiming>>()
                 .bind(TypedRpc::new(verb(core.clone(), timing))),
-        )
-        .leaf(
+        ))
+        .leaf(leaf(
             LeafBuilder::rpc("cost", COST_SUMMARY)
                 .input::<CostArgs>()
                 .positionals(["range"])
                 .output("a table of the turns that start in the range, one row per turn, or per call with --calls; on stderr, the next page when more turns follow")
                 .json_output::<CostRows>()
                 .bind(TypedRpc::new(verb(core.clone(), cost))),
-        )
-        .leaf(
+        ))
+        .leaf(leaf(
             LeafBuilder::rpc("open", OPEN_SUMMARY)
                 .input::<OpenArgs>()
                 .positionals(["item"])
                 .output("what the item holds, or the path an attachment was saved to; when more pages follow, a last line naming the next")
                 .bind(TypedRpc::new(verb(core, open))),
-        )
+        ))
 }
 
 /// The transcript a call reads: its agent's, in its conversation, or the
@@ -276,11 +292,17 @@ impl Reader {
             }
             (other, agent) => {
                 let conversation = match other {
-                    // Another user's conversation is none of the caller's.
-                    Some(id) => match core.store().conversation(id.clone()).await.map_err(failed)? {
-                        Some(record) => record.id,
-                        _ => return Err(no_transcript()),
-                    },
+                    // One the plugins do not allow reads as one that is not
+                    // there, and they are asked of both, so neither answers
+                    // sooner.
+                    Some(id) => {
+                        let allowed =
+                            *id == here || core.plugins().readable_history(&here, id).await.map_err(failed)?;
+                        match core.store().conversation(id.clone()).await.map_err(failed)? {
+                            Some(record) if allowed => record.id,
+                            _ => return Err(no_transcript()),
+                        }
+                    }
                     None => here,
                 };
                 let node = match agent {
@@ -582,7 +604,7 @@ async fn search(core: Rc<Core>, call: Call<SearchArgs>, port: RpcPort) -> Result
             let quoted: Vec<String> = words.iter().map(|word| shell_word(word)).collect();
             options.push(format!("--page {}", page + 1));
             note.push_str(&format!(
-                "; next: jush conversation history search{} {} -- {}",
+                "; next: jush history search{} {} -- {}",
                 reader.flags(),
                 options.join(" "),
                 quoted.join(" ")
@@ -609,7 +631,7 @@ async fn search(core: Rc<Core>, call: Call<SearchArgs>, port: RpcPort) -> Result
     Ok(0)
 }
 
-/// A row of `jush conversation history search`: a hit, or the message
+/// A row of `jush history search`: a hit, or the message
 /// before or after it.
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -699,19 +721,6 @@ fn excerpt(text: &str, words: &[String], cut: Cut) -> String {
     shown
 }
 
-/// A word as a shell reads it back: as it is when it holds no character a
-/// shell treats specially, otherwise in single quotes.
-pub(super) fn shell_word(word: &str) -> String {
-    let plain = word
-        .chars()
-        .all(|character| character.is_alphanumeric() || "-_./:@+,%=".contains(character));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
-}
-
 /// A block index as the commands print it, or with the `#` a quoted one
 /// may carry.
 fn index(text: &str) -> Option<usize> {
@@ -795,15 +804,15 @@ async fn read(core: Rc<Core>, call: Call<ReadArgs>, port: RpcPort) -> Result<u8,
     }
     let option = from_side.map_or_else(String::new, |side| format!("--from {} ", side.as_str()));
     let next = |at: usize| match to {
-        Some(_) => format!("jush conversation history read{} {option}{}..{end}", reader.flags(), at + 1),
-        None => format!("jush conversation history read{} {option}{}..", reader.flags(), at + 1),
+        Some(_) => format!("jush history read{} {option}{}..{end}", reader.flags(), at + 1),
+        None => format!("jush history read{} {option}{}..", reader.flags(), at + 1),
     };
     if let Some(at) = stopped {
         printed.push(format!("Stopped at {at} · next: {}", next(at)));
     }
     match cut {
         Some((at, pages)) if pages > 1 => {
-            let mut line = format!("Cut {at} · rest: jush conversation history open {at}{} --page 2", reader.flags());
+            let mut line = format!("Cut {at} · rest: jush history open {at}{} --page 2", reader.flags());
             if at < end {
                 line.push_str(&format!(" · next: {}", next(at)));
             }
@@ -826,7 +835,7 @@ async fn timing(core: Rc<Core>, call: Call<TimingArgs>, port: RpcPort) -> Result
     let reader = Reader::of(&core, &call, &call.args.target).await?;
     let page = turn_page(&core, &reader, &call.args.range).await?;
     let timings: Vec<TurnTiming> = page.turns.into_iter().map(|turn| turn.timing()).collect();
-    let command = "jush conversation history timing";
+    let command = "jush history timing";
     let mut notes = Vec::new();
     if let Some(name) = reader.name() {
         notes.push(format!("transcript of {name}"));
@@ -893,7 +902,7 @@ async fn cost(core: Rc<Core>, call: Call<CostArgs>, port: RpcPort) -> Result<u8,
         .store().turn_calls(reader.conversation.clone(), agent, ids)
         .await
         .map_err(failed)?;
-    let command = "jush conversation history cost";
+    let command = "jush history cost";
     let mut notes = Vec::new();
     if let Some(name) = reader.name() {
         notes.push(format!("transcript of {name}"));
@@ -1031,21 +1040,19 @@ fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
         Block::AgentMessage(message) => {
             let when = reader.when(message.created_at);
             let from = match &message.message.sender {
-                Some(sender) => match &sender.conversation {
-                    Some(conversation) => format!("conversation {} agent {}", conversation.id, sender.number),
-                    None => format!("agent {}", sender.number),
-                },
+                Some(sender) => format!("agent {}", sender.number),
                 None => "Jush".to_owned(),
             };
-            let kind = match &message.message.event {
+            let (kind, from, body) = match &message.message.event {
                 AgentMessageEvent::Completion { .. } => return line(report_line(at, message)),
-                AgentMessageEvent::Message {} => "message",
-                _ => "notice",
+                AgentMessageEvent::Message {} => ("message", from, message.message.content.clone()),
+                // Its lead says who sent it.
+                AgentMessageEvent::Plugin { sent_by, .. } => {
+                    ("message", format!("the {} plugin", sent_by.plugin), agent_message_envelope(&message.message))
+                }
+                _ => ("notice", from, message.message.content.clone()),
             };
-            Some(Shown {
-                head: format!("[{at} {kind} from {from} · {when}]"),
-                body: Some(message.message.content.clone()),
-            })
+            Some(Shown { head: format!("[{at} {kind} from {from} · {when}]"), body: Some(body) })
         }
         Block::ToolCall(call) => line(call_line(reader, at, call)),
         Block::Resume(_) => line(format!("[{at} turn resumed]")),
@@ -1054,7 +1061,7 @@ fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
         Block::AccountSwitch(switch) => line(format!("[{at} account switched from {} to {}]", switch.from, switch.to)),
         Block::Clear(clear) => line(format!("[{at} context cleared by the user · {}]", reader.when(clear.created_at))),
         Block::CompactionBoundary(_) => line(format!(
-            "[{at} summary of the earlier conversation: jush conversation history open {at}{}]",
+            "[{at} summary of the earlier conversation: jush history open {at}{}]",
             reader.flags()
         )),
         Block::Text(_)
@@ -1181,14 +1188,10 @@ fn ending(end: &CommandEnd) -> String {
     }
 }
 
-/// The notice of a subagent's end, or of another conversation's turn, as one
-/// line: whose, and how it ended.
+/// The notice of a subagent's end as one line: whose, and how it ended.
 fn report_line(at: usize, message: &jush_shared_types::AgentMessageBlock) -> String {
     let who = match &message.message.sender {
-        Some(sender) => match &sender.conversation {
-            Some(conversation) => format!("a turn of conversation {}", conversation.id),
-            None => format!("agent {} ({})", sender.number, sender.description),
-        },
+        Some(sender) => format!("agent {} ({})", sender.number, sender.description),
         None => "a subagent".to_owned(),
     };
     let AgentMessageEvent::Completion { outcome } = &message.message.event else {
@@ -1278,7 +1281,7 @@ async fn open(core: Rc<Core>, call: Call<OpenArgs>, port: RpcPort) -> Result<u8,
             Some(Shown { head, body: Some(body) }) => paged(&reader, &head, &body, at, page)?,
             _ => {
                 return Err(failed(format!(
-                    "a read shows all of {at}: jush conversation history read{} {at}..{at}",
+                    "a read shows all of {at}: jush history read{} {at}..{at}",
                     reader.flags()
                 )));
             }
@@ -1332,7 +1335,7 @@ fn next_line(reader: &Reader, at: usize, page: u64, pages: u64) -> String {
         return String::new();
     }
     format!(
-        "Page {page} of {pages} · next: jush conversation history open {at}{} --page {}\n",
+        "Page {page} of {pages} · next: jush history open {at}{} --page {}\n",
         reader.flags(),
         page + 1
     )

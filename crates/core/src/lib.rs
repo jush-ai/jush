@@ -103,6 +103,7 @@ pub(crate) mod agent_profiles;
 pub mod builtins;
 pub mod conversation;
 pub mod cores;
+mod verbs;
 mod waits;
 pub mod device_requests;
 pub mod extensions;
@@ -147,7 +148,7 @@ use jush_runner_client::{ARRIVAL, CommandCatalog, Pipes};
 use jush_core_devices::devices::Devices;
 use jush_core_devices::router::CommandRouter;
 use jush_shared_gates::{KeyedSerialGate, SerialGate};
-use jush_web_api_protocol::ids::{DeviceId, UserId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -250,6 +251,8 @@ pub struct Core {
     worktrees: worktrees::WorktreesHeld,
     /// The commands the user's plugins run where agents work.
     plugin_commands: plugin_conversations::PluginCommands,
+    /// The conversations being deleted, whose work stops for it.
+    deleting: std::cell::RefCell<std::collections::HashSet<ConversationId>>,
     /// Each conversation's timer for the retry time of its root's failed
     /// turn.
     retry_resumes: RetryResumes,
@@ -331,12 +334,6 @@ impl Core {
         core.tasks.spawn_local(async move {
             opened.plugins().opened(opened.closing.clone()).await;
         });
-        // And the notices of wakes an earlier start did not
-        // deliver.
-        let waking = core.clone();
-        core
-            .tasks
-            .spawn_local(async move { waking.deliver_undelivered_wakes().await });
         // And the media jobs an earlier start kept, which
         // end whether or not their calls come back.
         core
@@ -420,6 +417,7 @@ impl Core {
             forwards: port_forwards::ForwardsHeld::default(),
             worktrees: worktrees::WorktreesHeld::default(),
             plugin_commands: plugin_conversations::PluginCommands::default(),
+            deleting: std::cell::RefCell::default(),
             retry_resumes: RetryResumes::default(),
             restart_resumes: RestartResumes::default(),
             idle_compactions: IdleCompactions::default(),

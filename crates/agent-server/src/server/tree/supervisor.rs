@@ -235,8 +235,8 @@ pub(crate) enum StartInput {
         /// (`jush_device_interface::JobCaller`).
         attribution: Attribution,
     },
-    /// `jush agent send` to a child that has ended, or a wake for it
-    /// (`wakes.rs`); `profile_name` moves the child to another profile for
+    /// `jush agent send` to a child that has ended, or a plugin's message
+    /// for it; `profile_name` moves the child to another profile for
     /// this round on, none keeps the one it runs on.
     Reopen {
         id: NodeId,
@@ -1898,7 +1898,6 @@ impl<H: DeviceResolver> Tree<H> {
             number: record.number,
             description,
             round: record.round,
-            conversation: None,
         };
         Ok((sender, node.session().call_block(call)))
     }
@@ -2516,7 +2515,6 @@ fn completion(
             number: record.number,
             description: record.description.clone(),
             round: record.round,
-            conversation: None,
         }),
         recipient_id: record
             .parent
@@ -3034,7 +3032,7 @@ pub(super) fn queued(id: TurnId, content: Vec<UserContentBlock>, attribution: At
 /// block when it wrote none.
 fn more(number: u64, last_text: Option<usize>) -> String {
     format!(
-        "jush conversation history read {}.. --agent {number}",
+        "jush history read {}.. --agent {number}",
         last_text.unwrap_or(0)
     )
 }

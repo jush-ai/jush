@@ -171,6 +171,12 @@ pub struct Manifest {
     /// ([`Request::Subagents`](crate::Request::Subagents)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagents: bool,
+    /// Whether it lets the agents of a conversation read the history of
+    /// others ([`Request::ReadableHistory`](crate::Request::ReadableHistory)).
+    /// `jush history` has its option `--conversation` only while such a
+    /// plugin is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readable_history: bool,
     /// Its part of the web app's data and calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
@@ -199,6 +205,7 @@ impl Manifest {
             opened: false,
             before_command: false,
             subagents: false,
+            readable_history: false,
             page: None,
             oauth: None,
         }
