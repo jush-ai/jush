@@ -77,6 +77,19 @@ impl CallEnv {
     fn send(&self, message: &Inbound) -> Result<(), jush_device_interface::DeviceError> {
         self.session.send(message)
     }
+
+    /// Queues `bytes` for the standard error of the call `call`, in frames
+    /// of at most [`STDIN_CHUNK_BYTES`], however long they are: a message
+    /// over the wire's limit would never arrive.
+    fn write_stderr(&self, call: &str, bytes: &[u8]) -> Result<(), jush_device_interface::DeviceError> {
+        for chunk in bytes.chunks(STDIN_CHUNK_BYTES) {
+            self.send(&Inbound::RpcOutput {
+                call_id: call.to_owned(),
+                bytes: WireBytes(chunk.to_vec()),
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// An `rpc_call` as the runner sent it.
@@ -301,11 +314,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
                         },
                     ),
                 };
-                let error = Inbound::RpcOutput {
-                    call_id: call_id.clone(),
-                    bytes: WireBytes(text.into_bytes()),
-                };
-                if let Err(error) = relaying.send(&error) {
+                if let Err(error) = relaying.write_stderr(&call_id, text.as_bytes()) {
                     tracing::warn!(event = "link.send_failed", device_id = relaying.device(), what = "rpc_error", call = %call_id, %error, "a message to a runner was not sent");
                 }
                 code
@@ -658,15 +667,9 @@ impl PortTransport for RelayPort {
                     Ok(PortResponse::Written {})
                 }
                 PortRequest::Stderr { bytes } => {
-                    if !bytes.is_empty() {
-                        let output = Inbound::RpcOutput {
-                            call_id: self.call_id.clone(),
-                            bytes: WireBytes(bytes.to_vec()),
-                        };
-                        self.link
-                            .send(&output)
-                            .map_err(|error| PortError::Ended(error.to_string()))?;
-                    }
+                    self.link
+                        .write_stderr(&self.call_id, bytes.as_bytes())
+                        .map_err(|error| PortError::Ended(error.to_string()))?;
                     Ok(PortResponse::Written {})
                 }
                 PortRequest::ReadStdin {} => Ok(PortResponse::Input {

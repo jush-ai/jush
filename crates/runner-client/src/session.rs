@@ -25,12 +25,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use jush_device_interface::{DeviceError, DeviceErrorKind};
+use jush_device_interface::DeviceError;
 use jush_runner_protocol::wire::{self, Inbound, Resume};
 use tokio_util::task::TaskTracker;
 
 use crate::{
-    link::END_GRACE,
+    link::{END_GRACE, frame},
     pipes::{PipeRefusal, Pipes, SinkSession, Sinks},
     relay::{CallEntry, Stop},
 };
@@ -308,11 +308,11 @@ impl DeviceSession {
     }
 
     /// Queues `message` for the runner behind the messages of calls before
-    /// it: it waits for a connection to write it, however long that takes.
+    /// it: it waits for a connection to write it, however long that takes. A
+    /// message over the wire's limit fails here: each connection would end on
+    /// it, and the next carry it again.
     pub(crate) fn send(&self, message: &Inbound) -> Result<(), DeviceError> {
-        let frame = wire::encode(message)
-            .map_err(|error| DeviceError::new(DeviceErrorKind::Protocol, error.to_string()))?;
-        self.0.backlog.push(frame);
+        self.0.backlog.push(frame(message)?);
         Ok(())
     }
 

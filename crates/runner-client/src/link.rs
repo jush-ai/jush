@@ -2736,7 +2736,7 @@ impl LinkDriver {
 
 /// `message` as the frame the connection sends; a message over the wire's
 /// limit cannot be one.
-fn frame(message: &Inbound) -> Result<wire::Frame, DeviceError> {
+pub(crate) fn frame(message: &Inbound) -> Result<wire::Frame, DeviceError> {
     let frame = wire::encode(message)
         .map_err(|error| DeviceError::new(DeviceErrorKind::Protocol, error.to_string()))?;
     if frame.encoded_len() > wire::MAX_MESSAGE_BYTES {
