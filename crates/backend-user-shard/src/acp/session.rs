@@ -32,11 +32,16 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::settings::Draft;
+use super::settings::{
+    Draft, check_directory, check_draft_directory, config_options, configure_draft, draft_options, language, make_draft,
+    set_config_option,
+};
+use super::prompt::message_content;
+use super::shown::ShownTurns;
 use super::updates;
 use super::{Gone, Peer, RequestId, blocking, failed, invalid, notification, serialize};
-use crate::conversation::{ConversationFiles, LaneAnswer, CoreDevices};
-use crate::Core;
+use jush_core::conversation::{ConversationFiles, CoreDevices, LaneAnswer};
+use jush_core::Core;
 
 /// What the connection passes a session's task.
 pub(super) enum Command {
@@ -234,92 +239,90 @@ struct Session {
     latest: watch::Sender<Option<ConversationId>>,
 }
 
-impl Core {
-    /// Serves the session of `conversation` until the client closes it or is
-    /// gone, `ended` is cancelled or the core closes. A command that began is
-    /// carried out to its end, since its frame may be with the agent; every
-    /// request the task took is answered.
-    pub(super) async fn serve_acp_session(
-        self: Rc<Self>,
-        conversation: ConversationId,
-        origin: Origin,
-        peer: Peer,
-        latest: watch::Sender<Option<ConversationId>>,
-        ended: CancellationToken,
-        mut commands: mpsc::Receiver<Command>,
-    ) {
-        // Counted before any wait, as a conversation lane is.
-        let _serving = self.tree_openers().token();
-        if self.is_closing() {
-            return;
+/// Serves the session of `conversation` until the client closes it or is
+/// gone, `ended` is cancelled or the core closes. A command that began is
+/// carried out to its end, since its frame may be with the agent; every
+/// request the task took is answered.
+pub(super) async fn serve_session(
+    core: Rc<Core>,
+    conversation: ConversationId,
+    origin: Origin,
+    peer: Peer,
+    latest: watch::Sender<Option<ConversationId>>,
+    ended: CancellationToken,
+    mut commands: mpsc::Receiver<Command>,
+) {
+    // Counted before any wait, as a conversation lane is.
+    let _serving = core.tree_openers().token();
+    if core.is_closing() {
+        return;
+    }
+    let mut newest = latest.subscribe();
+    let mut session = Session {
+        root: root_of(&conversation),
+        id: SessionId::new(conversation.as_str()),
+        core: core.clone(),
+        conversation,
+        peer,
+        state: match origin {
+            Origin::Draft(draft) => Conversation::Draft(draft),
+            Origin::Made => Conversation::Made(None),
+        },
+        turns: Rc::default(),
+        told: HashMap::new(),
+        retry: Retry::default(),
+        prompts: VecDeque::new(),
+        sent: HashSet::new(),
+        shown: Vec::new(),
+        shows: ShownTurns::of(&core).session(),
+        ended: ended.clone(),
+        model: None,
+        asked: HashSet::new(),
+        latest,
+    };
+    let end = loop {
+        enum Event {
+            Command(Option<Command>),
+            Newest,
+            Heard(Heard),
         }
-        let mut newest = latest.subscribe();
-        let mut session = Session {
-            root: root_of(&conversation),
-            id: SessionId::new(conversation.as_str()),
-            core: self.clone(),
-            conversation,
-            peer,
-            state: match origin {
-                Origin::Draft(draft) => Conversation::Draft(draft),
-                Origin::Made => Conversation::Made(None),
-            },
-            turns: Rc::default(),
-            told: HashMap::new(),
-            retry: Retry::default(),
-            prompts: VecDeque::new(),
-            sent: HashSet::new(),
-            shown: Vec::new(),
-            shows: self.shown_turns().session(),
-            ended: ended.clone(),
-            model: None,
-            asked: HashSet::new(),
-            latest,
+        let event = tokio::select! {
+            biased;
+            () = core.closed() => break End::Gone,
+            () = ended.cancelled() => break End::Gone,
+            command = commands.recv() => Event::Command(command),
+            _ = newest.changed() => Event::Newest,
+            heard = async {
+                match &mut session.state {
+                    Conversation::Made(Some(following)) => following.hear().await,
+                    _ => std::future::pending().await,
+                }
+            } => Event::Heard(heard),
         };
-        let end = loop {
-            enum Event {
-                Command(Option<Command>),
-                Newest,
-                Heard(Heard),
-            }
-            let event = tokio::select! {
-                biased;
-                () = self.closed() => break End::Gone,
-                () = ended.cancelled() => break End::Gone,
-                command = commands.recv() => Event::Command(command),
-                _ = newest.changed() => Event::Newest,
-                heard = async {
-                    match &mut session.state {
-                        Conversation::Made(Some(following)) => following.hear().await,
-                        _ => std::future::pending().await,
-                    }
-                } => Event::Heard(heard),
-            };
-            let step = match event {
-                Event::Command(Some(command)) => session.command(command).await,
-                Event::Command(None) => Err(End::Gone),
-                Event::Newest => Ok(()),
-                Event::Heard(heard) => session.heard(heard).await,
-            };
-            if let Err(end) = step {
-                break end;
-            }
-            session.let_go();
+        let step = match event {
+            Event::Command(Some(command)) => session.command(command).await,
+            Event::Command(None) => Err(End::Gone),
+            Event::Newest => Ok(()),
+            Event::Heard(heard) => session.heard(heard).await,
         };
-        let refusal = match end {
-            End::Gone => return,
-            End::Closed => Error::session_not_found(session.id.clone()),
-            End::Lost(error) => error,
-        };
-        commands.close();
-        let owed = std::mem::take(&mut session.prompts)
-            .into_iter()
-            .map(|prompt| prompt.request)
-            .chain(std::iter::from_fn(|| commands.try_recv().ok()).filter_map(Command::request));
-        for request in owed.collect::<Vec<_>>() {
-            if session.peer.respond(request, Err::<PromptResponse, _>(refusal.clone())).await.is_err() {
-                break;
-            }
+        if let Err(end) = step {
+            break end;
+        }
+        session.let_go();
+    };
+    let refusal = match end {
+        End::Gone => return,
+        End::Closed => Error::session_not_found(session.id.clone()),
+        End::Lost(error) => error,
+    };
+    commands.close();
+    let owed = std::mem::take(&mut session.prompts)
+        .into_iter()
+        .map(|prompt| prompt.request)
+        .chain(std::iter::from_fn(|| commands.try_recv().ok()).filter_map(Command::request));
+    for request in owed.collect::<Vec<_>>() {
+        if session.peer.respond(request, Err::<PromptResponse, _>(refusal.clone())).await.is_err() {
+            break;
         }
     }
 }
@@ -369,7 +372,7 @@ impl Session {
     /// Counts the turns answering `message`, which this session sends, as
     /// shown by the client.
     fn show(&mut self, message: &TurnId) {
-        let shown = self.core.shown_turns();
+        let shown = ShownTurns::of(&self.core);
         self.shown.retain(|sent| shown.holds(&self.conversation, sent));
         shown.add(&self.conversation, self.shows, message, &self.ended);
         self.shown.push(message.clone());
@@ -380,7 +383,7 @@ impl Session {
     fn unshow(&mut self, message: &TurnId) {
         if let Some(index) = self.shown.iter().position(|shown| shown == message) {
             self.shown.swap_remove(index);
-            self.core.shown_turns().remove(&self.conversation, message);
+            ShownTurns::of(&self.core).remove(&self.conversation, message);
         }
     }
 
@@ -388,7 +391,7 @@ impl Session {
     fn unshow_all(&mut self) {
         let shown = std::mem::take(&mut self.shown);
         let judged = !self.core.rest_pending(&self.conversation);
-        self.core.shown_turns().release(&self.conversation, &shown, judged);
+        ShownTurns::of(&self.core).release(&self.conversation, &shown, judged);
     }
 }
 
@@ -408,7 +411,7 @@ impl Session {
         let Conversation::Draft(draft) = &self.state else {
             return Ok(());
         };
-        match self.core.draft_options(draft).await {
+        match draft_options(&self.core, draft).await {
             Ok(options) => {
                 let response = NewSessionResponse::new(self.id.clone()).config_options(options);
                 self.became_latest();
@@ -425,8 +428,8 @@ impl Session {
     /// Replays the conversation whole, then answers its `session/load`.
     async fn load(&mut self, request: RequestId, cwd: PathBuf) -> Result<(), End> {
         let options = match &self.state {
-            Conversation::Draft(draft) => match self.core.check_draft_directory(draft, &cwd).await {
-                Ok(()) => self.core.draft_options(draft).await,
+            Conversation::Draft(draft) => match check_draft_directory(&self.core, draft, &cwd).await {
+                Ok(()) => draft_options(&self.core, draft).await,
                 Err(error) => Err(error),
             },
             Conversation::Made(_) => match self.loadable(&cwd).await {
@@ -444,7 +447,7 @@ impl Session {
                         return Err(end);
                     }
                     self.model = record.model.clone();
-                    self.core.config_options(record.model.as_ref()).await
+                    config_options(&self.core, record.model.as_ref()).await
                 }
                 Err(error) => Err(error),
             },
@@ -470,7 +473,7 @@ impl Session {
         if record.archived() {
             return Err(invalid("The conversation is archived: restore it in Jush first"));
         }
-        self.core.check_directory(&record, cwd).await?;
+        check_directory(&self.core, &record, cwd).await?;
         Ok(record)
     }
 
@@ -790,7 +793,7 @@ impl Session {
         });
         if let Some(message) = message.filter(|message| self.shown.contains(*message)) {
             let end = following.blocks[index].id();
-            self.core.shown_turns().told(&self.conversation, message, end);
+            ShownTurns::of(&self.core).told(&self.conversation, message, end);
         }
     }
 
@@ -801,7 +804,7 @@ impl Session {
             return Ok(());
         }
         self.retry = Retry::default();
-        let language = self.core.language().await;
+        let language = language(&self.core).await;
         let line = rust_i18n::t!("acp.answer_restarts", locale = language.tag()).into_owned();
         let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(line)));
         self.peer.update(&self.id, SessionUpdate::AgentMessageChunk(chunk)).await
@@ -819,7 +822,7 @@ impl Session {
     /// Sends the prompt's message: with the conversation's creation when it is
     /// not made yet, else as the page's `send`, queued while a turn runs.
     async fn prompt(&mut self, request: RequestId, params: PromptRequest) -> Result<(), End> {
-        let content = match self.core.acp_content(params.prompt).await {
+        let content = match message_content(&self.core, params.prompt).await {
             Ok(content) => content,
             Err(error) => {
                 self.peer.respond(request, Err::<PromptResponse, _>(error)).await?;
@@ -883,7 +886,7 @@ impl Session {
             self.unshow(&message);
             return Ok(());
         };
-        let answer = match self.core.make_draft(&self.conversation, draft, send).await {
+        let answer = match make_draft(&self.core, &self.conversation, draft, send).await {
             Ok(answer) => answer,
             Err(error) => {
                 self.unshow(&message);
@@ -984,13 +987,13 @@ impl Session {
         let option = &*params.config_id.0;
         let options = match &mut self.state {
             Conversation::Draft(draft) => {
-                self.core.configure_draft(draft, option, params.value).await?;
-                self.core.draft_options(draft).await?
+                configure_draft(&self.core, draft, option, params.value).await?;
+                draft_options(&self.core, draft).await?
             }
             Conversation::Made(_) => {
-                let record = self.core.set_config_option(&self.conversation, option, params.value).await?;
+                let record = set_config_option(&self.core, &self.conversation, option, params.value).await?;
                 self.model = record.model.clone();
-                self.core.config_options(record.model.as_ref()).await?
+                config_options(&self.core, record.model.as_ref()).await?
             }
         };
         Ok(SetSessionConfigOptionResponse::new(options))
@@ -1006,7 +1009,7 @@ impl Session {
             return Ok(());
         };
         if record.model != self.model {
-            match self.core.config_options(record.model.as_ref()).await {
+            match config_options(&self.core, record.model.as_ref()).await {
                 Ok(options) => {
                     self.model = record.model;
                     let update = SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options));
@@ -1043,7 +1046,7 @@ impl Session {
             .url()
             .join(&format!("chat/{}", self.conversation))
             .expect("a path joins any HTTP URL");
-        let language = self.core.language().await;
+        let language = language(&self.core).await;
         let message = rust_i18n::t!(
             "acp.wait_for_user",
             locale = language.tag(),

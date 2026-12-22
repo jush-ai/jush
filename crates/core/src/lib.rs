@@ -94,10 +94,6 @@
 //! Its own behavior is `impl Core` blocks, one per module. The crate serves no
 //! HTTP.
 
-// The text the core writes to an ACP client, one catalogue per language.
-rust_i18n::i18n!("locales", fallback = "en");
-
-pub mod acp;
 mod adoption;
 pub(crate) mod agent_profiles;
 pub mod builtins;
@@ -262,9 +258,7 @@ pub struct Core {
     /// The turns its conversations' trees work on, whose ends mark them
     /// unread.
     pub(crate) asked_ends: AskedEnds,
-    /// The messages ACP clients sent, whose turns' ends they show.
-    pub(crate) shown_turns: crate::acp::ShownTurns,
-    /// The videos' jobs borrowers of the user's lent entries asked for.
+    /// What whoever started the core keeps in it.
     extensions: Extensions,
     /// The media jobs the user's calls asked for, while they run.
     media_jobs: media_jobs::MediaJobs,
@@ -422,7 +416,6 @@ impl Core {
             restart_resumes: RestartResumes::default(),
             idle_compactions: IdleCompactions::default(),
             asked_ends: AskedEnds::default(),
-            shown_turns: crate::acp::ShownTurns::default(),
             extensions,
             media_jobs: media_jobs::MediaJobs::default(),
             ephemeral_expiry: adoption::EphemeralExpiry::default(),
@@ -552,7 +545,7 @@ impl Core {
         self.closing.cancelled()
     }
 
-    pub(crate) fn agent(&self) -> &Rc<AgentServer<CoreDevices>> {
+    pub fn agent(&self) -> &Rc<AgentServer<CoreDevices>> {
         &self.agent
     }
 
@@ -572,7 +565,7 @@ impl Core {
         &self.search
     }
 
-    pub(crate) fn tree_openers(&self) -> &TaskTracker {
+    pub fn tree_openers(&self) -> &TaskTracker {
         &self.tree_openers
     }
 

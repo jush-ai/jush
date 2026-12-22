@@ -8,6 +8,7 @@
 
 use std::rc::Rc;
 
+use jush_agent_session::AskedTurnEnd;
 use jush_core_device_access::cloud::CloudDevice;
 use jush_core_devices::claims::ClaimOptions;
 use jush_core_store::StorageError;
@@ -52,6 +53,11 @@ pub trait Starter {
 
     /// The conversation `id` was deleted: what the starter keeps of it goes.
     fn conversation_deleted<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>>;
+
+    /// The latest of `ends`, the ends of turns the user asked for that came to
+    /// rest in `conversation`, that the user has yet to see; none when a client
+    /// the starter serves showed them all, as an editor does.
+    fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedTurnEnd>) -> Option<AskedTurnEnd>;
 
     /// The provider entry `entry` was deleted.
     fn provider_deleted<'a>(&'a self, entry: &'a ProviderEntry) -> LocalBoxFuture<'a, Result<(), StorageError>>;

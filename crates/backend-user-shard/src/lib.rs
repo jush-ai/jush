@@ -7,6 +7,8 @@
 //! - the services every core of the server shares, and the server's own
 //!   (`services`);
 //! - what the server gives each core and keeps in it (`server_starter`);
+//! - the ACP clients' sessions (`acp`), each a client of a conversation as a
+//!   page's lane is;
 //! - what is the server's alone: the pages' product state and
 //!   synchronization channels, push notifications, conversation shares,
 //!   provider entries lent to other servers, runner downloads ahead, the
@@ -40,6 +42,10 @@
 //! Its operations on a core are extension traits of the core, one per
 //! module. The crate serves no HTTP.
 
+// The text the server writes to an ACP client, one catalogue per language.
+rust_i18n::i18n!("locales", fallback = "en");
+
+pub mod acp;
 pub mod cloud;
 mod conversation_list;
 pub mod hook_limits;

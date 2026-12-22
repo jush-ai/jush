@@ -136,12 +136,12 @@ impl Ending {
 }
 
 /// What came of a frame handed over by [`Core::lane_frame`].
-pub(crate) struct LaneAnswer {
+pub struct LaneAnswer {
     /// What the backend refused the frame with, before the session saw it;
     /// empty once it was delivered.
-    pub(crate) refused: Vec<ServerFrame>,
+    pub refused: Vec<ServerFrame>,
     /// What the connection's outbox holds, the session's answer among it.
-    pub(crate) sent: Vec<ServerFrame>,
+    pub sent: Vec<ServerFrame>,
 }
 
 /// What handling one message came to.
@@ -577,8 +577,8 @@ impl Core {
 
     /// Hands `frame` to `connection` as a page's lane does, and answers what
     /// came of it. A connection that is no page's lane, a new conversation's
-    /// first message or an ACP session's (`acp`), sends its frames by this.
-    pub(crate) async fn lane_frame(
+    /// first message or an ACP session's on the server, sends its frames by this.
+    pub async fn lane_frame(
         &self,
         conversation: &ConversationId,
         connection: &jush_agent_server::Connection<super::CoreDevices>,
@@ -1390,7 +1390,7 @@ fn to_text(frame: &ServerFrame) -> String {
 /// which it does from the blob, so a device that is slow to reach, offline or a
 /// stopped Cloud never holds a message. A command that needs the file fetches it
 /// with `jush attachment download`.
-pub(crate) struct ConversationFiles {
+pub struct ConversationFiles {
     /// Weak: the core owns the agent server that holds this resolver.
     core: Weak<Core>,
     conversation: ConversationId,
@@ -1398,7 +1398,7 @@ pub(crate) struct ConversationFiles {
 
 impl ConversationFiles {
     /// The resolver of the files of `core`'s conversation `conversation`.
-    pub(crate) fn of(core: &Rc<Core>, conversation: ConversationId) -> Self {
+    pub fn of(core: &Rc<Core>, conversation: ConversationId) -> Self {
         Self {
             core: Rc::downgrade(core),
             conversation,

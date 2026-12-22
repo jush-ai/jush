@@ -332,7 +332,7 @@ fn profile_of(profile: SubagentProfile, entries: &[ProviderEntry]) -> Profile {
 
 /// Where a core's agents run: a subagent's own device, and each conversation's
 /// current primary device for its root.
-pub(crate) struct CoreDevices {
+pub struct CoreDevices {
     /// Weak: the core owns the agent server that holds the resolver.
     pub(crate) core: Weak<Core>,
 }

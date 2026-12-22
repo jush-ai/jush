@@ -67,7 +67,6 @@ jush-runner-protocol = { path = "../runner-protocol" }
 jush-device-interface = { path = "../device-interface" }
 jush-device-paths = { path = "../device-paths" }
 jush-web-api-protocol = { path = "../web-api-protocol" }
-agent-client-protocol-schema.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
 bytes.workspace = true
@@ -89,5 +88,4 @@ tokio-util.workspace = true
 jiff = { workspace = true, features = ["tz-system", "tzdb-bundle-platform", "tzdb-bundle-always"] }
 tracing.workspace = true
 url = "2"
-rust-i18n = "4.2.4"
 uuid = { version = "1", features = ["v4"] }

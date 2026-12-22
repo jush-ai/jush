@@ -4,7 +4,7 @@
 //! conversation's first message with it (`lane.rs`).
 //!
 //! The page reads them from the product state (`sync/state.rs`), and an ACP
-//! session takes them from here (`acp`).
+//! session of the server's takes them from here.
 
 use crate::settings;
 use jush_core_store::StorageError;
@@ -22,7 +22,7 @@ use crate::Core;
 /// What a new conversation in `project` starts with, or outside projects
 /// without one: the project's choice, and where the project remembers none,
 /// that of the conversations outside a project.
-pub(crate) fn starting_choices(preferences: &Preferences, project: Option<&ProjectRecord>) -> StartingChoices {
+pub fn starting_choices(preferences: &Preferences, project: Option<&ProjectRecord>) -> StartingChoices {
     StartingChoices {
         model: project
             .and_then(|project| project.last_model.clone())
@@ -43,7 +43,7 @@ pub fn starting_choices_by_place(preferences: &Preferences, projects: &[ProjectR
 
 /// The effort `selection` infers with, or thinking off; none for a model
 /// without efforts.
-pub(crate) fn effort_of(selection: &ModelSelection) -> Option<String> {
+pub fn effort_of(selection: &ModelSelection) -> Option<String> {
     match &selection.thinking {
         Some(ThinkingConfig::Adaptive { effort } | ThinkingConfig::Effort { effort, .. }) => Some(effort.clone()),
         Some(ThinkingConfig::Disabled {}) => Some(THINKING_OFF.to_owned()),
@@ -64,7 +64,7 @@ fn settings_of(selection: &ModelSelection) -> Option<ModelSettings> {
 impl Core {
     /// Remembers the model the conversation `record` infers with as the
     /// user's last choice where the conversation is.
-    pub(crate) async fn remember_model_of(&self, record: &ConversationRecord) -> Result<(), StorageError> {
+    pub async fn remember_model_of(&self, record: &ConversationRecord) -> Result<(), StorageError> {
         let Some(settings) = record.model.as_ref().and_then(settings_of) else {
             return Ok(());
         };
@@ -78,7 +78,7 @@ impl Core {
     /// Remembers `model` as the user's last choice where it was made, in the
     /// project `project` or outside projects, as the page remembers a choice
     /// of its composer by the same two changes.
-    pub(crate) async fn remember_model(
+    pub async fn remember_model(
         &self,
         project: Option<&ProjectId>,
         model: ModelSettings,

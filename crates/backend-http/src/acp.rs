@@ -2,7 +2,7 @@
 //! remote transport draft
 //! (<https://agentclientprotocol.com/rfds/streamable-http-websocket-transport>),
 //! whose sessions the user's core serves
-//! (`crates/core/src/acp/mod.rs`).
+//! (`crates/backend-user-shard/src/acp/mod.rs`).
 //!
 //! - The client authenticates with its web session's token, as
 //!   `Authorization: Bearer`, the token a browser's cookie holds. No cookie is
@@ -50,7 +50,7 @@ use axum::response::Response;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use jush_backend_database::accounts::{ResolvedSession, TokenHash};
-use jush_core::acp::{AcpClient, AcpMessage};
+use jush_backend_user_shard::acp::{self, AcpClient, AcpMessage};
 use jush_shared_types::MODEL_MEDIA_MAX_BYTES;
 use jush_web_api_protocol::error::ErrorCode;
 use serde_json::Value;
@@ -217,7 +217,7 @@ async fn serve(
     // Cancelled however the connection ends.
     let ended = CancellationToken::new();
     let _ended = ended.clone().drop_guard();
-    let acp = AcpClient {
+    let client = AcpClient {
         connection: connection.clone(),
         messages,
         ended: ended.clone(),
@@ -225,7 +225,7 @@ async fn serve(
     };
     // A core that is closing takes no connection, and the backend's close
     // follows.
-    let _ = state.api.shards.of(&user).adopt(move |core| core.serve_acp(acp)).await;
+    let _ = state.api.shards.of(&user).adopt(move |core| acp::serve(core, client)).await;
     let mut initialized = false;
     // The message the core has not taken yet, ahead of which no other is read.
     let mut pending: Option<AcpMessage> = None;

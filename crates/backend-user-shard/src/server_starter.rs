@@ -3,6 +3,7 @@
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use jush_agent_session::AskedTurnEnd;
 use jush_backend_cloud::CloudSide;
 use jush_backend_cloud::user_core::UserCloud;
 use jush_core::extensions::Extensions;
@@ -23,6 +24,7 @@ use jush_web_api_protocol::conversations::ConversationShares;
 use jush_web_api_protocol::shares::ConversationShare;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 
+use crate::acp::ShownTurns;
 use crate::page_notifications::PageNotifications;
 use crate::services::Services;
 use jush_core::Core;
@@ -191,6 +193,8 @@ pub struct ServerSide {
     pub(crate) pages: PageNotifications,
     /// The media jobs of the user's entries lent to other servers.
     pub(crate) lent_jobs: LentJobs,
+    /// The turns ACP clients show.
+    pub(crate) shown_turns: ShownTurns,
 }
 
 impl ServerSide {
@@ -199,6 +203,7 @@ impl ServerSide {
             services,
             pages: PageNotifications::default(),
             lent_jobs: LentJobs::default(),
+            shown_turns: ShownTurns::default(),
         }
     }
 
@@ -259,6 +264,15 @@ impl Starter for ServerStarter {
 
     fn conversation_deleted<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
         Box::pin(self.services.control.remove_shares_of(self.user.clone(), id.clone()))
+    }
+
+    /// A turn that an ACP client shows is the client's, as a page in front of
+    /// the user shows it.
+    fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedTurnEnd>) -> Option<AskedTurnEnd> {
+        match self.core.upgrade() {
+            Some(core) => ShownTurns::of(&core).unshown(conversation, ends),
+            None => ends.into_iter().last(),
+        }
     }
 
     fn provider_deleted<'a>(&'a self, entry: &'a ProviderEntry) -> LocalBoxFuture<'a, Result<(), StorageError>> {

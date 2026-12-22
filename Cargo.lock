@@ -5235,6 +5235,10 @@ dependencies = [
  "bytes",
  "futures-util",
  "http",
+ "jush-agent-server",
+ "jush-agent-session",
+ "jush-agent-tools",
+ "jush-agent-transcript",
  "jush-backend-accounts",
  "jush-backend-cloud",
  "jush-backend-database",
@@ -5270,6 +5274,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sysinfo",
  "thiserror 2.0.20",
  "tokio",
@@ -5487,7 +5492,6 @@ dependencies = [
 name = "jush-core"
 version = "0.1.65"
 dependencies = [
- "agent-client-protocol-schema",
  "async-stream",
  "axum",
  "base64 0.22.1",
@@ -5550,7 +5554,6 @@ dependencies = [
  "jush-shared-types",
  "jush-web-api-protocol",
  "reqwest",
- "rust-i18n",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -5579,6 +5582,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "jush-agent-session",
  "jush-agent-store",
  "jush-command-protocol",
  "jush-conversation-lane-protocol",

@@ -14,9 +14,8 @@
 //! Telling turns apart).
 //!
 //! Nor is one judged when the user stopped the last turn, since the user was
-//! there. The end of a turn that answers an ACP client's prompt, while that
-//! client follows the conversation or once it was told the end, is none
-//! either: the client shows it (`crate::acp::ShownTurns`).
+//! there. Nor is an end that a client the core's starter serves shows, such as
+//! the editor whose prompt the turn answers (`crate::starter::Starter::unshown`).
 //!
 //! # Telling turns apart
 //!
@@ -24,8 +23,8 @@
 //! had ended last when the tree started to work, which the core keeps while it
 //! works. The session keeps the ends of turns the user asked for, judged as
 //! each turn's inputs and end arrived, and the core takes them at each rest:
-//! the latest of those it took at the rest after work that no ACP client
-//! shows is the one that counts, so a turn that starts after it never stands
+//! the latest of those it took at the rest after work that no client of the
+//! starter's shows is the one that counts, so a turn that starts after it never stands
 //! in for it, and a compaction or a retry since changes nothing.
 //!
 //! - A turn that starts and ends between two status changes still counts.
@@ -57,14 +56,14 @@ pub(crate) struct AskedEnds {
 impl Core {
     /// Whether the conversation's tree works on something whose rest
     /// `follow_turn_end` has yet to judge.
-    pub(crate) fn rest_pending(&self, conversation: &ConversationId) -> bool {
+    pub fn rest_pending(&self, conversation: &ConversationId) -> bool {
         self.asked_ends.working.borrow().contains_key(conversation)
     }
 
     /// Follows the conversation's status: as its tree starts to run, notes
     /// the turn that had ended last; as it rests after work that ended a
     /// turn, marks the conversation unread by the latest turn the user asked
-    /// for that ended since and no ACP client shows, unless the user stopped
+    /// for that ended since and no client of the starter's shows, unless the user stopped
     /// the last one, and answers that turn. Called on each change of the
     /// tree's status.
     pub(crate) fn follow_turn_end(&self, conversation: &ConversationId) -> Option<EndedTurn> {
@@ -89,13 +88,13 @@ impl Core {
                 let session = tree.root().session();
                 // Taken at every rest, whatever follows, so a turn counts
                 // at most once, and only at the rest after it.
-                // A turn an ACP client shows is the client's, as a page in
-                // front of the user shows it.
+                // A turn that a client of the starter's shows is the client's,
+                // as a page in front of the user shows it.
                 let ends = session.take_turn_ends_asked_by_user();
                 let taken = ends.len();
-                let asked = self.shown_turns().unshown(conversation, ends);
+                let asked = self.starter().unshown(conversation, ends);
                 if taken > 0 && asked.is_none() {
-                    tracing::info!(event = "conversation.turn_end_shown", %conversation, "an ACP client shows the ends of the turns it asked for");
+                    tracing::info!(event = "conversation.turn_end_shown", %conversation, "a client of the starter shows the ends of the turns it asked for");
                 }
                 let before = working.remove(conversation)?;
                 let last = last_ended_turn(&session)?;

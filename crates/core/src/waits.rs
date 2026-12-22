@@ -1,7 +1,7 @@
 //! What the calls of a conversation's plugins wait for the user for
 //! (`crates/core-store/src/waits.rs`): a wait marks the conversation in the
 //! sidebar until the user reads it, and an ACP client that follows the
-//! conversation is told of it (`crate::acp`).
+//! conversation on the server is told of it.
 
 use jush_core_store::StorageError;
 use jush_core_sync::Part;

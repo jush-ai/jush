@@ -24,7 +24,9 @@ use jush_shared_types::{BlockId, TurnId};
 use jush_web_api_protocol::ids::ConversationId;
 use tokio_util::sync::CancellationToken;
 
-use crate::Core;
+use jush_core::Core;
+
+use crate::server_starter::ServerSide;
 
 /// By conversation, the messages ACP sessions sent, each with whether its
 /// session follows the conversation and the ends the client was told.
@@ -52,6 +54,11 @@ impl Asked {
 }
 
 impl ShownTurns {
+    /// The turns ACP clients show of `core`'s conversations.
+    pub(crate) fn of(core: &Core) -> &Self {
+        &ServerSide::of(core).shown_turns
+    }
+
     /// A number for a new session, which names it in [`add`](Self::add).
     pub(crate) fn session(&self) -> u64 {
         let number = self.next.get();
@@ -155,11 +162,5 @@ impl ShownTurns {
         if messages.is_empty() {
             all.remove(conversation);
         }
-    }
-}
-
-impl Core {
-    pub(crate) fn shown_turns(&self) -> &ShownTurns {
-        &self.shown_turns
     }
 }

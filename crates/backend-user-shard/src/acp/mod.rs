@@ -70,14 +70,15 @@ use agent_client_protocol_schema::v1::{
     RequestId, Response, SessionCapabilities, SessionCloseCapabilities, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
 };
+use jush_core::Core;
 use jush_web_api_protocol::ids::ConversationId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use self::session::{Command, Origin};
-use crate::Core;
+use self::session::{Command, Origin, serve_session};
+use self::settings::draft_of;
 
 /// The most requests of one session that wait for its task before the
 /// connection reads no further message.
@@ -213,48 +214,46 @@ struct Sessions {
     ended: CancellationToken,
 }
 
-impl Core {
-    /// Serves an ACP client's connection until the client leaves or the core
-    /// closes.
-    pub async fn serve_acp(self: Rc<Self>, mut client: AcpClient) {
-        // Counted before any wait, as a conversation lane is: the core's
-        // close ends it before the agents shut down.
-        let _serving = self.tree_openers().token();
-        if self.is_closing() {
-            return;
-        }
-        let mut sessions = Sessions {
-            core: self.clone(),
-            peer: Peer(client.replies),
-            held: HashMap::new(),
-            latest: watch::Sender::new(None),
-            ended: client.ended.clone(),
-        };
-        // A request that began is carried out to its end, since it may be
-        // committing; only the wait for the next one is cancelled.
-        loop {
-            let message = tokio::select! {
-                biased;
-                () = self.closed() => break,
-                () = client.ended.cancelled() => break,
-                message = client.messages.recv() => message,
-            };
-            let Some(message) = message else {
-                break;
-            };
-            if sessions.take(message).await.is_err() {
-                break;
-            }
-        }
-        // Ending drops the sessions' senders, which ends their tasks.
-        tracing::info!(
-            event = "acp_connection.sessions_ended",
-            connection = %client.connection,
-            user = %self.user(),
-            sessions = sessions.held.len(),
-            "an ACP connection's sessions ended"
-        );
+/// Serves an ACP client's connection until the client leaves or the core
+/// closes.
+pub async fn serve(core: Rc<Core>, mut client: AcpClient) {
+    // Counted before any wait, as a conversation lane is: the core's
+    // close ends it before the agents shut down.
+    let _serving = core.tree_openers().token();
+    if core.is_closing() {
+        return;
     }
+    let mut sessions = Sessions {
+        core: core.clone(),
+        peer: Peer(client.replies),
+        held: HashMap::new(),
+        latest: watch::Sender::new(None),
+        ended: client.ended.clone(),
+    };
+    // A request that began is carried out to its end, since it may be
+    // committing; only the wait for the next one is cancelled.
+    loop {
+        let message = tokio::select! {
+            biased;
+            () = core.closed() => break,
+            () = client.ended.cancelled() => break,
+            message = client.messages.recv() => message,
+        };
+        let Some(message) = message else {
+            break;
+        };
+        if sessions.take(message).await.is_err() {
+            break;
+        }
+    }
+    // Ending drops the sessions' senders, which ends their tasks.
+    tracing::info!(
+        event = "acp_connection.sessions_ended",
+        connection = %client.connection,
+        user = %core.user(),
+        sessions = sessions.held.len(),
+        "an ACP connection's sessions ended"
+    );
 }
 
 impl Sessions {
@@ -319,7 +318,7 @@ impl Sessions {
             Ok(request) => request,
             Err(error) => return Ok(Err(error)),
         };
-        Ok(match self.core.acp_draft(request).await {
+        Ok(match draft_of(&self.core, request).await {
             Ok((conversation, draft)) => {
                 self.start(conversation, Origin::Draft(Box::new(draft)), Command::Created { id }).await;
                 Ok(())
@@ -382,7 +381,7 @@ impl Sessions {
         let latest = self.latest.clone();
         let ended = self.ended.clone();
         self.core.tasks().spawn_local(async move {
-            core.serve_acp_session(conversation, origin, peer, latest, ended, taken).await;
+            serve_session(core, conversation, origin, peer, latest, ended, taken).await;
         });
     }
 

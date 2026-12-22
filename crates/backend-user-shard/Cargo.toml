@@ -12,6 +12,10 @@ doctest = false
 bench = false
 
 [dependencies]
+jush-agent-server = { path = "../agent-server" }
+jush-agent-session = { path = "../agent-session" }
+jush-agent-tools = { path = "../agent-tools" }
+jush-agent-transcript = { path = "../agent-transcript" }
 jush-core = { path = "../core" }
 jush-conversation-lane-protocol = { path = "../conversation-lane-protocol" }
 jush-core-api = { path = "../core-api" }
@@ -54,6 +58,7 @@ thiserror.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

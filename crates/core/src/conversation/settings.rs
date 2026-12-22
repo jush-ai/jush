@@ -109,7 +109,7 @@ impl Core {
     ///
     /// Each part is one the catalog's model offers. A conversation's model
     /// switch and a subagent profile's model build their selections here.
-    pub(crate) async fn chosen_selection(
+    pub async fn chosen_selection(
         &self,
         chosen: &ModelSettings,
     ) -> Result<ModelSelection, ChangeRefusal> {

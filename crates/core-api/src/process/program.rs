@@ -4,6 +4,7 @@
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use jush_agent_session::AskedTurnEnd;
 use jush_core::Core;
 use jush_core::starter::Starter;
 use jush_core_device_access::cloud::CloudDevice;
@@ -242,6 +243,11 @@ impl Starter for ProgramStarter {
 
     fn conversation_deleted<'a>(&'a self, _: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// A program's clients are the program's own: each end is news to it.
+    fn unshown(&self, _: &ConversationId, ends: Vec<AskedTurnEnd>) -> Option<AskedTurnEnd> {
+        ends.into_iter().last()
     }
 
     fn provider_deleted<'a>(&'a self, _: &'a ProviderEntry) -> LocalBoxFuture<'a, Result<(), StorageError>> {
