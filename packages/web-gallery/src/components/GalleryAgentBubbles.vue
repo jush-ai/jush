@@ -108,7 +108,7 @@ function abortAll(): void {
         @abort-agent="abortAgent"
       >
         <AgentMessageList
-          class="h-full"
+          class="h-full min-w-0 flex-1"
           :conversation-id="BUBBLES_ROOT"
           :blocks="bubblesMainBlocks()"
           :pending-steers="[]"
