@@ -6,11 +6,10 @@
 //! work runs in, its root's latest ended turn, from that same checkpoint, the
 //! cost of its rows of no agent, and each list its view shows whole under its
 //! revision: its messages saved for later as the composer lists them, the
-//! states plugins hold for it, its attached devices, its
-//! directory's workflows and the commands its calls left running that
-//! ended. Each is read with an indexed query that
-//! touches no transcript row. The work's tabs are the
-//! entry's, so the page draws the work as soon as the conversation is listed.
+//! states plugins hold for it, its attached devices and the commands its calls
+//! left running that ended. Each is read with an indexed query that touches no
+//! transcript row. The work's tabs are the entry's, so the page draws the work
+//! as soon as the conversation is listed.
 //!
 //! The persisted facts come from a read-only connection, so listing hundreds of
 //! conversations takes no writer from a running one.
@@ -125,6 +124,7 @@ impl Core {
                 attached_at,
             })
             .collect();
+        self.keep_shown_searches(&record.id).await;
         let held_states = self
             .plugins()
             .held_states(record.id.clone(), CancellationToken::new())
@@ -138,10 +138,8 @@ impl Core {
             .unwrap_or_default();
         let first_call_at = self.store().conversation_first_call(record.id.clone()).await?;
         let ended_commands = self.ended_commands(&record.id).await;
-        let board = self.conversation_board(&record.id, &record.workflow).await?;
         Ok(ConversationMetadata {
             model: record.model.as_ref().map(settings).transpose()?,
-            workflow: record.workflow,
             browser_profile: record.browser_profile,
             system_prompt: record.system_prompt,
             commands: record.commands,
@@ -160,7 +158,6 @@ impl Core {
             },
             last_attachment: facts.last_attachment,
             plugin_revisions: self.plugins().plugin_revisions(&record.id),
-            board,
             ended_commands,
             id: record.id,
         })

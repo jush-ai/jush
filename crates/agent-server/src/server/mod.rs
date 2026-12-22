@@ -11,7 +11,6 @@ mod content;
 mod profile_commands;
 mod shell_output;
 mod tree;
-mod workflow_commands;
 
 use std::{
     cell::{Cell, RefCell},
@@ -304,7 +303,7 @@ pub struct AgentServer<H: DeviceResolver> {
     next_connection: Cell<u64>,
     /// The command sets the nodes of every tree share.
     command_sets: commands::NodeCommandSets,
-    /// Bumped whenever plugin, subagent, profile, or workflow state that
+    /// Bumped whenever plugin, subagent or profile state that
     /// affects node commands changes, so trees/children/sides assembling in
     /// flight reconcile once attached.
     commands_epoch: Cell<u64>,
@@ -379,8 +378,8 @@ impl<H: DeviceResolver> AgentServer<H> {
         Ok(())
     }
 
-    /// Re-evaluates commands on `root`'s live tree after its workflow, target,
-    /// workflow files or the plugins it names change.
+    /// Re-evaluates commands on `root`'s live tree after its target, the
+    /// plugins it names or the subagents one gives it change.
     pub async fn adopt_tree_commands(self: &Rc<Self>, root: &NodeId) -> Result<(), String> {
         self.bump_commands_epoch();
         let Some(tree) = self.tree(root) else {
@@ -402,20 +401,25 @@ impl<H: DeviceResolver> AgentServer<H> {
     }
 
     /// Whether new subagents may be spawned in `root`'s conversation now.
+    ///
+    /// They may while its own cannot be used or read, such as those of a
+    /// workflow file with a mistake in it or of a program that does not answer:
+    /// the spawn then says why, where a command taken away could not, and the
+    /// agents keep one set of commands while a device or a program is away.
     pub(crate) async fn spawning_allowed(&self, root: &NodeId) -> bool {
         let Ok(settings) = self.deps.subagents.current().await else {
             return false;
         };
         let Ok(profiles) = self.deps.subagents.conversation_profiles(root).await else {
-            return false;
+            return true;
         };
         match profiles {
-            jush_agent_tools::ConversationProfiles::Off
-            | jush_agent_tools::ConversationProfiles::Unavailable { .. } => false,
+            jush_agent_tools::ConversationProfiles::Off => false,
+            jush_agent_tools::ConversationProfiles::Unavailable { .. } => true,
             jush_agent_tools::ConversationProfiles::Settings => settings.enabled,
-            jush_agent_tools::ConversationProfiles::Workflow(workflow) => {
-                !workflow.profiles.is_empty()
-                    || (workflow.user_profiles
+            jush_agent_tools::ConversationProfiles::Offered(offer) => {
+                !offer.profiles.is_empty()
+                    || (offer.with_settings
                         && settings.enabled
                         && settings.profiles.iter().any(|profile| profile.enabled))
             }
@@ -654,8 +658,8 @@ impl<H: DeviceResolver> AgentServer<H> {
     /// The user saved, deleted or renamed one of their subagent profiles:
     /// each live child of every open tree takes its setup as it is now
     /// (`tree/setups.rs`), and each open tree refreshes its commands in case
-    /// an active workflow with `user_profiles: true` gained or lost its only
-    /// enabled user profile.
+    /// what a plugin offers beside the user's gained or lost its only enabled
+    /// profile.
     pub fn profiles_changed(self: &Rc<Self>) {
         self.bump_commands_epoch();
         let trees: Vec<_> = self.trees.borrow().values().cloned().collect();

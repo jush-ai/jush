@@ -11,7 +11,7 @@ use agent_client_protocol_schema::v1::{
     SessionConfigOptionValue, SessionConfigSelectGroup, SessionConfigSelectOption,
 };
 use jush_core_store::conversation_index::{ConversationRecord, Creation, ExecutionTarget};
-use jush_shared_types::{ModelSelection, THINKING_OFF, WorkflowChoice};
+use jush_shared_types::{ModelSelection, THINKING_OFF};
 use jush_web_api_protocol::conversations::{
     ConversationPatch, ConversationTarget, CreateConversation, FieldResult, FirstMessageAnswer,
     ModelChoice, ModelSettings,
@@ -39,7 +39,6 @@ pub(super) struct Draft {
     target: ConversationTarget,
     place: Place,
     settings: ModelSettings,
-    workflow: WorkflowChoice,
 }
 
 /// Where the draft's conversation will be, which holds what was last chosen
@@ -54,8 +53,8 @@ enum Place {
 
 impl Core {
     /// What `session/new` will make: a conversation in the device's directory
-    /// the request names, else on the Cloud, with the model and the workflow a
-    /// new conversation there starts with. Nothing is made.
+    /// the request names, else on the Cloud, with the model a new conversation
+    /// there starts with. Nothing is made.
     pub(super) async fn acp_draft(&self, request: NewSessionRequest) -> Result<(ConversationId, Draft), Error> {
         let store = self.store();
         let target = match request.meta.as_ref().and_then(|meta| meta.get(DEVICE)) {
@@ -148,7 +147,6 @@ impl Core {
             target,
             place,
             settings,
-            workflow: choices.workflow,
         };
         Ok((id, draft))
     }
@@ -162,13 +160,6 @@ impl Core {
         message: jush_conversation_lane_protocol::SendMessage,
     ) -> Result<FirstMessageAnswer, Error> {
         let settings = draft.settings.clone();
-        let workflow = match &draft.target {
-            ConversationTarget::Device { device_id, path } => self
-                .directory_starting_workflow(device_id, path, draft.workflow.clone())
-                .await
-                .map_err(failed)?,
-            _ => draft.workflow.clone(),
-        };
         let (creation, answer) = self
             .create_conversation_sending(
                 CreateConversation {
@@ -183,7 +174,7 @@ impl Core {
                     thinking_effort: settings.thinking_effort,
                     service_tier_id: settings.service_tier_id.map(Some),
                     target: Some(draft.target.clone()),
-                    workflow: Some(workflow),
+                    plugin_options: BTreeMap::new(),
                     browser_profile: None,
                     system_prompt: None,
                     commands: None,

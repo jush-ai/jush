@@ -74,6 +74,8 @@
 //!   |-- plugin-pins (the documents an agent pins, the server's plugin)
 //!   |-- plugin-persistent-mode (what Persistent mode asks of an agent, the
 //!   |                           server's plugin)
+//!   |-- plugin-workflows (a project's workflows and the task board, the
+//!   |                     server's plugin)
 //!   |-- plugin-credentials (the user's credentials, the server's plugin)
 //!   |-- plugin-schedules (what wakes an agent on its own, the server's
 //!   |                     plugin)

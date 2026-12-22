@@ -203,7 +203,6 @@ export interface MessageOptions {
 export interface ConversationTags {
   metadata: string
   saved: string
-  workflows: string
 }
 
 /** What the page reads of a conversation beside its transcripts. */
@@ -507,7 +506,7 @@ export class ConversationClient {
 
   /** The values the client holds, each with its version, for the open to follow. */
   private followsOf(): { follows?: Follow[] } {
-    const follows: Follow[] = (['metadata', 'saved', 'workflows'] as const).map((value) => ({
+    const follows: Follow[] = (['metadata', 'saved'] as const).map((value) => ({
       value: { kind: value },
       holds: { kind: 'tag', tag: this.tags[value] ?? '' },
     }))
@@ -1321,7 +1320,6 @@ export class ConversationClient {
       // The backend sends a whole value that differs, so nothing is stale.
       case 'metadata':
       case 'saved':
-      case 'workflows':
       case 'shares':
         return
     }
@@ -1348,7 +1346,6 @@ export class ConversationClient {
       }
       case 'metadata':
       case 'saved':
-      case 'workflows':
       case 'shares':
         return
     }

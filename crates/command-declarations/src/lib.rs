@@ -150,7 +150,7 @@ pub struct Group<B = Binding> {
     pub index_entry: Option<String>,
     /// What only the group's own `--help` shows after its summary, such as the
     /// format of the files its commands read
-    /// (`crates/core/src/conversation/workflows.rs`); its
+    /// (`crates/plugin-workflows/plugin/src/workflow_commands.rs`); its
     /// parent's help lists the summary alone.
     #[schemars(with = "String")]
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]

@@ -157,6 +157,13 @@ pub enum ChangeRefusal {
     /// release's own, or declarations that take a name twice.
     #[error("{0}")]
     PluginVersions(String),
+    /// What a creation says to the plugins: a plugin that keeps nothing of a
+    /// conversation, or options one refuses.
+    #[error("{0}")]
+    PluginOptions(String),
+    /// A plugin failed to take a new conversation, which is not created.
+    #[error("{0}")]
+    PluginFailed(String),
     /// The history a creation brings, refused: a block Jush does not take,
     /// by its place, or a history that broke off before its end
     /// (`crates/core/src/conversation/earlier_history.rs`).
@@ -187,8 +194,8 @@ impl ChangeRefusal {
             Self::DeviceFailed(_) => (ErrorCode::DeviceOperationFailed, 502),
             Self::Conflict => (ErrorCode::TargetConflict, 409),
             Self::DeviceIsPrimary => (ErrorCode::DeviceIsPrimary, 409),
-            Self::PluginVersions(_) | Self::History(_) => (ErrorCode::InvalidBody, 400),
-            Self::Runtime(_) | Self::Storage(_) | Self::Cancelled => (ErrorCode::OperationFailed, 500),
+            Self::PluginVersions(_) | Self::PluginOptions(_) | Self::History(_) => (ErrorCode::InvalidBody, 400),
+            Self::Runtime(_) | Self::Storage(_) | Self::PluginFailed(_) | Self::Cancelled => (ErrorCode::OperationFailed, 500),
         }
     }
 }

@@ -2,7 +2,7 @@
 //! can target and the page calls a project, named by the directory. A
 //! project is a pointer: deleting it touches no file.
 
-use jush_shared_types::{MAX_SAFE_INTEGER, Timestamp, WorkflowChoice};
+use jush_shared_types::{MAX_SAFE_INTEGER, Timestamp};
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,11 +32,6 @@ pub struct ProjectDto {
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "ModelSettings")]
     pub last_model: Option<ModelSettings>,
-    /// The Workflow menu choice the project's next conversation starts
-    /// with; absent before the first choice.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
-    #[schemars(with = "WorkflowChoice")]
-    pub last_workflow: Option<WorkflowChoice>,
     /// How its conversations keep their messages saved for later.
     pub saved_scope: SavedScope,
     /// How many messages the project's own list keeps; 0 while it keeps
@@ -121,8 +116,7 @@ impl CreateProject {
     }
 }
 
-/// `PATCH /projects/:id`: the model settings or workflow last chosen in
-/// the project; each field replaces its value.
+/// `PATCH /projects/:id`: the model settings last chosen in the project.
 #[derive(Debug, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChangeProject {
@@ -130,8 +124,4 @@ pub struct ChangeProject {
     #[schemars(with = "ModelSettings")]
     #[garde(dive)]
     pub last_model: Option<ModelSettings>,
-    #[serde(default, with = "unwrap_or_skip")]
-    #[schemars(with = "WorkflowChoice")]
-    #[garde(dive)]
-    pub last_workflow: Option<WorkflowChoice>,
 }

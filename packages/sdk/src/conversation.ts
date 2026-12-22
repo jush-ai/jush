@@ -26,7 +26,6 @@ import {
   conversationDetailSchema,
   conversationFrameSchema,
   conversationUpdateSchema,
-  conversationWorkflowListSchema,
   forkAnswerSchema,
   messageResultsSchema,
   pluginStateAnswerSchema,
@@ -41,7 +40,6 @@ import {
   type ConversationMetadata,
   type ConversationPatch,
   type ConversationUpdate,
-  type ConversationWorkflowList,
   type CostWindow,
   type MessageResults,
   type PluginStateAnswer,
@@ -352,11 +350,6 @@ export class Conversation {
   /** What the calls of the last hour or day cost, by agent. */
   cost(window: CostWindow): Promise<RecentCost> {
     return this.routes.json('GET', `/conversations/${segment(this.id)}/cost/recent${query({ window })}`, recentCostSchema)
-  }
-
-  /** The workflows the conversation's agents can start, as its directory keeps them. */
-  workflows(): Promise<ConversationWorkflowList> {
-    return this.routes.json('GET', `/conversations/${segment(this.id)}/workflows`, conversationWorkflowListSchema)
   }
 
   /** Detaches the device `device` the conversation brought in. */

@@ -4,14 +4,14 @@
 use jush_device_interface::{PortError, RpcError, RpcInvocation};
 use jush_device_paths::DevicePaths;
 use jush_shared_types::{Labels, SourceFacts, Timestamp, TurnId};
+use jush_web_api_protocol::files::SubscriptionKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::work::WorkTab;
-use jush_web_api_protocol::workflows::WatchSubject;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{CallingAgent, PortFailure, PortRefusal};
+use crate::{CallingAgent, PortFailure, PortRefusal, SubagentOffer};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -101,6 +101,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         home: Option<Value>,
     },
+    /// The core asks which subagents the agents of `conversation` can start,
+    /// for a plugin that gives them ([`crate::Manifest::subagents`]) and the
+    /// user has on: when an agent starts one or lists its profiles, and
+    /// before each provider request, which tells the agent whether it can
+    /// start any. The plugin answers [`Reply::Subagents`]. The first plugin
+    /// that answers with an offer decides.
+    Subagents {
+        user: UserId,
+        conversation: ConversationId,
+    },
     /// The plugin declares a project search: it searches `directory`, the
     /// conversation's project directory, on its primary device, with the port's
     /// reads, and answers what it found and what tells of a change to it.
@@ -119,10 +129,16 @@ pub enum Request {
     /// `directory`, one an agent of the conversation works in, on the device
     /// the agent works on, which the port's reads go to, as a project search
     /// searches a project's. The backend keeps the answer the same way.
+    ///
+    /// `project_directory` is the project's own directory on that device when
+    /// `directory` is the linked worktree of the project's repository that
+    /// the conversation works in.
     WorkingDirectorySearch {
         user: UserId,
         conversation: ConversationId,
         directory: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_directory: Option<String>,
         paths: DevicePaths,
     },
     /// The plugin declares a home search: it searches `directory`, the home of
@@ -153,7 +169,9 @@ pub enum Request {
     /// method's schema; `conversation` is the conversation a method of the
     /// conversation scope was called for, and `device` the device of it the
     /// page asked about, such as the one whose browser window called it;
-    /// none for its primary device.
+    /// none for its primary device. For a method of the user's scope,
+    /// `device` is a paired device of the user's, which the port's reads go
+    /// to.
     PageCall {
         user: UserId,
         method: String,
@@ -192,6 +210,26 @@ pub enum Request {
         user: UserId,
         conversation: ConversationId,
         device: DeviceId,
+    },
+    /// `conversation` was created, for a plugin that keeps something of a
+    /// conversation, on or off, before it takes its first message. A fork is
+    /// told as a fork.
+    ///
+    /// The request carries:
+    ///
+    /// - `options`: what the creation says to this plugin, in a form of the
+    ///   plugin's own.
+    /// - `started_by`: the conversation whose agent created it.
+    ///
+    /// A plugin that fails the request fails the creation, which then leaves
+    /// no conversation.
+    ConversationCreated {
+        user: UserId,
+        conversation: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_by: Option<ConversationId>,
     },
     /// The user deleted `conversation`, for a plugin that keeps something of
     /// a conversation ([`crate::Manifest::conversations`]), on or off: it
@@ -315,6 +353,12 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         facts: Option<SourceFacts>,
     },
+    /// The subagents of a conversation; none to leave them to the next
+    /// plugin, and to the user's settings after the last.
+    Subagents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<SubagentOffer>,
+    },
     /// The page state, valid against its scope's declared schema.
     State { state: Value },
     /// A page call's result, valid against the method's result schema.
@@ -341,6 +385,19 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block: Option<SourceBlock>,
     },
+}
+
+/// What a search watches on the device's file watch, whose change makes the
+/// core search again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WatchSubject {
+    pub kind: SubscriptionKind,
+    pub path: String,
+    /// For a folder, the end of the names of the entries that count, such as
+    /// `.yaml`; none for every entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
 }
 
 /// A block drawn from a source: its facts, as a reply block's would be, and

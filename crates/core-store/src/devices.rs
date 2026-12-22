@@ -479,8 +479,8 @@ impl CoreStore {
     }
 
     /// Forgets what the runner a replacement superseded left on `device`:
-    /// its running jobs, its workflows and its worktrees. Answers the
-    /// conversations whose commands ran there, which are lost.
+    /// its running jobs and its worktrees. Answers the conversations whose
+    /// commands ran there, which are lost.
     pub async fn clear_replaced_device_state(&self, device: DeviceId) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
@@ -495,7 +495,6 @@ impl CoreStore {
                 running
             };
             transaction.execute("DELETE FROM running_jobs WHERE device_id = ?1", [device.as_str()])?;
-            transaction.execute("DELETE FROM device_workflows WHERE device_id = ?1", [device.as_str()])?;
             transaction.execute("DELETE FROM directory_worktrees WHERE device_id = ?1", [device.as_str()])?;
             transaction.commit()?;
             Ok(running)
@@ -757,14 +756,13 @@ impl CoreStore {
                 }
                 running
             };
-            // A forward of which the device was an end goes with it, and
-            // so do the workflows kept of it. A provider entry that connects
-            // through it keeps naming it, and fails until another is chosen.
+            // A forward of which the device was an end goes with it. A
+            // provider entry that connects through it keeps naming it, and
+            // fails until another is chosen.
             transaction.execute(
                 "DELETE FROM port_forwards WHERE listen_device_id = ?1 OR connect_device_id = ?1",
                 [device.as_str()],
             )?;
-            transaction.execute("DELETE FROM device_workflows WHERE device_id = ?1", [device.as_str()])?;
             transaction.execute("DELETE FROM devices WHERE id = ?1", [device.as_str()])?;
             transaction.commit()?;
             Ok(DeviceRemoval {

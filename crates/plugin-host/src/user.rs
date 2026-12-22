@@ -39,7 +39,7 @@ use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
 use jush_plugin_interface::{
-    AgentFacts, CallingAgent, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, TurnStanding,
+    AgentFacts, CallingAgent, CommandRun, ConversationFacts, EndedTurn, Reach, ScratchFile, SubagentOffer, TurnStanding,
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
@@ -52,7 +52,7 @@ use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::work::{CreateWorkTab, HeldState, WorkChange, WorkEffect, Work};
 use jush_web_api_protocol::plugins::{PluginEntry, PluginStateAnswer};
-use jush_web_api_protocol::workflows::WatchSubject;
+use jush_plugin_interface::WatchSubject;
 use futures_util::StreamExt as _;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{FuturesOrdered, LocalBoxStream};
@@ -132,6 +132,29 @@ pub trait ProductPort {
         reads: Vec<DeviceRead>,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Vec<DeviceFile>, PortFailure>>;
+
+    /// Reads `reads` on the user's paired device `device`, for no
+    /// conversation, in the form that never wakes it;
+    /// [`PortRefusal::NotRunning`] when it is not running.
+    fn read_paired_files<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        reads: Vec<DeviceRead>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Vec<DeviceFile>, PortFailure>>;
+
+    /// What `plugin`'s search of the directory the main agent of
+    /// `conversation` works in last found ([`PortMessage::WorkingDirectory`]).
+    fn working_directory<'a>(
+        &'a self,
+        plugin: &'a PluginId,
+        conversation: &'a ConversationId,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Option<Value>, PortFailure>>;
+
+    /// The subagents a plugin gives `conversation` may have changed: its
+    /// agents' commands follow, before the plugin's request goes on.
+    fn subagents_changed<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, ()>;
 
     /// The models of `kind` of the user's provider entries, each with the
     /// entries that offer it.
@@ -575,9 +598,15 @@ impl Shared {
         };
         let call = call.unwrap_or_else(|| (format!("{:032x}", rand::random::<u128>()), false));
         // The device the request is of (`PluginPort`): a command's job's, the
-        // one a page names, a closed tab's, or the one a package spoke from.
+        // searched one, the one a page names, a closed tab's, or the one a
+        // package spoke from.
+        let searched = match &read_on {
+            ReadOn::Searched(device) => Some(device.clone()),
+            _ => None,
+        };
         let device = match &request {
             Request::Command { invocation, .. } => DeviceId::try_from(invocation.device.as_str()).ok(),
+            Request::ProjectSearch { .. } | Request::WorkingDirectorySearch { .. } | Request::HomeSearch { .. } => searched,
             Request::PageCall { device, .. } => device.clone(),
             Request::TabClosed { tab, .. } => tab.device.clone(),
             Request::PackageMessage { device, .. } | Request::PackageLost { device, .. } => Some(device.clone()),
@@ -589,6 +618,7 @@ impl Shared {
             conversation,
             rpc,
             cancel: cancel.clone(),
+            offers: matches!(request, Request::Subagents { .. }),
             read_on,
             device,
             caller,
@@ -607,6 +637,7 @@ impl Shared {
             request,
             Request::Command { .. }
                 | Request::BeforeCommand { .. }
+                | Request::Subagents { .. }
                 | Request::Context { .. }
                 | Request::ConversationRunning { .. }
         );
@@ -619,14 +650,15 @@ impl Shared {
                 .cloned(),
             _ => None,
         };
-        // A conversation's deletion, fork, archive or restore reaches a
-        // plugin that is off too, through an instance made for it alone, so
+        // A conversation's creation, deletion, fork, archive or restore reaches
+        // a plugin that is off too, through an instance made for it alone, so
         // what it keeps of the conversation follows the conversation
         // whatever the switch says; so does a read of its reply blocks'
         // facts, as a block keeps its room while its plugin is off.
         let lifecycle = matches!(
             request,
-            Request::ConversationDeleted { .. }
+            Request::ConversationCreated { .. }
+                | Request::ConversationDeleted { .. }
                 | Request::ConversationForked { .. }
                 | Request::ConversationArchived { .. }
                 | Request::ReplyBlocks { .. }
@@ -1506,6 +1538,55 @@ impl UserPlugins {
         }
     }
 
+    /// The subagents the plugins that give them have for `conversation`: the
+    /// first offer in the order of the plugins; none when no plugin makes one.
+    ///
+    /// A plugin is asked while the user has it on, in the version the
+    /// conversation names, and whatever commands the conversation's list names,
+    /// as before a command: an offer also says what an agent may not start.
+    /// One that fails, or an answer that takes the plugins longer than
+    /// [`DECISION_LIMIT`] in all, fails the question, as does a version that no
+    /// program declares, so that no agent starts a subagent the program would
+    /// not have given.
+    pub async fn subagents(&self, conversation: &ConversationId) -> Result<Option<SubagentOffer>, String> {
+        let registry = self.0.registry();
+        if !registry.plugins.iter().any(Registered::gives_subagents) {
+            return Ok(None);
+        }
+        let deadline = tokio::time::Instant::now() + DECISION_LIMIT;
+        let versions = self.0.versions_of(conversation).await.map_err(|error| error.to_string())?;
+        let enabled = self.enabled(&registry).await.map_err(|error| error.to_string())?;
+        for (index, registered) in registry.plugins.iter().enumerate() {
+            if !enabled[index] || !registered.gives_subagents() {
+                continue;
+            }
+            let id = registered.id().as_str();
+            let version = versions.get(id).map(String::as_str);
+            match (registered.chosen(version), version) {
+                (Some(chosen), _) if chosen.factory.manifest().subagents => {}
+                (None, Some(version)) => {
+                    return Err(format!("No program declared the plugin \"{id}\" in the version \"{version}\""));
+                }
+                _ => continue,
+            }
+            let request = Request::Subagents {
+                user: self.0.user.clone(),
+                conversation: conversation.clone(),
+            };
+            let reply = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => return Err(format!("the plugin \"{id}\" did not answer in time")),
+                reply = self.0.request(index, request, Some(conversation.clone()), None, CancellationToken::new()) => reply,
+            };
+            match reply.map_err(|error| error.to_string())? {
+                Reply::Subagents { offer: Some(offer) } => return Ok(Some(offer)),
+                Reply::Subagents { offer: None } => {}
+                reply => return Err(format!("the plugin \"{id}\" answered with {reply:?}")),
+            }
+        }
+        Ok(None)
+    }
+
     /// Asks the context source `plugin` for a node's new context block.
     ///
     /// While the user has `plugin` off, or the conversation's list
@@ -1601,6 +1682,24 @@ impl UserPlugins {
         })
     }
 
+    /// The plugins the user has on that search the working directories and
+    /// have a state of a conversation, which may show what they find.
+    pub async fn shown_searches(&self) -> Vec<PluginId> {
+        let registry = self.0.registry();
+        let Ok(enabled) = self.enabled(&registry).await else {
+            return Vec::new();
+        };
+        registry
+            .present()
+            .filter(|(index, registered)| {
+                enabled[*index]
+                    && registered.factory.manifest().working_directory_search
+                    && registered.state(Scope::Conversation).is_some()
+            })
+            .map(|(_, registered)| registered.id().clone())
+            .collect()
+    }
+
     /// Asks `plugin`, which declares a project search, to search
     /// `directory`, the conversation's project directory on the primary device
     /// of `device`, which its reads are bound to: what it found and what
@@ -1632,6 +1731,7 @@ impl UserPlugins {
         conversation: &ConversationId,
         device: &DeviceId,
         directory: String,
+        project_directory: Option<String>,
         paths: jush_device_paths::DevicePaths,
         cancel: CancellationToken,
     ) -> Result<Option<(Value, Vec<WatchSubject>)>, PluginError> {
@@ -1639,6 +1739,7 @@ impl UserPlugins {
             user: self.0.user.clone(),
             conversation: conversation.clone(),
             directory,
+            project_directory,
             paths,
         };
         self.search(plugin, conversation, device, request, cancel).await
@@ -1892,6 +1993,59 @@ impl UserPlugins {
             reply?;
         }
         Ok(())
+    }
+
+    /// What `plugin`'s searches answer changed for `conversations`, which its
+    /// state of each may show.
+    pub fn search_changed<'a>(&self, plugin: &PluginId, conversations: impl IntoIterator<Item = &'a ConversationId>) {
+        let registry = self.0.registry();
+        if let Some((index, registered)) = registry.plugin(plugin.as_str())
+            && registered.state(Scope::Conversation).is_some()
+        {
+            for conversation in conversations {
+                self.0.changed(index, Some(conversation));
+            }
+        }
+    }
+
+    /// `conversation` was created, by an agent of `started_by` if one did:
+    /// each plugin that keeps something of a conversation, on or off, is told
+    /// with what `options` says to it (`Request::ConversationCreated`), and
+    /// the answer waits for every one.
+    pub async fn conversation_created(
+        &self,
+        conversation: &ConversationId,
+        mut options: BTreeMap<String, Value>,
+        started_by: Option<&ConversationId>,
+    ) -> Result<(), PluginError> {
+        let requests: Vec<_> = self
+            .keepers()
+            .into_iter()
+            .map(|plugin| {
+                let request = Request::ConversationCreated {
+                    user: self.0.user.clone(),
+                    conversation: conversation.clone(),
+                    options: options.remove(&self.0.plugin_id(plugin)),
+                    started_by: started_by.cloned(),
+                };
+                self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new())
+            })
+            .collect();
+        for reply in futures_util::future::join_all(requests).await {
+            reply?;
+        }
+        Ok(())
+    }
+
+    /// Whether `options`, a creation's for the plugins, name only plugins
+    /// that keep something of a conversation; the first that does not
+    /// otherwise.
+    pub fn check_options(&self, options: &BTreeMap<String, Value>) -> Result<(), String> {
+        let keepers: Vec<String> = self.keepers().into_iter().map(|plugin| self.0.plugin_id(plugin)).collect();
+        match options.keys().find(|plugin| !keepers.contains(plugin)) {
+            Some(plugin) => Err(plugin.clone()),
+            None => Ok(()),
+        }
     }
 
     /// The user archived or restored `conversation`: each plugin that keeps
@@ -2369,6 +2523,9 @@ struct RequestPort {
     conversation: Option<ConversationId>,
     rpc: Option<RpcPort>,
     cancel: CancellationToken,
+    /// Whether it asks for a conversation's subagents, which a refresh of the
+    /// agents' commands waits for.
+    offers: bool,
     /// Where its reads of files go.
     read_on: ReadOn,
     /// The device the request is of, which its package calls, report and
@@ -2512,6 +2669,19 @@ impl RequestPort {
                 product.home_searches_changed(shared.registry().plugins[self.plugin].id());
                 PortAnswer::Done
             }
+            PortMessage::ReadDeviceFiles { reads, device: None } if self.conversation.is_none() && self.device.is_some() => {
+                let device = self.device.as_ref().expect("the guard checked the device");
+                PortAnswer::DeviceFiles {
+                    files: product.read_paired_files(device, reads, &self.cancel).await?,
+                }
+            }
+            PortMessage::WorkingDirectory => {
+                let registry = shared.registry();
+                let plugin = registry.plugins[self.plugin].id();
+                PortAnswer::Found {
+                    found: product.working_directory(plugin, self.conversation()?, &self.cancel).await?,
+                }
+            }
             PortMessage::ReadDeviceFiles { reads, device } => {
                 let named = device.map(ReadOn::Named);
                 let on = named.as_ref().unwrap_or(&self.read_on);
@@ -2525,6 +2695,15 @@ impl RequestPort {
                     Scope::Conversation => Some(self.conversation()?),
                 };
                 shared.changed(self.plugin, conversation);
+                PortAnswer::Done
+            }
+            PortMessage::SubagentsChanged => {
+                if self.offers {
+                    return Err(PortFailure::Refused(PortRefusal::Conversation {
+                        message: "The subagents are being asked for: answer with them as they are now".to_owned(),
+                    }));
+                }
+                product.subagents_changed(self.conversation()?).await;
                 PortAnswer::Done
             }
             PortMessage::PackageCall {

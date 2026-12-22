@@ -39,6 +39,7 @@ jush-plugin-notifications = { path = "../plugin-notifications/plugin" }
 jush-plugin-persistent-mode = { path = "../plugin-persistent-mode" }
 jush-plugin-pins = { path = "../plugin-pins/plugin" }
 jush-plugin-schedules = { path = "../plugin-schedules/plugin" }
+jush-plugin-workflows = { path = "../plugin-workflows/plugin" }
 jush-command-package-browser-protocol = { path = "../plugin-browser/protocol" }
 jush-command-declarations = { path = "../command-declarations" }
 jush-shared-types = { path = "../shared-types" }

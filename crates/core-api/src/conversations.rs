@@ -27,7 +27,6 @@ use jush_core_store::tree;
 use jush_core_sync::Part;
 use jush_runner_client::OpenedRead;
 use jush_device_interface::ByteRange;
-use jush_web_api_protocol::workflows::ConversationWorkflowList;
 use jush_web_api_protocol::conversations::{
     BatchAnswer, BatchResult, ConversationBatch, ConversationDetail, ConversationPatch, CreatedConversation,
     ConversationUpdate, Conversations, ConversationsQuery, CreateConversation, FieldResult,
@@ -453,23 +452,6 @@ pub(crate) async fn detail(
         })
         .await??;
     Ok(Json(detail))
-}
-
-/// `GET /conversations/:id/workflows`: the workflows of the conversation's
-/// working directory as the backend keeps them, which the page reads when the
-/// Workflow menu opens.
-pub(crate) async fn workflows(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    Path(id): Path<String>,
-) -> Result<Json<ConversationWorkflowList>, ApiError> {
-    let record = owned(&state.services, &user, &id).await?;
-    let workflows = state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move { core.conversation_workflows(&record.id).await })
-        .await?;
-    Ok(Json(workflows))
 }
 
 /// `POST /conversations/:id/agents/:node/messages { id?, text }`: hands the

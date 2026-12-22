@@ -124,15 +124,9 @@ CREATE TABLE projects (
   path       TEXT NOT NULL,
   sort_order INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  -- What the project's next conversation starts with (web-api.md § User
-  -- preferences), as the user last chose it there: model settings as JSON,
-  -- and a Workflow menu choice typed as a conversation's; each none before
-  -- its first choice.
+  -- The model settings the project's next conversation starts with, as the
+  -- user last chose them there, as JSON; none before the first choice.
   last_model TEXT,
-  last_workflow_kind TEXT
-    CHECK (last_workflow_kind IN ('default', 'none', 'workflow')),
-  last_workflow_id TEXT
-    CHECK ((last_workflow_kind IS 'workflow') = (last_workflow_id IS NOT NULL)),
   -- Whose list a message saved for later in one of its conversations joins:
   -- the conversation's own, or the project's, which all of them share.
   saved_scope TEXT NOT NULL DEFAULT 'conversation' CHECK (saved_scope IN ('conversation', 'project')),
@@ -168,15 +162,6 @@ CREATE TABLE port_forwards (
 ) STRICT;
 
 CREATE INDEX port_forwards_order ON port_forwards (created_at);
-
-CREATE TABLE device_workflows (
-  device_id TEXT NOT NULL,
-  directory TEXT NOT NULL,
-  list      TEXT NOT NULL,
-  read_at   INTEGER NOT NULL,
-  revision  INTEGER NOT NULL CHECK (revision >= 1),
-  PRIMARY KEY (device_id, directory)
-) STRICT;
 
 CREATE TABLE user_plugins (
   plugin  TEXT NOT NULL,
@@ -283,11 +268,6 @@ CREATE TABLE conversations (
   -- The revision of its attached devices, raised by each change of them; 0
   -- before the first.
   devices_revision    INTEGER NOT NULL DEFAULT 0 CHECK (devices_revision >= 0),
-  -- Its Workflow menu choice (subagents.md § Workflows of a project): the
-  -- user's settings, No Subagents, or the workflow whose file is
-  -- .jush/workflows/<workflow_id>.yaml.
-  workflow_kind TEXT NOT NULL DEFAULT 'default' CHECK (workflow_kind IN ('default', 'none', 'workflow')),
-  workflow_id   TEXT CHECK ((workflow_kind = 'workflow') = (workflow_id IS NOT NULL)),
   last_switch_revision INTEGER,
   -- The linked worktree of its project it works in, by git's name and its
   -- directory, in place of the project's directory; both null outside one
@@ -296,9 +276,6 @@ CREATE TABLE conversations (
   target_worktree_path TEXT
     CHECK ((target_worktree_name IS NULL) = (target_worktree_path IS NULL)
       AND (target_worktree_path IS NULL OR target_kind = 'project')),
-  -- Whether its workflow is the worktree's file rather than the project's.
-  workflow_worktree INTEGER NOT NULL DEFAULT 0
-    CHECK (workflow_worktree IN (0, 1) AND (workflow_worktree = 0 OR workflow_kind = 'workflow')),
   -- The workspace it is in: its project's, when it is in one.
   workspace_id TEXT NOT NULL REFERENCES workspaces (id),
   -- The latest end of a turn the user asked for: the output revision at the
@@ -757,23 +734,3 @@ CREATE TABLE attachments (
   snippet    TEXT,
   created_at INTEGER NOT NULL
 ) STRICT;
-
--- A conversation's workflow-defined task board (`crates/core-store/src/board.rs`):
--- the last active schema snapshot and each row's typed cell values in insertion order.
-CREATE TABLE conversation_boards (
-  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  schema_json     TEXT NOT NULL,
-  updated_at      INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE conversation_board_rows (
-  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  row_key         TEXT NOT NULL,
-  position        INTEGER NOT NULL CHECK (position >= 1),
-  cells_json      TEXT NOT NULL,
-  updated_at      INTEGER NOT NULL,
-  updated_by_node TEXT,
-  PRIMARY KEY (conversation_id, row_key)
-) STRICT;
-
-CREATE INDEX conversation_board_rows_order ON conversation_board_rows (conversation_id, position);

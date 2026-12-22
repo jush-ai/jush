@@ -8,7 +8,7 @@ use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_SAFE_INTEGER, Nullable, Timestamp};
+use jush_shared_types::{MAX_SAFE_INTEGER, Nullable, Timestamp};
 
 /// Semantic tag tone for an `enum` column option, matching `Tag.vue`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -343,7 +343,7 @@ pub struct BoardRow {
     pub updated_at: Timestamp,
 }
 
-/// A conversation's task board as carried on `ConversationMetadata`.
+/// A conversation's task board as the page shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationBoard {

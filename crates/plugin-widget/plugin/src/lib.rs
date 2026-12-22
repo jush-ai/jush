@@ -131,6 +131,7 @@ impl Plugin for Instance {
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ConversationDeleted { conversation, .. } => {
                     store::deleted(&port, conversation.as_str()).await?;
                     Ok(Reply::Done)
@@ -140,7 +141,7 @@ impl Plugin for Instance {
                     Ok(Reply::Done)
                 }
                 // A widget stays while its conversation is archived.
-                Request::ConversationArchived { .. } => Ok(Reply::Done),
+                Request::ConversationCreated { .. } | Request::ConversationArchived { .. } => Ok(Reply::Done),
             }
         })
     }

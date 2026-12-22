@@ -23,8 +23,7 @@ use std::rc::{Rc, Weak};
 
 use jush_core_store::conversation_index::{ConversationRecord, ConversationStart, Creation, RecordChange};
 use jush_conversation_lane_protocol::ClientContent;
-use jush_shared_types::WorkflowChoice;
-use jush_web_api_protocol::conversations::{ConversationPatch, ConversationStatus, ConversationTarget, FieldResult};
+use jush_web_api_protocol::conversations::{ConversationStatus, ConversationTarget};
 use jush_core_device_access::device_commands::conversation_of;
 use jush_core_device_access::root_of;
 use jush_agent_server::Wake;
@@ -44,6 +43,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::cost_report::{ConversationCost, CostArgs, cost};
+use super::creation::ToldPlugins;
 use super::history::{history_group, shell_word};
 use super::search::{ListScope, search_records};
 use jush_plugin_interface::conversation_name;
@@ -64,7 +64,7 @@ const LIST_SUMMARY: &str = "List the user's conversations of every workspace, ac
 
 const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. A busy recipient takes it into its running turn; an idle one wakes. Returns once it is accepted, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; with --wake-when-done, you wake when the work it starts there ends, with how its main agent's last turn ended and its answer.";
 
-const NEW_SUMMARY: &str = "Start a new conversation of the user for a separate piece of work, which runs on its own in the user's sidebar: the brief on stdin is its first message, a message from this conversation, so its agent can answer with send. It starts in this conversation's device and directory, or in --project's, with this conversation's model and workflow, and is titled from the brief unless --title names it. Returns once the brief is taken, with the new conversation's id; with --wake-when-done, you wake when its first turn ends, with how it ended and its last answer.";
+const NEW_SUMMARY: &str = "Start a new conversation of the user for a separate piece of work, which runs on its own in the user's sidebar: the brief on stdin is its first message, a message from this conversation, so its agent can answer with send. It starts in this conversation's device and directory, or in --project's, with this conversation's model and subagents, and is titled from the brief unless --title names it. Returns once the brief is taken, with the new conversation's id; with --wake-when-done, you wake when its first turn ends, with how it ended and its last answer.";
 
 /// The input of `jush conversation rename`.
 #[derive(Deserialize, JsonSchema)]
@@ -450,24 +450,16 @@ async fn new(core: Rc<Core>, call: Call<NewArgs>, port: RpcPort) -> Result<u8, R
         .ok_or_else(|| failed("the starting conversation is gone"))?;
     let wakes = call.args.wake_when_done == Some(true);
     let sender = sender_of(&core, &call, &starting, wakes, &port).await?;
-    let (workspace, target, workflow) = match &call.args.project {
+    let (workspace, target) = match &call.args.project {
         Some(id) => {
             let projects = store.projects().await.map_err(failed)?;
             let project = projects
                 .iter()
                 .find(|project| project.id == *id)
                 .ok_or_else(|| failed(format!("no project {id} (see `jush conversation projects`)")))?;
-            let same = matches!(&starting.target, Selection::Project { project_id, .. } if project_id == id);
-            // A workflow is a file of its project: another project's
-            // conversation takes the user's settings instead, unless
-            // subagents were off.
-            let workflow = match &starting.workflow {
-                WorkflowChoice::Workflow { .. } if !same => WorkflowChoice::Default,
-                workflow => workflow.clone(),
-            };
-            (project.workspace.clone(), ConversationTarget::Project { project_id: id.clone() }, workflow)
+            (project.workspace.clone(), ConversationTarget::Project { project_id: id.clone() })
         }
-        None => (starting.workspace.clone(), place_of(&core, &starting).await?, starting.workflow.clone()),
+        None => (starting.workspace.clone(), place_of(&core, &starting).await?),
     };
     let start = ConversationStart {
         workspace,
@@ -475,7 +467,6 @@ async fn new(core: Rc<Core>, call: Call<NewArgs>, port: RpcPort) -> Result<u8, R
         pinned: false,
         target,
         model: starting.model.clone(),
-        workflow: workflow.clone(),
         browser_profile: starting.browser_profile.clone(),
         system_prompt: starting.system_prompt.clone(),
         commands: starting.commands.clone(),
@@ -483,7 +474,8 @@ async fn new(core: Rc<Core>, call: Call<NewArgs>, port: RpcPort) -> Result<u8, R
         context_limit: starting.context_limit,
     };
     let id = ConversationId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is a conversation's id");
-    let record = match core.create_started(id.clone(), start).await.map_err(failed)? {
+    let told = ToldPlugins { started_by: Some(here), ..ToldPlugins::default() };
+    let record = match core.create_started(id.clone(), start, told).await.map_err(failed)? {
         Creation::Created(record) => record,
         created => return Err(failed(format!("the conversation was not created: {created:?}"))),
     };
@@ -492,23 +484,6 @@ async fn new(core: Rc<Core>, call: Call<NewArgs>, port: RpcPort) -> Result<u8, R
             "started conversation {id}, but {step}: {reason}; send it the brief with `jush conversation send {id}`"
         ))
     };
-    // A new conversation in a linked worktree reads a workflow from the
-    // worktree, as its menu lists them before it exists; this one keeps the
-    // choice its starting conversation made.
-    if record.workflow != workflow {
-        let patch = ConversationPatch { workflow: Some(workflow), ..ConversationPatch::default() };
-        let update = core
-            .apply_patch(&record.id, patch)
-            .await
-            .map_err(|error| unsent("its workflow was not kept", error.to_string()))?;
-        let refused = update.iter().flat_map(|update| &update.results).find_map(|result| match result {
-            FieldResult::Failed { message, .. } => Some(message.clone()),
-            _ => None,
-        });
-        if let Some(message) = refused {
-            return Err(unsent("its workflow was not kept", message));
-        }
-    }
     // The title is the brief's start until one is generated; a failed write
     // of it leaves the placeholder, as for any first message.
     if title.is_none()

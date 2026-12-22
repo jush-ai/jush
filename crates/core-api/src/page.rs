@@ -170,7 +170,6 @@ const ROUTES: &[(Option<Method>, &str, Needs)] = &[
     (Some(Method::POST), "/conversations/{id}/side-questions/{side}/retry", Operation(Ask)),
     (Some(Method::POST), "/conversations/{id}/side-questions/{side}/stop", Operation(Ask)),
     // The views read the conversation's lists and draft as they open it.
-    (Some(Method::GET), "/conversations/{id}/workflows", Reading),
     (Some(Method::GET), "/conversations/{id}/agents/{node}/transcript", Reading),
     (Some(Method::POST), "/conversations/{id}/agents/{node}/messages", Operation(MessageAgents)),
     (Some(Method::GET), "/conversations/{id}/agents/{node}/blocks/{block}", Reading),
@@ -420,7 +419,6 @@ pub(crate) fn patch(scope: &PageScope, patch: &ConversationPatch) -> Result<(), 
         model,
         thinking_effort,
         service_tier_id,
-        workflow,
         browser_profile,
         system_prompt,
         commands,
@@ -445,9 +443,6 @@ pub(crate) fn patch(scope: &PageScope, patch: &ConversationPatch) -> Result<(), 
     }
     if model.is_some() || thinking_effort.is_some() || service_tier_id.is_some() {
         scope.needs(Some(PageOperation::ChooseModel))?;
-    }
-    if workflow.is_some() {
-        scope.needs(Some(PageOperation::ChooseWorkflow))?;
     }
     if target.is_some() {
         scope.needs(Some(PageOperation::ChooseDevice))?;

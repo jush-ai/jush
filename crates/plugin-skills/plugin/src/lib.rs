@@ -426,7 +426,11 @@ impl Plugin for Instance {
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
+                Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
+                Request::ConversationCreated { .. }
+                | Request::ConversationDeleted { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {

@@ -23,8 +23,8 @@ import type { SubagentRecord } from '@jush-agent/web-ui/agent/subagents'
 import type { EndedOutputRead, EndedOutputText, TerminalRecord } from '@jush-agent/web-ui/agent/terminals'
 import type { Raw } from 'vue'
 import type { Slot } from '@jush-agent/web-ui/infra/slot'
-import type { AttachedDevice, ConversationMetadata, ConversationTarget, CostWindow, DeviceKind, ConversationWorkflowList, RecentCost, SuggestedReplies } from '@jush-agent/protocol'
-import type { WorkflowChoice } from '@jush-agent/protocol'
+import type { AttachedDevice, ConversationMetadata, ConversationTarget, CostWindow, DeviceKind, RecentCost, SuggestedReplies } from '@jush-agent/protocol'
+import type { WorkflowChoice } from '@jush-agent/plugin-workflows'
 import type { HeldTranscript } from '@jush-agent/web-ui/transport/protocol'
 import type { RecordSlot } from '../conversation/record'
 import type { PersistedScrollState } from '@jush-agent/web-ui/composables/useBlockVirtualizer'
@@ -84,12 +84,6 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   turnSpeed: TurnSpeed | null
   /** The replies the user is likely to send after the root's latest answer, as the metadata brings them; null while none are kept. */
   suggestedReplies: SuggestedReplies | null
-  /**
-   * The workflows the backend keeps for the conversation's project, and the
-   * linked worktree's it works in while they differ, which the Workflow menu
-   * lists; none until the opening read them.
-   */
-  workflows: ConversationWorkflowList | null
   createdAt: string
   cwd: string
   /** The parts of the root's transcript the page holds. */
@@ -116,10 +110,17 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   model: ModelSettings
   /**
    * The Workflow menu choice of a conversation without a record, which its
-   * first send gives it (`crates/core/src/conversation/workflows.rs`); one with
-   * a record holds its choice there.
+   * first send gives it; one with a record has it in the workflows plugin's
+   * state (`conversation/workflows.ts`).
    */
   workflow: WorkflowChoice
+  /**
+   * The user's pick in a recorded conversation's Workflow menu, shown over
+   * the plugin's state until that brings it; `landed` once the plugin took
+   * it. Null for none on its way. It is raw (`markRaw`), so a write that ends
+   * knows its own pick.
+   */
+  workflowPick: { choice: WorkflowChoice, landed: boolean } | null
   lastError: ShownError | null
   /** The composer's Markdown, a mark where each file's capsule stands. */
   draft: string

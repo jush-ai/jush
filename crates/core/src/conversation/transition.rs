@@ -500,6 +500,7 @@ impl Core {
         // once, before anything awaits; its next request keeps where it
         // works now.
         self.project_files().release(id);
+        self.shown_searches_moved(id).await;
         self.restart_idle(id);
         self.agent().placement_changed(&root_of(id)).await;
     }
@@ -609,12 +610,6 @@ impl Core {
             };
             changes.push((settings_fields, ConversationChange::Settings(change)));
         }
-        if let Some(workflow) = patch.workflow {
-            changes.push((
-                vec![PatchField::Workflow],
-                RecordChange::Workflow(workflow).into(),
-            ));
-        }
         if let Some(profile) = patch.browser_profile {
             changes.push((
                 vec![PatchField::BrowserProfile],
@@ -651,20 +646,6 @@ impl Core {
         let mut results = Vec::new();
         for (fields, change) in changes {
             let outcome = self.transition_switching(id, change, &CancellationToken::new()).await;
-            if outcome.is_ok()
-                && fields.contains(&PatchField::Workflow)
-                && let Err(error) = self
-                    .agent()
-                    .adopt_tree_commands(&jush_core_device_access::root_of(id))
-                    .await
-            {
-                tracing::error!(
-                    event = "subagent_commands.workflow_switch_failed",
-                    conversation = %id,
-                    %error,
-                    "the open conversation could not update its subagent commands after a workflow change"
-                );
-            }
             for field in fields {
                 let result = match &outcome {
                     Ok(_) => FieldResult::Applied { field },

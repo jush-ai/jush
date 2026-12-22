@@ -15,7 +15,7 @@ import {
   type InjectionKey,
   type PropType,
 } from 'vue'
-import { schemaRefusal } from '@jush-agent/protocol'
+import { errorCodeSchema, schemaRefusal } from '@jush-agent/protocol'
 import type { Pinia } from 'pinia'
 import { z } from 'zod'
 import { deviceWindowId, type BoundTabKind, type KindOpening, type WindowKind, type TabCommand } from '../agent/tab-kinds/kind'
@@ -119,6 +119,9 @@ export class PluginCallError extends Error {
     this.detail = from.detail
   }
 }
+
+/** The codes of the refusals the host answers, which a plugin's own states and results may carry. */
+export { errorCodeSchema }
 
 export interface PluginCallOptions {
   /** How long the call may take; the host's default otherwise. */

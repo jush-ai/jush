@@ -82,7 +82,6 @@
 //! above it decide and it stores.
 
 pub mod attachments;
-pub mod board;
 pub mod cloud;
 pub mod columns;
 pub mod command_history;
@@ -96,7 +95,6 @@ pub mod devices;
 pub mod drafts;
 pub mod forks;
 pub mod history_creations;
-pub mod device_workflows;
 pub mod idle_compactions;
 pub mod interrupted_turns;
 pub mod media_jobs;

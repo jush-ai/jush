@@ -52,6 +52,7 @@ mod plugin;
 mod port;
 mod providers;
 mod request;
+mod subagents;
 mod web;
 pub mod wire;
 
@@ -81,9 +82,9 @@ pub use providers::{
     MadeVideo, MediaListing, MediaModel, MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PriceRate, Unable,
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };
-pub use request::{PluginError, Reply, Request, SourceBlock};
+pub use request::{PluginError, Reply, Request, SourceBlock, WatchSubject};
+pub use subagents::{OfferedModel, OfferedProfile, SubagentOffer};
 /// What a project or home search names to watch (`Reply::Search`).
 pub use jush_web_api_protocol::files::SubscriptionKind;
-pub use jush_web_api_protocol::workflows::WatchSubject;
 /// Whose core an instance serves (`PluginFactory::instance`).
 pub use jush_web_api_protocol::ids::UserId;

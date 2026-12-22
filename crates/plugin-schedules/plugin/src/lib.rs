@@ -291,6 +291,7 @@ impl Plugin for Instance {
                     Ok(Reply::Done)
                 }
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::PageState { conversation: None, .. } => Ok(Reply::State {
                     state: encode(page::user_state(state, &port).await?),
                 }),
@@ -329,7 +330,7 @@ impl Plugin for Instance {
                 }
                 // A fork starts with no schedules: each wakes the
                 // conversation it was made in.
-                Request::ConversationForked { .. } => Ok(Reply::Done),
+                Request::ConversationCreated { .. } | Request::ConversationForked { .. } => Ok(Reply::Done),
                 Request::Starter { message, .. } => {
                     let message: FromServer = serde_json::from_value(message)
                         .map_err(|error| PluginError::failed(format!("the server's message does not read: {error}")))?;

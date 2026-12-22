@@ -185,6 +185,7 @@ impl Plugin for Instance {
                     Ok(Reply::Done)
                 }
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::PageState { conversation: None, .. } => Ok(Reply::State {
                     state: serde_json::to_value(page::user_state(&port).await?).expect("the state encodes as JSON"),
                 }),
@@ -218,7 +219,10 @@ impl Plugin for Instance {
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
+                Request::ConversationCreated { .. }
+                | Request::ConversationDeleted { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {

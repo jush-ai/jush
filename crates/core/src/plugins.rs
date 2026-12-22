@@ -18,7 +18,8 @@ use jush_core_device_access::device_git::DeviceGitError;
 use jush_plugin_interface::{DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_core_device_access::access::DeviceAccessError;
-use jush_core_device_access::plugin_files::ReadFilesError;
+use jush_core_device_access::plugin_files::{ReadFilesError, look_files};
+use jush_core_device_access::root_of;
 use jush_core_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
 use jush_core_device_access::device_commands::reachable;
 use jush_plugin_host::{CommandToRun, Lost, MediaCall, ProductPort, ReadOn, VideoJob};
@@ -137,6 +138,59 @@ impl ProductPort for CorePort {
                 ReadFilesError::NotRunning | ReadFilesError::Moved => PortFailure::Refused(PortRefusal::NotRunning),
                 ReadFilesError::Access(error) => access_refusal(error),
             })
+        })
+    }
+
+    fn read_paired_files<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        reads: Vec<DeviceRead>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Vec<DeviceFile>, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let not_running = || PortFailure::Refused(PortRefusal::NotRunning);
+            let remote = core.devices().device_access(device).await.ok_or_else(not_running)?;
+            tokio::select! {
+                read = look_files(&remote, &reads) => match read {
+                    Ok((files, _)) => Ok(files),
+                    Err(error) => Err(access_refusal(DeviceAccessError::Device(error))),
+                },
+                () = cancel.cancelled() => Err(PortError::Ended("the request ended".into()).into()),
+            }
+        })
+    }
+
+    fn working_directory<'a>(
+        &'a self,
+        plugin: &'a PluginId,
+        conversation: &'a ConversationId,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Option<Value>, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            tokio::select! {
+                found = core.kept_working_directory(plugin, conversation) => found.map_err(|error| {
+                    let (code, status) = error.code();
+                    PortFailure::Refused(PortRefusal::Device { code, status, message: error.to_string() })
+                }),
+                () = cancel.cancelled() => Err(PortError::Ended("the request ended".into()).into()),
+            }
+        })
+    }
+
+    fn subagents_changed<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(core) = self.core.upgrade()
+                && let Err(error) = core.agent().adopt_tree_commands(&root_of(conversation)).await
+            {
+                tracing::error!(
+                    event = "subagent_commands.refresh_failed",
+                    %conversation,
+                    %error,
+                    "the open conversation could not update its subagent commands after a plugin's change"
+                );
+            }
         })
     }
 

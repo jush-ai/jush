@@ -24,6 +24,7 @@ use jush_core_device_access::access::ConversationDevice;
 use jush_core_device_access::root_of;
 use jush_core_device_access::scripts::{self, Ran, Script, ScriptEnd};
 use jush_core_devices::device_key::device_of;
+use jush_core_store::Selection;
 use jush_core_store::tree::{self, TurnState};
 use jush_device_interface::{Device as _, FileContents, JobCaller, OutputRecord, WhenExists, WriteOptions};
 use jush_plugin_host::{CommandAsk, CommandToRun};
@@ -223,14 +224,30 @@ impl Core {
         Ok(CallingAgent { id, number, profile, description, ancestors: line })
     }
 
-    /// The id of `conversation` as it spells it, its title and whether it
-    /// is archived; none when the user has no such conversation.
+    /// What a plugin reads of `conversation`, without reaching its device;
+    /// none when the user has no such conversation.
     pub(crate) async fn plugin_conversation(
         &self,
         conversation: &ConversationId,
     ) -> Result<Option<ConversationFacts>, PortFailure> {
-        let record = self.store().conversation(conversation.clone()).await.map_err(failed)?;
-        Ok(record.map(|record| ConversationFacts { archived: record.archived(), id: record.id, title: record.title }))
+        let Some(record) = self.store().conversation(conversation.clone()).await.map_err(failed)? else {
+            return Ok(None);
+        };
+        let target = self.device_core().resolve_target(&record).await.map_err(failed)?;
+        let (project, project_directory) = match &record.target {
+            Selection::Project { project_id, path, worktree, .. } => {
+                (Some(project_id.to_string()), worktree.is_some().then(|| path.clone()))
+            }
+            _ => (None, None),
+        };
+        Ok(Some(ConversationFacts {
+            archived: record.archived(),
+            project,
+            directory: target.path().to_owned(),
+            project_directory,
+            id: record.id,
+            title: record.title,
+        }))
     }
 
     /// Whether the device where `agent` of `conversation` works runs

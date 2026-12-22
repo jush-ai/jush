@@ -101,8 +101,8 @@ const useCredentialStore = defineStore('credential-settings', () => {
       createdAt: credential.createdAt,
     })),
   )
-  /** Whether the product state, and the credentials with it, was read. */
-  const load = computed<'loading' | 'ready'>(() => (product.snapshot?.pluginStates === undefined ? 'loading' : 'ready'))
+  /** Whether the credentials were read, which the product state brings. */
+  const load = computed<'loading' | 'ready'>(() => (product.snapshot?.pluginStates?.[PLUGIN] === undefined ? 'loading' : 'ready'))
 
   /** Creates a credential with no values yet, kept always as one the user adds is, and answers its id. */
   async function createCredential(draft: SettingsCredentialDraft): Promise<string> {

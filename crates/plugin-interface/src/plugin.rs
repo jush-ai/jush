@@ -188,13 +188,17 @@ impl Plugin for CommandPlugin {
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
+                Request::ConversationCreated { .. }
+                | Request::ConversationDeleted { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {
                     Err(PluginError::undeclared("package messages"))
                 }
@@ -226,13 +230,17 @@ impl Plugin for NoRequests {
             Request::ProjectSearch { .. } => "project search",
             Request::WorkingDirectorySearch { .. } => "working directory search",
             Request::HomeSearch { .. } => "home search",
-            Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
+            Request::ConversationCreated { .. }
+                | Request::ConversationDeleted { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationArchived { .. } => {
                 "conversations"
             }
             Request::ConversationRunning { .. } => "running",
             Request::Starter { .. } => "starter messages",
             Request::Opened { .. } => "opened",
             Request::BeforeCommand { .. } => "before command",
+            Request::Subagents { .. } => "subagents",
             Request::PackageMessage { .. } | Request::PackageLost { .. } => "package messages",
         };
         Box::pin(async move { Err(PluginError::undeclared(what)) })

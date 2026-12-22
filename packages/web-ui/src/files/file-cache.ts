@@ -93,8 +93,8 @@ export function goneMessage(): string {
  * - The changes list: its working tree.
  * - A changed file's sides: its `file` and its repository's `head`; its
  *   committed contents the `head` alone.
- * - An `answer` of the backend that reads several files, such as a project's
- *   workflows: what its last answer names (`KeptSpec.subjects`).
+ * - An `answer` of the backend that reads more than one file, such as a
+ *   repository's history: what it names (`KeptSpec.subjects`).
  */
 export type KeptKind = 'listing' | 'drives' | 'text' | 'description' | 'changes' | 'sides' | 'committed' | 'answer'
 
@@ -208,9 +208,9 @@ export interface KeptSpec<T> {
    * Reads it; `held` is the version kept, which a read may answer unchanged with.
    *
    * `after` is the highest number the entry's live watch started at, null while
-   * none is live. A source that keeps answers of its own, as the backend keeps the
-   * workflows, answers one read at that number or later, since one read before it
-   * is stale to the page however current it is.
+   * none is live. A source that keeps answers of its own answers one read at that
+   * number or later, since one read before it is stale to the page however
+   * current it is.
    */
   read(held: string | null, after: ReadAt | null): Promise<Read<T>>
   /** The characters of text it holds. */
@@ -800,9 +800,9 @@ export class DeviceFiles implements WatchListener {
       if (entry.shown === 0 || entry.reading || !entry.subscriptions.value.some((subscription) => heard.has(subscription)))
         continue
       const failed = entry.state.answer === null && entry.state.failure !== null
-      // An answer read at no number, as a conversation's workflows while its
-      // device does not run, holds against no watch: its watch live, the device's
-      // word that it runs, makes it out of date, and it is read after that.
+      // An answer read at no number, as one its device did not give, holds
+      // against no watch: its watch live, the device's word that it runs, makes
+      // it out of date, and it is read after that.
       const unnumbered = entry.state.answer !== null && entry.readAt === null && !entry.spec.immutable &&
         entry.readAfter(now) !== null
       const freshness = entry.freshness(now)

@@ -192,11 +192,15 @@ impl Plugin for Instance {
                 },
                 Request::Command { .. } => Err(PluginError::undeclared("commands")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),
                 Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
+                Request::ConversationCreated { .. }
+                | Request::ConversationDeleted { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),

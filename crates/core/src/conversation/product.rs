@@ -17,20 +17,19 @@ use std::rc::{Rc, Weak};
 use jush_agent_server::{ProductPrompt, PromptSource};
 use jush_agent_tools::{
     CapabilityEntry, ContextAnswer, ContextSource, ConversationProfiles, DeviceResolver, Named,
-    NewProfileDraft, NodeContext, Profile, SeenBlock, WorkflowListing,
+    NewProfileDraft, NodeContext, Profile, SeenBlock,
     ProfileEdit, ProfileModel, SubagentSettings, SubagentSource, Toolset, ToolsetSource,
     diff_capabilities, runs_on as job_model,
 };
 use jush_conversation_lane_protocol::{CacheChart, JobModel};
-use jush_shared_types::{ContextBlockKind, 
-    CAPABILITIES_SOURCE, ModelSelection, NodeId, PictureFailure, WorkflowChoice,
+use jush_shared_types::{
+    CAPABILITIES_SOURCE, ContextBlockKind, ModelSelection, NodeId, PictureFailure,
 };
 
 use super::runs_on::runs_on;
 use jush_core_device_access::attachment_commands::attachment_group;
 use jush_core_device_access::device_commands::device_group;
 
-use super::board::board_group;
 use super::organize::conversation_group;
 use crate::provider_commands::providers_group;
 use jush_core_device_access::access::DeviceRole;
@@ -124,7 +123,7 @@ impl PromptSource for CorePrompts {
 impl Core {
     /// The commands the conversation of `root` names, none for every
     /// command, and the versions it names of the program's plugins.
-    async fn tools_named(&self, root: &NodeId) -> Result<(Option<CommandList>, BTreeMap<String, String>), StorageError> {
+    pub(crate) async fn tools_named(&self, root: &NodeId) -> Result<(Option<CommandList>, BTreeMap<String, String>), StorageError> {
         let record = self.store().conversation(conversation_of(root)).await?;
         Ok(match record {
             Some(record) => (record.commands.map(|commands| CommandList::new(&commands)), record.plugin_versions),
@@ -181,7 +180,6 @@ impl ToolsetSource for CoreToolsets {
                     device_group(devices.clone()),
                     attachment_group(devices),
                     conversation_group(self.core.clone()),
-                    board_group(self.core.clone()),
                     providers_group(self.core.clone()),
                 ], named.as_ref(), &versions)
                 .await
@@ -286,35 +284,6 @@ impl SubagentSource for CoreSubagents {
         Box::pin(async move {
             self.core()?
                 .conversation_profiles(&conversation_of(root))
-                .await
-        })
-    }
-
-    fn workflows<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, Result<WorkflowListing, String>> {
-        Box::pin(async move { self.core()?.workflow_listing(&conversation_of(root)).await })
-    }
-
-    fn choose_workflow<'a>(
-        &'a self,
-        root: &'a NodeId,
-        choice: WorkflowChoice,
-    ) -> LocalBoxFuture<'a, Result<(WorkflowChoice, Option<String>), String>> {
-        Box::pin(async move {
-            self.core()?
-                .choose_workflow(&conversation_of(root), choice)
-                .await
-        })
-    }
-
-    fn read_workflow_file<'a>(
-        &'a self,
-        root: &'a NodeId,
-        directory: &'a str,
-        path: &'a str,
-    ) -> LocalBoxFuture<'a, Result<String, String>> {
-        Box::pin(async move {
-            self.core()?
-                .workflow_file_text(&conversation_of(root), directory, path)
                 .await
         })
     }

@@ -23,7 +23,6 @@ import {
   deviceElevationSchema,
   deviceExecResultSchema,
   devicesSchema,
-  keptWorkflowListSchema,
   loginStartedSchema,
   providerAnswerSchema,
   providerCliSchema,
@@ -52,7 +51,6 @@ import {
   type DeviceDto,
   type DeviceExec,
   type ElevationOutcome,
-  type KeptWorkflowList,
   type NewestVersion,
   type Preferences,
   type PreferencesPatch,
@@ -685,11 +683,6 @@ export class Device {
   /** The device's files, by absolute paths. */
   get files(): DeviceFiles {
     return deviceFiles(this.routes, this.id)
-  }
-
-  /** The workflows a new conversation working in the absolute `directory` on the device would offer. */
-  workflows(directory: string): Promise<KeptWorkflowList> {
-    return this.routes.json('GET', `/devices/${segment(this.id)}/workflows${query({ directory })}`, keptWorkflowListSchema)
   }
 }
 

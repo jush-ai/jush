@@ -1,5 +1,5 @@
 //! What the backend keeps of a device's project files
-//! (`crates/core/src/conversation/workflows.rs`).
+//! (`crates/core/src/conversation/project_files.rs`).
 //!
 //! For each device and directory a loaded conversation uses, the backend keeps
 //! one search through the conversation's device access, in the form that never
@@ -10,10 +10,9 @@
 //! holds it, for at most [`FIRST_SEARCH_HOLD`], so that a model's first request
 //! has its instruction files.
 //!
-//! A fact a page shows ([`Shown`]) is stored as each search finds it, with
-//! when, and the page reads what is stored at once, never waiting on the device
-//! and never following it: a search that finds it changed announces a new
-//! revision to the conversations that use it.
+//! A search that finds something else than the one before it, or fails while
+//! nothing is held, is announced to the conversations that use it
+//! ([`Announce`]), whose pages may show it: a page never waits on the device.
 //!
 //! For example, a conversation in `~/app` asks for its instruction files before
 //! its first request:
@@ -99,15 +98,10 @@ pub type Search<K, T> =
 pub type Subscribe =
     Box<dyn Fn(ConversationId, DeviceId) -> LocalBoxFuture<'static, Result<(DeviceId, DeviceSubscriber), SearchError>>>;
 
-/// A kept fact a page shows: each value a search finds is stored, and a
-/// stored value that changed is announced.
-pub struct Shown<K, T> {
-    /// Stores `T`, found on the device of the device for `K` now; answers
-    /// whether it differs from what was stored.
-    pub store: Box<dyn Fn(DeviceId, K, &T) -> LocalBoxFuture<'static, Result<bool, String>>>,
-    /// Tells the loaded conversations that use it that it changed.
-    pub announce: Box<dyn Fn(&BTreeSet<ConversationId>)>,
-}
+/// Tells the loaded conversations that use what is kept for `K` that a search
+/// found something else than the one before it, or found it first, or failed
+/// before any found something.
+pub type Announce<K> = Box<dyn Fn(&K, &BTreeSet<ConversationId>)>;
 
 /// One kind of search kept per device and directory.
 pub struct Kept<K, T>(Rc<Inner<K, T>>);
@@ -117,7 +111,7 @@ struct Inner<K, T> {
     what: &'static str,
     search: Search<K, T>,
     subscribe: Subscribe,
-    shown: Option<Shown<K, T>>,
+    announce: Announce<K>,
     entries: RefCell<HashMap<(DeviceId, K), Entry<T>>>,
 }
 
@@ -157,40 +151,23 @@ struct State<T> {
 impl<K, T> Kept<K, T>
 where
     K: Clone + Eq + Hash + 'static,
-    T: Clone + 'static,
+    T: Clone + PartialEq + 'static,
 {
-    pub fn new(what: &'static str, search: Search<K, T>, subscribe: Subscribe, shown: Option<Shown<K, T>>) -> Self {
+    pub fn new(what: &'static str, search: Search<K, T>, subscribe: Subscribe, announce: Announce<K>) -> Self {
         Self(Rc::new(Inner {
             what,
             search,
             subscribe,
-            shown,
+            announce,
             entries: RefCell::default(),
         }))
     }
 
     /// Keeps `key` on `device`, the loaded `conversation`'s primary device,
     /// current, starting its search if nobody keeps it yet, without waiting
-    /// for it: a page reads what [`Shown`] stored.
+    /// for it: a page shows what the last search found and hears of the next.
     pub fn keep(&self, conversation: &ConversationId, device: &DeviceId, key: K) {
         self.use_entry(conversation, device, key);
-    }
-
-    /// What is held for `key` on `device` now, with no wait and no search: what
-    /// a page shows takes this, never [`Kept::get`].
-    pub fn held(&self, device: &DeviceId, key: K) -> Option<T> {
-        self.0.entries.borrow().get(&(device.clone(), key))?.state.held.borrow().clone()
-    }
-
-    /// Why the last search of `key` on `device` was refused or failed, while
-    /// nothing is held.
-    pub fn refused(&self, device: &DeviceId, key: K) -> Option<Rc<DeviceAccessError>> {
-        let entries = self.0.entries.borrow();
-        let state = &entries.get(&(device.clone(), key))?.state;
-        if state.held.borrow().is_some() {
-            return None;
-        }
-        state.refused.borrow().clone()
     }
 
     /// What is held for `key` on `device`, the conversation's primary device.
@@ -327,7 +304,7 @@ where
 async fn keep<K, T>(inner: Weak<Inner<K, T>>, device: DeviceId, key: K, state: Rc<State<T>>)
 where
     K: Clone + Eq + Hash + 'static,
-    T: Clone + 'static,
+    T: Clone + PartialEq + 'static,
 {
     let Some(what) = inner.upgrade().map(|inner| inner.what) else {
         return;
@@ -406,19 +383,7 @@ where
                         holder.hold(subject.clone());
                     }
                     watched = wanted;
-                    let mut changed = None;
-                    if let Some(shown) = inner.upgrade().as_deref().and_then(|inner| inner.shown.as_ref()) {
-                        match (shown.store)(device.clone(), key.clone(), &found.value).await {
-                            Ok(true) => {
-                                changed = Some(true);
-                                (shown.announce)(&state.users.borrow())
-                            }
-                            Ok(false) => changed = Some(false),
-                            // The page keeps showing what was stored before;
-                            // the next search stores again.
-                            Err(error) => tracing::warn!(event = "project_search.store_failed", what, device_id = %device, %error, "a project search's result was not stored"),
-                        }
-                    }
+                    let changed = state.held.borrow().as_ref() != Some(&found.value);
                     // A search that repeats without end shows in this count.
                     if reads_since.elapsed() >= Duration::from_secs(60) {
                         reads_since = Instant::now();
@@ -435,16 +400,10 @@ where
                         reads_this_minute = reads,
                         "a project search was read"
                     );
-                    let first = state.held.borrow_mut().replace(found.value).is_none();
+                    state.held.replace(Some(found.value));
                     state.refused.replace(None);
-                    // Until a search found something, a page worked out what it
-                    // shows from nothing held, so the first that does is told
-                    // even when what was stored did not change.
-                    if first
-                        && changed != Some(true)
-                        && let Some(shown) = inner.upgrade().as_deref().and_then(|inner| inner.shown.as_ref())
-                    {
-                        (shown.announce)(&state.users.borrow());
+                    if changed && let Some(inner) = inner.upgrade() {
+                        (inner.announce)(&key, &state.users.borrow());
                     }
                 }
                 // The device stopped meanwhile: its coming online searches again.
@@ -473,6 +432,12 @@ where
                     tracing::warn!(event = "project_search.refresh_failed", what, device_id = %device, kind = "error", error = %message, kept = "last_result", retry = "next_request", "a project search failed");
                     state.failed.set(true);
                 }
+            }
+            if state.failed.get()
+                && state.held.borrow().is_none()
+                && let Some(inner) = inner.upgrade()
+            {
+                (inner.announce)(&key, &state.users.borrow());
             }
         }
         state.ended.send_modify(|count| *count += 1);

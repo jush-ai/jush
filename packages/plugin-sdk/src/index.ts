@@ -50,6 +50,7 @@
 // The page object and its context.
 export {
   PluginCallError,
+  errorCodeSchema,
   type PluginCallAnswer,
   definePage,
   type AnyPluginPage,

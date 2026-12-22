@@ -28,11 +28,11 @@
 //! conversation itself (`ConversationFrame`) as it changes, never as the
 //! answer to an `open`: its metadata, whole, or, to a page that holds it and
 //! understands `metadata_changed`, as the fields that changed
-//! (`metadata_changes`); its saved messages, its workflows and its shares,
-//! each whole, with the entity tag of its route's answer; its
-//! draft when newer than the revision the page last held; and the description
-//! of an attachment an agent uploaded since the page's `open`, as a reply may
-//! name it before it exists. The page reads each by its route, then follows it
+//! (`metadata_changes`); its saved messages and its shares, each whole, with
+//! the entity tag of its route's answer; its draft when newer than the
+//! revision the page last held; and the description of an attachment an agent
+//! uploaded since the page's `open`, as a reply may name it before it exists.
+//! The page reads each by its route, then follows it
 //! by the `open` and `follow` frames, naming the tag it holds; the lane
 //! reads the value and sends it when its tag differs, and at each change.
 //! A value the page does not follow is not sent. Only a lane of the
@@ -186,7 +186,7 @@ impl OwnFollows {
 /// Whether the lane follows `value` itself: the agents' connection follows
 /// the agents and the transcripts.
 fn is_own(value: &Followed) -> bool {
-    matches!(value, Followed::Metadata | Followed::Saved | Followed::Workflows | Followed::Shares)
+    matches!(value, Followed::Metadata | Followed::Saved | Followed::Shares)
 }
 
 /// What a lane follows of the conversation itself, each value with the
@@ -204,7 +204,6 @@ struct Shown {
     /// fields of the metadata that changed.
     understands_changes: bool,
     saved: Option<String>,
-    workflows: Option<String>,
     shares: Option<String>,
     /// The number of the latest attachment the page holds, whose uploads since
     /// go to it with their descriptions; none before its open.
@@ -217,7 +216,7 @@ impl Shown {
     /// Whether the page follows anything of the conversation itself.
     fn follows_any(&self) -> bool {
         self.draft.is_some()
-            || [&self.metadata, &self.saved, &self.workflows, &self.shares]
+            || [&self.metadata, &self.saved, &self.shares]
                 .into_iter()
                 .any(Option::is_some)
     }
@@ -226,7 +225,6 @@ impl Shown {
         match value {
             Followed::Metadata => Some(&mut self.metadata),
             Followed::Saved => Some(&mut self.saved),
-            Followed::Workflows => Some(&mut self.workflows),
             Followed::Shares => Some(&mut self.shares),
             Followed::Agents | Followed::Transcript { .. } => None,
         }
@@ -1073,10 +1071,6 @@ impl Core {
                 Some(_) => Some(self.store().saved_listing(conversation.clone()).await?),
                 None => None,
             };
-            let workflows = match shown.workflows {
-                Some(_) => Some(self.conversation_workflows(conversation).await),
-                None => None,
-            };
             let shares = match shown.shares {
                 Some(_) => Some(self.starter().conversation_shares(conversation).await?),
                 None => None,
@@ -1093,9 +1087,9 @@ impl Core {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            Ok::<_, StorageError>(Some((metadata, saved, workflows, shares, draft, uploaded)))
+            Ok::<_, StorageError>(Some((metadata, saved, shares, draft, uploaded)))
         };
-        let (metadata, saved, workflows, shares, draft, uploaded) = match read.await {
+        let (metadata, saved, shares, draft, uploaded) = match read.await {
             Ok(Some(read)) => read,
             Ok(None) => return true,
             Err(error) => {
@@ -1147,13 +1141,6 @@ impl Core {
             if *held != etag {
                 held.clone_from(&etag);
                 frames.push(ConversationFrame::Saved { saved, etag });
-            }
-        }
-        if let (Some(held), Some(workflows)) = (&mut shown.workflows, workflows) {
-            let etag = etag_of(&workflows);
-            if *held != etag {
-                held.clone_from(&etag);
-                frames.push(ConversationFrame::Workflows { workflows, etag });
             }
         }
         if let (Some(held), Some(shares)) = (&mut shown.shares, shares) {

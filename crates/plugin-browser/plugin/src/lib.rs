@@ -190,7 +190,10 @@ impl Plugin for Instance {
                 Request::ReplyBlocks { .. } | Request::ReplyBlockDocument { .. } | Request::SourceBlock { .. } => {
                     Err(PluginError::undeclared("reply blocks"))
                 }
-                Request::ConversationDeleted { .. } | Request::ConversationForked { .. } | Request::ConversationArchived { .. } => {
+                Request::ConversationCreated { .. }
+                | Request::ConversationDeleted { .. }
+                | Request::ConversationForked { .. }
+                | Request::ConversationArchived { .. } => {
                     Err(PluginError::undeclared("conversations"))
                 }
                 Request::Starter { .. } => Err(PluginError::undeclared("starter messages")),
@@ -225,6 +228,7 @@ impl Plugin for Instance {
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::Opened { .. } => Err(PluginError::undeclared("opened")),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
+                Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
             }
         })
     }

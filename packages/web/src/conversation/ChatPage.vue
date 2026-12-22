@@ -16,6 +16,7 @@ import { useContextCard } from './context-card'
 import ProjectInfo from '../targets/ProjectInfo.vue'
 import { executionFor, primaryDeviceOf } from '../targets/execution'
 import { useSchedules } from './schedules'
+import { useConversationBoard } from './workflows'
 import { useConversations } from './store'
 import { onDraftStorageClosing } from './drafts'
 import { useConversationNavigation } from './navigation'
@@ -122,11 +123,8 @@ provideHistoryReading((node) => {
 /** The schedules that wake the conversation, which the taskbar's Schedules button lists. */
 const conversationSchedules = useSchedules()
 const schedules = computed(() => (conversation.value ? conversationSchedules.of(conversation.value.id) : []))
-/** The conversation's workflow-defined task board; `undefined` until metadata loads, `null` when absent. */
-const board = computed(() => {
-  const shown = conversation.value?.metadata.shown.value
-  return shown == null ? undefined : (shown.board ?? null)
-})
+/** The conversation's workflow-defined task board. */
+const board = useConversationBoard(() => conversation.value)
 /** The commands the conversation's calls left running that ended, with their output once read. */
 const endedTerminals = computed(() => {
   const current = conversation.value

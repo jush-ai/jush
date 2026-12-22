@@ -118,7 +118,6 @@ export function withStartingChoice(state: PageState, projectId: string | null, c
   const made = (before: typeof choices.outside) => ({
     ...before,
     ...(choice.lastModel && { model: choice.lastModel }),
-    ...(choice.lastWorkflow && { workflow: choice.lastWorkflow }),
   })
   return {
     ...state,

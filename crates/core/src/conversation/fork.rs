@@ -113,7 +113,7 @@ impl Core {
     ) -> Result<Forked, ForkRefusal> {
         // Ids compare without case, so one destination takes one turn.
         let _turn = self
-            .seeded_creations()
+            .creations()
             .acquire(destination.as_str().to_ascii_lowercase())
             .await;
         let _lifecycle = self.lifecycle().acquire().await;
@@ -194,11 +194,9 @@ impl Core {
                         // The destination inherits the source's model
                         // settings, the selection its record holds.
                         model: source.model.clone(),
-                        // And its workflow, browser profile, system prompt,
-                        // the commands it names, the plugins' versions,
-                        // whether its agents read their instruction files,
-                        // and its context limit.
-                        workflow: source.workflow.clone(),
+                        // And its browser profile, system prompt, the
+                        // commands it names, the plugins' versions and its
+                        // context limit.
                         browser_profile: source.browser_profile.clone(),
                         system_prompt: source.system_prompt.clone(),
                         commands: source.commands.clone(),

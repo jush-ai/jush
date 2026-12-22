@@ -101,7 +101,6 @@ pub fn protocol() -> Vec<Root> {
         receives::<core::WireApi>(),
         receives::<core::PreviewType>(),
         receives::<core::ContextLimitStep>(),
-        receives::<core::ConversationBoard>(),
         // The live view's own messages, which every source's protocol
         // carries (`crates/plugin-mobile/page/src/index.ts`).
         sends::<live::LiveHello>(),
@@ -127,7 +126,7 @@ pub fn web() -> Vec<Root> {
         attachments, auth, cloud, command_history, conversations, devices, diagnostics, drafts, error, files, port_forwards,
         work,
         passkeys,
-        plugins, providers, push, saved, search, server_upgrade, sessions, storage, settings, shares, side_questions, sidebar, state, subagents, usage, users, workflows, projects, workspaces,
+        plugins, providers, push, saved, search, server_upgrade, sessions, storage, settings, shares, side_questions, sidebar, state, subagents, usage, users, projects, workspaces,
     };
     vec![
         receives::<error::ErrorBody>(),
@@ -324,7 +323,6 @@ pub fn web() -> Vec<Root> {
         sends::<sidebar::SidebarReorder>(),
         sends::<work::WorkChanges>(),
         receives::<work::WorkAnswer>(),
-        receives::<workflows::NewConversationWorkflows>(),
         sends::<conversations::SuggestedReplyUsed>(),
         sends::<drafts::DraftSave>(),
         receives::<drafts::DraftAnswer>(),

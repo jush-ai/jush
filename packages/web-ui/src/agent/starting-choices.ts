@@ -1,5 +1,4 @@
 import type { ModelSettings } from './model-selection'
-import type { WorkflowChoice } from './workflow-menu'
 
 /**
  * The choices made in one place, a project or outside projects, for its next
@@ -9,5 +8,4 @@ import type { WorkflowChoice } from './workflow-menu'
  */
 export interface RememberedChoices {
   lastModel?: ModelSettings
-  lastWorkflow?: WorkflowChoice
 }

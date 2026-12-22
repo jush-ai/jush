@@ -40,7 +40,6 @@ use serde::{Deserialize, Serialize};
 use super::{
     AgentServer,
     profile_commands::profiles_group,
-    workflow_commands::workflows_group,
     shell_output::shell_group,
     tree::{ShownAgent, StartInput, Stop, Tree, TreeEntry, list_text},
 };
@@ -60,7 +59,7 @@ const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the
 /// The `--profile` option's description, which names no profile: the help
 /// is rendered once per tree, and the profiles change with the user's
 /// settings.
-const PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` lists, with when to use each. Required while the conversation runs a project's workflow; otherwise, without it the child inherits your model, prompt, device and commands.";
+const PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` lists, with when to use each. Required while the conversation has subagents of its own, such as those of its workflow; otherwise, without it the child inherits your model, prompt, device and commands.";
 
 /// The `--profile` option's description of a send when `profiles` is enabled.
 const SEND_PROFILE_OPTION: &str = "For one of your children that has ended: the name of a profile `jush agent profiles list` lists, with when to use each, to go on with. Without it the child goes on with the profile it runs on.";
@@ -134,7 +133,7 @@ struct ShowArgs {
 const SUBAGENTS_CAPABILITY_ID: &str = "subagents";
 const SUBAGENTS_CAPABILITY_LABEL: &str = "jush agent (subagents)";
 
-const AGENT_FULL_ENTRY: &str = "- jush agent: Subagents with a fresh context each, run in parallel: spawn, send (going on with an ended one, onto another profile too), abort, list, show; profiles; workflows.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:4)`.";
+const AGENT_FULL_ENTRY: &str = "- jush agent: Subagents with a fresh context each, run in parallel: spawn, send (going on with an ended one, onto another profile too), abort, list, show; profiles.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:4)`.";
 
 const AGENT_MANAGE_EXISTING_ENTRY: &str = "- jush agent: Spawning new subagents is disabled; manage existing subagents only: send (going on with an ended one), abort, list, show.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:4)`.";
 
@@ -162,8 +161,7 @@ pub(crate) enum SubagentCapability {
     /// A subagent that may not spawn children (profile `can_spawn == false`,
     /// or spawning turned off for the conversation): cwd, send, list, show.
     TreeOnly,
-    /// Full agent tree access: spawn, cwd, send, abort, list, show, profiles,
-    /// workflows.
+    /// Full agent tree access: spawn, cwd, send, abort, list, show, profiles.
     Full,
 }
 
@@ -480,15 +478,13 @@ fn agent_group<H: DeviceResolver>(
                 .leaf(abort_leaf(server.clone()))
                 .leaf(list_leaf(server.clone()))
                 .leaf(show_leaf(server.clone()))
-                .group(profiles_group(server.clone()))
-                .group(workflows_group(server));
+                .group(profiles_group(server));
         }
         SubagentCapability::ManageExisting => {
             group = group
                 .disabled("spawn", "subagents are turned off")
                 .disabled("cwd", "subagents are turned off")
                 .disabled("profiles", "subagents are turned off")
-                .disabled("workflows", "subagents are turned off")
                 .leaf(send_leaf(server.clone(), false))
                 .leaf(abort_leaf(server.clone()))
                 .leaf(list_leaf(server.clone()))
@@ -499,7 +495,6 @@ fn agent_group<H: DeviceResolver>(
                 .disabled("spawn", "this session may not spawn subagents")
                 .disabled("abort", "this session may not spawn subagents")
                 .disabled("profiles", "this session may not spawn subagents")
-                .disabled("workflows", "this session may not spawn subagents")
                 .leaf(cwd_leaf(server.clone()))
                 .leaf(send_leaf(server.clone(), false))
                 .leaf(list_leaf(server.clone()))
@@ -513,7 +508,6 @@ fn agent_group<H: DeviceResolver>(
                 .disabled("send", reason)
                 .disabled("abort", reason)
                 .disabled("profiles", reason)
-                .disabled("workflows", reason)
                 .leaf(list_leaf(server.clone()))
                 .leaf(show_leaf(server));
         }
@@ -533,9 +527,6 @@ pub(super) struct Invoked<H: DeviceResolver, A> {
     /// The labels and the assignment of that call's work (`JobCaller`),
     /// which a child it starts or resumes, or a message it sends, carries.
     pub(super) attribution: Attribution,
-    /// The invoking shell's directory, which a relative path an argument
-    /// names is read against.
-    pub(super) cwd: String,
     /// The command's path, which a failure of one of several values
     /// begins with (`crates/device-interface/src/rpc.rs`).
     pub(super) command: String,
@@ -577,7 +568,6 @@ where
                 caller: job.node,
                 attribution,
                 call: job.tool_use_id,
-                cwd: call.invocation.cwd.clone(),
                 command: call.invocation.path.join(" "),
                 json: call.invocation.json,
                 args: call.args,

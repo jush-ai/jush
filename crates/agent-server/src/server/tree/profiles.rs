@@ -1,20 +1,20 @@
 //! The user's subagent settings as a tree reads them.
 //!
 //! This module holds the checks a spawn makes against the settings and the
-//! conversation's Workflow menu choice as they are at that moment, and `jush
-//! agent profiles`.
+//! subagents a plugin gives it, as they are at that moment, and `jush agent
+//! profiles`.
 //!
-//! Nothing is kept between two reads, so a change in settings, in the choice or
-//! in a workflow's file reaches the next spawn of every tree, an open one
-//! included. A child that exists follows its profile as `setups` says.
+//! Nothing is kept between two reads, so a change in settings or in what the
+//! plugin answers reaches the next spawn of every tree, an open one included. A
+//! child that exists follows its profile as `setups` says.
 //!
 //! A profile never replaces the product's prompt (the child is always Jush) and
 //! never changes the commands. With the user's profiles, a spawn without
 //! `--profile` takes the inherit profile, which exists whether or not the user
-//! has profiles. A project's workflow has no inherit profile: a spawn names
-//! one of its profiles or, unless its file turns them off, one of the user's,
-//! and work none of them is for is the spawning agent's own. A name both have
-//! is the workflow's, the one its instructions were written for.
+//! has profiles. A plugin's have no inherit profile: a spawn names one of them
+//! or, where the plugin offers those too, one of the user's, and work none of
+//! them is for is the spawning agent's own. A name both have is the plugin's,
+//! the one its instructions were written for.
 //!
 //! The checks run in the order of `Tree::spawn_setup`. The reasons behind them:
 //!
@@ -34,26 +34,25 @@
 //!   bound what the user runs at once (tokens, the devices' load), not what one
 //!   conversation does. A tree with a live subagent is never evicted, so every
 //!   live one is counted. A limit lowered below what is live ends nothing.
-//! - The switch stops the user's profiles only: a workflow chosen for the
-//!   conversation spawns its own whatever the switch is.
+//! - The switch stops the user's profiles only: a conversation spawns those a
+//!   plugin gives it whatever the switch is.
 //! - `profiles list` reads the settings at call time when `jush agent profiles`
 //!   is available. The user's profiles are in neither the system prompt nor a
 //!   context block: putting every edit into a context block would churn every
-//!   conversation's transcript, spawning or not. A chosen workflow's profiles
-//!   are in its element of the instructions block, which follows its file
-//!   already.
+//!   conversation's transcript, spawning or not. A plugin that gives profiles
+//!   tells the agent of them in a context block of its own.
 //! - `create`, `edit` and `delete` change a setting every conversation reads.
 //!   They go through the settings page's path, with its checks and words.
 
 use std::{num::NonZeroU32, rc::Rc};
 
 use jush_agent_tools::{
-    ChosenWorkflow, ConversationProfiles, EFFORT_OFF, DeviceResolver, NewProfileDraft, Profile,
-    ProfileEdit, SubagentSettings, Unavailable, WorkflowChild, WorkflowListing,
+    OfferedSubagents, ConversationProfiles, EFFORT_OFF, DeviceResolver, NewProfileDraft, Profile,
+    ProfileEdit, SubagentSettings, Unavailable, OfferedChild,
 };
 use jush_agent_store::NodeSetup;
 use jush_shared_types::{
-    ModelSelection, THINKING_OFF, WorkflowChoice, context_word, offers_context,
+    ModelSelection, THINKING_OFF, context_word, offers_context,
     output::{Cell, Fields, Table},
 };
 use futures_util::future::join_all;
@@ -66,9 +65,8 @@ use crate::{Node, server::AgentServer};
 /// Why a spawn fails while the user has subagents off.
 const SUBAGENTS_OFF: &str = "subagents are turned off in settings; do this work in this session, or ask the user to turn subagents on in Settings > Subagents.";
 
-/// Why a spawn fails in a conversation whose Workflow menu says No
-/// Subagents.
-const OFF_HERE: &str = "subagents are turned off for this conversation; do this work in this session, or have Global Workflow or a workflow picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use global or use <id>.";
+/// Why a spawn fails in a conversation a plugin gives no subagents.
+const OFF_HERE: &str = "subagents are turned off for this conversation; do this work in this session.";
 
 /// What a setup is for.
 ///
@@ -123,27 +121,38 @@ impl Limits {
 }
 
 /// `jush agent profiles list --json`: whether this conversation's agents
-/// may spawn, its Workflow menu choice, and the profiles they may spawn
-/// with: the chosen workflow's, and each enabled profile of the user's that
-/// it offers.
+/// may spawn, whose profiles they may spawn with, and the profiles: a
+/// plugin's, and each enabled profile of the user's that it offers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub(crate) struct ProfileListing {
-    /// False while the user has subagents off with Global Workflow chosen, with No
-    /// Subagents chosen, and while the chosen workflow is unavailable.
+    /// False while subagents are off, by the user's settings or for this
+    /// conversation, and while those it would have are unavailable.
     enabled: bool,
-    choice: WorkflowChoice,
-    /// The chosen workflow's name; absent without one, and while it is
-    /// unavailable.
+    /// What gives the conversation its subagents, such as a workflow's name;
+    /// absent for the user's settings, and with none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    workflow: Option<String>,
-    /// Why the chosen workflow cannot be used now; absent while it can.
+    source: Option<String>,
+    /// Why they cannot be used now; absent while they can.
     #[serde(skip_serializing_if = "Option::is_none")]
     unavailable: Option<String>,
-    /// Whether the chosen workflow offers the user's profiles while the
-    /// user's switch keeps them off, which `list` tells on stderr.
+    /// Why there is less than the reader may expect, which `list` tells on
+    /// stderr.
     #[serde(skip)]
-    users_off: bool,
+    note: Option<String>,
     profiles: Vec<ListedProfile>,
+}
+
+impl ProfileListing {
+    /// A listing of no profile an agent can spawn, `note` saying why.
+    fn none(note: String) -> Self {
+        Self {
+            enabled: false,
+            source: None,
+            unavailable: None,
+            note: Some(note),
+            profiles: Vec::new(),
+        }
+    }
 }
 
 /// One profile of `jush agent profiles list --json`.
@@ -151,10 +160,10 @@ pub(crate) struct ProfileListing {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListedProfile {
     name: String,
-    /// The workflow the profile is of; null for the user's settings.
-    workflow: Option<String>,
+    /// What gives it, such as a workflow's name; null for the user's settings.
+    source: Option<String>,
     /// The model id its children run; null for the parent's, and for a
-    /// workflow's profile whose model is unavailable.
+    /// plugin's profile whose model is unavailable.
     model: Option<String>,
     /// The effort its model runs at, or `off`; null for the parent's, and
     /// for a model that lists none.
@@ -180,9 +189,9 @@ impl<H: DeviceResolver> Tree<H> {
     /// a reopen, what the child the reopen moves to the profile is made of.
     ///
     /// `name` is none for the inherit profile, which only a spawn with the
-    /// user's profiles takes; a workflow's spawn without it fails. The
-    /// checks run against the user's current settings and the conversation's
-    /// choice. The first that fails ends the call before anything is created
+    /// user's profiles takes; with a plugin's, a spawn without it fails. The
+    /// checks run against the user's current settings and what the plugins
+    /// answer. The first that fails ends the call before anything is created
     /// or changed. In order, they require that:
     ///
     /// 1. subagents are on, for a spawn only;
@@ -190,11 +199,10 @@ impl<H: DeviceResolver> Tree<H> {
     /// 3. the profile is enabled;
     /// 4. its model settings make a selection.
     ///
-    /// A workflow's own profiles answer to no switch of the user's; the
-    /// user's profiles it offers come after them and answer to the switch.
-    /// A reopen in a conversation that says No Subagents names the user's
-    /// profiles, which are the ones left. The limits the call checks next come
-    /// with the answer.
+    /// A plugin's own profiles answer to no switch of the user's; the user's
+    /// profiles it offers come after them and answer to the switch. A reopen in
+    /// a conversation whose subagents are off names the user's profiles, which
+    /// are the ones left. The limits the call checks next come with the answer.
     pub(super) async fn spawn_setup(
         &self,
         server: &AgentServer<H>,
@@ -219,27 +227,27 @@ impl<H: DeviceResolver> Tree<H> {
             profiles => profiles,
         };
         match profiles {
-            ConversationProfiles::Off => unreachable!("an Off choice is a spawn's refusal or the user's settings"),
-            ConversationProfiles::Unavailable { id, reason, .. } => Err(format!(
-                "this conversation's workflow \"{id}\" is unavailable: {reason}; do this work in this session, or have another picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use <id>."
+            ConversationProfiles::Off => unreachable!("an Off offer is a spawn's refusal or the user's settings"),
+            ConversationProfiles::Unavailable { name, reason } => Err(format!(
+                "this conversation's subagents, those of {name}, are unavailable: {reason}; do this work in this session."
             )),
-            ConversationProfiles::Workflow(workflow) => {
+            ConversationProfiles::Offered(offer) => {
                 let Some(name) = name else {
-                    return Err(unnamed_in(&workflow, &settings));
+                    return Err(unnamed_in(&offer, &settings));
                 };
-                let Some(child) = workflow.profiles.iter().find(|child| child.name == name) else {
-                    // A workflow's spawn has no profile to fall back on; a reopen goes on with the child's.
+                let Some(child) = offer.profiles.iter().find(|child| child.name == name) else {
+                    // A plugin's spawn has no profile to fall back on; a reopen goes on with the child's.
                     let omit = (purpose == SetupFor::Reopen).then_some(omitting);
-                    let profile = workflow
-                        .user_profiles
+                    let profile = offer
+                        .with_settings
                         .then(|| settings.profiles.iter().find(|profile| profile.name == name))
                         .flatten()
-                        .ok_or_else(|| unknown_in(name, &workflow, &settings, purpose, omit))?;
+                        .ok_or_else(|| unknown_in(name, &offer, &settings, purpose, omit))?;
                     if !takes_users(&settings, purpose) {
-                        return Err(users_off(&workflow));
+                        return Err(users_off(&offer));
                     }
                     let mut setup = user_setup(server, profile, omit, parents, limits).await?;
-                    setup.child.instructions = workflow.child_instructions(setup.child.instructions.as_deref());
+                    setup.child.instructions = offer.child_instructions(setup.child.instructions.as_deref());
                     return Ok(setup);
                 };
                 let (model, context_limit) = match &child.model {
@@ -252,7 +260,7 @@ impl<H: DeviceResolver> Tree<H> {
                 Ok(Setup {
                     child: NodeSetup {
                         model,
-                        instructions: workflow.child_instructions(child.instructions.as_deref()),
+                        instructions: offer.child_instructions(child.instructions.as_deref()),
                         context_limit,
                         can_spawn_subagents: child.can_spawn,
                         web_search: child.web_search,
@@ -277,32 +285,6 @@ impl<H: DeviceResolver> Tree<H> {
         }
     }
 
-    /// `jush agent workflows list`: the workflows of the conversation's
-    /// working directory, as the product holds them, and its choice.
-    pub(crate) async fn workflows(&self) -> Result<WorkflowListing, String> {
-        let server = self.server.upgrade().ok_or("the agent server is gone")?;
-        server.deps.subagents.workflows(self.root.id()).await
-    }
-
-    /// `jush agent workflows use`: makes `choice` the conversation's
-    /// Workflow menu choice; answers the choice made and the chosen
-    /// workflow's name.
-    pub(crate) async fn choose_workflow(&self, choice: WorkflowChoice) -> Result<(WorkflowChoice, Option<String>), String> {
-        let server = self.server.upgrade().ok_or("the agent server is gone")?;
-        server.deps.subagents.choose_workflow(self.root.id(), choice).await
-    }
-
-    /// The text of the file `path`, read against `directory`, the invoking
-    /// shell's, which `jush agent workflows check` parses.
-    pub(crate) async fn workflow_file(&self, directory: &str, path: &str) -> Result<String, String> {
-        let server = self.server.upgrade().ok_or("the agent server is gone")?;
-        server
-            .deps
-            .subagents
-            .read_workflow_file(self.root.id(), directory, path)
-            .await
-    }
-
     /// The limits the user's settings set now, which a reopen checks.
     pub(super) async fn limits(&self, server: &AgentServer<H>) -> Result<Limits, String> {
         Ok(Limits::of(&read(server).await?))
@@ -318,46 +300,43 @@ impl<H: DeviceResolver> Tree<H> {
             .subagents
             .conversation_profiles(self.root.id())
             .await
-            .map_err(|error| format!("the conversation's workflow cannot be read: {error}"))
+            .map_err(|error| format!("the conversation's subagents cannot be read: {error}"))
     }
 
-    /// `jush agent profiles list`, from the user's settings and the
-    /// conversation's choice now.
+    /// `jush agent profiles list`, from the user's settings and what the
+    /// plugins answer now.
     ///
     /// It lists:
     ///
-    /// - the chosen workflow's profiles in its order;
-    /// - or, with Global Workflow and subagents on, each enabled profile of the
-    ///   user's in name order;
+    /// - the profiles a plugin gives, in its order, then the user's it offers;
+    /// - or, without such a plugin and with subagents on, each enabled profile
+    ///   of the user's in name order;
     /// - an unavailable one with what is missing.
     pub(crate) async fn profiles(&self) -> Result<ProfileListing, String> {
         let server = self.server.upgrade().ok_or("the agent server is gone")?;
-        let off = |choice| ProfileListing {
-            enabled: false,
-            choice,
-            workflow: None,
-            unavailable: None,
-            users_off: false,
-            profiles: Vec::new(),
-        };
         match self.conversation_profiles(&server).await? {
-            ConversationProfiles::Off => Ok(off(WorkflowChoice::None)),
-            ConversationProfiles::Unavailable { id, worktree, reason } => Ok(ProfileListing {
-                unavailable: Some(reason),
-                ..off(WorkflowChoice::Workflow { id, worktree })
+            ConversationProfiles::Off => Ok(ProfileListing::none(
+                "subagents are turned off for this conversation; jush agent spawn fails".to_owned(),
+            )),
+            ConversationProfiles::Unavailable { name, reason } => Ok(ProfileListing {
+                source: Some(name.clone()),
+                unavailable: Some(reason.clone()),
+                ..ProfileListing::none(format!(
+                    "this conversation's subagents, those of {name}, are unavailable: {reason}; jush agent spawn fails"
+                ))
             }),
-            ConversationProfiles::Workflow(workflow) => {
+            ConversationProfiles::Offered(offer) => {
                 let settings = read(&server).await?;
                 let users = join_all(
-                    users_in(&workflow, &settings, SetupFor::Spawn).map(|profile| listed(&server, profile)),
+                    users_in(&offer, &settings, SetupFor::Spawn).map(|profile| listed(&server, profile)),
                 )
                 .await;
-                let mut profiles: Vec<ListedProfile> = workflow
+                let mut profiles: Vec<ListedProfile> = offer
                     .profiles
                     .iter()
                     .map(|child| ListedProfile {
                         name: child.name.clone(),
-                        workflow: Some(workflow.name.clone()),
+                        source: Some(offer.name.clone()),
                         model: match &child.model {
                             Some(Ok(selection)) => Some(selection.model.id.clone()),
                             None | Some(Err(_)) => None,
@@ -378,28 +357,44 @@ impl<H: DeviceResolver> Tree<H> {
                     })
                     .collect();
                 profiles.extend(users);
+                let note = if offer.with_settings && !settings.enabled {
+                    Some(format!(
+                        "subagents are turned off in settings, so the user's profiles are not offered here; {}",
+                        if profiles.is_empty() {
+                            "jush agent spawn fails until the user turns them on".to_owned()
+                        } else {
+                            format!("those of {} are", offer.name)
+                        }
+                    ))
+                } else {
+                    profiles.is_empty().then(|| {
+                        format!("{} offers no profiles; jush agent spawn fails, so do the work in this session", offer.name)
+                    })
+                };
                 Ok(ProfileListing {
                     enabled: true,
-                    choice: WorkflowChoice::Workflow { id: workflow.id, worktree: workflow.worktree },
-                    workflow: Some(workflow.name),
+                    source: Some(offer.name),
                     unavailable: None,
-                    users_off: workflow.user_profiles && !settings.enabled,
+                    note,
                     profiles,
                 })
             }
             ConversationProfiles::Settings => {
                 let settings = read(&server).await?;
                 if !settings.enabled {
-                    return Ok(off(WorkflowChoice::Default));
+                    return Ok(ProfileListing::none(
+                        "subagents are turned off in settings; jush agent spawn fails until the user turns them on".to_owned(),
+                    ));
                 }
                 let enabled = settings.profiles.iter().filter(|profile| profile.enabled);
                 let profiles = join_all(enabled.map(|profile| listed(&server, profile))).await;
                 Ok(ProfileListing {
                     enabled: true,
-                    choice: WorkflowChoice::Default,
-                    workflow: None,
+                    source: None,
                     unavailable: None,
-                    users_off: false,
+                    note: profiles.is_empty().then(|| {
+                        "the user has no enabled subagent profile; jush agent spawn without --profile inherits the parent".to_owned()
+                    }),
                     profiles,
                 })
             }
@@ -413,8 +408,8 @@ impl<H: DeviceResolver> Tree<H> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProfileAnswer {
     name: String,
-    /// The workflow the profile is of; null for the user's settings.
-    workflow: Option<String>,
+    /// What gives it, such as a workflow's name; null for the user's settings.
+    source: Option<String>,
     description: String,
     /// Null for the parent's model.
     model: Option<ShownModel>,
@@ -442,8 +437,7 @@ pub(crate) struct ProfileAnswer {
 struct ShownModel {
     /// The provider entry's id.
     provider: String,
-    /// The entry's name as Settings shows it; null once the entry is gone,
-    /// and for a workflow's profile.
+    /// The entry's name as Settings shows it; null once the entry is gone.
     provider_name: Option<String>,
     model: String,
     /// An effort the model lists, or `off`; null only for a model that
@@ -472,13 +466,12 @@ impl<H: DeviceResolver> Tree<H> {
     pub(crate) async fn profile(&self, name: &str) -> Result<ProfileAnswer, String> {
         let server = self.server.upgrade().ok_or("the agent server is gone")?;
         let settings = read(&server).await?;
-        // The chosen workflow's profile of the name first, as a spawn takes
-        // it; then the user's, which `show` reads whether or not a spawn here
-        // can take it
-        // (`crates/core/src/conversation/workflows.rs`).
-        if let ConversationProfiles::Workflow(workflow) = self.conversation_profiles(&server).await? {
-            if let Some(child) = workflow.profiles.iter().find(|child| child.name == name) {
-                return Ok(workflow_answer(&workflow, child));
+        // The plugin's profile of the name first, as a spawn takes it; then
+        // the user's, which `show` reads whether or not a spawn here can take
+        // it.
+        if let ConversationProfiles::Offered(offer) = self.conversation_profiles(&server).await? {
+            if let Some(child) = offer.profiles.iter().find(|child| child.name == name) {
+                return Ok(offered_answer(&offer, child));
             }
         }
         let profile = settings
@@ -491,9 +484,8 @@ impl<H: DeviceResolver> Tree<H> {
 
     /// `jush agent profiles create`: the profile as stored.
     ///
-    /// While this conversation runs a workflow that keeps the user's profiles
-    /// out, it also answers why a spawn here cannot use the profile
-    /// (`crates/core/src/conversation/workflows.rs`).
+    /// While a plugin gives this conversation its subagents and keeps the
+    /// user's out, it also answers why a spawn here cannot use the profile.
     pub(crate) async fn create_profile(
         &self,
         draft: NewProfileDraft,
@@ -501,16 +493,16 @@ impl<H: DeviceResolver> Tree<H> {
         let server = self.server.upgrade().ok_or("the agent server is gone")?;
         // Read before the profile is saved, so that what the warning needs
         // cannot fail a creation that succeeded.
-        let workflow = match self.conversation_profiles(&server).await? {
-            ConversationProfiles::Workflow(workflow) if !workflow.user_profiles => Some(workflow.name),
-            ConversationProfiles::Workflow(_)
+        let giver = match self.conversation_profiles(&server).await? {
+            ConversationProfiles::Offered(offer) if !offer.with_settings => Some(offer.name),
+            ConversationProfiles::Offered(_)
             | ConversationProfiles::Off
             | ConversationProfiles::Unavailable { .. }
             | ConversationProfiles::Settings => None,
         };
         let created = server.deps.subagents.create_profile(draft).await?;
-        let warning = workflow.map(|workflow| format!(
-            "this conversation runs workflow {workflow}, so jush agent spawn here takes only its profiles; \"{}\" is for the user's other conversations",
+        let warning = giver.map(|giver| format!(
+            "this conversation has the subagents of {giver}, so jush agent spawn here takes only those; \"{}\" is for the user's other conversations",
             created.name
         ));
         Ok((answer(&server, &created).await, warning))
@@ -546,7 +538,7 @@ impl ProfileAnswer {
         let mut fields = Fields::new();
         fields
             .field("Name", self.name.as_str())
-            .field("Source", self.workflow.as_deref().unwrap_or("user"))
+            .field("Source", self.source.as_deref().unwrap_or("user"))
             .field("Description", self.description.as_str())
             .field("Status", status(self.unavailable.is_some()))
             .field("Unavailable", self.unavailable.as_deref())
@@ -571,12 +563,12 @@ fn status(unavailable: bool) -> &'static str {
     if unavailable { "unavailable" } else { "available" }
 }
 
-/// The profile `child` of the chosen `workflow` as `show` gives it.
-fn workflow_answer(workflow: &ChosenWorkflow, child: &WorkflowChild) -> ProfileAnswer {
+/// The profile `child` of a plugin's `offer` as `show` gives it.
+fn offered_answer(offer: &OfferedSubagents, child: &OfferedChild) -> ProfileAnswer {
     let selection = child.model.as_ref().and_then(|model| model.as_ref().ok());
     ProfileAnswer {
         name: child.name.clone(),
-        workflow: Some(workflow.name.clone()),
+        source: Some(offer.name.clone()),
         description: child.description.clone(),
         model: selection.map(|selection| ShownModel {
             provider: selection.provider_id.clone(),
@@ -587,7 +579,7 @@ fn workflow_answer(workflow: &ChosenWorkflow, child: &WorkflowChild) -> ProfileA
         }),
         context: child.context_limit.map_or_else(|| "default".to_owned(), context_word),
         context_tokens: child.context_limit,
-        instructions: workflow.child_instructions(child.instructions.as_deref()),
+        instructions: offer.child_instructions(child.instructions.as_deref()),
         spawning: child.can_spawn,
         web_search: child.web_search,
         enabled: true,
@@ -620,7 +612,7 @@ async fn answer<H: DeviceResolver>(server: &AgentServer<H>, profile: &Profile) -
     let missing = selection.and_then(Result::err);
     ProfileAnswer {
             name: profile.name.clone(),
-            workflow: None,
+            source: None,
             description: profile.description.clone(),
             model: profile.model.as_ref().map(|model| ShownModel {
                 provider: model.provider_id.clone(),
@@ -665,31 +657,7 @@ impl ProfileListing {
     /// Why no agent of the conversation may spawn now, or with no profile what a
     /// spawn does, which `list` tells on stderr; none while profiles are listed.
     pub(crate) fn note(&self) -> Option<String> {
-        match &self.choice {
-            WorkflowChoice::Default if !self.enabled => Some(
-                "subagents are turned off in settings; jush agent spawn fails until the user turns them on".to_owned(),
-            ),
-            WorkflowChoice::None => Some(
-                "subagents are turned off for this conversation; jush agent spawn fails until Global Workflow or a workflow is picked in the composer's Workflow menu, or with jush agent workflows use global or use <id>".to_owned(),
-            ),
-            WorkflowChoice::Workflow { id, .. } if !self.enabled => Some(format!(
-                "this conversation's workflow \"{id}\" is unavailable: {}; jush agent spawn fails until another is picked in the composer's Workflow menu, or with jush agent workflows use <id>",
-                self.unavailable.as_deref().unwrap_or_default()
-            )),
-            WorkflowChoice::Workflow { .. } if self.users_off => Some(format!(
-                "subagents are turned off in settings, so the user's profiles are not offered here; {}",
-                if self.profiles.is_empty() {
-                    "jush agent spawn fails until the user turns them on"
-                } else {
-                    "the workflow's are"
-                }
-            )),
-            _ if self.profiles.is_empty() => Some(match &self.workflow {
-                None => "the user has no enabled subagent profile; jush agent spawn without --profile inherits the parent".to_owned(),
-                Some(name) => format!("workflow {name} offers no profiles; jush agent spawn fails, so do the work in this session"),
-            }),
-            WorkflowChoice::Default | WorkflowChoice::Workflow { .. } => None,
-        }
+        self.note.clone()
     }
 
     /// The profiles `list --json` gives.
@@ -698,7 +666,7 @@ impl ProfileListing {
     }
 
     /// The table `jush agent profiles list` prints: where each profile
-    /// comes from, the workflow's name or `user`, and the model and effort
+    /// comes from, its plugin's name for them or `user`, and the model and effort
     /// its children run, so a caller choosing one sees what each runs.
     pub(crate) fn render(&self) -> String {
         let mut table = Table::new(["name", "source", "model", "effort", "description"]);
@@ -713,7 +681,7 @@ impl ProfileListing {
             let effort = profile.effort.as_deref().filter(|_| profile.unavailable.is_none());
             table.row::<Cell>([
                 profile.name.as_str().into(),
-                profile.workflow.as_deref().unwrap_or("user").into(),
+                profile.source.as_deref().unwrap_or("user").into(),
                 model.into(),
                 effort.into(),
                 profile.description.as_str().into(),
@@ -792,42 +760,41 @@ pub(super) fn inherited<H: DeviceResolver>(owner: &Node<H>) -> NodeSetup {
 }
 
 /// Whether the user's switch lets a setup for `purpose` take the user's
-/// profiles: it guards making a child, not moving one, as under Global
-/// Workflow.
+/// profiles: it guards making a child, not moving one, as without a plugin's.
 fn takes_users(settings: &SubagentSettings, purpose: SetupFor) -> bool {
     settings.enabled || purpose == SetupFor::Reopen
 }
 
-/// The user's enabled profiles a setup for `purpose` under `workflow` takes
-/// now, in name order: none when the workflow keeps them out or the switch
-/// does, and none whose name the workflow's own profiles have.
+/// The user's enabled profiles a setup for `purpose` under `offer` takes now,
+/// in name order: none when the offer keeps them out or the switch does, and
+/// none whose name its own profiles have.
 fn users_in<'a>(
-    workflow: &'a ChosenWorkflow,
+    offer: &'a OfferedSubagents,
     settings: &'a SubagentSettings,
     purpose: SetupFor,
 ) -> impl Iterator<Item = &'a Profile> {
-    let offered = workflow.user_profiles && takes_users(settings, purpose);
+    let offered = offer.with_settings && takes_users(settings, purpose);
     settings.profiles.iter().filter(move |profile| {
-        offered && profile.enabled && !workflow.profiles.iter().any(|child| child.name == profile.name)
+        offered && profile.enabled && !offer.profiles.iter().any(|child| child.name == profile.name)
     })
 }
 
-/// The names a setup for `purpose` under `workflow` takes now: the
-/// workflow's in the file's order, then the user's it takes.
-fn offered<'a>(workflow: &'a ChosenWorkflow, settings: &'a SubagentSettings, purpose: SetupFor) -> Vec<&'a str> {
-    let own = workflow.profiles.iter().map(|child| child.name.as_str());
-    own.chain(users_in(workflow, settings, purpose).map(|profile| profile.name.as_str()))
+/// The names a setup for `purpose` under `offer` takes now: its own in their
+/// order, then the user's it takes.
+fn offered<'a>(offer: &'a OfferedSubagents, settings: &'a SubagentSettings, purpose: SetupFor) -> Vec<&'a str> {
+    let own = offer.profiles.iter().map(|child| child.name.as_str());
+    own.chain(users_in(offer, settings, purpose).map(|profile| profile.name.as_str()))
         .collect()
 }
 
-/// Why a spawn under `workflow` cannot take the user's profile it names: the
+/// Why a spawn under `offer` cannot take the user's profile it names: the
 /// user's switch is off.
-fn users_off(workflow: &ChosenWorkflow) -> String {
-    let names: Vec<&str> = workflow.profiles.iter().map(|child| child.name.as_str()).collect();
+fn users_off(offer: &OfferedSubagents) -> String {
+    let names: Vec<&str> = offer.profiles.iter().map(|child| child.name.as_str()).collect();
     let instead = if names.is_empty() {
         "do this work in this session".to_owned()
     } else {
-        format!("spawn one of the workflow's: {}", names.join(", "))
+        format!("spawn one of those of {}: {}", offer.name, names.join(", "))
     };
     format!(
         "subagents are turned off in settings, so the user's profiles cannot be spawned; {instead}, or ask the user to turn subagents on in Settings > Subagents."
@@ -853,7 +820,7 @@ async fn listed<H: DeviceResolver>(server: &Rc<AgentServer<H>>, profile: &Profil
     let model = profile.model.as_ref();
     ListedProfile {
         name: profile.name.clone(),
-        workflow: None,
+        source: None,
         model: model.map(|model| model.model_id.clone()),
         effort: model.and_then(|model| model.thinking_effort.as_deref()).map(effort_word),
         inherited: model.is_none(),
@@ -884,41 +851,40 @@ fn unknown(name: &str, settings: &SubagentSettings, omitting: &str) -> String {
     )
 }
 
-/// Why a spawn without `--profile` fails in a conversation that chose a
-/// workflow: with the names it takes.
-fn unnamed_in(workflow: &ChosenWorkflow, settings: &SubagentSettings) -> String {
-    let names = offered(workflow, settings, SetupFor::Spawn);
+/// Why a spawn without `--profile` fails in a conversation a plugin gives its
+/// subagents: with the names it takes.
+fn unnamed_in(offer: &OfferedSubagents, settings: &SubagentSettings) -> String {
+    let names = offered(offer, settings, SetupFor::Spawn);
     if names.is_empty() {
-        return format!("workflow {} offers no profiles; do this work in this session.", workflow.name);
+        return format!("{} offers no profiles; do this work in this session.", offer.name);
     }
     format!(
-        "workflow {} spawns only named profiles: {}; do other work in this session.",
-        workflow.name,
+        "{} offers only named profiles: {}; name one with --profile, and do other work in this session.",
+        offer.name,
         names.join(", ")
     )
 }
 
-/// Why a spawn or a reopen names no profile the conversation's workflow
-/// takes: with the names it takes, and what an omitted `--profile` does where
-/// it does anything.
+/// Why a spawn or a reopen names no profile `offer` has: with the names it
+/// takes, and what an omitted `--profile` does where it does anything.
 fn unknown_in(
     name: &str,
-    workflow: &ChosenWorkflow,
+    offer: &OfferedSubagents,
     settings: &SubagentSettings,
     purpose: SetupFor,
     omitting: Option<&str>,
 ) -> String {
-    let names = offered(workflow, settings, purpose);
+    let names = offered(offer, settings, purpose);
     let omit = omitting.map(|omitting| format!(" Omit --profile to {omitting}.")).unwrap_or_default();
     if names.is_empty() {
         return format!(
-            "unknown profile \"{name}\"; this conversation's workflow {} offers no profiles.{omit}",
-            workflow.name
+            "unknown profile \"{name}\"; {}, which gives this conversation its subagents, offers no profiles.{omit}",
+            offer.name
         );
     }
     format!(
-        "unknown profile \"{name}\"; this conversation's workflow {} takes {}. Run `jush agent profiles list` for when to use each.{omit}",
-        workflow.name,
+        "unknown profile \"{name}\"; {}, which gives this conversation its subagents, offers {}. Run `jush agent profiles list` for when to use each.{omit}",
+        offer.name,
         names.join(", ")
     )
 }

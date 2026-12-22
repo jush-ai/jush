@@ -2,10 +2,8 @@
 import { computed, reactive, ref } from 'vue'
 import Button from '@jush-agent/web-ui/ui/Button.vue'
 import Segmented from '@jush-agent/web-ui/ui/Segmented.vue'
-import type { ModelSettings } from '@jush-agent/web-ui/agent/model-selection'
 import type { RememberedChoices } from '@jush-agent/web-ui/agent/starting-choices'
-import type { WorkflowChoice } from '@jush-agent/web-ui/agent/workflow-menu'
-import type { WorkflowList } from '@jush-agent/web-ui/agent/workflow-menu'
+import type { WorkflowChoice, WorkflowList } from '@jush-agent/web-ui/agent/workflow-menu'
 import { projectWorkflows } from '../fixtures/workflows'
 import GalleryComposer from './GalleryComposer.vue'
 
@@ -18,20 +16,23 @@ import GalleryComposer from './GalleryComposer.vue'
  */
 type Place = 'app' | 'website' | 'outside'
 
+/** The model and the workflow last chosen in a place. */
+type LastChoices = RememberedChoices & { lastWorkflow?: WorkflowChoice }
+
 const places = [
   { value: 'app', label: 'App' },
   { value: 'website', label: 'Website' },
   { value: 'outside', label: 'No Project' },
 ] as const
 const place = ref<Place>('app')
-const projects = reactive<Record<Exclude<Place, 'outside'>, RememberedChoices>>({
+const projects = reactive<Record<Exclude<Place, 'outside'>, LastChoices>>({
   app: {
     lastModel: { providerId: 'anthropic', modelId: 'claude-opus', thinkingEffort: 'high', serviceTierId: null },
     lastWorkflow: { type: 'workflow', id: 'review' },
   },
   website: {},
 })
-const outside = reactive<RememberedChoices>({
+const outside = reactive<LastChoices>({
   lastModel: { providerId: 'anthropic', modelId: 'claude-sonnet', thinkingEffort: 'medium', serviceTierId: null },
 })
 /** The conversations opened so far, so New Conversation opens another. */
@@ -40,12 +41,12 @@ const opened = ref(0)
 const workflows = computed<WorkflowList>(() => place.value === 'outside' ? { state: 'nowhere' } : projectWorkflows)
 /** What the backend says a conversation in the place starts with. */
 const starting = computed(() => {
-  const project: RememberedChoices = place.value === 'outside' ? {} : projects[place.value]
+  const project: LastChoices = place.value === 'outside' ? {} : projects[place.value]
   const workflow: WorkflowChoice = project.lastWorkflow ?? outside.lastWorkflow ?? { type: 'none' }
   return { model: project.lastModel ?? outside.lastModel, workflow }
 })
 
-function remember(choice: { lastModel?: ModelSettings; lastWorkflow?: WorkflowChoice }) {
+function remember(choice: LastChoices) {
   Object.assign(place.value === 'outside' ? outside : projects[place.value], choice)
 }
 </script>

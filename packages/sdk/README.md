@@ -711,9 +711,11 @@ commands: {
 ```
 
 A plugin can also add context blocks to the agents' requests (`context`,
-[Context blocks](#context-blocks)), follow conversations being deleted,
-forked, archived or restored, hear a conversation start or stop running with
-its latest ended turn (`onConversationRunning`), and work while a core runs:
+[Context blocks](#context-blocks)), give a conversation its subagents
+(`subagents`, [Subagents](#the-subagents-of-a-conversation)), follow
+conversations being created, deleted, forked, archived or restored, hear a
+conversation start or stop running with its latest ended turn
+(`onConversationRunning`), and work while a core runs:
 `opened` is called each time a core opens, and its `port.signal` aborts as
 the core closes. `fixed: true` keeps a plugin on for everyone, with no switch
 to turn it off.
@@ -799,10 +801,85 @@ const rules = definePlugin({
   the device it works on, and again once something in `watch` changes; the
   agent's `context` requests carry what it `found` as `workingDirectory`.
   `projectSearch` does the same for the conversation's project on its primary
-  device, as `project`. Until a search answered, the field is absent.
+  device, as `project`. Until a search answered, the field is absent. Any
+  other request, such as a command, reads what the search found for the main
+  agent's directory with `port.ask({ type: 'working_directory' })`.
 - An answer `{ text, facts }` also tells the page of the block: a transcript
   page's `contextFacts` holds the facts of each plugin's newest block, which
   the agent does not see.
+
+### The subagents of a conversation
+
+An agent starts subagents by profile, `jush agent spawn --profile billing`.
+`core.subagents` holds the profiles that every conversation of the core has. A
+plugin with `subagents` gives a conversation profiles of its own. The
+following plugin gives the finance team's chats one, and leaves the others as
+they are:
+
+```ts
+const financeChats = new Set<string>()
+
+const team = definePlugin({
+  id: 'team',
+  name: 'Team Subagents',
+  description: 'Gives each chat the subagents of its team.',
+  fixed: true,
+  async onConversationCreated({ conversation, options }) {
+    if (z.object({ team: z.literal('finance') }).safeParse(options).success) {
+      financeChats.add(conversation) // Keep it in your own database.
+    }
+  },
+  subagents({ conversation }) {
+    if (!financeChats.has(conversation)) {
+      return // The profiles of `core.subagents`.
+    }
+    return {
+      type: 'profiles',
+      name: 'Finance',
+      profiles: [{
+        name: 'billing',
+        description: 'Use for a question about an invoice.',
+        instructions: 'Look the invoice up before you answer.',
+        model: { id: 'claude-haiku-4-5' },
+      }],
+    }
+  },
+})
+
+const chat = await core.conversations.create({ model, target, pluginOptions: { team: { team: 'finance' } } })
+```
+
+- `subagents` answers one of three offers, or nothing. `profiles` are the ones
+  an agent can start. `off` means the conversation has no subagents.
+  `unavailable`, with a `name` and a `reason`, fails a start with the reason,
+  for example when a file your plugin reads is missing. With nothing, the next
+  plugin that has `subagents` is asked, and `core.subagents` decides after the
+  last.
+- `withSettings: true` puts the enabled profiles of `core.subagents` after
+  yours. `instructions` beside `profiles` is what every subagent of the
+  conversation reads before its profile's own.
+- A profile without a `model` uses its parent's. `model.provider` is the name
+  or the id of a provider entry; without it, the first entry that offers the
+  model serves the subagent. A profile whose model no entry offers is listed as
+  unavailable, with the reason. `canSpawn` lets a subagent start its own, and
+  `webSearch` lets it use its vendor's hosted search.
+- Your function is called when an agent starts a subagent or lists the
+  profiles, and before each request, which waits for the answer. A change of
+  the answer therefore holds from the next start. A subagent that runs takes
+  its profile as it is then when it gets its next message. A command of yours
+  that changes the answer calls `call.ask({ type: 'subagents_changed' })`, and
+  the next line of the agent's script starts one of the new profiles. An agent
+  that had no subagents before has `jush agent spawn` from its next command on.
+- It is called in every conversation, whatever its `commands` names, in the
+  version its `pluginVersions` names.
+- When it throws, or the plugins asked take longer than 10 seconds together,
+  the start fails with the error, so an agent never starts a subagent you would
+  not have given. A request goes on without the answer.
+- `pluginOptions` gives each plugin, by its id, any JSON value as the
+  conversation is created. `onConversationCreated` reads its plugin's value as
+  `options` before the first message. When an agent created the conversation,
+  `startedBy` is the agent's own. An error it throws refuses the creation, and
+  no conversation remains.
 
 ### Deciding whether a command runs
 
@@ -1135,7 +1212,7 @@ await core.subagents.update({ enabled: false })
 | Object | Methods |
 | --- | --- |
 | `core.conversations` | `list({ archived })`, `get(id)`, `create`, `open`, `remove(id)`, `updateMany(items)` |
-| `conversation` | `get()`, `update`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')`, `workflows()`, `detach(device)` |
+| `conversation` | `get()`, `update`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')`, `detach(device)` |
 | `conversation.history` | `transcript(node, page)`, `block(node, id)`, `turn(id)`, `commandOrigin(id)`, `commandOutput(id)` |
 | `conversation.sideQuestions` | `ask`, `followUp`, `retry`, `stop`, `fold`, `remove` |
 | `conversation.files` | `list`, `drives`, `lists`, `read`, `readBytes`, `write`, `makeDirectory`, `remove`, `search` |
@@ -1152,7 +1229,7 @@ await core.subagents.update({ enabled: false })
 | `core.workspaces` | `list`, `create`, `update`, `remove`, `order`, `move` |
 | `core.projects` | `list`, `create`, `update`, `remove` |
 | `core.devices` | `list`, `create`, `claim`, `of(listed)` |
-| `device` | `connect`, `spawn`, `exec`, `revoke`, `update`, `elevate`, `workflows(directory)` |
+| `device` | `connect`, `spawn`, `exec`, `revoke`, `update`, `elevate` |
 | `device.files` | `list(path)`, `drives()`, `makeDirectory(path)` |
 | `core.portForwards` | `list`, `create`, `update`, `remove`, `retry` |
 
@@ -1186,10 +1263,10 @@ async function answer(request: Request): Promise<Response> {
 - `allow` lists what the page may do beyond reading, each a
   `PageOperation`: `send`, `attach`, `steer`, `edit`, `stop`, `retry`,
   `compact`, `clear`, `ask`, `messageAgents`, `fork`, `delete`,
-  `rename`, `chooseModel`, `chooseDevice`, `chooseWorkflow`, and the windows
-  `files`, `writeFiles`, `changes`, `browser`, `simulators`, `plugins`. The
-  page shows no control of the rest, and the core refuses it. An operation a
-  later version adds is on no page until you name it.
+  `rename`, `chooseModel`, `chooseDevice`, and the windows `files`,
+  `writeFiles`, `changes`, `browser`, `simulators`, `plugins`. The page shows
+  no control of the rest, and the core refuses it. An operation a later
+  version adds is on no page until you name it.
 - `page.accept` takes a WebSocket of the standard interface, as Deno's
   `upgradeWebSocket` and the `ws` package give. Make a page for each
   request: it holds nothing, so each viewer's can name other operations. A

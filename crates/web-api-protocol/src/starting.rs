@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use jush_shared_types::WorkflowChoice;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::unwrap_or_skip;
@@ -11,8 +10,7 @@ use serde_with::rust::unwrap_or_skip;
 use crate::conversations::ModelSettings;
 use crate::ids::ProjectId;
 
-/// The model settings and the workflow a new conversation in one place starts
-/// with.
+/// The model settings a new conversation in one place starts with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartingChoices {
@@ -25,7 +23,6 @@ pub struct StartingChoices {
     )]
     #[schemars(with = "ModelSettings")]
     pub model: Option<ModelSettings>,
-    pub workflow: WorkflowChoice,
 }
 
 /// What a new conversation starts with in each place it can be made in.

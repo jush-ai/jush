@@ -3,19 +3,21 @@
 //!
 //! They are kept together so they never disagree. The help is the only place
 //! the format is written, since no skill or prompt teaches it: a model asked to
-//! write a workflow reads `jush agent workflows --help` and checks its file
-//! with `jush agent workflows check`, which uses this parser.
+//! write a workflow reads `jush workflows --help` and checks its file with
+//! `jush workflows check`, which uses this parser.
 //!
 //! A workflow's name is a menu item's in the composer's Workflow menu, so it
 //! names the way of working and never the task at hand. `check` warns of one
 //! that is not, and the workflow works whatever its name.
 
-use jush_shared_types::{
-    BoardAutoStamp, BoardColumn, BoardColumnType, BoardDatetimeDisplay, BoardEnumOption,
-    BoardSchema, BoardTone, ContextChoice,
-};
 use garde::Validate;
+use jush_shared_types::ContextChoice;
 use serde::Deserialize;
+
+use crate::board::{
+    BoardAutoStamp, BoardColumn, BoardColumnType, BoardDatetimeDisplay, BoardEnumOption,
+    BoardSchema, BoardTone,
+};
 
 /// Where a project keeps its workflows, under the nearest directory from
 /// the project's directory up to the repository's root that has it.
@@ -37,9 +39,9 @@ const MENU_NAME_MARKS: &[char] = &[
     '｛', '｝', '＜', '＞', '【', '】', '「', '」', '『', '』', '《', '》', '〈', '〉', '〔', '〕',
 ];
 
-/// The help of `jush agent workflows`: where workflow files live, each
-/// field, and a whole example (`crates/core/src/conversation/workflows.rs`).
-pub const WORKFLOWS_HELP: &str = r#"A workflow is a group of subagent profiles with instructions on how to split the work between them, kept in the project's repository so a team shares it. The user picks one for a conversation in the composer's Workflow menu, or lets an agent pick one with jush agent workflows use; nothing applies until one is picked. With a workflow picked, the conversation spawns its profiles and the user's own from Settings > Subagents, unless user_profiles turns the user's off, and its instructions and profiles reach the agent leading the conversation with the project's instructions.
+/// The help of `jush workflows`: where workflow files live, each field, and a
+/// whole example.
+pub const WORKFLOWS_HELP: &str = r#"A workflow is a group of subagent profiles with instructions on how to split the work between them, kept in the project's repository so a team shares it. The user picks one for a conversation in the composer's Workflow menu, or lets an agent pick one with jush workflows use; nothing applies until one is picked. With a workflow picked, the conversation spawns its profiles and the user's own from Settings > Subagents, unless user_profiles turns the user's off, and its instructions and profiles reach the agent leading the conversation with the project's instructions.
 
 Where: .jush/workflows/<id>.yaml in the nearest directory, from the project's directory up to the git repository's root, that has a .jush/workflows/ directory. The file's name without .yaml is the workflow's id. A conversation that works in a linked git worktree of the project reads the project's files, so a branch's change to a workflow applies once the project's checkout holds it; list shows the worktree's own beside them while they differ, and use --worktree picks one.
 
@@ -71,7 +73,7 @@ Fields:
     tier          A service tier the model offers, such as fast. Optional, the vendor's default tier by default; needs model.
     context       The context window its children use: full, a size up to the model's window such as 350K, 1M or 272000, or default for the user's context limit on the model. Optional, default by default; any but default needs model.
 
-A workflow sets no limits: how many subagents run at once and how deep they go stay the user's Settings > Subagents. Check a file you wrote or changed with jush agent workflows check <file> before you report it.
+A workflow sets no limits: how many subagents run at once and how deep they go stay the user's Settings > Subagents. Check a file you wrote or changed with jush workflows check <file> before you report it.
 
 Example, .jush/workflows/review.yaml:
 
@@ -315,15 +317,6 @@ impl Workflow {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct WorkflowError(String);
-
-impl WorkflowError {
-    /// The first line alone, such as `line 3 column 9: … for
-    /// \`profiles[0].id\``, for a list that shows one line per file.
-    pub fn reason(&self) -> &str {
-        let first = self.0.lines().next().unwrap_or_default();
-        first.strip_prefix("error: ").unwrap_or(first)
-    }
-}
 
 /// The workflow `text` describes, or what is wrong with it.
 pub fn parse_workflow(text: &str) -> Result<Workflow, WorkflowError> {

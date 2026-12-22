@@ -235,7 +235,7 @@ pub(crate) fn named_entry(
 }
 
 /// The first of the user's entries, in their order, whose models the menu
-/// offers `model` of (`crates/core/src/conversation/workflows.rs`).
+/// offers `model` of (`crates/core/src/conversation/subagent_offers.rs`).
 pub(crate) fn first_offering(scope: &Scope, model: &str) -> Option<ProviderId> {
     scope.entries.iter().find_map(|entry| {
         let catalog = scope.catalog_of(entry)?;

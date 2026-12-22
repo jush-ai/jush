@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use jush_shared_types::{BlockId, ModelSelection, Timestamp, TurnId, WorkflowChoice};
+use jush_shared_types::{BlockId, ModelSelection, Timestamp, TurnId};
 use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::ids::{BrowserProfileName, ConversationId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -63,10 +63,6 @@ pub struct ForkMetadata {
     #[serde(deserialize_with = "Option::deserialize")]
     #[garde(dive)]
     pub model: Option<ModelSelection>,
-    /// The source's Workflow menu choice, which the destination keeps as it
-    /// keeps the model (`crates/core/src/conversation/workflows.rs`).
-    #[garde(dive)]
-    pub workflow: WorkflowChoice,
     /// The browser profile the source names, which the destination keeps
     /// as it keeps the model; absent for a profile of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,8 +181,8 @@ impl CoreStore {
     }
 
     /// Publishes the destination `id` reserved: its conversation first in the
-    /// sidebar, with the title, target, model, workflow and attached devices
-    /// of the attempt, the title the user's.
+    /// sidebar, with the title, target, model and attached devices of the
+    /// attempt, the title the user's.
     ///
     /// - A destination published already is answered as it is.
     /// - An attached device whose device is gone since is left out, as its
@@ -237,7 +233,6 @@ impl CoreStore {
                     pinned: false,
                     target: &selection,
                     model: metadata.model.as_ref(),
-                    workflow: &metadata.workflow,
                     browser_profile: metadata.browser_profile.as_ref(),
                     system_prompt: metadata.system_prompt.as_deref(),
                     commands: metadata.commands.as_deref(),

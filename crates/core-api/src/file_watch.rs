@@ -45,8 +45,8 @@ pub(crate) async fn open(state: &Api, user: &UserId, id: &str) -> Result<Opened,
 /// caller's paired device is refused; one whose runner is not connected is
 /// answered on the lane, with `offline`.
 pub(crate) async fn open_device(state: &Api, user: &UserId, id: &str) -> Result<Opened, ApiError> {
-    // The Cloud's too, for the workflows of a new conversation in a Cloud
-    // project; a stopped Cloud is answered `offline`, never woken.
+    // The Cloud's too, for a project on the Cloud; a stopped Cloud is
+    // answered `offline`, never woken.
     let device = owned_device(state, user, id, None).await?.id;
     let opened = {
         let device = device.clone();

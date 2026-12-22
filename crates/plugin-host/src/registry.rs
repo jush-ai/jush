@@ -108,6 +108,12 @@ impl Registered {
         (self.current && decides(self)) || self.versions.values().any(decides)
     }
 
+    /// Whether it gives conversations their subagents, in some version of it.
+    pub(crate) fn gives_subagents(&self) -> bool {
+        let gives = |declared: &Registered| declared.factory.manifest().subagents;
+        (self.current && gives(self)) || self.versions.values().any(gives)
+    }
+
     /// Its page's state of `scope`, if it declares one.
     pub(crate) fn state(&self, scope: Scope) -> Option<&State> {
         self.page.as_ref().and_then(|page| page.state(scope))

@@ -87,11 +87,20 @@ pub enum PortMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<DeviceId>,
     },
+    /// What the plugin's search of the directory the main agent of the
+    /// request's conversation works in last found, which waits for a first
+    /// search as a context request does.
+    WorkingDirectory,
     /// The plugin's page state of `scope` changed: the user's, or the
     /// request's conversation's.
     Changed {
         scope: Scope,
     },
+    /// The subagents the plugin gives the request's conversation changed. The
+    /// answer waits until its agents' commands follow, so a script that
+    /// changes them can start one in its next line; without the message, they
+    /// follow before the agents' next request.
+    SubagentsChanged,
     /// Runs one operation of a package the plugin's commands bind, on
     /// `device` or the request's device ([`PluginPort::on`]), with `input` as
     /// what it reads: bulk content, such as a document, goes there rather
@@ -386,6 +395,11 @@ pub enum PortAnswer {
     DeviceFiles {
         files: Vec<DeviceFile>,
     },
+    /// What a search last found; none until one answered.
+    Found {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        found: Option<Value>,
+    },
     /// The operation is done and answers nothing.
     Done,
     /// A package call's JSON result.
@@ -523,6 +537,7 @@ impl PortAnswer {
             Self::Workspaces { .. } => "workspaces",
             Self::Devices { .. } => "devices",
             Self::DeviceFacts { .. } => "device_facts",
+            Self::Found { .. } => "found",
             Self::GitHead { .. } => "git_head",
             Self::GitTree { .. } => "git_tree",
             Self::WorkRevision { .. } => "work_revision",
@@ -1036,6 +1051,12 @@ impl PluginPort {
         self.done("changed", PortMessage::Changed { scope }).await
     }
 
+    /// Tells the core that the subagents the plugin gives the request's
+    /// conversation changed, and waits until its agents' commands follow.
+    pub async fn subagents_changed(&self) -> Result<(), PortFailure> {
+        self.done("subagents_changed", PortMessage::SubagentsChanged).await
+    }
+
     pub async fn package_call(
         &self,
         operation: NativeOperation,
@@ -1108,6 +1129,15 @@ impl PluginPort {
     ) -> Result<(), PortFailure> {
         let message = PortMessage::WriteReport { device: device.into(), revision, value };
         self.done("write_report", message).await
+    }
+
+    /// What the plugin's working directory search last found for the main
+    /// agent of the request's conversation; none until one answered.
+    pub async fn working_directory(&self) -> Result<Option<Value>, PortFailure> {
+        match self.ask(PortMessage::WorkingDirectory).await? {
+            PortAnswer::Found { found } => Ok(found),
+            answer => Err(unexpected("working_directory", &answer)),
+        }
     }
 
     /// What the user calls `device` and how it writes its paths.
@@ -1341,8 +1371,7 @@ impl PluginPort {
         }
     }
 
-    /// A conversation's id as it spells it, its title and whether it is
-    /// archived; none when it is gone.
+    /// The facts of a conversation; none when it is gone. It asks no device.
     pub async fn conversation(&self, conversation: ConversationId) -> Result<Option<ConversationFacts>, PortFailure> {
         match self.ask(PortMessage::Conversation { conversation }).await? {
             PortAnswer::Conversation { conversation } => Ok(conversation),

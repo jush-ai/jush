@@ -87,7 +87,7 @@ pub fn session_context_window(window: u32, own: Option<u32>, conversation: Optio
 }
 
 /// A subagent profile's Context as `jush agent profiles --context` and a
-/// workflow's `context:` name it, and a model's limit as `jush providers
+/// profile a plugin gives name it, and a model's limit as `jush providers
 /// context` does (`crates/agent-server/src/server/tree/profiles.rs`): `default`, the user's limit;
 /// `full`, the model's whole window; or a size, such as `350K`, `1M` or
 /// `272000`.

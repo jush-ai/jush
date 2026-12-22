@@ -32,7 +32,6 @@ mod fork;
 mod live_reads;
 pub(crate) mod project_files;
 pub(crate) mod organize;
-pub(crate) mod board;
 pub(crate) mod product;
 pub mod providers;
 pub(crate) mod restart_resume;
@@ -51,10 +50,9 @@ mod user_time;
 mod wakes;
 pub(crate) mod small_requests;
 pub(crate) mod suggested_replies;
+mod subagent_offers;
 pub(crate) mod titles;
 pub mod transition;
-mod workflow_text;
-pub mod workflows;
 
 use jush_core_store::store::CoreStore;
 use std::rc::{Rc, Weak};
@@ -65,7 +63,6 @@ use jush_agent_store::AgentTreeStore;
 use jush_agent_tools::{ContextSource, ContextSources};
 use jush_plugin_host::{Plugins, Registry};
 use std::cell::RefCell;
-use workflow_text::WorkflowSource;
 use jush_agent_transcript::RandomIds;
 use jush_agent_store::media::BlobStore;
 use jush_core_store::search::TranscriptChange;
@@ -245,7 +242,6 @@ fn context_sources(core: &Weak<Core>, services: &CoreServices) -> Rc<dyn Context
         capabilities: Rc::new(UserCapabilities { core: core.clone() }),
         own: [
             Rc::new(ExecutionContext { core: core.clone() }),
-            Rc::new(WorkflowSource { core: core.clone() }),
             Rc::new(side_questions::Told::new(core.clone())),
             Rc::new(user_time::UserTime { core: core.clone() }),
         ],
@@ -263,7 +259,7 @@ fn context_sources(core: &Weak<Core>, services: &CoreServices) -> Rc<dyn Context
 struct CoreContexts {
     core: Weak<Core>,
     capabilities: Rc<dyn ContextSource>,
-    own: [Rc<dyn ContextSource>; 4],
+    own: [Rc<dyn ContextSource>; 3],
     plugins: Arc<Plugins>,
     /// The sources of the registry they were made of last.
     made: RefCell<Option<(Arc<Registry>, Rc<[Rc<dyn ContextSource>]>)>>,

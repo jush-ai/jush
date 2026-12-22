@@ -69,7 +69,6 @@ mod account;
 mod agent_message;
 pub mod audio;
 mod block;
-mod board;
 pub mod buffer;
 mod comment;
 mod bytes;
@@ -101,20 +100,15 @@ mod time;
 mod view;
 #[cfg(feature = "whole-image")]
 pub mod whole_image;
-mod workflow;
 
 pub use account::{AgentAccount, Rotation};
 pub use agent_message::{
     AgentMessage, AgentMessageEvent, CompletionId, CompletionOutcome, NotCompletionId,
     PermissionOutcome, Sender, SenderConversation, done_id,
 };
-pub use board::{
-    BoardAutoStamp, BoardCellValue, BoardColumn, BoardColumnType, BoardDatetimeDisplay,
-    BoardEnumOption, BoardRow, BoardSchema, BoardTone, ConversationBoard,
-};
 pub use block::{
     AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, SentBy, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,
-    CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, ContextBlockKind, ContextFacts, ContextPlace, ContextRole, NODE_CAPABILITIES_SOURCE, WORKFLOWS_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, SourceFacts, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
+    CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, ContextBlockKind, ContextFacts, ContextPlace, ContextRole, NODE_CAPABILITIES_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, SourceFacts, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
     WORKING_DIRECTORY_SOURCE, PictureCopy, PictureFailure, ReplyPicture,
     TextBlock, ThinkingBlock, ToolCallBlock, ToolCallStatus, UserBlock, WakeupBlock, client_block,
     client_blocks, WakeupPlacement,
@@ -173,7 +167,6 @@ pub use quota::{
 pub use kept::{KeptMessage, choose_kept, kept_words_budget, text_tokens};
 pub use read_at::ReadAt;
 pub use schema::Nullable;
-pub use workflow::WorkflowChoice;
 pub use session::{
     Attribution, ContextRow, ContextRowKind, ContextUsage, PendingCall, PendingSteer,
     QueuedMessage, SessionPhase, opened_assignment,

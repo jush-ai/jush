@@ -52,6 +52,7 @@ members = [
   "crates/plugin-persistent-mode",
   "crates/plugin-pins/plugin",
   "crates/plugin-schedules/plugin",
+  "crates/plugin-workflows/plugin",
   "crates/plugin-browser/plugin",
   "crates/command-protocol",
   "crates/command-sdk",

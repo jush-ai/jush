@@ -45,8 +45,9 @@ import { usePluginSettings } from '../settings/plugins'
  *   off has its stores disposed then, and only its own.
  */
 /**
- * Calls the method `method` of `plugin`, the user's or on a device of a
- * conversation, over the plugin call routes. A call that cannot reach the
+ * Calls the method `method` of `plugin`, the user's, on one of the user's
+ * devices when `on` names one, or a conversation's on a device of it, over
+ * the plugin call routes. A call that cannot reach the
  * backend waits for it in the HTTP client and goes then
  * (`packages/web-ui/src/plugins/page.ts`); a failure is thrown as a page sees
  * it (`callFailure`).
@@ -55,10 +56,10 @@ export async function callPlugin(
   plugin: string,
   method: string,
   params: unknown,
-  on: DeviceScope | null,
+  on: DeviceScope | { conversation: null, device: string } | null,
   options?: PluginCallOptions,
 ): Promise<unknown> {
-  const scope = on === null ? '' : `/conversations/${encodeURIComponent(on.conversation)}`
+  const scope = on?.conversation == null ? '' : `/conversations/${encodeURIComponent(on.conversation)}`
   const device = on?.device == null ? '' : `?device=${encodeURIComponent(on.device)}`
   const path = `${scope}/plugins/${encodeURIComponent(plugin)}/calls/${encodeURIComponent(method)}${device}`
   try {

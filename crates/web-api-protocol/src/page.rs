@@ -47,8 +47,6 @@ pub enum PageOperation {
     ChooseModel,
     /// Chooses where it runs, detaches a device.
     ChooseDevice,
-    /// Chooses what its subagents spawn with.
-    ChooseWorkflow,
     /// The Files window: browses the conversation's devices, searches,
     /// previews.
     Files,

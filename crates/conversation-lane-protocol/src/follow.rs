@@ -27,8 +27,6 @@ pub enum Followed {
     },
     /// The messages saved for later, whole.
     Saved,
-    /// The workflows of the conversation's working directory, whole.
-    Workflows,
     /// The conversation's shares, whole.
     Shares,
 }

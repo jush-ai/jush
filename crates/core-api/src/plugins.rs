@@ -28,6 +28,7 @@ use jush_web_api_protocol::plugins::{PluginCallQuery, PluginStateAnswer, PluginS
 use serde_json::Value;
 
 use crate::api::Api;
+use crate::devices::owned_device;
 use crate::body::{JsonBody, JsonValueBody};
 use crate::conversations::owned;
 use crate::error::{ApiError, status_of};
@@ -136,20 +137,26 @@ fn switch_answer(switched: Result<(), SwitchError>) -> Result<StatusCode, ApiErr
     }
 }
 
-/// `POST /plugins/:plugin/calls/:method`.
+/// `POST /plugins/:plugin/calls/:method?device=`, the device one of the
+/// user's.
 pub(crate) async fn user_call(
     State(state): State<Api>,
     CallerOf(caller): CallerOf,
     Path((plugin, method)): Path<(String, String)>,
+    QueryParams(query): QueryParams<PluginCallQuery>,
     JsonValueBody(params): JsonValueBody,
 ) -> Result<Json<Value>, ApiError> {
+    let device = match query.device {
+        Some(device) => Some(owned_device(&state, caller.principal(), device.as_str(), None).await?.id),
+        None => None,
+    };
     let proved = caller.proved_lately();
     let call = PageCall {
         plugin,
         method,
         params,
         conversation: None,
-        device: None,
+        device,
         proved_lately: proved.is_ok(),
     };
     page_call(&state, caller.principal(), call, proved).await

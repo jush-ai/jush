@@ -102,7 +102,7 @@ pub struct Tree<H: DeviceResolver> {
     /// Serializes the passes that bring children's setups current (`setups`).
     setups: tokio::sync::Mutex<()>,
     /// Serializes refreshes of the tree's installed command sets so concurrent
-    /// plugin, subagent, or workflow switches never install stale commands.
+    /// plugin or subagent switches never install stale commands.
     commands_refresh: tokio::sync::Mutex<()>,
     /// One more at each of those passes.
     setups_epoch: Cell<u64>,

@@ -21,8 +21,8 @@
 //! afterwards, it follows by a `follow` frame of its own, and `unfollow` ends a
 //! follow:
 //!
-//! - the conversation's metadata, its saved messages, its workflows and its
-//!   shares are whole values, which carry an entity tag;
+//! - the conversation's metadata, its saved messages and its shares are whole
+//!   values, which carry an entity tag;
 //! - the conversation's agents and each node's transcript carry a [`Version`].
 //!
 //! The server registers the follow, then compares the value's current version

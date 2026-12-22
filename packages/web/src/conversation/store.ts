@@ -88,7 +88,6 @@ import {
   conversationDetailSchema,
   conversationFrameSchema,
   conversationMetadataSchema,
-  conversationWorkflowListSchema,
   savedListingSchema,
   conversationUpdateSchema,
   transcriptPageSchema,
@@ -96,7 +95,6 @@ import {
   type ConversationBatch,
   type ConversationDetail,
   type ConversationDraft,
-  type ConversationWorkflowList,
   type SavedListing,
   type ConversationMetadata,
   type ConversationPatch,
@@ -111,7 +109,7 @@ import {
   type SidebarReorder,
   type SuggestedReplyUse,
 } from '@jush-agent/protocol'
-import type { WorkflowChoice } from '@jush-agent/protocol'
+import type { ChooseWorkflow, RememberWorkflow, WorkflowChoice } from '@jush-agent/plugin-workflows'
 import { isEmptyMessage, joinMessageContent, storedMessageContent } from '@jush-agent/web-ui/agent/message-input/message-content'
 import type { RememberedChoices } from '@jush-agent/web-ui/agent/starting-choices'
 import { blobPicture, commentFileIds, createConversationUploads, pendingFileIds, referenced, sendingFileIds } from './uploads'
@@ -128,6 +126,7 @@ import { applyConversationEvent, describeAttachments, describeReplyBlocks, takeA
 import { composerWriting, createRecordSync, draftFile, editedMessage, newRecord, wholeListed, type Message, type Writing } from './record'
 import { createConversationHistoryReads } from './history'
 import { SCHEDULES, withSchedules } from './schedules'
+import { WORKFLOWS, startingWorkflow, withStartingWorkflow } from './workflows'
 import type { DeleteSchedule, UpdateSchedule } from '@jush-agent/plugin-schedules'
 import { callPlugin } from '../plugins/host'
 import type { SideWriting } from './side-questions'
@@ -209,8 +208,6 @@ interface ConversationFetch {
   whole: {
     saved: SavedListing
     savedTag: string
-    workflows: ConversationWorkflowList
-    workflowsTag: string
     draft: ConversationDraft
   } | null
 }
@@ -473,7 +470,7 @@ export const useConversations = defineStore('conversations', () => {
   /**
    * The conversation shows its metadata as the page holds it now, with the
    * page's changes over it: the model settings its record holds, whichever
-   * page or device changed them last, its directory, workflow and plugins.
+   * page or device changed them last, its directory and plugins.
    * A record without a model leaves the page's own settings, which a send
    * writes to it. Its devices come whole with it, under their revision, and
    * one no newer than the page's changes nothing.
@@ -484,7 +481,6 @@ export const useConversations = defineStore('conversations', () => {
       return
     }
     conversation.cwd = shown.cwd
-    conversation.workflow = shown.workflow
     conversation.turnSpeed = shown.turnSpeed
     conversation.suggestedReplies = shown.suggestedReplies
     if (shown.model) {
@@ -580,7 +576,6 @@ export const useConversations = defineStore('conversations', () => {
       cwd: local.cwd ?? '',
       turnSpeed: null,
       suggestedReplies: null,
-      workflows: null,
       history: EMPTY_TRANSCRIPT,
       shownAt: null,
       contextFacts: {},
@@ -594,6 +589,7 @@ export const useConversations = defineStore('conversations', () => {
       requestOutputs: {},
       model: local.model ?? initialModelSettings(),
       workflow: local.workflow ?? { type: 'default' },
+      workflowPick: null,
       lastError: null,
       draft: '',
       draftShown: 0,
@@ -1630,8 +1626,6 @@ export const useConversations = defineStore('conversations', () => {
           }
           case 'saved':
             return { apply: () => recordSync.receiveSaved(conversation, data.saved), tagged: { value: 'saved', tag: data.etag } }
-          case 'workflows':
-            return { apply: () => { conversation.workflows = data.workflows }, tagged: { value: 'workflows', tag: data.etag } }
           // The share dialog reads the shares when it opens.
           case 'shares':
             return { apply: () => {} }
@@ -1649,8 +1643,8 @@ export const useConversations = defineStore('conversations', () => {
   /**
    * What the conversation's client reads, by routes that depend on no lane:
    * the conversation with its agents and the request output, its saved
-   * messages, workflows and draft, and a node's latest page. A read that could
-   * not reach the backend is a lost connection, which the client tries again.
+   * messages and draft, and a node's latest page. A read that could not reach
+   * the backend is a lost connection, which the client tries again.
    */
   function conversationReader(id: string): ConversationReader {
     return {
@@ -1676,7 +1670,7 @@ export const useConversations = defineStore('conversations', () => {
           agents: detail.agents,
           entries: detail.entries,
           tags: fetched.whole
-            ? { metadata: detail.metadataTag, saved: fetched.whole.savedTag, workflows: fetched.whole.workflowsTag }
+            ? { metadata: detail.metadataTag, saved: fetched.whole.savedTag }
             : {},
         }
       }),
@@ -1697,14 +1691,13 @@ export const useConversations = defineStore('conversations', () => {
     }
   }
 
-  /** Takes the conversation's metadata, saved messages, workflows and draft that a read brought whole. */
+  /** Takes the conversation's metadata, saved messages and draft that a read brought whole. */
   function takeFetched(id: string, fetched: ConversationFetch): void {
     const conversation = items.value.find((item) => item.id === id)
     if (conversation && fetched.whole) {
       takeMetadata(conversation, fetched.detail.metadata)
       metadataTags.set(fetched.detail.metadata, fetched.detail.metadataTag)
       recordSync.receiveSaved(conversation, fetched.whole.saved)
-      conversation.workflows = fetched.whole.workflows
       receiveDraft(conversation, fetched.whole.draft)
     }
   }
@@ -1722,8 +1715,8 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   /**
-   * The conversation's detail, and with `whole` its saved messages,
-   * workflows and draft, each with the entity tag the page follows it by.
+   * The conversation's detail, and with `whole` its saved messages and draft,
+   * each with the entity tag the page follows it by.
    */
   async function fetchConversation(id: string, signal: AbortSignal, whole: boolean): Promise<ConversationFetch> {
     const path = `/conversations/${encodeURIComponent(id)}`
@@ -1751,16 +1744,12 @@ export const useConversations = defineStore('conversations', () => {
       const tag = response.headers.get('ETag') ?? ''
       return { value: await readResponse(response, schema), tag }
     }
-    const [read, saved, workflows, draft] = await Promise.all([
+    const [read, saved, draft] = await Promise.all([
       detail,
       tagged(`${path}/saved`, savedListingSchema),
-      tagged(`${path}/workflows`, conversationWorkflowListSchema),
       loadDraft(id, signal),
     ])
-    return {
-      detail: read,
-      whole: { saved: saved.value, savedTag: saved.tag, workflows: workflows.value, workflowsTag: workflows.tag, draft },
-    }
+    return { detail: read, whole: { saved: saved.value, savedTag: saved.tag, draft } }
   }
 
   /** The node's latest page with its version; with `first`, its last `FIRST_BLOCKS` alone. */
@@ -2888,7 +2877,7 @@ export const useConversations = defineStore('conversations', () => {
     const workspace = project?.workspaceId ?? workspaceId ?? useWorkspaces().current ?? ''
     const choices = product.snapshot?.startingChoices
     const starting = (projectId === null ? undefined : choices?.projects[projectId]) ?? choices?.outside
-    const workflow: WorkflowChoice = starting?.workflow ?? { type: 'none' }
+    const workflow = startingWorkflow(product.snapshot, projectId)
     const empty = items.value.find(
       (item) => isEmptyDraft(item) && !item.archived && item.projectId === projectId && item.workspaceId === workspace,
     )
@@ -2973,7 +2962,8 @@ export const useConversations = defineStore('conversations', () => {
       pinned: conversation.pinned,
       target: conversation.target,
       ...(settings ? settingsPatch(settings) : {}),
-      ...(conversation.workflow.type === 'default' ? {} : { workflow: conversation.workflow }),
+      // `WorkflowOptions` (`crates/plugin-workflows/plugin/src/protocol.rs`).
+      pluginOptions: { [WORKFLOWS]: { choice: conversation.workflow } },
       ...(first ? { firstMessage: first } : {}),
     }
     const response = await apiRequest('/conversations', {
@@ -3268,16 +3258,51 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   /**
-   * The user makes `workflow` the conversation's Workflow menu choice, which
-   * its project's next conversation starts with; settles once it is written or
-   * refused.
+   * The user makes `choice` the conversation's Workflow menu choice, which
+   * its project's next conversation starts with, or the next outside projects.
+   * It shows at once, and a call that fails gives the choice before it back;
+   * settles once the plugin took it or refused it. A conversation without a
+   * record keeps it in its draft, which its first send gives the record.
    */
-  async function changeWorkflow(id: string, workflow: WorkflowChoice): Promise<void> {
+  async function changeWorkflow(id: string, choice: WorkflowChoice): Promise<void> {
     const conversation = items.value.find((item) => item.id === id)
-    if (conversation) {
-      remember(conversation, { lastWorkflow: workflow })
+    if (!conversation) {
+      return
     }
-    await applyWorkflow(id, workflow)
+    const recorded = conversation.persistence === 'synced'
+    const { projectId } = conversation
+    const pick = markRaw({ choice, landed: false })
+    if (recorded) {
+      conversation.workflowPick = pick
+    } else {
+      conversation.workflow = choice
+      saveDrafts()
+    }
+    const starting = product.change(`plugin:${WORKFLOWS}`, (state) => withStartingWorkflow(state, projectId, choice))
+    const signal = lifetime.signal
+    await writes
+      .run(id, async () => {
+        signal.throwIfAborted()
+        starting.send()
+        if (recorded) {
+          await callPlugin(WORKFLOWS, 'choose', { choice } satisfies ChooseWorkflow, { conversation: id, device: null }, { signal })
+        } else {
+          const params: RememberWorkflow = { ...(projectId === null ? {} : { project: projectId }), choice }
+          await callPlugin(WORKFLOWS, 'remember', params, null, { signal })
+        }
+        starting.land()
+        // The state that brings the choice may have come before the answer.
+        if (conversation.workflowPick === pick) {
+          conversation.workflowPick = markRaw({ choice, landed: true })
+        }
+      })
+      .catch((error) => {
+        starting.drop()
+        if (conversation.workflowPick === pick) {
+          conversation.workflowPick = null
+        }
+        report('failures.changeWorkflow', t('failures.changeWorkflow'), error)
+      })
   }
 
   /**
@@ -3294,36 +3319,6 @@ export const useConversations = defineStore('conversations', () => {
       conversation.workflow = starting
       saveDrafts()
     }
-  }
-
-  /**
-   * Makes `workflow` the conversation's Workflow menu choice: it shows at
-   * once, and a write that fails or is refused gives the stored choice
-   * back; settles once it is written or refused. A conversation without a
-   * record keeps it in its draft, which its first send gives the record.
-   */
-  async function applyWorkflow(id: string, workflow: WorkflowChoice): Promise<void> {
-    const conversation = items.value.find((item) => item.id === id)
-    if (conversation && conversation.persistence !== 'synced') {
-      conversation.workflow = workflow
-      saveDrafts()
-      return
-    }
-    if (!conversation) {
-      return
-    }
-    const change = conversation.metadata.change((metadata) => ({ ...metadata, workflow }))
-    conversation.workflow = workflow
-    const signal = lifetime.signal
-    await writes
-      .run(id, () => {
-        signal.throwIfAborted()
-        return patch(id, { workflow }, undefined, change)
-      })
-      .catch((error) => {
-        change.drop()
-        report('failures.changeWorkflow', t('failures.changeWorkflow'), error)
-      })
   }
 
   /**
@@ -3382,7 +3377,6 @@ export const useConversations = defineStore('conversations', () => {
       })
   }
 
-  /** Whether two choices of the Workflow menu are the same. */
   /** The conversation's model settings become the last choice where it belongs. */
   function rememberModel(conversation: Conversation): void {
     const settings = conversation.model

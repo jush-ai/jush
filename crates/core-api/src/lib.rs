@@ -152,7 +152,6 @@ pub fn routes() -> Router<Api> {
         )
         .route("/conversations/{id}/side-questions/{side}/retry", post(side_questions::retry))
         .route("/conversations/{id}/side-questions/{side}/stop", post(side_questions::stop))
-        .route("/conversations/{id}/workflows", get(conversations::workflows))
         .route("/conversations/{id}/agents/{node}/transcript", get(history::transcript))
         .route("/conversations/{id}/agents/{node}/messages", post(conversations::message_subagent))
         .route("/conversations/{id}/agents/{node}/blocks/{block}", get(history::block))
@@ -208,7 +207,6 @@ pub fn routes() -> Router<Api> {
         .route("/devices/{id}/exec", post(devices::exec))
         .route("/devices/{id}/fs", get(devices::browse).post(devices::make_directory))
         .route("/devices/{id}/fs/drives", get(devices::drives))
-        .route("/devices/{id}/workflows", get(devices::workflows))
         .route(
             "/conversations/{id}/fs",
             get(files::list).post(files::make_directory).delete(files::remove),

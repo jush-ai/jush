@@ -79,7 +79,6 @@ mod product;
 mod prompt;
 mod reports;
 mod result;
-mod workflow;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -117,16 +116,12 @@ pub use result::{
     Look, Moved, VIEW_CHARS, interrupted_look, look_text, report_media, report_output, whole_look_text, whole_status,
 };
 pub use product::{
-    ChosenWorkflow, ContextAnswer, ContextSource, ContextSources, SeenBlock, ConversationProfiles, EFFORT_OFF,
-    DeviceResolver, ListedWorkflow, Named, WorkflowChild, WorkflowListing,
+    ContextAnswer, ContextSource, ContextSources, SeenBlock, ConversationProfiles, EFFORT_OFF,
+    DeviceResolver, Named, OfferedChild, OfferedSubagents,
     ModelChoice, ModelEdit, NewProfileDraft, NodeContext, Profile, ProfileEdit, ProfileModel,
     SubagentSettings, SubagentSource, TIER_DEFAULT, Toolset, ToolsetSource, Unavailable, runs_on,
 };
 pub use prompt::{ModelIdentity, system_prompt};
-pub use workflow::{
-    WORKFLOW_EXTENSION, WORKFLOW_FILE_MAX_BYTES, WORKFLOWS_DIRECTORY, WORKFLOWS_HELP, Workflow,
-    WorkflowError, WorkflowProfile, parse_workflow, workflow_id,
-};
 
 /// The most characters a page of `jush shell output` takes, so that a tool
 /// result printing one is never cut.

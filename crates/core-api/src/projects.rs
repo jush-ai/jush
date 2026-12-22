@@ -143,7 +143,6 @@ pub(crate) async fn change(
     let id = project_id(id)?;
     let change = ProjectChange {
         last_model: change.last_model,
-        last_workflow: change.last_workflow,
     };
     let project = services.vault.stores().store_of(&user).await?.change_project(id, change)
         .await?

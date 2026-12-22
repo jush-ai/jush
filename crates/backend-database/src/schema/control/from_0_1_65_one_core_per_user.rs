@@ -19,7 +19,9 @@
 //! Each conversation's card that asks the user to turn notifications on
 //! becomes a value of the server's notifications plugin, the user's personal
 //! instructions one of its instructions plugin, and each conversation's pinned
-//! documents one of its pins plugin.
+//! documents one of its pins plugin. The workflow each conversation chose, with
+//! its task board, the last choices and the workflows kept of each directory
+//! become values of its workflows plugin.
 //!
 //! A core's database is written under another name and takes its own name when
 //! it is whole. The control database commits last, so a start that stops
@@ -33,6 +35,7 @@ use base64::Engine as _;
 use jush_shared_types::Timestamp;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params, params_from_iter};
+use sha2::{Digest as _, Sha256};
 
 use super::super::{ControlSteps, Migration, corrupt, corrupt_text};
 
@@ -61,7 +64,6 @@ const TABLES: &[(&str, &str)] = &[
     ("projects", OF_USER),
     ("directory_worktrees", OF_DEVICES),
     ("port_forwards", OF_USER),
-    ("device_workflows", OF_DEVICES),
     ("user_plugins", OF_USER),
     ("user_plugin_features", OF_USER),
     ("plugin_values", OF_USER),
@@ -77,8 +79,6 @@ const TABLES: &[(&str, &str)] = &[
     ("plugin_reports", OF_CONVERSATIONS),
     ("conversation_drafts", OF_CONVERSATIONS),
     ("conversation_suggested_replies", OF_CONVERSATIONS),
-    ("conversation_boards", OF_CONVERSATIONS),
-    ("conversation_board_rows", OF_CONVERSATIONS),
     (
         "saved_messages",
         "conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)
@@ -139,7 +139,8 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
     transaction.execute_batch(CONTROL_RECORDS)?;
     transaction.execute_batch(
         "DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;
-         DROP TABLE conversation_pins; DROP TABLE user_instructions;",
+         DROP TABLE conversation_pins; DROP TABLE user_instructions;
+         DROP TABLE conversation_board_rows; DROP TABLE conversation_boards; DROP TABLE device_workflows;",
     )?;
     for (table, _) in TABLES.iter().rev() {
         transaction.execute_batch(&format!("DROP TABLE {table};"))?;
@@ -239,11 +240,14 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
     copy_notifications_cards(transaction, &written, user)?;
     copy_instructions(transaction, &written, user)?;
     copy_pins(transaction, &written, user)?;
+    copy_workflows(transaction, &written, user)?;
     // A usage row a media job keeps for its end named its user, and a Fork
-    // under way its source's pins, which the pins plugin copies as it ends.
+    // under way its source's pins and workflow, which their plugins copy as
+    // it is retried; one whose root had committed goes without them.
     written.execute_batch(
         "UPDATE media_jobs SET usage = json_remove(usage, '$.user');
-         UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.pins');",
+         UPDATE user_preferences SET preferences = json_remove(preferences, '$.lastWorkflow');
+         UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.pins', '$.workflow');",
     )?;
     written.pragma_update(None, "user_version", version)?;
     written.commit()?;
@@ -603,6 +607,110 @@ fn copy_pins(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result
             "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
             params![PINS_PLUGIN, format!("pins.{conversation}"), document.to_string()],
         )?;
+    }
+    Ok(())
+}
+
+/// The workflows plugin's id (`crates/plugin-workflows/plugin/src/lib.rs`).
+const WORKFLOWS_PLUGIN: &str = "workflows";
+
+/// A workflow choice as the workflows plugin writes it, from its columns.
+fn workflow_choice(kind: &str, id: Option<String>, worktree: bool) -> serde_json::Value {
+    let mut choice = serde_json::json!({ "type": kind });
+    if let Some(id) = id {
+        choice["id"] = id.into();
+    }
+    if worktree {
+        choice["worktree"] = true.into();
+    }
+    choice
+}
+
+/// Writes the user's workflows as the workflows plugin keeps them
+/// (`crates/plugin-workflows/plugin/src/store.rs`): each conversation's choice
+/// and task board as the value `conversation.<id>`, the last choices as the
+/// value `starting`, and the workflows of each device's directories as the
+/// values `list.<device>.<the directory's SHA-256>`.
+fn copy_workflows(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let keep = |key: String, document: serde_json::Value| {
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
+            params![WORKFLOWS_PLUGIN, key, document.to_string()],
+        )
+    };
+    let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).map_err(corrupt);
+
+    let mut board_rows = from.prepare(
+        "SELECT row_key, cells_json, updated_at FROM conversation_board_rows WHERE conversation_id = ?1 ORDER BY position",
+    )?;
+    let mut conversations = from.prepare(
+        "SELECT c.id, c.workflow_kind, c.workflow_id, c.workflow_worktree, b.schema_json
+           FROM conversations c LEFT JOIN conversation_boards b ON b.conversation_id = c.id
+          WHERE c.user_id = ?1 AND (c.workflow_kind <> 'default' OR b.schema_json IS NOT NULL)",
+    )?;
+    let mut conversations = conversations.query([user])?;
+    while let Some(row) = conversations.next()? {
+        let id: String = row.get("id")?;
+        let kind: String = row.get("workflow_kind")?;
+        let mut document = serde_json::json!({
+            "choice": workflow_choice(&kind, row.get("workflow_id")?, row.get("workflow_worktree")?),
+        });
+        if let Some(schema) = row.get::<_, Option<String>>("schema_json")? {
+            let mut rows = Vec::new();
+            let mut kept = board_rows.query([&id])?;
+            while let Some(kept) = kept.next()? {
+                rows.push(serde_json::json!({
+                    "key": kept.get::<_, String>("row_key")?,
+                    "cells": read(kept.get("cells_json")?)?,
+                    "updatedAt": time(kept.get("updated_at")?)?,
+                }));
+            }
+            document["board"] = serde_json::json!({ "schema": read(schema)?, "rows": rows });
+        }
+        keep(format!("conversation.{id}"), document)?;
+    }
+
+    let mut starting = serde_json::Map::new();
+    let outside: Option<String> = from
+        .query_row(
+            "SELECT json_extract(preferences, '$.lastWorkflow') FROM user_preferences WHERE user_id = ?1",
+            [user],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(outside) = outside {
+        starting.insert("outside".to_owned(), read(outside)?);
+    }
+    let mut projects = serde_json::Map::new();
+    let mut chosen = from.prepare(
+        "SELECT id, last_workflow_kind, last_workflow_id FROM projects
+          WHERE user_id = ?1 AND last_workflow_kind IS NOT NULL",
+    )?;
+    let mut chosen = chosen.query([user])?;
+    while let Some(row) = chosen.next()? {
+        let kind: String = row.get("last_workflow_kind")?;
+        projects.insert(row.get("id")?, workflow_choice(&kind, row.get("last_workflow_id")?, false));
+    }
+    if !projects.is_empty() {
+        starting.insert("projects".to_owned(), projects.into());
+    }
+    if !starting.is_empty() {
+        keep("starting".to_owned(), starting.into())?;
+    }
+
+    let mut lists =
+        from.prepare(&format!("SELECT device_id, directory, list, read_at FROM device_workflows WHERE {OF_DEVICES}"))?;
+    let mut lists = lists.query([user])?;
+    while let Some(row) = lists.next()? {
+        let device: String = row.get("device_id")?;
+        let directory: String = row.get("directory")?;
+        let document = serde_json::json!({
+            "list": read(row.get("list")?)?,
+            "readAt": time(row.get("read_at")?)?,
+            "digest": "",
+        });
+        keep(format!("list.{device}.{}", hex::encode(Sha256::digest(&directory))), document)?;
     }
     Ok(())
 }

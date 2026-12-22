@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use jush_command_protocol::{COMMAND_LOCALE_LANGUAGES, ColorScheme, CommandLocale};
-use jush_shared_types::{IDLE_COMPACTION_CONTEXT_FLOOR, MAX_SAFE_INTEGER, Nullable, WorkflowChoice};
+use jush_shared_types::{IDLE_COMPACTION_CONTEXT_FLOOR, MAX_SAFE_INTEGER, Nullable};
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -784,16 +784,6 @@ pub struct Preferences {
     #[schemars(with = "ModelSettings")]
     #[garde(dive)]
     pub last_model: Option<ModelSettings>,
-    /// The Workflow menu choice a new conversation outside a project starts
-    /// with, as the user last made it there; absent means No Subagents.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "WorkflowChoice")]
-    #[garde(dive)]
-    pub last_workflow: Option<WorkflowChoice>,
     /// Where New project starts, as the user last chose it.
     #[serde(
         default,
@@ -1152,14 +1142,6 @@ pub struct PreferencesPatch {
     #[schemars(with = "ModelSettings")]
     #[garde(dive)]
     pub last_model: Option<ModelSettings>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "WorkflowChoice")]
-    #[garde(dive)]
-    pub last_workflow: Option<WorkflowChoice>,
     /// Replaces the saved choice whole.
     #[serde(
         default,

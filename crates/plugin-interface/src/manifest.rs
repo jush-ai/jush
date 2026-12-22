@@ -14,7 +14,7 @@ use std::fmt;
 
 use jush_command_declarations::{NativeOperation, Node, Schema};
 pub use jush_shared_types::EXECUTION_SOURCE;
-use jush_shared_types::{CAPABILITIES_SOURCE, ContextBlockKind, WORKFLOWS_SOURCE};
+use jush_shared_types::{CAPABILITIES_SOURCE, ContextBlockKind};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +37,7 @@ pub struct PluginId(String);
 /// Why a text is not a plugin's id.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "\"{0}\" is not a plugin id: 1 to 32 lowercase letters, digits and hyphens, not \"{EXECUTION_SOURCE}\", \"{WORKFLOWS_SOURCE}\" or \"{CAPABILITIES_SOURCE}\""
+    "\"{0}\" is not a plugin id: 1 to 32 lowercase letters, digits and hyphens, not \"{EXECUTION_SOURCE}\" or \"{CAPABILITIES_SOURCE}\""
 )]
 pub struct PluginIdError(String);
 
@@ -56,7 +56,6 @@ impl TryFrom<String> for PluginId {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
             && id != EXECUTION_SOURCE
-            && id != WORKFLOWS_SOURCE
             && id != CAPABILITIES_SOURCE;
         if valid {
             Ok(Self(id))
@@ -138,9 +137,10 @@ pub struct Manifest {
     /// it, so a user who never asked pays nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_search: Option<String>,
-    /// Whether it keeps something of a conversation, and so is told when the
-    /// user deletes, forks, archives or restores one
-    /// ([`Request::ConversationDeleted`](crate::Request::ConversationDeleted),
+    /// Whether it keeps something of a conversation, and so is told when one
+    /// is created and when the user deletes, forks, archives or restores one
+    /// ([`Request::ConversationCreated`](crate::Request::ConversationCreated),
+    /// [`Request::ConversationDeleted`](crate::Request::ConversationDeleted),
     /// [`Request::ConversationForked`](crate::Request::ConversationForked),
     /// [`Request::ConversationArchived`](crate::Request::ConversationArchived)).
     pub conversations: bool,
@@ -167,6 +167,10 @@ pub struct Manifest {
     /// each runs ([`Request::BeforeCommand`](crate::Request::BeforeCommand)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_command: bool,
+    /// Whether it gives conversations their subagents
+    /// ([`Request::Subagents`](crate::Request::Subagents)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagents: bool,
     /// Its part of the web app's data and calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
@@ -194,6 +198,7 @@ impl Manifest {
             fixed: false,
             opened: false,
             before_command: false,
+            subagents: false,
             page: None,
             oauth: None,
         }

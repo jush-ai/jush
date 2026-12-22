@@ -7,7 +7,7 @@ use jush_conversation_lane_protocol::{
     RequestOutput, SendMessage, ShellStatus, TurnSpeed, Version,
 };
 use jush_shared_types::{
-    Block, BlockId, CommandId, ContextFacts, MAX_SAFE_INTEGER, NodeId, Nullable, Timestamp, TurnId, WorkflowChoice,
+    Block, BlockId, CommandId, ContextFacts, MAX_SAFE_INTEGER, NodeId, Nullable, Timestamp, TurnId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,6 @@ use crate::attached_devices::ConversationDevices;
 use crate::work::{HeldState, Work};
 use crate::saved::SavedListing;
 use crate::shares::ConversationShare;
-use crate::workflows::ConversationWorkflowList;
 use crate::text::Trimmed;
 
 /// Where a conversation's work runs (`crates/core-store/src/selection.rs`): the user's Cloud, a directory on a paired device, or a
@@ -128,16 +127,14 @@ pub struct CreateConversation {
     #[schemars(with = "ConversationTarget")]
     #[garde(dive)]
     pub target: Option<ConversationTarget>,
-    /// Its Workflow menu choice, which the new conversation was given before
-    /// its first message; Default when absent.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "WorkflowChoice")]
-    #[garde(dive)]
-    pub workflow: Option<WorkflowChoice>,
+    /// What it starts with of each plugin, by the plugin's id, such as
+    /// `{ "workflows": { "choice": { "type": "none" } } }`: the plugin reads
+    /// it before the first message, and refuses what it does not know, which
+    /// refuses the conversation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(with = "BTreeMap<String, Value>")]
+    #[garde(skip)]
+    pub plugin_options: BTreeMap<String, Value>,
     /// The browser profile it names, whose sign-ins it shares with every
     /// conversation that names it on its device; a profile of its own when
     /// absent.
@@ -292,8 +289,8 @@ pub struct ConversationSummary {
 /// What a page shows of an open conversation beside its sidebar entry, its
 /// agents and its transcripts: its settings. `GET /conversations/:id` answers
 /// it, and the socket sends it whole at each change; a list a menu shows,
-/// the saved messages, the workflows and the shares, is read when the menu
-/// opens. Only a page that shows the conversation hears of its changes, on the
+/// the saved messages and the shares, is read when the menu opens. Only a
+/// page that shows the conversation hears of its changes, on the
 /// conversation's socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -304,10 +301,6 @@ pub struct ConversationMetadata {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<ModelSettings>")]
     pub model: Option<ModelSettings>,
-    /// The conversation's Workflow menu choice
-    /// (`crates/core/src/conversation/workflows.rs`), kept as its
-    /// model is.
-    pub workflow: WorkflowChoice,
     /// The browser profile it names; null for a profile of its own.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<BrowserProfileName>")]
@@ -381,12 +374,6 @@ pub struct ConversationMetadata {
     /// it holds, counted in memory.
     #[garde(dive)]
     pub plugin_revisions: Vec<PluginRevision>,
-    /// The conversation's workflow-defined task board when enabled or holding
-    /// historical rows; null otherwise.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<jush_shared_types::ConversationBoard>")]
-    #[garde(dive)]
-    pub board: Option<jush_shared_types::ConversationBoard>,
     /// The commands the calls on the conversation's current path left
     /// running that ended, its root's and those of the subagents on that
     /// path, newest first. A command that runs is the live frames'.
@@ -570,9 +557,6 @@ pub enum ConversationFrame {
     /// The saved messages, whole, with their entity tag, at each change of the
     /// list a page follows.
     Saved { saved: SavedListing, etag: String },
-    /// The workflows of the working directory, whole, with their entity tag,
-    /// at each change a page follows.
-    Workflows { workflows: ConversationWorkflowList, etag: String },
     /// The conversation's shares, whole, with their entity tag, at each change
     /// a page follows.
     Shares { shares: ConversationShares, etag: String },
@@ -924,15 +908,6 @@ pub struct ConversationPatch {
     #[schemars(with = "Option<String>")]
     #[garde(length(chars, min = 1))]
     pub service_tier_id: Option<Option<String>>,
-    /// The conversation's Workflow menu choice, from its next spawn on.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "WorkflowChoice")]
-    #[garde(dive)]
-    pub workflow: Option<WorkflowChoice>,
     /// The browser profile it names from its next browser command on; null
     /// for a profile of its own.
     #[serde(
@@ -1014,7 +989,6 @@ pub enum PatchField {
     Model,
     ThinkingEffort,
     ServiceTierId,
-    Workflow,
     BrowserProfile,
     SystemPrompt,
     Commands,

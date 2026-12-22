@@ -4,16 +4,15 @@
 //! - A project is a pointer: it owns no files, and the user has one per device
 //!   and directory.
 //! - A new project, and one that comes back, goes before the user's others.
-//! - It keeps the model settings and the workflow the project's next conversation
-//!   starts with, and how its conversations keep their saved messages
-//!   (`saved.rs`).
+//! - It keeps the model settings the project's next conversation starts with,
+//!   and how its conversations keep their saved messages (`saved.rs`).
 //! - A deleted project keeps its row and all it kept, out of every list, until
 //!   its directory is selected again, by a move, a new conversation or the
 //!   restore of one of its conversations, which brings it back whole. A project
 //!   that goes into another, as a second spelling of its directory or a worktree
 //!   of its repository, is removed for good, its conversations with the other.
 
-use jush_shared_types::{Timestamp, WorkflowChoice};
+use jush_shared_types::Timestamp;
 use jush_web_api_protocol::conversations::ModelSettings;
 use jush_device_paths::DevicePaths;
 use jush_web_api_protocol::devices::DeviceKind;
@@ -23,14 +22,13 @@ use jush_web_api_protocol::projects::{SavedScope, ProjectDto};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::StorageError;
-use super::columns::{decode, instant, json, to_json, workflow_choice, workflow_columns};
+use super::columns::{decode, instant, json, to_json};
 use super::store::CoreStore;
 use super::conversation_index::archive_in;
 use super::devices::device_in;
 use super::selection::{CLOUD_HOME, directory};
 
-const PROJECT_COLUMNS: &str = "id, workspace_id, device_id, path, created_at, last_model, last_workflow_kind,
-    last_workflow_id, saved_scope, deleted_at,
+const PROJECT_COLUMNS: &str = "id, workspace_id, device_id, path, created_at, last_model, saved_scope, deleted_at,
     (SELECT platform FROM devices WHERE devices.id = projects.device_id) AS platform,
     (SELECT count(*) FROM saved_messages WHERE saved_messages.project_id = projects.id) AS saved_count";
 
@@ -53,9 +51,6 @@ pub struct ProjectRecord {
     /// The model settings last chosen in the project; none before the first
     /// choice.
     pub last_model: Option<ModelSettings>,
-    /// The Workflow menu choice last made in the project; none before the
-    /// first.
-    pub last_workflow: Option<WorkflowChoice>,
     /// How its conversations keep their saved messages.
     pub saved_scope: SavedScope,
     /// How many messages its own list keeps, which only a project that keeps
@@ -69,7 +64,6 @@ pub struct ProjectRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectChange {
     pub last_model: Option<ModelSettings>,
-    pub last_workflow: Option<WorkflowChoice>,
 }
 
 impl ProjectRecord {
@@ -83,7 +77,6 @@ impl ProjectRecord {
             name: self.name,
             created_at: self.created_at,
             last_model: self.last_model,
-            last_workflow: self.last_workflow,
             saved_scope: self.saved_scope,
             saved_count: self.saved_count,
         }
@@ -223,28 +216,10 @@ impl CoreStore {
         change: ProjectChange,
     ) -> Result<Option<ProjectRecord>, StorageError> {
         self.call(move |connection, _| {
-            let (kind, workflow) = match &change.last_workflow {
-                // A new conversation is in no worktree, so the project's
-                // last choice keeps the workflow alone.
-                Some(choice) => {
-                    let (kind, workflow, _worktree) = workflow_columns(choice);
-                    (Some(kind), workflow)
-                }
-                None => (None, None),
-            };
             let changed = connection.prepare_cached(
-                "UPDATE projects SET
-                   last_model = COALESCE(?1, last_model),
-                   last_workflow_kind = COALESCE(?2, last_workflow_kind),
-                   last_workflow_id = CASE WHEN ?2 IS NULL THEN last_workflow_id ELSE ?3 END
-                 WHERE id = ?4 AND deleted_at IS NULL",
+                "UPDATE projects SET last_model = COALESCE(?1, last_model) WHERE id = ?2 AND deleted_at IS NULL",
             )?
-            .execute(params![
-                change.last_model.as_ref().map(to_json),
-                kind,
-                workflow,
-                id.as_str()
-            ])?;
+            .execute(params![change.last_model.as_ref().map(to_json), id.as_str()])?;
             if changed == 0 {
                 return Ok(None);
             }
@@ -734,10 +709,6 @@ fn project_row(row: &Row<'_>) -> Result<ProjectRecord, StorageError> {
         last_model: row
             .get::<_, Option<String>>("last_model")?
             .map(|text| json(TABLE, "last_model", &text))
-            .transpose()?,
-        last_workflow: row
-            .get::<_, Option<String>>("last_workflow_kind")?
-            .map(|kind| workflow_choice(TABLE, "last_workflow_kind", &kind, row.get("last_workflow_id")?, false))
             .transpose()?,
         saved_scope: match row.get::<_, String>("saved_scope")?.as_str() {
             "project" => SavedScope::Project,

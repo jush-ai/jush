@@ -15,6 +15,7 @@
     "@jush-agent/plugin-instructions": "workspace:^",
     "@jush-agent/plugin-notifications": "workspace:^",
     "@jush-agent/plugin-pins": "workspace:^",
+    "@jush-agent/plugin-workflows": "workspace:^",
     "@jush-agent/plugin-changes": "workspace:^",
     "@jush-agent/plugin-credentials": "workspace:^",
     "@jush-agent/plugin-file-browser": "workspace:^",

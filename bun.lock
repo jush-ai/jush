@@ -181,6 +181,18 @@
         "typescript": "^6.0.3",
       },
     },
+    "crates/plugin-workflows/page": {
+      "name": "@jush-agent/plugin-workflows",
+      "version": "0.0.0",
+      "dependencies": {
+        "@jush-agent/plugin-sdk": "workspace:^",
+        "zod": "^4.0.0",
+      },
+      "devDependencies": {
+        "@vue/tsconfig": "^0.9.1",
+        "typescript": "^6.0.3",
+      },
+    },
     "packages/browse": {
       "name": "@jush-agent/browse",
       "version": "0.0.0",
@@ -276,6 +288,7 @@
         "@jush-agent/plugin-skills": "workspace:^",
         "@jush-agent/plugin-web": "workspace:^",
         "@jush-agent/plugin-widget": "workspace:^",
+        "@jush-agent/plugin-workflows": "workspace:^",
         "@jush-agent/protocol": "workspace:^",
         "@jush-agent/utils": "workspace:^",
         "@jush-agent/web-ui": "workspace:^",
@@ -324,6 +337,7 @@
         "@jush-agent/plugin-skills": "workspace:^",
         "@jush-agent/plugin-web": "workspace:^",
         "@jush-agent/plugin-widget": "workspace:^",
+        "@jush-agent/plugin-workflows": "workspace:^",
         "@jush-agent/protocol": "workspace:^",
         "@jush-agent/utils": "workspace:^",
         "@jush-agent/web-ui": "workspace:^",
@@ -695,6 +709,8 @@
     "@jush-agent/plugin-web": ["@jush-agent/plugin-web@workspace:crates/plugin-web/page"],
 
     "@jush-agent/plugin-widget": ["@jush-agent/plugin-widget@workspace:crates/plugin-widget/page"],
+
+    "@jush-agent/plugin-workflows": ["@jush-agent/plugin-workflows@workspace:crates/plugin-workflows/page"],
 
     "@jush-agent/protocol": ["@jush-agent/protocol@workspace:packages/protocol"],
 

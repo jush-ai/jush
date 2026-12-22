@@ -1,42 +1,32 @@
-//! What a new conversation starts with: the model settings and the workflow
-//! last chosen in its place. A project keeps them on itself, the
-//! conversations outside a project in the preferences. A model is chosen by
-//! changing it, and by sending a conversation's first message with it
-//! (`lane.rs`).
+//! What a new conversation starts with: the model settings last chosen in its
+//! place. A project keeps them on itself, the conversations outside a project
+//! in the preferences. A model is chosen by changing it, and by sending a
+//! conversation's first message with it (`lane.rs`).
 //!
 //! The page reads them from the product state (`sync/state.rs`), and an ACP
-//! session takes them from here (`acp`). A workflow the directory no longer
-//! has is No Subagents, which the page hears as it lists the directory's
-//! workflows.
+//! session takes them from here (`acp`).
 
 use crate::settings;
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::{ConversationRecord, ExecutionTarget};
 use jush_core_store::projects::{ProjectChange, ProjectRecord};
 use jush_core_sync::Part;
-use jush_shared_types::{ModelSelection, THINKING_OFF, ThinkingConfig, WorkflowChoice};
+use jush_shared_types::{ModelSelection, THINKING_OFF, ThinkingConfig};
 use jush_web_api_protocol::conversations::ModelSettings;
-use jush_web_api_protocol::ids::{DeviceId, ProjectId};
+use jush_web_api_protocol::ids::ProjectId;
 use jush_web_api_protocol::settings::{Preferences, PreferencesPatch};
 use jush_web_api_protocol::starting::{StartingChoices, StartingChoicesByPlace};
-use jush_web_api_protocol::workflows::{KeptWorkflowList, NewConversationWorkflows};
 
-use super::workflows::DeviceWorkflowsRefusal;
 use crate::Core;
 
 /// What a new conversation in `project` starts with, or outside projects
-/// without one: each choice on its own is the project's, and where the project
-/// remembers none, that of the conversations outside a project. A workflow
-/// remembered nowhere is No Subagents.
+/// without one: the project's choice, and where the project remembers none,
+/// that of the conversations outside a project.
 pub(crate) fn starting_choices(preferences: &Preferences, project: Option<&ProjectRecord>) -> StartingChoices {
     StartingChoices {
         model: project
             .and_then(|project| project.last_model.clone())
             .or_else(|| preferences.last_model.clone()),
-        workflow: project
-            .and_then(|project| project.last_workflow.clone())
-            .or_else(|| preferences.last_workflow.clone())
-            .unwrap_or(WorkflowChoice::None),
     }
 }
 
@@ -48,24 +38,6 @@ pub fn starting_choices_by_place(preferences: &Preferences, projects: &[ProjectR
             .iter()
             .map(|project| (project.id.clone(), starting_choices(preferences, Some(project))))
             .collect(),
-    }
-}
-
-/// The workflow a new conversation that chose `choice` starts with in a
-/// directory whose workflows are `kept`: No Subagents in place of one the
-/// directory does not have, and `choice` otherwise, also while nothing says
-/// so, as of a list that is not read or cannot be.
-fn starting_workflow(choice: WorkflowChoice, kept: &KeptWorkflowList) -> WorkflowChoice {
-    let WorkflowChoice::Workflow { id, .. } = &choice else {
-        return choice;
-    };
-    match kept {
-        KeptWorkflowList::Read { list, .. }
-            if list.unavailable.is_none() && !list.workflows.iter().any(|listed| listed.id == *id) =>
-        {
-            WorkflowChoice::None
-        }
-        _ => choice,
     }
 }
 
@@ -90,39 +62,6 @@ fn settings_of(selection: &ModelSelection) -> Option<ModelSettings> {
 }
 
 impl Core {
-    /// The Workflow menu's list for a new conversation that works in
-    /// `directory` of the device `device`, and what one that chose the workflow
-    /// `chosen` starts with there.
-    pub async fn new_conversation_workflows(
-        &self,
-        device: &DeviceId,
-        directory: &str,
-        chosen: Option<String>,
-    ) -> Result<NewConversationWorkflows, DeviceWorkflowsRefusal> {
-        let list = self.device_workflows(device, directory).await?;
-        let starting = chosen.map(|id| starting_workflow(WorkflowChoice::Workflow { id, worktree: false }, &list));
-        Ok(NewConversationWorkflows { list, starting })
-    }
-
-    /// The workflow a new conversation that works in `directory` of the device
-    /// `device` and chose `choice` starts with; `choice` while the directory's
-    /// workflows cannot be listed.
-    pub(crate) async fn directory_starting_workflow(
-        &self,
-        device: &DeviceId,
-        directory: &str,
-        choice: WorkflowChoice,
-    ) -> Result<WorkflowChoice, StorageError> {
-        if !matches!(choice, WorkflowChoice::Workflow { .. }) {
-            return Ok(choice);
-        }
-        match self.device_workflows(device, directory).await {
-            Ok(list) => Ok(starting_workflow(choice, &list)),
-            Err(DeviceWorkflowsRefusal::Storage(error)) => Err(error),
-            Err(_) => Ok(choice),
-        }
-    }
-
     /// Remembers the model the conversation `record` infers with as the
     /// user's last choice where the conversation is.
     pub(crate) async fn remember_model_of(&self, record: &ConversationRecord) -> Result<(), StorageError> {

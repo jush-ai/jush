@@ -4,7 +4,7 @@ import { t } from './locales/text'
  * The composer's Workflow menu: what the conversation's choice shows as, and
  * the rows the menu offers, derived from the choice and the project's workflows
  * as the page keeps them, with those of the linked worktree the conversation
- * works in while they differ. /
+ * works in while they differ.
  */
 
 /**
@@ -89,7 +89,8 @@ export interface WorkflowShown {
   unavailable: string | null
 }
 
-function sameChoice(a: WorkflowChoice, b: WorkflowChoice): boolean {
+/** Whether two choices are the same. */
+export function sameChoice(a: WorkflowChoice, b: WorkflowChoice): boolean {
   if (a.type !== 'workflow' || b.type !== 'workflow')
     return a.type === b.type
   return a.id === b.id && (a.worktree ?? false) === (b.worktree ?? false)

@@ -214,9 +214,10 @@ pub struct Core {
     /// ends them before the agent shuts down, so no tree opens and no frame
     /// reaches one after.
     tree_openers: TaskTracker,
-    /// The creations that store a root before its record publishes it, a
-    /// Fork's and one with a history, one at a time per id in lowercase.
-    seeded_creations: KeyedSerialGate<String>,
+    /// The creations of conversations, a Fork's and one with a history among
+    /// them, one at a time per id in lowercase: each lasts until the plugins
+    /// took the conversation or it is taken back.
+    creations: KeyedSerialGate<String>,
     /// The forks and deletions of the user's conversations, one at a time:
     /// a fork holds it from reading its source until its plugins learn of
     /// it, and a deletion from its records' end until its plugins learn of
@@ -407,7 +408,7 @@ impl Core {
             titles,
             suggested_replies,
             tree_openers: TaskTracker::new(),
-            seeded_creations: KeyedSerialGate::new(),
+            creations: KeyedSerialGate::new(),
             lifecycle: SerialGate::new(),
             workspace_deletions: SerialGate::new(),
             idle_watches: ConversationWatches::default(),
@@ -577,8 +578,8 @@ impl Core {
         &self.tree_openers
     }
 
-    pub fn seeded_creations(&self) -> &KeyedSerialGate<String> {
-        &self.seeded_creations
+    pub fn creations(&self) -> &KeyedSerialGate<String> {
+        &self.creations
     }
 
     pub(crate) fn ephemeral_expiry(&self) -> &adoption::EphemeralExpiry {

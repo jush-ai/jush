@@ -96,6 +96,7 @@ pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
     let mut plugins = jush_core::builtins::plugins(data_dir);
     plugins.push(Box::new(jush_plugin_instructions::Instructions::new()));
     plugins.push(Box::new(jush_plugin_pins::Pins::new()));
+    plugins.push(Box::new(jush_plugin_workflows::Workflows::new()));
     plugins.push(Box::new(jush_plugin_persistent_mode::PersistentMode::new()));
     plugins.push(Box::new(jush_plugin_credentials::Credentials::new()));
     plugins.push(Box::new(jush_plugin_schedules::Schedules::new()));

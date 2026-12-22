@@ -19,6 +19,8 @@ import {
   type PageState,
   type ReadState,
 } from '@jush-agent/protocol'
+import { PLUGIN as SCHEDULES } from '@jush-agent/plugin-schedules'
+import { PLUGIN as WORKFLOWS } from '@jush-agent/plugin-workflows'
 import { reportError } from '@jush-agent/web-ui/infra/errors'
 import { keepSame } from '@jush-agent/web-ui/infra/keep-same'
 import { pageLog } from '@jush-agent/web-ui/infra/log'
@@ -117,10 +119,19 @@ const database = new IndexedDatabase('jush-offline', 3, (request) => {
  * known without them.
  */
 const COPIED_GROUPS = {
-  conversations: ['user', 'conversations', 'workspaces', 'projects', 'startingChoices', 'devices', 'plugins', 'preferences', 'publicUrl'],
+  /** Of the plugins' states, those of `COPIED_PLUGINS`. */
+  conversations: ['user', 'conversations', 'workspaces', 'projects', 'startingChoices', 'devices', 'plugins', 'pluginStates', 'preferences', 'publicUrl'],
   /** The providers, their models' catalog, and the subagent profiles, which name models. */
   models: ['providers', 'models', 'subagents'],
 } as const satisfies Record<string, readonly (keyof ReadState)[]>
+
+/**
+ * The plugins whose user state the copy keeps: what the sidebar's rows mark
+ * and a new conversation starts with. Each one's reader takes a state of
+ * another release's shape as none. Another plugin's view loads until the
+ * state is read: a notification the user dismissed elsewhere must not show.
+ */
+const COPIED_PLUGINS = [SCHEDULES, WORKFLOWS]
 
 type CopiedGroup = keyof typeof COPIED_GROUPS
 const GROUPS = Object.keys(COPIED_GROUPS) as CopiedGroup[]
@@ -128,7 +139,19 @@ const COPIED_PARTS = GROUPS.flatMap((group) => COPIED_GROUPS[group])
 
 /** What the account's record keeps of `state`. */
 function copiedParts(state: PageState): PageState {
-  return Object.fromEntries(COPIED_PARTS.flatMap((part) => (state[part] === undefined ? [] : [[part, state[part]]])))
+  const parts: PageState = Object.fromEntries(COPIED_PARTS.flatMap((part) => (state[part] === undefined ? [] : [[part, state[part]]])))
+  const states = parts.pluginStates
+  if (states) {
+    parts.pluginStates = Object.fromEntries(COPIED_PLUGINS.flatMap((plugin) => (states[plugin] === undefined ? [] : [[plugin, states[plugin]]])))
+  }
+  return parts
+}
+
+/** Whether `part`, one of a copy's other than the conversations, is the same in both. */
+function samePart(part: (typeof COPIED_PARTS)[number], last: PageState, next: PageState): boolean {
+  return part === 'pluginStates'
+    ? COPIED_PLUGINS.every((plugin) => last.pluginStates?.[plugin] === next.pluginStates?.[plugin])
+    : last[part] === next[part]
 }
 
 /** A value the account's record keeps, with the format it was written in, read before the value. */
@@ -926,7 +949,7 @@ function needsAcknowledgement(entry: ConversationSummary): boolean {
  * copy and version, independent of the sidebar's unread mark.
  */
 function advancedOutput(last: PageState, next: PageState): ConversationSummary[] | null {
-  if (COPIED_PARTS.some((part) => part !== 'conversations' && last[part] !== next[part])) {
+  if (COPIED_PARTS.some((part) => part !== 'conversations' && !samePart(part, last, next))) {
     return null
   }
   const before = last.conversations

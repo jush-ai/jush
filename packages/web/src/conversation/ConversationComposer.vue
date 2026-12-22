@@ -183,21 +183,9 @@ const cost = keptComputed(() => store.costShown(props.conversation))
 
 const execution = keptComputed(() => executionFor(props.conversation))
 
-/**
- * The Workflow menu's choice, as the metadata shows it with the changes on
- * their way, and the project's workflows; none before the first send makes
- * the record.
- */
-const record = computed(() => props.conversation.metadata.shown.value)
-const workflowList = useConversationWorkflows(() => props.conversation)
-/**
- * The record's choice, with the changes on their way; a new conversation's
- * own until its record is made, whatever the channel already brought of it.
- */
-const workflow = keptComputed(() => ({
-  choice: props.conversation.persistence === 'synced' && record.value ? record.value.workflow : props.conversation.workflow,
-  list: workflowList.value,
-}))
+const workflows = useConversationWorkflows(() => props.conversation)
+/** The Workflow menu's choice and the workflows it lists. */
+const workflow = keptComputed(() => workflows.value)
 /** The profiles the Workflow menu's choice offers now, whose subagents the cost's Profiles part shows. */
 const costProfiles = keptComputed(() => workflowProfiles(
   workflow.value.choice,
@@ -325,7 +313,7 @@ function attachRemote(file: { deviceId: string; device: string; path: string }) 
       @move-device="emit('moveDevice', $event)"
       :draft-shown="conversation.draftShown"
       :saved="savedRows"
-      :workflow="may('chooseWorkflow') ? workflow : null"
+      :workflow="programPage() ? null : workflow"
       v-model:saved-open="savedOpen"
       @save-for-later="store.saveForLater(conversation)"
       @edit-saved="store.editSaved(conversation, $event)"

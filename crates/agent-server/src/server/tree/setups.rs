@@ -12,17 +12,16 @@
 //! - when the user creates, saves, deletes or renames one of their profiles:
 //!   each live child of every open tree;
 //! - when the conversation's model changes: each child of the root;
-//! - when a message reaches it (`jush agent send`, a grant's notice); a
-//!   workflow's profile lives in its file on a device, which is read then,
-//!   not watched;
+//! - when a message reaches it (`jush agent send`, a grant's notice); what a
+//!   plugin gives is asked then, not followed;
 //! - when a send reopens it, and when its tree restores it;
 //! - and whenever its parent's setup changed by any of these, so an
 //!   inheriting child follows its parent.
 //!
-//! A profile's name means what the conversation's Workflow menu means by it
-//! now, as `jush agent send --profile` reads it: a child of a workflow's
-//! profile whose conversation chose another workflow follows that one's
-//! profile of the name, or the user's, and keeps its setup when none has it.
+//! A profile's name means what the conversation's spawns mean by it now, as
+//! `jush agent send --profile` reads it: a child of a profile whose
+//! conversation has other subagents now follows theirs of the name, or the
+//! user's, and keeps its setup when none has it.
 //!
 //! What it took lands as the conversation's model does: at its next request.
 //! The model's runtime is built first, so one that cannot be built leaves the

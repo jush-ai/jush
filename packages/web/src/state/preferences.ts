@@ -214,12 +214,12 @@ export const usePreferences = defineStore('preferences', () => {
       ...state,
       preferences: state.preferences && withPatch(state.preferences, patch),
     }))
-    const { lastModel, lastWorkflow } = patch
-    if (!lastModel && !lastWorkflow) {
+    const { lastModel } = patch
+    if (!lastModel) {
       return shown
     }
     return alongside(shown, product.change('starting_choices', (state) =>
-      withStartingChoice(state, null, { lastModel, lastWorkflow })))
+      withStartingChoice(state, null, { lastModel })))
   }
 
   const appearance = computed(() => ({

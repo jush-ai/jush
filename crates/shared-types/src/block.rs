@@ -676,8 +676,6 @@ impl ContextBlockKind {
     pub const NODE_CAPABILITIES: Self = Self { role: ContextRole::Developer, whole: true, place: ContextPlace::Agent };
     /// The blocks of [`EXECUTION_SOURCE`].
     pub const EXECUTION: Self = Self { role: ContextRole::Product, whole: false, place: ContextPlace::Shared };
-    /// The blocks of [`WORKFLOWS_SOURCE`].
-    pub const WORKFLOWS: Self = Self { role: ContextRole::User, whole: true, place: ContextPlace::Agent };
     /// The blocks of [`SIDE_QUESTIONS_SOURCE`].
     pub const SIDE_QUESTIONS: Self = Self { role: ContextRole::User, whole: false, place: ContextPlace::Agent };
     /// The blocks of [`USER_TIME_SOURCE`].
@@ -729,11 +727,6 @@ pub const CAPABILITIES_SOURCE: &str = "capabilities";
 /// rights keep their shared cache prefix aligned. No plugin may use this id
 /// (`_` is forbidden in plugin ids).
 pub const NODE_CAPABILITIES_SOURCE: &str = "node_capabilities";
-
-/// The context source of the instructions of the workflow a conversation
-/// chose (`crates/core/src/conversation/workflow_text.rs`). No plugin may use
-/// this id.
-pub const WORKFLOWS_SOURCE: &str = "workflows";
 
 /// The context source of what the user asked aside, in side questions.
 pub const SIDE_QUESTIONS_SOURCE: &str = "side_questions";

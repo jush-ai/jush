@@ -6,9 +6,7 @@
 //! - the place in the sidebar and the read revision;
 //! - the target and the execution-context revision;
 //! - the model selection, which is the conversation's model settings
-//!   (`crates/shared-types/src/catalog.rs`);
-//! - the Workflow menu choice
-//!   (`crates/core/src/conversation/workflows.rs`).
+//!   (`crates/shared-types/src/catalog.rs`).
 //!
 //! The agent tree itself is in the conversation's own database.
 //!
@@ -18,14 +16,14 @@
 
 use std::collections::BTreeMap;
 
-use jush_shared_types::{ModelSelection, Timestamp, WorkflowChoice};
+use jush_shared_types::{ModelSelection, Timestamp};
 use jush_web_api_protocol::conversations::{ConversationTarget, ModelChoice};
 use jush_web_api_protocol::ids::{BrowserProfileName, ConversationId, DeviceId, ProjectId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::StorageError;
-use super::columns::{decode, instant, json, to_json, workflow_choice, workflow_columns};
+use super::columns::{decode, instant, json, to_json};
 use super::store::CoreStore;
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
@@ -57,8 +55,6 @@ pub struct ConversationRecord {
     /// The conversation's model selection; none until its first model is
     /// chosen.
     pub model: Option<ModelSelection>,
-    /// Its Workflow menu choice (`crates/core/src/conversation/workflows.rs`).
-    pub workflow: WorkflowChoice,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     /// The revision of the conversation's draft, 0 before its first save.
@@ -216,8 +212,6 @@ pub enum RecordChange {
     Pinned(bool),
     /// The conversation's new model selection.
     Model(ModelSelection),
-    /// The conversation's new Workflow menu choice.
-    Workflow(WorkflowChoice),
     /// The browser profile it names now; none for a profile of its own.
     BrowserProfile(Option<BrowserProfileName>),
     /// The system prompt its agents read now; none for Jush's.
@@ -271,9 +265,6 @@ pub struct ConversationStart {
     pub pinned: bool,
     pub target: ConversationTarget,
     pub model: Option<ModelSelection>,
-    /// Its Workflow menu choice, which a new conversation is given before
-    /// its first message.
-    pub workflow: WorkflowChoice,
     pub browser_profile: Option<BrowserProfileName>,
     pub system_prompt: Option<String>,
     pub commands: Option<Vec<String>>,
@@ -291,7 +282,6 @@ impl ConversationStart {
             pinned: false,
             target: ConversationTarget::Cloud { path: None },
             model: None,
-            workflow: WorkflowChoice::Default,
             browser_profile: None,
             system_prompt: None,
             commands: None,
@@ -322,8 +312,8 @@ const CONVERSATION_ORDER: &str = "archived_at DESC, pinned DESC, sort_order, id"
 
 const CONVERSATION_COLUMNS: &str = "id, workspace_id, title, title_origin, archived_at, pinned, read_revision,
      asked_end_revision, asked_end_failed, target_kind, target_device_id,
-     target_path, target_project_id, target_worktree_name, target_worktree_path, context_version, model, workflow_kind,
-     workflow_id, workflow_worktree, created_at, updated_at, devices_revision, browser_profile, browser_profile_revision,
+     target_path, target_project_id, target_worktree_name, target_worktree_path, context_version, model,
+     created_at, updated_at, devices_revision, browser_profile, browser_profile_revision,
      system_prompt, commands, plugin_versions, context_limit,
      COALESCE((SELECT revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS draft_revision,
      COALESCE((SELECT saved_revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS saved_revision,
@@ -708,13 +698,6 @@ impl CoreStore {
                     "UPDATE conversations SET model = ?2 WHERE id = ?1",
                     params![id.as_str(), to_json(model)],
                 )?,
-                RecordChange::Workflow(choice) => {
-                    let (kind, workflow, worktree) = workflow_columns(choice);
-                    transaction.execute(
-                        "UPDATE conversations SET workflow_kind = ?2, workflow_id = ?3, workflow_worktree = ?4 WHERE id = ?1",
-                        params![id.as_str(), kind, workflow, worktree],
-                    )?
-                }
                 RecordChange::BrowserProfile(profile) => transaction.execute(
                     "UPDATE conversations SET browser_profile = ?2, browser_profile_revision = browser_profile_revision + 1
                      WHERE id = ?1 AND browser_profile IS NOT ?2",
@@ -866,15 +849,6 @@ pub(crate) fn create_in(
         Ok(selected) => selected,
         Err(reason) => return Ok((Creation::Unselectable(reason), None)),
     };
-    // Before it exists, a conversation's Workflow menu lists its
-    // directory's workflows, so in a linked worktree its choice is
-    // the worktree's file.
-    let workflow = match (&selection, &start.workflow) {
-        (Selection::Project { worktree: Some(_), .. }, WorkflowChoice::Workflow { id, worktree: false }) => {
-            WorkflowChoice::Workflow { id: id.clone(), worktree: true }
-        }
-        (_, workflow) => workflow.clone(),
-    };
     let inserted = insert_conversation(
         transaction,
         &NewConversation {
@@ -884,7 +858,6 @@ pub(crate) fn create_in(
             pinned: start.pinned,
             target: &selection,
             model: start.model.as_ref(),
-            workflow: &workflow,
             browser_profile: start.browser_profile.as_ref(),
             system_prompt: start.system_prompt.as_deref(),
             commands: start.commands.as_deref(),
@@ -939,7 +912,6 @@ pub struct NewConversation<'a> {
     pub pinned: bool,
     pub target: &'a Selection,
     pub model: Option<&'a ModelSelection>,
-    pub workflow: &'a WorkflowChoice,
     pub browser_profile: Option<&'a BrowserProfileName>,
     pub system_prompt: Option<&'a str>,
     pub commands: Option<&'a [String]>,
@@ -959,20 +931,17 @@ pub fn insert_conversation(
     new: &NewConversation<'_>,
 ) -> Result<usize, StorageError> {
     let target = TargetColumns::of(new.target);
-    let (workflow_kind, workflow_id, workflow_worktree) = workflow_columns(new.workflow);
     let inserted = connection.execute(
         "INSERT INTO conversations (id, title, title_origin, pinned, sort_order,
            read_revision, target_kind, target_device_id, target_path, target_project_id, context_version,
-           model, created_at, updated_at, workflow_kind, workflow_id, target_worktree_name, target_worktree_path,
-           workflow_worktree, workspace_id, browser_profile, system_prompt, commands, plugin_versions,
-           context_limit)
+           model, created_at, updated_at, target_worktree_name, target_worktree_path, workspace_id,
+           browser_profile, system_prompt, commands, plugin_versions, context_limit)
          VALUES (?1, ?2, ?3, ?10,
            (SELECT COALESCE(MIN(sort_order), 0) - 1 FROM conversations),
-           0, ?4, ?5, ?6, ?7, ?13, ?8, ?9, ?9, ?11, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+           0, ?4, ?5, ?6, ?7, ?11, ?8, ?9, ?9, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT (id) DO NOTHING",
         params![
             new.id.as_str(),
-            
             new.title.unwrap_or_default(),
             if new.title.is_some() { "user" } else { "placeholder" },
             target.kind,
@@ -982,12 +951,9 @@ pub fn insert_conversation(
             new.model.map(to_json),
             new.at.as_millisecond(),
             new.pinned,
-            workflow_kind,
-            workflow_id,
             revision_column(new.context_version),
             target.worktree_name,
             target.worktree_path,
-            workflow_worktree,
             new.workspace.as_str(),
             new.browser_profile.map(BrowserProfileName::as_str),
             new.system_prompt,
@@ -1021,12 +987,6 @@ pub fn conversation_by_id(
     ))?;
     let mut rows = statement.query([id.as_str()])?;
     rows.next()?.map(conversation_row).transpose()
-}
-
-/// The choice a `conversations` row's workflow columns hold.
-fn workflow_row(row: &Row<'_>) -> Result<WorkflowChoice, StorageError> {
-    let kind: String = row.get("workflow_kind")?;
-    workflow_choice("conversations", "workflow_kind", &kind, row.get("workflow_id")?, row.get("workflow_worktree")?)
 }
 
 /// A `conversations` row, read from its columns in `CONVERSATION_COLUMNS`.
@@ -1095,7 +1055,6 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             u64::try_from(row.get::<_, i64>("context_version")?),
         )?,
         model,
-        workflow: workflow_row(row)?,
         created_at: instant(row, TABLE, "created_at")?,
         updated_at: instant(row, TABLE, "updated_at")?,
         draft_revision: decode(

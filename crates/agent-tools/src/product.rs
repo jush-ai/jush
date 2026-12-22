@@ -15,12 +15,9 @@ use jush_conversation_lane_protocol::JobModel;
 use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
-    BoardSchema, CapabilityRecord, ContextBlockKind, ContextChoice, ModelSelection, NodeId,
-    ProviderModel, THINKING_OFF, TurnId, WorkflowChoice,
+    CapabilityRecord, ContextBlockKind, ContextChoice, ModelSelection, NodeId, ProviderModel, THINKING_OFF, TurnId,
 };
 use futures_util::future::LocalBoxFuture;
-use schemars::JsonSchema;
-use serde::Serialize;
 
 /// The commands every node of a tree starts from, which live trees refresh in
 /// place when plugins or features change; `revision` tells two toolsets with
@@ -146,73 +143,60 @@ pub enum Unavailable {
     Failed(String),
 }
 
-/// The profiles a conversation's spawns use now
-/// (`crates/core/src/conversation/workflows.rs`): its Workflow
-/// menu choice, with the chosen workflow as its file reads at this moment.
+/// The profiles a conversation's spawns use now: the user's, or those a
+/// plugin gives it (`crates/plugin-interface/src/subagents.rs`), as they are
+/// at this moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationProfiles {
-    /// Global Workflow: the user's Subagents settings.
+    /// The user's Subagents settings, as no plugin gives it any.
     Settings,
-    /// No Subagents: subagents are off for this conversation.
+    /// Subagents are off for this conversation.
     Off,
-    /// The chosen workflow's profiles, with the user's beside them where it
-    /// offers them.
-    Workflow(ChosenWorkflow),
-    /// The chosen workflow cannot be used now: its file is gone or does not
-    /// read, as `reason` says.
-    Unavailable { id: String, worktree: bool, reason: String },
+    /// A plugin's, with the user's beside them where it offers them.
+    Offered(OfferedSubagents),
+    /// A plugin's, called `name`, which cannot be used now, as `reason` says.
+    Unavailable { name: String, reason: String },
 }
 
-/// A workflow a conversation chose, as its file reads now.
+/// The subagents a plugin gives a conversation, as it answers now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChosenWorkflow {
-    pub id: String,
-    /// Whether it is the file of the worktree the conversation works in.
-    pub worktree: bool,
-    /// What the menu shows.
+pub struct OfferedSubagents {
+    /// What the lists and the errors call them.
     pub name: String,
-    /// Its profiles, in the file's order.
-    pub profiles: Vec<WorkflowChild>,
-    /// Whether the user's enabled profiles are offered too, after its own,
-    /// each name its own profiles have being theirs.
-    pub user_profiles: bool,
-    /// What every child of the conversation is told before its profile's
-    /// own instructions; none when the file says nothing.
-    pub subagent_instructions: Option<String>,
-    /// The task board schema enabled by this workflow, if any.
-    pub board: Option<BoardSchema>,
+    /// In the plugin's order.
+    pub profiles: Vec<OfferedChild>,
+    /// Whether the user's enabled profiles are offered too, after these, each
+    /// name these have being theirs.
+    pub with_settings: bool,
+    /// What every child of the conversation is told before its profile's own
+    /// instructions; none for nothing.
+    pub instructions: Option<String>,
 }
 
-impl ChosenWorkflow {
+impl OfferedSubagents {
     /// The instructions a child of a profile whose own are `own` hears, the
-    /// workflow's or the user's: the workflow's shared ones, the enabled task
-    /// board's column schema, then its profile's, blank lines between; none
-    /// when none say anything.
+    /// plugin's or the user's: the shared ones, then its profile's, a blank
+    /// line between; none when neither says anything.
     pub fn child_instructions(&self, own: Option<&str>) -> Option<String> {
-        let board = self.board.as_ref().map(BoardSchema::instructions_text);
-        let parts: Vec<&str> = [
-            self.subagent_instructions.as_deref(),
-            board.as_deref(),
-            own,
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim_end)
-        .filter(|text| !text.is_empty())
-        .collect();
+        let parts: Vec<&str> = [self.instructions.as_deref(), own]
+            .into_iter()
+            .flatten()
+            .map(str::trim_end)
+            .filter(|text| !text.is_empty())
+            .collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 }
 
-/// One profile of a chosen workflow, its model resolved against the user's
+/// One profile a plugin gives, its model resolved against the user's
 /// provider entries now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowChild {
+pub struct OfferedChild {
     /// The `--profile` value.
     pub name: String,
     pub description: String,
-    /// Its own instructions, which a child hears after the workflow's
-    /// shared ones (`ChosenWorkflow::child_instructions`).
+    /// Its own instructions, which a child hears after the shared ones
+    /// (`OfferedSubagents::child_instructions`).
     pub instructions: Option<String>,
     pub can_spawn: bool,
     pub web_search: bool,
@@ -226,37 +210,6 @@ pub struct WorkflowChild {
     /// The tokens of its own Context, which the model offers; none for the
     /// user's limit.
     pub context_limit: Option<u32>,
-}
-
-/// `jush agent workflows list`: the conversation's choice, and the
-/// workflows of its working directory as the menu lists them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct WorkflowListing {
-    pub chosen: WorkflowChoice,
-    /// The directory that holds them, `.jush/workflows` of the nearest
-    /// directory that has one; null when none has.
-    pub directory: Option<String>,
-    /// Why that directory cannot be used, as the device could not read it; null
-    /// while it can.
-    pub unavailable: Option<String>,
-    /// By id.
-    pub workflows: Vec<ListedWorkflow>,
-}
-
-/// A workflow file of the project, or of the worktree the conversation
-/// works in while the worktree's differ from the project's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct ListedWorkflow {
-    pub id: String,
-    /// Whether it is the worktree's file.
-    pub worktree: bool,
-    /// What the menu shows; null for a file that cannot be used.
-    pub name: Option<String>,
-    /// The file on the device.
-    pub path: String,
-    /// Why it cannot be used: the parser's whole error, or why the device could
-    /// not read it; null while it can.
-    pub unavailable: Option<String>,
 }
 
 /// The model options of a profile change: `--model`, `--provider`,
@@ -393,49 +346,14 @@ pub trait SubagentSource {
         Box::pin(async { Err(FIXED.to_owned()) })
     }
 
-    /// The profiles the spawns of the conversation `root` use now, from its
-    /// Workflow menu choice, the chosen workflow's file read as it is.
+    /// The profiles the spawns of the conversation `root` use now.
     fn conversation_profiles<'a>(
         &'a self,
         _root: &'a NodeId,
     ) -> LocalBoxFuture<'a, Result<ConversationProfiles, String>> {
         Box::pin(async { Ok(ConversationProfiles::Settings) })
     }
-
-    /// The workflows of the conversation `root`'s working directory, as the
-    /// product holds them, and its choice.
-    fn workflows<'a>(&'a self, _root: &'a NodeId) -> LocalBoxFuture<'a, Result<WorkflowListing, String>> {
-        Box::pin(async { Err(NO_WORKFLOWS.to_owned()) })
-    }
-
-    /// Makes `choice` the conversation `root`'s Workflow menu choice through
-    /// the menu's own change, so the menu shows it at once; answers the
-    /// choice made, the worktree's workflow when only the worktree has the
-    /// id, and the chosen workflow's name, none for Global Workflow and No
-    /// Subagents. A workflow the project does not have, or that cannot be
-    /// used, is refused with why, and the choice stays.
-    fn choose_workflow<'a>(
-        &'a self,
-        _root: &'a NodeId,
-        _choice: WorkflowChoice,
-    ) -> LocalBoxFuture<'a, Result<(WorkflowChoice, Option<String>), String>> {
-        Box::pin(async { Err(NO_WORKFLOWS.to_owned()) })
-    }
-
-    /// The text of the file `path`, read against `directory`, on the
-    /// conversation `root`'s device, which `jush agent workflows check` parses.
-    fn read_workflow_file<'a>(
-        &'a self,
-        _root: &'a NodeId,
-        _directory: &'a str,
-        _path: &'a str,
-    ) -> LocalBoxFuture<'a, Result<String, String>> {
-        Box::pin(async { Err(NO_WORKFLOWS.to_owned()) })
-    }
 }
-
-/// Why a product without a device to read workflows from lists none.
-const NO_WORKFLOWS: &str = "this product reads no workflows";
 
 /// Why a source whose settings never change refuses a change.
 const FIXED: &str = "the subagent settings of this product cannot be changed";

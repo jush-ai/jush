@@ -35,8 +35,6 @@ use jush_web_api_protocol::files::{
     CreateDeviceDirectory, CreatedDirectory, DeviceDirectoryQuery, DeviceDrives, Directory,
 };
 use jush_web_api_protocol::ids::DeviceId;
-use jush_web_api_protocol::workflows::{NewConversationWorkflows, WorkflowsQuery};
-use jush_core::conversation::workflows::DeviceWorkflowsRefusal;
 
 use crate::api::Api;
 use crate::body::JsonBody;
@@ -344,45 +342,6 @@ pub(crate) async fn drives(
         })
         .await??;
     Ok(crate::files::read_answer(&read_at, Json(DeviceDrives { drives })))
-}
-
-/// `GET /devices/:id/workflows?directory=&chosen=`: the Workflow menu's list
-/// for a new conversation that works in `directory` of a paired device, before
-/// its first message gives it a record, and what one that chose `chosen`
-/// starts with there
-/// (`crates/core/src/conversation/workflows.rs`).
-pub(crate) async fn workflows(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    Path(id): Path<String>,
-    query: Result<QueryParams<WorkflowsQuery>, ApiError>,
-) -> Result<Json<NewConversationWorkflows>, ApiError> {
-    // A Cloud project's are read as a paired device's, through device
-    // access, which wakes no stopped Cloud.
-    let device = owned_device(&state, &user, &id, None).await?;
-    // A directory that is not an absolute path is the request's fault, as a
-    // body's would be.
-    let QueryParams(query) = query.map_err(|error| ApiError::invalid_body(error.message().to_owned()))?;
-    let workflows = state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move {
-            core
-                .new_conversation_workflows(&device.id, query.directory.as_str(), query.chosen)
-                .await
-                .map_err(|refusal| match refusal {
-                    DeviceWorkflowsRefusal::Offline => ApiError::device_offline(),
-                    DeviceWorkflowsRefusal::NoDirectory => ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        ErrorCode::FsNotFound,
-                        "No such directory on the device",
-                    ),
-                    DeviceWorkflowsRefusal::Device(error) => device_fs_error(error),
-                    DeviceWorkflowsRefusal::Storage(error) => ApiError::from(error),
-                })
-        })
-        .await??;
-    Ok(Json(workflows))
 }
 
 /// Makes a directory, with its parents, on a paired device.

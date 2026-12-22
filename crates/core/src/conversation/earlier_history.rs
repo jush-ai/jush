@@ -5,7 +5,7 @@
 //! # Steps
 //!
 //! 1. One creation at a time per id in the process, a Fork's included
-//!    ([`Core::seeded_creations`]). An id with a record answers as it is,
+//!    ([`Core::creations`]). An id with a record answers as it is,
 //!    its history untouched.
 //! 2. The request is checked as a creation checks it, and its target is
 //!    resolved.
@@ -60,6 +60,7 @@ use jush_shared_types::{
 use jush_web_api_protocol::conversations::CreateConversation;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 
+use super::creation::ToldPlugins;
 use crate::Core;
 
 /// The blocks of a history as they arrive, oldest first, in batches, then
@@ -87,14 +88,14 @@ impl Core {
     ) -> Result<Creation, ChangeRefusal> {
         let id = request.id.clone();
         let _turn = self
-            .seeded_creations()
+            .creations()
             .acquire(id.as_str().to_ascii_lowercase())
             .await;
         let store = self.store();
         if let Some(record) = store.conversation(id.clone()).await? {
             return Ok(Creation::Existing(record));
         }
-        let start = self.resolved_start(request).await?;
+        let (start, told) = self.resolved_start(request).await?;
         match store.reserve_history_creation(id.clone(), start.workspace.clone()).await? {
             Reservation::Reserved => {}
             Reservation::Existing(record) => return Ok(Creation::Existing(record)),
@@ -103,7 +104,7 @@ impl Core {
         }
         let created = match store.databases().remove(&id).await {
             Ok(()) => match self.write_history(&id, start.model.clone(), &mut batches).await {
-                Ok(()) => self.publish_history(id.clone(), start).await,
+                Ok(()) => self.publish_history(id.clone(), start, told).await,
                 Err(refusal) => Err(refusal),
             },
             Err(error) => Err(error.into()),
@@ -119,9 +120,10 @@ impl Core {
         &self,
         id: ConversationId,
         start: ConversationStart,
+        told: ToldPlugins,
     ) -> Result<Creation, ChangeRefusal> {
         let published = self.store().publish_history_creation(id, start).await?;
-        self.announce_creation(published)
+        self.announce_creation(published, told).await
     }
 
     /// Removes what the creation of `id` with a history stored, its database

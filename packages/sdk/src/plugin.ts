@@ -28,6 +28,7 @@ import {
   type Placement,
   type PluginError,
   type PluginMessage,
+  type SubagentOffer,
   type PortAnswer,
   type PortMessage,
   type PortRequest,
@@ -118,12 +119,32 @@ export interface PluginDefinition {
   /**
    * Searches the directory an agent works in, on the device it works on, as
    * `projectSearch` does a project's; the agent's `context` requests carry
-   * what it found as `workingDirectory`.
+   * what it found as `workingDirectory`. `projectDirectory` is the project's
+   * own directory while `directory` is a linked worktree of its repository.
    */
   workingDirectorySearch?(
     request: Extract<PluginRequest, { type: 'working_directory_search' }>,
     port: PluginPort,
   ): Promise<SearchReply>
+  /**
+   * The subagents the agents of a conversation can start, whatever commands
+   * its `commands` names; nothing to leave them to the next plugin that has
+   * `subagents`, and to `core.subagents` after the last. It is called when an
+   * agent starts a subagent or lists its profiles, and before each request,
+   * which tells the agent whether it can start any. An error it throws fails
+   * the start, and so do plugins that take longer than 10 seconds together.
+   */
+  subagents?(
+    request: Extract<PluginRequest, { type: 'subagents' }>,
+    port: PluginPort,
+  ): Promise<SubagentOffer | void> | SubagentOffer | void
+  /**
+   * A conversation was created, before it takes its first message: `options`
+   * is what `pluginOptions` of the creation says to this plugin, and
+   * `startedBy` the conversation whose agent created it. An error it throws
+   * fails the creation, which leaves no conversation.
+   */
+  onConversationCreated?(request: Extract<PluginRequest, { type: 'conversation_created' }>, port: PluginPort): Promise<void>
   onConversationDeleted?(request: Extract<PluginRequest, { type: 'conversation_deleted' }>, port: PluginPort): Promise<void>
   onConversationForked?(request: Extract<PluginRequest, { type: 'conversation_forked' }>, port: PluginPort): Promise<void>
   /** The user archived or restored a conversation. */
@@ -192,7 +213,8 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     ...(definition.context === undefined ? {} : { context: definition.contextBlock ?? {} }),
     projectSearch: definition.projectSearch !== undefined,
     ...(definition.workingDirectorySearch === undefined ? {} : { workingDirectorySearch: true }),
-    conversations: definition.onConversationDeleted !== undefined
+    conversations: definition.onConversationCreated !== undefined
+      || definition.onConversationDeleted !== undefined
       || definition.onConversationForked !== undefined
       || definition.onConversationArchived !== undefined,
     running: definition.onConversationRunning !== undefined,
@@ -202,6 +224,7 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     // Only when it is defined: a process of a release before it refuses a
     // plugin that asks for it, and serves the others.
     ...(definition.beforeCommand === undefined ? {} : { beforeCommand: true }),
+    ...(definition.subagents === undefined ? {} : { subagents: true }),
   }
   return { manifest, definition }
 }
@@ -487,6 +510,16 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
         throw undeclared('a working directory search')
       }
       return await definition.workingDirectorySearch(call, port)
+    case 'subagents': {
+      if (definition.subagents === undefined) {
+        throw undeclared('subagents')
+      }
+      const offer = await definition.subagents(call, port)
+      return { type: 'subagents', ...(offer ? { offer } : {}) }
+    }
+    case 'conversation_created':
+      await definition.onConversationCreated?.(call, port)
+      return { type: 'done' }
     case 'conversation_deleted':
       await definition.onConversationDeleted?.(call, port)
       return { type: 'done' }

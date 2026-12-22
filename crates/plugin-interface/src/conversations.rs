@@ -200,6 +200,15 @@ pub struct ConversationFacts {
     /// Its title; none before it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The id of the project it is in; none outside a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The directory it works in on its primary device.
+    pub directory: String,
+    /// The project's own directory, while the conversation works in a linked
+    /// worktree of the project's repository in place of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_directory: Option<String>,
     pub archived: bool,
 }
 
