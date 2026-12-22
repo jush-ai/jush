@@ -481,6 +481,7 @@ async fn new(core: Rc<Core>, call: Call<NewArgs>, port: RpcPort) -> Result<u8, R
         commands: starting.commands.clone(),
         plugin_versions: starting.plugin_versions.clone(),
         project_instructions: starting.project_instructions,
+        context_limit: starting.context_limit,
     };
     let id = ConversationId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is a conversation's id");
     let record = match core.create_started(id.clone(), start).await.map_err(failed)? {

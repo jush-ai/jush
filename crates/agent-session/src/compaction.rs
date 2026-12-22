@@ -118,7 +118,7 @@ const KEPT_WORK: u64 = 10_000;
 const KEPT_WORK_PERCENT: u8 = 15;
 
 /// The window in use for `model`, in tokens: the model's context window, or the
-/// limit the user set on it, as the node answers it
+/// limit that applies to it here, as the node answers it
 /// (`crates/shared-types/src/context_limit.rs`).
 ///
 /// None for a model that reports no window. Every token threshold, the share

@@ -63,8 +63,9 @@ pub struct SubagentProfile {
     #[schemars(with = "Nullable<ModelSettings>")]
     pub model: Option<ModelSettings>,
     /// The tokens of the profile's own Context, a size up to its model's
-    /// window, the window itself being the full window, which its children use in place of the
-    /// user's limit (`crates/agent-server/src/server/tree/profiles.rs`); null for the user's limit,
+    /// window, the window itself being the full window, which its children
+    /// use in place of the conversation's limit and the user's on the model
+    /// (`crates/agent-server/src/server/tree/profiles.rs`); null for those,
     /// and always null without a model of its own.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<u32>")]
@@ -128,9 +129,9 @@ pub struct NewProfile {
     #[schemars(with = "Nullable<ModelSettings>")]
     #[garde(dive)]
     pub model: Option<ModelSettings>,
-    /// Null for the user's limit; otherwise a size up to the model's window,
-    /// the window itself being the full window, in tokens, which needs a
-    /// model of the profile's own.
+    /// Null for the conversation's limit, or else the user's on the model;
+    /// otherwise a size up to the model's window, the window itself being
+    /// the full window, in tokens, which needs a model of the profile's own.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<u32>", range(min = 1))]
     #[garde(inner(range(min = 1)))]
@@ -154,8 +155,9 @@ fn default_true() -> bool {
 /// `PATCH /subagents/profiles/:id`: the fields it names change, and the
 /// others stay. `model` and `instructions` are whole values: a null model
 /// is the parent's, and null instructions add none. A null `contextLimit`
-/// is the user's limit; a model changed without one keeps the profile's
-/// while the new model offers it, and the parent's model takes none.
+/// is the conversation's limit, or else the user's; a model changed without
+/// one keeps the profile's while the new model offers it, and the parent's
+/// model takes none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProfilePatch {

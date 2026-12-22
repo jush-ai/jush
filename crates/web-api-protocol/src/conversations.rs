@@ -183,6 +183,18 @@ pub struct CreateConversation {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub project_instructions: Option<bool>,
+    /// The tokens of the context window its agents use on any model, while
+    /// the model's window is larger, in place of the limit set on the model;
+    /// a subagent whose profile has a Context keeps that. The model's limit
+    /// holds when absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "u32", range(min = 1))]
+    #[garde(inner(range(min = 1)))]
+    pub context_limit: Option<u32>,
     /// The message the conversation starts with, as the socket's `send`
     /// frame carries it.
     #[serde(
@@ -325,6 +337,11 @@ pub struct ConversationMetadata {
     /// Whether its agents read the instruction files of their working
     /// directories, such as `AGENTS.md`.
     pub project_instructions: bool,
+    /// The tokens of the context window its agents use on any model, while
+    /// the model's window is larger; null for the limit set on the model.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<u32>")]
+    pub context_limit: Option<u32>,
     /// The directory the conversation's work runs in, resolved by the backend
     /// for every kind of target, so the web app never derives it.
     pub cwd: String,
@@ -973,6 +990,17 @@ pub struct ConversationPatch {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub project_instructions: Option<bool>,
+    /// The tokens of the context window its agents use on any model, while
+    /// the model's window is larger, from each agent's next request; null
+    /// for the limit set on the model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    #[schemars(with = "Option<u32>", range(min = 1))]
+    #[garde(inner(inner(range(min = 1))))]
+    pub context_limit: Option<Option<u32>>,
     /// A switch of the conversation's execution target.
     #[serde(
         default,
@@ -1010,6 +1038,7 @@ pub enum PatchField {
     Commands,
     PluginVersions,
     ProjectInstructions,
+    ContextLimit,
     Target,
 }
 

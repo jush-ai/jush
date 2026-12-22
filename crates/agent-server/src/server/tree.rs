@@ -728,7 +728,8 @@ impl<H: DeviceResolver> Tree<H> {
     }
 
     /// Takes each live node's context usage into its entry, as its session
-    /// estimates it now: an open asks for the window in use.
+    /// estimates it now: an open, and a change of the conversation's context
+    /// limit, ask for the window in use.
     ///
     /// None for a node whose session cannot tell it without reading a blob, so
     /// the page shows no figure from before.

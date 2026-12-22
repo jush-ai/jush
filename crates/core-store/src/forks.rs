@@ -93,6 +93,11 @@ pub struct ForkMetadata {
     #[serde(default = "reads", skip_serializing_if = "is_read")]
     #[garde(skip)]
     pub project_instructions: bool,
+    /// The source's context limit, which the destination keeps as it keeps
+    /// the model; absent for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub context_limit: Option<u32>,
     #[garde(skip)]
     pub created_at: Timestamp,
     #[garde(dive)]
@@ -261,6 +266,7 @@ impl CoreStore {
                     commands: metadata.commands.as_deref(),
                     plugin_versions: &metadata.plugin_versions,
                     project_instructions: metadata.project_instructions,
+                    context_limit: metadata.context_limit,
                     context_version: metadata.context_version,
                     at: metadata.created_at,
                 },

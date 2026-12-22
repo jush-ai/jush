@@ -890,10 +890,10 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     }
 
     /// The window the product gives `model`, with the Context the node's
-    /// profile chose in place of the user's limit.
+    /// profile chose in place of the conversation's and the model's limits.
     fn context_window<'a>(&'a self, model: &'a ModelSelection) -> LocalBoxFuture<'a, u32> {
         let own = self.record.borrow().context_limit;
-        self.providers.context_window(model, own)
+        self.providers.context_window(&self.root, model, own)
     }
 
     fn preamble(&self) -> LocalBoxFuture<'_, Option<String>> {

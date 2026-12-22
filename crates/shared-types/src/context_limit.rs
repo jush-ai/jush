@@ -1,6 +1,8 @@
-//! The limits a user may set on the context window Jush uses for a model:
-//! any size below the model's window, of which the model menu offers a few
-//! steps to pick.
+//! The limits on the context window Jush uses for a model: any size below
+//! the model's window. A user sets one on a model, of which the model menu
+//! offers a few steps to pick; a subagent's profile has one of its own, and
+//! so does a conversation whose program set one. [`session_context_window`]
+//! says which applies.
 //!
 //! The steps and their lookups are generated into `@jush-agent/protocol`, so the
 //! model menu shows what a session applies.
@@ -75,13 +77,13 @@ pub fn offers_context(window: u32, tokens: u32) -> bool {
 
 /// The window Jush uses for a session on a model whose context window is
 /// `window`: the profile's own Context `own` when its subagent's profile set
-/// one, else the user's `limit`. Either holds while the window offers it, else
-/// the full window.
+/// one, else the limit of its `conversation`, else the user's `limit` on the
+/// model. Each holds while the window offers it, else the full window.
 ///
 /// A profile's choice of the full window is the window's own size, which no
-/// limit equals, so it gives the full window whatever the user's limit is.
-pub fn session_context_window(window: u32, own: Option<u32>, limit: Option<u32>) -> u32 {
-    effective_context_window(window, own.or(limit))
+/// limit equals, so it gives the full window whatever the other limits are.
+pub fn session_context_window(window: u32, own: Option<u32>, conversation: Option<u32>, limit: Option<u32>) -> u32 {
+    effective_context_window(window, own.or(conversation).or(limit))
 }
 
 /// A subagent profile's Context as `jush agent profiles --context` and a

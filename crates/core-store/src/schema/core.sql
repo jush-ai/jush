@@ -329,6 +329,9 @@ CREATE TABLE conversations (
   -- Whether its agents read the instruction files of their working
   -- directories.
   project_instructions INTEGER NOT NULL DEFAULT 1 CHECK (project_instructions IN (0, 1)),
+  -- The tokens of the context window its agents use; null for the limit the
+  -- user set on their model.
+  context_limit INTEGER CHECK (context_limit >= 1),
   CHECK (
     (target_kind = 'cloud'
       AND target_device_id IS NULL AND target_project_id IS NULL)

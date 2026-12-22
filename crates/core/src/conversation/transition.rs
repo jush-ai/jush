@@ -161,6 +161,7 @@ impl Core {
                 // come from.
                 let renews_commands = matches!(change, RecordChange::Commands(_) | RecordChange::PluginVersions(_));
                 let stops_instruction_files = matches!(change, RecordChange::ProjectInstructions(false));
+                let limits_context = matches!(change, RecordChange::ContextLimit(_));
                 if let RecordChange::PluginVersions(versions) = &change {
                     self.plugins()
                         .check_versions(versions)
@@ -189,6 +190,9 @@ impl Core {
                 // The record holds the change, which a tree that opens later
                 // reads; a live tree takes it from its agents' next requests.
                 let root = root_of(&record.id);
+                if limits_context {
+                    self.agent().context_limit_changed(&root).await;
+                }
                 // A list of commands, or the versions they come from, change
                 // the guide's sentences and the index too.
                 let adopted = if prompt {
@@ -643,6 +647,12 @@ impl Core {
             changes.push((
                 vec![PatchField::ProjectInstructions],
                 RecordChange::ProjectInstructions(read).into(),
+            ));
+        }
+        if let Some(limit) = patch.context_limit {
+            changes.push((
+                vec![PatchField::ContextLimit],
+                RecordChange::ContextLimit(limit).into(),
             ));
         }
         if let Some(target) = patch.target {

@@ -148,6 +148,7 @@ impl Core {
             commands: record.commands,
             plugin_versions: record.plugin_versions,
             project_instructions: record.project_instructions,
+            context_limit: record.context_limit,
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,

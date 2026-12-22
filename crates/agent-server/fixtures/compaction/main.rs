@@ -398,6 +398,7 @@ impl ProviderResolver for DeepSeek {
     /// root has no profile.
     fn context_window<'a>(
         &'a self,
+        _root: &'a NodeId,
         model: &'a ModelSelection,
         _own: Option<u32>,
     ) -> LocalBoxFuture<'a, u32> {

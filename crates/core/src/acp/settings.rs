@@ -189,6 +189,7 @@ impl Core {
                     commands: None,
                     plugin_versions: BTreeMap::new(),
                     project_instructions: None,
+                    context_limit: None,
                     first_message: Some(message),
                 },
                 None,

@@ -422,9 +422,10 @@ pub struct NodeRecord {
     pub instructions: Option<String>,
     /// The Context its profile chose, in tokens.
     ///
-    /// Its sessions use it in place of the user's limit while its model's
-    /// window offers it (`crates/agent-server/src/server/tree/profiles.rs`);
-    /// none for the user's limit. Kept here as the instructions are.
+    /// Its sessions use it in place of the conversation's limit and the
+    /// user's on the model while its model's window offers it
+    /// (`crates/agent-server/src/server/tree/profiles.rs`); none for those.
+    /// Kept here as the instructions are.
     pub context_limit: Option<u32>,
     /// The model selection a child's rounds run on: its profile's, or its
     /// parent's when it inherits, as the node last took it.

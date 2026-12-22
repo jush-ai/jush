@@ -415,6 +415,26 @@ const desk = await core.conversations.create({
 })
 ```
 
+`contextLimit` is the size of the context window, in tokens, that the
+conversation's agents use: Jush compacts the history as it nears that size,
+and not the model's own window. It takes the place of the limit
+`core.updatePreferences` sets on the model for every conversation, whether
+it is lower or higher; a subagent whose profile has a Context keeps that. A
+limit at or above the model's window means the full window. A change made
+with `update` counts from the next time Jush checks the history, before a
+turn and after each answer of the model, and a history already too long is
+compacted then; `contextLimit: null` returns to the model's limit. A fork,
+and a conversation an agent starts, keep the limit of the one they come
+from.
+
+```ts
+// Every conversation on a model with a window of 1,000,000 tokens:
+await core.updatePreferences({ contextLimit: { ...model, tokens: 272_000 } })
+// One that needs more, and later less:
+const research = await core.conversations.create({ model, target, contextLimit: 600_000 })
+await research.update({ contextLimit: 120_000 })
+```
+
 `conversation.run(input, options?)` sends a message and resolves once the
 turn it starts ended, with that turn's blocks and outcome, also when your
 program's connection to the process dropped while the turn ended. It fails

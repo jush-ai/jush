@@ -88,7 +88,7 @@ pub trait SessionRuntime {
     fn current_model<'a>(&'a self, model: &'a ModelSelection) -> LocalBoxFuture<'a, ModelSelection>;
 
     /// The window the session's token thresholds use for `model`: the model's
-    /// context window, or the limit the user set on it
+    /// context window, or the limit that applies to it here
     /// (`crates/shared-types/src/context_limit.rs`).
     ///
     /// Asked at each check, so a changed limit counts from the next one.

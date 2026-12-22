@@ -76,16 +76,18 @@ pub trait ProviderResolver {
     /// session takes before each request (`crates/shared-types/src/model.rs`).
     fn current_model<'a>(&'a self, model: &'a ModelSelection) -> LocalBoxFuture<'a, ModelSelection>;
 
-    /// The window the token thresholds and the usage of a session that infers
-    /// with `model` use.
+    /// The window the token thresholds and the usage of a session of
+    /// `root`'s conversation that infers with `model` use.
     ///
-    /// It is the model's context window, or the limit the user set on it
+    /// It is the model's context window, or the limit set on the
+    /// conversation or on the model
     /// (`crates/shared-types/src/context_limit.rs`). For a subagent whose
-    /// profile chose a Context `own`, that one replaces the user's
-    /// (`crates/agent-server/src/server/tree/profiles.rs`). Either applies
+    /// profile chose a Context `own`, that one replaces them
+    /// (`crates/agent-server/src/server/tree/profiles.rs`). Each applies
     /// while the window offers it, and the full window otherwise.
     fn context_window<'a>(
         &'a self,
+        root: &'a NodeId,
         model: &'a ModelSelection,
         own: Option<u32>,
     ) -> LocalBoxFuture<'a, u32>;
@@ -454,6 +456,15 @@ impl<H: DeviceResolver> AgentServer<H> {
     pub fn resuming_changed(&self, root: &NodeId) {
         if let Some(tree) = self.tree(root) {
             tree.resuming_changed(self.deps.agents.resuming(root));
+        }
+    }
+
+    /// The context limit of the conversation `root` changed: the live tree's
+    /// entries say at once how full each agent is of the window in use now.
+    /// A tree not live reads it at its next open.
+    pub async fn context_limit_changed(&self, root: &NodeId) {
+        if let Some(tree) = self.tree(root) {
+            tree.refresh_context().await;
         }
     }
 

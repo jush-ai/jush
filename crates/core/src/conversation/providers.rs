@@ -188,21 +188,39 @@ impl ProviderResolver for ConversationProviders {
         })
     }
 
-    /// The model's window, or the profile's Context `own` of a subagent, or
-    /// else the limit the user stored on the model, read from the user's
-    /// preferences at each check; either while the window offers it.
+    /// The model's window, or the limit that applies to it: a subagent's
+    /// Context `own`, or else the conversation's, or else the user's on the
+    /// model, read from the record and the user's preferences at each check.
     fn context_window<'a>(
         &'a self,
+        root: &'a NodeId,
         model: &'a ModelSelection,
         own: Option<u32>,
     ) -> LocalBoxFuture<'a, u32> {
         Box::pin(async move {
             let window = model.model.context_window;
-            if own.is_some() {
-                return session_context_window(window, own, None);
-            }
-            let preferences = match self.store.preferences().await {
-                Ok(preferences) => preferences,
+            let stored = async {
+                let conversation = match own {
+                    Some(_) => None,
+                    None => self.store.conversation(conversation_of(root)).await?.and_then(|record| record.context_limit),
+                };
+                // A limit found leaves the ones after it unread.
+                let limit = match own.or(conversation) {
+                    Some(_) => None,
+                    None => self
+                        .store
+                        .preferences()
+                        .await?
+                        .context_limits
+                        .iter()
+                        .find(|(provider, _)| provider.as_str() == model.provider_id)
+                        .and_then(|(_, models)| models.get(&model.model.id))
+                        .copied(),
+                };
+                Ok::<_, jush_core_store::StorageError>((conversation, limit))
+            };
+            match stored.await {
+                Ok((conversation, limit)) => session_context_window(window, own, conversation, limit),
                 Err(error) => {
                     // The model's own window is what the session used before
                     // any limit, and a history too large for the vendor still
@@ -210,20 +228,14 @@ impl ProviderResolver for ConversationProviders {
                     tracing::warn!(
                         event = "context_limits.read_failed",
                         user = %self.user,
+                        conversation = %root,
                         %error,
                         fallback = "model_window",
                         "the context limits could not be read"
                     );
-                    return window;
+                    window
                 }
-            };
-            let limit = preferences
-                .context_limits
-                .iter()
-                .find(|(provider, _)| provider.as_str() == model.provider_id)
-                .and_then(|(_, models)| models.get(&model.model.id))
-                .copied();
-            session_context_window(window, None, limit)
+            }
         })
     }
 
