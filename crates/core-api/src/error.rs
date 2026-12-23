@@ -15,7 +15,6 @@ use jush_web_api_protocol::passkeys::PasskeyId;
 use crate::request_id;
 
 use jush_core_blobs::ObjectError;
-use jush_core_device_access::account_machines::CloudError;
 use jush_core_device_access::keeper::StartError;
 use jush_core_store::StorageError;
 use jush_provider_registry::registry::RegistryError;
@@ -479,17 +478,9 @@ impl From<LoginRefusal> for ApiError {
                 ErrorCode::UnknownProviderType,
                 message,
             ),
-            LoginRefusal::ChooseThrough => Self::new(StatusCode::BAD_REQUEST, ErrorCode::ChooseThrough, message),
-            LoginRefusal::NoProxy => Self::invalid_body(message),
+            LoginRefusal::NoDevice(_) => Self::invalid_body(message),
             LoginRefusal::Registry(_) => Self::internal(&refusal),
         }
-    }
-}
-
-impl From<CloudError> for ApiError {
-    fn from(error: CloudError) -> Self {
-        let (code, status) = error.code();
-        Self::new(status_of(status), code, error.to_string())
     }
 }
 

@@ -15,7 +15,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use jush_agent_session::AskedTurnEnd;
-use jush_core_device_access::account_machines::AccountMachines;
 use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
 use jush_provider_registry::entry::ProviderEntry;
@@ -23,6 +22,7 @@ use jush_runner_client::DeviceLog;
 use jush_runner_protocol::wire::LinkedWorktree;
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
+use jush_web_api_protocol::storage::{DeviceStorageReport, StorageRules};
 use futures_util::future::LocalBoxFuture;
 use url::Url;
 
@@ -40,11 +40,20 @@ pub trait Starter {
         None
     }
 
-    /// The machines subscription accounts run on; none for a starter that
-    /// runs none.
-    fn account_machines(&self) -> Option<Rc<dyn AccountMachines>> {
-        None
+    /// An account of a subscription's CLI left `device`, a device this core
+    /// holds: the account was removed, or signed in again on another device.
+    fn account_left<'a>(&'a self, _device: &'a DeviceId) -> LocalBoxFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
     }
+
+    /// The rules for what Jush keeps on the core's devices, which each
+    /// device's runner applies; the defaults for a starter that keeps none.
+    fn storage_rules(&self) -> LocalBoxFuture<'_, Result<StorageRules, StorageError>> {
+        Box::pin(std::future::ready(Ok(StorageRules::default())))
+    }
+
+    /// `device`'s runner measured what Jush keeps on it.
+    fn storage_reported(&self, _device: &DeviceId, _report: DeviceStorageReport) {}
 
     /// `device`'s runner connected and its report is recorded; the core tells
     /// the runner so once this answered.

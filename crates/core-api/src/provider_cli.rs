@@ -3,9 +3,9 @@
 //!
 //! The routes:
 //!
-//! - Read the vendor's newest version, without waking the Subscriptions
-//!   machine.
-//! - Install again; the install's state reaches the pages with the entry's.
+//! - Read the vendor's newest version, without waking the account's device.
+//! - Install again, on the device the caller names or the active account's; the
+//!   install's state reaches the pages with the entry's.
 //!
 //! A sign-in installs the tool it runs itself.
 
@@ -17,9 +17,10 @@ use axum::http::StatusCode;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_provider_subscription_cli::Cli;
 use jush_web_api_protocol::ids::UserId;
-use jush_web_api_protocol::providers::{NewestVersion, ProviderCli};
+use jush_web_api_protocol::providers::{InstallCli, NewestVersion, ProviderCli};
 use jush_web_api_protocol::query::Refresh;
 
+use crate::body::OptionalJsonBody;
 use crate::error::ApiError;
 use crate::caller::Principal;
 use crate::providers::scoped;
@@ -30,7 +31,7 @@ use jush_core::pool::Shards;
 
 /// The entry the path names, with the CLI its provider runs as a process; an
 /// entry whose provider runs none has no tool to read or install.
-async fn process_entry(
+pub async fn process_entry(
     services: &CoreServices,
     user: &UserId,
     id: &str,
@@ -67,14 +68,16 @@ pub(crate) async fn read(
     Ok(Json(ProviderCli { newest }))
 }
 
-/// Starts the install on the Subscriptions machine again.
+/// Starts the install on the device the caller names again, or on that of the
+/// entry's active account.
 pub(crate) async fn install(
     State(services): State<Arc<CoreServices>>,
     State(shards): State<Shards>,
     Principal(user): Principal,
     Path(id): Path<String>,
+    OptionalJsonBody(install): OptionalJsonBody<InstallCli>,
 ) -> Result<StatusCode, ApiError> {
     let (entry, cli) = process_entry(&services, &user, &id).await?;
-    start_install(&services, &shards, &user, &entry.id, cli).await;
+    start_install(&services, &shards, &user, &entry.id, cli, install.device).await;
     Ok(StatusCode::ACCEPTED)
 }

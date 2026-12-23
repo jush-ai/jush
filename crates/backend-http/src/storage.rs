@@ -1,8 +1,9 @@
 //! `/api/storage`: what Jush keeps on the server and on the caller's devices,
 //! the rules that clean it up, and the cleanups the caller makes by hand. The
-//! caller's core answers for its devices and conversations
-//! (`crates/core/src/storage.rs`); the server adds their titles and what it
-//! keeps (`crates/backend-user-shard/src/server_storage.rs`).
+//! server keeps the rules and each device's last report beside the user's
+//! devices, the caller's core names the conversations in them
+//! (`crates/core/src/storage.rs`), and the server adds their titles and what
+//! it keeps itself (`crates/backend-user-shard/src/server_storage.rs`).
 //!
 //! A device's request reaches its runner, which takes minutes to walk its
 //! files; a device whose runner is not connected answers 409
@@ -16,7 +17,8 @@ use jush_web_api_protocol::auth::Role;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::DeviceId;
 use jush_web_api_protocol::storage::{
-    DeviceStorageReport, LogRetention, ServerStorage, Storage, StorageAction, StorageConversation, StorageRules,
+    DeviceStorage, DeviceStorageReport, LogRetention, ServerStorage, Storage, StorageAction, StorageConversation,
+    StorageRules,
 };
 
 use jush_core_api::body::JsonBody;
@@ -29,14 +31,16 @@ use super::gate::{AdminUser, AuthUser};
 /// administrator sees the whole server; anyone else sees their own.
 pub(super) async fn read(State(state): State<AppState>, AuthUser(user): AuthUser) -> Result<Json<Storage>, ApiError> {
     let administrator = user.role.outranks(Role::User);
+    let services = &state.services;
+    let list = services.product_stores.of(&user.id).await?;
+    let reports = list.storage_reports().await?;
+    let named: Vec<DeviceStorageReport> = reports.values().cloned().collect();
     let core = state
         .api
         .shards
         .of(&user.id)
-        .call(move |core, _| async move { core.storage().await })
+        .call(move |core, _| async move { core.storage_conversations(&named).await })
         .await??;
-    let services = &state.services;
-    let list = services.product_stores.of(&user.id).await?;
     let mut conversations = Vec::with_capacity(core.conversations.len());
     for ReportedConversation { name, id, running } in core.conversations {
         // One deleted meanwhile has files without a row to show them by.
@@ -82,8 +86,11 @@ pub(super) async fn read(State(state): State<AppState>, AuthUser(user): AuthUser
     };
     Ok(Json(Storage {
         server,
-        rules: core.rules,
-        devices: core.devices,
+        rules: list.preferences().await?.storage.unwrap_or_default(),
+        devices: reports
+            .into_iter()
+            .map(|(device_id, report)| DeviceStorage { device_id, report: Some(report) })
+            .collect(),
         conversations,
     }))
 }
@@ -93,12 +100,18 @@ pub(super) async fn set_rules(
     AuthUser(user): AuthUser,
     JsonBody(rules): JsonBody<StorageRules>,
 ) -> Result<Json<StorageRules>, ApiError> {
-    let rules = state
+    let list = state.services.product_stores.of(&user.id).await?;
+    list.patch_preferences(move |mut saved| {
+        saved.storage = Some(rules);
+        saved
+    })
+    .await?;
+    state
         .api
         .shards
         .of(&user.id)
-        .call(move |core, _| async move { core.set_storage_rules(rules).await })
-        .await??;
+        .call(move |core, _| async move { core.send_storage_rules(rules) })
+        .await?;
     Ok(Json(rules))
 }
 

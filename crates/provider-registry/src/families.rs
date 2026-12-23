@@ -65,7 +65,7 @@ pub trait ProviderFamily: Send + Sync + 'static {
     /// Whether an entry of the family may connect through one of its owner's
     /// devices: every family whose requests the backend makes with the
     /// entry's client (`ProviderRegistry::http_for`), and none whose requests
-    /// go another way, such as a process of its own on another machine or a
+    /// go another way, such as a process of its own on another device or a
     /// socket to another server.
     fn connects_through(&self) -> bool {
         true
@@ -92,7 +92,7 @@ pub trait ProviderFamily: Send + Sync + 'static {
     }
 
     /// The subscription's CLI the family's requests run as a process on the
-    /// Subscriptions machine; none for a family whose requests are HTTP.
+    /// account's device; none for a family whose requests are HTTP.
     fn cli(&self) -> Option<&'static Cli> {
         None
     }

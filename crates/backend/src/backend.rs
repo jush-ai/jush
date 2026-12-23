@@ -57,6 +57,7 @@ use jush_runner_protocol::release::{RunnerRelease, UPDATE_RECORD, UpdateRecord};
 use jush_backend_runners::publication::{PublicationError, publish_native};
 use jush_backend_cloud::CloudServices;
 use jush_backend_cloud::client::MachinesClient;
+use jush_backend_cloud::machine::ManagedMachine;
 use jush_backend_cloud::isolation as cloud_isolation;
 use jush_backend_cloud::network::{self as cloud_network, stored_network_rules};
 use jush_backend_cloud::reset::recover_clouds;
@@ -75,7 +76,7 @@ use jush_backend_user_shard::services::{
 use jush_core::pool::ShardPool;
 use jush_core::services::CoreSettings;
 use jush_core_api::api::Api;
-use jush_backend_user_shard::cloud::{route_deaths, route_statuses};
+use jush_backend_user_shard::cloud::{route_deaths, route_statuses, sweep_account_machines};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::config::BackendConfig;
@@ -250,7 +251,7 @@ async fn recover_in_background(
 /// Hands each running Cloud to its owner's core, which takes it over
 /// (`crates/machine-manager-protocol/src/lib.rs`).
 async fn take_over_clouds(
-    running: Vec<(UserId, jush_core_store::devices::DeviceRecord)>,
+    running: Vec<(UserId, ManagedMachine)>,
     shards: &jush_core::pool::Shards,
 ) -> Result<(), String> {
     for (owner, device) in running {
@@ -268,7 +269,7 @@ async fn take_over_clouds(
 /// after an upgrade stopped it: no operation waits for its runner, which
 /// does not come back by itself (`crates/runner-client/src/device_jobs.rs`).
 async fn forget_stopped_clouds(
-    running: &[(UserId, jush_core_store::devices::DeviceRecord)],
+    running: &[(UserId, ManagedMachine)],
     services: &jush_backend_user_shard::services::Services,
 ) -> Result<(), jush_core_store::StorageError> {
     for (owner, device) in services.returning.devices() {
@@ -276,7 +277,8 @@ async fn forget_stopped_clouds(
             continue;
         }
         let row = services.product_stores.of(&owner).await?.device(device.clone()).await?;
-        if row.is_some_and(|row| row.origin != DeviceOrigin::Paired) {
+        let of_accounts = services.cloud.account_machine(&device).is_some();
+        if of_accounts || row.is_some_and(|row| row.origin != DeviceOrigin::Paired) {
             services.returning.forget(&owner, &device);
         }
     }
@@ -474,7 +476,7 @@ impl Backend {
             media_catalog: config.media_catalog,
             claude_releases: config.claude_releases,
             antigravity_releases: config.antigravity_releases,
-            subscriptions_machine: config.subscriptions_machine,
+            cli_devices: config.cli_devices,
             logins: config.logins,
             runners: config.runners,
             conversations: config.conversations,
@@ -491,7 +493,7 @@ impl Backend {
             runner_releases: RunnerReleases::new(config.runner_releases),
             mail: config.account_mail,
             native: config.native,
-            cloud: CloudServices::new(machines, config.cloud),
+            cloud: CloudServices::start(machines, config.cloud, storage.control.clone(), storage.stores.clone()).await?,
             pairing: config.pairing,
             upgrade_request: config.upgrade_request,
             upgrade_channel: config.upgrade_channel,
@@ -534,12 +536,7 @@ impl Backend {
             services.close_providers().await;
             return Err(StartError::Storage(error));
         }
-        // The machines of accounts' own that no account names, as a sign-in
-        // the last run cut short left them, go with their storage, in the
-        // background on each owner's core.
-        if let Some(machines) = services.subscriptions_machine.get() {
-            machines.sweep_every_owner().await;
-        }
+        sweep_account_machines(&services, &shards.shards()).await;
         let state = AppState {
             api: Api {
                 services: services.core.clone(),

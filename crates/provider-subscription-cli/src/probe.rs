@@ -16,13 +16,13 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AccountMachine, AccountWork, Cli, CliSite, CliStarter, CliWork, HeldProcess, MachineTarget,
+    AccountDevices, AccountWork, Cli, CliSite, CliStarter, CliWork, DeviceTarget, HeldProcess,
     Placed, Placement, exit_message,
 };
 
 /// How long a probe may take, its start included: a process that never
 /// answers, such as one held behind a lock a killed process left, must not
-/// hold the account's probes or the machine's work for good.
+/// hold the account's probes or the device's work for good.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(30);
 
 /// A probe's process, as its question gets it.
@@ -46,15 +46,15 @@ pub enum Unanswered {
 pub type Question<T> =
     Box<dyn for<'a> FnOnce(Probed<'a>) -> LocalBoxFuture<'a, Result<T, Unanswered>> + Send>;
 
-/// Probes an account of `cli` for the entry `entry` on `machine`: starts the
-/// process `start` says for `work`, asks it `question` and closes it, within
-/// [`PROBE_LIMIT`]. A `routine` probe starts no machine of the account's
-/// own (`MachineTarget::Routine`).
+/// Probes an account of `cli` for the entry `entry` on its device among
+/// `devices`: starts the process `start` says for `work`, asks it `question`
+/// and closes it, within [`PROBE_LIMIT`]. A `routine` probe starts no device
+/// (`DeviceTarget::Routine`).
 ///
 /// It answers what `question` answered, or why there is no answer, in words
 /// that stand as the probe's failure.
 pub async fn probe<T: Send + 'static>(
-    machine: &dyn AccountMachine,
+    devices: &dyn AccountDevices,
     cli: &'static Cli,
     entry: String,
     work: CliWork,
@@ -63,8 +63,8 @@ pub async fn probe<T: Send + 'static>(
     question: Question<T>,
 ) -> Result<T, String> {
     let target = match &work {
-        CliWork::Account { account, .. } if routine => MachineTarget::Routine(account.clone()),
-        CliWork::Account { account, .. } => MachineTarget::Account(account.clone()),
+        CliWork::Account { account, .. } if routine => DeviceTarget::Routine(account.clone()),
+        CliWork::Account { account, .. } => DeviceTarget::Account(account.clone()),
         CliWork::Login => return Err(format!("{}'s probe runs for an account", cli.name)),
     };
     let (answer, answered) = oneshot::channel();
@@ -75,7 +75,7 @@ pub async fn probe<T: Send + 'static>(
             let _ = answer.send(asked);
         })
     });
-    machine.run(cli, entry, target, probe).await.map_err(|error| error.0)?;
+    devices.run(cli, entry, target, probe).await.map_err(|error| error.0)?;
     answered
         .await
         .unwrap_or_else(|_| Err(format!("{}'s probe ended without an answer", cli.name)))

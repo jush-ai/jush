@@ -135,6 +135,6 @@ pub fn exit_message(cli: &Cli, end: &ProcessEnd) -> String {
             Some(detail) => format!("{name} did not start ({}): {detail}", error.kind),
             None => format!("{name} did not start ({})", error.kind),
         },
-        ProcessEnd::Lost(reason) => format!("The Subscriptions machine went away: {reason}"),
+        ProcessEnd::Lost(reason) => format!("{name}'s device went away: {reason}"),
     }
 }

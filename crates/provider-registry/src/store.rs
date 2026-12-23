@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
-use jush_provider_common::credentials::{AccountMachineRef, AccountMeta, CredentialPool};
+use jush_provider_common::credentials::{AccountMeta, CredentialPool};
 use jush_shared_types::{CatalogRecord, QuotaSnapshot, Timestamp};
-use jush_web_api_protocol::ids::{CredentialId, ProviderId, ProxyId};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId};
 use futures_util::future::BoxFuture;
 
 use crate::entry::ProviderEntry;
@@ -40,12 +40,9 @@ pub struct StoredAccount {
     pub updated_at: Timestamp,
     /// The vendor refused the account's sign-in.
     pub signed_out: bool,
-    /// The machine of its own the account's sign-in is on, by its device id;
-    /// none on the Subscriptions machine.
-    pub machine: Option<String>,
-    /// The proxy that machine connects through; none for one that connects
-    /// as the server.
-    pub proxy: Option<ProxyId>,
+    /// The device the account's CLI runs on and keeps its sign-in on; none
+    /// for an account whose secret is stored with it.
+    pub device: Option<DeviceId>,
 }
 
 impl StoredAccount {
@@ -59,7 +56,7 @@ impl StoredAccount {
             source: self.source.clone(),
             identity_key: self.identity_key.clone(),
             signed_out: self.signed_out,
-            machine: self.machine.clone().map(AccountMachineRef::named),
+            device: self.device.as_ref().map(|device| device.as_str().to_owned()),
         }
     }
 }

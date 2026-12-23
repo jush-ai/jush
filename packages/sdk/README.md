@@ -172,6 +172,24 @@ When a login's `needsCode` is true, the user signs in at the address
 instead, and you hand the code the page shows to `signIn.submitCode(code)`.
 `signIn.cancel()` stops it.
 
+`claude-code` works through its vendor's own command-line tool, Claude Code,
+which runs on a device. Name one, and Jush installs the tool there, signs in
+with it, and runs every request of the account there:
+
+```ts
+await core.devices.of('claude').spawn()
+const signIn = await core.providers.signIn({ providerType: 'claude-code', device: 'claude' })
+```
+
+- The account's sign-in is kept on that device, in the directory of its
+  runner, and whoever has a shell there can read it: use a device no
+  conversation works on, so no agent reaches it. On a Mac, Claude Code keeps it
+  in the login keychain, where it stays when you remove the account.
+- The device is one like any other: [start it when work needs it](#starting-a-device-when-work-needs-it),
+  and keep the runner's `--home` as long as the account.
+- `core.providers.accounts(id).signIn({ device })` signs in another account, on
+  the same device or on one of its own.
+
 An entry can hold several accounts: `core.providers.accounts(id)` signs in
 another one, and lists, activates, orders and removes them. Once an entry
 holds two or more, its `rotation` says which account each agent uses:
@@ -256,8 +274,29 @@ const jush = await Jush.start({
   the core closed has 30 seconds after the core opens.
 
 With `Jush.connect`, give every program of the process the same `devices`: the
-last one that connected says whether devices are started and stopped, and the
-last one that opened a core starts and stops that core's.
+last one that connected says whether devices are started and stopped and which
+rules [their files](#files-jush-keeps-on-a-device) follow, and the last one
+that opened a core starts and stops that core's.
+
+### Files Jush keeps on a device
+
+Each conversation has a scratch directory on its device, and its browser a
+profile and recordings. A runner removes a file that nobody used for 30 days,
+and the ones used longest ago first while the scratch directories hold more
+than 20 GB, or the browsers' files more than 10 GB. `devices.storage` sets other
+rules, where `null` sets no limit:
+
+```ts
+const GB = 1024 ** 3
+const jush = await Jush.start({
+  devices: {
+    storage: {
+      temporary: { unusedDays: 7, maxBytes: 5 * GB },
+      cache: { unusedDays: 7, maxBytes: null },
+    },
+  },
+})
+```
 
 ### What agents read about a device
 

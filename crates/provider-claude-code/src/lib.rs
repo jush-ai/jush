@@ -1,5 +1,5 @@
 //! The Claude Code provider: a `claude-code` subscription entry's account,
-//! signed in by the CLI's own login on the Subscriptions machine, inferring
+//! signed in by the CLI's own login on the device the account names, inferring
 //! through Jush's own copy of the vendor's CLI.
 //!
 //! - A session's runtime keeps one CLI process and exchanges stream-json with
@@ -22,11 +22,11 @@
 //! tools run, the CLI handing each call back to the agent.
 //!
 //! ```text
-//! backend (user's core)       Subscriptions machine (nobody has a shell)
+//! core                        the account's device
 //! +--------------------+       +------------------------------------+
 //! | ClaudeCodeRuntime  | start | runner                             |
-//! |   Placement -------+------>|   CLI process, cwd ~/run           |
-//! |   stream-json <----+------>|   config dir ~/accounts/<id>/      |
+//! |   Placement -------+------>|   CLI process, cwd run             |
+//! |   stream-json <----+------>|   config dir accounts/<id>/        |
 //! |   SDK MCP server   |       |   (the sign-in)  --HTTPS--> vendor |
 //! +---------+----------+       +------------------------------------+
 //!           | a tool call comes back as a batch of calls
@@ -34,15 +34,15 @@
 //!   the agent runs it on the conversation's own target
 //! ```
 //!
-//! No sign-in reaches a user's Cloud or a paired device, and the backend holds
-//! none; the CLI sends its inference traffic to the vendor directly, with no
-//! inference proxy. The backend's transcript stays the only record: a new
-//! process resumes a session written from it, so nothing depends on an earlier
-//! process or on files the machine kept.
+//! A sign-in stays on the account's device, and the core holds none; the CLI
+//! sends its inference traffic to the vendor directly, with no inference
+//! proxy. The core's transcript stays the only record: a new process resumes
+//! a session written from it, so nothing depends on an earlier process or on
+//! files the device kept.
 //!
 //! The crate depends on no agent crate, plugin or device implementation: it runs
 //! the CLI through the `device-interface` process the placement answers, and
-//! which machine that is, is the backend's placement.
+//! which device that is, is the core's placement.
 
 mod account;
 mod cli;
@@ -71,7 +71,7 @@ use jush_provider_common::quota::{ProbeAsk, ProviderQuota, QuotaError, QuotaSnap
 use jush_provider_common::{
     CatalogError, Provider, ProviderRuntime, RuntimeEnv, RuntimeError, Searches,
 };
-use jush_provider_subscription_cli::{AccountMachine, Cli, CliKit, Placement};
+use jush_provider_subscription_cli::{AccountDevices, Cli, CliKit, Placement};
 use jush_shared_types::{
     AuthState, Clock, ProviderErrorDiagnostics, ProviderFailureFacts, ProviderModelList,
     RuntimeState, Timestamp,
@@ -87,7 +87,7 @@ use crate::run::ClaudeCodeRuntime;
 /// How messages name the family.
 const FAMILY: &str = "Claude Code";
 
-/// The Claude Code CLI as the Subscriptions machine runs it: each process's
+/// The Claude Code CLI as a device runs it: each process's
 /// own directory is under the account's `projects`, where the CLI keeps its
 /// sessions (`CLAUDE_CODE_PROJECT_DIR_NAME`).
 pub static CLI: Cli = Cli {
@@ -95,10 +95,10 @@ pub static CLI: Cli = Cli {
     process_parent: "projects",
 };
 
-/// What the family keeps of the Subscriptions machine for every provider of
-/// every account, since each session's runtime builds a provider of its own.
+/// What the family keeps for every provider of every account, since each
+/// session's runtime builds a provider of its own.
 #[derive(Default)]
-pub struct MachineState {
+pub struct FamilyState {
     /// When each account's feature flags were last fetched there
     /// (`crates/provider-claude-code/src/quota.rs`).
     pub(crate) flags: FlagRefreshes,
@@ -124,11 +124,11 @@ pub struct ClaudeCodeConfig {
     /// The account the provider stands for; `None` only for a provider built
     /// to add the entry's first account.
     pub account: Option<String>,
-    /// The Subscriptions machine, which the account's usage probe runs on;
-    /// none for a provider that cannot reach it, which cannot probe.
-    pub machine: Option<Arc<dyn AccountMachine>>,
-    /// What the family keeps of the machine, which every provider shares.
-    pub state: Arc<MachineState>,
+    /// The devices the account's usage probe runs on; none for a provider
+    /// that cannot reach them, which cannot probe.
+    pub devices: Option<Arc<dyn AccountDevices>>,
+    /// What the family keeps, which every provider shares.
+    pub state: Arc<FamilyState>,
     /// The Anthropic search the entry turned on, which the CLI runs.
     pub searches: Searches,
     /// Whether the model reads Claude Code's own system prompt before Jush's,
@@ -143,14 +143,14 @@ impl ClaudeCodeConfig {
         id: impl Into<String>,
         display_name: impl Into<String>,
         account: Option<String>,
-        machine: Option<Arc<dyn AccountMachine>>,
-        state: Arc<MachineState>,
+        devices: Option<Arc<dyn AccountDevices>>,
+        state: Arc<FamilyState>,
     ) -> Self {
         Self {
             id: id.into(),
             display_name: display_name.into(),
             account,
-            machine,
+            devices,
             state,
             searches: Searches::default(),
             cli_system_prompt: false,
@@ -164,7 +164,7 @@ impl ClaudeCodeConfig {
 ///
 /// Its runtimes start their CLI through a placement
 /// ([`ClaudeCodeProvider::process_runtime`]). The generic [`Provider::runtime`]
-/// refuses, since only the backend can choose the machine
+/// refuses, since only the core can choose the device
 /// (`crates/provider-subscription-cli/src/placement.rs`).
 pub struct ClaudeCodeProvider {
     shared: Arc<Shared>,
@@ -186,11 +186,11 @@ struct Shared {
     /// machine ([`ClaudeCodeProvider::login_accounts`]).
     accounts: Accounts<CliKit>,
     models_dev: ModelsDevClient,
-    /// The Subscriptions machine; none for a provider that cannot reach it,
+    /// The account's devices; none for a provider that cannot reach them,
     /// which cannot probe.
-    machine: Option<Arc<dyn AccountMachine>>,
-    /// What the family keeps of the machine.
-    state: Arc<MachineState>,
+    devices: Option<Arc<dyn AccountDevices>>,
+    /// What the family keeps.
+    state: Arc<FamilyState>,
 }
 
 impl Shared {
@@ -204,7 +204,7 @@ impl Shared {
     /// the account starts, when the flags it refreshes are due
     /// (`crates/provider-claude-code/src/quota.rs`). Nothing waits for it.
     fn refresh_flags(self: &Arc<Self>, account: &str) {
-        if self.machine.is_none() || !self.state.flags.due(account) {
+        if self.devices.is_none() || !self.state.flags.due(account) {
             return;
         }
         let shared = self.clone();
@@ -241,7 +241,7 @@ impl ClaudeCodeProvider {
         let auth = Arc::new(ClaudeAuth::new(pool.clone(), config.account));
         let source = ClaudeQuota {
             auth: auth.clone(),
-            machine: config.machine.clone(),
+            devices: config.devices.clone(),
             state: config.state.clone(),
             entry: config.id.clone(),
             entrypoint: config.entrypoint.clone(),
@@ -250,7 +250,7 @@ impl ClaudeCodeProvider {
             login: Arc::new(ClaudeLogin {
                 state: config.state.clone(),
             }),
-            machine: None,
+            devices: None,
             entry: config.id.clone(),
             pool: pool.clone(),
         };
@@ -267,7 +267,7 @@ impl ClaudeCodeProvider {
                 quota: ProviderQuota::new(Box::new(source), snapshots, clock.clone()),
                 accounts: Accounts::new(pool, kit, clock),
                 models_dev,
-                machine: config.machine,
+                devices: config.devices,
                 state: config.state,
             }),
         }
@@ -281,12 +281,12 @@ impl ClaudeCodeProvider {
 
     /// The entry's account operations with a sign-in that runs the CLI's own
     /// login on `machine` (`crates/provider-claude-code/src/account.rs`).
-    pub fn login_accounts(&self, machine: Arc<dyn AccountMachine>) -> Box<dyn SubscriptionAccounts> {
+    pub fn login_accounts(&self, devices: Arc<dyn AccountDevices>) -> Box<dyn SubscriptionAccounts> {
         let kit = CliKit {
             login: Arc::new(ClaudeLogin {
                 state: self.shared.state.clone(),
             }),
-            machine: Some(machine),
+            devices: Some(devices),
             entry: self.shared.id.clone(),
             pool: self.shared.pool.clone(),
         };
@@ -313,10 +313,10 @@ impl Provider for ClaudeCodeProvider {
     }
 
     /// Whether the CLI runs is known only when a request starts it on the
-    /// Subscriptions machine.
+    /// account's device.
     fn runtime_state(&self) -> RuntimeState {
         RuntimeState::Unknown {
-            message: Some("Claude Code runs on its machine when a request needs it".into()),
+            message: Some("Claude Code runs on its device when a request needs it".into()),
         }
     }
 

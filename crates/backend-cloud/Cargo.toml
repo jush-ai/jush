@@ -16,8 +16,6 @@ jush-core = { path = "../core" }
 jush-core-device-access = { path = "../core-device-access" }
 jush-core-devices = { path = "../core-devices" }
 jush-core-idle-watch = { path = "../core-idle-watch" }
-jush-core-providers = { path = "../core-providers" }
-jush-provider-registry = { path = "../provider-registry" }
 jush-backend-database = { path = "../backend-database" }
 jush-backend-product-store = { path = "../backend-product-store" }
 jush-core-store = { path = "../core-store" }
@@ -31,8 +29,10 @@ jush-runner-protocol = { path = "../runner-protocol" }
 jush-device-interface = { path = "../device-interface" }
 jush-web-api-protocol = { path = "../web-api-protocol" }
 futures-util.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }

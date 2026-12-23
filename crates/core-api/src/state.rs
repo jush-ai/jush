@@ -191,7 +191,8 @@ pub fn is_core_part(part: &Part) -> bool {
         | Part::CloudIsolation
         | Part::ServerUpgrade
         | Part::Update
-        | Part::Cloud => false,
+        | Part::Cloud
+        | Part::AccountMachines => false,
     }
 }
 
@@ -265,7 +266,8 @@ pub async fn read_core_part(core: &Core, part: &Part) -> Result<Option<SyncEvent
         | Part::CloudIsolation
         | Part::ServerUpgrade
         | Part::Update
-        | Part::Cloud => return Ok(None),
+        | Part::Cloud
+        | Part::AccountMachines => return Ok(None),
     };
     Ok(Some(event))
 }

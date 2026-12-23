@@ -18,9 +18,9 @@
 //! holds a copy of the entry's credentials.
 //!
 //! HTTP inference runs in the backend. A provider that needs a process, such
-//! as Claude Code, runs its subscription's CLI on the Subscriptions machine,
-//! whatever the conversation's execution target is, and that CLI keeps its
-//! own sign-in there:
+//! as Claude Code, runs its subscription's CLI on the device the account
+//! names, whatever the conversation's execution target is, and that CLI keeps
+//! its own sign-in there:
 //!
 //! ```text
 //! core-providers          provider-registry        provider-* crates
@@ -34,8 +34,8 @@
 //!            | wraps each runtime              HTTPS to the vendor  session
 //!            v                                 API; for a CLI, device
 //!     metered runtime ---------------------->  process IO to the CLI on
-//!                                              the Subscriptions machine
-//! * none for a CLI's account: the CLI keeps its sign-in on that machine
+//!                                              the account's device
+//! * none for a CLI's account: the CLI keeps its sign-in on that device
 //! ```
 //!
 //! The crate knows no conversations, devices or Cloud.

@@ -7,11 +7,10 @@ use std::sync::Arc;
 use jush_agent_session::AskedTurnEnd;
 use jush_backend_product_store::projects::ProjectsChanged;
 use jush_backend_cloud::CloudSide;
-use jush_backend_cloud::user_core::UserCloud;
+use jush_backend_cloud::user_core::{CloudOfCore, UserCloud};
 use jush_core::extensions::Extensions;
 use jush_core::pool::Opener;
 use jush_core_store::store::CoreStore;
-use jush_core_device_access::account_machines::AccountMachines;
 use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
 use jush_provider_registry::entry::ProviderEntry;
@@ -21,6 +20,7 @@ use jush_shared_gates::SerialGate;
 use jush_shared_types::{BlobRef, SentBy};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::push::PushMessage;
+use jush_web_api_protocol::storage::{DeviceStorageReport, StorageRules};
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 
 use crate::acp::ShownTurns;
@@ -56,6 +56,13 @@ impl Opener for ServerOpener {
         Extensions::default()
             .with(ServerSide::new(self.0.clone(), ConversationList::new(list.clone())))
             .with(CloudSide::new(self.0.control.clone(), list, self.0.cloud.clone()))
+    }
+
+    /// The owner of a machine of accounts: the master for the Subscriptions
+    /// machine, which runs every user's accounts.
+    fn device_holder<'a>(&'a self, device: &'a DeviceId) -> BoxFuture<'a, Result<Option<UserId>, StorageError>> {
+        let holder = self.0.cloud.account_machine(device).map(|machine| machine.owner);
+        Box::pin(std::future::ready(Ok(holder)))
     }
 }
 
@@ -268,8 +275,32 @@ impl Starter for ServerStarter {
         Some(Rc::new(UserCloud(self.core.upgrade()?)))
     }
 
-    fn account_machines(&self) -> Option<Rc<dyn AccountMachines>> {
-        Some(Rc::new(UserCloud(self.core.upgrade()?)))
+    /// A machine of the account's own goes once no account is on it.
+    fn account_left<'a>(&'a self, _: &'a DeviceId) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(core) = self.core.upgrade() {
+                core.cloud_core().sweep_account_machines().await;
+            }
+        })
+    }
+
+    fn storage_rules(&self) -> LocalBoxFuture<'_, Result<StorageRules, StorageError>> {
+        Box::pin(async move {
+            let preferences = self.services.product_stores.of(&self.user).await?.preferences().await?;
+            Ok(preferences.storage.unwrap_or_default())
+        })
+    }
+
+    fn storage_reported(&self, device: &DeviceId, report: DeviceStorageReport) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let (store, device) = (ConversationList::of(&core).store().clone(), device.clone());
+        core.tasks().spawn_local(async move {
+            if let Err(error) = store.store_storage_report(device.clone(), report).await {
+                tracing::warn!(event = "device_storage.store_failed", device_id = %device, error = &error as &dyn std::error::Error, "a device's storage report was not kept");
+            }
+        });
     }
 
     fn device_connected<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, ()> {

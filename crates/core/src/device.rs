@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use jush_agent_store::Placement;
 use jush_core_blobs::blobs::UserBlobs;
-use jush_core_device_access::account_machines::AccountMachines;
 use jush_core_device_access::keeper::{Asks, DeviceHold, DeviceKeeper, StartError};
 use jush_core_store::store::CoreStore;
 use jush_core_store::conversation_index::ConversationChange;
@@ -85,10 +84,6 @@ impl DeviceCore for Core {
 
     fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
         self.starter().keeper()
-    }
-
-    fn account_machines(&self) -> Option<Rc<dyn AccountMachines>> {
-        self.starter().account_machines()
     }
 
     fn this(&self) -> Rc<dyn DeviceCore> {
@@ -216,10 +211,11 @@ pub struct ReachedDevice {
 }
 
 impl Core {
-    /// `device` for work that is no conversation's, such as a program's
-    /// script: past the wait for a runner that dropped, whoever runs the core
-    /// starts it when it does that. None while no runner serves it.
-    pub async fn reach_device(&self, device: &DeviceId) -> Result<Option<ReachedDevice>, StartError> {
+    /// `device` for work of `asks` that no conversation's device access runs,
+    /// such as a program's script or a subscription's CLI: past the wait for a
+    /// runner that dropped, whoever runs the core starts it when it does that.
+    /// None while no runner serves it.
+    pub async fn reach_device(&self, device: &DeviceId, asks: Asks) -> Result<Option<ReachedDevice>, StartError> {
         let keeper = self.starter().keeper().filter(|keeper| keeper.keeps(device));
         let Some(keeper) = keeper else {
             let remote = self.devices.device_access(device).await;
@@ -232,7 +228,7 @@ impl Core {
         if let Some(rest) = self.devices.returning(device) {
             self.devices.returned(device, rest).await;
         }
-        let Some(held) = keeper.hold(device, Asks::Owner).await? else {
+        let Some(held) = keeper.hold(device, asks).await? else {
             return Ok(None);
         };
         let home = self.devices.home(device);

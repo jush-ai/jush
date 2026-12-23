@@ -166,8 +166,8 @@ impl ProviderQuota {
             }
         }
         let outcome = self.read(requested_at, ask).await;
-        // A stopped machine read nothing, and leaves the account's wait as
-        // it was.
+        // A device that runs nothing now read nothing, and leaves the
+        // account's wait as it was.
         if matches!(outcome, Err(QuotaError::Stopped)) {
             return outcome;
         }
@@ -418,9 +418,9 @@ pub enum QuotaError {
     /// The usage endpoint answered with a payload that cannot be read.
     #[error("{0}")]
     Invalid(String),
-    /// A routine probe found the account's machine stopped, which only a
-    /// request or the user's own reading starts: it read nothing.
-    #[error("the account's machine is stopped")]
+    /// A routine probe found no runner serving the account's device, which
+    /// only a request or the user's own reading starts: it read nothing.
+    #[error("the account's device runs nothing now")]
     Stopped,
 }
 

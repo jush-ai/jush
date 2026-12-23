@@ -38,7 +38,6 @@ use std::rc::Rc;
 use jush_core_store::StorageError;
 use jush_backend_database::control::ControlService;
 use jush_backend_database::core_stores::CoreStores;
-use jush_core_store::devices::DeviceRecord;
 use jush_backend_database::managed::ManagedOperation;
 use jush_machine_manager_protocol::{
     Capacity, CurrentBaseVersionParams, ReconcileParams, ResetParams,
@@ -47,7 +46,7 @@ use jush_web_api_protocol::cloud::ResetPhase;
 use jush_web_api_protocol::ids::{DeviceId, OperationId, UserId};
 use tokio::time::Instant;
 
-use crate::machine::{CloudError, Machine, Phase, machines_failed};
+use crate::machine::{CloudError, Machine, MachineKind, ManagedMachine, Phase, machines_failed};
 use crate::{CloudServices, CloudCore};
 
 /// What a backend that started records of a reset its disks were recovered
@@ -70,7 +69,10 @@ impl dyn CloudCore {
         if self.cloud().is_closed() {
             return Err(CloudError::Closed);
         }
-        let device = self.cloud_device().await?;
+        let device = ManagedMachine {
+            id: self.cloud_device().await?.id,
+            kind: MachineKind::Cloud,
+        };
         let machine = self.cloud_machine(&device).await?;
         if let Some(running) = self.running_reset(&machine, &id)? {
             return Ok(running);
@@ -283,7 +285,7 @@ pub async fn recover_clouds(
     control: &ControlService,
     stores: &CoreStores,
     cloud: &CloudServices,
-) -> Result<Vec<(UserId, DeviceRecord)>, RecoveryError> {
+) -> Result<Vec<(UserId, ManagedMachine)>, RecoveryError> {
     let reconciled = cloud.machines.call(ReconcileParams {}).await?;
     let mut reset = Vec::new();
     for (device, operation) in control.unfinished_managed_operations().await? {
@@ -292,16 +294,16 @@ pub async fn recover_clouds(
             .await?
             .ok_or_else(|| RecoveryError::MissingDevice(device.to_string()))?;
         let store = stores.of(&user).await?;
-        let record = store
-            .device(device.clone())
-            .await?
-            .ok_or_else(|| RecoveryError::MissingDevice(device.to_string()))?;
+        if store.device(device.clone()).await?.is_none() {
+            return Err(RecoveryError::MissingDevice(device.to_string()));
+        }
+        let machine = cloud.managed_machine(device.clone());
         let params = ResetParams {
             device_id: device.to_string(),
             operation_id: operation.id.to_string(),
             base_version: operation.base_version.to_string(),
-            capacity: crate::machine::capacity(control, &user, &record).await?,
-            machine: crate::machine::sandbox_machine(&record),
+            capacity: crate::machine::capacity(control, &user, &machine).await?,
+            machine: crate::machine::sandbox_machine(&machine),
         };
         // The reset stops a sandbox that still runs before its disk step.
         cloud.machines.call(params).await?;
@@ -323,12 +325,12 @@ pub async fn recover_clouds(
         if reset.contains(&id) {
             continue;
         }
-        let record = match control.device_owner(id.clone()).await? {
-            Some(user) => stores.of(&user).await?.device(id.clone()).await?.map(|record| (user, record)),
+        let owned = match control.device_owner(id.clone()).await? {
+            Some(user) => stores.of(&user).await?.device(id.clone()).await?.map(|_| user),
             None => None,
         };
-        match record {
-            Some(record) => running.push(record),
+        match owned {
+            Some(user) => running.push((user, cloud.managed_machine(id))),
             // A device the backend no longer has is no one's Cloud; the
             // manager's own stop saves it.
             None => tracing::warn!(event = "machine_manager.sandbox_orphaned", device_id = %id, "the machine manager runs a sandbox of a device that is gone"),

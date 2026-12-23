@@ -69,7 +69,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, connect, delete, get, post, put};
 use axum::{Extension, Json, Router};
 use jush_core::builtins::{self, RelayFamily};
-use jush_core::conversation::subscription_cli::MachineSlot;
+use jush_core::conversation::subscription_cli::CliDevicesSlot;
 use jush_core::pool::{ShardPlacement, ShardPool};
 use jush_core::services::{CoreServices, CoreServicesError, CoreSettings};
 use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, RunnerTuning};
@@ -131,7 +131,8 @@ struct Process {
     core_routes: Router,
     /// Where the programs serve the calls from outside.
     addresses: Arc<Addresses>,
-    /// Whether the programs start and stop devices.
+    /// Whether the programs start and stop devices, and the rules for Jush's
+    /// files on them.
     devices: watch::Sender<ProgramDevices>,
     /// How long a request of a program's plugin waits for a lane of it.
     returning: Duration,
@@ -240,7 +241,7 @@ impl Process {
         // command that dials it, and lend no entry under its name.
         let public = PublicUrl::default();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let subscriptions_machine = MachineSlot::default();
+        let cli_devices = CliDevicesSlot::default();
         let runners = RunnerTuning::default();
         let returning = runners.returning;
         // The process keeps no directory of its own, and several may run on
@@ -248,7 +249,7 @@ impl Process {
         let own = std::env::temp_dir().join(format!("jush-core-{}", std::process::id()));
         let skills = jush_built_in_plugins::Skills::new(own.join("tmp/skill-fetches"));
         let settings = CoreSettings {
-            families: builtins::families(subscriptions_machine.clone())
+            families: builtins::families(cli_devices.clone())
                 .with(jush_provider_relay::borrow::FAMILY, RelayFamily(public.clone())),
             public_url: public,
             clock: clock.clone(),
@@ -269,7 +270,7 @@ impl Process {
             antigravity_releases: DEFAULT_ANTIGRAVITY_RELEASES_URL
                 .parse()
                 .expect("the Antigravity distribution's address parses"),
-            subscriptions_machine,
+            cli_devices,
             logins: LoginTiming::default(),
             runners,
             conversations: ConversationTuning::default(),

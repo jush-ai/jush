@@ -1,52 +1,53 @@
 //! Jush's copies of the subscriptions' CLIs, such as Claude Code's, on the
-//! Subscriptions machine (`crates/command-package-subscription-cli/src/lib.rs`,
-//! `crates/provider-subscription-cli/src/placement.rs`;
-//! `crates/backend-cloud/src/lib.rs`).
+//! devices accounts name (`crates/command-package-subscription-cli/src/lib.rs`,
+//! `crates/provider-subscription-cli/src/placement.rs`).
 //!
 //! The module covers:
 //!
-//! - the versions of each CLI the machine has and the install of the vendor's
+//! - the versions of each CLI a device has and the install of the vendor's
 //!   newest, through the `jush.subscription-cli` package;
-//! - the placement that starts a provider's process there, in its account's
-//!   directory with a directory of its own, or a sign-in's new directory;
-//! - the machine as every user's sign-in and usage probe reach it;
+//! - the placement that starts a provider's process on its account's device,
+//!   in the account's directory with a directory of its own, or a sign-in's
+//!   new directory on the device the sign-in names;
+//! - the devices as every user's sign-in and usage probe reach them;
 //! - the installs no conversation asked for, whose outcome the settings page
 //!   shows.
 //!
 //! # Installed versions
 //!
-//! What each machine has installed of each CLI is kept per runner connection,
-//! and a process start asks the machine nothing: the root's process and three
+//! What each device has installed of each CLI is kept per runner connection,
+//! and a process start asks the device nothing: the root's process and three
 //! subagents' starting on a laptop ask its runner once in all.
 //!
-//! - Showing a version is never a reason to wake a machine.
-//! - A newer version does not interrupt work: a machine with a usable version
+//! - Showing a version is never a reason to start a device.
+//! - A newer version does not interrupt work: a device with a usable version
 //!   keeps answering with it while the newer one installs beside it.
 //! - Installing leaves nothing in the transcript. A failure is that request's
 //!   error, or the result of the account action that asked.
 //!
-//! # The core that holds the machine
+//! # The core that holds the device
 //!
-//! An account's processes run on the Subscriptions machine, whose record is the
-//! master's, or on a machine of the account's own, whose record is the entry
-//! owner's; the core of the record's user holds the machine. Another user's
-//! work crosses there once per process start: that core starts the process,
-//! and a task there relays its standard streams and its end as `Send` pipe
-//! ends. The task closes the process, SIGTERM first, once the user's side lets
-//! go. Each start reads where the account runs, so no process of an account
-//! starts on a machine it moved from.
+//! An account's record names the device its processes run on. The core that
+//! holds the device is the one whoever runs the cores names for it
+//! (`Opener::device_holder`), and otherwise the core of the account's entry.
+//! Another user's work crosses there once per process start: that core starts
+//! the process, and a task there relays its standard streams and its end as
+//! `Send` pipe ends. The task closes the process, SIGTERM first, once the
+//! user's side lets go. Each start reads where the account runs, so no process
+//! of an account starts on a device it moved from.
 //!
-//! Each run, sign-in and probe holds a lease of its machine for its whole life,
-//! which keeps it awake and wakes it.
+//! Each run, sign-in and probe holds its device for its whole life: the
+//! device's keeper starts it and lets it run, and a device nobody keeps is
+//! used while its runner is connected. Routine work, such as a usage reading
+//! nobody asked for, starts no device.
 //!
-//! # Machines of accounts' own
+//! # Accounts that leave a device
 //!
-//! A sign-in runs on a new machine of the account's own, unless the server
-//! shares the Subscriptions machine and the sign-in names no proxy. The sign-in
-//! holds the machine until the account it made names it. The owner's core
-//! removes a machine that no account names and no sign-in holds, with its
-//! storage: when a hold ends, after a sign-in, after an account or an entry
-//! goes, and as the backend starts.
+//! When an account is removed, or signed in again on another device, the core
+//! deletes its directory on the device it left if a runner serves it, and tells
+//! the starter of the core that holds the device (`Starter::account_left`). A
+//! directory that stays, as on a device that was away, goes when the device's
+//! runner connects anew.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -56,36 +57,35 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use jush_core_device_access::account_machines::{CloudError, MachineAccess, machines_of};
-use jush_core_providers::vault::entries::{Vault, VaultStores};
+use jush_core_device_access::keeper::Asks;
+use jush_core_providers::vault::entries::Vault;
 use jush_core_store::StorageError;
-use jush_core_store::devices::ManagedMachine;
 use jush_core_sync::Part;
 use jush_plugin_host::Lost;
 use jush_provider_common::ProviderRuntime;
+use jush_provider_common::credentials::AccountDevice;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_provider_registry::registry::ProviderRegistry;
 use jush_web_api_protocol::ids::CredentialId;
-use jush_runner_client::{Link, RemoteDevice, ResidentCallError, ResidentRequest, WeakLink};
+use jush_runner_client::{Admission, Link, RemoteDevice, ResidentCallError, ResidentRequest, WeakLink};
 use jush_core_devices::command_context::{command_context, provider_context};
 use jush_command_package_subscription_cli_protocol::{
     Installed, Operation, PACKAGE, Release, Reply, SqliteQueryRequest, SqliteRows, SqliteValue,
     Status, StatusRequest,
 };
 use jush_command_protocol::{CommandCaller, CommandContext};
+use jush_device_paths::DevicePaths;
 use jush_device_interface::{
     FileContents, Device as _, DeviceError, DeviceErrorKind, MkdirOptions, Process, ProcessControl,
     ProcessEnd, ProcessOutput, RmOptions, Signal, SpawnEnv, SpawnError, SpawnErrorKind,
     SpawnRequest, WhenExists, WriteOptions,
 };
-use jush_provider_common::credentials::{AccountMachineRef, LoginPlace};
 use jush_provider_subscription_cli::{
-    AccountMachine, AccountWork, Cli, CliReleases, CliSite, CliStart, CliStarter, CliSystem, CliWork,
-    ConfigDir, IdleProcesses, MachineTarget, Placed, Placement, ReleaseError, StartError, StartStage,
+    AccountDevices, AccountWork, Cli, CliReleases, CliSite, CliStart, CliStarter, CliSystem, CliWork,
+    ConfigDir, DeviceTarget, IdleProcesses, Placed, Placement, ReleaseError, StartError, StartStage,
     StartSteps, Tail, WorkLease, close_process,
 };
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, ProxyId, UserId};
-use jush_web_api_protocol::settings::SubscriptionMachines;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
 use jush_runner_protocol::wire::DeviceDownload;
 use jush_shared_types::{DownloadProgress, StreamKind};
 use jush_web_api_protocol::providers::CliInstall;
@@ -98,8 +98,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::services::CoreServices;
-use crate::Core;
+use crate::{Core, ReachedDevice};
 use crate::cores::Cores;
+use crate::pool::Opener;
 
 /// The most an operation of the package answers: one JSON document.
 ///
@@ -175,8 +176,8 @@ pub(crate) enum ProcessWork {
     Account(ProviderId),
 }
 
-/// The machine the CLI `cli` is wanted on: its device, a handle to it, its
-/// home, and the context the package's operations run under.
+/// The device the CLI `cli` is wanted on: its id, a handle to it, its home,
+/// and the context the package's operations run under.
 #[derive(Clone)]
 struct CliTarget {
     cli: &'static Cli,
@@ -187,222 +188,146 @@ struct CliTarget {
 }
 
 impl CliTarget {
-    /// What the backend keeps the target's versions by.
+    /// What the core keeps the target's versions by.
     fn key(&self) -> VersionsKey {
         (self.device.clone(), self.cli.name)
     }
 }
 
-/// The machine an account's processes run on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MachineOf {
-    /// The Subscriptions machine, which the master's core holds.
-    Shared,
-    /// A machine of the account's own, which its owner's core holds.
-    Own { owner: UserId, device: DeviceId },
+/// The device an account's processes run on, with the user whose core holds
+/// it: two cores of a program may each have a device of one id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct HeldDevice {
+    holder: UserId,
+    device: DeviceId,
 }
 
-/// The machines subscription accounts run on, as every core reaches them:
-/// the Subscriptions machine through the master's core, and a machine of an
-/// account's own through its owner's (`crates/backend-cloud/src/lib.rs`). It
-/// serves a sign-in and a usage probe from any thread.
+/// The devices subscription accounts' CLIs run on, as every core reaches
+/// them: each through the core that holds it. It serves a sign-in and a usage
+/// probe from any thread.
 #[derive(Clone)]
-pub struct SubscriptionsMachine {
+pub struct CliDevices {
     cores: Arc<dyn Cores>,
-    /// The vault, whose stores hold the accounts, the machines' records and
-    /// the server's choice of machines.
+    /// Whoever runs the cores, which names the core that holds a device.
+    opener: Arc<dyn Opener>,
+    /// The vault, whose stores hold the accounts and the devices they name.
     vault: Vault,
-    /// The master, read once: an instance's master never changes.
-    master: Arc<tokio::sync::OnceCell<UserId>>,
-    /// The Subscriptions machine's idle processes, of every user's runtimes.
-    idle: Arc<IdleProcesses>,
-    /// The idle processes of each machine of an account's own, by its device.
-    own_idle: Arc<Mutex<HashMap<DeviceId, Arc<IdleProcesses>>>>,
-    /// The machines sign-ins made, each held until an account names it.
-    signing_in: Arc<Mutex<HashSet<DeviceId>>>,
+    /// The idle processes of each device, of every user's runtimes.
+    idle: Arc<Mutex<HashMap<HeldDevice, Arc<IdleProcesses>>>>,
 }
 
-/// Locks state the machines share across threads; a section only reads or
+/// Locks state the devices share across threads; a section only reads or
 /// replaces entries.
 fn locked<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl SubscriptionsMachine {
-    pub fn new(cores: Arc<dyn Cores>, vault: Vault) -> Self {
+impl CliDevices {
+    pub fn new(cores: Arc<dyn Cores>, opener: Arc<dyn Opener>, vault: Vault) -> Self {
         Self {
             cores,
+            opener,
             vault,
-            master: Arc::default(),
             idle: Arc::default(),
-            own_idle: Arc::default(),
-            signing_in: Arc::default(),
         }
     }
 
-    /// The idle processes of `machine`, of every runtime whose processes
+    /// The idle processes of `device`, of every runtime whose processes
     /// start there.
-    fn idle_of(&self, machine: &MachineOf) -> Arc<IdleProcesses> {
-        match machine {
-            MachineOf::Shared => self.idle.clone(),
-            MachineOf::Own { device, .. } => locked(&self.own_idle)
-                .entry(device.clone())
-                .or_default()
-                .clone(),
+    fn idle_of(&self, device: &HeldDevice) -> Arc<IdleProcesses> {
+        locked(&self.idle).entry(device.clone()).or_default().clone()
+    }
+
+    /// The idle processes of every device.
+    fn every_idle(&self) -> Vec<Arc<IdleProcesses>> {
+        locked(&self.idle).values().cloned().collect()
+    }
+
+    /// `device` with the core that holds it: the one whoever runs the cores
+    /// names, else `owner`'s, the user whose entry's account runs there.
+    async fn held(&self, owner: UserId, device: DeviceId) -> Result<HeldDevice, StartError> {
+        let holder = self
+            .opener
+            .device_holder(&device)
+            .await
+            .map_err(|error| StartError(format!("The device's holder could not be read: {error}")))?
+            .unwrap_or(owner);
+        Ok(HeldDevice { holder, device })
+    }
+
+    /// The device a sign-in or an account names, with the core that holds it.
+    async fn held_of(&self, device: AccountDevice) -> Result<HeldDevice, StartError> {
+        let owner = UserId::try_from(device.owner).map_err(|error| StartError(error.to_string()))?;
+        let id = DeviceId::try_from(device.id).map_err(|error| StartError(error.to_string()))?;
+        self.held(owner, id).await
+    }
+
+    /// The users whose accounts may run on `device`: everyone for one whoever
+    /// runs the cores names the holder of, else the holder alone.
+    async fn users_on(&self, device: &HeldDevice) -> Result<Vec<UserId>, StorageError> {
+        match self.opener.device_holder(&device.device).await? {
+            Some(_) => self.vault.stores().users().await,
+            None => Ok(vec![device.holder.clone()]),
         }
     }
 
-    /// The idle processes of every machine.
-    fn every_idle(&self) -> Vec<Arc<IdleProcesses>> {
-        let own = locked(&self.own_idle);
-        std::iter::once(self.idle.clone())
-            .chain(own.values().cloned())
-            .collect()
+    /// The ids of the accounts that name `device`, each once, whose
+    /// directories there are theirs; every other account directory there is
+    /// left over.
+    async fn account_ids_on(&self, device: &HeldDevice) -> Result<HashSet<String>, StorageError> {
+        let stores = self.vault.stores();
+        let mut ids = HashSet::new();
+        for user in self.users_on(device).await? {
+            ids.extend(stores.store_of(&user).await?.account_ids_on(device.device.clone()).await?);
+        }
+        Ok(ids)
     }
 
     /// Where the account `account` of `entry` runs its processes; none for
     /// an account that no longer exists.
-    async fn place(&self, entry: &ProviderId, account: &str) -> Result<Option<MachineOf>, StartError> {
+    async fn place(&self, entry: &ProviderId, account: &str) -> Result<Option<HeldDevice>, StartError> {
         let id = CredentialId::try_from(account.to_owned()).map_err(|error| StartError(error.to_string()))?;
-        let read = |error: StorageError| StartError(format!("The account's machine could not be read: {error}"));
+        let read = |error: StorageError| StartError(format!("The account's device could not be read: {error}"));
         let place = self
             .vault
             .store_of(entry)
             .await
             .map_err(read)?
-            .account_place(entry.clone(), id)
+            .account_device(entry.clone(), id)
             .await
             .map_err(read)?;
-        Ok(place.map(|(owner, device)| match device {
-            Some(device) => MachineOf::Own { owner, device },
-            None => MachineOf::Shared,
-        }))
+        match place {
+            None => Ok(None),
+            Some((owner, Some(device))) => Ok(Some(self.held(owner, device).await?)),
+            Some((_, None)) => Err(StartError(
+                "The account names no device to run on. Sign in to it again.".into(),
+            )),
+        }
     }
 
     /// Where the account `account` of `entry` runs its processes; an
     /// account that no longer exists runs none.
-    async fn place_of(&self, entry: &ProviderId, account: &str) -> Result<MachineOf, StartError> {
+    async fn place_of(&self, entry: &ProviderId, account: &str) -> Result<HeldDevice, StartError> {
         self.place(entry, account)
             .await?
             .ok_or_else(|| StartError("The account was removed".into()))
     }
 
-    /// The machine a sign-in at `place` runs on: the Subscriptions machine
-    /// when the server shares it and the sign-in names no proxy, else a new
-    /// machine of the account's own, with the hold that keeps it until the
-    /// account names it.
-    async fn sign_in_machine(
-        &self,
-        place: LoginPlace,
-    ) -> Result<(MachineOf, Option<AccountMachineRef>), StartError> {
-        let machines = self
-            .vault
-            .stores()
-            .subscription_machines()
-            .await
-            .map_err(|error| StartError(format!("The server's settings could not be read: {error}")))?;
-        if machines == SubscriptionMachines::Shared && place.proxy.is_none() {
-            return Ok((MachineOf::Shared, None));
-        }
-        let invalid = |error: String| StartError(error);
-        let owner = UserId::try_from(place.owner).map_err(|error| invalid(error.to_string()))?;
-        let proxy = place
-            .proxy
-            .map(ProxyId::try_from)
-            .transpose()
-            .map_err(|error| invalid(error.to_string()))?;
-        let device = DeviceId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
-        // The machine is held before its record exists, so no removal of
-        // the machines nobody names takes it meanwhile.
-        locked(&self.signing_in).insert(device.clone());
-        let hold = Arc::new(SignInHold {
-            machines: self.clone(),
-            owner: owner.clone(),
-            device: device.clone(),
-        });
-        let made = |error: StorageError| StartError(format!("The account's machine could not be made: {error}"));
-        let store = self.vault.stores().store_of(&owner).await.map_err(made)?;
-        let created = match &proxy {
-            Some(id) => {
-                let name = store.create_account_machine(device.clone(), proxy.clone());
-                self.vault.naming_proxy(id, name).await.map_err(made)?
-            }
-            None => Some(store.create_account_machine(device.clone(), None).await.map_err(made)?),
-        };
-        if created.is_none() {
-            return Err(StartError("The account can't connect through this proxy".into()));
-        }
-        tracing::info!(event = "account_machine.created", device_id = %device, user = %owner, "a sign-in made a machine of the account's own");
-        let machine = AccountMachineRef {
-            id: device.as_str().to_owned(),
-            hold: Some(hold),
-        };
-        Ok((MachineOf::Own { owner, device }, Some(machine)))
-    }
-
-    /// Whether a sign-in holds the machine `device`.
-    fn signing_in(&self, device: &DeviceId) -> bool {
-        locked(&self.signing_in).contains(device)
-    }
-
-    /// Forgets what is kept of the removed machine `device`.
-    fn forget_machine(&self, device: &DeviceId) {
-        locked(&self.own_idle).remove(device);
-    }
-
-    /// Removes `owner`'s machines of accounts' own that no account names and
-    /// no sign-in holds, as a task of the owner's core; nobody waits for it.
-    pub fn sweep(&self, owner: UserId) {
-        // Outside a runtime, as when the backend's last task ended, nothing
-        // is removed; the next start removes it.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let cores = self.cores.clone();
-        runtime.spawn(async move {
-            // A core that is closing removes nothing; the next start does.
-            let _ = cores
-                .call(&owner, |core, _| async move { core.sweep_account_machines().await })
-                .await;
-        });
-    }
-
-    /// Sweeps the machines of every user who has one that no account names,
-    /// as the backend starts.
-    pub async fn sweep_every_owner(&self) {
-        let stores = self.vault.stores();
-        let users = match stores.users().await {
-            Ok(users) => users,
-            Err(error) => {
-                tracing::warn!(event = "account_machine.sweep_failed", %error, "the account machines nobody names could not be read");
-                return;
-            }
-        };
-        for user in users {
-            let unnamed = match stores.store_of(&user).await {
-                Ok(store) => store.unnamed_account_machines().await,
-                Err(error) => Err(error),
-            };
-            match unnamed {
-                Ok(unnamed) if unnamed.is_empty() => {}
-                Ok(_) => self.sweep(user),
-                Err(error) => {
-                    tracing::warn!(event = "account_machine.sweep_failed", user = %user, %error, "the account machines nobody names could not be read");
-                }
-            }
-        }
-    }
-
     /// Whether an account of another entry than `entry`, of any user, has
-    /// the id `account`, as the same vendor account in two users' entries
-    /// has: on the Subscriptions machine both are one directory.
-    async fn named_elsewhere(&self, account: CredentialId, entry: ProviderId) -> Result<bool, StartError> {
+    /// the id `account` on `device`, as the same vendor account in two users'
+    /// entries has: on one device both are one directory.
+    async fn named_elsewhere(
+        &self,
+        account: CredentialId,
+        entry: ProviderId,
+        device: HeldDevice,
+    ) -> Result<bool, StartError> {
         let read = |error: StorageError| StartError(format!("The account's records could not be read: {error}"));
         let stores = self.vault.stores();
-        for user in stores.users().await.map_err(read)? {
+        for user in self.users_on(&device).await.map_err(read)? {
             let store = stores.store_of(&user).await.map_err(read)?;
             if store
-                .credential_named_elsewhere(account.clone(), entry.clone())
+                .credential_named_elsewhere(account.clone(), entry.clone(), device.device.clone())
                 .await
                 .map_err(read)?
             {
@@ -412,102 +337,87 @@ impl SubscriptionsMachine {
         Ok(false)
     }
 
-    async fn master(&self) -> Result<UserId, StartError> {
-        self.master
-            .get_or_try_init(|| async {
-                self.vault
-                    .stores()
-                    .master()
+    /// Tells the starter of the core that holds `device` that an account of
+    /// `owner`'s left it, as a task: nobody waits for it.
+    pub fn left(&self, owner: UserId, device: DeviceId) {
+        // Outside a runtime, as when the last task ended, nobody is told.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let devices = self.clone();
+        runtime.spawn(async move {
+            let told = async {
+                let held = devices.held(owner, device.clone()).await?;
+                devices
+                    .on_device(&held, move |core, _| async move {
+                        core.starter().account_left(&device).await;
+                    })
                     .await
-                    .map_err(|error| StartError(format!("The instance's master could not be read: {error}")))?
-                    .ok_or_else(|| StartError("The instance has no master yet".into()))
-            })
-            .await
-            .cloned()
+            };
+            if let Err(error) = told.await {
+                tracing::warn!(event = "subscription_cli_account.left_untold", %error, "the holder of a device an account left was not told");
+            }
+        });
     }
 
-    /// Runs `work` on the core that holds `machine`, and answers its result.
+    /// Runs `work` on the core that holds `device`, and answers its result.
     /// Dropping the answer cancels the token `work` receives.
-    async fn on_machine<F, Fut, T>(&self, machine: &MachineOf, work: F) -> Result<T, StartError>
+    async fn on_device<F, Fut, T>(&self, device: &HeldDevice, work: F) -> Result<T, StartError>
     where
         F: FnOnce(Rc<Core>, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = T> + 'static,
         T: Send + 'static,
     {
-        let holder = match machine {
-            MachineOf::Shared => self.master().await?,
-            MachineOf::Own { owner, .. } => owner.clone(),
-        };
         self.cores
-            .call(&holder, work)
+            .call(&device.holder, work)
             .await
             .map_err(|error| StartError(error.to_string()))
     }
 }
 
-/// A sign-in's hold of the machine it made, which keeps the machine from
-/// being removed as one no account names. Dropping its last copy lets the
-/// machine go unless an account names it by then.
-struct SignInHold {
-    machines: SubscriptionsMachine,
-    owner: UserId,
-    device: DeviceId,
-}
-
-impl Drop for SignInHold {
-    fn drop(&mut self) {
-        locked(&self.machines.signing_in).remove(&self.device);
-        self.machines.sweep(self.owner.clone());
-    }
-}
-
-/// Where the Subscriptions machine is once the master's core has started,
-/// which every core and every CLI's family read; empty before then,
-/// and in a backend without cores. Its clones share it.
+/// Where the CLI devices are once the cores have started, which every core
+/// and every CLI's family read; empty before then. Its clones share it.
 #[derive(Clone, Default)]
-pub struct MachineSlot(Arc<std::sync::OnceLock<SubscriptionsMachine>>);
+pub struct CliDevicesSlot(Arc<std::sync::OnceLock<CliDevices>>);
 
-impl MachineSlot {
-    /// Puts `machine` there, once: a second is refused and the first kept,
+impl CliDevicesSlot {
+    /// Puts `devices` there, once: a second is refused and the first kept,
     /// which the answer says.
-    pub fn set(&self, machine: SubscriptionsMachine) -> bool {
-        self.0.set(machine).is_ok()
+    pub fn set(&self, devices: CliDevices) -> bool {
+        self.0.set(devices).is_ok()
     }
 
-    /// The machine; none before the master's core has started.
-    pub fn get(&self) -> Option<SubscriptionsMachine> {
+    /// The devices; none before the cores have started.
+    pub fn get(&self) -> Option<CliDevices> {
         self.0.get().cloned()
     }
 
-    /// The machine as account work reaches it, which a CLI's family gives
-    /// its providers; none before the master's core has started.
-    pub fn account_machine(&self) -> Option<Arc<dyn AccountMachine>> {
-        self.get().map(|machine| Arc::new(machine) as Arc<dyn AccountMachine>)
+    /// The devices as account work reaches them, which a CLI's family gives
+    /// its providers; none before the cores have started.
+    pub fn account_devices(&self) -> Option<Arc<dyn AccountDevices>> {
+        self.get().map(|devices| Arc::new(devices) as Arc<dyn AccountDevices>)
     }
 }
 
-impl AccountMachine for SubscriptionsMachine {
+impl AccountDevices for CliDevices {
     fn run(
         &self,
         cli: &'static Cli,
         entry: String,
-        target: MachineTarget,
+        target: DeviceTarget,
         work: AccountWork,
     ) -> BoxFuture<'static, Result<(), StartError>> {
-        let machines = self.clone();
+        let devices = self.clone();
         Box::pin(async move {
             let entry = ProviderId::try_from(entry).map_err(|error| StartError(error.to_string()))?;
-            let (machine, sign_in, routine) = match target {
-                MachineTarget::Account(account) => (machines.place_of(&entry, &account).await?, None, false),
-                MachineTarget::Routine(account) => (machines.place_of(&entry, &account).await?, None, true),
-                MachineTarget::SignIn(place) => {
-                    let (machine, sign_in) = machines.sign_in_machine(place).await?;
-                    (machine, sign_in, false)
-                }
+            let (device, routine) = match target {
+                DeviceTarget::Account(account) => (devices.place_of(&entry, &account).await?, false),
+                DeviceTarget::Routine(account) => (devices.place_of(&entry, &account).await?, true),
+                DeviceTarget::SignIn(device) => (devices.held_of(device).await?, false),
             };
-            let on = machine.clone();
-            machines
-                .on_machine(&machine, move |core, abandoned| async move {
+            let on = device.device.clone();
+            devices
+                .on_device(&device, move |core, abandoned| async move {
                     let context = match provider_context(core.store(), &entry).await {
                         Ok(context) => context,
                         Err(error) => {
@@ -516,50 +426,51 @@ impl AccountMachine for SubscriptionsMachine {
                         }
                     };
                     let placement =
-                        MachinePlacement::placement(Rc::downgrade(&core), context, cli, entry, on, sign_in, routine);
+                        DevicePlacement::placement(Rc::downgrade(&core), context, cli, entry, on, routine);
                     work(placement, abandoned).await;
                 })
                 .await
         })
     }
 
-    fn remove_account(&self, entry: String, account: String) -> BoxFuture<'static, Result<(), StartError>> {
-        let machines = self.clone();
+    fn remove_account(
+        &self,
+        entry: String,
+        account: String,
+        device: Option<AccountDevice>,
+    ) -> BoxFuture<'static, Result<(), StartError>> {
+        let devices = self.clone();
         Box::pin(async move {
-            let entry = ProviderId::try_from(entry).map_err(|error| StartError(error.to_string()))?;
-            // An account on a machine of its own stops its processes now, and
-            // its machine goes with its storage once no account names it.
-            if let Some(MachineOf::Own { owner, device }) = machines.place(&entry, &account).await? {
-                let machine = MachineOf::Own { owner, device: device.clone() };
-                return machines
-                    .on_machine(&machine, move |core, _| async move {
-                        let gates = core.subscription_cli().gates.clone();
-                        gates.retire(&device, &account).await;
-                    })
-                    .await;
-            }
-            let account = CredentialId::try_from(account).map_err(|error| StartError(error.to_string()))?;
-            // A directory another entry's account still names stays, and so
-            // do that account's processes: no machine is woken and no gate
-            // taken for it.
-            if machines.named_elsewhere(account.clone(), entry.clone()).await? {
+            // An account that names no device has nothing on one.
+            let Some(device) = device else {
+                return Ok(());
+            };
+            let invalid = |error: String| StartError(error);
+            let entry = ProviderId::try_from(entry).map_err(|error| invalid(error.to_string()))?;
+            let account = CredentialId::try_from(account).map_err(|error| invalid(error.to_string()))?;
+            // The entry may be gone by now: the device names its owner.
+            let held = devices.held_of(device).await?;
+            // A directory another entry's account still names stays, and so do
+            // that account's processes: nothing of it is asked or closed.
+            if devices.named_elsewhere(account.clone(), entry.clone(), held.clone()).await? {
                 tracing::info!(event = "subscription_cli_account.directory_kept", account = %account, reason = "named_elsewhere", "a removed account's directory stays for another entry's account of the same id");
                 return Ok(());
             }
-            let reading = machines.clone();
-            machines
-                .on_machine(&MachineOf::Shared, move |core, _| async move {
-                    let access = machines_of(&*core)
-                        .map_err(|error| StartError(error.to_string()))?
-                        .subscriptions_access()
-                        .await
-                        .map_err(|error| StartError(error.to_string()))?;
+            let (reading, device) = (devices.clone(), held.clone());
+            devices
+                .on_device(&held, move |core, _| async move {
                     let gates = core.subscription_cli().gates.clone();
+                    // A device that is away keeps the directory, which its
+                    // next connection cleans; its processes stop all the same.
+                    let Some(access) = core.cli_device_now(&device.device).await? else {
+                        gates.retire(&device.device, account.as_str()).await;
+                        return Ok(());
+                    };
                     // Read again under the account's gate, so that no other
                     // entry's sign-in of the same account adopts the
                     // directory between the reading and the deletion.
                     let named = account.clone();
-                    let again = async move { reading.named_elsewhere(named, entry).await };
+                    let again = async move { reading.named_elsewhere(named, entry, device).await };
                     gates.remove(&access, account.as_str(), again).await
                 })
                 .await?
@@ -567,18 +478,13 @@ impl AccountMachine for SubscriptionsMachine {
     }
 
     fn takes_routine_work(&self, entry: String, account: String) -> BoxFuture<'static, Result<bool, StartError>> {
-        let machines = self.clone();
+        let devices = self.clone();
         Box::pin(async move {
             let entry = ProviderId::try_from(entry).map_err(|error| StartError(error.to_string()))?;
-            let machine = machines.place_of(&entry, &account).await?;
-            let MachineOf::Own { device, .. } = &machine else {
-                return Ok(true);
-            };
-            let device = device.clone();
-            machines
-                .on_machine(&machine, move |core, _| async move {
-                    machines_of(&*core).is_ok_and(|cloud| cloud.account_machine_runs(&device))
-                })
+            let held = devices.place_of(&entry, &account).await?;
+            let device = held.device.clone();
+            devices
+                .on_device(&held, move |core, _| async move { core.devices().link(&device).is_some() })
                 .await
         })
     }
@@ -586,17 +492,17 @@ impl AccountMachine for SubscriptionsMachine {
 
 /// The placement of a provider's process for a user's conversation or
 /// entry: every start reads where its account runs and crosses once to the
-/// core that holds that machine, which starts the process there and relays
+/// core that holds that device, which starts the process there and relays
 /// it back as `Send` pipe ends.
 pub(crate) struct CrossPlacement {
     core: Weak<Core>,
     work: ProcessWork,
     cli: &'static Cli,
-    machines: SubscriptionsMachine,
+    devices: CliDevices,
     entry: ProviderId,
-    /// The machine of the account the last start was for, which the work's
+    /// The device of the account the last start was for, which the work's
     /// lease and the idle processes are of.
-    machine: RefCell<MachineOf>,
+    device: RefCell<HeldDevice>,
 }
 
 impl CrossPlacement {
@@ -615,28 +521,25 @@ impl CrossPlacement {
             .cli(entry)
             .ok_or_else(|| format!("The provider family {} runs no process Jush places", entry.family))?;
         // A core that is gone starts nothing.
-        let machines = core.upgrade().and_then(|core| core.subscriptions_machine());
-        let placement: Rc<dyn Placement> = match machines {
-            Some(machines) => {
-                // A provider built without an account starts its processes
-                // on the Subscriptions machine.
-                let machine = match account {
-                    Some(account) => machines
-                        .place_of(&entry.id, account.as_str())
-                        .await
-                        .map_err(|error| error.0)?,
-                    None => MachineOf::Shared,
-                };
+        let devices = core.upgrade().and_then(|core| core.cli_devices());
+        let placement: Rc<dyn Placement> = match (devices, account) {
+            (Some(devices), Some(account)) => {
+                let device = devices
+                    .place_of(&entry.id, account.as_str())
+                    .await
+                    .map_err(|error| error.0)?;
                 Rc::new(Self {
                     core,
                     work,
                     cli,
-                    machines,
+                    devices,
                     entry: entry.id.clone(),
-                    machine: RefCell::new(machine),
+                    device: RefCell::new(device),
                 })
             }
-            None => Rc::new(Unplaced),
+            // A provider without an account has no device to start on.
+            (Some(_), None) => Rc::new(Unplaced(format!("Sign in to an account to use {}", cli.name))),
+            (None, _) => Rc::new(Unplaced("The account's device can't be reached here".into())),
         };
         registry
             .process_runtime(entry, account, placement)
@@ -671,21 +574,21 @@ impl Placement for CrossPlacement {
             let context = self.context(&core).await?;
             drop(core);
             // Where the account runs is read at every start, so a process
-            // never starts on a machine the account moved from.
-            let machine = match &work {
+            // never starts on a device the account moved from.
+            let device = match &work {
                 CliWork::Account { account, .. } => {
-                    let machine = self.machines.place_of(&self.entry, account).await?;
-                    self.machine.replace(machine.clone());
-                    machine
+                    let device = self.devices.place_of(&self.entry, account).await?;
+                    self.device.replace(device.clone());
+                    device
                 }
-                CliWork::Login => self.machine.borrow().clone(),
+                CliWork::Login => self.device.borrow().clone(),
             };
             let (staged, mut reached) = mpsc::unbounded_channel();
             let cli = self.cli;
             let entry = self.entry.clone();
-            let on = machine.clone();
-            let started = self.machines.on_machine(&machine, move |core, abandoned| async move {
-                let placement = MachinePlacement::new(Rc::downgrade(&core), context, cli, entry, on, None);
+            let on = device.device.clone();
+            let started = self.devices.on_device(&device, move |core, abandoned| async move {
+                let placement = DevicePlacement::new(Rc::downgrade(&core), context, cli, entry, on);
                 let stages = move |stage| {
                     // A start nobody waits for reports to nobody.
                     let _ = staged.send(stage);
@@ -712,14 +615,14 @@ impl Placement for CrossPlacement {
 
     fn work(&self) -> WorkLease {
         let (held, released) = oneshot::channel::<()>();
-        let machines = self.machines.clone();
-        let machine = self.machine.borrow().clone();
+        let devices = self.devices.clone();
+        let device = self.device.borrow().clone();
         if let Some(core) = self.core.upgrade() {
             core.tasks().spawn_local(async move {
-                let on = machine.clone();
-                let held = machines
-                    .on_machine(&machine, move |core, _| async move {
-                        let lease = MachinePlacement::lease(&core, &on, false);
+                let on = device.device.clone();
+                let held = devices
+                    .on_device(&device, move |core, _| async move {
+                        let lease = DevicePlacement::lease(&core, &on, false);
                         // The lease is held until the user's side lets go.
                         core.tasks().spawn_local(async move {
                             let _lease = lease;
@@ -728,7 +631,7 @@ impl Placement for CrossPlacement {
                     })
                     .await;
                 if let Err(error) = held {
-                    tracing::warn!(event = "subscriptions_machine.hold_failed", step = "work", %error, "an account's machine was not held for work");
+                    tracing::warn!(event = "subscription_cli_device.hold_failed", step = "work", %error, "an account's device was not held for work");
                 }
             });
         }
@@ -736,13 +639,14 @@ impl Placement for CrossPlacement {
     }
 
     fn idle(&self) -> Arc<IdleProcesses> {
-        self.machines.idle_of(&self.machine.borrow())
+        self.devices.idle_of(&self.device.borrow())
     }
 }
 
-/// The placement of a core that has no Subscriptions machine to reach, as in
-/// a backend that has no cores: every start fails.
-struct Unplaced;
+/// The placement of a provider that has no device to start on, as one
+/// without an account, or of a core that reaches no CLI devices: every start
+/// fails with its sentence.
+struct Unplaced(String);
 
 impl Placement for Unplaced {
     fn start<'a>(
@@ -751,7 +655,7 @@ impl Placement for Unplaced {
         _: CliStarter,
         _: &'a dyn Fn(StartStage),
     ) -> LocalBoxFuture<'a, Result<Placed, StartError>> {
-        Box::pin(async { Err(StartError("The Subscriptions machine is not available".into())) })
+        Box::pin(async { Err(StartError(self.0.clone())) })
     }
 
     fn work(&self) -> WorkLease {
@@ -764,7 +668,7 @@ impl Placement for Unplaced {
     }
 }
 
-/// A process the master's core started and relays: its standard streams
+/// A process the holding core started and relays: its standard streams
 /// and its end as `Send` pipe ends, its companion's alike, its directory, and
 /// how long each step of its start took.
 struct Relayed {
@@ -826,7 +730,7 @@ impl Pipes {
             control: Box::new(RelayedControl(control)),
             exit: async move {
                 exit.await.unwrap_or_else(|_| {
-                    ProcessEnd::Lost("the Subscriptions machine's relay of the process ended".into())
+                    ProcessEnd::Lost("the holding core's relay of the process ended".into())
                 })
             }
             .boxed_local(),
@@ -835,7 +739,7 @@ impl Pipes {
 }
 
 /// The user's side of a relayed process's control; dropping it closes the
-/// process on the machine, SIGTERM first.
+/// process on the device, SIGTERM first.
 struct RelayedControl(mpsc::UnboundedSender<Order>);
 
 impl RelayedControl {
@@ -941,7 +845,7 @@ impl ConfigDir for RelayedDir {
     }
 }
 
-/// Starts relaying `placed`, a process the master's core started, holding its
+/// Starts relaying `placed`, a process the holding core started, holding its
 /// account's gate (`hold`), as a task of that core.
 ///
 /// - Its output goes to the pipe, and the user's side's orders reach its
@@ -1101,8 +1005,8 @@ impl RelayEnds {
     }
 }
 
-/// The accounts whose processes run on the Subscriptions machine, of every CLI,
-/// each with its gate, which the master's core keeps.
+/// The accounts whose processes run on its device, of every CLI,
+/// each with its gate, which the holding core keeps.
 ///
 /// Every process of an account holds its gate shared, from before its directory
 /// is readied until the directory the process made of its own is removed.
@@ -1114,7 +1018,7 @@ impl RelayEnds {
 /// 2. It closes every process holding the gate and waits for them.
 /// 3. Only then does it change the account's directory.
 ///
-/// An account's gate is of the machine its directory is on.
+/// An account's gate is of the device its directory is on.
 #[derive(Default)]
 pub(crate) struct AccountGates(RefCell<HashMap<(DeviceId, String), Rc<AccountGate>>>);
 
@@ -1142,40 +1046,36 @@ struct AccountHold {
 }
 
 impl AccountGates {
-    fn gate(&self, machine: &DeviceId, account: &str) -> Rc<AccountGate> {
+    fn gate(&self, device: &DeviceId, account: &str) -> Rc<AccountGate> {
         self.0
             .borrow_mut()
-            .entry((machine.clone(), account.to_owned()))
+            .entry((device.clone(), account.to_owned()))
             .or_default()
             .clone()
     }
 
-    /// Whether `account` on `machine` has a gate: the core started a
-    /// process of it or changed it since the backend started.
-    fn has(&self, machine: &DeviceId, account: &str) -> bool {
-        self.0.borrow().contains_key(&(machine.clone(), account.to_owned()))
+    /// Whether `account` was removed on `device` since the backend started;
+    /// none for one the core neither started a process of nor changed.
+    fn removed(&self, device: &DeviceId, account: &str) -> Option<bool> {
+        let key = (device.clone(), account.to_owned());
+        self.0.borrow().get(&key).map(|gate| gate.removed.get())
     }
 
     /// A gate made only for cleanup must let the next connection retry a
     /// failed deletion. A start or adoption waiting for it holds a copy.
-    fn forget_cleanup_gate(&self, machine: &DeviceId, account: &str) {
-        let key = (machine.clone(), account.to_owned());
+    fn forget_cleanup_gate(&self, device: &DeviceId, account: &str) {
+        let key = (device.clone(), account.to_owned());
         let mut gates = self.0.borrow_mut();
         if gates.get(&key).is_some_and(|gate| Rc::strong_count(gate) == 1) {
             gates.remove(&key);
         }
     }
 
-    /// Drops the gates of the removed machine `machine`.
-    fn forget_machine(&self, machine: &DeviceId) {
-        self.0.borrow_mut().retain(|(of, _), _| of != machine);
-    }
-
-    /// Holds `account`'s gate on `machine` for a process, once no change of
+    /// Holds `account`'s gate on `device` for a process, once no change of
     /// it is under way or waiting; a start that waited for the account's
     /// removal fails.
-    async fn hold(&self, machine: &DeviceId, account: &str) -> Result<AccountHold, StartError> {
-        let gate = self.gate(machine, account);
+    async fn hold(&self, device: &DeviceId, account: &str) -> Result<AccountHold, StartError> {
+        let gate = self.gate(device, account);
         let shared = match gate.lock.clone().try_read_owned() {
             Ok(shared) => shared,
             Err(_) => {
@@ -1208,10 +1108,10 @@ impl AccountGates {
     /// went. Dropping the future before that gives the change up.
     async fn whole(
         &self,
-        machine: &DeviceId,
+        device: &DeviceId,
         account: &str,
     ) -> (Rc<AccountGate>, tokio::sync::OwnedRwLockWriteGuard<()>) {
-        let gate = self.gate(machine, account);
+        let gate = self.gate(device, account);
         let whole = gate.lock.clone().write_owned();
         tokio::pin!(whole);
         // The first poll queues the change, and a later one finds it
@@ -1225,17 +1125,19 @@ impl AccountGates {
     }
 
     /// Deletes the directory of the removed account `account` on the
-    /// machine `access` reaches, once no process of it runs or starts;
+    /// device `access` reaches, once no process of it runs or starts;
     /// the starts that waited then fail. A deletion that fails leaves the
-    /// account as it was.
+    /// account as it was; a device that takes no work now keeps the directory,
+    /// which its next connection cleans.
     async fn remove(
         &self,
-        access: &MachineAccess,
+        access: &CliDevice,
         account: &str,
         named_elsewhere: impl Future<Output = Result<bool, StartError>>,
     ) -> Result<(), StartError> {
-        let directory = account_dir(&format!("{}/accounts", access.home), account)?;
-        let (gate, _whole) = self.whole(&access.device.id, account).await;
+        let paths = access.remote.identity().paths;
+        let directory = account_dir(paths, &access.accounts(), account)?;
+        let (gate, _whole) = self.whole(&access.device, account).await;
         if named_elsewhere.await? {
             tracing::info!(event = "subscription_cli_account.directory_kept", account, reason = "named_elsewhere", "a removed account's directory stays for another entry's account of the same id");
             return Ok(());
@@ -1244,38 +1146,168 @@ impl AccountGates {
             recursive: true,
             force: true,
         };
-        access.remote.fs().rm(&directory, options).await.map_err(|error| {
-            StartError(format!("The account's directory could not be deleted on the Subscriptions machine: {error}"))
-        })?;
+        match access.remote.fs().rm(&directory, options).await {
+            Ok(()) => {}
+            Err(error) if is_away(&error) => {
+                tracing::info!(event = "subscription_cli_account.directory_kept", account, reason = "device_away", %error, "a removed account's directory stays until its device connects anew");
+            }
+            Err(error) => {
+                return Err(StartError(format!(
+                    "The account's directory could not be deleted on its device: {error}"
+                )));
+            }
+        }
         gate.removed.set(true);
         Ok(())
     }
 
     /// Stops the processes of the removed account `account` on its own
-    /// machine `machine`, which goes whole once no account names it; the
+    /// device `device`, which goes whole once no account names it; the
     /// starts that waited then fail.
-    async fn retire(&self, machine: &DeviceId, account: &str) {
-        let (gate, _whole) = self.whole(machine, account).await;
+    async fn retire(&self, device: &DeviceId, account: &str) {
+        let (gate, _whole) = self.whole(device, account).await;
         gate.removed.set(true);
     }
 }
 
-/// An account's machine as the core that holds it starts a process on it, for
+/// Whether `error` says that the device takes no work now: its runner went
+/// away, or its keeper is changing its state.
+fn is_away(error: &DeviceError) -> bool {
+    matches!(error.kind, DeviceErrorKind::Offline | DeviceErrorKind::Unavailable)
+}
+
+/// A device as the core that holds it reaches it for CLI work: a handle that
+/// starts in its home, and the hold that keeps it running while this lives.
+pub(crate) struct CliDevice {
+    device: DeviceId,
+    remote: RemoteDevice,
+    /// The home directory the device's runner reported.
+    home: String,
+    /// The directory the accounts' directories and the processes' working
+    /// directory are in ([`Core::cli_directory`]).
+    directory: String,
+    /// Held while this lives; none for routine work, which holds nothing.
+    _reached: Option<ReachedDevice>,
+}
+
+impl CliDevice {
+    /// The directory of the accounts' directories.
+    fn accounts(&self) -> String {
+        self.remote.identity().paths.join(&self.directory, "accounts")
+    }
+
+    /// The working directory of every CLI process.
+    fn run_dir(&self) -> String {
+        self.remote.identity().paths.join(&self.directory, "run")
+    }
+}
+
+impl Core {
+    /// `device` for CLI work if a runner serves it now, which starts nothing:
+    /// each operation takes what its keeper's operations take; none when no
+    /// runner serves it.
+    pub(crate) async fn cli_device_now(&self, device: &DeviceId) -> Result<Option<CliDevice>, StartError> {
+        if self.devices().link(device).is_none() {
+            return Ok(None);
+        }
+        let Some(home) = self.devices().home(device) else {
+            return Ok(None);
+        };
+        let admission = match self.starter().keeper() {
+            Some(keeper) if keeper.keeps(device) => match keeper.operation_admission(device).await {
+                Ok(admission) => admission,
+                Err(_) => return Ok(None),
+            },
+            _ => Admission::Free,
+        };
+        let remote = self.devices().machine_device(device, home.clone(), admission);
+        let directory = self.cli_directory(device, &home, &remote).await?;
+        Ok(Some(CliDevice {
+            device: device.clone(),
+            remote,
+            home,
+            directory,
+            _reached: None,
+        }))
+    }
+
+    /// The directory on `device`, which `remote` reaches and whose home is
+    /// `home`, that holds what the CLIs keep there: `accounts` and `run`.
+    ///
+    /// A device that runs accounts alone has them in its home. The home of any
+    /// other device is a person's, whose directories of the same names are
+    /// theirs: there they are in `subscription-cli` beside the runner's scratch
+    /// directory, which goes with the runner.
+    async fn cli_directory(
+        &self,
+        device: &DeviceId,
+        home: &str,
+        remote: &RemoteDevice,
+    ) -> Result<String, StartError> {
+        let record = self
+            .store()
+            .device(device.clone())
+            .await
+            .map_err(|error| StartError(error.to_string()))?
+            .ok_or_else(|| StartError(format!("The device {device} was removed")))?;
+        if record.accounts_only {
+            return Ok(home.to_owned());
+        }
+        let identity = remote.identity();
+        identity
+            .paths
+            .parent(&identity.scratch_root)
+            .map(|runner| identity.paths.join(&runner, "subscription-cli"))
+            .ok_or_else(|| StartError(format!("The device {device} has not named its runner's directory")))
+    }
+
+    /// `device` for CLI work, held while the answer lives, as
+    /// [`Core::reach_device`] reaches it. `routine` work starts nothing, and
+    /// takes the device only while a runner serves it.
+    async fn cli_device(&self, device: &DeviceId, routine: bool) -> Result<CliDevice, StartError> {
+        if routine {
+            return self
+                .cli_device_now(device)
+                .await?
+                .ok_or_else(|| StartError("The account's device is not running".into()));
+        }
+        // A conversation's request waits for it, so a program that sets the
+        // device up as it starts it is done by then.
+        let reached = self
+            .reach_device(device, Asks::Conversation)
+            .await
+            .map_err(|error| StartError(error.message))?;
+        let away = || StartError(format!("The device {device} is not connected"));
+        let reached = reached.ok_or_else(away)?;
+        let home = reached.home.clone().ok_or_else(away)?;
+        let directory = self.cli_directory(device, &home, &reached.remote).await?;
+        Ok(CliDevice {
+            device: device.clone(),
+            remote: reached.remote.clone(),
+            home,
+            directory,
+            _reached: Some(reached),
+        })
+    }
+}
+
+/// An account's device as the core that holds it starts a process on it, for
 /// a user's start that crossed there or for a sign-in or a usage probe that
 /// runs there.
 ///
 /// Each start:
 ///
-/// 1. Wakes or admits the machine through its machine access.
-/// 2. Makes sure the machine has the CLI.
+/// 1. Starts and holds the device through its keeper, or finds its runner
+///    connected.
+/// 2. Makes sure the device has the CLI.
 /// 3. Makes the account's directory (handing an earlier release's sign-in over
 ///    into it once) and the process's own directory under it, or a sign-in's
 ///    new directory.
 /// 4. Writes the start's files and starts the process.
 ///
-/// It holds the machine's admission only until the process started; a process
-/// that is retained holds none afterwards.
-pub(crate) struct MachinePlacement {
+/// It holds the device only until the process started; a process that is
+/// retained holds none afterwards.
+pub(crate) struct DevicePlacement {
     core: Weak<Core>,
     /// The context the package's operations run under.
     context: CommandContext,
@@ -1283,31 +1315,26 @@ pub(crate) struct MachinePlacement {
     cli: &'static Cli,
     /// The entry whose accounts' processes it starts.
     entry: ProviderId,
-    /// The machine it starts them on, which the core holds.
-    machine: MachineOf,
-    /// The machine of the account's own a sign-in made, with its hold.
-    sign_in: Option<AccountMachineRef>,
-    /// Routine work, which a machine of the account's own takes only while
-    /// it runs.
+    /// The device it starts them on, which the core holds.
+    device: DeviceId,
+    /// Routine work, which a device takes only while a runner serves it.
     routine: bool,
 }
 
-impl MachinePlacement {
+impl DevicePlacement {
     pub(crate) fn new(
         core: Weak<Core>,
         context: CommandContext,
         cli: &'static Cli,
         entry: ProviderId,
-        machine: MachineOf,
-        sign_in: Option<AccountMachineRef>,
+        device: DeviceId,
     ) -> Self {
         Self {
             core,
             context,
             cli,
             entry,
-            machine,
-            sign_in,
+            device,
             routine: false,
         }
     }
@@ -1317,59 +1344,33 @@ impl MachinePlacement {
         context: CommandContext,
         cli: &'static Cli,
         entry: ProviderId,
-        machine: MachineOf,
-        sign_in: Option<AccountMachineRef>,
+        device: DeviceId,
         routine: bool,
     ) -> Rc<dyn Placement> {
         Rc::new(Self {
             routine,
-            ..Self::new(core, context, cli, entry, machine, sign_in)
+            ..Self::new(core, context, cli, entry, device)
         })
     }
 
-    /// `machine`, admitted by the core that holds it and woken when it is
-    /// stopped; for `routine` work, a machine of the account's own only while
-    /// it runs, checked and held in one step, so that no stop between them
-    /// lets the work start it again.
-    async fn access(core: &Core, machine: &MachineOf, routine: bool) -> Result<MachineAccess, StartError> {
-        let cloud = machines_of(core).map_err(|error| StartError(error.to_string()))?;
-        let admitted = match machine {
-            MachineOf::Shared => cloud.subscriptions_access().await,
-            MachineOf::Own { device, .. } if routine => {
-                return cloud
-                    .running_account_access(device)
-                    .ok_or_else(|| StartError("The account's machine is stopped".into()));
-            }
-            MachineOf::Own { device, .. } => cloud.account_access(device).await,
-        };
-        admitted.map_err(|error| match (machine, error) {
-            // A full capacity stops no other account's machine.
-            (MachineOf::Own { .. }, CloudError::Capacity) => StartError(
-                "The server runs as many account machines as it may at once. Try again when one stops.".into(),
-            ),
-            (_, error) => StartError(error.to_string()),
-        })
-    }
-
-    /// A hold of `machine` for work starting now, which wakes it when it is
-    /// stopped unless the work is `routine`, taken on the core that holds it.
-    fn lease(core: &Rc<Core>, machine: &MachineOf, routine: bool) -> WorkLease {
+    /// A hold of `device` for work starting now, which starts it unless the
+    /// work is `routine`, taken on the core that holds it.
+    fn lease(core: &Rc<Core>, device: &DeviceId, routine: bool) -> WorkLease {
         let (held, mut released) = oneshot::channel::<()>();
         let holder = core.clone();
-        let machine = machine.clone();
+        let device = device.clone();
         core.tasks().spawn_local(async move {
             let admitted = tokio::select! {
-                admitted = Self::access(&holder, &machine, routine) => admitted,
+                admitted = holder.cli_device(&device, routine) => admitted,
                 _ = &mut released => return,
             };
             match admitted {
-                // The admission keeps the machine running until the work
-                // lets go.
+                // The hold keeps the device running until the work lets go.
                 Ok(_access) => {
                     let _ = released.await;
                 }
                 Err(error) => {
-                    tracing::warn!(event = "subscriptions_machine.hold_failed", step = "access", %error, "an account's machine could not be held for work")
+                    tracing::warn!(event = "subscription_cli_device.hold_failed", step = "access", %error, "an account's device could not be held for work")
                 }
             }
         });
@@ -1377,8 +1378,8 @@ impl MachinePlacement {
     }
 }
 
-impl MachinePlacement {
-    /// Starts a process for `work` on the machine, as [`Placement::start`]
+impl DevicePlacement {
+    /// Starts a process for `work` on the device, as [`Placement::start`]
     /// says, and answers it raw, with its hold of its account's gate for an
     /// account's process, which is held from before the account's directory
     /// is readied: whoever takes the process relays it with the hold.
@@ -1393,7 +1394,7 @@ impl MachinePlacement {
                 .core
                 .upgrade()
                 .ok_or_else(|| StartError("The backend is shutting down".into()))?;
-            stages(StartStage::Machine);
+            stages(StartStage::Device);
             let cli = self.cli.name;
             // Each step's time, which the run's span carries.
             let mut steps = StartSteps::default();
@@ -1403,7 +1404,7 @@ impl MachinePlacement {
                 *into = now - step;
                 step = now;
             };
-            let access = Self::access(&core, &self.machine, self.routine).await?;
+            let access = core.cli_device(&self.device, self.routine).await?;
             lap(&mut steps.admit);
             let executable = core
                 .cli_executable_at(&access, &self.context, self.cli, stages)
@@ -1413,13 +1414,14 @@ impl MachinePlacement {
             stages(StartStage::Process);
             let fs = access.remote.fs();
             let made = |what: &str, error: DeviceError| {
-                StartError(format!("{cli}'s {what} could not be made on its machine: {error}"))
+                StartError(format!("{cli}'s {what} could not be made on its device: {error}"))
             };
-            let run_dir = format!("{}/run", access.home);
+            let paths = access.remote.identity().paths;
+            let run_dir = access.run_dir();
             fs.mkdir(&run_dir, MkdirOptions { recursive: true })
                 .await
                 .map_err(|error| made("run directory", error))?;
-            let accounts = format!("{}/accounts", access.home);
+            let accounts = access.accounts();
             fs.mkdir(&accounts, MkdirOptions { recursive: true })
                 .await
                 .map_err(|error| made("directory of accounts", error))?;
@@ -1427,20 +1429,21 @@ impl MachinePlacement {
             // as when the start is given up, removes what it made.
             let (config_dir, process_dir, mut dir, hold) = match work {
                 CliWork::Account { account, handover } => {
-                    let account_dir = account_dir(&accounts, &account)?;
+                    let account_dir = account_dir(paths, &accounts, &account)?;
                     // A change of the account under way or waiting goes
                     // first; this start then finds its directory as the
                     // change left it.
                     let gates = core.subscription_cli().gates.clone();
-                    let hold = gates.hold(&access.device.id, &account).await?;
-                    // A sign-in may have moved the account to another machine
+                    let hold = gates.hold(&access.device, &account).await?;
+                    // A sign-in may have moved the account to another device
                     // while this start waited: it fails rather than run the
                     // account where it no longer is.
-                    let machines = core
-                        .subscriptions_machine()
+                    let devices = core
+                        .cli_devices()
                         .ok_or_else(|| StartError("The backend is shutting down".into()))?;
-                    if machines.place(&self.entry, &account).await? != Some(self.machine.clone()) {
-                        return Err(StartError("The account moved to another machine. Try again.".into()));
+                    let place = devices.place(&self.entry, &account).await?;
+                    if place.is_none_or(|place| place.device != self.device) {
+                        return Err(StartError("The account moved to another device. Try again.".into()));
                     }
                     fs.mkdir(&account_dir, MkdirOptions { recursive: true })
                         .await
@@ -1454,14 +1457,14 @@ impl MachinePlacement {
                             .map_err(|error| made("handed-over sign-in", error))?;
                     }
                     let name = uuid::Uuid::new_v4().simple().to_string();
-                    let path = format!("{account_dir}/{}/{name}", self.cli.process_parent);
+                    let path = paths.join(&account_dir, &format!("{}/{name}", self.cli.process_parent));
                     fs.mkdir(&path, MkdirOptions { recursive: true })
                         .await
                         .map_err(|error| made("process's directory", error))?;
-                    let dir = MachineDir::new(
+                    let dir = DeviceDir::new(
                         &self.core,
                         &access.remote,
-                        &access.device.id,
+                        &access.device,
                         self.context.clone(),
                         path,
                         None,
@@ -1469,17 +1472,17 @@ impl MachinePlacement {
                     (account_dir, name, dir, Some(hold))
                 }
                 CliWork::Login => {
-                    let path = format!("{accounts}/.login-{}", uuid::Uuid::new_v4().simple());
+                    let path = paths.join(&accounts, &format!(".login-{}", uuid::Uuid::new_v4().simple()));
                     fs.mkdir(&path, MkdirOptions { recursive: false })
                         .await
                         .map_err(|error| made("sign-in's directory", error))?;
                     fs.chmod(&path, 0o700)
                         .await
                         .map_err(|error| made("sign-in's directory", error))?;
-                    let dir = MachineDir::new(
+                    let dir = DeviceDir::new(
                         &self.core,
                         &access.remote,
-                        &access.device.id,
+                        &access.device,
                         self.context.clone(),
                         path.clone(),
                         Some(accounts),
@@ -1490,22 +1493,46 @@ impl MachinePlacement {
             lap(&mut steps.directories);
             let system = core.cli_system(&access, &run_dir).await.map_err(|error| {
                 StartError(format!(
-                    "{cli}'s machine could not be asked what it tells {cli} of itself: {error}"
+                    "{cli}'s device could not be asked what it tells {cli} of itself: {error}"
                 ))
             })?;
             lap(&mut steps.system);
-            // The machine's idle processes close as its memory runs short.
-            if let (Some(machines), Some(link)) = (core.subscriptions_machine(), core.devices().link(&access.device.id)) {
-                core.follow_memory(&access.device.id, &link, machines.idle_of(&self.machine));
+            let signed_in_at = match (system.kernel.as_str(), &hold) {
+                ("Darwin", None) => {
+                    let path = Bytes::from(config_dir.clone());
+                    dir.write(vec![(SIGNED_IN_AT.to_owned(), path)])
+                        .await
+                        .map_err(|error| made("sign-in's directory", error))?;
+                    config_dir.clone()
+                }
+                ("Darwin", Some(_)) => match fs.read_file(&paths.join(&config_dir, SIGNED_IN_AT)).await {
+                    Ok(path) => String::from_utf8_lossy(&path).into_owned(),
+                    Err(error) if error.code() == Some("ENOENT") => config_dir.clone(),
+                    Err(error) => {
+                        return Err(StartError(format!(
+                            "The account's directory could not be read on its device: {error}"
+                        )));
+                    }
+                },
+                _ => config_dir.clone(),
+            };
+            // The device's idle processes close as its memory runs short.
+            if let (Some(devices), Some(link)) = (core.cli_devices(), core.devices().link(&access.device)) {
+                let held = HeldDevice {
+                    holder: core.user().clone(),
+                    device: self.device.clone(),
+                };
+                core.follow_memory(&access.device, &link, devices.idle_of(&held));
             }
             let site = CliSite {
                 executable,
                 run_dir,
                 config_dir,
+                signed_in_at,
                 process_dir,
                 system,
             };
-            // The session's bytes are made here, for the machine's system,
+            // The session's bytes are made here, for the device's system,
             // and written next: one step.
             let CliStart {
                 spawn,
@@ -1516,17 +1543,17 @@ impl MachinePlacement {
             steps.file_bytes = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
             dir.write(files).await.map_err(|error| {
                 StartError(format!(
-                    "{cli}'s files could not be written on its machine: {error}"
+                    "{cli}'s files could not be written on its device: {error}"
                 ))
             })?;
             dir.link(links).await.map_err(|error| {
                 StartError(format!(
-                    "{cli}'s links could not be made on its machine: {error}"
+                    "{cli}'s links could not be made on its device: {error}"
                 ))
             })?;
             lap(&mut steps.files);
             let started = |error: DeviceError| {
-                StartError(format!("{cli} could not be started on its machine: {error}"))
+                StartError(format!("{cli} could not be started on its device: {error}"))
             };
             // The companion starts first, so a CLI that started always has
             // it; one whose CLI then fails to start is dropped, which kills
@@ -1551,9 +1578,9 @@ impl MachinePlacement {
             lap(&mut steps.spawn);
             // A start that finds the executable it was given gone, as after
             // another runner sharing the cache removed it, drops what is
-            // kept of the machine's versions.
+            // kept of the device's versions.
             let kept_by = self.core.clone();
-            let device = access.device.id.clone();
+            let device = access.device.clone();
             let exit = process
                 .exit
                 .map(move |end| {
@@ -1589,7 +1616,7 @@ impl MachinePlacement {
     }
 }
 
-impl Placement for MachinePlacement {
+impl Placement for DevicePlacement {
     /// An account's process, a usage probe's, is relayed by a task of the
     /// core, which owns its control and closes it, SIGTERM first, when the
     /// work lets go or a change of the account begins; a sign-in's is the
@@ -1615,7 +1642,7 @@ impl Placement for MachinePlacement {
 
     fn work(&self) -> WorkLease {
         match self.core.upgrade() {
-            Some(core) => Self::lease(&core, &self.machine, self.routine),
+            Some(core) => Self::lease(&core, &self.device, self.routine),
             None => WorkLease::new(()),
         }
     }
@@ -1624,15 +1651,15 @@ impl Placement for MachinePlacement {
         // A sign-in or a probe is never kept, nor prepared ahead.
         Arc::default()
     }
-
-    fn sign_in_machine(&self) -> Option<AccountMachineRef> {
-        self.sign_in.clone()
-    }
 }
+
+/// The file in an account's directory on a Mac that holds the path the
+/// directory had as its sign-in was made ([`CliSite::signed_in_at`]).
+const SIGNED_IN_AT: &str = ".signed-in-at";
 
 /// The directory of the account `account` among `accounts`: its id names
 /// it, and an id that is not a plain name names none.
-fn account_dir(accounts: &str, account: &str) -> Result<String, StartError> {
+fn account_dir(paths: DevicePaths, accounts: &str, account: &str) -> Result<String, StartError> {
     let plain = !account.is_empty()
         && !account.starts_with('.')
         && account
@@ -1641,11 +1668,11 @@ fn account_dir(accounts: &str, account: &str) -> Result<String, StartError> {
     if !plain {
         return Err(StartError(format!("The account id {account} names no directory")));
     }
-    Ok(format!("{accounts}/{account}"))
+    Ok(paths.join(accounts, account))
 }
 
 /// Writes the sign-in an earlier release kept, as the CLI's `files`, into the
-/// account's directory `dir`, private to the machine's user, unless the
+/// account's directory `dir`, private to the device's user, unless the
 /// directory holds a sign-in already.
 ///
 /// The directory holds a sign-in when its last file, the CLI's credentials, is
@@ -1703,15 +1730,15 @@ async fn hand_over(
     written
 }
 
-/// What a process made of its own on an account's machine: an account's
+/// What a process made of its own on an account's device: an account's
 /// process, its directory under the account's, removed once the process
 /// ended; a sign-in, its new directory, removed the same way unless it
 /// becomes an account's.
-struct MachineDir {
+struct DeviceDir {
     core: Weak<Core>,
-    device: RemoteDevice,
-    /// The machine's device, whose account gates a sign-in's adoption takes.
-    machine: DeviceId,
+    remote: RemoteDevice,
+    /// The device, whose account gates a sign-in's adoption takes.
+    device: DeviceId,
     context: CommandContext,
     path: String,
     /// For a sign-in, the directory of accounts its directory joins when
@@ -1722,19 +1749,19 @@ struct MachineDir {
     removed: bool,
 }
 
-impl MachineDir {
+impl DeviceDir {
     fn new(
         core: &Weak<Core>,
-        device: &RemoteDevice,
-        machine: &DeviceId,
+        remote: &RemoteDevice,
+        device: &DeviceId,
         context: CommandContext,
         path: String,
         accounts: Option<String>,
     ) -> Self {
         Self {
             core: core.clone(),
+            remote: remote.clone(),
             device: device.clone(),
-            machine: machine.clone(),
             context,
             path,
             accounts,
@@ -1745,8 +1772,8 @@ impl MachineDir {
 
     /// Writes `files` into the directory, each at its path there.
     async fn write(&self, files: Vec<(String, Bytes)>) -> Result<(), DeviceError> {
-        let fs = self.device.fs();
-        let paths = self.device.identity().paths;
+        let fs = self.remote.fs();
+        let paths = self.remote.identity().paths;
         for (name, bytes) in files {
             // `name` is a path in the directory, written with `/`.
             let path = paths.join(&self.path, &name);
@@ -1763,8 +1790,8 @@ impl MachineDir {
     /// Makes `links` in the directory, each a symbolic link at its path
     /// there, written with `/`, to its target.
     async fn link(&self, links: Vec<(String, String)>) -> Result<(), DeviceError> {
-        let fs = self.device.fs();
-        let paths = self.device.identity().paths;
+        let fs = self.remote.fs();
+        let paths = self.remote.identity().paths;
         for (name, target) in links {
             if let Some((parent, _)) = name.rsplit_once('/') {
                 fs.mkdir(&paths.join(&self.path, parent), MkdirOptions { recursive: true })
@@ -1778,7 +1805,7 @@ impl MachineDir {
     /// Removes the directory once its process ended.
     fn removal(&mut self) -> LocalBoxFuture<'static, ()> {
         self.removed = true;
-        let device = self.device.clone();
+        let device = self.remote.clone();
         let path = self.path.clone();
         let exit = self.exit.take();
         Box::pin(async move {
@@ -1798,9 +1825,9 @@ impl MachineDir {
     }
 }
 
-impl ConfigDir for MachineDir {
+impl ConfigDir for DeviceDir {
     fn read<'a>(&'a self, name: &'a str) -> LocalBoxFuture<'a, Result<Bytes, DeviceError>> {
-        Box::pin(async move { self.device.fs().read_file(&format!("{}/{name}", self.path)).await })
+        Box::pin(async move { self.remote.fs().read_file(&format!("{}/{name}", self.path)).await })
     }
 
     fn output<'a>(
@@ -1825,7 +1852,7 @@ impl ConfigDir for MachineDir {
                 exit,
                 control,
             } = self
-                .device
+                .remote
                 .process()
                 .spawn(request)
                 .await
@@ -1847,7 +1874,7 @@ impl ConfigDir for MachineDir {
                 ProcessEnd::Exited(code) => Err(format!("{command} exited with code {code}")),
                 ProcessEnd::Signalled(signal) => Err(format!("{command} was ended by {signal}")),
                 ProcessEnd::NotStarted(error) => Err(format!("{command} did not start ({})", error.kind)),
-                ProcessEnd::Lost(reason) => Err(format!("The machine went away: {reason}")),
+                ProcessEnd::Lost(reason) => Err(format!("The device went away: {reason}")),
             }
         })
     }
@@ -1880,7 +1907,7 @@ impl ConfigDir for MachineDir {
             let input = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
             let rows: SqliteRows = call_resident_op(
                 core.services(),
-                &self.device,
+                &self.remote,
                 &self.context,
                 &self.path,
                 Operation::QuerySqlite,
@@ -1906,7 +1933,7 @@ impl ConfigDir for MachineDir {
                     "only a sign-in's directory becomes an account's",
                 ));
             };
-            let target = account_dir(&accounts, account)
+            let target = account_dir(self.remote.identity().paths, &accounts, account)
                 .map_err(|error| DeviceError::new(DeviceErrorKind::Protocol, error.0))?;
             if let Some(exit) = self.exit.take() {
                 exit.await;
@@ -1918,7 +1945,7 @@ impl ConfigDir for MachineDir {
             };
             // Waiting here for the account's processes gives up with the
             // adoption, and the sign-in's directory then goes.
-            let (gate, whole) = gates.whole(&self.machine, account).await;
+            let (gate, whole) = gates.whole(&self.device, account).await;
             let Some(core) = self.core.upgrade() else {
                 return Err(shutting_down());
             };
@@ -1926,7 +1953,7 @@ impl ConfigDir for MachineDir {
             // even when the adoption is dropped: one cut between its steps
             // would leave the account without its directory.
             self.removed = true;
-            let device = self.device.clone();
+            let device = self.remote.clone();
             let path = self.path.clone();
             let (done, changed) = oneshot::channel();
             core.tasks().spawn_local(async move {
@@ -1958,7 +1985,7 @@ impl ConfigDir for MachineDir {
     }
 }
 
-impl Drop for MachineDir {
+impl Drop for DeviceDir {
     /// A directory nobody removed or adopted goes once its process ended,
     /// as a task of the core, which shutdown waits for.
     fn drop(&mut self) {
@@ -1976,12 +2003,12 @@ impl Drop for MachineDir {
 ///
 /// It keeps:
 ///
-/// - the versions of each CLI each machine has;
+/// - the versions of each CLI each device has;
 /// - the versions being installed beside the one in use, of each CLI on each
-///   machine;
-/// - what it keeps of the accounts' machines it holds: each run directory's
+///   device;
+/// - what it keeps of the accounts' devices it holds: each run directory's
 ///   real path there, the runner connection whose memory reports it hands to
-///   the machine's idle processes, and the gates of the accounts whose
+///   the device's idle processes, and the gates of the accounts whose
 ///   processes it starts.
 #[derive(Default)]
 pub(crate) struct SubscriptionCli {
@@ -1989,24 +2016,22 @@ pub(crate) struct SubscriptionCli {
     upgrading: RefCell<HashSet<(DeviceId, &'static str, String)>>,
     /// The accounts whose processes the core starts, each with its gate.
     gates: Rc<AccountGates>,
-    /// Each machine's run directory with its links resolved, and the runner
+    /// Each device's run directory with its links resolved, and the runner
     /// connection it was resolved over: a new connection resolves it again.
     run_dir: RefCell<HashMap<DeviceId, (WeakLink, String)>>,
-    /// Each machine's runner connection whose memory reports reach the
-    /// machine's idle processes: a new connection is followed anew.
+    /// Each device's runner connection whose memory reports reach the
+    /// device's idle processes: a new connection is followed anew.
     memory_followed: RefCell<HashMap<DeviceId, WeakLink>>,
-    /// One removal of the machines nobody names at a time.
-    sweeping: jush_shared_gates::SerialGate,
 }
 
-/// The versions a machine has of a CLI, newest install first, as one answer
+/// The versions a device has of a CLI, newest install first, as one answer
 /// that every start waiting for it shares.
 type Versions = Shared<LocalBoxFuture<'static, Result<Vec<Installed>, CliError>>>;
 
-/// A machine and a CLI, by its name, whose versions the backend keeps.
+/// A device and a CLI, by its name, whose versions the backend keeps.
 type VersionsKey = (DeviceId, &'static str);
 
-/// What the backend keeps of the versions of a CLI a machine has, of which the
+/// What the backend keeps of the versions of a CLI a device has, of which the
 /// backend follows the vendor's newest
 /// (`crates/provider-subscription-cli/src/lib.rs`).
 ///
@@ -2029,7 +2054,7 @@ impl KeptVersions {
     }
 }
 
-/// A start waiting for an ask of a machine's versions. The last one to
+/// A start waiting for an ask of a device's versions. The last one to
 /// give up before the answer drops the ask, so the next start asks again
 /// rather than wait for an ask nobody waits for.
 struct WaitingForVersions<'a> {
@@ -2062,7 +2087,7 @@ impl Drop for WaitingForVersions<'_> {
             .get(&self.key)
             .is_some_and(|kept| kept.versions.ptr_eq(&self.versions))
         {
-            // Dropping the ask cancels its call to the machine.
+            // Dropping the ask cancels its call to the device.
             kept.remove(&self.key);
             let (device, cli) = &self.key;
             tracing::info!(event = "subscription_cli_versions.ask_abandoned", device_id = %device, cli, "the ask of the device's CLI versions was given up by every start that waited for it");
@@ -2076,19 +2101,11 @@ impl SubscriptionCli {
     fn forget_versions(&self, device: &DeviceId) {
         self.versions.borrow_mut().retain(|(kept, _), _| kept != device);
     }
-
-    /// Forgets what is kept of the removed machine `device`.
-    fn forget_machine(&self, device: &DeviceId) {
-        self.forget_versions(device);
-        self.run_dir.borrow_mut().remove(device);
-        self.memory_followed.borrow_mut().remove(device);
-        self.gates.forget_machine(device);
-    }
 }
 
 impl Core {
     /// Hands each memory report of `link`, the runner connection of the
-    /// machine `device`, to the machine's `idle` processes until the
+    /// device `device`, to the device's `idle` processes until the
     /// connection ends; a connection already followed is left as it is.
     fn follow_memory(&self, device: &DeviceId, link: &Link, idle: Arc<IdleProcesses>) {
         {
@@ -2117,26 +2134,26 @@ impl Core {
         });
     }
 
-    /// What the machine `access` holds tells a process in `run_dir` of itself, as
+    /// What the device `access` holds tells a process in `run_dir` of itself, as
     /// a CLI reads it to describe its environment.
     ///
     /// It gives the kernel its runner reported in its hello, and the directory
     /// with its links resolved, once per runner connection. No process starts
     /// for them.
-    async fn cli_system(&self, access: &MachineAccess, run_dir: &str) -> Result<CliSystem, String> {
+    async fn cli_system(&self, access: &CliDevice, run_dir: &str) -> Result<CliSystem, String> {
         let link = self
             .devices()
-            .link(&access.device.id)
-            .ok_or("the machine's runner is not connected")?;
+            .link(&access.device)
+            .ok_or("the device's runner is not connected")?;
         let kernel = link
             .kernel()
-            .ok_or("the machine's runner reported no kernel")?
+            .ok_or("the device's runner reported no kernel")?
             .clone();
         let kept = self
             .subscription_cli()
             .run_dir
             .borrow()
-            .get(&access.device.id)
+            .get(&access.device)
             .filter(|(over, _)| over.is(&link))
             .map(|(_, path)| path.clone());
         let working_directory = match kept {
@@ -2151,14 +2168,7 @@ impl Core {
                 self.subscription_cli()
                     .run_dir
                     .borrow_mut()
-                    .insert(access.device.id.clone(), (link.downgrade(), path.clone()));
-                // A machine that connected anew is cleaned of what earlier
-                // runs of the backend left.
-                if access.device.machine == Some(ManagedMachine::Subscriptions) {
-                    let accounts = format!("{}/accounts", access.home);
-                    let cleaning = self.this().clean_shared_accounts(access.device.id.clone(), access.remote.clone(), accounts);
-                    self.tasks().spawn_local(cleaning);
-                }
+                    .insert(access.device.clone(), (link.downgrade(), path.clone()));
                 path
             }
         };
@@ -2169,18 +2179,18 @@ impl Core {
         })
     }
 
-    /// The executable of `cli` on the machine `access` holds, installed first
-    /// when the machine has none, which it reports to `stages`.
+    /// The executable of `cli` on the device `access` holds, installed first
+    /// when the device has none, which it reports to `stages`.
     async fn cli_executable_at(
         &self,
-        access: &MachineAccess,
+        access: &CliDevice,
         context: &CommandContext,
         cli: &'static Cli,
         stages: &dyn Fn(StartStage),
     ) -> Result<String, String> {
         let target = CliTarget {
             cli,
-            device: access.device.id.clone(),
+            device: access.device.clone(),
             remote: access.remote.clone(),
             home: access.home.clone(),
             context: context.clone(),
@@ -2191,12 +2201,12 @@ impl Core {
     }
 
     /// The executable to start on `target`: the wanted version when the
-    /// machine has it, else the newest it has while the wanted one installs
+    /// device has it, else the newest it has while the wanted one installs
     /// beside it.
     ///
-    /// A machine with a version never waits for the release pointer: without a
+    /// A device with a version never waits for the release pointer: without a
     /// believed answer it starts its newest, and the pointer is read in the
-    /// background for a later start. Only a machine with none waits for the read
+    /// background for a later start. Only a device with none waits for the read
     /// and the install, which it reports to `stages`.
     async fn cli_executable(
         &self,
@@ -2214,7 +2224,7 @@ impl Core {
             let wanted = match releases.latest(false).await {
                 Ok(wanted) => wanted,
                 Err(error) => {
-                    // The install failed before the machine was asked to
+                    // The install failed before the device was asked to
                     // do anything; what it has is asked again all the same.
                     self.subscription_cli().forget_versions(&target.device);
                     return Err(CliError::unread(target.cli, error));
@@ -2242,13 +2252,13 @@ impl Core {
         Ok(usable.path.to_string_lossy().into_owned())
     }
 
-    /// The versions `target`'s machine has, newest install first, as the backend
+    /// The versions `target`'s device has, newest install first, as the backend
     /// keeps them for its runner connection.
     ///
     /// The versions are asked once on the connection, by whichever start comes
     /// first, while the others wait for the same answer. A failed ask, or one
     /// every start waiting for it gave up on, is kept by nobody, so the next
-    /// start asks again. A machine whose runner is not connected is asked and
+    /// start asks again. A device whose runner is not connected is asked and
     /// nothing is kept.
     async fn cli_versions(&self, target: &CliTarget) -> Result<Vec<Installed>, CliError> {
         let Some(link) = self.devices().link(&target.device) else {
@@ -2271,7 +2281,7 @@ impl Core {
     }
 
     /// What is kept of `target`'s versions for the connection `link`, else
-    /// an ask of the machine, which is kept from now on, with the count of
+    /// an ask of the device, which is kept from now on, with the count of
     /// the starts waiting for it. The ask runs while a start waits for it:
     /// the starts that wait poll it in turn.
     fn kept_or_asked(&self, target: &CliTarget, link: &Link) -> (Versions, Rc<Cell<usize>>) {
@@ -2306,7 +2316,7 @@ impl Core {
     /// Installs `release` on `target` and keeps what the install left for
     /// the runner connection it ran over: that version alone, since the
     /// runner removes the others it does not hold (`crates/runner-command-packages/src/cache.rs`). A failed install drops what is kept, for the next start
-    /// to ask the machine again.
+    /// to ask the device again.
     async fn ensure_cli(&self, target: &CliTarget, release: &Release) -> Result<Installed, CliError> {
         let link = self.devices().link(&target.device).map(|link| link.downgrade());
         let ensured = ensure(self.services(), target, release).await;
@@ -2347,7 +2357,7 @@ impl Core {
     ///
     /// Nothing waits for it: a failed update leaves the version in use, and the
     /// next start notices the newer one again. Its device admits each operation
-    /// without waking the machine, and shutdown cancels it.
+    /// without waking the device, and shutdown cancels it.
     fn upgrade_cli(&self, target: CliTarget, release: Release) {
         let upgrade = (target.device.clone(), target.cli.name, release.version.clone());
         if !self.subscription_cli().upgrading.borrow_mut().insert(upgrade.clone()) {
@@ -2360,7 +2370,7 @@ impl Core {
                 () = core.closed() => None,
             };
             if let Some(Err(error)) = upgraded {
-                tracing::warn!(event = "subscription_cli.update_failed", user = %core.user(), device_id = %target.device, cli = target.cli.name, %error, "a CLI on an account's machine was not updated");
+                tracing::warn!(event = "subscription_cli.update_failed", user = %core.user(), device_id = %target.device, cli = target.cli.name, %error, "a CLI on an account's device was not updated");
             }
             core.subscription_cli().upgrading.borrow_mut().remove(&upgrade);
         });
@@ -2373,7 +2383,7 @@ impl Core {
     /// account's directory close, and the conversations on the entry that a page
     /// has open prepare again. `changes` was subscribed when the core was made,
     /// so no change since is missed; a follower that fell behind treats every
-    /// entry as changed, and closes every process prepared on the machine.
+    /// entry as changed, and closes every process prepared on the device.
     pub(crate) async fn follow_account_changes(
         self: Rc<Self>,
         mut changes: tokio::sync::broadcast::Receiver<ProviderId>,
@@ -2391,8 +2401,8 @@ impl Core {
                         Ok(Some(stored)) => stored.active().map(|account| account.as_str().to_owned()),
                         Ok(None) | Err(_) => None,
                     };
-                    if let Some(machines) = self.subscriptions_machine() {
-                        for idle in machines.every_idle() {
+                    if let Some(devices) = self.cli_devices() {
+                        for idle in devices.every_idle() {
                             idle.close_prepared_of(entry.as_str(), active.as_deref());
                         }
                     }
@@ -2406,8 +2416,8 @@ impl Core {
                         outcome = "prepared_processes_closed",
                         "account changes were missed"
                     );
-                    if let Some(machines) = self.subscriptions_machine() {
-                        for idle in machines.every_idle() {
+                    if let Some(devices) = self.cli_devices() {
+                        for idle in devices.every_idle() {
                             idle.close_prepared();
                         }
                     }
@@ -2419,14 +2429,14 @@ impl Core {
         }
     }
 
-    /// Installs `cli` on the Subscriptions machine for account work of
-    /// `entry`, as a task of the core, and records the outcome for the
-    /// settings page. Shutdown cancels it.
-    pub(crate) fn install_cli(&self, entry: ProviderId, cli: &'static Cli) {
+    /// Installs `cli` for account work of `entry` on `device`, or where the
+    /// entry's active account runs, as a task of the core, and records the
+    /// outcome for the settings page. Shutdown cancels it.
+    pub(crate) fn install_cli(&self, entry: ProviderId, cli: &'static Cli, device: Option<DeviceId>) {
         let core = self.this();
         self.tasks().spawn_local(async move {
             let installed = tokio::select! {
-                installed = core.install_cli_now(&entry, cli) => installed,
+                installed = core.install_cli_now(&entry, cli, device) => installed,
                 () = core.closed() => return,
             };
             let outcome = match installed {
@@ -2441,34 +2451,42 @@ impl Core {
         });
     }
 
-    /// Installs `cli` where the entry's active account runs, the Subscriptions
-    /// machine for an entry with none, on the core that holds the machine.
-    async fn install_cli_now(&self, entry: &ProviderId, cli: &'static Cli) -> Result<String, String> {
-        let machines = self
-            .subscriptions_machine()
-            .ok_or("The Subscriptions machine is not available")?;
+    /// Installs `cli` on `device`, or where the entry's active account runs,
+    /// on the core that holds that device. An entry with no account names no
+    /// device.
+    async fn install_cli_now(
+        &self,
+        entry: &ProviderId,
+        cli: &'static Cli,
+        device: Option<DeviceId>,
+    ) -> Result<String, String> {
+        let devices = self
+            .cli_devices()
+            .ok_or("The account's device can't be reached here")?;
         let context = provider_context(self.store(), entry)
             .await
             .map_err(|error| format!("The command context could not be read: {error}"))?;
-        let active = self
-            .services()
-            .vault
-            .entry(entry.clone())
-            .await
-            .map_err(|error| format!("The provider could not be read: {error}"))?
-            .and_then(|stored| stored.active().map(|account| account.as_str().to_owned()));
-        let machine = match active {
-            Some(account) => machines.place_of(entry, &account).await.map_err(|error| error.0)?,
-            None => MachineOf::Shared,
-        };
+        let held = match device {
+            Some(device) => devices.held(self.user().clone(), device).await,
+            None => {
+                let active = self
+                    .services()
+                    .vault
+                    .entry(entry.clone())
+                    .await
+                    .map_err(|error| format!("The provider could not be read: {error}"))?
+                    .and_then(|stored| stored.active().map(|account| account.as_str().to_owned()))
+                    .ok_or_else(|| format!("Sign in to an account to install {}", cli.name))?;
+                devices.place_of(entry, &active).await
+            }
+        }
+        .map_err(|error| error.0)?;
         let user = self.user().clone();
         let entry = entry.clone();
-        let on = machine.clone();
-        machines
-            .on_machine(&machine, move |core, _| async move {
-                let access = MachinePlacement::access(&core, &on, false)
-                    .await
-                    .map_err(|error| error.0)?;
+        let on = held.device.clone();
+        devices
+            .on_device(&held, move |core, _| async move {
+                let access = core.cli_device(&on, false).await.map_err(|error| error.0)?;
                 let services = core.services();
                 let download = |stage| {
                     if let StartStage::Download(progress) = stage
@@ -2483,25 +2501,46 @@ impl Core {
             .map_err(|error| error.0)?
     }
 
-    /// Deletes the directories in `accounts` on the Subscriptions machine
-    /// `machine` of accounts that no longer run there: a removal that raced
-    /// another entry's, or an account a sign-in moved to a machine of its
-    /// own. An account the core started or changed since the backend started
-    /// keeps its directory, since one adopted a moment ago may not be recorded
-    /// yet; the next start of the backend cleans it.
-    async fn clean_shared_accounts(self: Rc<Self>, machine: DeviceId, remote: RemoteDevice, accounts: String) {
-        let fs = remote.fs();
-        let listed = match fs.read_dir(&accounts).await {
-            Ok(listed) => listed,
+    /// Deletes the directories on `device`, whose runner connected, of
+    /// accounts that no longer run there: one removed while the device was
+    /// away, a removal that raced another entry's, or an account a sign-in
+    /// moved to another device. An account the core started or changed since
+    /// the backend started, and did not remove, keeps its directory, since one
+    /// adopted a moment ago may not be recorded yet; the next start of the
+    /// backend cleans it.
+    pub(crate) async fn clean_accounts(self: Rc<Self>, device: DeviceId) {
+        let access = match self.cli_device_now(&device).await {
+            Ok(Some(access)) => access,
+            // It went away again: its next connection cleans it.
+            Ok(None) => return,
             Err(error) => {
-                tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %machine, %error, "the Subscriptions machine's account directories could not be listed");
+                tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %device, error = error.0, "the device's account directories could not be reached");
                 return;
             }
         };
-        let recorded = match shared_account_ids(self.services().vault.stores()).await {
+        let (remote, accounts) = (&access.remote, access.accounts());
+        let fs = remote.fs();
+        let listed = match fs.read_dir(&accounts).await {
+            Ok(listed) => listed,
+            // No account ever ran there, as on most devices.
+            Err(error) if error.code() == Some("ENOENT") || is_away(&error) => return,
+            Err(error) => {
+                tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %device, %error, "the device's account directories could not be listed");
+                return;
+            }
+        };
+        // Before the cores have started, no device connects.
+        let Some(devices) = self.cli_devices() else {
+            return;
+        };
+        let held = HeldDevice {
+            holder: self.user().clone(),
+            device: device.clone(),
+        };
+        let recorded = match devices.account_ids_on(&held).await {
             Ok(recorded) => recorded,
             Err(error) => {
-                tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %machine, %error, "the accounts on the Subscriptions machine could not be read");
+                tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %device, %error, "the accounts on the device could not be read");
                 return;
             }
         };
@@ -2512,86 +2551,36 @@ impl Core {
         };
         for listed in listed {
             let account = listed.name;
-            if recorded.contains(&account) || gates.has(&machine, &account) {
+            let removed = gates.removed(&device, &account);
+            if recorded.contains(&account) || removed == Some(false) {
                 continue;
             }
             // A sign-in's directory, or a name no account has, is not an
             // account's.
-            let Ok(directory) = account_dir(&accounts, &account) else {
+            let Ok(directory) = account_dir(remote.identity().paths, &accounts, &account) else {
                 continue;
             };
             // Take the gate in the same step that found none. A sign-in
             // adopting this id must wait until the runner finishes deleting
             // the old directory before it puts the new one in its place.
-            let (_, _whole) = gates.whole(&machine, &account).await;
-            match fs.rm(&directory, options).await {
-                Ok(()) => tracing::info!(event = "subscription_cli_account.directory_cleaned", device_id = %machine, account, "an account directory no account names was deleted from the Subscriptions machine"),
-                Err(error) => tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %machine, account, %error, "an account directory no account names was not deleted"),
-            }
-            gates.forget_cleanup_gate(&machine, &account);
-        }
-    }
-
-    /// Removes the user's machines of accounts' own that no account names and
-    /// no sign-in holds, with their storage; one removal at a time.
-    pub(crate) async fn sweep_account_machines(&self) {
-        let Some(machines) = self.subscriptions_machine() else {
-            return;
-        };
-        let sweeping = self.subscription_cli().sweeping.clone();
-        let _one = sweeping.acquire().await;
-        let store = self.store();
-        let unnamed = match store.unnamed_account_machines().await {
-            Ok(unnamed) => unnamed,
-            Err(error) => {
-                tracing::warn!(event = "account_machine.sweep_failed", user = %self.user(), %error, "the account machines nobody names could not be read");
-                return;
-            }
-        };
-        for device in unnamed {
-            if machines.signing_in(&device) {
+            let (gate, whole) = gates.whole(&device, &account).await;
+            // A sign-in that held a removed account's gate made it an account
+            // again.
+            if removed == Some(true) && !gate.removed.get() {
                 continue;
             }
-            // A sign-in lets its machine go only once its account is
-            // recorded, so one that ended since the list was read shows here.
-            match store.machine_named(device.clone()).await {
-                Ok(false) => {}
-                Ok(true) => continue,
-                Err(error) => {
-                    tracing::warn!(event = "account_machine.sweep_failed", device_id = %device, %error, "whether an account names the machine could not be read");
-                    continue;
-                }
+            match fs.rm(&directory, options).await {
+                Ok(()) => tracing::info!(event = "subscription_cli_account.directory_cleaned", device_id = %device, account, "an account directory no account names was deleted from the device"),
+                Err(error) => tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %device, account, %error, "an account directory no account names was not deleted"),
             }
-            let removed = match machines_of(self) {
-                Ok(cloud) => cloud.remove_account_machine(&device).await,
-                Err(error) => Err(error),
-            };
-            match removed {
-                Ok(()) => {
-                    machines.forget_machine(&device);
-                    self.subscription_cli().forget_machine(&device);
-                }
-                Err(error) => {
-                    tracing::warn!(event = "account_machine.remove_failed", device_id = %device, %error, "a machine no account names was not removed; the next sweep tries again");
-                }
-            }
+            drop((gate, whole));
+            gates.forget_cleanup_gate(&device, &account);
         }
     }
-}
-
-/// The ids of the accounts on the Subscriptions machine of every user's
-/// entries, each once, whose directories there are theirs; every other
-/// account directory there is left over.
-async fn shared_account_ids(stores: &dyn VaultStores) -> Result<HashSet<String>, StorageError> {
-    let mut ids = HashSet::new();
-    for user in stores.users().await? {
-        ids.extend(stores.store_of(&user).await?.shared_account_ids().await?);
-    }
-    Ok(ids)
 }
 
 /// Runs `installing` and reports to `stages` how far the download of `cli` on
-/// the machine came, as its runner says in `downloads`.
+/// the device came, as its runner says in `downloads`.
 async fn reporting_download<T>(
     installing: impl Future<Output = T>,
     cli: &Cli,
@@ -2815,15 +2804,17 @@ impl CliInstalls {
     }
 }
 
-/// Starts the install of `entry`'s CLI, `cli`, on the Subscriptions machine for
-/// `user` unless one is under way. Nobody waits for it: the user's pages
-/// learn of its start and its end with the providers' part.
+/// Starts the install of `entry`'s CLI, `cli`, for `user` on `device`, or on
+/// the device of the entry's active account, unless one is under way. Nobody
+/// waits for it: the user's pages learn of its start and its end with the
+/// providers' part.
 pub async fn start_install(
     services: &CoreServices,
     cores: &dyn Cores,
     user: &UserId,
     entry: &ProviderId,
     cli: &'static Cli,
+    device: Option<DeviceId>,
 ) {
     if !services.cli_installs.begin(user, entry) {
         return;
@@ -2831,7 +2822,7 @@ pub async fn start_install(
     services.sync.mark(user, Part::Providers);
     let id = entry.clone();
     let queued = cores
-        .call(user, move |core, _| async move { core.install_cli(id, cli) })
+        .call(user, move |core, _| async move { core.install_cli(id, cli, device) })
         .await;
     if let Err(error) = queued {
         let failed = CliInstall::Failed {

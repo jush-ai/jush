@@ -36,15 +36,14 @@ use jush_core_blobs::store::Storage;
 use jush_core_providers::vault::entries::VaultStores;
 use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
-use jush_core_store::proxies::{ProxyRefusal, ProxyRow};
-use jush_core_store::seal::{CoreSecret, VaultKey};
+use jush_core_store::seal::CoreSecret;
 use jush_core_store::store::{CORE_DATABASE, CoreStore};
 use jush_core_store::tokens::TokenHash;
 use jush_shared_artifacts::{Mode, Permissions, Publication};
 use jush_web_api_protocol::cores::ProgramDevices;
 use jush_web_api_protocol::error::ErrorCode;
-use jush_web_api_protocol::ids::{ProxyId, UserId};
-use jush_web_api_protocol::settings::{InstanceMode, SubscriptionMachines};
+use jush_web_api_protocol::ids::UserId;
+use jush_web_api_protocol::settings::InstanceMode;
 use futures_util::future::BoxFuture;
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -515,41 +514,6 @@ impl VaultStores for OpenCores {
     fn keep_mode(&self, _: InstanceMode) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async { Ok(()) })
     }
-
-    /// A process runs no machines, so its accounts choose none.
-    fn subscription_machines(&self) -> BoxFuture<'_, Result<SubscriptionMachines, StorageError>> {
-        Box::pin(async { Ok(SubscriptionMachines::default()) })
-    }
-
-    /// A process keeps no proxies, and routes no change of them.
-    fn proxies(&self) -> BoxFuture<'_, Result<Vec<ProxyRow>, StorageError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn proxy(&self, _: ProxyId) -> BoxFuture<'_, Result<Option<ProxyRow>, StorageError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn insert_proxy(&self, _: ProxyId, _: String, _: Vec<u8>) -> BoxFuture<'_, Result<ProxyRow, StorageError>> {
-        Box::pin(async { Err(StorageError::Closed) })
-    }
-
-    fn update_proxy(
-        &self,
-        _: ProxyId,
-        _: Option<String>,
-        _: Option<(Vec<u8>, Vec<u8>)>,
-    ) -> BoxFuture<'_, Result<Result<ProxyRow, ProxyRefusal>, StorageError>> {
-        Box::pin(async { Ok(Err(ProxyRefusal::Missing)) })
-    }
-
-    fn delete_proxy(&self, _: ProxyId) -> BoxFuture<'_, Result<bool, StorageError>> {
-        Box::pin(async { Ok(false) })
-    }
-
-    fn proxy_key(&self) -> Option<&VaultKey> {
-        None
-    }
 }
 
 /// What the process gives its pool: the store of each core it holds, and
@@ -557,7 +521,8 @@ impl VaultStores for OpenCores {
 pub(crate) struct ProcessOpener {
     pub(crate) cores: Arc<OpenCores>,
     pub(super) addresses: Arc<Addresses>,
-    /// Whether the programs start and stop devices.
+    /// Whether the programs start and stop devices, and the rules for Jush's
+    /// files on them.
     pub(crate) devices: watch::Receiver<ProgramDevices>,
     /// How long a call of a program waits for a lane of it.
     pub(crate) returning: Duration,

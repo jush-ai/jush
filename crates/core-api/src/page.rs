@@ -556,6 +556,7 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
         | SyncEvent::StartingChoices { .. }
         | SyncEvent::User { .. }
         | SyncEvent::Cloud { .. }
+        | SyncEvent::AccountMachines { .. }
         | SyncEvent::Logins { .. }
         | SyncEvent::Subagents { .. }
         | SyncEvent::PortForwards { .. }

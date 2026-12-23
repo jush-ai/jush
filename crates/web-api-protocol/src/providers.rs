@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::rust::{double_option, unwrap_or_skip};
 
 use crate::ids::{CredentialId, DeviceId, LoginId, ProviderId};
-use crate::proxies::{AccountPlace, Through};
 use crate::text::{EndpointUrl, Trimmed};
 
 /// How an entry authenticates (`crates/provider-registry/src/families.rs`).
@@ -614,11 +613,11 @@ pub struct AccountDto {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<QuotaSnapshot>")]
     pub quota: Option<QuotaSnapshot>,
-    /// Where the account's CLI runs and how it reaches the network; null for
-    /// an account of a family whose requests are the server's own.
+    /// The device the account's CLI runs on; null for an account of a family
+    /// whose requests the core makes itself.
     #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<AccountPlace>")]
-    pub place: Option<AccountPlace>,
+    #[schemars(with = "Nullable<DeviceId>")]
+    pub device: Option<DeviceId>,
 }
 
 /// What `GET /providers/:id/status` answers, read when it answers and never
@@ -656,7 +655,7 @@ pub struct ProviderState {
     pub provider: ProviderDto,
     pub details: ProviderReading,
     /// The user's last install of the entry's command-line tool on the
-    /// Subscriptions machine that no conversation asked for, since the backend
+    /// account's device that no conversation asked for, since the backend
     /// started; null before one. The backend announces each change, so a
     /// page follows an install without asking.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -919,13 +918,12 @@ pub struct SubscriptionLogin {
     #[serde(default)]
     #[garde(skip)]
     pub method: LoginMethod,
-    /// How a family whose CLI runs on the server's machines signs in and
-    /// works: required on a server with a proxy, and the server without it
-    /// on one with none.
+    /// The device a family whose sign-in runs its vendor's CLI signs in and
+    /// works on, which it needs; another family ignores it.
     #[serde(default, with = "unwrap_or_skip")]
-    #[schemars(with = "Through")]
+    #[schemars(with = "DeviceId")]
     #[garde(skip)]
-    pub through: Option<Through>,
+    pub device: Option<DeviceId>,
 }
 
 /// `POST /providers/:id/accounts/login`: another account of the entry, or
@@ -937,11 +935,23 @@ pub struct AccountLogin {
     #[serde(default)]
     #[garde(skip)]
     pub method: LoginMethod,
-    /// As [`SubscriptionLogin::through`].
+    /// As [`SubscriptionLogin::device`].
     #[serde(default, with = "unwrap_or_skip")]
-    #[schemars(with = "Through")]
+    #[schemars(with = "DeviceId")]
     #[garde(skip)]
-    pub through: Option<Through>,
+    pub device: Option<DeviceId>,
+}
+
+/// `POST /providers/:id/cli/install`: the install of the CLI the entry's
+/// accounts work through.
+#[derive(Debug, Default, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstallCli {
+    /// The device to install it on; the active account's without it.
+    #[serde(default, with = "unwrap_or_skip")]
+    #[schemars(with = "DeviceId")]
+    #[garde(skip)]
+    pub device: Option<DeviceId>,
 }
 
 /// `POST /providers/subscription-login/:id/code`: the code the vendor's
@@ -1268,7 +1278,7 @@ pub struct ModelMatch {
 }
 
 /// `GET /providers/:id/cli`: the newest version of the command-line tool
-/// of an entry whose provider runs one on the Subscriptions machine. Reading
+/// of an entry whose provider runs one on its account's device. Reading
 /// it wakes nothing; the install's state is the entry's
 /// ([`ProviderState::cli_install`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1303,7 +1313,7 @@ pub enum CliInstall {
         #[schemars(with = "Nullable<DownloadProgress>")]
         download: Option<DownloadProgress>,
     },
-    /// `path` is the executable on the Subscriptions machine.
+    /// `path` is the executable on the device it was installed on.
     Installed {
         path: String,
     },

@@ -18,6 +18,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use bytes::Bytes;
+use jush_core_device_access::keeper::Asks;
 use jush_core_device_access::scripts::{self, Script, ScriptEnd};
 use jush_core_devices::command_context::device_context;
 use jush_device_interface::{JobCaller, OutputRecord, WholeOutput};
@@ -160,7 +161,7 @@ pub(crate) async fn announce(
 /// The device `id` for a request that does not belong to a conversation, held
 /// until the answer is dropped.
 async fn reached(core: &Core, id: &DeviceId) -> Result<ReachedDevice, ApiError> {
-    core.reach_device(id).await?.ok_or_else(ApiError::device_offline)
+    core.reach_device(id, Asks::Owner).await?.ok_or_else(ApiError::device_offline)
 }
 
 /// A directory of a device, its home when the query names none,

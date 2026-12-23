@@ -1,14 +1,48 @@
 //! The routing of the machine manager's events to the cores of the Clouds'
-//! owners.
+//! owners, and the sweep of accounts' machines as the backend starts.
 
 use std::sync::Arc;
 
 use jush_backend_cloud::user_core::CloudOfCore;
+use jush_core_store::StorageError;
 use jush_web_api_protocol::ids::DeviceId;
 use tokio::sync::mpsc;
 
 use jush_core::pool::Shards;
 use crate::services::Services;
+
+/// Starts the removal of the machines of accounts' own that no account is on,
+/// as a sign-in the last run cut short left them, with their storage: each on
+/// its owner's core, in the background.
+pub async fn sweep_account_machines(services: &Services, shards: &Shards) {
+    for owner in services.cloud.account_machine_owners() {
+        let left_over = async {
+            let store = services.stores.of(&owner).await?;
+            for machine in services.cloud.machines_of(&owner) {
+                if store.account_ids_on(machine.device).await?.is_empty() {
+                    return Ok(true);
+                }
+            }
+            Ok::<_, StorageError>(false)
+        };
+        match left_over.await {
+            Ok(false) => {}
+            Ok(true) => {
+                // A core that is closing sweeps at the next start.
+                let _ = shards
+                    .of(&owner)
+                    .call(|core, _| async move {
+                        let swept = core.clone();
+                        core.tasks().spawn_local(async move { swept.cloud_core().sweep_account_machines().await });
+                    })
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(event = "account_machine.sweep_failed", user = %owner, %error, "the machines no account is on could not be read");
+            }
+        }
+    }
+}
 
 /// Routes each death the machine manager reports to the core of the
 /// device's owner (`crates/backend/src/lib.rs`), until the backend closes.

@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Secret,
-    credentials::{AccountMachineRef, AccountMeta, CredentialPool, PoolError, credential_id_for, find_by_identity},
+    credentials::{AccountMeta, CredentialPool, PoolError, credential_id_for, find_by_identity},
 };
 
 pub trait SubscriptionAccounts: Send + Sync {
@@ -40,19 +40,20 @@ pub trait SubscriptionAccounts: Send + Sync {
     fn login<'a>(&'a self, io: LoginIo<'a>) -> BoxFuture<'a, Result<AccountInfo, LoginError>>;
 
     /// Deletes what the family keeps of the account `id` outside its record,
-    /// before the vault removes the record.
+    /// on the device `device` its record names, before the vault removes the
+    /// record.
     ///
-    /// An example is Claude Code's directory of the account on its machine
+    /// An example is Claude Code's directory of the account on its device
     /// (`crates/provider-claude-code/src/account.rs`). Most families keep
     /// nothing.
-    fn forget<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), AccountsError>>;
+    fn forget<'a>(&'a self, id: &'a str, device: Option<AccountDevice>) -> BoxFuture<'a, Result<(), AccountsError>>;
 }
 
 /// How a family adds an account.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AccountsCapability {
     /// The family's login at the vendor's page; none for a family whose
-    /// provider cannot log in, such as one built without the machine its
+    /// provider cannot log in, such as one built without the devices its
     /// login runs on. A family that also takes a refresh token says so in
     /// its descriptor (`crates/provider-registry/src/families.rs`), and
     /// logs in with one only when it has this login too.
@@ -73,6 +74,16 @@ pub enum LoginKind {
     RefreshToken,
 }
 
+/// The device an account's CLI runs on, for a sign-in's too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDevice {
+    /// The user the account's entry is of, or will be: the device is one of
+    /// that user's core, unless whoever runs the cores says which holds it.
+    pub owner: String,
+    /// The device's id, which the account's record names.
+    pub id: String,
+}
+
 /// What a login works with: the way it signs in, where it reports what the
 /// user must do, the codes the user pastes, and when to stop.
 pub struct LoginIo<'a> {
@@ -83,7 +94,7 @@ pub struct LoginIo<'a> {
     /// What the login waits for before it has anything to show, for a family
     /// whose login prepares in steps the user should see.
     ///
-    /// An example is a Claude sign-in waiting for the Subscriptions machine
+    /// An example is a Claude sign-in waiting for its device
     /// (`crates/provider-claude-code/src/account.rs`). A login is `preparing`
     /// until it reports another stage, and `waiting_for_user` once it reports
     /// `pending`. A family whose login prepares in one step reports none.
@@ -96,19 +107,9 @@ pub struct LoginIo<'a> {
     pub codes: mpsc::UnboundedReceiver<Secret>,
     /// Fires when the login is cancelled or its time is up.
     pub stop: CancellationToken,
-    /// Where a sign-in of a family whose CLI runs on the server's machines
-    /// runs; other families leave it.
-    pub place: LoginPlace,
-}
-
-/// Where a sign-in of a family whose CLI runs on the server's machines runs:
-/// for the user who owns the entry, which a machine of the account's own
-/// belongs to, and through a proxy or from the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoginPlace {
-    pub owner: String,
-    /// The proxy's id; none from the server.
-    pub proxy: Option<String>,
+    /// The device a sign-in of a family whose CLI runs on a device runs on;
+    /// other families leave it.
+    pub device: Option<AccountDevice>,
 }
 
 impl LoginIo<'_> {
@@ -134,7 +135,7 @@ pub enum AccountsError {
     #[error("{0}")]
     Store(String),
     /// What the family keeps of an account outside its record could not be
-    /// reached, such as the machine its sign-in is on.
+    /// reached, such as the device its sign-in is on.
     #[error("{0}")]
     Unavailable(String),
 }
@@ -182,9 +183,9 @@ pub struct NewAccount {
     /// whose sign-in is kept elsewhere, such as Claude Code's CLI.
     pub secret: Option<String>,
     pub label: AccountLabel,
-    /// The machine of its own the account signed in on; none for one on the
-    /// Subscriptions machine, and for one whose secret is this.
-    pub machine: Option<AccountMachineRef>,
+    /// The id of the device the account signed in on, which its CLI runs on;
+    /// none for one whose secret is this.
+    pub device: Option<String>,
 }
 
 /// What a family adds to the account operations.
@@ -199,8 +200,8 @@ pub trait AccountKit: Send + Sync + 'static {
     ) -> Option<BoxFuture<'a, Result<NewAccount, LoginError>>>;
 
     /// What [`SubscriptionAccounts::forget`] deletes; nothing by default.
-    fn forget<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), AccountsError>> {
-        let _ = id;
+    fn forget<'a>(&'a self, id: &'a str, device: Option<AccountDevice>) -> BoxFuture<'a, Result<(), AccountsError>> {
+        let _ = (id, device);
         Box::pin(std::future::ready(Ok(())))
     }
 }
@@ -224,7 +225,7 @@ impl<K: AccountKit> Accounts<K> {
     /// entry without an active one becomes its active account.
     async fn import(&self, account: NewAccount, kind: LoginKind) -> Result<AccountInfo, LoginError> {
         let stored = |error: PoolError| LoginError::Failed(AccountsError::from(error).to_string());
-        let NewAccount { secret, label, machine } = account;
+        let NewAccount { secret, label, device } = account;
         let existing = match &label.identity_key {
             Some(key) => find_by_identity(&*self.pool, key).await.map_err(stored)?,
             None => None,
@@ -246,7 +247,7 @@ impl<K: AccountKit> Accounts<K> {
             .to_owned(),
             identity_key: label.identity_key,
             signed_out: false,
-            machine,
+            device,
         };
         let info = meta.info();
         self.pool.write(meta, secret).await.map_err(stored)?;
@@ -288,7 +289,7 @@ impl<K: AccountKit> SubscriptionAccounts for Accounts<K> {
         })
     }
 
-    fn forget<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), AccountsError>> {
-        self.kit.forget(id)
+    fn forget<'a>(&'a self, id: &'a str, device: Option<AccountDevice>) -> BoxFuture<'a, Result<(), AccountsError>> {
+        self.kit.forget(id, device)
     }
 }

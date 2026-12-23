@@ -1,5 +1,6 @@
 import type { ModelInfo } from '@jush-agent/web-ui/transport/protocol'
 import type {
+  SettingsAccountPlace,
   SettingsProviderEntry,
   SettingsProviderModel,
   SettingsWireApi,
@@ -13,6 +14,7 @@ import {
   type RuntimeState,
   type WireApi,
   type AccountDto,
+  type AccountMachineDto,
   type CatalogModel,
   type CatalogProvider,
   type ProviderState,
@@ -143,10 +145,24 @@ export function accountPlan(account: Pick<AccountDto, 'quota'>): string {
   return account.quota?.plan?.label || account.quota?.plan?.id || ''
 }
 
+/**
+ * Where an account's CLI runs: on one of the `machines` of accounts' own, or
+ * on the Subscriptions machine, which connects through the server; null for
+ * an account whose family runs none.
+ */
+function accountPlace(device: string | null, machines: readonly AccountMachineDto[]): SettingsAccountPlace | null {
+  if (device === null) {
+    return null
+  }
+  const own = machines.find((machine) => machine.id === device)
+  return { through: own?.through ?? { kind: 'server' }, ownMachine: own !== undefined }
+}
+
 export function providerView(
   entry: ProviderState,
   catalog: CatalogProvider | undefined,
   hidden: Hidden,
+  machines: readonly AccountMachineDto[],
 ): ProductProvider {
   const details = entry.details.type === 'read' ? entry.details : null
   const auth = details?.auth.status
@@ -248,7 +264,7 @@ export function providerView(
           ]
         }) ?? [],
         quotaAt: account.quota ? ownWindowsReadAt(account.quota) : null,
-        place: account.place,
+        place: accountPlace(account.device, machines),
       })) ?? [],
     rotation: entry.kind === 'subscription' ? entry.rotation : undefined,
     // A vendor's media models are the catalog's; a compatible API's are its list's, above.

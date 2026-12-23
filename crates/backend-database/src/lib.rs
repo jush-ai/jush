@@ -56,6 +56,7 @@
 //! conversation is next opened. `jush-server` copies the databases that will
 //! migrate before the new release first opens them.
 
+pub mod account_machines;
 pub mod accounts;
 pub mod control;
 pub mod core_stores;

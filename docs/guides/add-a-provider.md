@@ -72,7 +72,7 @@ The following table says what your provider does in each method:
 | `runtime` | Builds a runtime for one session, on the calling thread, with the shard's client in `env`; a provider whose runtime starts a process refuses, because only the backend chooses the machine |
 
 A provider whose requests run a subscription's CLI as a process on the
-Subscriptions machine, as Claude Code's do, says so through its family:
+account's device, as Claude Code's do, says so through its family:
 `ProviderFamily::cli` names the CLI, and `ProviderFamily::process_runtime`
 builds a session's runtime over the placement that starts the process
 (`crates/provider-subscription-cli/src/placement.rs`).

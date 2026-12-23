@@ -16,7 +16,7 @@ use jush_provider_common::CatalogError;
 use jush_provider_common::credentials::AuthFailure;
 use jush_provider_common::quota::QuotaError;
 use jush_provider_subscription_cli::{
-    AccountMachine, CliStarter, CliWork, Probed, Question, Tail, Unanswered, probe,
+    AccountDevices, CliStarter, CliWork, Probed, Question, Tail, Unanswered, probe,
 };
 use jush_shared_types::StreamKind;
 use serde::Deserialize as _;
@@ -51,18 +51,18 @@ impl ProbeFailure {
     }
 }
 
-/// What probes an account: its record, the machine its processes run on
+/// What probes an account: its record, the devices its processes run on
 /// and the entry they are work of.
 pub(crate) struct Prober {
     pub(crate) auth: Arc<AgyAuth>,
-    /// None for a provider built without the machine, which cannot probe.
-    pub(crate) machine: Option<Arc<dyn AccountMachine>>,
+    /// None for a provider built without the devices, which cannot probe.
+    pub(crate) devices: Option<Arc<dyn AccountDevices>>,
     pub(crate) entry: String,
 }
 
 impl Prober {
     /// What a new session of the account answers; a `routine` one starts no
-    /// machine of the account's own.
+    /// device.
     pub(crate) async fn session(&self, routine: bool) -> Result<NewSession, ProbeFailure> {
         let answered = self
             .ask(routine, Arc::new(start::probe), Box::new(|probed| Box::pin(new_session(probed))))
@@ -82,7 +82,7 @@ impl Prober {
     }
 
     /// What `agy --print /usage` printed for the account, as its JSON; a
-    /// `routine` read starts no machine of the account's own.
+    /// `routine` read starts no device.
     pub(crate) async fn usage(&self, routine: bool) -> Result<Value, ProbeFailure> {
         let printed = self.ask(routine, Arc::new(start::usage), Box::new(|probed| Box::pin(printed(probed)))).await?;
         serde_json::from_slice(&printed).map_err(|error| {
@@ -91,14 +91,14 @@ impl Prober {
     }
 
     /// Whether routine work of the account may run now
-    /// (`AccountMachine::takes_routine_work`); a provider built without the
-    /// machine finds out at its probe.
+    /// (`AccountDevices::takes_routine_work`); a provider built without the
+    /// devices finds out at its probe.
     pub(crate) async fn takes_routine_work(&self) -> Result<bool, ProbeFailure> {
-        let Some(machine) = self.machine.clone() else {
+        let Some(devices) = self.devices.clone() else {
             return Ok(true);
         };
         match self.auth.work().await.map_err(ProbeFailure::Auth)? {
-            CliWork::Account { account, .. } => machine
+            CliWork::Account { account, .. } => devices
                 .takes_routine_work(self.entry.clone(), account)
                 .await
                 .map_err(|error| ProbeFailure::Unavailable(error.0)),
@@ -107,18 +107,18 @@ impl Prober {
     }
 
     /// What the process `start` says answers `question`, on the account's
-    /// machine.
+    /// device.
     async fn ask<T: Send + 'static>(
         &self,
         routine: bool,
         start: CliStarter,
         question: Question<T>,
     ) -> Result<T, ProbeFailure> {
-        let machine = self.machine.clone().ok_or_else(|| {
-            ProbeFailure::Unavailable("The Subscriptions machine is not available".into())
+        let devices = self.devices.clone().ok_or_else(|| {
+            ProbeFailure::Unavailable("The account's device can't be reached here".into())
         })?;
         let work = self.auth.work().await.map_err(ProbeFailure::Auth)?;
-        probe(&*machine, &CLI, self.entry.clone(), work, routine, start, question)
+        probe(&*devices, &CLI, self.entry.clone(), work, routine, start, question)
             .await
             .map_err(ProbeFailure::Unavailable)
     }

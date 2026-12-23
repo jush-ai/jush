@@ -19,7 +19,7 @@
 // The text of the pages the routes render, one catalogue per language.
 rust_i18n::i18n!("locales", fallback = "en");
 
-mod accounts;
+pub mod accounts;
 pub mod api;
 pub mod attachments;
 pub mod blobs;
@@ -51,7 +51,7 @@ pub mod process;
 pub mod plugin_lanes;
 pub mod plugins;
 mod port_forwards;
-mod provider_cli;
+pub mod provider_cli;
 pub mod providers;
 pub mod query;
 pub mod request_id;
@@ -79,8 +79,9 @@ use crate::api::Api;
 
 /// What a program asks its core of its preferences, of its conversations as
 /// a whole (their list, their creation, changes and deletion, and what it has
-/// the core do beside one), of its devices as records, and of the port
-/// forwards that run. A product that keeps lists and preferences of its own
+/// the core do beside one), of its devices as records, of the port forwards
+/// that run, and of the devices its subscriptions sign in and install their
+/// CLIs on. A product that keeps lists, preferences and devices of its own
 /// answers these itself, as Jush's server does.
 pub fn program_routes() -> Router<Api> {
     Router::new()
@@ -104,6 +105,9 @@ pub fn program_routes() -> Router<Api> {
         .route("/devices/{id}/token", post(devices::token))
         .route("/devices/{id}/announcements", post(devices::announce))
         .route("/port-forwards", put(port_forwards::set))
+        .route("/providers/subscription-login", post(accounts::start_login))
+        .route("/providers/{id}/accounts/login", post(accounts::login_into))
+        .route("/providers/{id}/cli/install", post(provider_cli::install))
         // The reads' caching (`revalidate.rs`): the routes' answers only.
         .layer(middleware::from_fn(revalidate::reads))
 }
@@ -133,7 +137,6 @@ pub fn routes() -> Router<Api> {
         .route("/providers", get(providers::list).post(providers::create))
         .route("/providers/catalog", get(providers::catalog))
         .route("/providers/order", put(providers::order))
-        .route("/providers/subscription-login", post(accounts::start_login))
         .route(
             "/providers/subscription-login/{id}",
             get(accounts::login_state).delete(accounts::cancel_login),
@@ -144,11 +147,9 @@ pub fn routes() -> Router<Api> {
         .route("/providers/{id}/quota", post(providers::quota))
         .route("/providers/{id}/test", post(providers::test))
         .route("/providers/{id}/cli", get(provider_cli::read))
-        .route("/providers/{id}/cli/install", post(provider_cli::install))
         .route("/providers/{id}/accounts", get(accounts::list))
         .route("/providers/{id}/accounts/active", put(accounts::activate))
         .route("/providers/{id}/accounts/order", put(accounts::reorder))
-        .route("/providers/{id}/accounts/login", post(accounts::login_into))
         .route("/providers/{id}/accounts/{credential}", delete(accounts::remove))
         .route("/history/search", get(search::history))
         .route("/usage/totals", get(usage::totals))

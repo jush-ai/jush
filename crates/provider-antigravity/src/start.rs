@@ -1,4 +1,4 @@
-//! How an `agy` process starts on the Subscriptions machine.
+//! How an `agy` process starts on the account's device.
 //!
 //! - A sign-in runs `agy acp --login` with its new directory as its `HOME`,
 //!   where `agy` writes the sign-in (`login.rs`).
@@ -216,9 +216,14 @@ fn agent(system_prompt: &str) -> Bytes {
 }
 
 /// The environment of a process whose `HOME` is `home`.
+///
+/// `agy` keeps its sign-in in the file there, not in a keyring of the
+/// system's, such as a Mac's keychain, where every `HOME` has the one item
+/// that a person's own `agy` uses too.
 fn environment(home: &str) -> BTreeMap<String, Option<String>> {
     BTreeMap::from([
         ("HOME".to_owned(), Some(home.to_owned())),
+        ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(), Some("true".to_owned())),
         ("GEMINI_API_KEY".to_owned(), None),
         ("GOOGLE_API_KEY".to_owned(), None),
         ("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), Some("true".to_owned())),

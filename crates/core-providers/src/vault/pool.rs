@@ -9,7 +9,6 @@
 use jush_core_store::StorageError;
 use jush_core_store::providers::{CredentialRow, CredentialWrite};
 use jush_provider_common::credentials::{
-    AccountMachineRef,
     AccountDocument, AccountMeta, CredentialPool, PoolError, RefreshPermit, Revision,
 };
 use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId};
@@ -40,7 +39,7 @@ pub fn meta(row: &CredentialRow) -> AccountMeta {
         source: row.source.clone(),
         identity_key: row.identity_key.clone(),
         signed_out: row.signed_out,
-        machine: row.machine.clone().map(|machine| AccountMachineRef::named(machine.into_string())),
+        device: row.device.as_ref().map(|device| device.as_str().to_owned()),
     }
 }
 
@@ -119,17 +118,14 @@ impl CredentialPool for VaultCredentialPool {
         Box::pin(async move {
             let id = CredentialId::try_from(meta.id)
                 .map_err(|error| PoolError::Store(error.to_string()))?;
-            // A sign-in's hold of its machine lasts until the account names
-            // the machine, at the end of this write.
-            let held = meta.machine;
-            let machine = held
-                .as_ref()
-                .map(|machine| DeviceId::try_from(machine.id.clone()))
+            let device = meta
+                .device
+                .map(DeviceId::try_from)
                 .transpose()
                 .map_err(|error| PoolError::Store(error.to_string()))?;
             let key = self.vault.store_of(&self.provider).await.map_err(store)?.key().clone();
             let account = CredentialWrite {
-                machine,
+                device,
                 secret: secret.map(|secret| seal_secret(&key, &self.provider, &id, &secret)),
                 id,
                 identity_key: meta.identity_key,
@@ -142,7 +138,6 @@ impl CredentialPool for VaultCredentialPool {
                 .write_account(&self.provider, account)
                 .await
                 .map_err(store)?;
-            drop(held);
             if !stored {
                 return Err(PoolError::Store(
                     "the provider entry no longer exists".into(),

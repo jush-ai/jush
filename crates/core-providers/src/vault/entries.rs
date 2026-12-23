@@ -33,12 +33,11 @@
 //! - Refreshes rely on the versioned replace of the credential pool.
 //! - The vendor's windows describe the account and not a user. Per-user
 //!   consumption is the usage ledger's.
-//! - A Claude Code sign-in stays on the Subscriptions machine.
+//! - A Claude Code sign-in stays on the device its account names.
 
 use std::sync::Arc;
 
 use jush_core_store::StorageError;
-use jush_core_store::proxies::{ProxyRefusal, ProxyRow};
 use jush_core_store::store::CoreStore;
 use jush_core_store::providers::{
     CredentialRow, CredentialWrite, EntrySwitches, NewProvider, ProviderRow,
@@ -49,9 +48,9 @@ use jush_provider_common::credentials::{
     credential_id_for, decode_secret,
 };
 use jush_shared_types::{CacheTtl, Timestamp};
-use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId, ProxyId, UserId};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId, UserId};
 use jush_web_api_protocol::providers::{CredentialKind, Rotation};
-use jush_web_api_protocol::settings::{InstanceMode, SubscriptionMachines};
+use jush_web_api_protocol::settings::InstanceMode;
 use jush_web_api_protocol::text::EndpointUrl;
 use jush_web_api_protocol::state::ManagedKinds;
 use futures_util::future::BoxFuture;
@@ -82,37 +81,6 @@ pub trait VaultStores: Send + Sync {
 
     /// Keeps the instance's mode, which the next start reads.
     fn keep_mode(&self, mode: InstanceMode) -> BoxFuture<'_, Result<(), StorageError>>;
-
-    /// Which machines the server's subscription accounts run on, as its
-    /// administrator chose.
-    fn subscription_machines(&self) -> BoxFuture<'_, Result<SubscriptionMachines, StorageError>>;
-
-    /// Every proxy of the server, in the order of their names.
-    fn proxies(&self) -> BoxFuture<'_, Result<Vec<ProxyRow>, StorageError>>;
-
-    /// The proxy `id`; none for one that is gone.
-    fn proxy(&self, id: ProxyId) -> BoxFuture<'_, Result<Option<ProxyRow>, StorageError>>;
-
-    /// Stores a new proxy, sealed for `id`, named `name` or, when another has
-    /// that name, `name` with the first number from 2 that makes it unique.
-    fn insert_proxy(&self, id: ProxyId, name: String, config: Vec<u8>) -> BoxFuture<'_, Result<ProxyRow, StorageError>>;
-
-    /// Changes the proxy's name and its sealed configuration, each when
-    /// given. The configuration is a `(read, new)` pair: it is replaced only
-    /// while the row still holds `read`.
-    fn update_proxy(
-        &self,
-        id: ProxyId,
-        name: Option<String>,
-        config: Option<(Vec<u8>, Vec<u8>)>,
-    ) -> BoxFuture<'_, Result<Result<ProxyRow, ProxyRefusal>, StorageError>>;
-
-    /// Removes the proxy; false when there was none.
-    fn delete_proxy(&self, id: ProxyId) -> BoxFuture<'_, Result<bool, StorageError>>;
-
-    /// The key the proxies are sealed under, the server's instance
-    /// secret's; none for stores that keep no proxies.
-    fn proxy_key(&self) -> Option<&VaultKey>;
 }
 
 struct Shared {
@@ -135,10 +103,6 @@ struct Shared {
     sync: SyncRegistry,
     /// The entries whose active account changed, as each changes.
     account_changes: tokio::sync::broadcast::Sender<ProviderId>,
-    /// Held to read by each change that makes a machine name a proxy, and to
-    /// write by a proxy's removal: the machines are in their users' cores and
-    /// the proxies in the server's records, which no one transaction holds.
-    proxy_names: tokio::sync::RwLock<()>,
 }
 
 /// How many announced account changes a follower may fall behind before it
@@ -235,7 +199,6 @@ impl Vault {
             gates: RefreshGates::new(),
             sync,
             account_changes: tokio::sync::broadcast::Sender::new(ACCOUNT_CHANGES_KEPT),
-            proxy_names: tokio::sync::RwLock::new(()),
         }));
         for user in users {
             vault.hold_core(&user).await?;
@@ -370,10 +333,6 @@ impl Vault {
 
     pub fn gates(&self) -> &RefreshGates {
         &self.0.gates
-    }
-
-    pub(super) fn proxy_names(&self) -> &tokio::sync::RwLock<()> {
-        &self.0.proxy_names
     }
 
     pub fn mode(&self) -> InstanceMode {
@@ -601,17 +560,17 @@ impl Vault {
                     column: "id",
                     reason: format!("a login staged an account whose id is invalid: {error}"),
                 })?;
-            let machine = meta
-                .machine
-                .map(|machine| DeviceId::try_from(machine.id))
+            let device = meta
+                .device
+                .map(DeviceId::try_from)
                 .transpose()
                 .map_err(|error| StorageError::Corrupt {
                     table: "provider_credentials",
-                    column: "machine_id",
-                    reason: format!("a login staged an account whose machine is invalid: {error}"),
+                    column: "device_id",
+                    reason: format!("a login staged an account whose device is invalid: {error}"),
                 })?;
             accounts.push(CredentialWrite {
-                machine,
+                device,
                 secret: secret.map(|secret| seal_secret(store.key(), &id, &account, &secret)),
                 id: account,
                 identity_key: meta.identity_key,
@@ -673,7 +632,7 @@ impl Vault {
             source: seeded.source.clone(),
             identity_key: label.identity_key,
             signed_out: false,
-            machine: None,
+            device: None,
         };
         let staged = MemoryCredentialPool::new();
         // A pool held in memory never fails to answer.
@@ -707,7 +666,7 @@ impl Vault {
         }
         let key = self.store_of(&entry.id).await?.key().clone();
         let account = CredentialWrite {
-            machine: None,
+            device: None,
             secret: secret.map(|secret| seal_secret(&key, &entry.id, &id, &secret)),
             id: id.clone(),
             identity_key: meta.identity_key,

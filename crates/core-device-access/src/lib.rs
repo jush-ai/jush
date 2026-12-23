@@ -66,8 +66,8 @@
 //!   wakes a Cloud, since a log is read when its device runs again and showing a
 //!   version is no reason to wake one.
 //! - Machine access is for work that needs the machine itself, such as creating
-//!   a Cloud project's directory or a provider's process on the Subscriptions
-//!   machine.
+//!   a Cloud project's directory or a provider's process on an account's
+//!   device.
 //!
 //! The state this protects lives in the user's core because one core holds
 //! all of a user's conversations, devices and Cloud: the file gates, the
@@ -82,7 +82,6 @@
 //! to a conversation's device exists.
 
 pub mod access;
-pub mod account_machines;
 pub mod attachments;
 pub mod device_git;
 pub mod directories;
@@ -153,8 +152,6 @@ pub trait DeviceCore {
     fn closed(&self) -> tokio_util::sync::WaitForCancellationFuture<'_>;
     /// Whoever starts and stops devices of the core; none when nobody does.
     fn keeper(&self) -> Option<Rc<dyn keeper::DeviceKeeper>>;
-    /// The machines subscription accounts run on; none where no machine runs.
-    fn account_machines(&self) -> Option<Rc<dyn account_machines::AccountMachines>>;
     /// The core, for a task that outlives the call that starts it.
     fn this(&self) -> Rc<dyn DeviceCore>;
     /// The placements of the conversation's live subagents, each a device and

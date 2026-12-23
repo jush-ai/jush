@@ -188,6 +188,7 @@ export const useResources = defineStore('resources', () => {
         provider,
         product.catalog.find((catalog) => catalog.providerId === provider.id),
         hidden,
+        product.snapshot?.accountMachines ?? [],
       ),
     ),
   )

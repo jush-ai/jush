@@ -103,7 +103,6 @@ pub mod plugin_secrets;
 mod plugin_store;
 pub mod plugin_values;
 pub mod providers;
-pub mod proxies;
 mod records;
 pub mod references;
 pub mod running;

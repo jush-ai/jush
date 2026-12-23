@@ -1,7 +1,7 @@
 //! The way into the cores of this process from any thread: the server's
 //! shard threads, each running the cores of its users, or a program's one
-//! core. A service every core shares, such as the Subscriptions machine on the
-//! master's core, reaches a core through it.
+//! core. A service every core shares, such as the devices accounts' CLIs run
+//! on, each through the core that holds it, reaches a core through it.
 
 use std::rc::Rc;
 

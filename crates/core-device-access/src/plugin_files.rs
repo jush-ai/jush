@@ -321,9 +321,9 @@ async fn install_until_done(core: Rc<dyn DeviceCore>, device: DeviceId, wake: Rc
 ///    read, every conversation's and those of the device's scopes
 ///    (`DeviceCore::device_scopes`), [`WRITES_AT_ONCE`] at a time.
 ///
-/// A device that is offline, or the Subscriptions machine, which runs no
-/// command, passes at once. A directory that fails leaves the others to go
-/// on, and fails the pass.
+/// A device that is offline, or one that runs subscription accounts alone and
+/// so no command, passes at once. A directory that fails leaves the others to
+/// go on, and fails the pass.
 async fn pass(core: &dyn DeviceCore, device: &DeviceId) -> Result<(), String> {
     let Some(link) = core.devices().link(device) else {
         return Ok(());

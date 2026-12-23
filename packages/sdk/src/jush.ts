@@ -47,8 +47,8 @@ export interface JushOptions {
   addresses?: ProgramAddresses
   /**
    * How the program starts the devices of its cores as work needs them, and
-   * stops them once nobody uses them. Without it, work on a device that no
-   * runner serves waits for one.
+   * stops them once nobody uses them, and how long Jush's files stay on them.
+   * Without it, work on a device that no runner serves waits for one.
    */
   devices?: DeviceHandlers
 }
@@ -80,9 +80,9 @@ export interface JushConnection {
    */
   addresses?: ProgramAddresses
   /**
-   * How the program starts and stops the devices of the process's cores, in
-   * place of what was declared before; without it, what another connection
-   * declared stays.
+   * How the program starts and stops the devices of the process's cores, and
+   * how long Jush's files stay on them, in place of what was declared before;
+   * without it, what another connection declared stays.
    */
   devices?: DeviceHandlers
 }
@@ -233,8 +233,8 @@ export class Jush {
 
   /**
    * What each connection to the process begins with: the program's
-   * addresses, plugins and whether it starts and stops devices, then its cores, which a process that
-   * restarted holds no longer.
+   * addresses, plugins and what it does with devices, then its cores, which a
+   * process that restarted holds no longer.
    */
   private async greet(fetch: (request: Request) => Promise<Response>): Promise<void> {
     if (this.addresses !== undefined) {

@@ -32,11 +32,10 @@ use std::time::Duration;
 
 use jush_core_sync::{Part, SyncRegistry};
 use jush_provider_common::Secret;
-use jush_provider_common::credentials::{LoginError, LoginIo, LoginKind, LoginPlace, MemoryCredentialPool};
+use jush_provider_common::credentials::{LoginError, LoginIo, LoginKind, MemoryCredentialPool};
 use jush_shared_types::{Clock, DownloadProgress, LoginPending, LoginStage, RequestId, Timestamp};
-use jush_web_api_protocol::ids::{CredentialId, LoginId, ProviderId, UserId};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, LoginId, ProviderId, UserId};
 use jush_web_api_protocol::providers::{CredentialKind, ListedLogin, LoginMethod, LoginState};
-use jush_web_api_protocol::proxies::Through;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -47,6 +46,7 @@ use jush_provider_registry::entry::ProviderEntry;
 use jush_provider_registry::registry::{LoginAccounts, ProviderRegistry, RegistryError};
 use jush_provider_registry::store::StoreError;
 
+use super::accounts::account_device;
 use super::entries::Vault;
 use super::operations::{Held, HeldBy, OperationGuard, ProviderOperations};
 
@@ -102,13 +102,9 @@ pub enum LoginRefusal {
     /// of another kind, which names none.
     #[error("Another provider operation is still running")]
     Busy(Option<LoginId>),
-    /// The family's CLI runs on the server's machines, the server has
-    /// proxies, and the request named none and not the server either.
-    #[error("Choose whether the account connects through the server or a proxy")]
-    ChooseThrough,
-    /// The proxy the request named doesn't exist or isn't complete.
-    #[error("The account can't connect through this proxy")]
-    NoProxy,
+    /// The family's CLI runs on a device, and the request named none.
+    #[error("A {0} sign-in needs `device`, the device its CLI runs on")]
+    NoDevice(&'static str),
     #[error(transparent)]
     Registry(#[from] RegistryError),
 }
@@ -123,10 +119,9 @@ pub struct LoginFlows {
     clock: Arc<dyn Clock>,
     /// Where a login's change is announced to its starter's pages.
     sync: SyncRegistry,
-    /// Told the owner of each account a sign-in stored: a sign-in that moved
-    /// the account off a machine of its own leaves that machine to no
-    /// account, which then goes.
-    signed_in: Arc<dyn Fn(&UserId) + Send + Sync>,
+    /// Told the owner of an account a sign-in moved to another device, and
+    /// the device it left.
+    left: Arc<dyn Fn(&UserId, DeviceId) + Send + Sync>,
     tasks: TaskTracker,
     closing: CancellationToken,
     /// A `std` mutex: the edge's requests and the login tasks update the
@@ -226,8 +221,8 @@ struct Ending {
     codes: mpsc::UnboundedReceiver<Secret>,
     /// The entry the login adds to or makes, held until it ends.
     held: OperationGuard,
-    /// Where a sign-in that runs a process runs.
-    place: LoginPlace,
+    /// The device a sign-in that runs a process runs on.
+    device: Option<DeviceId>,
 }
 
 /// How a login ended without an account.
@@ -256,7 +251,7 @@ impl LoginFlows {
         timing: LoginTiming,
         clock: Arc<dyn Clock>,
         sync: SyncRegistry,
-        signed_in: Arc<dyn Fn(&UserId) + Send + Sync>,
+        left: Arc<dyn Fn(&UserId, DeviceId) + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new(Self {
             vault,
@@ -265,7 +260,7 @@ impl LoginFlows {
             timing,
             clock,
             sync,
-            signed_in,
+            left,
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
             flows: Mutex::default(),
@@ -285,9 +280,8 @@ impl LoginFlows {
     /// Starts `starter`'s login of `family` the way `method` says, one of
     /// the family's, which the request `request` asked for: into
     /// `existing`, or into a new entry of the starter's labelled `label`. A
-    /// login that runs a process runs it on a machine of the server's, which
-    /// reaches the network as `through` says. Only `starter` reads, answers
-    /// and cancels it.
+    /// login that runs a process runs it on `device`, which it needs; another
+    /// ignores it. Only `starter` reads, answers and cancels it.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         self: &Arc<Self>,
@@ -296,7 +290,7 @@ impl LoginFlows {
         label: String,
         existing: Option<ProviderEntry>,
         method: LoginMethod,
-        through: Option<Through>,
+        device: Option<DeviceId>,
         request: RequestId,
     ) -> Result<LoginId, LoginRefusal> {
         if self.closing.is_cancelled() {
@@ -317,25 +311,11 @@ impl LoginFlows {
         if !owners.manages(CredentialKind::Subscription) {
             return Err(LoginRefusal::NotOffered);
         }
-        let stored = |error| LoginRefusal::Registry(RegistryError::from(StoreError::new(error)));
-        let proxy = match (registered.cli().is_some(), through) {
-            (false, _) | (true, Some(Through::Server)) => None,
-            (true, Some(Through::Proxy { id })) => {
-                if self.vault.proxy_config(&id).await.map_err(stored)?.is_none() {
-                    return Err(LoginRefusal::NoProxy);
-                }
-                Some(id.into_string())
-            }
-            (true, None) if self.vault.has_proxies().await.map_err(stored)? => {
-                return Err(LoginRefusal::ChooseThrough);
-            }
-            (true, None) => None,
+        let device = match registered.cli() {
+            Some(cli) => Some(device.ok_or(LoginRefusal::NoDevice(cli.name))?),
+            None => None,
         };
         let owner = starter.clone();
-        let place = LoginPlace {
-            owner: existing.as_ref().map_or(&owner, |entry| &entry.owner).as_str().to_owned(),
-            proxy,
-        };
         let id = LoginId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
         let provider_id = existing.as_ref().map(|entry| entry.id.clone());
         // The entry the login adds to or makes is held from here, so a
@@ -486,7 +466,7 @@ impl LoginFlows {
             cancel,
             codes: pasted,
             held,
-            place,
+            device,
         };
         let flows = self.clone();
         let login = id.clone();
@@ -576,6 +556,16 @@ impl LoginFlows {
         // A task that is gone has recorded its end already.
         let _ = ended.wait_for(|ended| *ended).await;
         true
+    }
+
+    /// Resolves once the login has ended, at once for one that is gone: what
+    /// its starter keeps for it, such as a device made for it, is then free.
+    pub async fn until_ended(&self, id: &LoginId) {
+        let ended = self.lock().get(id).map(|flow| flow.ended.clone());
+        if let Some(mut ended) = ended {
+            // A task that is gone has recorded its end already.
+            let _ = ended.wait_for(|ended| *ended).await;
+        }
     }
 
     /// Cancels every login and waits for them, at shutdown.
@@ -674,8 +664,28 @@ impl LoginFlows {
             cancel,
             codes,
             held: _held,
-            place,
+            device,
         } = ending;
+        // The device each account of the entry ran on before, so that one
+        // the sign-in moves elsewhere is known to have left it.
+        let before: HashMap<String, DeviceId> = match &target {
+            Target::Existing { entry } => match self.vault.accounts(entry.id.clone()).await {
+                Ok(records) => records
+                    .into_iter()
+                    .filter_map(|record| Some((record.id.as_str().to_owned(), record.device?)))
+                    .collect(),
+                Err(error) => {
+                    tracing::warn!(event = "login.accounts_unread", %error, "the entry's accounts could not be read before a sign-in");
+                    HashMap::new()
+                }
+            },
+            Target::New { .. } => HashMap::new(),
+        };
+        let entry_owner = match &target {
+            Target::Existing { entry } => &entry.owner,
+            Target::New { .. } => &owner,
+        };
+        let login_device = device.as_ref().map(|device| account_device(entry_owner, device));
         let pending = {
             let flows = self.clone();
             let id = id.clone();
@@ -702,7 +712,7 @@ impl LoginFlows {
             download: &download,
             codes,
             stop: stop.clone(),
-            place,
+            device: login_device,
         });
         tokio::pin!(login);
         let mut expired = false;
@@ -720,11 +730,20 @@ impl LoginFlows {
         };
         match outcome {
             Ok(account) => {
+                let left = before.get(&account.id).filter(|was| Some(*was) != device.as_ref()).cloned();
+                let id = account.id.clone();
                 let published = self
                     .publish(owner.clone(), target, account.id)
                     .await
                     .map_err(Unfinished::Failed);
-                (self.signed_in)(&owner);
+                // The account's record names the new device by now, so what the
+                // old one keeps of it is nobody's.
+                if let (Some(left), Ok(_)) = (left, &published) {
+                    if let Err(error) = accounts.forget(&id, Some(account_device(&owner, &left))).await {
+                        tracing::warn!(event = "subscription_cli_account.directory_kept", account = id, reason = "remove_failed", %error, "the device an account left keeps its directory; its next connection deletes it");
+                    }
+                    (self.left)(&owner, left);
+                }
                 published
             }
             Err(LoginError::Stopped) if expired => {

@@ -1,7 +1,8 @@
-//! What Jush keeps on the user's devices, as Settings › Storage shows it: the
-//! rules each device applies, the reports each runner sends
-//! (`crates/runner/src/storage.rs`), and what the user removes by hand. What
-//! the server keeps is the server's to add.
+//! What Jush keeps on the user's devices: the rules each device applies, which
+//! whoever runs the core gives (`Starter::storage_rules`), the reports each
+//! runner sends (`crates/runner/src/storage.rs`), which the core hands it
+//! (`Starter::storage_reported`), and what a device removes when asked. The
+//! core keeps neither the rules nor the reports.
 
 use std::collections::HashSet;
 
@@ -12,7 +13,7 @@ use jush_device_interface::DeviceError;
 use jush_runner_protocol::wire;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::storage::{
-    CleanupCause, ConversationFiles, DeviceStorage, DeviceStorageReport, StorageAction, StorageCleanup, StorageRule, StorageRules,
+    CleanupCause, ConversationFiles, DeviceStorageReport, StorageAction, StorageCleanup, StorageRule, StorageRules,
 };
 
 use crate::Core;
@@ -30,10 +31,8 @@ pub enum StorageRequestError {
     Storage(#[from] StorageError),
 }
 
-/// What the core keeps track of for Settings › Storage.
-pub struct CoreStorage {
-    pub rules: StorageRules,
-    pub devices: Vec<DeviceStorage>,
+/// The core's conversations as devices' reports name them.
+pub struct StorageConversations {
     /// The conversations whose files a device reported.
     pub conversations: Vec<ReportedConversation>,
     /// Every conversation of the core.
@@ -50,44 +49,29 @@ pub struct ReportedConversation {
 }
 
 impl Core {
-    /// The rules the user set for their devices, the defaults until they set
-    /// any.
+    /// The rules for the user's devices, as whoever runs the core keeps them.
     pub async fn storage_rules(&self) -> Result<StorageRules, StorageError> {
-        let preferences = self.store().preferences().await?;
-        Ok(preferences.storage.unwrap_or_default())
+        self.starter().storage_rules().await
     }
 
-    /// Keeps the user's rules for their devices and tells every device that
-    /// is connected; the others hear them in their next welcome.
-    pub async fn set_storage_rules(&self, rules: StorageRules) -> Result<StorageRules, StorageError> {
-        self.store()
-            .patch_preferences(move |mut saved| {
-                saved.storage = Some(rules);
-                saved
-            })
-            .await?;
+    /// Tells every device that is connected the rules whoever runs the core
+    /// keeps now; the others hear them in their next welcome.
+    pub fn send_storage_rules(&self, rules: StorageRules) {
         for (device, link) in self.devices().links() {
             if let Err(error) = link.set_storage_rules(wire_rules(rules)) {
                 // A connection that closed hears them in its next welcome.
                 tracing::info!(event = "storage_rules.unsent", device_id = %device, %error, "a device did not hear its new storage rules");
             }
         }
-        Ok(rules)
     }
 
-    /// Keeps what a device's runner measured.
+    /// Hands what a device's runner measured to whoever runs the core.
     pub fn storage_reported(&self, device: &DeviceId, report: wire::StorageReport) {
-        let store = self.store().clone();
-        let device = device.clone();
-        self.tasks().spawn_local(async move {
-            if let Err(error) = store.set_device_storage(device.clone(), report_of(report)).await {
-                tracing::warn!(event = "device_storage.store_failed", device_id = %device, error = &error as &dyn std::error::Error, "a device's storage report was not kept");
-            }
-        });
+        self.starter().storage_reported(device, report_of(report));
     }
 
-    /// Has `device` remove what `action` names and measure again; its new
-    /// report, which its runner's answer also keeps.
+    /// Has `device` remove what `action` names and measure again, and
+    /// answers its new report.
     pub async fn device_storage(
         &self,
         device: &DeviceId,
@@ -112,15 +96,15 @@ impl Core {
         Ok(report_of(link.storage(action).await?))
     }
 
-    /// What each of the user's devices keeps, the rules, and the
-    /// conversations.
-    pub async fn storage(&self) -> Result<CoreStorage, StorageError> {
-        let rules = self.storage_rules().await?;
-        let reports = self.store().device_storage().await?;
+    /// The core's conversations whose files `reports` name, and every one.
+    pub async fn storage_conversations(
+        &self,
+        reports: &[DeviceStorageReport],
+    ) -> Result<StorageConversations, StorageError> {
         let records = self.store().conversations().await?;
         let named: HashSet<&str> = reports
             .iter()
-            .flat_map(|(_, report)| report.conversations.iter().map(|files| files.name.as_str()))
+            .flat_map(|report| report.conversations.iter().map(|files| files.name.as_str()))
             .collect();
         let conversations = records
             .iter()
@@ -131,12 +115,8 @@ impl Core {
                 running: self.conversation_running(&record.id),
             })
             .collect();
-        let devices = reports
-            .into_iter()
-            .map(|(device_id, report)| DeviceStorage { device_id, report: Some(report) })
-            .collect();
         let owned = records.into_iter().map(|record| record.id).collect();
-        Ok(CoreStorage { rules, devices, conversations, owned })
+        Ok(StorageConversations { conversations, owned })
     }
 
     fn conversation_running(&self, conversation: &ConversationId) -> bool {

@@ -1,23 +1,26 @@
 //! What the server keeps of each of a user's devices beside the core's record
 //! of it: how the device came to be, the mark its page draws it by, whether it
-//! is revoked once it stays offline, and when a machine the server runs last
-//! booted.
+//! is revoked once it stays offline, when the Cloud last booted, and what Jush
+//! keeps on it, as its runner last measured.
 //!
-//! The core knows a device by its id alone, and every device of a server's
-//! core has its row here. A row is written before the core's record and goes
-//! before it, and [`ProductStore::settle`] puts right what a crash between the
-//! two left. The row without a record of a paired computer or an account's
-//! machine goes; the user's Cloud keeps its id, and gets its record at its next
-//! use. A record without a row is of a device being removed, and goes.
+//! The core knows a device by its id alone, and every device a server's core
+//! lists has its row here; one that runs subscription accounts alone is in the
+//! control database (`crates/backend-database/src/account_machines.rs`). A row
+//! is written before the core's record and goes before it, and
+//! [`ProductStore::settle`] puts right what a crash between the two left. The
+//! row without a record of a paired computer goes; the user's Cloud keeps its
+//! id, and gets its record at its next use. A record without a row is of a
+//! device being removed, and goes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use jush_core_store::StorageError;
-use jush_core_store::columns::{decode, instant};
+use jush_core_store::columns::{decode, instant, json, to_json};
 use jush_core_store::devices::new_device_id;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::devices::{DeviceLogo, DeviceMark};
 use jush_web_api_protocol::ids::DeviceId;
+use jush_web_api_protocol::storage::DeviceStorageReport;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::store::ProductStore;
@@ -29,30 +32,13 @@ pub enum DeviceOrigin {
     Paired,
     /// The user's Cloud.
     Cloud,
-    /// The Subscriptions machine, in the core of the instance's master
-    /// (`crates/backend-cloud/src/lib.rs`).
-    Subscriptions,
-    /// The machine of one of the user's subscription accounts.
-    Account,
 }
 
 impl DeviceOrigin {
-    /// Its name in the `devices.origin` column.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Paired => "paired",
-            Self::Cloud => "cloud",
-            Self::Subscriptions => "subscriptions",
-            Self::Account => "account",
-        }
-    }
-
     fn parse(text: &str) -> Result<Self, String> {
         match text {
             "paired" => Ok(Self::Paired),
             "cloud" => Ok(Self::Cloud),
-            "subscriptions" => Ok(Self::Subscriptions),
-            "account" => Ok(Self::Account),
             other => Err(format!("unknown device origin {other}")),
         }
     }
@@ -71,7 +57,7 @@ pub struct ProductDevice {
     pub mark: Option<DeviceMark>,
     /// Whether it is revoked once it has been offline for a while.
     pub ephemeral: bool,
-    /// When its machine last completed a boot, which its lifetime cap counts
+    /// When the Cloud last completed a boot, which its lifetime cap counts
     /// from; none for a paired device.
     pub booted_at: Option<Timestamp>,
 }
@@ -85,14 +71,12 @@ impl ProductStore {
     }
 
     /// The user's devices, each by its row: the paired ones, that paired first
-    /// first, then the Cloud. The machines that run subscription accounts are
-    /// in no one's devices.
+    /// first, then the Cloud.
     pub async fn devices(&self) -> Result<Vec<ProductDevice>, StorageError> {
         self.call(|connection, _| {
             connection
                 .prepare_cached(&format!(
-                    "SELECT {DEVICE_COLUMNS} FROM devices WHERE origin IN ('paired', 'cloud')
-                     ORDER BY origin = 'cloud', added_at, id"
+                    "SELECT {DEVICE_COLUMNS} FROM devices ORDER BY origin = 'cloud', added_at, id"
                 ))?
                 .query_map([], |row| Ok(device_row(row)))?
                 .map(|row| row?)
@@ -165,15 +149,45 @@ impl ProductStore {
         .await
     }
 
-    /// The machine `device`, of `origin`, completed a boot now.
-    pub async fn record_device_boot(&self, device: DeviceId, origin: DeviceOrigin) -> Result<(), StorageError> {
+    /// The Cloud `device` completed a boot now.
+    pub async fn record_cloud_boot(&self, device: DeviceId) -> Result<(), StorageError> {
         self.call(move |connection, now| {
             connection.execute(
-                "INSERT INTO devices (id, origin, added_at, booted_at) VALUES (?1, ?2, ?3, ?3)
-                 ON CONFLICT (id) DO UPDATE SET booted_at = excluded.booted_at",
-                params![device.as_str(), origin.as_str(), now.as_millisecond()],
+                "UPDATE devices SET booted_at = ?2 WHERE id = ?1",
+                params![device.as_str(), now.as_millisecond()],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Keeps what Jush keeps on `device`, as its runner just measured.
+    pub async fn store_storage_report(&self, device: DeviceId, report: DeviceStorageReport) -> Result<(), StorageError> {
+        self.call(move |connection, _| {
+            connection.execute(
+                "UPDATE devices SET storage = ?2 WHERE id = ?1",
+                params![device.as_str(), to_json(&report)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// What each of the user's devices last measured of what Jush keeps on it;
+    /// none for one whose runner has not yet.
+    pub async fn storage_reports(&self) -> Result<HashMap<DeviceId, DeviceStorageReport>, StorageError> {
+        self.call(|connection, _| {
+            connection
+                .prepare_cached("SELECT id, storage FROM devices WHERE storage IS NOT NULL")?
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .map(|row| {
+                    let (id, report) = row?;
+                    Ok((
+                        decode("devices", "id", DeviceId::try_from(id))?,
+                        json("devices", "storage", &report)?,
+                    ))
+                })
+                .collect()
         })
         .await
     }
@@ -188,11 +202,11 @@ pub(crate) fn cloud(connection: &Connection) -> Result<Option<DeviceId>, Storage
         .transpose()
 }
 
-/// Drops the row of each paired computer and each account's machine that is
-/// none of `devices`, the core's, with its port forwards.
+/// Drops the row of each paired computer that is none of `devices`, the
+/// core's, with its port forwards.
 pub(crate) fn settle(connection: &Connection, devices: &BTreeSet<DeviceId>) -> Result<(), StorageError> {
     let kept: Vec<String> = connection
-        .prepare("SELECT id FROM devices WHERE origin IN ('paired', 'account')")?
+        .prepare("SELECT id FROM devices WHERE origin = 'paired'")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     for id in kept {

@@ -161,14 +161,16 @@ pub(crate) fn login_request(site: &CliSite) -> CliStart {
         command: site.executable.clone(),
         args: ["auth", "login", "--claudeai"].map(String::from).to_vec(),
         cwd: Some(site.run_dir.clone()),
-        env: SpawnEnv::Overlay(BTreeMap::from([
-            ("CLAUDE_CONFIG_DIR".to_owned(), set(&site.config_dir)),
-            ("BROWSER".to_owned(), set("true")),
-            ("DISABLE_AUTOUPDATER".to_owned(), set("1")),
-            ("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), None),
-            ("CLAUDE_CODE_ENTRYPOINT".to_owned(), None),
-            ("CLAUDECODE".to_owned(), None),
-        ])),
+        env: SpawnEnv::Overlay(
+            account_environment(site)
+                .chain([
+                    ("BROWSER".to_owned(), set("true")),
+                    ("DISABLE_AUTOUPDATER".to_owned(), set("1")),
+                    ("CLAUDE_CODE_ENTRYPOINT".to_owned(), None),
+                    ("CLAUDECODE".to_owned(), None),
+                ])
+                .collect(),
+        ),
         descriptors: Vec::new(),
         retained: false,
         process_group: false,
@@ -259,12 +261,49 @@ pub(crate) fn args(
     args
 }
 
-/// The changes to the machine's environment:
+/// The variables that have the CLI use another account, or another address,
+/// than the sign-in in its configuration directory (Claude Code 2.1.357). The
+/// device can be a person's own computer, which has them for their own use of
+/// Claude Code.
+const OTHER_ACCOUNTS: [&str; 14] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_SIMPLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+
+/// The changes to the device's environment that have a process use the
+/// sign-in in `site`'s configuration directory and no other.
 ///
-/// - A token in the machine's own environment is removed, so the CLI reads the
-///   directory's sign-in.
-/// - The account's directory is the configuration directory, and the process's
-///   own directory of sessions is there.
+/// On a Mac the CLI keeps the sign-in in the user's login keychain, in an item
+/// it names after the configuration directory's path. That path changes as a
+/// sign-in's directory becomes the account's, and the CLI would find no
+/// sign-in under the new one: the variable, which is in no document of the
+/// vendor's, has it name the item after the first path. On other systems the
+/// variable would move the sign-in's file, so none is set.
+fn account_environment(site: &CliSite) -> impl Iterator<Item = (String, Option<String>)> {
+    let item = (site.system.kernel == "Darwin").then(|| site.signed_in_at.clone());
+    OTHER_ACCOUNTS.into_iter().map(|name| (name.to_owned(), None)).chain([
+        ("CLAUDE_CONFIG_DIR".to_owned(), Some(site.config_dir.clone())),
+        ("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned(), item),
+    ])
+}
+
+/// The changes to the device's environment:
+///
+/// - The process uses the sign-in in the account's directory, which is the
+///   configuration directory ([`account_environment`]), and its own directory
+///   of sessions is there.
 /// - The CLI's updater is off, since Jush alone changes its version.
 /// - The CLI is told it runs in a sandbox, which it does: otherwise it
 ///   refuses to bypass its permissions as root, and under Simple Isolation
@@ -303,10 +342,7 @@ pub(crate) fn args(
 ///   differently.
 fn environment(site: &CliSite, entrypoint: Option<&str>) -> BTreeMap<String, Option<String>> {
     let set = |value: &str| Some(value.to_owned());
-    BTreeMap::from([
-        ("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), None),
-        ("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR".to_owned(), None),
-        ("CLAUDE_CONFIG_DIR".to_owned(), set(&site.config_dir)),
+    let own = [
         ("CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(), set(&site.process_dir)),
         ("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".to_owned(), set("1")),
         ("DISABLE_AUTOUPDATER".to_owned(), set("1")),
@@ -326,5 +362,6 @@ fn environment(site: &CliSite, entrypoint: Option<&str>) -> BTreeMap<String, Opt
         ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF".to_owned(), set("1")),
         ("CLAUDE_CODE_ENTRYPOINT".to_owned(), entrypoint.map(str::to_owned)),
         ("CLAUDECODE".to_owned(), None),
-    ])
+    ];
+    account_environment(site).chain(own).collect()
 }

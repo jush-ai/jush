@@ -11,8 +11,8 @@
 //! own.
 
 use jush_core_store::StorageError;
-use jush_provider_common::credentials::AccountsError;
-use jush_web_api_protocol::ids::CredentialId;
+use jush_provider_common::credentials::{AccountDevice, AccountsError};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, UserId};
 use jush_web_api_protocol::providers::Accounts;
 
 use jush_provider_registry::entry::{EntryCredential, ProviderEntry};
@@ -115,27 +115,33 @@ pub async fn reorder(
     Ok(())
 }
 
-/// Removes an account, the active one included, with its quota snapshot,
-/// and answers the account now active: the entry's first remaining one when
-/// the removed one was active, none when it was the last.
+/// What removing an account left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    /// The account now active: the entry's first remaining one when the
+    /// removed one was active, none when it was the last.
+    pub active: Option<CredentialId>,
+    /// The device the removed account ran on, which it left.
+    pub device: Option<DeviceId>,
+}
+
+/// Removes an account, the active one included, with its quota snapshot.
 pub async fn remove(
     vault: &Vault,
     provider_registry: &ProviderRegistry,
     entry: &ProviderEntry,
     account: CredentialId,
-) -> Result<Option<CredentialId>, AccountRefusal> {
+) -> Result<Removed, AccountRefusal> {
     subscription(entry)?;
     let stored = vault
         .account(entry.id.clone(), account.clone())
-        .await?;
-    if stored.is_none() {
-        return Err(AccountRefusal::NotFound);
-    }
+        .await?
+        .ok_or(AccountRefusal::NotFound)?;
     // The family's own keeping of the account goes first, so a failure
     // leaves the account whole (`crates/provider-claude-code/src/account.rs`).
-    if let LoginAccounts::Machine(accounts) = provider_registry.login_accounts(entry).await? {
+    if let LoginAccounts::Device(accounts) = provider_registry.login_accounts(entry).await? {
         accounts
-            .forget(account.as_str())
+            .forget(account.as_str(), stored.device.as_ref().map(|device| account_device(&entry.owner, device)))
             .await
             .map_err(AccountRefusal::Forget)?;
     }
@@ -146,7 +152,18 @@ pub async fn remove(
     vault.mark_changed(&entry.owner, entry.kind()).await;
     provider_registry.invalidate(&entry.id).await?;
     provider_registry.rotation().changed(&entry.id);
-    Ok(active)
+    Ok(Removed {
+        active,
+        device: stored.device,
+    })
+}
+
+/// The device `device`, which an account of an entry of `owner`'s names.
+pub fn account_device(owner: &UserId, device: &DeviceId) -> AccountDevice {
+    AccountDevice {
+        owner: owner.as_str().to_owned(),
+        id: device.as_str().to_owned(),
+    }
 }
 
 fn subscription(entry: &ProviderEntry) -> Result<(), AccountRefusal> {

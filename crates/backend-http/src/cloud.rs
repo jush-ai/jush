@@ -6,6 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use jush_backend_cloud::machine::CloudError;
 use jush_backend_cloud::status::operation_dto;
+use jush_core_device_access::keeper::StartError;
 use jush_web_api_protocol::cloud::{CloudReset, CloudResetAnswer, CloudStatus};
 use jush_web_api_protocol::error::ErrorCode;
 
@@ -46,7 +47,7 @@ pub(super) async fn reset(
                 ErrorCode::CloudCapacity,
                 error.to_string(),
             ),
-            error => error.into(),
+            error => StartError::from(error).into(),
         })?;
     let answer = CloudResetAnswer {
         operation: operation_dto(&operation),

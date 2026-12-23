@@ -1,26 +1,20 @@
 //! How the user's conversations use the Cloud.
 //!
-//! A conversation uses it in one of three roles:
+//! A conversation uses it in one of two roles:
 //!
 //! - `target`: its files and commands are on the Cloud.
 //! - `attached`: the Cloud is an extra device.
-//! - `provider`: the conversation names the Subscriptions machine, never the
-//!   user's Cloud, and the work on that machine holds it instead.
 //!
-//! Every role keeps the Cloud awake while the conversation works. An idle stop
+//! Either role keeps the Cloud awake while the conversation works. An idle stop
 //! and a reset hold the conversations whose files are on the Cloud and leave an
 //! attached one alone: it runs on its own target.
 //!
-//! The `provider` role is derived, never stored. A node of the conversation's
-//! tree, the root or any subagent, infers with a provider that needs a process
-//! on a device, and the provider's placement says which device that is. The same
-//! placement starts the process, so the role and the process cannot name
-//! different machines. The lifecycle knows roles. It does not know providers.
+//! No conversation uses a machine of subscription accounts: the work on it
+//! holds it instead.
 //!
-//! A reset reaches a conversation through the `target` and `provider` roles
-//! only, since those conversations cannot work without the device. A
-//! conversation that merely has the Cloud attached keeps running on its own
-//! target:
+//! A reset reaches a conversation through the `target` role only, since those
+//! conversations cannot work without the device. A conversation that merely has
+//! the Cloud attached keeps running on its own target:
 //!
 //! - Its turn is not interrupted.
 //! - Its streams stay open.

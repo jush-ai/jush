@@ -89,7 +89,8 @@ pub fn installation(directory: &Path) -> io::Result<()> {
 
 /// The entries the installers and the runner write into an installation's
 /// directory: the state files, the launcher, the releases, the logs, the job
-/// output, the declared commands and the installation's own artifact cache.
+/// output, the declared commands, the installation's own artifact cache and
+/// the sign-ins of the accounts whose CLIs run here.
 const RUNNER_ENTRIES: &[&str] = &[
     "active.json",
     "artifacts",
@@ -110,6 +111,7 @@ const RUNNER_ENTRIES: &[&str] = &[
     "runner-token",
     "runner.json",
     "runner.lock",
+    "subscription-cli",
     crate::console::LOG,
     crate::console::PREVIOUS_LOG,
 ];

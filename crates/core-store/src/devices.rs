@@ -12,8 +12,7 @@ use jush_runner_protocol::pairs::PairRoute;
 use jush_runner_protocol::wire::{AutostartUnavailable, DeviceArtifact, Elevation, Hardware, OperatingSystem, RunnerPlatform};
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::devices::DeviceRoute;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProxyId};
-use jush_web_api_protocol::storage::DeviceStorageReport;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -71,13 +70,10 @@ pub struct DeviceRecord {
     /// What its runner last reported as it connected; none before its runner
     /// first connected.
     pub report: Option<RunnerReport>,
-    /// Which machine that runs subscription accounts it is; none for a
-    /// device a conversation may run on.
-    pub machine: Option<ManagedMachine>,
-    /// The proxy an account's machine reaches the network through alone;
-    /// none for one that connects from the server, and for every other
-    /// device.
-    pub proxy: Option<ProxyId>,
+    /// Whether it runs the CLIs of subscription accounts alone, as whoever
+    /// added it said: whoever has a shell there can read their sign-ins, so no
+    /// list, conversation or agent reaches it.
+    pub accounts_only: bool,
 }
 
 /// What a device's runner reports of its machine and of itself as it
@@ -105,11 +101,10 @@ pub struct RunnerReport {
 }
 
 impl DeviceRecord {
-    /// Whether a conversation may run on the device: neither the
-    /// Subscriptions machine nor an account's, whose records are a user's
-    /// though they are in no one's devices (`crates/backend-cloud/src/lib.rs`).
+    /// Whether it is one of the core's devices to its lists, conversations and
+    /// agents, as one that runs subscription accounts alone is not.
     pub fn is_device(&self) -> bool {
-        self.machine.is_none()
+        !self.accounts_only
     }
 
     /// The operating system its runner last reported.
@@ -133,35 +128,6 @@ impl DeviceRecord {
     }
 }
 
-/// A machine that runs subscription accounts
-/// (`crates/backend-cloud/src/lib.rs`): the Subscriptions machine, whose
-/// record belongs to the instance's master; or the machine of one account,
-/// whose record belongs to the user who signed it in. Neither is in a user's
-/// devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ManagedMachine {
-    Subscriptions,
-    Account,
-}
-
-impl ManagedMachine {
-    /// Its name in the `devices.machine` column.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Subscriptions => "subscriptions",
-            Self::Account => "account",
-        }
-    }
-
-    fn parse(text: &str) -> Result<Self, String> {
-        match text {
-            "subscriptions" => Ok(Self::Subscriptions),
-            "account" => Ok(Self::Account),
-            other => Err(format!("unknown machine {other}")),
-        }
-    }
-}
-
 /// What a new device's record starts with beside its id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewDevice {
@@ -172,6 +138,9 @@ pub struct NewDevice {
     pub platform: Option<RunnerPlatform>,
     /// The home it is expected to have until its runner reports one.
     pub home: Option<String>,
+    /// Whether it runs subscription accounts alone
+    /// ([`DeviceRecord::accounts_only`]).
+    pub accounts_only: bool,
 }
 
 /// What a change of a device sets: each field that is present.
@@ -195,12 +164,7 @@ pub struct DeviceNotice {
 }
 
 const DEVICE_COLUMNS: &str =
-    "id, name, about, route, added_at, last_seen_at, platform, home, installed, report, machine, proxy_id";
-
-/// The name of the Subscriptions machine's record, which no page shows.
-const SUBSCRIPTIONS_NAME: &str = "Subscriptions";
-/// The name of an account's machine's record, which no page shows.
-const ACCOUNT_NAME: &str = "Account";
+    "id, name, about, route, added_at, last_seen_at, platform, home, installed, report, accounts_only";
 
 /// A new device's id, for a program that has none of its own for it.
 pub fn new_device_id() -> DeviceId {
@@ -208,42 +172,11 @@ pub fn new_device_id() -> DeviceId {
 }
 
 impl CoreStore {
-    /// Keeps what Jush keeps on `device`, as its runner just measured.
-    pub async fn set_device_storage(&self, device: DeviceId, report: DeviceStorageReport) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            connection.execute(
-                "UPDATE devices SET storage = ?1 WHERE id = ?2",
-                params![to_json(&report), device.as_str()],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// What each device that measured keeps, as its runner last measured.
-    pub async fn device_storage(&self) -> Result<Vec<(DeviceId, DeviceStorageReport)>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement =
-                connection.prepare("SELECT id, storage FROM devices WHERE storage IS NOT NULL AND machine IS NULL")?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut reports = Vec::new();
-            for row in rows {
-                let (id, text) = row?;
-                let id = decode("devices", "id", DeviceId::try_from(id))?;
-                reports.push((id, json("devices", "storage", &text)?));
-            }
-            Ok(reports)
-        })
-        .await
-    }
-
     /// The device `id`, whose record starts as `new` when the core has none
     /// of it: a program's id is a device from its first use. One the core has
     /// stays as it is.
     pub async fn add_device(&self, id: DeviceId, new: NewDevice) -> Result<DeviceRecord, StorageError> {
-        self.call(move |connection, now| add_in(connection, &id, &new, None, now)).await
+        self.call(move |connection, now| add_in(connection, &id, &new, now)).await
     }
 
     /// Forgets what the runner that served `device` before reported of its
@@ -259,7 +192,7 @@ impl CoreStore {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             transaction.execute(
-                "UPDATE devices SET platform = ?2, last_seen_at = NULL, installed = '[]', report = NULL, storage = NULL
+                "UPDATE devices SET platform = ?2, last_seen_at = NULL, installed = '[]', report = NULL
                  WHERE id = ?1",
                 params![device.as_str(), platform.to_string()],
             )?;
@@ -284,7 +217,7 @@ impl CoreStore {
         .await
     }
 
-    /// The id of every device, the machines that run accounts included.
+    /// The id of every device.
     pub async fn device_ids(&self) -> Result<BTreeSet<DeviceId>, StorageError> {
         self.call(|connection, _| {
             connection
@@ -307,11 +240,12 @@ impl CoreStore {
             .await
     }
 
-    /// The devices a conversation may run on, the first added first.
+    /// The devices, the first added first, but for those that run subscription
+    /// accounts alone.
     pub async fn devices(&self) -> Result<Vec<DeviceRecord>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare_cached(&format!(
-                "SELECT {DEVICE_COLUMNS} FROM devices WHERE machine IS NULL ORDER BY added_at, id"
+                "SELECT {DEVICE_COLUMNS} FROM devices WHERE NOT accounts_only ORDER BY added_at, id"
             ))?;
             let mut rows = statement.query([])?;
             let mut devices = Vec::new();
@@ -319,87 +253,6 @@ impl CoreStore {
                 devices.push(device_row(row)?);
             }
             Ok(devices)
-        })
-        .await
-    }
-
-    /// The Subscriptions machine, whose record is made on its first use. Its
-    /// token is issued when it boots.
-    pub async fn subscriptions_machine_or_create(&self) -> Result<DeviceRecord, StorageError> {
-        self.call(move |connection, now| {
-            let transaction = connection.transaction()?;
-            let found = one_of(&transaction, "machine = 'subscriptions'", [])?;
-            let device = match found {
-                Some(device) => device,
-                None => {
-                    let new = NewDevice {
-                        name: Some(SUBSCRIPTIONS_NAME.to_owned()),
-                        ..NewDevice::default()
-                    };
-                    add_in(&transaction, &new_device_id(), &new, Some((ManagedMachine::Subscriptions, None)), now)?
-                }
-            };
-            transaction.commit()?;
-            Ok(device)
-        })
-        .await
-    }
-
-    /// Stores, as `id`, the machine of a subscription account of the user's,
-    /// which reaches the network through `proxy`, none for the server's. Its
-    /// token is issued when it boots.
-    pub async fn create_account_machine(
-        &self,
-        id: DeviceId,
-        proxy: Option<ProxyId>,
-    ) -> Result<DeviceRecord, StorageError> {
-        self.call(move |connection, now| {
-            let new = NewDevice {
-                name: Some(ACCOUNT_NAME.to_owned()),
-                ..NewDevice::default()
-            };
-            add_in(connection, &id, &new, Some((ManagedMachine::Account, proxy.as_ref())), now)
-        })
-        .await
-    }
-
-    /// Has the account machine `device` reach the network through `proxy`
-    /// from its next start, none for the server's; false for a device that
-    /// isn't an account's machine.
-    pub async fn set_machine_proxy(&self, device: DeviceId, proxy: Option<ProxyId>) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            let changed = connection.execute(
-                "UPDATE devices SET proxy_id = ?2 WHERE id = ?1 AND machine = 'account'",
-                params![device.as_str(), proxy.as_ref().map(ProxyId::as_str)],
-            )?;
-            Ok(changed == 1)
-        })
-        .await
-    }
-
-    /// The machines of the user's accounts that no account names.
-    pub async fn unnamed_account_machines(&self) -> Result<Vec<DeviceId>, StorageError> {
-        self.call(move |connection, _| {
-            connection
-                .prepare_cached(
-                    "SELECT id FROM devices d WHERE machine = 'account'
-                       AND NOT EXISTS (SELECT 1 FROM provider_credentials c WHERE c.machine_id = d.id)",
-                )?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .map(|id| decode("devices", "id", DeviceId::try_from(id?)))
-                .collect()
-        })
-        .await
-    }
-
-    /// Whether an account names the machine `device`.
-    pub async fn machine_named(&self, device: DeviceId) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM provider_credentials WHERE machine_id = ?1)",
-                [device.as_str()],
-                |row| row.get(0),
-            )?)
         })
         .await
     }
@@ -696,18 +549,16 @@ pub(crate) fn device_in(connection: &Connection, id: &DeviceId) -> Result<Option
     one(connection, "id = ?1", id.as_str())
 }
 
-/// The device `id`, its record made now as `new` when there is none of it,
-/// `machine` with the proxy it goes through when it runs accounts.
+/// The device `id`, its record made now as `new` when there is none of it.
 fn add_in(
     connection: &Connection,
     id: &DeviceId,
     new: &NewDevice,
-    machine: Option<(ManagedMachine, Option<&ProxyId>)>,
     now: Timestamp,
 ) -> Result<DeviceRecord, StorageError> {
     connection.execute(
-        "INSERT INTO devices (id, name, about, route, added_at, platform, home, machine, proxy_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO devices (id, name, about, route, added_at, platform, home, accounts_only)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (id) DO NOTHING",
         params![
             id.as_str(),
@@ -717,8 +568,7 @@ fn add_in(
             now.as_millisecond(),
             new.platform.unwrap_or(RunnerPlatform::Linux).to_string(),
             new.home,
-            machine.map(|(machine, _)| machine.as_str()),
-            machine.and_then(|(_, proxy)| proxy).map(ProxyId::as_str),
+            new.accounts_only,
         ],
     )?;
     device_in(connection, id)?.ok_or(StorageError::Corrupt {
@@ -781,13 +631,6 @@ fn device_row(row: &Row<'_>) -> Result<DeviceRecord, StorageError> {
             .get::<_, Option<String>>("report")?
             .map(|text| json(TABLE, "report", &text))
             .transpose()?,
-        machine: row
-            .get::<_, Option<String>>("machine")?
-            .map(|text| decode(TABLE, "machine", ManagedMachine::parse(&text)))
-            .transpose()?,
-        proxy: row
-            .get::<_, Option<String>>("proxy_id")?
-            .map(|id| decode(TABLE, "proxy_id", ProxyId::try_from(id)))
-            .transpose()?,
+        accounts_only: row.get("accounts_only")?,
     })
 }

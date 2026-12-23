@@ -1,5 +1,5 @@
 //! A Claude Code account: its record holds only its public metadata, since the
-//! CLI keeps its sign-in in the account's directory on the Subscriptions machine
+//! CLI keeps its sign-in in the account's directory on the account's device
 //! and renews it there.
 //!
 //! The provider names the account a process uses, marks it signed out when the

@@ -14,7 +14,6 @@ bench = false
 [dependencies]
 jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
-jush-machine-manager-protocol = { path = "../machine-manager-protocol" }
 jush-shared-types = { path = "../shared-types" }
 jush-provider-common = { path = "../provider-common" }
 jush-provider-registry = { path = "../provider-registry" }

@@ -40,7 +40,7 @@ use jush_provider_claude_code::releases::ClaudeDistribution;
 use jush_provider_subscription_cli::FollowedReleases;
 use url::Url;
 
-use crate::conversation::subscription_cli::{CliInstalls, CliReleaseReaders, MachineSlot};
+use crate::conversation::subscription_cli::{CliDevicesSlot, CliInstalls, CliReleaseReaders};
 use crate::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, RunnerTuning};
 
 /// What the core's services start with, besides where the cores' stores
@@ -70,9 +70,9 @@ pub struct CoreSettings {
     pub claude_releases: Url,
     /// The Antigravity distribution.
     pub antigravity_releases: Url,
-    /// Where the Subscriptions machine is, which the core that runs it puts
-    /// there as it starts and every CLI's family reads too.
-    pub subscriptions_machine: MachineSlot,
+    /// Where the devices accounts' CLIs run on are reached, which the cores
+    /// put there as they start and every CLI's family reads too.
+    pub cli_devices: CliDevicesSlot,
     pub logins: LoginTiming,
     pub runners: RunnerTuning,
     pub conversations: ConversationTuning,
@@ -133,13 +133,13 @@ pub struct CoreServices {
     pub media: MediaCatalog,
     /// The media models each entry listed last, which the product state shows.
     pub media_listings: crate::media_listings::MediaListings,
-    /// The vendors' releases of each CLI on the Subscriptions machine, which
-    /// it follows.
+    /// The vendors' releases of each CLI, which every device that runs one
+    /// follows.
     pub cli_releases: CliReleaseReaders,
     /// The outcome of the CLI installs no conversation asked for.
     pub cli_installs: CliInstalls,
-    /// The Subscriptions machine, set as the cores start.
-    pub subscriptions_machine: MachineSlot,
+    /// The devices accounts' CLIs run on, set as the cores start.
+    pub cli_devices: CliDevicesSlot,
     pub operations: Arc<ProviderOperations>,
     pub logins: Arc<LoginFlows>,
     pub runners: RunnerTuning,
@@ -195,7 +195,7 @@ impl CoreServices {
             media_catalog,
             claude_releases,
             antigravity_releases,
-            subscriptions_machine,
+            cli_devices,
             logins,
             runners,
             conversations,
@@ -280,7 +280,7 @@ impl CoreServices {
             }
         });
         let operations = Arc::new(ProviderOperations::default());
-        let machines = subscriptions_machine.clone();
+        let devices = cli_devices.clone();
         let logins = LoginFlows::new(
             vault.clone(),
             provider_registry.clone(),
@@ -288,9 +288,9 @@ impl CoreServices {
             logins,
             clock.clone(),
             sync.clone(),
-            Arc::new(move |owner: &jush_web_api_protocol::ids::UserId| {
-                if let Some(machines) = machines.get() {
-                    machines.sweep(owner.clone());
+            Arc::new(move |owner: &jush_web_api_protocol::ids::UserId, left| {
+                if let Some(devices) = devices.get() {
+                    devices.left(owner.clone(), left);
                 }
             }),
         );
@@ -304,7 +304,7 @@ impl CoreServices {
             media_listings: crate::media_listings::MediaListings::default(),
             cli_releases,
             cli_installs: CliInstalls::default(),
-            subscriptions_machine,
+            cli_devices,
             operations,
             logins,
             runners,

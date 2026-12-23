@@ -20,6 +20,7 @@ use crate::plugins::PluginEntry;
 use crate::port_forwards::{PortForwardDto, PortForwardState};
 use crate::projects::ProjectDto;
 use crate::providers::{ListedLogin, ModelCatalog, ProviderState};
+use crate::proxies::AccountMachineDto;
 use crate::sessions::SessionDto;
 use crate::settings::{InstanceMode, Preferences};
 use crate::starting::StartingChoicesByPlace;
@@ -129,6 +130,8 @@ pub struct ProductState {
     /// (`packages/web-ui/src/devices/direct.ts`).
     pub runner_release: Option<String>,
     pub cloud: CloudStatus,
+    /// The machines of the user's accounts that have one of their own.
+    pub account_machines: Vec<AccountMachineDto>,
     /// The relying party's id of the backend's passkeys, as `GET /setup`
     /// gives it.
     pub passkey_rp_id: Option<String>,
@@ -302,6 +305,12 @@ pub enum SyncEvent {
     },
     Cloud {
         cloud: CloudStatus,
+    },
+    /// A machine of an account's own was made or removed, or connects another
+    /// way.
+    AccountMachines {
+        #[serde(rename = "accountMachines")]
+        account_machines: Vec<AccountMachineDto>,
     },
     /// A sign-in of the user's started, moved to another stage, showed its
     /// link or code, took or refused a code, completed, failed, was

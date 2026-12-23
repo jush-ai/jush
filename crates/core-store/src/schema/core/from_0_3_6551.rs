@@ -34,6 +34,11 @@
 //! - The devices attached to a conversation, with their directories, and the
 //!   port forwards are Jush's server's. The core keeps only on which devices
 //!   a conversation left something, so it lets go of them.
+//! - The machines of subscription accounts and what each device keeps on it
+//!   are Jush's server's: a device's record says neither, and an account names
+//!   the device its sign-in is on, which may be another core's. No program's
+//!   core had an account with a CLI. The rules for what Jush keeps on devices
+//!   are whoever runs the core's: the preference `storage` goes.
 
 use super::Migration;
 
@@ -58,7 +63,7 @@ UPDATE user_preferences
 SET preferences = json_remove(preferences, '$.lastWorkflow', '$.appearance', '$.shortcuts', '$.lastModel',
   '$.lastProjectDevice', '$.language', '$.locale', '$.sendWhileRunning', '$.enterOnPhone',
   '$.showUnexpectedErrors', '$.multiAccountWarned', '$.suggestedReplies', '$.outputSpeed', '$.taskbarPins',
-  '$.fileTree');
+  '$.fileTree', '$.storage');
 UPDATE conversation_fork_operations
 SET metadata = json_remove(metadata, '$.pins', '$.projectInstructions', '$.workflow');
 UPDATE conversations
@@ -180,8 +185,35 @@ SET report = json_object(
   'elevation', elevation)
 WHERE os IS NOT NULL AND runner_version IS NOT NULL;
 DROP INDEX devices_one_machine;
-UPDATE devices SET machine = NULL WHERE machine = 'cloud';
-CREATE UNIQUE INDEX devices_one_machine ON devices (machine) WHERE machine = 'subscriptions';
+ALTER TABLE devices DROP COLUMN proxy_id;
+ALTER TABLE devices DROP COLUMN machine;
+ALTER TABLE devices DROP COLUMN storage;
+ALTER TABLE devices ADD COLUMN accounts_only INTEGER NOT NULL DEFAULT 0 CHECK (accounts_only IN (0, 1));
+CREATE TABLE provider_credentials_next (
+  provider_id  TEXT NOT NULL REFERENCES providers (id) ON DELETE CASCADE,
+  id           TEXT NOT NULL,
+  identity_key TEXT,
+  label        TEXT NOT NULL,
+  detail       TEXT,
+  source       TEXT NOT NULL,
+  secret       BLOB,
+  version      INTEGER NOT NULL CHECK (version >= 1),
+  quota        TEXT,
+  updated_at   INTEGER NOT NULL,
+  position     INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+  signed_out   INTEGER NOT NULL DEFAULT 0 CHECK (signed_out IN (0, 1)),
+  device_id    TEXT,
+  PRIMARY KEY (provider_id, id)
+) STRICT;
+INSERT INTO provider_credentials_next (provider_id, id, identity_key, label, detail, source, secret,
+  version, quota, updated_at, position, signed_out, device_id)
+SELECT provider_id, id, identity_key, label, detail, source, secret,
+  version, quota, updated_at, position, signed_out, machine_id
+FROM provider_credentials;
+DROP TABLE provider_credentials;
+ALTER TABLE provider_credentials_next RENAME TO provider_credentials;
+CREATE UNIQUE INDEX provider_credentials_identity ON provider_credentials (provider_id, identity_key)
+  WHERE identity_key IS NOT NULL;
 ALTER TABLE devices DROP COLUMN kind;
 ALTER TABLE devices DROP COLUMN os;
 ALTER TABLE devices DROP COLUMN runner_version;

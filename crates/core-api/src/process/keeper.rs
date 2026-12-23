@@ -38,6 +38,7 @@ use jush_web_api_protocol::cores::ProgramDevices;
 use jush_web_api_protocol::devices::DeviceCall;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{DeviceId, UserId};
+use jush_web_api_protocol::storage::StorageRules;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -54,8 +55,9 @@ const STOPPED: &str = "the device was stopped";
 /// How often the use of a device is read.
 const POLL: Duration = Duration::from_secs(5);
 
-/// `PUT /devices`: declares whether the program starts and stops devices, in
-/// place of what was declared before, 204.
+/// `PUT /devices`: declares whether the program starts and stops devices and
+/// how long Jush's files stay on them, in place of what was declared before,
+/// 204. The devices that are connected hear new rules at once.
 pub(super) async fn declare(
     State(process): State<Arc<Process>>,
     _: Authorized,
@@ -63,11 +65,30 @@ pub(super) async fn declare(
 ) -> Result<StatusCode, ApiError> {
     // The same declaration again, as of a program that connects again,
     // changes nothing: a device nobody uses stops when it would have.
+    let rules = devices.storage.unwrap_or_default();
+    let mut new_rules = false;
     process.devices.send_if_modified(|declared| {
         let changed = *declared != devices;
+        new_rules = declared.storage.unwrap_or_default() != rules;
         *declared = devices;
         changed
     });
+    if new_rules {
+        // Every core hears them though the caller goes away meanwhile: the
+        // same declaration again would tell none.
+        let telling = tokio::spawn(async move {
+            for core in process.cores.all_serving() {
+                // A core that closed meanwhile reads them as it opens again.
+                let _ = process
+                    .api
+                    .shards
+                    .of(&core)
+                    .call(move |core, _| async move { core.send_storage_rules(rules) })
+                    .await;
+            }
+        });
+        telling.await.map_err(|error| ApiError::internal(&error))?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -112,6 +133,12 @@ impl ProgramKeeper {
             devices: RefCell::default(),
             closing: CancellationToken::new(),
         }
+    }
+
+    /// The rules for Jush's files on the devices, as the program declared
+    /// them.
+    pub(super) fn storage_rules(&self) -> StorageRules {
+        self.declared.borrow().storage.unwrap_or_default()
     }
 
     fn kept(&self, device: &DeviceId) -> Rc<Kept> {

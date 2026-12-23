@@ -28,6 +28,7 @@ import {
   userPreferencesSchema,
   vendorCatalogSchema,
   withPart,
+  type AccountLogin,
   type Accounts,
   type Block,
   type ClientContent,
@@ -36,6 +37,7 @@ import {
   type CoreState,
   type CreateConversation,
   type CreateProvider,
+  type InstallCli,
   type NewestVersion,
   type Preferences,
   type PreferencesPatch,
@@ -453,8 +455,8 @@ export interface ProviderAccounts {
   /** Orders the accounts, each once. */
   order(credentialIds: string[]): Promise<void>
   remove(credentialId: string): Promise<void>
-  /** Signs in another account. */
-  signIn(): Promise<SignIn>
+  /** Signs in another account, or one of them again. An entry whose CLI signs in needs `device`, as `core.providers.signIn` does. */
+  signIn(login?: AccountLogin): Promise<SignIn>
 }
 
 export class Providers {
@@ -506,9 +508,12 @@ export class Providers {
     return (await this.routes.json('GET', `/providers/${segment(id)}/cli${query({ refresh: options.refresh })}`, providerCliSchema)).newest
   }
 
-  /** Starts installing that program's newest version; the entry's status says when it is in place. */
-  installCli(id: string): Promise<void> {
-    return this.routes.send('POST', `/providers/${segment(id)}/cli/install`)
+  /**
+   * Starts installing that program's newest version on `device`, or on the
+   * active account's; the entry's status says when it is in place.
+   */
+  installCli(id: string, options: InstallCli = {}): Promise<void> {
+    return this.routes.send('POST', `/providers/${segment(id)}/cli/install`, options)
   }
 
   accounts(id: string): ProviderAccounts {
@@ -518,11 +523,16 @@ export class Providers {
       activate: async (credentialId) => void (await this.routes.json('PUT', `${path}/active`, activeAccountSchema, { credentialId })),
       order: (credentialIds) => this.routes.send('PUT', `${path}/order`, { credentialIds }),
       remove: async (credentialId) => void (await this.routes.json('DELETE', `${path}/${segment(credentialId)}`, removedAccountSchema)),
-      signIn: async () => this.signInOf((await this.routes.json('POST', `${path}/login`, loginStartedSchema)).login.id),
+      signIn: async (login) => this.signInOf((await this.routes.json('POST', `${path}/login`, loginStartedSchema, login)).login.id),
     }
   }
 
-  /** Signs in to a subscription, which makes its entry. */
+  /**
+   * Signs in to a subscription, which makes its entry. One whose vendor has
+   * Jush run its CLI, such as `claude-code`, needs `device`: the CLI is
+   * installed there, and signs in and answers every request of the account
+   * there. Whoever has a shell on that device can read the sign-in.
+   */
   async signIn(login: SubscriptionLogin): Promise<SignIn> {
     return this.signInOf((await this.routes.json('POST', '/providers/subscription-login', loginStartedSchema, login)).login.id)
   }

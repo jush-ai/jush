@@ -18,13 +18,14 @@ import {
   type DeviceDto,
   type DeviceExec,
   type ProgramDevices,
+  type StorageRules,
   type UpdateDevice,
 } from '@jush-agent/protocol'
 import { deviceFiles, type DeviceFiles } from './files'
 import type { Process } from './process'
 import { segment, type CoreRoutes } from './routes'
 
-/** How a program starts the devices of its cores, and stops them. */
+/** How a program starts the devices of its cores, stops them, and how long Jush's files stay on them. */
 export interface DeviceHandlers {
   /**
    * Brings `device`, which work needs and no runner serves: starts its
@@ -46,14 +47,26 @@ export interface DeviceHandlers {
   stop?(device: Device): Promise<void> | void
   /** How long nobody uses a device before `stop` is called, in milliseconds. */
   stopAfter?: number
+  /**
+   * When the files Jush keeps on the devices are removed: `temporary` what the
+   * agents put in their scratch directories, `cache` the conversations' browser
+   * profiles and recordings. Without it, a file goes after 30 days without
+   * use, and the oldest go first while a device holds more than 20 GB of
+   * `temporary` or 10 GB of `cache`.
+   */
+  storage?: StorageRules
 }
 
 /** What the program declares to its process of `handlers`. */
-export function declaredDevices({ start, stop, stopAfter }: DeviceHandlers): ProgramDevices {
+export function declaredDevices({ start, stop, stopAfter, storage }: DeviceHandlers): ProgramDevices {
   if ((stop === undefined) !== (stopAfter === undefined)) {
     throw new Error('`devices.stop` and `devices.stopAfter` are given together')
   }
-  return { start: start !== undefined, ...(stopAfter === undefined ? {} : { stopAfter: Math.ceil(stopAfter) }) }
+  return {
+    start: start !== undefined,
+    ...(stopAfter === undefined ? {} : { stopAfter: Math.ceil(stopAfter) }),
+    ...(storage === undefined ? {} : { storage }),
+  }
 }
 
 /** The part of a lane a core's device calls take: messages, sent and received. */

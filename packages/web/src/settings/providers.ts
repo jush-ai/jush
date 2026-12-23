@@ -22,15 +22,15 @@ import {
   type SearchPatch,
   type ProviderOrder,
   type ProviderPatch,
-  type AccountLogin,
   type ListedLogin,
   type LoginMethod,
   type LoginState,
   type LoginCode,
   type ProxyChoice,
   type QuotaRequest,
+  type ServerAccountLogin,
+  type ServerSubscriptionLogin,
   type SetAccountThrough,
-  type SubscriptionLogin,
   type TestRequest,
   type Through,
 } from '@jush-agent/protocol'
@@ -866,20 +866,12 @@ export const useProviderSettings = defineStore('provider-settings', () => {
    */
   function setAccountThrough(provider: SettingsProviderEntry, accountId: string, through: Through): Promise<void> {
     return perform(provider.id, { kind: 'account', accountId, action: 'through' }, async (signal) => {
-      const shown = product.change('providers', (state) => ({
+      const details = product.snapshot?.providers?.find((entry) => entry.id === provider.id)?.details
+      const device = details?.type === 'read' ? details.accounts.find((account) => account.id === accountId)?.device : null
+      const shown = product.change('account_machines', (state) => ({
         ...state,
-        providers: known(state.providers, 'providers').map((entry) =>
-          entry.id === provider.id && entry.details.type === 'read'
-            ? {
-                ...entry,
-                details: {
-                  ...entry.details,
-                  accounts: entry.details.accounts.map((account) =>
-                    account.id === accountId && account.place ? { ...account, place: { ...account.place, through } } : account,
-                  ),
-                },
-              }
-            : entry,
+        accountMachines: known(state.accountMachines, 'account machines').map((machine) =>
+          machine.id === device ? { ...machine, through } : machine,
         ),
       }))
       try {
@@ -1199,8 +1191,8 @@ export const useProviderSettings = defineStore('provider-settings', () => {
         {
           method: 'POST',
           ...(provider.configured
-            ? jsonBody({ method, ...through } satisfies AccountLogin)
-            : jsonBody({ providerType: provider.providerType, label: provider.name, method, ...through } satisfies SubscriptionLogin)),
+            ? jsonBody({ method, ...through } satisfies ServerAccountLogin)
+            : jsonBody({ providerType: provider.providerType, label: provider.name, method, ...through } satisfies ServerSubscriptionLogin)),
         },
       )
       const result = await readResponse(response, loginStartedSchema)

@@ -1,4 +1,4 @@
-//! The idle CLI processes of a machine, of every CLI it runs.
+//! The idle CLI processes of a device, of every CLI it runs.
 //!
 //! A process is idle while no action uses it: a runtime's kept process between
 //! the session's actions, and a prepared one before its request takes it, as
@@ -9,11 +9,11 @@
 //! An idle Claude Code process holds memory of its own, from about 40 MB to
 //! about 100 MB by sandbox and session, and saves its next request about a
 //! second of starting. So every idle process takes a seat among its
-//! machine's, and closes, SIGTERM first:
+//! device's, and closes, SIGTERM first:
 //!
 //! - after five idle minutes, whatever pages show its conversation; the next
 //!   request starts a new process, which resumes the session;
-//! - when the machine's runner reports less than its reserve available, a
+//! - when the device's runner reports less than its reserve available, a
 //!   quarter of its memory up to 1 GiB and never under a tenth, the oldest
 //!   first, one for each report, so that the next report, 10 seconds later,
 //!   says whether that was enough;
@@ -21,7 +21,7 @@
 //!   the previous account's directory.
 //!
 //! ```text
-//! runtime (user's core)        IdleProcesses (the machine's, any core)
+//! runtime (user's core)        IdleProcesses (the device's, any core)
 //!   action ends:  Kept ---seat---> [oldest ... newest]
 //!   prepare:  Prepared --seat--->      | five idle minutes, or a report
 //!   next run takes it: seat freed      v under the reserve available:
@@ -49,19 +49,19 @@ use crate::placement::{Placement, WorkLease};
 /// a kept process came within 5.5 minutes of the last.
 pub const IDLE_FOR: Duration = Duration::from_secs(5 * 60);
 
-/// The most of a machine's memory its reserve holds.
+/// The most of a device's memory its reserve holds.
 const RESERVE_MOST: u64 = 1024 * 1024 * 1024;
 
-/// The memory of a machine of `total` bytes that stays available for its own
-/// work: below it, idle processes close. A quarter of the machine's memory,
+/// The memory of a device of `total` bytes that stays available for its own
+/// work: below it, idle processes close. A quarter of the device's memory,
 /// at most 1 GiB, and never less than a tenth.
 ///
-/// The quarter, up to 1 GiB, is room for the machine's own work, a build or a
+/// The quarter, up to 1 GiB, is room for the device's own work, a build or a
 /// browser, to grow in the 10 seconds between two reports, which does not
-/// grow with the machine: an idle process saves a second when it is used
+/// grow with the device: an idle process saves a second when it is used
 /// again, while that work cannot be started again for free. The tenth is
 /// where an out-of-memory guard such as earlyoom acts, which idle processes
-/// never push a large machine toward.
+/// never push a large device toward.
 fn reserve(total: u64) -> u64 {
     (total / 4).min(RESERVE_MOST).max(total / 10)
 }
@@ -84,11 +84,11 @@ impl Idle {
     }
 }
 
-/// The idle CLI processes of one machine, of every runtime and user whose
+/// The idle CLI processes of one device, of every runtime and user whose
 /// processes start there, oldest first.
 ///
-/// It lives with the machine on the backend, which tells it the machine's
-/// memory as the machine's runner reports it.
+/// It lives with the device in the core, which tells it the device's
+/// memory as the device's runner reports it.
 #[derive(Default)]
 pub struct IdleProcesses {
     state: Mutex<State>,
@@ -99,12 +99,12 @@ struct State {
     seats: VecDeque<SeatRecord>,
     /// How many seats were taken, which numbers them.
     taken: u64,
-    /// The machine's last memory report that no close answered yet; none
+    /// The device's last memory report that no close answered yet; none
     /// before its runner's first report.
     reading: Option<MemoryReading>,
 }
 
-/// The machine's memory as its runner reported it.
+/// The device's memory as its runner reported it.
 #[derive(Debug, Clone, Copy)]
 struct MemoryReading {
     total: u64,
@@ -133,7 +133,7 @@ struct SeatRecord {
 }
 
 impl State {
-    /// Tells the oldest seat to close when the last report showed the machine
+    /// Tells the oldest seat to close when the last report showed the device
     /// short of memory. The close answers the report: the next one says
     /// whether it was enough.
     fn trim(&mut self) {
@@ -152,7 +152,7 @@ impl State {
             reason = "memory",
             available_bytes = reading.available,
             reserve_bytes = reading.reserve(),
-            "an idle CLI process was closed: the machine has less than its reserve of memory available"
+            "an idle CLI process was closed: the device has less than its reserve of memory available"
         );
     }
 }
@@ -163,7 +163,7 @@ impl IdleProcesses {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the machine's memory as its runner reported it now, `total`
+    /// Takes the device's memory as its runner reported it now, `total`
     /// bytes of which `available` are available, and closes the oldest idle
     /// process when less than its reserve is.
     pub fn hold_memory(&self, total: u64, available: u64) {
@@ -173,7 +173,7 @@ impl IdleProcesses {
     }
 
     /// A seat for a process of `entry`'s runtime in the directory of
-    /// `account`, idle from now; the oldest is told to close when the machine's
+    /// `account`, idle from now; the oldest is told to close when the device's
     /// last report showed it short of memory and no close answered it yet.
     pub fn seat(self: &Arc<Self>, entry: &str, account: Option<&str>, idle: Idle) -> Seat {
         let close = CancellationToken::new();
@@ -206,7 +206,7 @@ impl IdleProcesses {
         self.close_prepared_where(|seat| seat.entry == entry && seat.account.as_deref() != active);
     }
 
-    /// Closes every process prepared on the machine, as when the account
+    /// Closes every process prepared on the device, as when the account
     /// changes they were prepared before were missed.
     pub fn close_prepared(&self) {
         self.close_prepared_where(|_| true);
@@ -223,7 +223,7 @@ impl IdleProcesses {
     }
 }
 
-/// An idle process's place among its machine's; leaving it, when the process
+/// An idle process's place among its device's; leaving it, when the process
 /// is used or closed, frees it.
 pub struct Seat {
     id: u64,
@@ -238,7 +238,7 @@ pub struct Seat {
 pub enum Closing {
     /// It was idle for five minutes.
     Unused,
-    /// The machine needs its memory, or its account changed.
+    /// The device needs its memory, or its account changed.
     Told,
 }
 
@@ -297,7 +297,7 @@ pub struct Kept<T> {
 impl<T: KeptProcess> Kept<T> {
     /// Seats `live`, a process of `entry`'s runtime in the directory of
     /// `account`, which no action uses any more, among the idle processes of
-    /// its machine, `idle`.
+    /// its device, `idle`.
     pub fn seat(idle: &Arc<IdleProcesses>, entry: &str, account: Option<&str>, live: T) -> Self {
         let seat = idle.seat(entry, account, Idle::Kept);
         let live = Rc::new(RefCell::new(Some(live)));
@@ -338,9 +338,9 @@ impl<T: KeptProcess> Kept<T> {
 }
 
 /// A runtime's one kept process: held while its session's action goes on,
-/// seated idle once the action ended, and the hold of the machine for the
+/// seated idle once the action ended, and the hold of the device for the
 /// action, from its first request to its end, across the tool calls between
-/// its requests, so that a process waiting on a long tool keeps its machine
+/// its requests, so that a process waiting on a long tool keeps its device
 /// awake (`crates/backend-cloud/src/lib.rs`).
 pub struct ProcessSlot<T> {
     live: Option<T>,
@@ -359,7 +359,7 @@ impl<T> Default for ProcessSlot<T> {
 }
 
 impl<T: KeptProcess> ProcessSlot<T> {
-    /// A request of the session's action: the machine is held from now to
+    /// A request of the session's action: the device is held from now to
     /// the action's end.
     pub fn act(&mut self, placement: &dyn Placement) {
         if self.action.is_none() {
@@ -387,9 +387,9 @@ impl<T: KeptProcess> ProcessSlot<T> {
         }
     }
 
-    /// The action ended: the machine is no longer held for it, and the
+    /// The action ended: the device is no longer held for it, and the
     /// process kept from its last run is seated idle among the processes of
-    /// `placement`'s machine, as one of `entry`'s runtime in the directory of
+    /// `placement`'s device, as one of `entry`'s runtime in the directory of
     /// `account`.
     pub fn idle(&mut self, placement: &dyn Placement, entry: &str, account: Option<&str>) {
         self.action = None;
@@ -398,7 +398,7 @@ impl<T: KeptProcess> ProcessSlot<T> {
         }
     }
 
-    /// Lets the machine go and closes the kept process, SIGTERM first.
+    /// Lets the device go and closes the kept process, SIGTERM first.
     pub async fn close(&mut self) {
         self.action = None;
         if let Some(live) = self.take() {

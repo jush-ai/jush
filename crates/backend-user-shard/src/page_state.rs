@@ -3,7 +3,8 @@
 //! list of conversations with its projects and workspaces, the user's devices
 //! and port forwards, the page's preferences, the signed-in user, the
 //! passkeys, the sessions, the accounts, the Cloud and its isolation, the
-//! server's updates, and the installers' runner release.
+//! machines of the user's subscription accounts, the server's updates, and
+//! the installers' runner release.
 //!
 //! An account still to choose its password sees its account alone, until it
 //! is chosen; an account made an administrator starts to see the accounts
@@ -23,6 +24,7 @@ use jush_core_sync::{Part, etag_of};
 use jush_web_api_protocol::auth::{Role, UserDto};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::port_forwards::PortForwardList;
+use jush_web_api_protocol::proxies::{AccountMachineDto, Through};
 use jush_web_api_protocol::sessions::SessionId;
 use jush_web_api_protocol::state::{ProductState, SyncEvent};
 use jush_web_api_protocol::users::Users;
@@ -93,6 +95,7 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
         install_commands: install_commands(public_url),
         runner_release,
         cloud,
+        account_machines: account_machines(core),
         passkey_rp_id: relying_party_id(public_url).map(str::to_owned),
         web_build: services.web_build.clone(),
         mail: services.email.delivers(),
@@ -162,6 +165,19 @@ impl CallerPage for SessionPage {
     fn used(&self) {
         self.open.used();
     }
+}
+
+/// The machines of the user's accounts that have one of their own.
+fn account_machines(core: &Core) -> Vec<AccountMachineDto> {
+    let mut machines = core.server_services().cloud.machines_of(core.user());
+    machines.sort_by(|one, other| one.device.cmp(&other.device));
+    machines
+        .into_iter()
+        .map(|machine| AccountMachineDto {
+            id: machine.device,
+            through: machine.proxy.map_or(Through::Server, |id| Through::Proxy { id }),
+        })
+        .collect()
 }
 
 /// The server's part `part` as the message that carries it, read now for
@@ -267,6 +283,9 @@ async fn read_server_part(
         },
         Part::Cloud => SyncEvent::Cloud {
             cloud: core.cloud_core().cloud_status().await.map_err(StorageError::from)?,
+        },
+        Part::AccountMachines => SyncEvent::AccountMachines {
+            account_machines: account_machines(core),
         },
         // The core reads its own parts.
         _ => return Ok(None),

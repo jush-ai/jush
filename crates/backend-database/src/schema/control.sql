@@ -197,6 +197,24 @@ CREATE TABLE device_owners (
   token_hash TEXT UNIQUE
 ) STRICT, WITHOUT ROWID;
 
+-- The machines that run the CLIs of subscription accounts: the Subscriptions
+-- machine, in the core of the instance's master, and the machines of one
+-- account each, in the core of the account's user.
+CREATE TABLE account_machines (
+  device_id TEXT PRIMARY KEY REFERENCES device_owners (device_id),
+  kind      TEXT NOT NULL CHECK (kind IN ('subscriptions', 'account')),
+  -- The proxy an account's machine reaches the network through alone, from its
+  -- next start; none for one that connects from the server.
+  proxy_id  TEXT REFERENCES proxies (id) CHECK (proxy_id IS NULL OR kind = 'account'),
+  -- When it last completed a boot, which its lifetime cap counts from; null
+  -- before the first.
+  booted_at INTEGER
+) STRICT, WITHOUT ROWID;
+
+CREATE UNIQUE INDEX account_machines_subscriptions ON account_machines (kind) WHERE kind = 'subscriptions';
+
+CREATE INDEX account_machines_proxy ON account_machines (proxy_id) WHERE proxy_id IS NOT NULL;
+
 -- Which user's core holds each schedule, for its URL's calls, which carry no
 -- session. A row whose schedule is gone finds nothing there and goes.
 CREATE TABLE schedule_owners (

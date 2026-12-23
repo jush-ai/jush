@@ -34,10 +34,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use jush_core_store::StorageError;
+use jush_backend_database::account_machines::AccountMachineKind;
 use jush_backend_database::accounts::TokenHash;
-use jush_core_store::devices::{DeviceChange, DeviceRecord, ManagedMachine};
+use jush_core_store::devices::DeviceChange;
 use jush_backend_database::managed::ManagedOperation;
-use jush_backend_product_store::devices::DeviceOrigin;
 use jush_core_sync::{Part, UserMarks};
 use jush_runner_client::Admission;
 use jush_core_devices::tokens::new_device_token;
@@ -51,6 +51,7 @@ use jush_runner_protocol::boot::ManagedBoot;
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::cloud::CloudState;
+use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{DeviceId, OperationId, UserId};
 use jush_web_api_protocol::users::CloudStorage;
 use futures_util::FutureExt as _;
@@ -75,9 +76,16 @@ const PROXY_CHANGED: &str = "The account's proxy changed";
 /// Why an account's machine stops for its removal, which its jobs learn.
 const ACCOUNT_REMOVED: &str = "The account's machine was removed";
 
+/// A device the machine manager runs a sandbox for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedMachine {
+    pub id: DeviceId,
+    pub kind: MachineKind,
+}
+
 /// Which machine the manager runs for a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MachineKind {
+pub enum MachineKind {
     /// The user's Cloud.
     Cloud,
     /// The Subscriptions machine.
@@ -87,34 +95,26 @@ pub(crate) enum MachineKind {
 }
 
 impl MachineKind {
-    /// The machine of `device`, one the manager runs.
-    pub(crate) fn of(device: &DeviceRecord) -> Self {
-        match device.machine {
-            None => Self::Cloud,
-            Some(ManagedMachine::Subscriptions) => Self::Subscriptions,
-            Some(ManagedMachine::Account) => Self::Account,
-        }
-    }
-
     /// Whether it runs subscription accounts' CLIs, for no conversation of
     /// its owner's.
     pub(crate) fn runs_accounts(self) -> bool {
         self != Self::Cloud
     }
+}
 
-    fn origin(self) -> DeviceOrigin {
-        match self {
-            Self::Cloud => DeviceOrigin::Cloud,
-            Self::Subscriptions => DeviceOrigin::Subscriptions,
-            Self::Account => DeviceOrigin::Account,
+impl From<AccountMachineKind> for MachineKind {
+    fn from(kind: AccountMachineKind) -> Self {
+        match kind {
+            AccountMachineKind::Subscriptions => Self::Subscriptions,
+            AccountMachineKind::Account => Self::Account,
         }
     }
 }
 
 /// The manager's name for the managed machine `device` is: whose memory
 /// limit its sandbox gets and whose generations its saves keep.
-pub(crate) fn sandbox_machine(device: &DeviceRecord) -> SandboxMachine {
-    match MachineKind::of(device) {
+pub(crate) fn sandbox_machine(device: &ManagedMachine) -> SandboxMachine {
+    match device.kind {
         MachineKind::Cloud => SandboxMachine::Cloud,
         MachineKind::Subscriptions => SandboxMachine::Subscriptions,
         MachineKind::Account => SandboxMachine::Account,
@@ -127,9 +127,9 @@ pub(crate) fn sandbox_machine(device: &DeviceRecord) -> SandboxMachine {
 pub(crate) async fn capacity(
     control: &ControlService,
     user: &UserId,
-    device: &DeviceRecord,
+    device: &ManagedMachine,
 ) -> Result<Capacity, StorageError> {
-    let storage = match MachineKind::of(device) {
+    let storage = match device.kind {
         MachineKind::Subscriptions | MachineKind::Account => CloudStorage::DEFAULT,
         MachineKind::Cloud => control
             .cloud_storage(user.clone())
@@ -147,8 +147,66 @@ pub(crate) async fn capacity(
     })
 }
 
-pub use jush_core_device_access::account_machines::CloudError;
-use jush_core_device_access::keeper::DeviceHold;
+use jush_core_device_access::keeper::{DeviceHold, StartError};
+
+/// Why a managed machine, a Cloud among them, admits no operation, or why one
+/// of its transitions failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CloudError {
+    #[error("Cloud is shutting down")]
+    Closed,
+    /// Its runtime was lost too often in a short time.
+    #[error("Cloud repeatedly failed; reset the environment to recover")]
+    CrashLoop,
+    #[error("Cloud capacity is currently full; retry later")]
+    Capacity,
+    /// The accounts' machines have a capacity of their own.
+    #[error("The server runs as many account machines as it may at once. Try again when one stops.")]
+    AccountCapacity,
+    /// Another reset holds the Cloud.
+    #[error("Another reset is in progress")]
+    Resetting,
+    /// A boot, a save or a reset failed, or the machine manager did.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl CloudError {
+    /// The code and HTTP status an operation refused this way answers with.
+    pub fn code(&self) -> (ErrorCode, u16) {
+        match self {
+            Self::Closed => (ErrorCode::BackendClosing, 503),
+            Self::CrashLoop => (ErrorCode::CloudCrashLoop, 503),
+            Self::Capacity | Self::AccountCapacity => (ErrorCode::CloudCapacity, 503),
+            Self::Resetting => (ErrorCode::CloudResetting, 409),
+            Self::Failed(_) => (ErrorCode::CloudUnavailable, 503),
+        }
+    }
+}
+
+impl From<StorageError> for CloudError {
+    fn from(error: StorageError) -> Self {
+        tracing::error!(
+            event = "cloud_records.failed",
+            error = &error as &dyn std::error::Error,
+            "the Cloud's records failed"
+        );
+        Self::Failed(format!(
+            "The Cloud's records could not be read or written: {error}"
+        ))
+    }
+}
+
+impl From<CloudError> for StartError {
+    fn from(error: CloudError) -> Self {
+        let (code, status) = error.code();
+        Self {
+            code,
+            status,
+            message: error.to_string(),
+        }
+    }
+}
 
 /// A failure of the machine manager, as the Cloud's.
 pub(crate) fn machines_failed(error: MachinesError) -> CloudError {
@@ -168,6 +226,9 @@ pub struct Cloud {
     machine: RefCell<Option<Rc<Machine>>>,
     subscriptions: RefCell<Option<Rc<Machine>>>,
     accounts: RefCell<HashMap<DeviceId, Rc<Machine>>>,
+    /// Held while the machines no account names are removed, one sweep at a
+    /// time.
+    pub(crate) sweeping: tokio::sync::Mutex<()>,
     closed: Cell<bool>,
 }
 
@@ -178,8 +239,8 @@ impl Cloud {
     }
 
     /// The machine the core made for `device`, if it made one.
-    fn made(&self, device: &DeviceRecord) -> Option<Rc<Machine>> {
-        match MachineKind::of(device) {
+    fn made(&self, device: &ManagedMachine) -> Option<Rc<Machine>> {
+        match device.kind {
             MachineKind::Cloud => self.machine(),
             MachineKind::Subscriptions => self.subscriptions.borrow().clone(),
             MachineKind::Account => self.accounts.borrow().get(&device.id).cloned(),
@@ -230,7 +291,7 @@ impl Cloud {
 
 /// The user's Cloud device and what the core knows of its machine.
 pub(crate) struct Machine {
-    pub(crate) device: DeviceRecord,
+    pub(crate) device: ManagedMachine,
     /// Every operation on the Cloud holds a lease of it; an idle stop and a
     /// reset reserve it; a checkpoint holds a maintenance lease.
     pub(crate) gate: ActivityGate,
@@ -329,7 +390,7 @@ enum Ready {
 
 impl Machine {
     fn new(
-        device: DeviceRecord,
+        device: ManagedMachine,
         operation: Option<ManagedOperation>,
         marks: Option<UserMarks>,
     ) -> Self {
@@ -362,7 +423,7 @@ impl Machine {
 
     /// Which managed machine this is.
     pub(crate) fn kind(&self) -> MachineKind {
-        MachineKind::of(&self.device)
+        self.device.kind
     }
 
     /// Records the latest reset as storage now holds it, which the user's
@@ -473,7 +534,7 @@ impl dyn CloudCore {
     /// hold.
     pub(crate) async fn cloud_machine(
         &self,
-        device: &DeviceRecord,
+        device: &ManagedMachine,
     ) -> Result<Rc<Machine>, StorageError> {
         if let Some(machine) = self.cloud().made(device) {
             return Ok(machine);
@@ -487,7 +548,7 @@ impl dyn CloudCore {
         if let Some(machine) = self.cloud().made(device) {
             return Ok(machine);
         }
-        let marks = (!MachineKind::of(device).runs_accounts()).then(|| self.marks());
+        let marks = (!device.kind.runs_accounts()).then(|| self.marks());
         let machine = Rc::new(Machine::new(device.clone(), operation, marks));
         self.cloud().keep(machine.clone());
         Ok(machine)
@@ -496,7 +557,7 @@ impl dyn CloudCore {
     /// What each operation of a device on `device` takes while the Cloud runs,
     /// without waking it or waiting for it: an operation while the Cloud is
     /// not running is refused.
-    pub async fn operation_admission(&self, device: &DeviceRecord) -> Result<Admission, StorageError> {
+    pub async fn operation_admission(&self, device: &ManagedMachine) -> Result<Admission, StorageError> {
         let machine = self.cloud_machine(device).await?;
         Ok(Admission::Leased(Rc::new(move || machine.admit())))
     }
@@ -511,7 +572,7 @@ impl dyn CloudCore {
     ///
     /// Dropping the future at any await is safe: every transition it waits for
     /// is a task of its own.
-    pub async fn admit_cloud(&self, device: &DeviceRecord) -> Result<DeviceHold, CloudError> {
+    pub async fn admit_cloud(&self, device: &ManagedMachine) -> Result<DeviceHold, CloudError> {
         let machine = self.cloud_machine(device).await?;
         loop {
             if self.cloud().is_closed() {
@@ -533,31 +594,6 @@ impl dyn CloudCore {
                 Ready::Resetting => drop(lease),
             }
         }
-    }
-
-    /// The admission of `machine` if it runs now, its runner connected and
-    /// nothing changing it, taken without an await between the check and the
-    /// lease, so that it wakes nothing and no stop slips between them; none
-    /// otherwise.
-    pub(crate) fn admit_running(&self, machine: &Rc<Machine>) -> Option<DeviceHold> {
-        if !self.takes_work_now(machine) {
-            return None;
-        }
-        let lease = machine.gate.try_enter(Purpose::Demand)?;
-        let per_operation = {
-            let machine = machine.clone();
-            Admission::Leased(Rc::new(move || machine.admit()))
-        };
-        Some(DeviceHold::new(machine.device.id.clone(), per_operation, lease))
-    }
-
-    /// Whether `machine` runs, its runner connected and nothing changing it,
-    /// so that work it admits now wakes nothing.
-    fn takes_work_now(&self, machine: &Machine) -> bool {
-        machine.is_running()
-            && !machine.stop_first.get()
-            && machine.transition().is_none()
-            && self.devices().connected(&machine.device.id)
     }
 
     /// Makes the machine run, for an admission that holds a lease.
@@ -610,7 +646,10 @@ impl dyn CloudCore {
                         let permit = self
                             .capacity_of(machine.kind())
                             .try_take()
-                            .ok_or(CloudError::Capacity)?;
+                            .ok_or(match machine.kind() {
+                                MachineKind::Account => CloudError::AccountCapacity,
+                                MachineKind::Cloud | MachineKind::Subscriptions => CloudError::Capacity,
+                            })?;
                         *phase = Phase::Booting(permit);
                         false
                     }
@@ -742,9 +781,11 @@ impl dyn CloudCore {
         }
         // The lifetime cap counts from here, also after a backend restart
         // takes the running Cloud over.
-        self.product().record_device_boot(device.clone(), machine.kind().origin()).await?;
         if machine.kind() == MachineKind::Cloud {
+            self.product().record_cloud_boot(device.clone()).await?;
             self.describe_network(device).await?;
+        } else {
+            self.cloud_services().record_account_machine_boot(device).await?;
         }
         Ok(())
     }
@@ -768,20 +809,19 @@ impl dyn CloudCore {
     /// account's machine through the proxy its record names now, which a
     /// change made since the machine was first needed may have replaced;
     /// every other machine as the server does.
-    async fn network(&self, device: &DeviceRecord) -> Result<MachineNetwork, CloudError> {
-        if MachineKind::of(device) != MachineKind::Account {
+    async fn network(&self, device: &ManagedMachine) -> Result<MachineNetwork, CloudError> {
+        if device.kind != MachineKind::Account {
             return Ok(MachineNetwork::Direct);
         }
         let current = self
-            .store()
-            .device(device.id.clone())
-            .await?
+            .cloud_services()
+            .account_machine(&device.id)
             .ok_or_else(|| CloudError::Failed(ACCOUNT_REMOVED.into()))?;
         let Some(proxy) = current.proxy else {
             return Ok(MachineNetwork::Direct);
         };
         let config = self
-            .vault()
+            .cloud_services()
             .proxy_config(&proxy)
             .await?
             .ok_or_else(|| CloudError::Failed("The account's proxy isn't complete".into()))?;
@@ -1056,9 +1096,13 @@ impl dyn CloudCore {
     /// same-release restart stops no Cloud and no command on one
     /// (`crates/runner-client/src/device_jobs.rs`). A Cloud that finds no
     /// capacity is saved and stopped.
-    pub async fn take_over_cloud(&self, device: &DeviceRecord) -> Result<(), CloudError> {
+    pub async fn take_over_cloud(&self, device: &ManagedMachine) -> Result<(), CloudError> {
         let machine = self.cloud_machine(device).await?;
-        let booted_at = self.product().device(device.id.clone()).await?.and_then(|kept| kept.booted_at);
+        let booted_at = if device.kind.runs_accounts() {
+            self.cloud_services().account_machine(&device.id).and_then(|kept| kept.booted_at)
+        } else {
+            self.product().device(device.id.clone()).await?.and_then(|kept| kept.booted_at)
+        };
         {
             let mut phase = machine.phase();
             if !matches!(&*phase, Phase::Off) {
@@ -1088,14 +1132,6 @@ impl dyn CloudCore {
 }
 
 impl dyn CloudCore {
-    /// Whether the account machine `device` takes work now without being
-    /// woken, as routine work asks.
-    pub fn account_machine_runs(&self, device: &DeviceId) -> bool {
-        self.cloud()
-            .account(device)
-            .is_some_and(|machine| self.takes_work_now(&machine))
-    }
-
     /// Stops the account machine `device` if it runs, as a change of its
     /// proxy does: its jobs end, and it starts with the new proxy at its next
     /// need.
@@ -1139,10 +1175,11 @@ impl dyn CloudCore {
             *machine.phase() = Phase::Off;
             self.cloud().accounts.borrow_mut().remove(device);
         }
-        self.product().remove_device(device.clone()).await?;
         self.store().delete_device(device.clone()).await?;
-        // Its token opens nothing from now on.
-        self.control().forget_device_owner(device.clone()).await?;
+        // The server's row goes last, so a removal cut short is found by the
+        // next sweep. Its token opens nothing from now on.
+        self.cloud_services().forget_account_machine(device).await?;
+        self.marks().mark(Part::AccountMachines);
         tracing::info!(event = "account_machine.removed", device_id = %device, "an account's machine was removed");
         Ok(())
     }

@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use jush_core_store::StorageError;
 use jush_core_store::store::CoreStore;
-use jush_web_api_protocol::ids::UserId;
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
-use crate::conversation::subscription_cli::SubscriptionsMachine;
+use crate::conversation::subscription_cli::CliDevices;
 use crate::cores::{CoreWork, CoreUnavailable, Cores};
 use crate::device_requests::DeviceRequests;
 use crate::extensions::Extensions;
@@ -52,6 +52,14 @@ pub trait Opener: Send + Sync {
 
     /// What the starter keeps in `user`'s core.
     fn extensions(&self, user: &UserId) -> Extensions;
+
+    /// The user whose core holds `device` for every user's work, such as a
+    /// machine that runs the subscription accounts of everyone; none for a
+    /// device of the core whose user's account names it.
+    fn device_holder<'a>(&'a self, device: &'a DeviceId) -> BoxFuture<'a, Result<Option<UserId>, StorageError>> {
+        let _ = device;
+        Box::pin(std::future::ready(Ok(None)))
+    }
 }
 
 /// Where the shards run.
@@ -332,6 +340,7 @@ impl ShardPool {
         opener: Arc<dyn Opener>,
     ) -> io::Result<Self> {
         let shared = services.clone();
+        let holders = opener.clone();
         let mut queues = Vec::new();
         let mut workers = Vec::new();
         match placement {
@@ -363,12 +372,11 @@ impl ShardPool {
         let shards = Shards {
             queues: queues.into(),
         };
-        // The master's shard holds the Subscriptions machine, which every
-        // shard and the providers' sign-ins and probes reach through it
-        // (`crates/backend-cloud/src/lib.rs`).
-        let machine = SubscriptionsMachine::new(Arc::new(shards.clone()), shared.vault.clone());
-        if !shared.subscriptions_machine.set(machine) {
-            tracing::error!(event = "subscriptions_machine.set_twice", "the Subscriptions machine was set twice; the first is kept");
+        // Every shard and the providers' sign-ins and probes reach an
+        // account's device through the shard of the core that holds it.
+        let devices = CliDevices::new(Arc::new(shards.clone()), holders, shared.vault.clone());
+        if !shared.cli_devices.set(devices) {
+            tracing::error!(event = "cli_devices.set_twice", "the CLI devices were set twice; the first are kept");
         }
         // A provider entry's request through one of its owner's devices goes
         // through the owner's shard (`crates/core/src/device_requests.rs`).

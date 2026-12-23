@@ -9,7 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::{double_option, unwrap_or_skip};
 
-use crate::ids::ProxyId;
+use crate::ids::{DeviceId, ProxyId};
+use crate::providers::LoginMethod;
 use crate::text::Trimmed;
 
 /// What a proxy is.
@@ -148,16 +149,57 @@ pub enum Through {
     Proxy { id: ProxyId },
 }
 
-/// Where an account of a family whose CLI runs on the server's machines
-/// is, as its account shows it.
+/// A machine of an account's own of the user's, whose proxy can be chosen at
+/// once. An account whose device is none of these is on the Subscriptions
+/// machine, connects through the server, and signs in again to connect
+/// through a proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct AccountPlace {
+pub struct AccountMachineDto {
+    /// The device the accounts on it name.
+    pub id: DeviceId,
     pub through: Through,
-    /// Whether its sign-in is on a machine of its own, which a proxy can be
-    /// chosen for at once; one on the Subscriptions machine signs in again
-    /// to connect through a proxy.
-    pub own_machine: bool,
+}
+
+/// `POST /providers/subscription-login` of a server, which gives the sign-in
+/// its device: the first account of a family's entry, by its sign-in.
+#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerSubscriptionLogin {
+    #[garde(length(min = 1))]
+    pub provider_type: String,
+    /// The new entry's label; the family's subscription name without it.
+    #[serde(default, with = "unwrap_or_skip")]
+    #[schemars(with = "Trimmed")]
+    #[garde(length(chars, min = 1))]
+    pub label: Option<Trimmed>,
+    /// One of the family's `loginMethods`; `browser` without it.
+    #[serde(default)]
+    #[garde(skip)]
+    pub method: LoginMethod,
+    /// How a family whose CLI runs on the server's machines signs in and
+    /// works: required on a server with a proxy, and the server without it
+    /// on one with none.
+    #[serde(default, with = "unwrap_or_skip")]
+    #[schemars(with = "Through")]
+    #[garde(skip)]
+    pub through: Option<Through>,
+}
+
+/// `POST /providers/:id/accounts/login` of a server: another account of the
+/// entry, or one of its accounts again, by its sign-in.
+#[derive(Debug, Default, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerAccountLogin {
+    /// One of the family's `loginMethods`; `browser` without it.
+    #[serde(default)]
+    #[garde(skip)]
+    pub method: LoginMethod,
+    /// As [`ServerSubscriptionLogin::through`].
+    #[serde(default, with = "unwrap_or_skip")]
+    #[schemars(with = "Through")]
+    #[garde(skip)]
+    pub through: Option<Through>,
 }
 
 /// `PUT /providers/:id/accounts/:credentialId/through`: an account on a

@@ -71,7 +71,7 @@ use url::Url;
 use jush_backend_accounts::email_change::AccountMail;
 use jush_core_blobs::store::{S3Config, Storage};
 use jush_backend_cloud::tuning::CloudTuning;
-use jush_core::conversation::subscription_cli::MachineSlot;
+use jush_core::conversation::subscription_cli::CliDevicesSlot;
 use jush_provider_antigravity::releases::DEFAULT_RELEASES_URL as DEFAULT_ANTIGRAVITY_RELEASES_URL;
 use jush_provider_claude_code::releases::DEFAULT_RELEASES_URL;
 use jush_provider_registry::families::FamilyRegistry;
@@ -558,15 +558,15 @@ pub struct BackendConfig {
     /// The media catalog the release carries, until a newer one is
     /// downloaded.
     pub media_catalog: Arc<media_catalog::Catalog>,
-    /// The Claude Code distribution whose newest release the CLI on the
-    /// Subscriptions machine follows (`crates/provider-claude-code/src/releases.rs`).
+    /// The Claude Code distribution whose newest release the CLI on accounts'
+    /// machines follows (`crates/provider-claude-code/src/releases.rs`).
     pub claude_releases: Url,
-    /// The Antigravity distribution whose newest release the CLI on the
-    /// Subscriptions machine follows (`crates/provider-antigravity/src/releases.rs`).
+    /// The Antigravity distribution whose newest release the CLI on accounts'
+    /// machines follows (`crates/provider-antigravity/src/releases.rs`).
     pub antigravity_releases: Url,
-    /// Where the Subscriptions machine is, which the backend's shards put
+    /// Where accounts' machines are reached, which the backend's shards put
     /// there as they start and the CLI families of `families` read.
-    pub subscriptions_machine: MachineSlot,
+    pub cli_devices: CliDevicesSlot,
     /// How long a device login waits for its user, and how long its result
     /// is kept.
     pub logins: LoginTiming,
@@ -615,7 +615,7 @@ impl BackendConfig {
         machines_socket: PathBuf,
         claude_code_entrypoint: Option<String>,
     ) -> Self {
-        let subscriptions_machine = MachineSlot::default();
+        let cli_devices = CliDevicesSlot::default();
         let plugins = server_plugins(&data_dir);
         Self {
             log: ServerLog::detached(&data_dir),
@@ -637,10 +637,10 @@ impl BackendConfig {
             clock: Arc::new(SystemClock),
             shards: ShardPlacement::Threads(NonZeroUsize::MIN),
             families: jush_core::builtins::families_with_claude_code_entrypoint(
-                subscriptions_machine.clone(),
+                cli_devices.clone(),
                 claude_code_entrypoint,
             ),
-            subscriptions_machine,
+            cli_devices,
             plugins,
             models_dev_url: ModelsDevClient::DEFAULT_URL
                 .parse()

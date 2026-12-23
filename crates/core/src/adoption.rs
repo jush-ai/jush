@@ -222,13 +222,6 @@ impl Core {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let storage = match self.storage_rules().await {
-            Ok(rules) => crate::storage::wire_rules(rules),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "storage_rules", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's storage rules could not be read");
-                return;
-            }
-        };
         let stopped = match self.plugins().stopped_packages().await {
             Ok(stopped) => stopped,
             Err(error) => {
@@ -300,6 +293,15 @@ impl Core {
             received = beginning.received(),
             "a runner's connection took the link's session"
         );
+        // Read last, after the wait for an earlier connection: rules set from
+        // here on reach the link, which serves the device next.
+        let storage = match self.storage_rules().await {
+            Ok(rules) => crate::storage::wire_rules(rules),
+            Err(error) => {
+                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "storage_rules", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's storage rules could not be read");
+                return;
+            }
+        };
         let welcome = Inbound::HelloOk {
             device_id: device.id.to_string(),
             device_name: device.name.clone(),
@@ -448,6 +450,7 @@ impl Core {
     async fn serve_bound(self: Rc<Self>, device: DeviceId, serving: Serving, socket: RunnerSocket, gate: KeyedPermit<DeviceId>) {
         self.forwards_presence(&device, true).await;
         self.directories_presence(&device).await;
+        self.tasks().spawn_local(self.clone().clean_accounts(device.clone()));
         drop(gate);
         serving.serve(socket).await;
         self.forwards_presence(&device, false).await;

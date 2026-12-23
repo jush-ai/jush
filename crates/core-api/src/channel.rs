@@ -520,6 +520,7 @@ fn part_name(part: &Part) -> (&'static str, Option<&ConversationId>, Option<&str
         Part::Projects => ("projects", None, None),
         Part::StartingChoices => ("starting_choices", None, None),
         Part::Devices => ("devices", None, None),
+        Part::AccountMachines => ("account_machines", None, None),
         Part::Providers => ("providers", None, None),
         Part::Logins => ("logins", None, None),
         Part::Cloud => ("cloud", None, None),

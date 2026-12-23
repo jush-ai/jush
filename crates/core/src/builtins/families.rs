@@ -13,9 +13,9 @@ use jush_provider_registry::families::{
     ProviderFamily,
 };
 use jush_provider_anthropic_api::{AnthropicConfig, AnthropicProvider};
-use crate::conversation::subscription_cli::MachineSlot;
+use crate::conversation::subscription_cli::CliDevicesSlot;
 use jush_provider_antigravity::{AntigravityConfig, AntigravityProvider};
-use jush_provider_claude_code::{ClaudeCodeConfig, ClaudeCodeProvider, MachineState};
+use jush_provider_claude_code::{ClaudeCodeConfig, ClaudeCodeProvider, FamilyState};
 use jush_provider_subscription_cli::{Cli, Placement};
 use jush_provider_codex::{CodexConfig, CodexProvider, CodexReleases};
 use jush_provider_common::credentials::SubscriptionAccounts;
@@ -35,16 +35,16 @@ use jush_core_devices::public_url::PublicUrl;
 use jush_shared_types::{AudioShape, CacheTtl, FileExtension, ImageShape, VideoShape, WireApi};
 use jush_web_api_protocol::providers::{CredentialKind, LoginMethod};
 
-/// The built-in families, whose CLI families read their machine from
-/// `machine`.
-pub fn families(machine: MachineSlot) -> FamilyRegistry {
-    families_with_claude_code_entrypoint(machine, None)
+/// The built-in families, whose CLI families reach the devices accounts
+/// name through `devices`.
+pub fn families(devices: CliDevicesSlot) -> FamilyRegistry {
+    families_with_claude_code_entrypoint(devices, None)
 }
 
 /// [`families`], whose Claude Code family runs `claude_code_entrypoint`
 /// when one is given.
 pub fn families_with_claude_code_entrypoint(
-    machine: MachineSlot,
+    devices: CliDevicesSlot,
     claude_code_entrypoint: Option<String>,
 ) -> FamilyRegistry {
     FamilyRegistry::default()
@@ -52,10 +52,10 @@ pub fn families_with_claude_code_entrypoint(
             jush_provider_openai_api::compatible_audio(args.name, args.key, &args.base, args.models, args.clock)
         }))
         .with("anthropic", AnthropicFamily)
-        .with("antigravity", AntigravityFamily(machine.clone()))
+        .with("antigravity", AntigravityFamily(devices.clone()))
         .with(
             "claude-code",
-            ClaudeCodeFamily::new(machine, claude_code_entrypoint),
+            ClaudeCodeFamily::new(devices, claude_code_entrypoint),
         )
         .with("codex", CodexFamily::default())
         .with("google", GoogleFamily)
@@ -517,21 +517,20 @@ impl ProviderFamily for GrokBuildFamily {
 }
 
 /// The `claude-code` family: Claude accounts signed in by the Claude Code
-/// CLI's own login, whose requests run the CLI on the Subscriptions machine.
+/// CLI's own login, whose requests run the CLI on the device each account names.
 pub struct ClaudeCodeFamily {
-    /// The machine a sign-in and a usage probe run on, once the backend's
-    /// shards started; a session's processes reach it through their core.
-    machine: MachineSlot,
-    /// What the family keeps of the machine, which every provider it builds
-    /// shares.
-    state: Arc<MachineState>,
+    /// The devices a sign-in and a usage probe run on, once the backend's
+    /// shards started; a session's processes reach them through their core.
+    devices: CliDevicesSlot,
+    /// What the family keeps, which every provider it builds shares.
+    state: Arc<FamilyState>,
     entrypoint: Option<String>,
 }
 
 impl ClaudeCodeFamily {
-    fn new(machine: MachineSlot, entrypoint: Option<String>) -> Self {
+    fn new(devices: CliDevicesSlot, entrypoint: Option<String>) -> Self {
         Self {
-            machine,
+            devices,
             state: Arc::default(),
             entrypoint,
         }
@@ -546,7 +545,7 @@ impl ClaudeCodeFamily {
             args.entry_id,
             args.label,
             account,
-            self.machine.account_machine(),
+            self.devices.account_devices(),
             self.state.clone(),
         );
         config.searches = args.searches;
@@ -575,7 +574,7 @@ impl ProviderFamily for ClaudeCodeFamily {
         Ok(Arc::new(self.build(args)?))
     }
 
-    /// The CLI makes the requests, on the Subscriptions machine.
+    /// The CLI makes the requests, on the account's device.
     fn connects_through(&self) -> bool {
         false
     }
@@ -602,18 +601,18 @@ impl ProviderFamily for ClaudeCodeFamily {
         &self,
         args: FamilyArgs,
     ) -> Option<Result<Box<dyn SubscriptionAccounts>, FamilyError>> {
-        let machine = self.machine.account_machine()?;
+        let devices = self.devices.account_devices()?;
         Some(
             self.build(args)
-                .map(|provider| provider.login_accounts(machine)),
+                .map(|provider| provider.login_accounts(devices)),
         )
     }
 }
 
 /// The `antigravity` family: Google accounts signed in by `agy`'s own login,
-/// whose requests run `agy` on the Subscriptions machine. It holds the
-/// machine a sign-in and a probe run on, once the backend's shards started.
-pub struct AntigravityFamily(MachineSlot);
+/// whose requests run `agy` on the device each account names. It holds the
+/// devices a sign-in and a probe run on, once the backend's shards started.
+pub struct AntigravityFamily(CliDevicesSlot);
 
 impl AntigravityFamily {
     fn build(&self, args: FamilyArgs) -> Result<AntigravityProvider, FamilyError> {
@@ -625,7 +624,7 @@ impl AntigravityFamily {
             id: args.entry_id,
             display_name: args.label,
             account,
-            machine: self.0.account_machine(),
+            devices: self.0.account_devices(),
         };
         Ok(AntigravityProvider::new(
             config,
@@ -646,7 +645,7 @@ impl ProviderFamily for AntigravityFamily {
         Ok(Arc::new(self.build(args)?))
     }
 
-    /// `agy` makes the requests, on the Subscriptions machine.
+    /// `agy` makes the requests, on the account's device.
     fn connects_through(&self) -> bool {
         false
     }
@@ -681,10 +680,10 @@ impl ProviderFamily for AntigravityFamily {
         &self,
         args: FamilyArgs,
     ) -> Option<Result<Box<dyn SubscriptionAccounts>, FamilyError>> {
-        let machine = self.0.account_machine()?;
+        let devices = self.0.account_devices()?;
         Some(
             self.build(args)
-                .map(|provider| provider.login_accounts(machine)),
+                .map(|provider| provider.login_accounts(devices)),
         )
     }
 }

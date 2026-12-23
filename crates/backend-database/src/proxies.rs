@@ -1,15 +1,37 @@
-//! The server's proxies (`crates/core-store/src/proxies.rs`), each with its
-//! configuration sealed (`crates/core-providers/src/vault/proxies.rs`). The
-//! account machines that connect through one are in their users' cores, so
-//! no row here knows them.
+//! The server's proxies, the ways out to the internet that subscription
+//! accounts' machines may reach the network through alone, each with its
+//! configuration sealed. The account machines that connect through one are
+//! in their users' records, so no row here knows them.
 
-use jush_core_store::proxies::{ProxyRefusal, ProxyRow};
+use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::ProxyId;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::StorageError;
 use super::columns::{decode, instant};
 use super::control::ControlService;
+
+/// A `proxies` row, with its configuration still sealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyRow {
+    pub id: ProxyId,
+    pub name: String,
+    pub config: Vec<u8>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// Why a proxy's change was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyRefusal {
+    /// Another proxy has the name, in any case.
+    NameTaken(String),
+    /// No proxy has the id.
+    Missing,
+    /// The configuration is no longer the one the change was made from:
+    /// another change stored first.
+    Stale,
+}
 
 const PROXY_COLUMNS: &str = "id, name, config, created_at, updated_at";
 
@@ -103,8 +125,14 @@ impl ControlService {
 
     /// Removes the proxy; false when there was none.
     pub async fn delete_proxy(&self, id: ProxyId) -> Result<bool, StorageError> {
-        self.call(move |connection, _| Ok(connection.execute("DELETE FROM proxies WHERE id = ?1", [id.as_str()])? == 1))
-            .await
+        self.call(move |connection, _| {
+            Ok(connection.execute(
+                "DELETE FROM proxies WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM account_machines WHERE proxy_id = ?1)",
+                [id.as_str()],
+            )? == 1)
+        })
+        .await
     }
 }
 

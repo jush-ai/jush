@@ -79,18 +79,18 @@ type BuiltKey = (ProviderId, Option<CredentialId>);
 /// How old a snapshot Smart compares may be before it is read again.
 const SNAPSHOT_FRESH_MS: i64 = 5 * 60 * 1000;
 
-/// The account operations a login runs: its family's own over the machine
+/// The account operations a login runs: its family's own over the device
 /// its sign-in runs on, or else the provider's.
 pub enum LoginAccounts {
     Provider(Arc<dyn Provider>),
-    Machine(Box<dyn SubscriptionAccounts>),
+    Device(Box<dyn SubscriptionAccounts>),
 }
 
 impl LoginAccounts {
     pub fn accounts(&self) -> Option<&dyn SubscriptionAccounts> {
         match self {
             Self::Provider(provider) => provider.accounts(),
-            Self::Machine(accounts) => Some(&**accounts),
+            Self::Device(accounts) => Some(&**accounts),
         }
     }
 }
@@ -170,7 +170,7 @@ impl ProviderRegistry {
             }
             // Its next request, or the user's own reading, reads it.
             Err(QuotaError::Stopped) => {
-                tracing::debug!(event = "account_usage.background_read_skipped", provider = %entry, account = %account, reason = "machine_stopped", "a background usage read was skipped: the account's machine is stopped");
+                tracing::debug!(event = "account_usage.background_read_skipped", provider = %entry, account = %account, reason = "device_away", "a background usage read was skipped: no runner serves the account's device now");
                 BackgroundRead::Failed
             }
             Err(error) => {
@@ -521,7 +521,7 @@ impl ProviderRegistry {
                         tracing::debug!(event = "account_usage.read_waits", provider = %provider_id, account = %probed, kept = "snapshot", %until, "an account's usage was not read before a choice: its probes wait after an attempt; its snapshot stays");
                     }
                     Err(QuotaError::Stopped) => {
-                        tracing::debug!(event = "account_usage.read_skipped", provider = %provider_id, account = %probed, kept = "snapshot", reason = "machine_stopped", "an account's usage was not read before a choice: its machine is stopped; its snapshot stays");
+                        tracing::debug!(event = "account_usage.read_skipped", provider = %provider_id, account = %probed, kept = "snapshot", reason = "device_away", "an account's usage was not read before a choice: no runner serves its device now; its snapshot stays");
                     }
                     Err(error) => {
                         tracing::warn!(event = "account_usage.read_failed", provider = %provider_id, account = %probed, kept = "snapshot", %error, "an account's usage was not read before a choice; its snapshot stays");
@@ -573,7 +573,7 @@ impl ProviderRegistry {
         let family = self.family(&entry.family)?;
         let args = self.entry_args(entry, None, self.model_wires(entry).await).await?;
         match family.login_accounts(args) {
-            Some(accounts) => Ok(LoginAccounts::Machine(accounts?)),
+            Some(accounts) => Ok(LoginAccounts::Device(accounts?)),
             None => Ok(LoginAccounts::Provider(self.provider_for(entry).await?)),
         }
     }
@@ -599,14 +599,14 @@ impl ProviderRegistry {
             self.args(id.to_owned(), label.to_owned(), None, credential)
         };
         match registered.login_accounts(args()) {
-            Some(accounts) => Ok(LoginAccounts::Machine(accounts?)),
+            Some(accounts) => Ok(LoginAccounts::Device(accounts?)),
             None => Ok(LoginAccounts::Provider(registered.provider(args())?)),
         }
     }
 
-    /// The subscription's CLI `entry`'s provider runs as a process on the
-    /// Subscriptions machine; none for one whose requests are HTTP, or of a
-    /// family the backend does not have.
+    /// The subscription's CLI `entry`'s provider runs as a process on its
+    /// account's device; none for one whose requests are HTTP, or of a family
+    /// the backend does not have.
     pub fn cli(&self, entry: &ProviderEntry) -> Option<&'static Cli> {
         self.family(&entry.family).ok()?.cli()
     }

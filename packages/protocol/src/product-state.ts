@@ -189,6 +189,8 @@ export function partEvent(state: PageState, part: Part): PartEvent {
       return { type: 'providers', providers: known(state.providers, part) }
     case 'cloud':
       return { type: 'cloud', cloud: known(state.cloud, part) }
+    case 'account_machines':
+      return { type: 'account_machines', accountMachines: known(state.accountMachines, part) }
     case 'logins':
       return { type: 'logins', logins: known(state.logins, part) }
     case 'subagents':
@@ -270,6 +272,8 @@ export function withPart<State extends ClientState>(
       return { ...state, providers: event.providers }
     case 'cloud':
       return { ...state, cloud: event.cloud }
+    case 'account_machines':
+      return { ...state, accountMachines: event.accountMachines }
     case 'logins':
       return { ...state, logins: event.logins }
     case 'subagents':

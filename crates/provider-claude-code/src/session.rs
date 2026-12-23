@@ -190,7 +190,10 @@ fn derived(name: &[u8]) -> Uuid {
 /// the platform and kernel as the CLI names them, with the shell its process
 /// is given ([`crate::cli::SHELL`]).
 fn snapshot(system: &CliSystem) -> Value {
-    let platform = system.kernel.to_lowercase();
+    let platform = match system.kernel.as_str() {
+        "Windows_NT" => "win32".to_owned(),
+        kernel => kernel.to_lowercase(),
+    };
     json!({
         "workingDirectory": system.working_directory,
         "isWorktree": false,

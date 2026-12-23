@@ -1959,8 +1959,8 @@ pub struct RunnerInfo {
     pub identity: DeviceIdentity,
     /// The kernel a process the runner starts runs on, which the Claude
     /// Code CLI describes its machine by
-    /// (`crates/provider-claude-code/src/session.rs`); none on Windows, which
-    /// has no `uname`.
+    /// (`crates/provider-claude-code/src/session.rs`); none where the system
+    /// does not tell it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2353,15 +2353,15 @@ pub struct Usage {
     pub disk_available: Option<u64>,
 }
 
-/// A device's kernel as `uname -s` and `uname -r` print it, read once when
-/// the runner starts.
+/// A device's kernel as `uname -s` and `uname -r` print it, and Windows as
+/// Node names it, read once when the runner starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Kernel {
-    /// Such as `Linux` or `Darwin`.
+    /// Such as `Linux`, `Darwin` or `Windows_NT`.
     #[garde(length(chars, min = 1, max = 256))]
     pub name: String,
-    /// Such as `6.8.0-48-generic` or `25.5.0`.
+    /// Such as `6.8.0-48-generic`, `25.5.0` or `10.0.26100`.
     #[garde(length(chars, min = 1, max = 256))]
     pub release: String,
 }

@@ -12,7 +12,7 @@
 //! sealed bytes.
 
 use jush_shared_types::{CacheTtl, CatalogRecord, QuotaSnapshot, Timestamp};
-use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId, ProxyId, UserId};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId, UserId};
 use jush_web_api_protocol::providers::{CredentialKind, Rotation};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -106,12 +106,9 @@ pub struct CredentialRow {
     pub updated_at: Timestamp,
     /// The vendor refused the account's sign-in.
     pub signed_out: bool,
-    /// The machine of its own its sign-in is on; none on the Subscriptions
-    /// machine, and for an account whose secret the server keeps.
-    pub machine: Option<DeviceId>,
-    /// The proxy that machine connects through; none for one that connects
-    /// as the server.
-    pub proxy: Option<ProxyId>,
+    /// The device its sign-in is on, which its CLI runs on; none for an
+    /// account whose secret the core keeps.
+    pub device: Option<DeviceId>,
 }
 
 /// An account as a write stores it; the record's time is the write's.
@@ -123,16 +120,15 @@ pub struct CredentialWrite {
     pub detail: Option<String>,
     pub source: String,
     pub secret: Option<Vec<u8>>,
-    /// The machine of its own the sign-in it stores is on.
-    pub machine: Option<DeviceId>,
+    /// The device the sign-in it stores is on.
+    pub device: Option<DeviceId>,
 }
 
 const PROVIDER_COLUMNS: &str = "id, provider_type, credential_kind, label, config, active_credential_id, created_at, rotation, image_generation, video_generation, audio_generation, cache_ttl, web_search, x_search, search_images, search_videos, through_device_id, cli_system_prompt";
 /// The columns a new entry stores; its rotation is the default, manual, its
 /// Image Generation is on, and it joins the end of its owner's list.
 const NEW_PROVIDER_COLUMNS: &str = "id, provider_type, credential_kind, label, config, active_credential_id, created_at, cache_ttl, through_device_id, position";
-const CREDENTIAL_COLUMNS: &str = "id, identity_key, label, detail, source, secret, version, quota, updated_at, signed_out, machine_id,
-     (SELECT proxy_id FROM devices WHERE devices.id = provider_credentials.machine_id) AS machine_proxy_id";
+const CREDENTIAL_COLUMNS: &str = "id, identity_key, label, detail, source, secret, version, quota, updated_at, signed_out, device_id";
 
 impl CoreStore {
 
@@ -382,18 +378,19 @@ impl CoreStore {
         .await
     }
 
-    /// Whether an account of another entry than `provider` has the id `id`,
-    /// as the same vendor account in two users' entries has: on the
-    /// Subscriptions machine both are one directory.
+    /// Whether an account of another entry than `provider` has the id `id`
+    /// on `device`, as the same vendor account in two users' entries has: on
+    /// one device both are one directory.
     pub async fn credential_named_elsewhere(
         &self,
         id: CredentialId,
         provider: ProviderId,
+        device: DeviceId,
     ) -> Result<bool, StorageError> {
         self.call(move |connection, _| {
             Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM provider_credentials WHERE id = ?1 AND provider_id <> ?2 AND machine_id IS NULL)",
-                params![id.as_str(), provider.as_str()],
+                "SELECT EXISTS (SELECT 1 FROM provider_credentials WHERE id = ?1 AND provider_id <> ?2 AND device_id = ?3)",
+                params![id.as_str(), provider.as_str(), device.as_str()],
                 |row| row.get(0),
             )?)
         })
@@ -401,10 +398,9 @@ impl CoreStore {
     }
 
     /// Where the account `id` of the entry `provider` runs: the entry's
-    /// owner, the core's user, and the machine of its own its sign-in is on,
-    /// none on the Subscriptions machine; none for an account that no longer
-    /// exists.
-    pub async fn account_place(
+    /// owner, the core's user, and the device its sign-in is on; none for an
+    /// account that no longer exists.
+    pub async fn account_device(
         &self,
         provider: ProviderId,
         id: CredentialId,
@@ -413,31 +409,30 @@ impl CoreStore {
         self.call(move |connection, _| {
             let place = connection
                 .query_row(
-                    "SELECT machine_id FROM provider_credentials WHERE provider_id = ?1 AND id = ?2",
+                    "SELECT device_id FROM provider_credentials WHERE provider_id = ?1 AND id = ?2",
                     params![provider.as_str(), id.as_str()],
                     |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()?;
-            let Some(machine) = place else {
+            let Some(device) = place else {
                 return Ok(None);
             };
-            let machine = match machine {
-                Some(id) => Some(decode("provider_credentials", "machine_id", DeviceId::try_from(id))?),
+            let device = match device {
+                Some(id) => Some(decode("provider_credentials", "device_id", DeviceId::try_from(id))?),
                 None => None,
             };
-            Ok(Some((owner, machine)))
+            Ok(Some((owner, device)))
         })
         .await
     }
 
-    /// The ids of the accounts on the Subscriptions machine, each once, whose
-    /// directories there are theirs; every other account directory there is
-    /// left over.
-    pub async fn shared_account_ids(&self) -> Result<std::collections::HashSet<String>, StorageError> {
+    /// The ids of the accounts on `device`, each once, whose directories
+    /// there are theirs; every other account directory there is left over.
+    pub async fn account_ids_on(&self, device: DeviceId) -> Result<std::collections::HashSet<String>, StorageError> {
         self.call(move |connection, _| {
             Ok(connection
-                .prepare_cached("SELECT DISTINCT id FROM provider_credentials WHERE machine_id IS NULL")?
-                .query_map([], |row| row.get::<_, String>(0))?
+                .prepare_cached("SELECT DISTINCT id FROM provider_credentials WHERE device_id = ?1")?
+                .query_map([device.as_str()], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await
@@ -740,13 +735,13 @@ fn write_credential(
 ) -> Result<CredentialWritten, StorageError> {
     connection.execute(
         "INSERT INTO provider_credentials
-           (provider_id, id, identity_key, label, detail, source, secret, version, updated_at, position, machine_id)
+           (provider_id, id, identity_key, label, detail, source, secret, version, updated_at, position, device_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8,
            (SELECT coalesce(max(position) + 1, 0) FROM provider_credentials WHERE provider_id = ?1), ?9)
          ON CONFLICT (provider_id, id) DO UPDATE SET
            identity_key = excluded.identity_key, label = excluded.label, detail = excluded.detail,
            source = excluded.source, secret = excluded.secret, version = version + 1,
-           updated_at = excluded.updated_at, signed_out = 0, machine_id = excluded.machine_id",
+           updated_at = excluded.updated_at, signed_out = 0, device_id = excluded.device_id",
         params![
             provider.as_str(),
             account.id.as_str(),
@@ -756,7 +751,7 @@ fn write_credential(
             account.source,
             account.secret,
             now.as_millisecond(),
-            account.machine.as_ref().map(DeviceId::as_str)
+            account.device.as_ref().map(DeviceId::as_str)
         ],
     )?;
     let selected = connection.execute(
@@ -846,12 +841,8 @@ fn credential_row(row: &Row<'_>) -> Result<CredentialRow, StorageError> {
             .transpose()?,
         updated_at: instant(row, "provider_credentials", "updated_at")?,
         signed_out: row.get("signed_out")?,
-        machine: match row.get::<_, Option<String>>("machine_id")? {
-            Some(id) => Some(decode("provider_credentials", "machine_id", DeviceId::try_from(id))?),
-            None => None,
-        },
-        proxy: match row.get::<_, Option<String>>("machine_proxy_id")? {
-            Some(id) => Some(decode("devices", "proxy_id", ProxyId::try_from(id))?),
+        device: match row.get::<_, Option<String>>("device_id")? {
+            Some(id) => Some(decode("provider_credentials", "device_id", DeviceId::try_from(id))?),
             None => None,
         },
     })

@@ -1,20 +1,18 @@
 //! The Cloud's side of the user's core (`crates/core/src/lib.rs`): what the
 //! Cloud needs of the core (`CloudCore`), with what the server keeps in the
 //! core for it (`CloudSide`), and the machines as the core sees them: devices
-//! the server starts and stops (`DeviceKeeper`), and the machines
-//! subscription accounts run on (`AccountMachines`).
+//! the server starts and stops (`DeviceKeeper`).
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jush_backend_database::control::ControlService;
 use jush_core::Core;
 use jush_core::holds::{IdleHold, ResetHold};
 use jush_backend_product_store::{ProductStore, session_of};
-use jush_core_device_access::account_machines::{AccountMachines, CloudError, MachineAccess};
 use jush_core_device_access::keeper::{Asks, DeviceHold, DeviceKeeper, StartError};
 use jush_core_idle_watch::Activity;
-use jush_core_providers::vault::entries::Vault;
 use jush_core_devices::devices::Devices;
 use jush_core_devices::public_url::PublicUrl;
 use jush_core_store::StorageError;
@@ -22,14 +20,13 @@ use jush_core_store::devices::{DeviceChange, DeviceRecord, NewDevice};
 use jush_core_store::store::CoreStore;
 use jush_core_sync::UserMarks;
 use jush_plugin_host::Lost;
-use jush_provider_registry::registry::ProviderRegistry;
 use jush_runner_client::Admission;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::WaitForCancellationFuture;
 use tokio_util::task::TaskTracker;
 
-use crate::machine::Cloud;
+use crate::machine::{Cloud, CloudError};
 use crate::{CloudServices, CloudCore, CloudSide, ConversationHold};
 
 impl ConversationHold for IdleHold {}
@@ -67,7 +64,7 @@ impl CloudCore for Core {
         &side(self).product
     }
 
-    fn cloud_services(&self) -> &CloudServices {
+    fn cloud_services(&self) -> &Arc<CloudServices> {
         &side(self).services
     }
 
@@ -81,14 +78,6 @@ impl CloudCore for Core {
 
     fn marks(&self) -> UserMarks {
         self.services().sync.of(Core::user(self))
-    }
-
-    fn vault(&self) -> &Vault {
-        &self.services().vault
-    }
-
-    fn provider_registry(&self) -> &ProviderRegistry {
-        &self.services().provider_registry
     }
 
     fn tasks(&self) -> &TaskTracker {
@@ -117,10 +106,6 @@ impl CloudCore for Core {
 
     fn activity(&self, conversation: &ConversationId) -> Activity {
         self.conversation_activity(conversation)
-    }
-
-    fn tree_providers(&self, conversation: &ConversationId) -> Vec<ProviderId> {
-        Core::tree_providers(self, conversation)
     }
 
     fn attended(&self, conversation: &ConversationId) -> bool {
@@ -168,24 +153,11 @@ impl CloudOfCore for Core {
 /// The machines the server runs for the core's user, as the core sees them.
 pub struct UserCloud(pub Rc<Core>);
 
-impl UserCloud {
-    /// The record of `device`, a machine the server runs.
-    async fn record(&self, device: &DeviceId) -> Result<DeviceRecord, CloudError> {
-        let core = self.0.cloud_core();
-        if let Some(machine) = core.cloud().of(device) {
-            return Ok(machine.device.clone());
-        }
-        let record = core.store().device(device.clone()).await?;
-        record.ok_or_else(|| CloudError::Failed("The machine was removed".into()))
-    }
-}
-
 impl DeviceKeeper for UserCloud {
     /// A machine that runs subscription accounts is kept too: its commands
     /// end with its sandbox as the Cloud's do.
     fn keeps(&self, device: &DeviceId) -> bool {
-        let core = self.0.cloud_core();
-        core.product().cloud().as_ref() == Some(device) || core.cloud().of(device).is_some()
+        self.0.cloud_core().managed_machine(device).is_some()
     }
 
     /// Its idle watch counts the holds alone.
@@ -195,16 +167,19 @@ impl DeviceKeeper for UserCloud {
 
     fn hold<'a>(&'a self, device: &'a DeviceId, _: Asks) -> LocalBoxFuture<'a, Result<Option<DeviceHold>, StartError>> {
         Box::pin(async move {
-            let record = self.record(device).await?;
-            Ok(Some(self.0.cloud_core().admit_cloud(&record).await?))
+            let core = self.0.cloud_core();
+            let machine = core
+                .managed_machine(device)
+                .ok_or_else(|| CloudError::Failed("The machine was removed".into()))?;
+            Ok(Some(core.admit_cloud(&machine).await?))
         })
     }
 
     fn operation_admission<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Admission, StorageError>> {
         Box::pin(async move {
             let core = self.0.cloud_core();
-            match core.store().device(device.clone()).await? {
-                Some(record) => core.operation_admission(&record).await,
+            match core.managed_machine(device) {
+                Some(machine) => core.operation_admission(&machine).await,
                 None => Ok(Admission::Free),
             }
         })
@@ -222,35 +197,5 @@ impl DeviceKeeper for UserCloud {
 
     fn close(&self) -> LocalBoxFuture<'_, ()> {
         Box::pin(self.0.cloud_core().close_cloud())
-    }
-}
-
-impl AccountMachines for UserCloud {
-    fn subscriptions_access(&self) -> LocalBoxFuture<'_, Result<MachineAccess, CloudError>> {
-        Box::pin(self.0.cloud_core().subscriptions_access())
-    }
-
-    fn account_access<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<MachineAccess, CloudError>> {
-        Box::pin(self.0.cloud_core().account_access(device))
-    }
-
-    fn running_account_access(&self, device: &DeviceId) -> Option<MachineAccess> {
-        self.0.cloud_core().running_account_access(device)
-    }
-
-    fn account_machine_runs(&self, device: &DeviceId) -> bool {
-        self.0.cloud_core().account_machine_runs(device)
-    }
-
-    fn stop_account_machine<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), CloudError>> {
-        Box::pin(self.0.cloud_core().stop_account_machine(device))
-    }
-
-    fn remove_account_machine<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), CloudError>> {
-        Box::pin(self.0.cloud_core().remove_account_machine(device))
-    }
-
-    fn proxies_unavailable(&self) -> Option<String> {
-        self.0.cloud_core().cloud_services().machines.proxies_unavailable()
     }
 }

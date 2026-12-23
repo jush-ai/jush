@@ -25,6 +25,12 @@
 //! The devices attached to a conversation, with their directories, become a
 //! value of the server's devices plugin; the core keeps that the conversation
 //! reached them. The user's port forwards leave for the server's database.
+//! The machines that run the CLIs of subscription accounts stay the server's:
+//! which they are and the proxy one connects through is in the control
+//! database, and the core that holds one knows it as a device that runs
+//! accounts alone. An account names the device its sign-in is on, which was
+//! the Subscriptions machine for one that named none. What each device keeps
+//! for Jush, and the rules for it, leave for `product.sqlite`.
 //!
 //! The user's credentials become the values and secrets of the server's
 //! credentials plugin, each one's values sealed again for the plugin's
@@ -182,8 +188,8 @@ const COMPUTED: &[(&str, &str, &str)] = &[
            'autostartUnavailable', json(autostart_unavailable),
            'elevation', elevation) END",
     ),
-    ("devices", "machine", "NULLIF(machine, 'cloud')"),
-    ("devices", "origin", "CASE kind WHEN 'user' THEN 'paired' ELSE COALESCE(machine, 'cloud') END"),
+    ("devices", "accounts_only", "COALESCE(machine IN ('subscriptions', 'account'), 0)"),
+    ("devices", "origin", "CASE kind WHEN 'user' THEN 'paired' ELSE 'cloud' END"),
     (
         "devices",
         "logo",
@@ -218,6 +224,15 @@ const COMPUTED: &[(&str, &str, &str)] = &[
     ),
     ("conversations", "released", "archived_at IS NOT NULL"),
     ("conversation_devices", "reached_at", "attached_at"),
+    // An account whose sign-in its CLI keeps has no secret here, but for one
+    // of Claude Code's that no request used since the server kept them: its
+    // next one hands the secret to the CLI.
+    (
+        "provider_credentials",
+        "device_id",
+        "CASE WHEN secret IS NULL OR provider_id IN (SELECT id FROM providers WHERE provider_type = 'claude-code')
+              THEN COALESCE(machine_id, (SELECT id FROM devices WHERE machine = 'subscriptions')) END",
+    ),
     ("plugin_directories", "scope", "workspace_id"),
     (
         "conversation_fork_operations",
@@ -294,6 +309,17 @@ CREATE TABLE device_owners (
   token_hash TEXT UNIQUE
 ) STRICT, WITHOUT ROWID;
 INSERT INTO device_owners (device_id, user_id, token_hash) SELECT id, user_id, token_hash FROM devices;
+
+CREATE TABLE account_machines (
+  device_id TEXT PRIMARY KEY REFERENCES device_owners (device_id),
+  kind      TEXT NOT NULL CHECK (kind IN ('subscriptions', 'account')),
+  proxy_id  TEXT REFERENCES proxies (id) CHECK (proxy_id IS NULL OR kind = 'account'),
+  booted_at INTEGER
+) STRICT, WITHOUT ROWID;
+INSERT INTO account_machines (device_id, kind, proxy_id, booted_at)
+  SELECT id, machine, proxy_id, cloud_started_at FROM devices WHERE machine IN ('subscriptions', 'account');
+CREATE UNIQUE INDEX account_machines_subscriptions ON account_machines (kind) WHERE kind = 'subscriptions';
+CREATE INDEX account_machines_proxy ON account_machines (proxy_id) WHERE proxy_id IS NOT NULL;
 
 CREATE TABLE schedule_owners (
   schedule_id TEXT PRIMARY KEY,
@@ -439,7 +465,7 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
              SET preferences = json_remove(preferences, '$.lastWorkflow', '$.appearance', '$.shortcuts', '$.lastModel',
                '$.lastProjectDevice', '$.language', '$.locale', '$.sendWhileRunning', '$.enterOnPhone',
                '$.showUnexpectedErrors', '$.multiAccountWarned', '$.suggestedReplies', '$.outputSpeed', '$.taskbarPins',
-               '$.fileTree');
+               '$.fileTree', '$.storage');
              UPDATE conversation_fork_operations
              SET metadata = json_remove(metadata, '$.title', '$.attachedDevices', '$.pins', '$.workflow');",
         )
@@ -463,8 +489,7 @@ fn copy_web_preferences(from: &Connection, to: &Connection, user: &str) -> rusql
         .query_row(
             "SELECT json_remove(preferences, '$.lastWorkflow', '$.commandLocale', '$.colorScheme', '$.resumeAtRetry',
                '$.resumeAfterRestart', '$.compactIdle', '$.idleCompactionLifetime', '$.idleCompactionContext',
-               '$.contextLimits', '$.smallModel', '$.smallModelSameProvider', '$.hiddenProviders', '$.hiddenModels',
-               '$.storage')
+               '$.contextLimits', '$.smallModel', '$.smallModelSameProvider', '$.hiddenProviders', '$.hiddenModels')
              FROM user_preferences WHERE user_id = ?1",
             [user],
             |row| row.get(0),
@@ -503,6 +528,12 @@ fn write_database(
 /// Copies the rows of `user` in each table that `keeper` takes.
 fn copy_tables(from: &Connection, to: &Connection, user: &str, keeper: Keeper) -> rusqlite::Result<()> {
     for (table, kept_by, condition) in TABLES {
+        // The control database keeps what the server has of the machines of
+        // accounts.
+        let condition = match (keeper, *table) {
+            (Keeper::Product, "devices") => "user_id = ?1 AND (machine IS NULL OR machine = 'cloud')",
+            _ => condition,
+        };
         if *kept_by == keeper || *kept_by == Keeper::Both {
             copy_rows(from, to, user, table, condition)?;
         }

@@ -31,6 +31,7 @@ use jush_core_store::providers::EntrySwitches;
 use jush_provider_registry::families::{ProviderFamily, family_name};
 use jush_provider_registry::entry::{ApiKeyConfig, EntryCredential, ProviderEntry};
 use jush_provider_registry::registry::LoginAccounts;
+use jush_core_providers::vault::accounts::account_device;
 use jush_core_providers::vault::entries::Vault;
 use jush_core_providers::vault::operations::{Held, OperationGuard};
 use jush_provider_common::credentials::MemoryCredentialPool;
@@ -44,6 +45,7 @@ use jush_web_api_protocol::providers::{
     Rotation, Vendor,
 };
 use jush_web_api_protocol::text::{EndpointUrl, Trimmed};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::services::CoreServices;
@@ -181,7 +183,7 @@ pub enum ProviderRefusal {
     #[error("providerIds: name every provider once")]
     Order,
     /// What the family keeps of an account outside its record, such as a
-    /// CLI's sign-in on its machine, could not be deleted, so the entry
+    /// CLI's sign-in on its device, could not be deleted, so the entry
     /// stays whole.
     #[error("The provider could not be removed: {0}")]
     Forget(String),
@@ -733,11 +735,10 @@ impl CoreServices {
         let _held = self.hold_entry(&entry)?;
         // The records go first, in one transaction, and only then what the
         // family keeps of each account outside them, such as a CLI's sign-in
-        // on its machine: deleting those one by one could fail midway and
+        // on its device: deleting those one by one could fail midway and
         // leave accounts whose records stay without their sign-ins. A
-        // directory that stays is deleted as the Subscriptions machine
-        // connects anew, as any that no account names; a machine of an
-        // account's own goes with the sweep below.
+        // directory that stays is deleted as its device connects anew, as any
+        // that no account names.
         let login = match self.provider_registry.cli(&entry) {
             Some(_) => match self
                 .provider_registry
@@ -745,7 +746,7 @@ impl CoreServices {
                 .await
                 .map_err(|error| ProviderRefusal::Forget(error.to_string()))?
             {
-                LoginAccounts::Machine(accounts) => {
+                LoginAccounts::Device(accounts) => {
                     Some((accounts, self.vault.accounts(entry.id.clone()).await?))
                 }
                 _ => None,
@@ -756,21 +757,27 @@ impl CoreServices {
         // What the starter keeps of the entry goes with it, as a server's
         // share keys with the sessions borrowed with them.
         starter.provider_deleted(&entry).await?;
-        // Nobody waits for the directories, which may need the machine woken.
+        // Nobody waits for the directories; the starter that holds each
+        // device the accounts left hears of it once its directory went.
         if let Some((accounts, records)) = login {
             let provider = entry.id.clone();
+            let devices = self.cli_devices.get();
+            let owner = entry.owner.clone();
             tokio::spawn(async move {
-                for record in records.iter().filter(|record| record.machine.is_none()) {
-                    if let Err(error) = accounts.forget(record.id.as_str()).await {
-                        tracing::warn!(event = "subscription_cli_account.directory_kept", %provider, account = %record.id, reason = "remove_failed", %error, "a deleted provider's account directory was not deleted; the Subscriptions machine's next connection deletes it");
+                let mut left = HashSet::new();
+                for record in &records {
+                    let device = record.device.as_ref().map(|device| account_device(&owner, device));
+                    if let Err(error) = accounts.forget(record.id.as_str(), device).await {
+                        tracing::warn!(event = "subscription_cli_account.directory_kept", %provider, account = %record.id, reason = "remove_failed", %error, "a deleted provider's account directory was not deleted; the device's next connection deletes it");
+                    }
+                    left.extend(record.device.clone());
+                }
+                if let Some(devices) = devices {
+                    for device in left {
+                        devices.left(owner.clone(), device);
                     }
                 }
             });
-        }
-        // The machines of the entry's accounts' own go once no account
-        // names them.
-        if let Some(machines) = self.subscriptions_machine.get() {
-            machines.sweep(entry.owner.clone());
         }
         self.provider_registry.forget(&entry.id).await?;
         self.cli_installs.forget(&entry.id);

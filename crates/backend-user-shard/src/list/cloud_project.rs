@@ -9,6 +9,7 @@ use jush_backend_cloud::user_core::CloudOfCore;
 use jush_backend_product_store::projects::{ProjectCreation, ProjectRecord};
 use jush_core::Core;
 use jush_core_device_access::access::DeviceAccessError;
+use jush_core_device_access::keeper::Asks;
 use jush_device_interface::{Device as _, DeviceError, DeviceErrorKind, DeviceFs, MkdirOptions};
 use jush_web_api_protocol::ids::WorkspaceId;
 
@@ -40,7 +41,7 @@ pub async fn create(core: &Core, workspace: WorkspaceId, name: String) -> Result
         return Ok(CloudProject::NameInvalid);
     }
     let device = core.cloud_core().cloud_device().await?.id;
-    let cloud = core.reach_device(&device).await?.ok_or_else(|| DeviceError::new(DeviceErrorKind::Offline, "the Cloud is offline"))?;
+    let cloud = core.reach_device(&device, Asks::Owner).await?.ok_or_else(|| DeviceError::new(DeviceErrorKind::Offline, "the Cloud is offline"))?;
     let paths = cloud.remote.identity().paths;
     let projects = paths.join(cloud.home.as_deref().unwrap_or(CLOUD_HOME), "projects");
     let path = paths.join(&projects, &name);

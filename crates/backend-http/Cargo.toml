@@ -12,6 +12,7 @@ doctest = false
 bench = false
 
 [dependencies]
+jush-core-device-access = { path = "../core-device-access" }
 jush-core-devices = { path = "../core-devices" }
 jush-conversation-lane-protocol = { path = "../conversation-lane-protocol" }
 jush-shared-artifacts = { path = "../shared-artifacts" }
@@ -34,6 +35,7 @@ jush-command-protocol = { path = "../command-protocol" }
 jush-shared-types = { path = "../shared-types" }
 jush-runner-client = { path = "../runner-client", features = ["edge"] }
 jush-provider-common = { path = "../provider-common" }
+jush-provider-registry = { path = "../provider-registry" }
 jush-provider-relay = { path = "../provider-relay" }
 jush-runner-protocol = { path = "../runner-protocol" }
 jush-shared-lanes = { path = "../shared-lanes" }

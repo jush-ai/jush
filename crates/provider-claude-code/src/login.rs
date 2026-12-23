@@ -16,12 +16,12 @@ use jush_shared_types::StreamKind;
 
 use crate::account::label;
 use crate::files::{CONFIG, ConfigFile};
-use crate::{CLI, MachineState, cli};
+use crate::{CLI, FamilyState, cli};
 
-/// Claude Code's login, with what the family keeps of the machine, whose
+/// Claude Code's login, with what the family keeps, whose
 /// flags a sign-in fetches.
 pub(crate) struct ClaudeLogin {
-    pub(crate) state: Arc<MachineState>,
+    pub(crate) state: Arc<FamilyState>,
 }
 
 impl CliLogin for ClaudeLogin {

@@ -26,6 +26,7 @@
 //! An ACP client drives conversations over a WebSocket of its own, which its
 //! session's token opens (`acp.rs`).
 
+mod accounts;
 mod acp;
 mod assets;
 mod auth;
@@ -456,6 +457,9 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             patch(proxies::update).delete(proxies::delete),
         )
         .route("/proxies/{id}/test", post(proxies::test))
+        .route("/providers/subscription-login", post(accounts::start_login))
+        .route("/providers/{id}/accounts/login", post(accounts::login_into))
+        .route("/providers/{id}/cli/install", post(accounts::install))
         .route("/providers/{id}/share-keys", get(lending::list).post(lending::create))
         .route("/providers/{id}/share-keys/{key}", delete(lending::revoke))
         .route(

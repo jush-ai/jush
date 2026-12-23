@@ -1523,7 +1523,7 @@ async fn signed_in_codex(origin: &Url) -> Arc<dyn Provider> {
             source: "test".to_owned(),
             identity_key: Some("acct-1".to_owned()),
             signed_out: false,
-            machine: None,
+            device: None,
         },
         Some(secret),
     )
@@ -1566,7 +1566,7 @@ async fn signed_in_grok(origin: &Url) -> Arc<dyn Provider> {
             source: "test".to_owned(),
             identity_key: Some("acct-1".to_owned()),
             signed_out: false,
-            machine: None,
+            device: None,
         },
         Some(secret),
     )

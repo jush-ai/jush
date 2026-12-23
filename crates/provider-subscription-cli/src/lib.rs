@@ -1,17 +1,16 @@
 //! What every subscription's CLI provider shares: a provider whose account
 //! signs in with the vendor's own CLI, and whose requests run that CLI as a
-//! process on the Subscriptions machine, such as Claude Code's
+//! process on the account's device, such as Claude Code's
 //! (`crates/provider-claude-code/src/lib.rs`).
 //!
-//! - [`Cli`] says what differs between CLIs as the machine runs them, and
+//! - [`Cli`] says what differs between CLIs as a device runs them, and
 //!   [`CliReleases`] reads a vendor's releases into the release record the
 //!   `jush.subscription-cli` package installs
 //!   (`crates/command-package-subscription-cli/src/lib.rs`), following the
 //!   newest as [`FollowedReleases`] does (`releases.rs`).
-//! - [`Placement`] starts a CLI's processes on the machine the backend
-//!   chooses, and [`AccountMachine`] reaches it for account work
-//!   (`placement.rs`).
-//! - [`IdleProcesses`] holds the idle processes of the machine, of every CLI
+//! - [`Placement`] starts a CLI's processes on the device the account names,
+//!   and [`AccountDevices`] reaches it for account work (`placement.rs`).
+//! - [`IdleProcesses`] holds the idle processes of a device, of every CLI
 //!   (`idle.rs`), and [`probe`] runs a process of an account that answers one
 //!   question (`probe.rs`).
 //! - [`CliKit`] signs an account in through its CLI's own login, the same
@@ -20,7 +19,7 @@
 //! - [`ToolServer`] is Jush's MCP server for one process, through which the
 //!   model's tool calls reach the agent (`tools.rs`).
 //!
-//! The crate knows no CLI and no vendor. The backend implements the
+//! The crate knows no CLI and no vendor. The core implements the
 //! placement, and each CLI's provider builds what it starts; the crate runs
 //! only a sign-in's process, which a [`CliLogin`] describes.
 
@@ -47,22 +46,22 @@ pub use process::{HeldProcess, Tail, exit_message};
 pub use releases::{Distribution, Fetch, FollowedReleases};
 pub use tools::{ToolEvent, ToolServer, tool_result};
 pub use placement::{
-    AccountMachine, AccountWork, CliSite, CliStart, CliStarter, CliSystem, CliWork, ConfigDir,
-    Handover, MachineTarget, Placed, Placement, StartError, StartStage, StartSteps, WorkLease,
+    AccountDevices, AccountWork, CliSite, CliStart, CliStarter, CliSystem, CliWork, ConfigDir,
+    DeviceTarget, Handover, Placed, Placement, StartError, StartStage, StartSteps, WorkLease,
 };
 
-/// A subscription's CLI, as the Subscriptions machine runs it.
+/// A subscription's CLI, as a device runs it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
     /// Its name, such as `Claude Code`, which names it in messages and names
-    /// its installs on the machine.
+    /// its installs on the device.
     pub name: &'static str,
     /// The directory of an account's directory that holds each process's own
     /// directory, such as `projects`.
     pub process_parent: &'static str,
 }
 
-/// A vendor's releases of its CLI, as the backend follows them: always the
+/// A vendor's releases of its CLI, as the core follows them: always the
 /// newest.
 pub trait CliReleases: Send + Sync {
     /// The newest release. `refresh` reads the vendor again, unless a read
@@ -93,7 +92,7 @@ pub async fn close_process(
     control: Box<dyn ProcessControl>,
     exit: Shared<LocalBoxFuture<'static, ProcessEnd>>,
 ) {
-    // A process that already ended, or whose machine went away, takes no
+    // A process that already ended, or whose device went away, takes no
     // signal; its end is known either way.
     let _ = control.kill(Signal::Terminate).await;
     if tokio::time::timeout(CLOSE_GRACE, exit.clone()).await.is_err() {

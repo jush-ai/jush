@@ -15,7 +15,7 @@ CREATE TABLE web_preferences (
 -- be, and what only the server keeps of it (`devices.rs`).
 CREATE TABLE devices (
   id          TEXT PRIMARY KEY,
-  origin      TEXT NOT NULL CHECK (origin IN ('paired', 'cloud', 'subscriptions', 'account')),
+  origin      TEXT NOT NULL CHECK (origin IN ('paired', 'cloud')),
   -- When it was paired; when it was first used, for one nobody paired.
   added_at    INTEGER NOT NULL,
   -- The logo of a paired device's system, and its number among the user's
@@ -24,13 +24,16 @@ CREATE TABLE devices (
   mark_number INTEGER CHECK (mark_number >= 1),
   -- Whether it is revoked once it has been offline for a while.
   ephemeral   INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1)),
-  -- When a machine the server runs last completed a boot; null before the
-  -- first, and for a paired device.
+  -- When the Cloud last completed a boot; null before the first, and for a
+  -- paired device.
   booted_at   INTEGER,
+  -- What Jush keeps on it, as its runner last measured, JSON, the web
+  -- contract's `DeviceStorageReport`; null before its runner first measured.
+  storage     TEXT,
   CHECK ((logo IS NULL) = (mark_number IS NULL))
 ) STRICT;
 
-CREATE UNIQUE INDEX devices_of_one ON devices (origin) WHERE origin IN ('cloud', 'subscriptions');
+CREATE UNIQUE INDEX devices_one_cloud ON devices (origin) WHERE origin = 'cloud';
 
 -- The user's port forwards between their devices, which the core runs
 -- (`port_forwards.rs`).

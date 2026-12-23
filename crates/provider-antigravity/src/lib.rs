@@ -1,5 +1,5 @@
 //! The Antigravity provider: an `antigravity` subscription entry's Google
-//! account, signed in by Google's `agy` on the Subscriptions machine, whose
+//! account, signed in by Google's `agy` on the device the account names, whose
 //! every request is `agy`'s own.
 //!
 //! - Jush's own copy of `agy` runs there as `agy acp`, an Agent Client
@@ -9,7 +9,7 @@
 //! - The account's sign-in stays in the account's directory, linked into the
 //!   directory of each process of the account, which is that process's
 //!   `HOME` (`start.rs`). Jush reads the account's email, which a command
-//!   takes out of it on the machine, and nothing of its tokens (`login.rs`).
+//!   takes out of it on the device, and nothing of its tokens (`login.rs`).
 //! - A probe, a process of the account that answers one question and is
 //!   closed, gives the catalog and the plan from a new session, and the
 //!   usage from a usage read (`probe.rs`, `models.rs`, `quota.rs`).
@@ -22,7 +22,7 @@
 //!   failures are read from its text (`failure.rs`).
 //!
 //! ```text
-//! backend (user's core)           Subscriptions machine
+//! core                            the account's device
 //! +--------------------+          +----------------------------------+
 //! | AntigravityRuntime | start    | agy acp --agent jush             |
 //! |   ACP lines <------+--------->|   HOME = processes/<id>/         |
@@ -61,7 +61,7 @@ use jush_provider_common::quota::{ProviderQuota, QuotaSnapshotStore};
 use jush_provider_common::{
     CatalogError, Provider, ProviderRuntime, RuntimeEnv, RuntimeError,
 };
-use jush_provider_subscription_cli::{AccountMachine, Cli, CliKit, Placement};
+use jush_provider_subscription_cli::{AccountDevices, Cli, CliKit, Placement};
 use jush_shared_types::{
     AuthState, Clock, ProviderErrorDiagnostics, ProviderFailureFacts, ProviderModelList,
     RuntimeState, Timestamp,
@@ -73,7 +73,7 @@ use crate::probe::Prober;
 use crate::quota::AgyQuota;
 use crate::run::AgyRuntime;
 
-/// `agy` as the Subscriptions machine runs it: each process's own directory
+/// `agy` as a device runs it: each process's own directory
 /// is under the account's `processes`.
 pub static CLI: Cli = Cli {
     name: "Antigravity",
@@ -94,9 +94,9 @@ pub struct AntigravityConfig {
     /// The account the provider stands for; `None` only for a provider built
     /// to add the entry's first account.
     pub account: Option<String>,
-    /// The Subscriptions machine, which the account's probes run on; none
-    /// for a provider that cannot reach it, which cannot probe.
-    pub machine: Option<Arc<dyn AccountMachine>>,
+    /// The devices the account's probes run on; none for a provider that
+    /// cannot reach them, which cannot probe.
+    pub devices: Option<Arc<dyn AccountDevices>>,
 }
 
 /// An `antigravity` entry's provider for one account, shared by every user
@@ -104,8 +104,8 @@ pub struct AntigravityConfig {
 ///
 /// Its runtimes start their processes through a placement
 /// ([`AntigravityProvider::process_runtime`]). The generic
-/// [`Provider::runtime`] refuses, since only the backend can choose the
-/// machine (`crates/provider-subscription-cli/src/placement.rs`).
+/// [`Provider::runtime`] refuses, since only the core can choose the
+/// device (`crates/provider-subscription-cli/src/placement.rs`).
 pub struct AntigravityProvider {
     shared: Arc<Shared>,
 }
@@ -117,7 +117,7 @@ struct Shared {
     entry: String,
     auth: Arc<AgyAuth>,
     quota: ProviderQuota,
-    /// The accounts as settings see them; signing in needs a machine
+    /// The accounts as settings see them; signing in needs the devices
     /// ([`AntigravityProvider::login_accounts`]).
     accounts: Accounts<CliKit>,
     models_dev: ModelsDevClient,
@@ -137,13 +137,13 @@ impl AntigravityProvider {
         let auth = Arc::new(AgyAuth::new(pool.clone(), config.account));
         let prober = || Prober {
             auth: auth.clone(),
-            machine: config.machine.clone(),
+            devices: config.devices.clone(),
             entry: config.id.clone(),
         };
         let source = AgyQuota(prober());
         let kit = CliKit {
             login: Arc::new(AgyLogin),
-            machine: None,
+            devices: None,
             entry: config.id.clone(),
             pool: pool.clone(),
         };
@@ -170,10 +170,10 @@ impl AntigravityProvider {
 
     /// The entry's account operations with a sign-in that runs `agy`'s own
     /// login on `machine`.
-    pub fn login_accounts(&self, machine: Arc<dyn AccountMachine>) -> Box<dyn SubscriptionAccounts> {
+    pub fn login_accounts(&self, devices: Arc<dyn AccountDevices>) -> Box<dyn SubscriptionAccounts> {
         let kit = CliKit {
             login: Arc::new(AgyLogin),
-            machine: Some(machine),
+            devices: Some(devices),
             entry: self.shared.entry.clone(),
             pool: self.shared.pool.clone(),
         };
@@ -200,10 +200,10 @@ impl Provider for AntigravityProvider {
     }
 
     /// Whether `agy` runs is known only when a request starts it on the
-    /// Subscriptions machine.
+    /// account's device.
     fn runtime_state(&self) -> RuntimeState {
         RuntimeState::Unknown {
-            message: Some("Antigravity runs on its machine when a request needs it".into()),
+            message: Some("Antigravity runs on its device when a request needs it".into()),
         }
     }
 

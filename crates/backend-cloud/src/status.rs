@@ -13,6 +13,7 @@ use jush_web_api_protocol::cloud::{
 use jush_web_api_protocol::settings::Isolation;
 
 use crate::CloudCore;
+use crate::machine::{MachineKind, ManagedMachine};
 
 impl dyn CloudCore {
     pub async fn cloud_status(&self) -> Result<CloudStatus, StorageError> {
@@ -31,7 +32,11 @@ impl dyn CloudCore {
                 move_status: None,
             });
         };
-        let machine = self.cloud_machine(&device).await?;
+        let managed = ManagedMachine {
+            id: device.id.clone(),
+            kind: MachineKind::Cloud,
+        };
+        let machine = self.cloud_machine(&managed).await?;
         // What the manager last said, which it pushes: reading it calls no
         // one, so an unreachable manager shows the last known sizes.
         let image = DeviceId::parse(device.id.as_str())

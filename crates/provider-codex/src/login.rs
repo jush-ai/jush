@@ -87,7 +87,7 @@ impl CodexKit {
         Ok(NewAccount {
             label: secret.label(),
             secret: Some(secret.encode()),
-            machine: None,
+            device: None,
         })
     }
 

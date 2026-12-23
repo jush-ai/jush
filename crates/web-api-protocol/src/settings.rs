@@ -385,16 +385,6 @@ pub struct Preferences {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub small_model_same_provider: Option<bool>,
-    /// The rules for what Jush keeps on the user's devices, which `PUT
-    /// /storage/rules` sets. Absent means the defaults.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "crate::storage::StorageRules")]
-    #[garde(dive)]
-    pub storage: Option<crate::storage::StorageRules>,
 }
 
 /// The small model the user chose: model settings without a service tier,

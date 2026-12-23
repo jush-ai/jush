@@ -107,7 +107,8 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
                ('kim', 'kim@example.com', 'Kim', 'x', 'user', 1);
              INSERT INTO user_preferences (user_id, preferences) VALUES
                ('alex', '{\"appearance\":{\"theme\":\"dark\"},\"shortcuts\":{\"mac\":{},\"pc\":{}},
-                 \"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"},\"resumeAtRetry\":true}');
+                 \"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"},\"resumeAtRetry\":true,
+                 \"storage\":{\"temporary\":{\"unusedDays\":7,\"maxBytes\":null},\"cache\":{\"unusedDays\":30,\"maxBytes\":null}}}');
              INSERT INTO workspaces (id, user_id, name, icon, color, sort_order, created_at) VALUES
                ('home-a', 'alex', NULL, 'house', 'blue', 0, 1),
                ('home-s', 'sam', NULL, 'house', 'blue', 0, 1);
@@ -118,7 +119,13 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
                os, runner_version, runner_instance) VALUES
                ('cloud', 'alex', 'managed', 'cloud', 'Cloud', 'linux', 'hash-c', 1, 5,
                 '{\"name\":\"Debian 13\",\"arch\":\"x86_64\"}', '0.1.65', -1);
-             UPDATE devices SET mark_number = 2, os = '{\"name\":\"macOS 27\",\"arch\":\"aarch64\"}', platform = 'darwin'
+             INSERT INTO proxies (id, name, config, created_at, updated_at) VALUES ('tokyo', 'Tokyo', x'00', 1, 1);
+             INSERT INTO devices (id, user_id, kind, machine, name, platform, token_hash, claimed_at, cloud_started_at,
+               proxy_id, storage) VALUES
+               ('shared', 'alex', 'managed', 'subscriptions', 'Subscriptions', 'linux', 'hash-m', 1, 6, NULL, '{}'),
+               ('own', 'sam', 'managed', 'account', 'Account', 'linux', NULL, 1, NULL, 'tokyo', NULL);
+             UPDATE devices SET mark_number = 2, os = '{\"name\":\"macOS 27\",\"arch\":\"aarch64\"}', platform = 'darwin',
+               storage = '{\"conversations\":[]}'
               WHERE id = 'laptop';
              INSERT INTO projects (id, user_id, device_id, path, sort_order, created_at, workspace_id) VALUES
                ('site', 'alex', 'laptop', '/Users/alex/site', 0, 1, 'home-a');
@@ -144,7 +151,12 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
              INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES ('gone', 'alex', 2);
              INSERT INTO providers (id, owner_user_id, provider_type, credential_kind, label, config, created_at) VALUES
                ('codex', 'alex', 'codex', 'subscription', 'Codex', NULL, 1),
-               ('claude', 'sam', 'claude', 'subscription', 'Claude', NULL, 1);
+               ('claude', 'sam', 'claude-code', 'subscription', 'Claude', NULL, 1);
+             INSERT INTO provider_credentials (provider_id, id, label, source, secret, version, updated_at, machine_id) VALUES
+               ('codex', 'work', 'alex@example.com', 'login', x'00', 1, 1, NULL),
+               ('claude', 'unused', 'kim@example.com', 'login', x'00', 1, 1, NULL),
+               ('claude', 'home', 'sam@example.com', 'login', NULL, 1, 1, NULL),
+               ('claude', 'team', 'team@example.com', 'login', NULL, 1, 1, 'own');
              INSERT INTO provider_share_keys (token_hash, id, provider_id, created_by, created_at, used_by, used_at) VALUES
                ('key-hash', 'key', 'codex', 'alex', 1, 'sam', 2);
              INSERT INTO schedules (id, conversation_id, name, trigger, time_zone, if_busy, prompt, paused, since,
@@ -182,11 +194,15 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         std::fs::write(path, file).unwrap();
     }
     let wanted: Vec<String> = [
+        "control account_machines own account tokyo none",
+        "control account_machines shared subscriptions none 6",
         "control device_owners cloud alex hash-c",
         "control device_owners desktop sam hash-s",
         "control device_owners drawn kim none",
         "control device_owners drawn sam none",
         "control device_owners laptop alex hash-a",
+        "control device_owners own sam none",
+        "control device_owners shared alex hash-m",
         "control provider_share_keys key alex codex",
         "control schedule_owners daily alex",
         "control schedule_owners weekly sam",
@@ -214,9 +230,11 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "users/alex/core device_notices draft cloud reset-1 4",
         "users/alex/core devices cloud Cloud linux server /home/jush 18446744073709551615",
         "users/alex/core devices laptop Alex's MacBook darwin automatic",
+        "users/alex/core devices shared Subscriptions linux automatic accounts only",
         "users/alex/core plugin_values devices.draft {\"devices\":[{\"device\":\"laptop\",\"directory\":\"/Users/alex\"}]}",
         "users/alex/core plugin_values devices.menu {\"devices\":[{\"device\":\"cloud\"}]}",
         "users/alex/core plugin_values schedule.daily",
+        "users/alex/core provider_credentials work",
         "users/alex/core providers codex",
         "users/alex/core usage_costs gone",
         "users/alex/core usage_ledger call-a",
@@ -226,13 +244,13 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "users/alex/product conversations menu Fix the menu archived",
         "users/alex/product conversations menu-fork Fix the menu (Fork)",
         "users/alex/product devices cloud cloud 1 0 5",
-        "users/alex/product devices laptop paired 1 apple 2 0",
+        "users/alex/product devices laptop paired 1 apple 2 0 {\"conversations\":[]}",
         "users/alex/product directory_worktrees /Users/alex/site site-2",
         "users/alex/product port_forwards models laptop 8080 cloud localhost:11434 1",
         "users/alex/product projects site",
         "users/alex/product saved_messages note",
         "users/alex/product saved_messages pinned",
-        "users/alex/product web_preferences {\"appearance\":{\"theme\":\"dark\"},\"shortcuts\":{\"mac\":{},\"pc\":{}},\"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"}}",
+        "users/alex/product web_preferences {\"appearance\":{\"theme\":\"dark\"},\"shortcuts\":{\"mac\":{},\"pc\":{}},\"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"},\"storage\":{\"temporary\":{\"unusedDays\":7,\"maxBytes\":null},\"cache\":{\"unusedDays\":30,\"maxBytes\":null}}}",
         "users/alex/product workspaces home-a",
         "users/kim/core conversation_fork_operations lost-fork {\"target\":{\"device\":\"drawn\",\"path\":\"/home/jush/sessions/lost-fork\"}}",
         "users/kim/core devices drawn Cloud linux server /home/jush",
@@ -240,7 +258,11 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "users/sam/core conversations budget drawn /home/jush/sessions/budget",
         "users/sam/core devices desktop Sam's PC windows automatic",
         "users/sam/core devices drawn Cloud linux server /home/jush",
+        "users/sam/core devices own Account linux automatic accounts only",
         "users/sam/core plugin_values schedule.weekly",
+        "users/sam/core provider_credentials home shared",
+        "users/sam/core provider_credentials team own",
+        "users/sam/core provider_credentials unused shared",
         "users/sam/core providers claude",
         "users/sam/core usage_costs budget",
         "users/sam/core usage_ledger call-s",
@@ -516,13 +538,20 @@ fn each_configuration_of_format_2_is_sealed_again_in_format_3() {
 fn split(control: &Connection, data: &Path) -> Vec<String> {
     let mut facts = Vec::new();
     for (table, columns) in [
+        ("account_machines", "device_id, kind, proxy_id, booted_at"),
         ("device_owners", "device_id, user_id, token_hash"),
         ("schedule_owners", "schedule_id, user_id"),
         ("provider_share_keys", "id, owner_id, provider_id"),
     ] {
         let rows = query(control, &format!("SELECT {columns} FROM {table}"), |row| {
             (0..columns.split(", ").count())
-                .map(|index| Ok(row.get::<_, Option<String>>(index)?.unwrap_or_else(|| "none".to_owned())))
+                .map(|index| {
+                    Ok(match row.get::<_, rusqlite::types::Value>(index)? {
+                        rusqlite::types::Value::Text(text) => text,
+                        rusqlite::types::Value::Integer(number) => number.to_string(),
+                        _ => "none".to_owned(),
+                    })
+                })
                 .collect::<rusqlite::Result<Vec<_>>>()
         });
         facts.extend(rows.into_iter().map(|row| format!("control {table} {}", row.join(" "))));
@@ -541,7 +570,10 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
         let name = file.strip_prefix(data).unwrap().display().to_string();
         let tables: &[(&str, &str)] = if name.ends_with("core.sqlite") {
             &[
-                ("devices", "concat_ws(' ', id, name, platform, route, home, report -> '$.instance')"),
+                (
+                    "devices",
+                    "concat_ws(' ', id, name, platform, route, home, report -> '$.instance', CASE accounts_only WHEN 1 THEN 'accounts only' END)",
+                ),
                 (
                     "conversations",
                     "concat_ws(' ', id, target_device_id, target_path, last_switch, CASE released WHEN 1 THEN 'released' END)",
@@ -551,6 +583,7 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
                 ("conversation_deletions", "id"),
                 ("conversation_fork_operations", "id || ' ' || metadata"),
                 ("providers", "id"),
+                ("provider_credentials", "concat_ws(' ', id, device_id)"),
                 ("plugin_values", "concat_ws(' ', key, CASE plugin WHEN 'devices' THEN document END)"),
                 ("usage_ledger", "id"),
                 ("usage_costs", "conversation_id"),
@@ -558,7 +591,7 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
             ]
         } else if name.ends_with("product.sqlite") {
             &[
-                ("devices", "concat_ws(' ', id, origin, added_at, logo, mark_number, ephemeral, booted_at)"),
+                ("devices", "concat_ws(' ', id, origin, added_at, logo, mark_number, ephemeral, booted_at, storage)"),
                 ("workspaces", "id"),
                 (
                     "port_forwards",

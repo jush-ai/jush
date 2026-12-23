@@ -78,10 +78,10 @@
 //! - Nobody pairs it, opens a shell in it or resets it.
 //! - Only the backend's machine access reaches it.
 //!
-//! Its record belongs to the instance's master, as a managed machine of a
-//! second kind beside the master's Cloud (one of each per user at most, the
-//! second for the master only). So the master's core holds it: its runner is
-//! adopted there, and its phase, admission and idle watch run there.
+//! It is a device of the master's core, which knows only that it runs accounts
+//! alone. So its runner is adopted there, and its phase, admission and idle
+//! watch run there; another user's core that needs it asks whose core holds
+//! the device (`jush_core::pool::Opener::device_holder`).
 //!
 //! Its activity is the work in flight on it, not any conversation of the
 //! master's:
@@ -93,19 +93,15 @@
 //! - With no lease and no operation for an idle window, the machine stops. Its
 //!   retained processes are not activity.
 //!
-//! Another user's work crosses to the master's core once per process start,
-//! never per line. The placement asks the master's core to start the process
-//! and gets back its standard streams as `Send` pipe ends and its end as a
-//! `Send` future, which a task on the master's core relays. Dropping them
-//! closes the process there, SIGTERM first.
-//!
 //! Its memory limit is its own setting, since every user's processes share it.
 //!
 //! # Accounts' own machines
 //!
 //! An account may instead run on a machine of its own, a third kind of
-//! managed machine, whose record is the entry owner's and whose shard holds
-//! it. It differs from the Subscriptions machine in three ways:
+//! managed machine, which is a device of the entry owner's core. A sign-in is
+//! given its device before it starts, and the machine goes once no account is
+//! on it and no sign-in holds it (`accounts.rs`). It differs from the
+//! Subscriptions machine in three ways:
 //!
 //! - It may reach the network only through a proxy, which its wake names.
 //! - Its capacity is its own, so accounts never keep a Cloud from starting,
@@ -114,34 +110,37 @@
 //!   no work and stops before its next boot (`machine.rs`, `stop_first`).
 
 pub mod access;
+pub mod accounts;
 pub mod capacity;
 pub mod client;
 pub mod isolation;
 pub mod machine;
 mod maintenance;
 pub mod network;
+pub mod proxies;
 pub mod reset;
 pub mod status;
 pub mod tuning;
 pub mod user_core;
 mod uses;
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use jush_backend_database::account_machines::AccountMachine;
 use jush_backend_database::control::ControlService;
+use jush_backend_database::core_stores::CoreStores;
 use jush_backend_product_store::ProductStore;
 use jush_core_store::StorageError;
 use jush_core_store::devices::{DeviceChange, DeviceRecord, NewDevice};
 use jush_core_store::store::CoreStore;
 use jush_core_idle_watch::Activity;
 use jush_core_sync::UserMarks;
-use jush_provider_registry::registry::ProviderRegistry;
-use jush_core_providers::vault::entries::Vault;
 use jush_core_devices::devices::Devices;
 use jush_core_devices::public_url::PublicUrl;
-use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::WaitForCancellationFuture;
 use tokio_util::task::TaskTracker;
@@ -152,7 +151,8 @@ use self::machine::Cloud;
 use self::tuning::CloudTuning;
 
 /// What every core's Cloud shares: the machine manager's client, the
-/// capacity across users, and the Cloud's settings.
+/// capacity across users, the Cloud's settings, and the machines of accounts
+/// with the proxies they connect through.
 pub struct CloudServices {
     pub machines: MachinesClient,
     pub capacity: CloudCapacity,
@@ -160,16 +160,35 @@ pub struct CloudServices {
     /// the Clouds'.
     pub account_capacity: CloudCapacity,
     pub tuning: CloudTuning,
+    control: ControlService,
+    stores: CoreStores,
+    /// Every machine of accounts, as the control database has them, so that a
+    /// core knows without a read which devices it starts and stops.
+    account_machines: RwLock<HashMap<DeviceId, AccountMachine>>,
+    /// The machines sign-ins made, each held until its sign-in ended.
+    signing_in: Mutex<HashSet<DeviceId>>,
 }
 
 impl CloudServices {
-    pub fn new(machines: MachinesClient, tuning: CloudTuning) -> Self {
-        Self {
+    pub async fn start(
+        machines: MachinesClient,
+        tuning: CloudTuning,
+        control: ControlService,
+        stores: CoreStores,
+    ) -> Result<Self, StorageError> {
+        let account_machines = control.account_machines().await?;
+        Ok(Self {
             capacity: CloudCapacity::new(tuning.capacity),
             account_capacity: CloudCapacity::new(tuning.account_capacity),
             machines,
             tuning,
-        }
+            control,
+            stores,
+            account_machines: RwLock::new(
+                account_machines.into_iter().map(|machine| (machine.device.clone(), machine)).collect(),
+            ),
+            signing_in: Mutex::default(),
+        })
     }
 
     /// The target the Cloud's executables are built for: the machine
@@ -215,7 +234,7 @@ pub trait CloudCore {
     fn store(&self) -> &CoreStore;
     /// What the server keeps of the user's devices beside those records.
     fn product(&self) -> &ProductStore;
-    fn cloud_services(&self) -> &CloudServices;
+    fn cloud_services(&self) -> &Arc<CloudServices>;
     /// Where a booting Cloud's runner reaches this backend.
     fn public_url(&self) -> &PublicUrl;
     /// How long a Cloud no conversation uses stays awake
@@ -223,10 +242,6 @@ pub trait CloudCore {
     fn idle_window(&self) -> Duration;
     /// The user's pages, which show the Cloud and the devices.
     fn marks(&self) -> UserMarks;
-    /// The credential vault, whose entries say which providers run a
-    /// process on the Cloud.
-    fn vault(&self) -> &Vault;
-    fn provider_registry(&self) -> &ProviderRegistry;
     /// Every task the core spawns, which its close waits for.
     fn tasks(&self) -> &TaskTracker;
     /// Resolves once the core starts closing.
@@ -245,9 +260,6 @@ pub trait CloudCore {
     /// What the conversation is doing: a turn of its tree, an operation
     /// holding its file gate, or a user stream someone has open.
     fn activity(&self, conversation: &ConversationId) -> Activity;
-    /// The provider entries the live nodes of the conversation's tree infer
-    /// with, a subagent's among them; none while its tree is not open.
-    fn tree_providers(&self, conversation: &ConversationId) -> Vec<ProviderId>;
     /// Whether someone attends the conversation: a turn of it is in
     /// flight, or a file transfer or user stream of it is open.
     fn attended(&self, conversation: &ConversationId) -> bool;

@@ -69,7 +69,7 @@ impl Core {
 
     /// Tests `provider`, the entry's provider for `account` or for its
     /// active account without one, with the entry's model `model_id`. A
-    /// provider that runs a process runs it on the Subscriptions machine. `cancel`
+    /// provider that runs a process runs it on the account's device. `cancel`
     /// ends the test when the requester leaves.
     pub async fn test_provider(
         &self,

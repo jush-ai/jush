@@ -1,7 +1,7 @@
 //! A subscription's sign-in through its CLI's own login, the same for every
 //! CLI but in what [`CliLogin`] says.
 //!
-//! Jush runs the CLI's login on the Subscriptions machine, in a new
+//! Jush runs the CLI's login on the device the sign-in names, in a new
 //! configuration directory, shows the user the link the CLI prints, and writes
 //! the code the user pastes to the CLI's input.
 //!
@@ -30,7 +30,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use jush_device_interface::{Process, ProcessControl, ProcessEnd, ProcessOutput};
 use jush_provider_common::Secret;
 use jush_provider_common::credentials::{
-    AccountKit, AccountLabel, AccountMachineRef, AccountsCapability, AccountsError, CredentialPool, LoginError,
+    AccountDevice, AccountKit, AccountLabel, AccountsCapability, AccountsError, CredentialPool, LoginError,
     LoginIo, LoginKind, NewAccount, credential_id_for, find_by_identity,
 };
 use jush_shared_types::{DownloadProgress, LoginPending, LoginStage, RefusedCode, StreamKind};
@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::process::{HeldProcess, Tail, exit_message};
 use crate::{
-    AccountMachine, AccountWork, Cli, CliSite, CliStart, CliStarter, CliWork, ConfigDir, MachineTarget,
+    AccountDevices, AccountWork, Cli, CliSite, CliStart, CliStarter, CliWork, ConfigDir, DeviceTarget,
     Placed, Placement, StartStage,
 };
 
@@ -90,12 +90,12 @@ pub trait CliLogin: Send + Sync + 'static {
 }
 
 /// What a CLI's family adds to the account operations: the CLI's own
-/// sign-in, on the machine account work runs on. A kit without a machine, as
-/// of a provider built for inference, cannot sign in.
+/// sign-in, on the device the sign-in names. A kit without the devices, as of
+/// a provider built for inference, cannot sign in.
 pub struct CliKit {
     /// What the CLI's login differs in.
     pub login: Arc<dyn CliLogin>,
-    pub machine: Option<Arc<dyn AccountMachine>>,
+    pub devices: Option<Arc<dyn AccountDevices>>,
     /// The entry the sign-in is for, or the login that is to make it.
     pub entry: String,
     /// The entry's accounts, which name the directory a sign-in's account
@@ -106,7 +106,7 @@ pub struct CliKit {
 impl AccountKit for CliKit {
     fn capability(&self) -> AccountsCapability {
         AccountsCapability {
-            login: self.machine.is_some().then_some(LoginKind::PastedCode),
+            login: self.devices.is_some().then_some(LoginKind::PastedCode),
         }
     }
 
@@ -114,7 +114,7 @@ impl AccountKit for CliKit {
         &'a self,
         io: LoginIo<'a>,
     ) -> Option<BoxFuture<'a, Result<NewAccount, LoginError>>> {
-        let machine = self.machine.clone()?;
+        let devices = self.devices.clone()?;
         let request: CliStarter = match io.kind {
             LoginKind::RefreshToken => {
                 let Some(request) = self.login.refresh_token_request() else {
@@ -128,7 +128,7 @@ impl AccountKit for CliKit {
             }
         };
         Some(Box::pin(sign_in(
-            machine,
+            devices,
             self.login.clone(),
             request,
             self.entry.clone(),
@@ -137,15 +137,15 @@ impl AccountKit for CliKit {
         )))
     }
 
-    /// The account's directory on the machine goes before its record, so
+    /// The account's directory on its device goes before its record, so
     /// no sign-in outlives the account in Jush.
-    fn forget<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), AccountsError>> {
+    fn forget<'a>(&'a self, id: &'a str, device: Option<AccountDevice>) -> BoxFuture<'a, Result<(), AccountsError>> {
         Box::pin(async move {
-            let machine = self.machine.clone().ok_or_else(|| {
-                AccountsError::Unavailable("The Subscriptions machine is not available".into())
+            let devices = self.devices.clone().ok_or_else(|| {
+                AccountsError::Unavailable("The account's device can't be reached here".into())
             })?;
-            machine
-                .remove_account(self.entry.clone(), id.to_owned())
+            devices
+                .remove_account(self.entry.clone(), id.to_owned(), device)
                 .await
                 .map_err(|error| AccountsError::Unavailable(error.0))
         })
@@ -166,15 +166,15 @@ enum Shown {
     CodeRefused(RefusedCode),
 }
 
-/// Runs the CLI's sign-in on `machine`, which `request` starts, and relays
-/// it.
+/// Runs the CLI's sign-in on the device `io` names, among `devices`, which
+/// `request` starts, and relays it.
 ///
 /// What the start waits for goes to `io.stage`, the link the CLI prints to
 /// `io.pending`, and the codes the user pastes go to the CLI. It ends with the
 /// account the CLI signed in, or once the sign-in failed or was stopped, after
 /// the sign-in's directory went.
 async fn sign_in(
-    machine: Arc<dyn AccountMachine>,
+    devices: Arc<dyn AccountDevices>,
     login: Arc<dyn CliLogin>,
     request: CliStarter,
     entry: String,
@@ -188,13 +188,17 @@ async fn sign_in(
         download,
         codes,
         stop,
-        place,
+        device,
     } = io;
     let cli = login.cli();
+    let device = device.ok_or_else(|| {
+        LoginError::Failed(format!("A {} sign-in names the device it runs on", cli.name))
+    })?;
     let (shown_to, mut link) = mpsc::unbounded_channel();
     let (answer, answered) = oneshot::channel();
     let work: AccountWork = {
         let login = login.clone();
+        let device = device.id.clone();
         Box::new(move |placement, abandoned| {
             Box::pin(async move {
                 let adopted = sign_in_at(
@@ -203,6 +207,7 @@ async fn sign_in(
                     request,
                     kind == LoginKind::RefreshToken,
                     &*pool,
+                    device,
                     shown_to,
                     codes,
                     stop,
@@ -214,7 +219,7 @@ async fn sign_in(
             })
         })
     };
-    let ran = machine.run(cli, entry, MachineTarget::SignIn(place), work);
+    let ran = devices.run(cli, entry, DeviceTarget::SignIn(device), work);
     tokio::pin!(ran);
     let mut link_url = None;
     let mut show = |next: Shown| match next {
@@ -271,9 +276,10 @@ async fn sign_in(
     Ok(account)
 }
 
-/// The sign-in on the machine `placement` stands for, which `request` starts,
-/// whose account takes its id among `pool`'s. `with_token` is whether the
-/// process takes a refresh token rather than printing a link for a code.
+/// The sign-in on the device `device`, which `placement` stands for and
+/// `request` starts, whose account takes its id among `pool`'s. `with_token`
+/// is whether the process takes a refresh token rather than printing a link
+/// for a code.
 ///
 /// It ends early when `stop` fires or nobody waits for it any more
 /// (`abandoned`), and removes its directory however it ends but with success,
@@ -284,6 +290,7 @@ async fn sign_in_at(
     request: CliStarter,
     with_token: bool,
     pool: &dyn CredentialPool,
+    device: String,
     shown: mpsc::UnboundedSender<Shown>,
     codes: mpsc::UnboundedReceiver<Secret>,
     stop: CancellationToken,
@@ -302,7 +309,7 @@ async fn sign_in_at(
         let shown = shown.clone();
         move |reached: StartStage| {
             let _ = shown.send(match reached {
-                StartStage::Machine => Shown::Stage(LoginStage::WaitingForMachine),
+                StartStage::Device => Shown::Stage(LoginStage::WaitingForMachine),
                 StartStage::Install => Shown::Stage(LoginStage::Installing),
                 StartStage::Download(progress) => Shown::Download(progress),
                 StartStage::Process => Shown::Stage(LoginStage::Starting),
@@ -340,7 +347,7 @@ async fn sign_in_at(
             () = held.ended() => match exit.clone().await {
                 ProcessEnd::Exited(0) => Ok(()),
                 // A CLI that exits says why; one that was ended, or whose
-                // machine went away, did not get to.
+                // device went away, did not get to.
                 ProcessEnd::Exited(_) if !said.is_empty() => Err(LoginError::Failed(said)),
                 end => Err(LoginError::Failed(exit_message(login.cli(), &end))),
             },
@@ -356,7 +363,7 @@ async fn sign_in_at(
     // The adoption waits for the account's processes, and stops with the
     // login all the same; one given up removes the sign-in's directory.
     tokio::select! {
-        adopted = adopt(config, &*login, pool, placement.sign_in_machine()) => adopted,
+        adopted = adopt(config, &*login, pool, device) => adopted,
         () = stopped() => Err(LoginError::Stopped),
     }
 }
@@ -491,8 +498,8 @@ fn link(line: &str) -> Option<String> {
     (url.scheme() == "https").then(|| url.to_string())
 }
 
-/// The account the CLI's sign-in wrote into its directory `config`, which
-/// becomes the account's directory, with its id.
+/// The account the CLI's sign-in wrote into its directory `config` on the
+/// device `device`, which becomes the account's directory, with its id.
 ///
 /// The account's id is the one it has among `pool`'s accounts, or the one a
 /// new account gets.
@@ -500,7 +507,7 @@ async fn adopt(
     config: Box<dyn ConfigDir>,
     login: &dyn CliLogin,
     pool: &dyn CredentialPool,
-    machine: Option<AccountMachineRef>,
+    device: String,
 ) -> Result<(String, NewAccount), LoginError> {
     let label = match login.account(&*config).await {
         Ok(label) => label,
@@ -532,7 +539,7 @@ async fn adopt(
         NewAccount {
             label,
             secret: None,
-            machine,
+            device: Some(device),
         },
     ))
 }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use jush_provider_registry::entry::ProviderEntry;
 use jush_provider_registry::families::family_name;
 use jush_core_providers::vault::accounts;
 use jush_web_api_protocol::error::ErrorCode;
@@ -28,8 +29,6 @@ use crate::error::ApiError;
 use crate::caller::Principal;
 use crate::request_id;
 use crate::providers::{managed, reserve, scoped};
-use jush_core_device_access::account_machines::machines_of;
-use jush_web_api_protocol::proxies::Through;
 use jush_core_providers::vault::entries::Vault;
 use jush_core::services::CoreServices;
 
@@ -86,41 +85,17 @@ pub(crate) async fn remove(
     // processes close still removes its record.
     let removing = tokio::spawn(async move {
         let _held = held;
-        let active = accounts::remove(&services.vault, &services.provider_registry, &entry, account).await?;
-        // The account's machine of its own goes once no account names it.
-        if let Some(machines) = services.subscriptions_machine.get() {
-            machines.sweep(entry.owner.clone());
+        let removed = accounts::remove(&services.vault, &services.provider_registry, &entry, account).await?;
+        if let (Some(devices), Some(device)) = (services.cli_devices.get(), removed.device) {
+            devices.left(entry.owner.clone(), device);
         }
-        Ok(Json(RemovedAccount { active }))
+        Ok(Json(RemovedAccount { active: removed.active }))
     });
     removing.await.map_err(|error| ApiError::internal(&error))?
 }
 
-/// Refuses a sign-in through a proxy where no machine runs behind one: a
-/// program's core runs no machines, and a server's machine manager may
-/// not support proxies.
-async fn proxies_available(state: &Api, user: &UserId) -> Result<(), ApiError> {
-    let unavailable = state
-        .shards
-        .of(user)
-        .call(|core, _| async move {
-            match machines_of(&*core) {
-                Ok(machines) => machines.proxies_unavailable(),
-                Err(_) => Some("it runs no machines".to_owned()),
-            }
-        })
-        .await?;
-    match unavailable {
-        Some(reason) => Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::ProxiesUnavailable,
-            format!("This server can't connect through proxies: {reason}"),
-        )),
-        None => Ok(()),
-    }
-}
-
-fn started(id: LoginId) -> (StatusCode, Json<LoginStarted>) {
+/// The answer of a start: 202 with the login `id`, which runs on.
+pub fn started(id: LoginId) -> (StatusCode, Json<LoginStarted>) {
     let login = StartedLogin {
         id,
         status: PendingStatus::Pending,
@@ -128,8 +103,8 @@ fn started(id: LoginId) -> (StatusCode, Json<LoginStarted>) {
     (StatusCode::ACCEPTED, Json(LoginStarted { login }))
 }
 
-/// Starts a login into a new entry of the family the body names; a
-/// sign-in that runs a process runs it on the Subscriptions machine.
+/// Starts a login into a new entry of the family the body names; a family
+/// whose CLI signs in runs it on the device the body names.
 pub(crate) async fn start_login(
     State(state): State<Api>,
     Principal(user): Principal,
@@ -140,16 +115,27 @@ pub(crate) async fn start_login(
         Some(label) => label.into_string(),
         None => family_name(&family).to_owned(),
     };
-    if matches!(login.through, Some(Through::Proxy { .. })) {
-        proxies_available(&state, &user).await?;
-    }
     let request = request_id::current_or_new();
     let id = state
         .services
         .logins
-        .start(user, family, label, None, login.method, login.through, request)
+        .start(user, family, label, None, login.method, login.device, request)
         .await?;
     Ok(started(id))
+}
+
+/// The entry `id` that `user` manages, for a login into it: one that uses
+/// subscription accounts.
+pub async fn subscription(services: &CoreServices, user: &UserId, id: &str) -> Result<ProviderEntry, ApiError> {
+    let entry = managed(services, user, id).await?;
+    if entry.kind() != CredentialKind::Subscription {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::AccountsUnsupported,
+            "This provider does not use subscription accounts",
+        ));
+    }
+    Ok(entry)
 }
 
 /// Starts a login of another account into the entry, which the login holds
@@ -160,26 +146,14 @@ pub(crate) async fn login_into(
     Path(id): Path<String>,
     OptionalJsonBody(login): OptionalJsonBody<AccountLogin>,
 ) -> Result<(StatusCode, Json<LoginStarted>), ApiError> {
-    let method = login.method;
-    let through = login.through;
-    let entry = managed(&state.services, &user, &id).await?;
-    if entry.kind() != CredentialKind::Subscription {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::AccountsUnsupported,
-            "This provider does not use subscription accounts",
-        ));
-    }
-    if matches!(through, Some(Through::Proxy { .. })) {
-        proxies_available(&state, &user).await?;
-    }
+    let entry = subscription(&state.services, &user, &id).await?;
     let family = entry.family.clone();
     let label = entry.label.clone();
     let request = request_id::current_or_new();
     let id = state
         .services
         .logins
-        .start(user, family, label, Some(entry), method, through, request)
+        .start(user, family, label, Some(entry), login.method, login.device, request)
         .await?;
     Ok(started(id))
 }

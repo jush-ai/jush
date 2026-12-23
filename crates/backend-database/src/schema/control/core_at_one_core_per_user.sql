@@ -59,21 +59,10 @@ CREATE TABLE devices (
   -- does; none when a server's control database finds it, or a channel
   -- names it.
   token_hash   TEXT,
-  -- What Jush keeps on it, as its runner last measured, JSON, the web
-  -- contract's `DeviceStorageReport`; none before its runner first measured.
-  storage      TEXT,
-  -- Which machine that runs subscription accounts it is: the Subscriptions
-  -- machine, which only the instance's master holds, or the machine of one
-  -- account of the user's, which its account names; none for a device a
-  -- conversation may run on.
-  machine      TEXT CHECK (machine IN ('subscriptions', 'account')),
-  -- The proxy an account's machine reaches the network through alone, from
-  -- its next start, one of the server's (`crates/core-store/src/proxies.rs`);
-  -- none for one that connects from the server, and for every other machine.
-  proxy_id     TEXT CHECK (proxy_id IS NULL OR machine IS 'account')
+  -- Whether it runs the CLIs of subscription accounts alone, as whoever added
+  -- it said: no list, conversation or agent reaches it.
+  accounts_only INTEGER NOT NULL DEFAULT 0 CHECK (accounts_only IN (0, 1))
 ) STRICT;
-
-CREATE UNIQUE INDEX devices_one_machine ON devices (machine) WHERE machine = 'subscriptions';
 
 CREATE UNIQUE INDEX devices_token_hash ON devices (token_hash) WHERE token_hash IS NOT NULL;
 
@@ -348,19 +337,15 @@ CREATE TABLE provider_credentials (
   position     INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
   -- The vendor refused the account's sign-in; a login of it clears this.
   signed_out   INTEGER NOT NULL DEFAULT 0 CHECK (signed_out IN (0, 1)),
-  -- The machine of the account's own its sign-in is on, which a sign-in
-  -- sets as it stores the account; none for an account on the Subscriptions
-  -- machine, and for one whose secret the server keeps. A machine no
-  -- account names and no sign-in holds is removed.
-  machine_id   TEXT REFERENCES devices (id),
+  -- The device its sign-in is on, which its CLI runs on and a sign-in sets
+  -- as it stores the account; none for one whose secret the core keeps. The
+  -- device may be another core's, as one a server keeps for every user.
+  device_id    TEXT,
   PRIMARY KEY (provider_id, id)
 ) STRICT;
 
 CREATE UNIQUE INDEX provider_credentials_identity ON provider_credentials (provider_id, identity_key)
   WHERE identity_key IS NOT NULL;
-
-CREATE UNIQUE INDEX provider_credentials_machine ON provider_credentials (machine_id)
-  WHERE machine_id IS NOT NULL;
 
 CREATE TABLE model_catalogs (
   provider_id TEXT PRIMARY KEY REFERENCES providers (id) ON DELETE CASCADE,

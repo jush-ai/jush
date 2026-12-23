@@ -1,25 +1,22 @@
-//! Proxies (`crates/core-store/src/proxies.rs`): each one's configuration
-//! sealed as one document, which may lack a field until it is complete. A
-//! page never receives its password or outbound.
-//!
-//! The server keeps the proxies, and each user's core the account machines
-//! that connect through one, so what uses a proxy is read from every core.
+//! The server's proxies, the ways out to the internet that the machines of
+//! subscription accounts may reach the network through alone: each one's
+//! configuration sealed as one document, which may lack a field until it is
+//! complete. A page never receives its password or outbound.
 
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
-use std::collections::HashMap;
-
+use jush_backend_database::account_machines::AccountMachine;
+use jush_backend_database::proxies::{ProxyRefusal, ProxyRow};
 use jush_core_store::StorageError;
-use jush_core_store::proxies::{ProxyRefusal, ProxyRow, ProxyUse};
+use jush_core_store::seal::Row;
 use jush_machine_manager_protocol::{Hidden, ProxyConfig};
-use jush_web_api_protocol::ids::{DeviceId, ProxyId, UserId};
+use jush_web_api_protocol::ids::ProxyId;
 use jush_web_api_protocol::proxies::{ProxyChoice, ProxyDto, ProxyKind, ProxyPatch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::entries::Vault;
-use jush_core_store::seal::{Row, VaultKey};
+use crate::CloudServices;
 
 /// The format of the sealed document this release writes.
 const PROXY_FORMAT: u32 = 1;
@@ -78,9 +75,9 @@ pub enum ProxyEditRefusal {
 pub enum ProxyRemoval {
     Removed,
     Missing,
-    /// Machines still name it: `accounts` of them are accounts', and the
-    /// rest a sign-in's, or one whose removal is under way.
-    InUse { accounts: u32, machines: u32 },
+    /// Machines connect through it: those of `accounts` accounts, and else of
+    /// a sign-in, or ones whose removal is under way.
+    InUse { accounts: u32 },
 }
 
 /// A proxy's change, as it went: the proxy now, and whether what reaches it
@@ -90,49 +87,36 @@ pub struct ProxyEdited {
     pub reach_changed: bool,
 }
 
-impl Vault {
+impl CloudServices {
     /// Every proxy, as Settings › Proxies shows them.
     pub async fn proxies(&self) -> Result<Vec<ProxyDto>, StorageError> {
-        let rows = self.stores().proxies().await?;
-        let uses = self.proxy_uses().await?;
-        rows.into_iter()
-            .map(|row| {
-                let accounts = uses.get(&row.id).map_or(0, |used| used.accounts);
-                self.proxy_dto(row, accounts)
-            })
-            .collect()
+        let rows = self.control.proxies().await?;
+        let mut proxies = Vec::with_capacity(rows.len());
+        for row in rows {
+            let accounts = self.accounts_through(&row.id).await?;
+            proxies.push(self.proxy_dto(row, accounts)?);
+        }
+        Ok(proxies)
     }
 
-    /// How every user's machines use each proxy one of them names.
-    async fn proxy_uses(&self) -> Result<HashMap<ProxyId, ProxyUse>, StorageError> {
-        let stores = self.stores();
-        let mut uses: HashMap<ProxyId, ProxyUse> = HashMap::new();
-        for user in stores.users().await? {
-            for (proxy, used) in stores.store_of(&user).await?.proxy_uses().await? {
-                let total = uses.entry(proxy).or_default();
-                total.machines += used.machines;
-                total.accounts += used.accounts;
-            }
+    /// How many accounts connect through the proxy `id`.
+    async fn accounts_through(&self, id: &ProxyId) -> Result<u32, StorageError> {
+        let mut accounts = 0;
+        for machine in self.machines_through(id) {
+            let on = self.stores.of(&machine.owner).await?.account_ids_on(machine.device).await?;
+            accounts += u32::try_from(on.len()).unwrap_or(u32::MAX);
         }
-        Ok(uses)
+        Ok(accounts)
     }
 
-    /// The machines of every user that reach the network through the proxy,
-    /// with their owners.
-    pub async fn proxy_machines(&self, id: &ProxyId) -> Result<Vec<(DeviceId, UserId)>, StorageError> {
-        let stores = self.stores();
-        let mut machines = Vec::new();
-        for user in stores.users().await? {
-            for device in stores.store_of(&user).await?.proxy_machines(id.clone()).await? {
-                machines.push((device, user.clone()));
-            }
-        }
-        Ok(machines)
+    /// The machines that reach the network through the proxy.
+    pub fn machines_through(&self, id: &ProxyId) -> Vec<AccountMachine> {
+        self.own_machines(|machine| machine.proxy.as_ref() == Some(id))
     }
 
     /// The complete proxies, which an account may connect through.
     pub async fn proxy_choices(&self) -> Result<Vec<ProxyChoice>, StorageError> {
-        let rows = self.stores().proxies().await?;
+        let rows = self.control.proxies().await?;
         let mut choices = Vec::new();
         for row in rows {
             if self.open_proxy(&row.id, &row.config)?.config().is_some() {
@@ -150,31 +134,15 @@ impl Vault {
     /// The configuration the manager gets for the proxy `id`; none for one
     /// that is gone or not complete.
     pub async fn proxy_config(&self, id: &ProxyId) -> Result<Option<ProxyConfig>, StorageError> {
-        let Some(row) = self.stores().proxy(id.clone()).await? else {
+        let Some(row) = self.control.proxy(id.clone()).await? else {
             return Ok(None);
         };
         Ok(self.open_proxy(&row.id, &row.config)?.config())
     }
 
-    /// Runs `name`, which makes a machine connect through the proxy `id`,
-    /// unless the proxy is gone or isn't complete, when it answers none. A
-    /// removal of the proxy waits for it, and it for a removal, so that no
-    /// machine names a proxy that is gone.
-    pub async fn naming_proxy<T>(
-        &self,
-        id: &ProxyId,
-        name: impl Future<Output = Result<T, StorageError>>,
-    ) -> Result<Option<T>, StorageError> {
-        let _naming = self.proxy_names().read().await;
-        if self.proxy_config(id).await?.is_none() {
-            return Ok(None);
-        }
-        name.await.map(Some)
-    }
-
     /// The name of the proxy `id`; none for one that is gone.
     pub async fn proxy_name(&self, id: &ProxyId) -> Result<Option<String>, StorageError> {
-        Ok(self.stores().proxy(id.clone()).await?.map(|row| row.name))
+        Ok(self.control.proxy(id.clone()).await?.map(|row| row.name))
     }
 
     /// Adds a proxy with no settings yet, which isn't offered to accounts
@@ -186,8 +154,8 @@ impl Vault {
             ..ProxyDocument::default()
         };
         let row = self
-            .stores()
-            .insert_proxy(id.clone(), NEW_NAME.to_owned(), self.seal_proxy(&id, &document)?)
+            .control
+            .insert_proxy(id.clone(), NEW_NAME.to_owned(), self.seal_proxy(&id, &document))
             .await?;
         self.proxy_dto(row, 0)
     }
@@ -208,9 +176,9 @@ impl Vault {
         // Counted before the change is saved: a core that can't be read then
         // refuses the change, where after the save it would leave a change
         // whose machines weren't stopped, which a second try finds made.
-        let accounts = self.proxy_uses().await?.get(&id).map_or(0, |used| used.accounts);
+        let accounts = self.accounts_through(&id).await?;
         loop {
-            let row = self.stores().proxy(id.clone()).await?.ok_or(ProxyEditRefusal::Missing)?;
+            let row = self.control.proxy(id.clone()).await?.ok_or(ProxyEditRefusal::Missing)?;
             let before = self.open_proxy(&id, &row.config)?;
             let mut document = before.clone();
             if let Some(kind) = patch.kind {
@@ -232,8 +200,8 @@ impl Vault {
                 document.outbound = outbound.clone();
             }
             let reach_changed = before.config() != document.config();
-            let config = Some((row.config, self.seal_proxy(&id, &document)?));
-            let row = match self.stores().update_proxy(id.clone(), name.clone(), config).await? {
+            let config = Some((row.config, self.seal_proxy(&id, &document)));
+            let row = match self.control.update_proxy(id.clone(), name.clone(), config).await? {
                 Ok(row) => row,
                 Err(ProxyRefusal::Stale) => continue,
                 Err(ProxyRefusal::NameTaken(name)) => return Err(ProxyEditRefusal::NameTaken(name)),
@@ -246,33 +214,24 @@ impl Vault {
         }
     }
 
-    /// Removes the proxy unless a machine still names it.
-    ///
-    /// The machines are in their users' cores and the proxy in the server's
-    /// records, which no one transaction holds: the removal waits for each
-    /// machine that comes to name the proxy through
-    /// [`naming_proxy`](Self::naming_proxy), and they for it.
+    /// Removes the proxy unless a machine connects through it, which its
+    /// removal in the database finds even when the machine came just now.
     pub async fn delete_proxy(&self, id: ProxyId) -> Result<ProxyRemoval, StorageError> {
-        let _removing = self.proxy_names().write().await;
-        if self.stores().proxy(id.clone()).await?.is_none() {
+        if self.control.delete_proxy(id.clone()).await? {
+            return Ok(ProxyRemoval::Removed);
+        }
+        if self.control.proxy(id.clone()).await?.is_none() {
             return Ok(ProxyRemoval::Missing);
         }
-        if let Some(used) = self.proxy_uses().await?.get(&id) {
-            return Ok(ProxyRemoval::InUse {
-                accounts: used.accounts,
-                machines: used.machines,
-            });
-        }
-        Ok(match self.stores().delete_proxy(id).await? {
-            true => ProxyRemoval::Removed,
-            false => ProxyRemoval::Missing,
+        Ok(ProxyRemoval::InUse {
+            accounts: self.accounts_through(&id).await?,
         })
     }
 
     /// The configuration of the proxy `id` that a test connects through,
     /// whether or not accounts may use it yet: none until it is complete.
     pub async fn proxy_to_test(&self, id: &ProxyId) -> Result<Option<(String, ProxyConfig)>, StorageError> {
-        let Some(row) = self.stores().proxy(id.clone()).await? else {
+        let Some(row) = self.control.proxy(id.clone()).await? else {
             return Ok(None);
         };
         let config = self.open_proxy(&row.id, &row.config)?.config();
@@ -306,17 +265,11 @@ impl Vault {
         })
     }
 
-    fn seal_proxy(&self, id: &ProxyId, document: &ProxyDocument) -> Result<Vec<u8>, StorageError> {
+    fn seal_proxy(&self, id: &ProxyId, document: &ProxyDocument) -> Vec<u8> {
         // A document is strings, numbers and JSON objects, which always
         // serialize.
         let text = serde_json::to_vec(document).expect("a proxy's document serializes");
-        Ok(self.proxy_key()?.seal(Row::Proxy(id), &text))
-    }
-
-    /// The key of the stores' proxies. Stores without one keep no proxy, so
-    /// none is sealed or opened under it.
-    fn proxy_key(&self) -> Result<&VaultKey, StorageError> {
-        self.stores().proxy_key().ok_or(StorageError::Closed)
+        self.stores.key().seal(Row::Proxy(id), &text)
     }
 
     /// The document sealed for the proxy `id`: it must open and be of this
@@ -329,7 +282,8 @@ impl Vault {
             reason,
         };
         let text = self
-            .proxy_key()?
+            .stores
+            .key()
             .open(Row::Proxy(id), sealed)
             .map_err(|error| corrupt(error.to_string()))?;
         let document: ProxyDocument =

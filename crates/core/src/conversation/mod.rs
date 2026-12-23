@@ -6,7 +6,7 @@
 //!   conversation's database;
 //! - the conversation lane;
 //! - the provider runtimes the sessions infer with;
-//! - the subscriptions' CLIs' work on the Subscriptions machine, and the
+//! - the subscriptions' CLIs' work on their accounts' devices, and the
 //!   provider test;
 //! - the conversations' summaries and the failure facts of their history;
 //! - the resume of a failed turn at its retry time;

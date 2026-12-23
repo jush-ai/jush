@@ -151,7 +151,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::conversation::subscription_cli::{SubscriptionCli, SubscriptionsMachine};
+use crate::conversation::subscription_cli::{CliDevices, SubscriptionCli};
 use crate::conversation::project_files::ProjectFiles;
 use crate::conversation::asked_ends::AskedEnds;
 use crate::conversation::restart_resume::RestartResumes;
@@ -228,8 +228,8 @@ pub struct Core {
     idle_watches: ConversationWatches,
     /// The collections of the user's blob namespace.
     blob_collection: BlobCollection,
-    /// The user's work of the subscriptions' CLIs, which runs on the
-    /// Subscriptions machine.
+    /// The user's work of the subscriptions' CLIs on the devices the core
+    /// holds.
     subscription_cli: SubscriptionCli,
     /// An instance of every plugin for the user.
     plugins: UserPlugins,
@@ -516,10 +516,10 @@ impl Core {
         &self.channels
     }
 
-    /// The Subscriptions machine, through the master's core; none in a
-    /// backend whose cores never started.
-    pub(crate) fn subscriptions_machine(&self) -> Option<SubscriptionsMachine> {
-        self.services().subscriptions_machine.get()
+    /// The devices accounts' CLIs run on, each through the core that holds
+    /// it; none in a backend whose cores never started.
+    pub(crate) fn cli_devices(&self) -> Option<CliDevices> {
+        self.services().cli_devices.get()
     }
 
     /// Whether the core is closing and starts no new work.

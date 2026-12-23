@@ -72,6 +72,9 @@ pub enum Part {
     /// projects decide: a channel sends it after them.
     StartingChoices,
     Devices,
+    /// The machines of the user's accounts that have one of their own; before
+    /// the entries, whose accounts name them.
+    AccountMachines,
     Providers,
     /// The user's sign-ins; after the entries, so that a completed login's
     /// account is listed when the page learns it completed.

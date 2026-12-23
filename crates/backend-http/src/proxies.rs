@@ -14,14 +14,16 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use jush_backend_cloud::client::MachinesError;
+use jush_backend_cloud::proxies::{ProxyEditRefusal, ProxyRemoval};
 use jush_backend_cloud::user_core::CloudOfCore;
-use jush_core_providers::vault::proxies::{ProxyEditRefusal, ProxyRemoval};
+use jush_backend_database::account_machines::AccountMachineKind;
+use jush_core_sync::Part;
 use jush_core::pool::Shards;
 use jush_backend_user_shard::services::Services;
 use jush_machine_manager_protocol::TestProxyParams;
 use jush_web_api_protocol::auth::{Role, UserDto};
 use jush_web_api_protocol::error::ErrorCode;
-use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProxyId, UserId};
+use jush_web_api_protocol::ids::{DeviceId, ProxyId, UserId};
 use jush_web_api_protocol::proxies::{
     Proxies, ProxyAnswer, ProxyChoices, ProxyPatch, ProxyTested, SetAccountThrough, Through,
 };
@@ -55,7 +57,7 @@ pub(super) async fn list(
 ) -> Result<Json<Proxies>, ApiError> {
     administers(&user)?;
     Ok(Json(Proxies {
-        proxies: services.core.vault.proxies().await?,
+        proxies: services.cloud.proxies().await?,
         unavailable: services.cloud.machines.proxies_unavailable(),
     }))
 }
@@ -66,7 +68,7 @@ pub(super) async fn choices(
     AuthUser(_): AuthUser,
 ) -> Result<Json<ProxyChoices>, ApiError> {
     Ok(Json(ProxyChoices {
-        proxies: services.core.vault.proxy_choices().await?,
+        proxies: services.cloud.proxy_choices().await?,
     }))
 }
 
@@ -76,7 +78,7 @@ pub(super) async fn create(
     AuthUser(user): AuthUser,
 ) -> Result<(StatusCode, Json<ProxyAnswer>), ApiError> {
     administers(&user)?;
-    let proxy = services.core.vault.create_proxy().await?;
+    let proxy = services.cloud.create_proxy().await?;
     Ok((StatusCode::CREATED, Json(ProxyAnswer { proxy })))
 }
 
@@ -94,7 +96,7 @@ pub(super) async fn update(
     // A task of its own, from the change to the last stop, so that a request
     // given up midway still stops every machine of a saved change.
     let changing = tokio::spawn(async move {
-        let edited = match services.core.vault.update_proxy(id.clone(), patch).await {
+        let edited = match services.cloud.update_proxy(id.clone(), patch).await {
             Ok(edited) => edited,
             Err(refusal) => {
                 let message = refusal.to_string();
@@ -110,8 +112,8 @@ pub(super) async fn update(
         };
         if edited.reach_changed {
             let mut kept = false;
-            for (device, owner) in services.core.vault.proxy_machines(&id).await? {
-                kept |= !stop_machine(&shards, owner, device).await;
+            for machine in services.cloud.machines_through(&id) {
+                kept |= !stop_machine(&shards, machine.owner, machine.device).await;
             }
             if kept {
                 return Err(machines_kept());
@@ -129,10 +131,10 @@ pub(super) async fn delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     administers(&user)?;
-    match services.core.vault.delete_proxy(proxy_id(id)?).await? {
+    match services.cloud.delete_proxy(proxy_id(id)?).await? {
         ProxyRemoval::Removed => Ok(StatusCode::NO_CONTENT),
         ProxyRemoval::Missing => Err(proxy_not_found()),
-        ProxyRemoval::InUse { accounts, .. } => {
+        ProxyRemoval::InUse { accounts } => {
             let message = match accounts {
                 0 => "A sign-in is connecting through this proxy. Try again when it ends.".to_owned(),
                 1 => "1 account connects through this proxy. Choose another for it first.".to_owned(),
@@ -152,8 +154,8 @@ pub(super) async fn test(
 ) -> Result<Json<ProxyTested>, ApiError> {
     administers(&user)?;
     let id = proxy_id(id)?;
-    let Some((_, proxy)) = services.core.vault.proxy_to_test(&id).await? else {
-        return match services.core.vault.proxy_name(&id).await? {
+    let Some((_, proxy)) = services.cloud.proxy_to_test(&id).await? else {
+        return match services.cloud.proxy_name(&id).await? {
             Some(_) => Err(ApiError::invalid_body("Finish the proxy's settings before testing it")),
             None => Err(proxy_not_found()),
         };
@@ -189,19 +191,17 @@ pub(super) async fn set_through(
 ) -> Result<StatusCode, ApiError> {
     let entry = managed(&services.core, &user.id, &id).await?;
     let held = reserve(&services.core, &entry)?;
-    let account = CredentialId::try_from(account).map_err(|_| ApiError::account_not_found())?;
-    let place = services
-        .core
-        .vault
-        .store_of(&entry.id)
-        .await?
-        .account_place(entry.id.clone(), account)
-        .await?
-        .ok_or_else(ApiError::account_not_found)?;
-    let (owner, device) = match place {
-        (owner, Some(device)) => (owner, device),
-        (_, None) if request.through == Through::Server => return Ok(StatusCode::NO_CONTENT),
-        (_, None) => {
+    let accounts = services.core.vault.accounts(entry.id.clone()).await?;
+    let on = accounts
+        .into_iter()
+        .find(|row| row.id.as_str() == account)
+        .ok_or_else(ApiError::account_not_found)?
+        .device;
+    let machine = on.and_then(|device| services.cloud.account_machine(&device));
+    let (owner, device) = match machine {
+        Some(machine) if machine.kind == AccountMachineKind::Account => (machine.owner, machine.device),
+        _ if request.through == Through::Server => return Ok(StatusCode::NO_CONTENT),
+        _ => {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 ErrorCode::AccountOnSharedMachine,
@@ -213,6 +213,9 @@ pub(super) async fn set_through(
         Through::Server => None,
         Through::Proxy { id } => {
             proxies_available(&services)?;
+            if services.cloud.proxy_config(&id).await?.is_none() {
+                return Err(not_through());
+            }
             Some(id)
         }
     };
@@ -222,22 +225,12 @@ pub(super) async fn set_through(
         let services = services.clone();
         async move {
             let _held = held;
-            let store = services.stores.of(&owner).await?;
-            let written = match &proxy {
-                Some(id) => {
-                    let name = store.set_machine_proxy(device.clone(), proxy.clone());
-                    services.core.vault.naming_proxy(id, name).await?
-                }
-                None => Some(store.set_machine_proxy(device.clone(), None).await?),
-            };
-            match written {
-                None => return Err(ApiError::invalid_body("The account can't connect through this proxy")),
-                Some(false) => return Err(ApiError::account_not_found()),
-                Some(true) => {}
+            // The proxy or the machine may have gone meanwhile.
+            if !services.cloud.set_account_machine_proxy(&device, proxy).await? {
+                return Err(not_through());
             }
-            let stopped = stop_machine(&shards, owner, device).await;
-            services.core.vault.mark_changed(&entry.owner, entry.kind()).await;
-            Ok(stopped)
+            services.sync.mark(&owner, Part::AccountMachines);
+            Ok(stop_machine(&shards, owner, device).await)
         }
     });
     let stopped = changing
@@ -247,6 +240,11 @@ pub(super) async fn set_through(
         return Err(machines_kept());
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The refusal of a proxy that is gone or whose settings aren't complete.
+pub(super) fn not_through() -> ApiError {
+    ApiError::invalid_body("The account can't connect through this proxy")
 }
 
 /// Refuses a new use of a proxy while the machine manager says it can't run

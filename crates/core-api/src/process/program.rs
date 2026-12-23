@@ -15,6 +15,7 @@ use jush_runner_client::DeviceLog;
 use jush_web_api_protocol::connection::LaneTarget;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::state::SyncEvent;
+use jush_web_api_protocol::storage::StorageRules;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 use url::Url;
 
@@ -213,6 +214,10 @@ pub(crate) struct ProgramStarter {
 impl Starter for ProgramStarter {
     fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
         Some(self.keeper.clone())
+    }
+
+    fn storage_rules(&self) -> LocalBoxFuture<'_, Result<StorageRules, StorageError>> {
+        Box::pin(std::future::ready(Ok(self.keeper.storage_rules())))
     }
 
     fn device_connected<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, ()> {

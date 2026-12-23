@@ -30,7 +30,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::server_starter::ServerSide;
+use crate::server_starter::{ServerCore as _, ServerSide};
 
 /// Answers `message` of the plugin; a refusal says why in the words the agent
 /// reads.
@@ -389,10 +389,12 @@ async fn accounts_of(core: &Core, entry: &ProviderEntry, disclose: bool) -> Resu
     // the server or a proxy.
     let mut through = HashMap::new();
     if core.services().provider_registry.cli(entry).is_some() {
+        let cloud = &core.server_services().cloud;
         for record in vault.accounts(entry.id.clone()).await.map_err(words)? {
-            let connects = match &record.proxy {
+            let machine = record.device.as_ref().and_then(|device| cloud.account_machine(device));
+            let connects = match machine.and_then(|machine| machine.proxy) {
                 Some(proxy) => ConnectsThrough::Proxy {
-                    name: vault.proxy_name(proxy).await.map_err(words)?.unwrap_or_else(|| proxy.to_string()),
+                    name: cloud.proxy_name(&proxy).await.map_err(words)?.unwrap_or_else(|| proxy.to_string()),
                 },
                 None => ConnectsThrough::Server,
             };

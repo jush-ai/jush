@@ -37,9 +37,9 @@ use crate::account::ClaudeAuth;
 use crate::cli;
 use crate::input::{self, ControlRequest, Input};
 use crate::output::{ControlResponseBody, Line};
-use jush_provider_subscription_cli::{AccountMachine, CliWork, Probed, Tail, Unanswered, probe};
+use jush_provider_subscription_cli::{AccountDevices, CliWork, Probed, Tail, Unanswered, probe};
 
-use crate::{CLI, MachineState};
+use crate::{CLI, FamilyState};
 
 /// How long after a probe a process's start runs another, for the flags it
 /// refreshes: half the CLI's own refresh interval of six hours.
@@ -51,18 +51,18 @@ const USAGE_REQUEST: &str = "usage";
 /// The quota source of one Claude Code account.
 pub(crate) struct ClaudeQuota {
     pub(crate) auth: Arc<ClaudeAuth>,
-    /// The machine the probe's process runs on; none for a provider built
-    /// without one, which cannot probe.
-    pub(crate) machine: Option<Arc<dyn AccountMachine>>,
-    /// What the family keeps of the machine, whose flags a probe fetches.
-    pub(crate) state: Arc<MachineState>,
+    /// The devices the probe's process runs on; none for a provider built
+    /// without them, which cannot probe.
+    pub(crate) devices: Option<Arc<dyn AccountDevices>>,
+    /// What the family keeps, whose flags a probe fetches.
+    pub(crate) state: Arc<FamilyState>,
     /// The provider entry the probe is work of.
     pub(crate) entry: String,
     pub(crate) entrypoint: Option<String>,
 }
 
-/// When each account's feature flags were last fetched on the Subscriptions
-/// machine, by a process of the account with the CLI's traffic on: its sign-in
+/// When each account's feature flags were last fetched on its device, by a
+/// process of the account with the CLI's traffic on: its sign-in
 /// or its usage probe. It is kept by the account's id, which names its
 /// directory there, for every provider of the account.
 #[derive(Default)]
@@ -103,15 +103,15 @@ impl QuotaSource for ClaudeQuota {
 
 
     /// The CLI's `get_usage` answer, in a process of the account's directory on
-    /// the Subscriptions machine.
+    /// the account's device.
     ///
     /// It holds its `rate_limits`, the vendor's usage object, and its
     /// `subscription_type`, the plan. A sign-in an earlier release kept in the
     /// account's record is handed over first.
     fn probe(&self, ask: ProbeAsk) -> BoxFuture<'_, Result<ProbeReading, QuotaError>> {
         Box::pin(async move {
-            let machine = self.machine.clone().ok_or_else(|| {
-                QuotaError::Unavailable("The Subscriptions machine is not available".into())
+            let devices = self.devices.clone().ok_or_else(|| {
+                QuotaError::Unavailable("The account's device can't be reached here".into())
             })?;
             let account = self
                 .auth
@@ -120,7 +120,7 @@ impl QuotaSource for ClaudeQuota {
                 .map_err(|failure| failure.quota_error())?;
             if let CliWork::Account { account, .. } = &account.work {
                 if ask == ProbeAsk::Routine
-                    && !machine
+                    && !devices
                         .takes_routine_work(self.entry.clone(), account.clone())
                         .await
                         .map_err(|error| QuotaError::Unavailable(error.0))?
@@ -131,7 +131,7 @@ impl QuotaSource for ClaudeQuota {
             }
             let entrypoint = self.entrypoint.clone();
             let usage = probe(
-                &*machine,
+                &*devices,
                 &CLI,
                 self.entry.clone(),
                 account.work,

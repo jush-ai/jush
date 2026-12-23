@@ -13,7 +13,7 @@
 //!   and the turn's process loads it.
 //!
 //! After each successful run (`Next::Called` or `Next::Answered`), the
-//! process queries `agy`'s database on the Subscriptions machine for newly
+//! process queries `agy`'s database on the account's device for newly
 //! written rows of `steps` (`ConfigDir::query_sqlite`) and emits them as
 //! `ProviderEvent::Entries` on the transcript blocks that produced them.
 //!
@@ -614,7 +614,7 @@ impl Live {
     }
 
     /// Queries newly written rows of `agy`'s `steps` table on the
-    /// Subscriptions machine and turns them into `ProviderEvent::Entries` for
+    /// account's device and turns them into `ProviderEvent::Entries` for
     /// the blocks that produced them.
     pub(crate) async fn record_steps(
         &mut self,
@@ -864,7 +864,7 @@ impl Live {
     }
 
     /// The type and payload of the session's last step, queried directly on
-    /// the Subscriptions machine without copying the database or WAL.
+    /// the account's device without copying the database or WAL.
     async fn last_step(&self) -> Result<Option<(u64, Vec<u8>)>, String> {
         let dir = own_dir(&self.held).map_err(|failure| failure.message)?;
         let name = format!("{CONVERSATIONS}/{}.db", self.session);

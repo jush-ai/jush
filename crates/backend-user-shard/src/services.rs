@@ -17,14 +17,13 @@ use jush_core_store::StorageError;
 use jush_backend_database::control::ControlService;
 use jush_backend_database::core_stores::CoreStores;
 use jush_backend_database::server_log::ServerLog;
-use jush_web_api_protocol::ids::{DeviceId, ProxyId, UserId};
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 use jush_backend_database::schema::ControlSteps;
 use jush_core_store::tokens::TokenHash;
 use jush_core_providers::vault::entries::{SeededAccount, VaultReseal, VaultStores};
-use jush_core_store::proxies::{ProxyRefusal, ProxyRow};
 use jush_core_store::store::CoreStore;
 use jush_web_api_protocol::ids::ProviderId;
-use jush_web_api_protocol::settings::{InstanceMode, SubscriptionMachines};
+use jush_web_api_protocol::settings::InstanceMode;
 use futures_util::future::BoxFuture;
 use jush_core_store::seal::VaultKey;
 use jush_core_devices::tokens::DeviceTokens;
@@ -236,39 +235,6 @@ impl VaultStores for ServerVaultStores {
 
     fn keep_mode(&self, mode: InstanceMode) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(self.control.set_instance_mode(mode))
-    }
-
-    fn subscription_machines(&self) -> BoxFuture<'_, Result<SubscriptionMachines, StorageError>> {
-        Box::pin(self.control.subscription_machines())
-    }
-
-    fn proxies(&self) -> BoxFuture<'_, Result<Vec<ProxyRow>, StorageError>> {
-        Box::pin(self.control.proxies())
-    }
-
-    fn proxy(&self, id: ProxyId) -> BoxFuture<'_, Result<Option<ProxyRow>, StorageError>> {
-        Box::pin(self.control.proxy(id))
-    }
-
-    fn insert_proxy(&self, id: ProxyId, name: String, config: Vec<u8>) -> BoxFuture<'_, Result<ProxyRow, StorageError>> {
-        Box::pin(self.control.insert_proxy(id, name, config))
-    }
-
-    fn update_proxy(
-        &self,
-        id: ProxyId,
-        name: Option<String>,
-        config: Option<(Vec<u8>, Vec<u8>)>,
-    ) -> BoxFuture<'_, Result<Result<ProxyRow, ProxyRefusal>, StorageError>> {
-        Box::pin(self.control.update_proxy(id, name, config))
-    }
-
-    fn proxy_key(&self) -> Option<&VaultKey> {
-        Some(self.stores.key())
-    }
-
-    fn delete_proxy(&self, id: ProxyId) -> BoxFuture<'_, Result<bool, StorageError>> {
-        Box::pin(self.control.delete_proxy(id))
     }
 }
 

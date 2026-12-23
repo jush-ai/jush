@@ -985,10 +985,14 @@ fn kernel() -> Option<wire::Kernel> {
     })
 }
 
-/// Windows has no `uname` to answer as.
+/// Windows as Node's `os.type()` and `os.release()` name it, such as
+/// `Windows_NT` and `10.0.26100`; none when it does not tell its build.
 #[cfg(windows)]
 fn kernel() -> Option<wire::Kernel> {
-    None
+    sysinfo::System::kernel_version().map(|build| wire::Kernel {
+        name: "Windows_NT".into(),
+        release: format!("10.0.{build}"),
+    })
 }
 
 fn identity(home_dir: String, scratch_root: String) -> io::Result<wire::DeviceIdentity> {
