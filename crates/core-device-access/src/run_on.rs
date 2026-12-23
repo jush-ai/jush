@@ -222,6 +222,14 @@ async fn run_on_device(
                 }
             };
             let (end, ()) = tokio::join!(ending, view);
+            // Bash never took its pipes: they end here, or the calling
+            // command would read them until their arrival deadline.
+            if matches!(end.status, ProcessEnd::NotStarted(_)) {
+                stdout.fail("the script did not start");
+                if let Some(stdin) = &stdin {
+                    stdin.fail("the script did not start");
+                }
+            }
             // The end and the output are read, stopped or not: the runner
             // may remove the job's directory.
             job.release().await;
