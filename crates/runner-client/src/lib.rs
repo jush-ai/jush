@@ -71,6 +71,6 @@ pub use runner_socket::{close_frame, socket_frame};
 pub use stream_pipe::{FromSource, ToSource, accept_call_sink, relay_stream_pipe};
 pub use withdrawal::Withdrawal;
 pub use shell_environment::{
-    CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, JobWaiting, KeptStart, RemoteShellEnvironment,
+    CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, DeviceJob, JobWaiting, KeptStart, RemoteShellEnvironment,
     RemoteShellEnvironmentFactory, edited_file,
 };

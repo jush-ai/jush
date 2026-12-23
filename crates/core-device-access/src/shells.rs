@@ -26,17 +26,17 @@ use jush_core_store::store::CoreStore;
 use jush_core_store::conversations::ConversationDb;
 use jush_core_store::running::{self, RunningCommand};
 use jush_runner_client::{
-    CommandCatalog, CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, JobWaiting, KeptStart, RemoteDevice,
+    CommandCatalog, CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, DeviceJob, JobWaiting, KeptStart, RemoteDevice,
     RemoteShellEnvironment, Withdrawal, edited_file, encode_output,
 };
 use jush_core_devices::command_context::command_context;
 use jush_core_devices::files::text_of;
-use jush_core_devices::device_key::device_of;
+use jush_core_devices::device_key::{device_of, directory_of};
 use jush_core_devices::router::CommandRegistration;
 use jush_command_protocol::{CommandCaller, EDIT_FILE_BYTES};
 use jush_device_interface::{
     CommandSet,
-    CommandMedium, CommandStatus, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
+    CommandMedium, CommandStatus, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceFs, DeviceKey,
     PageView, Seen, ShellEnvironment, ShellError, TakenUp, Unreachable, UnsentStart, WholeOutput,
 };
 use jush_runner_protocol::wire::JobFileChange;
@@ -47,7 +47,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use crate::access::{DeviceWait, DeviceAccessError, JobAgent, Refusal, ShowWait, Waits};
+use crate::access::{ConversationDevice, DeviceWait, DeviceAccessError, JobAgent, Refusal, ShowWait, Waits};
 use crate::attachments::{Numbering, Unnumbered, commit};
 use crate::{DeviceCore, conversation_of};
 
@@ -136,9 +136,9 @@ impl dyn DeviceCore + '_ {
     /// Runs `job`, a shell job of the conversation's agent started on the
     /// device `key` names, inside the conversation's device access.
     ///
-    /// The job holds what the device needs until it ended, and it is refused
-    /// once `key` is not the key the conversation reaches that device by, as
-    /// after a target switch. While the conversation's primary device is a
+    /// The job holds what the device needs until it ended, and starts in the
+    /// conversation's directory there. It is refused once that is another than
+    /// `key` names, as after a target switch. While the conversation's primary device is a
     /// paired device without a live runner, the job waits for it as `wait` says
     /// (`crates/core-device-access/src/access.rs`).
     pub async fn run_job(
@@ -149,7 +149,7 @@ impl dyn DeviceCore + '_ {
         wait: DeviceWait<'_>,
         agent: JobAgent,
         withdrawal: Rc<Withdrawal>,
-        job: LocalBoxFuture<'_, ()>,
+        job: DeviceJob<'_>,
     ) -> Result<(), DeviceError> {
         let device = device_of(key)
             .and_then(|device| DeviceId::try_from(device).ok())
@@ -162,12 +162,13 @@ impl dyn DeviceCore + '_ {
         let admitted = self
             .admit_device(id, Some(&device), Waits::job(cancel, wait))
             .await?;
-        if admitted.device.device.key() != *key {
+        if admitted.device.device.key() != *key && !self.names_directory(key, &device, &admitted.device).await {
             return Err(DeviceError::new(
                 DeviceErrorKind::Unavailable,
                 "the conversation's device changed; the command did not run",
             ));
         }
+        let directory = admitted.device.root.clone();
         // The admission is the job's until it ends, unless a move away from
         // its offline device leaves the job to that device's runner.
         let _held = self
@@ -178,8 +179,25 @@ impl dyn DeviceCore + '_ {
         // it starts.
         self.reaches(id, &device, &withdrawal).await?;
         self.check_installed(&device);
-        job.await;
+        job(directory).await;
         Ok(())
+    }
+
+    /// Whether `key`, of a handle on `device` made before the device was
+    /// reached, names the directory of `admitted` as it was typed: from a home
+    /// the device had not reported yet, or as the device's file system does not
+    /// keep it. The first use names it as the device does.
+    async fn names_directory(&self, key: &DeviceKey, device: &DeviceId, admitted: &ConversationDevice) -> bool {
+        let (Some(typed), Ok(Some(record))) = (directory_of(key), self.store().device(device.clone()).await) else {
+            return false;
+        };
+        let home = record.home.as_deref().unwrap_or(typed);
+        let typed = record.platform.paths().from_home(home, typed);
+        let (typed, here) = futures_util::join!(
+            admitted.device.directory(&typed, false),
+            admitted.device.directory(&admitted.root, false),
+        );
+        matches!((typed, here), (Ok(typed), Ok(here)) if typed == here)
     }
 
     /// Registers a job taken up again after a restart, which runs on the
@@ -412,7 +430,7 @@ impl DeviceAccess for JobAccess {
         cancel: CancellationToken,
         waiting: JobWaiting<'a>,
         withdrawal: Rc<Withdrawal>,
-        job: LocalBoxFuture<'a, ()>,
+        job: DeviceJob<'a>,
     ) -> LocalBoxFuture<'a, Result<(), DeviceError>> {
         Box::pin(async move {
             let core = self

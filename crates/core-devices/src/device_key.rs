@@ -41,6 +41,15 @@ pub fn conversation_of(key: &DeviceKey) -> Option<&str> {
     }
 }
 
+/// The directory a conversation's device key names, all after its third word.
+pub fn directory_of(key: &DeviceKey) -> Option<&str> {
+    let mut words = key.as_str().splitn(4, ' ');
+    match (words.next(), words.nth(2)) {
+        (Some("conversation"), Some(directory)) => Some(directory),
+        _ => None,
+    }
+}
+
 /// The device a conversation's device key names, its third word.
 pub fn device_of(key: &DeviceKey) -> Option<&str> {
     let mut words = key.as_str().splitn(4, ' ');

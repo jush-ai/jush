@@ -65,10 +65,15 @@ use crate::{
     manifest::CommandSelection,
 };
 
+/// A job, which its device access runs in the directory it is given.
+pub type DeviceJob<'a> = Box<dyn FnOnce(String) -> LocalBoxFuture<'a, ()> + 'a>;
+
 /// The product's device access around one job: it holds what the device needs,
 /// such as the conversation's file gate and a Cloud's admission, through the
 /// job's start, output and edit publication, and refuses when the
-/// conversation's device is no longer `device`. `cancel` ends its waits before
+/// conversation's device is no longer `device`. It gives the job the directory
+/// it starts in, which is `device`'s own under the name the device has for it by
+/// then. `cancel` ends its waits before
 /// the job starts. While the job's start waits for its device, a paired
 /// device whose runner is away, it says so through `waiting`. It holds
 /// `withdrawal` while the job runs, and makes the request when the device
@@ -80,7 +85,7 @@ pub trait DeviceAccess {
         cancel: CancellationToken,
         waiting: JobWaiting<'a>,
         withdrawal: Rc<Withdrawal>,
-        job: LocalBoxFuture<'a, ()>,
+        job: DeviceJob<'a>,
     ) -> LocalBoxFuture<'a, Result<(), DeviceError>>;
 
     /// Registers a job taken up again after a restart, which runs on `device`,
@@ -552,11 +557,11 @@ impl RemoteShellEnvironment {
             }
             _ => None,
         };
-        let job = async {
+        let work = async |directory: String| {
             let ran = match job {
                 Begin::Start { request, job, .. } => {
                     let (_, start, _, _) = wait.as_ref().expect("a new job has its start");
-                    self.execute(&command, request, &job, start, &running, &record).await
+                    self.execute(&command, request, directory, &job, start, &running, &record).await
                 }
                 Begin::Adopt { job, caller } => {
                     let job = self.0.options.device.adopt_job(
@@ -600,7 +605,7 @@ impl RemoteShellEnvironment {
             (Some(access), Some(_)) if !adopted => {
                 let key = self.0.options.device.key();
                 let waiting = JobWaiting { shown: &shown };
-                let ran = access.run_job(&key, admission.clone(), waiting, running.withdrawal.clone(), Box::pin(job));
+                let ran = access.run_job(&key, admission.clone(), waiting, running.withdrawal.clone(), Box::new(|directory| Box::pin(work(directory))));
                 let let_go = async {
                     self.0.detached.cancelled().await;
                     admission.cancel();
@@ -612,7 +617,7 @@ impl RemoteShellEnvironment {
                 }
             }
             _ => {
-                job.await;
+                work(self.0.options.device.default_cwd().to_owned()).await;
                 Ok(())
             }
         };
@@ -664,12 +669,13 @@ impl RemoteShellEnvironment {
         }
     }
 
-    /// Starts the job and follows it to its end; an error is why it never
-    /// ran.
+    /// Starts the job, in `directory` unless its request names one, and
+    /// follows it to its end; an error is why it never ran.
     async fn execute(
         &self,
         command: &CommandId,
         request: ExecRequest,
+        directory: String,
         id: &str,
         start: &KeptStart,
         running: &Running,
@@ -683,9 +689,7 @@ impl RemoteShellEnvironment {
         }
         // Every job starts in its node's working directory on the device, the
         // conversation's for the root (`crates/agent-tools/src/lib.rs`).
-        let cwd = request
-            .cwd
-            .unwrap_or_else(|| self.0.options.device.default_cwd().to_owned());
+        let cwd = request.cwd.unwrap_or(directory);
         let mut env = self.0.options.initial_env.clone();
         env.insert("PWD".into(), cwd.clone());
         if let Some(keeper) = &self.0.options.keeper {
