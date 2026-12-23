@@ -582,6 +582,9 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
         <GallerySpecimen variant="device menu · in a project: a device opens its directory picker">
           <GalleryDeviceMenu :devices="menuDevices" primary-id="studio" in-project has-messages />
         </GallerySpecimen>
+        <GallerySpecimen variant="device menu · on a program's page: its devices alone">
+          <GalleryDeviceMenu :devices="menuDevices" primary-id="mac" has-messages of-program />
+        </GallerySpecimen>
         <GallerySpecimen variant="device menu · a name longer than the button, whole on hover">
           <GalleryDeviceMenu :devices="menuDevices" primary-id="lab" />
         </GallerySpecimen>

@@ -9,6 +9,7 @@ import { targetKindOf } from '../state/devices'
 import type { MoveLock } from '@jush-agent/web-ui/targets/move-question'
 import { executionFor, deviceOptions, primaryDeviceOf } from './execution'
 import { useConversations } from '../conversation/store'
+import { programPage } from '../program-page'
 
 /**
  * The header's device menu over the product's data. Choosing a device is the
@@ -48,6 +49,7 @@ const attachedDevices = computed<MenuDevice[]>(() =>
     :devices="devices"
     :attached-devices="attachedDevices"
     :choose-directory="conversation.target.kind === 'project'"
+    :of-program="programPage() !== null"
     :locked="locked"
     @choose="emit('choose', $event)"
     @detach="store.detachDevice(conversation, $event)"
