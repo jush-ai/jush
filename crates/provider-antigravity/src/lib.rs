@@ -59,7 +59,7 @@ use jush_provider_common::credentials::{Accounts, CredentialPool, SubscriptionAc
 use jush_provider_common::models_dev::ModelsDevClient;
 use jush_provider_common::quota::{ProviderQuota, QuotaSnapshotStore};
 use jush_provider_common::{
-    CatalogError, Provider, ProviderRuntime, RuntimeEnv, RuntimeError,
+    CatalogError, Provider, ProviderRuntime, RuntimeEnv, RuntimeError, Searches,
 };
 use jush_provider_subscription_cli::{AccountDevices, Cli, CliKit, Placement};
 use jush_shared_types::{
@@ -84,6 +84,10 @@ pub static CLI: Cli = Cli {
 /// transcript blocks (`record.rs`, `history.rs`).
 pub(crate) const RECORD_OWNER: &str = "antigravity:";
 
+/// `agy`'s built-in web search tool, exposed in the agent definition when web
+/// search is enabled for a request.
+pub(crate) const WEB_SEARCH: &str = "search_web";
+
 /// The configuration of an `antigravity` entry's provider for one account.
 #[derive(Clone)]
 pub struct AntigravityConfig {
@@ -97,6 +101,8 @@ pub struct AntigravityConfig {
     /// The devices the account's probes run on; none for a provider that
     /// cannot reach them, which cannot probe.
     pub devices: Option<Arc<dyn AccountDevices>>,
+    /// The vendor searches this entry turns on.
+    pub searches: Searches,
 }
 
 /// An `antigravity` entry's provider for one account, shared by every user
@@ -115,6 +121,7 @@ struct Shared {
     pool: Arc<dyn CredentialPool>,
     clock: Arc<dyn Clock>,
     entry: String,
+    searches: Searches,
     auth: Arc<AgyAuth>,
     quota: ProviderQuota,
     /// The accounts as settings see them; signing in needs the devices
@@ -153,6 +160,7 @@ impl AntigravityProvider {
                 pool: pool.clone(),
                 clock: clock.clone(),
                 entry: config.id.clone(),
+                searches: config.searches,
                 prober: prober(),
                 auth,
                 quota: ProviderQuota::new(Box::new(source), snapshots, clock.clone()),

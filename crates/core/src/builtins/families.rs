@@ -625,6 +625,7 @@ impl AntigravityFamily {
             display_name: args.label,
             account,
             devices: self.0.account_devices(),
+            searches: args.searches,
         };
         Ok(AntigravityProvider::new(
             config,
@@ -637,6 +638,10 @@ impl AntigravityFamily {
 }
 
 impl ProviderFamily for AntigravityFamily {
+    fn searches(&self) -> Searches {
+        Searches { web: true, ..Searches::default() }
+    }
+
     fn credential(&self) -> CredentialKind {
         CredentialKind::Subscription
     }

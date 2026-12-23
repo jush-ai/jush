@@ -36,12 +36,14 @@
 //! its turn waits for the call's result, which the next run delivers. The
 //! prompt's answer ends the turn.
 //!
-//! The agent has none of `agy`'s own tools, but `agy` keeps a few that no
-//! setting removes, which ask nothing and reach no file (measured). A call of
-//! one arrives as `session/update`s, which the run reports as a vendor's step.
-//! Before a call `agy` does not allow by itself, `agy` asks Jush, which allows
-//! a call of its own MCP server alone. A denial ends the turn with no answer,
-//! which fails the run.
+//! The agent exposes only `search_web` when web search is enabled for the
+//! request (plus the few tools no setting removes, which ask nothing and reach
+//! no file, measured). Calls of `agy`'s own tools arrive as `session/update`s,
+//! reported as vendor steps—`search_web` as a search step with sources read
+//! from `agy`'s session database on completion. Before a call `agy` does not
+//! allow by itself, `agy` asks Jush, which allows Jush's own MCP server and,
+//! when enabled, `search_web`. A denial ends the turn with no answer, which
+//! fails the run.
 //!
 //! `agy` gives the model no image of an MCP tool's result over 10,240 bytes,
 //! only the path of a file it saved the image to, which the model cannot
@@ -94,7 +96,7 @@ use jush_provider_subscription_cli::{
     CliStarter, CliWork, ConfigDir, HeldProcess, KeptProcess, Placed, Placement, SqliteValue,
     Unanswered, exit_message, tool_result,
 };
-use jush_shared_types::{OpaqueStatus, OpaqueView, Timestamp, text_tokens};
+use jush_shared_types::{OpaqueStatus, OpaqueView, SearchAction, SearchSource, Timestamp, text_tokens};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -106,7 +108,7 @@ use crate::models;
 use crate::record::{self, Recorder};
 use crate::start::{self, CONVERSATIONS};
 use crate::tools::{self, Channel, ChannelEvent};
-use crate::{CLI, Shared};
+use crate::{CLI, Shared, WEB_SEARCH};
 
 /// How long the process that makes a session may take to end once its input
 /// closed: `agy` ends in milliseconds, and one that does not must not hold
@@ -124,6 +126,8 @@ pub(crate) struct Live {
     /// The conversation's session the process serves, which the logs name.
     node: String,
     system_prompt: String,
+    /// Whether this process exposes `agy`'s built-in `search_web` tool.
+    web_search: bool,
     /// The model the session runs now, at its level, as `agy` names it.
     model: Option<String>,
     /// The user messages the process received, in order.
@@ -151,9 +155,10 @@ pub(crate) struct Live {
     after: Option<Next>,
     /// Whether Jush denied a call of the prompt in flight.
     denied: bool,
-    /// The name and status of each of `agy`'s own calls of the prompt in
-    /// flight, by their ids, which an update of a call need not repeat.
-    steps: HashMap<String, (String, OpaqueStatus)>,
+    /// The name, status and search query of each of `agy`'s own calls of the
+    /// prompt in flight, by their ids, which an update of a call need not
+    /// repeat.
+    steps: HashMap<String, TrackedStep>,
     /// What `agy` reported of the latest turn when it ended.
     turn: Option<TurnUsage>,
     /// Whether the model said anything of its request since the process was
@@ -171,6 +176,15 @@ pub(crate) struct Live {
     unproven_recorded: bool,
     /// How far the session's transcript was read.
     transcript: Transcript,
+}
+
+/// State kept per in-flight call of `agy`'s own tools across ACP updates.
+#[derive(Clone)]
+struct TrackedStep {
+    name: String,
+    status: OpaqueStatus,
+    raw_query: Option<String>,
+    domain: Option<String>,
 }
 
 /// Why [`Live::open_session`] failed: distinguishes `session/load` refusing a
@@ -365,9 +379,10 @@ impl Live {
         let loaded = session.as_ref().map(|(id, _, _)| id.clone());
         let first = session.as_ref().map_or(0, |(_, _, steps)| *steps);
         let system_prompt = request.system_prompt.clone();
+        let web_search = shared.searches.with_web(request.web_search).web;
         let start: CliStarter = Arc::new(move |site| {
             let session = session.as_ref().map(|(id, database, _)| (id.as_str(), database.clone()));
-            start::turn(site, &system_prompt, session)
+            start::turn(site, &system_prompt, web_search, session)
         });
         let Placed {
             process,
@@ -399,6 +414,7 @@ impl Live {
             session: String::new(),
             node: request.session_id.clone(),
             system_prompt: request.system_prompt.clone(),
+            web_search,
             model: None,
             sent: Vec::new(),
             held_call: None,
@@ -473,11 +489,16 @@ impl Live {
     }
 
     /// Whether the process can go on with `request`, and if not, why: it
-    /// goes on while it runs, with the same system prompt, the transcript
-    /// continues what it received, and the request gives it its input, the
-    /// result of the call it holds, with any user messages after it in the
-    /// call's turn, or new user messages after its turn's end.
-    pub(crate) fn serves(&self, request: &InferenceRequest) -> Result<(), &'static str> {
+    /// goes on while it runs, with the same system prompt and web-search
+    /// setting, the transcript continues what it received, and the request
+    /// gives it its input, the result of the call it holds, with any user
+    /// messages after it in the call's turn, or new user messages after its
+    /// turn's end.
+    pub(crate) fn serves(
+        &self,
+        request: &InferenceRequest,
+        web_search: bool,
+    ) -> Result<(), &'static str> {
         let messages: Vec<std::borrow::Cow<'_, [UserPart]>> =
             user_messages(&request.items).collect();
         let continues = messages.len() >= self.sent.len()
@@ -503,6 +524,10 @@ impl Live {
             Err("exited")
         } else if self.system_prompt != request.system_prompt {
             Err("system_prompt")
+        } else if self.web_search != web_search
+            && (self.held_call.is_none() || input_start(&request.items).is_some())
+        {
+            Err("web_search")
         } else if !continues {
             Err("messages")
         } else if another_turn {
@@ -695,7 +720,35 @@ impl Live {
             };
             match line {
                 Line::Notification { method, params } if method == "session/update" => {
-                    if let Some(next) = self.update(&params) {
+                    if let Some(mut next) = self.update(&params) {
+                        if let Next::Step(ref mut step) = next
+                            && step.status == OpaqueStatus::Completed
+                            && let OpaqueView::Search {
+                                ref mut action,
+                                ref mut sources,
+                            } = step.view
+                            && let Some(call_id) = step.call_id.as_deref()
+                        {
+                            match cancel
+                                .run_until_cancelled(self.search_web_sources(call_id))
+                                .await
+                            {
+                                None => return Next::Cancelled,
+                                Some((fallback_query, found_sources)) => {
+                                    *sources = found_sources;
+                                    let missing_query = self
+                                        .steps
+                                        .get(call_id)
+                                        .is_none_or(|tracked| tracked.raw_query.is_none());
+                                    if let SearchAction::Web { queries } = action
+                                        && (queries.is_empty() || missing_query)
+                                        && let Some(query) = fallback_query
+                                    {
+                                        *queries = vec![query];
+                                    }
+                                }
+                            }
+                        }
                         return next;
                     }
                     if let Some(used) = self.unanswered_usage.take() {
@@ -719,7 +772,9 @@ impl Live {
                 Line::Notification { .. } => {}
                 Line::Request { id, method, params } => {
                     let line = if method == "session/request_permission" {
-                        let (line, allowed) = acp::permission(id, &params, own_call(&params["toolCall"]));
+                        let call = &params["toolCall"];
+                        let allow = own_call(call) || (self.web_search && is_web_search_call(call));
+                        let (line, allowed) = acp::permission(id, &params, allow);
                         self.denied |= !allowed;
                         line
                     } else {
@@ -812,7 +867,7 @@ impl Live {
         let known = self.steps.get(&id).cloned();
         let name = match update.get("name").and_then(Value::as_str) {
             Some(name) => name.to_owned(),
-            None => known.as_ref()?.0.clone(),
+            None => known.as_ref()?.name.clone(),
         };
         // An update names only what changed, so one without a status keeps
         // the step's.
@@ -820,18 +875,89 @@ impl Live {
             Some("completed") => OpaqueStatus::Completed,
             Some("failed") => OpaqueStatus::Failed,
             Some(_) => OpaqueStatus::Running,
-            None => known.map_or(OpaqueStatus::Running, |(_, status)| status),
+            None => known.as_ref().map_or(OpaqueStatus::Running, |step| step.status),
         };
-        self.steps.insert(id.clone(), (name.clone(), status));
+        let (raw_query, domain) = if name == WEB_SEARCH {
+            let (new_query, new_domain) = search_input(update);
+            (
+                new_query.or_else(|| known.as_ref().and_then(|step| step.raw_query.clone())),
+                new_domain.or_else(|| known.as_ref().and_then(|step| step.domain.clone())),
+            )
+        } else {
+            (None, None)
+        };
+        self.steps.insert(
+            id.clone(),
+            TrackedStep {
+                name: name.clone(),
+                status,
+                raw_query: raw_query.clone(),
+                domain: domain.clone(),
+            },
+        );
+        let view = if name == WEB_SEARCH {
+            let query = record::format_search_query(raw_query.as_deref(), domain.as_deref());
+            OpaqueView::Search {
+                action: SearchAction::Web {
+                    queries: query.into_iter().collect(),
+                },
+                sources: Vec::new(),
+            }
+        } else {
+            OpaqueView::Other {
+                vendor: CLI.name.to_owned(),
+                name,
+            }
+        };
         Some(OpaqueStep {
             call_id: Some(id),
             status,
-            view: OpaqueView::Other {
-                vendor: CLI.name.to_owned(),
-                name,
-            },
+            view,
             entries: Vec::new(),
         })
+    }
+
+    /// Reads the finished `search_web` step for `call_id` from `agy`'s
+    /// database to recover its deduplicated source list (and query fallback),
+    /// since `agy`'s ACP `tool_call_update` omits search results.
+    async fn search_web_sources(&self, call_id: &str) -> (Option<String>, Vec<SearchSource>) {
+        let Ok(dir) = own_dir(&self.held) else {
+            return (None, Vec::new());
+        };
+        let name = format!("{CONVERSATIONS}/{}.db", self.session);
+        // Query from the first step created by this process rather than the
+        // recorder's cursor: if an MCP call preempted a buffered search update,
+        // the recorder may already have advanced past the finished search row.
+        let from = i64::try_from(self.transcript.first).unwrap_or(0);
+        let rows = match dir
+            .query_sqlite(
+                &name,
+                "SELECT step_type, step_payload FROM steps WHERE idx >= ?1 AND step_type IN (?2, ?3) ORDER BY idx DESC",
+                &[
+                    SqliteValue::Integer(from),
+                    SqliteValue::Integer(record::GENERIC as i64),
+                    SqliteValue::Integer(record::SEARCH_WEB as i64),
+                ],
+            )
+            .await
+            .and_then(record::decode_step_payloads)
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::debug!(
+                    event = "antigravity.search_sources_unread",
+                    node = %self.node,
+                    call_id,
+                    %error,
+                    "could not read search_web sources from agy's database"
+                );
+                return (None, Vec::new());
+            }
+        };
+        rows.into_iter()
+            .find(|(_, payload)| record::step_call_id(payload).as_deref() == Some(call_id))
+            .map(|(step_type, payload)| record::search_web_sources(step_type, &payload))
+            .unwrap_or_else(|| (None, Vec::new()))
     }
 
     /// The end of the turn, by the prompt's answer and, after a piece of text
@@ -1074,13 +1200,18 @@ async fn make_session(
         return Err(over_limit(estimate, limit));
     }
     let system_prompt = request.system_prompt.clone();
+    let web_search = shared.searches.with_web(request.web_search).web;
     let Placed {
         process,
         config,
         site,
         ..
     } = placement
-        .start(work, Arc::new(move |site| start::maker(site, &system_prompt)), &|_| {})
+        .start(
+            work,
+            Arc::new(move |site| start::maker(site, &system_prompt, web_search)),
+            &|_| {},
+        )
         .await
         .map_err(|error| ProviderFailure::no_answer(error.0))?;
     let Process {
@@ -1115,7 +1246,7 @@ async fn make_session(
     let items = request.items.clone();
     let blocks = request.blocks.clone();
     let (filled, stats) = encode_body(CLI.name, move || {
-        history::fill(&database, &items, input, &blocks, use_recorded)
+        history::fill(&database, &items, input, &blocks, use_recorded, web_search)
     })
     .await?
     .map_err(failure)?;
@@ -1147,6 +1278,30 @@ fn own_call(call: &Value) -> bool {
     call.get("name")
         .and_then(Value::as_str)
         .is_some_and(tools::is_server_tool)
+}
+
+/// Whether `call`, a call as `agy` describes it, is `agy`'s built-in
+/// `search_web` tool.
+fn is_web_search_call(call: &Value) -> bool {
+    call.get("name").and_then(Value::as_str) == Some(WEB_SEARCH)
+}
+
+/// The raw `query` and `domain` carried by a `search_web` ACP `tool_call` or
+/// `tool_call_update`, checking `rawInput` and falling back field-by-field to
+/// `args`.
+fn search_input(update: &Value) -> (Option<String>, Option<String>) {
+    let field = |key: &str| {
+        ["rawInput", "args"].into_iter().find_map(|container| {
+            update
+                .get(container)
+                .and_then(|object| object.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    (field("query"), field("domain"))
 }
 
 /// A tool's `output` without its images, and the prompt that gives them in

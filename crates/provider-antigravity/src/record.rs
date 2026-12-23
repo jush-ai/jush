@@ -18,19 +18,24 @@ use jush_provider_common::{
     UserPart,
 };
 use jush_provider_subscription_cli::SqliteValue;
-use jush_shared_types::{BlobRef, Entry};
+use jush_shared_types::{BlobRef, Entry, SearchSource};
 use serde::{Deserialize, Serialize};
 
-use crate::RECORD_OWNER;
+use crate::{RECORD_OWNER, tools};
 
-/// Step types (`CortexStepType`) as `agy` 1.5.26 writes them into `steps`.
+/// Step types (`CortexStepType`) as `agy` writes them into `steps`.
 pub(crate) const USER_INPUT: u64 = 14;
 pub(crate) const PLANNER_RESPONSE: u64 = 15;
 /// The step a turn ends with when a model call failed (`failure.rs`).
 pub(crate) const ERROR_STEP: u64 = 17;
 pub(crate) const CHECKPOINT: u64 = 23;
+pub(crate) const SEARCH_WEB: u64 = 33;
 pub(crate) const SYSTEM_MESSAGE: u64 = 101;
 pub(crate) const GENERIC: u64 = 132;
+
+/// Protobuf `Any.type_url` suffix of `agy`'s `search_web` structured result
+/// stored in a `GENERIC` step's `140.2.6` field (`agy` 1.6.1, measured).
+const SEARCH_WEB_TYPE_URL_SUFFIX: &str = "/exa.cortex.core.tools.SearchWeb";
 
 /// Step statuses (`CortexStepStatus`) in `agy` 1.5.26.
 pub(crate) const RUNNING: u64 = 2;
@@ -132,17 +137,23 @@ pub(crate) fn decode_rows(rows: Vec<Vec<SqliteValue>>) -> Result<Vec<RawStep>, S
     Ok(out)
 }
 
+/// Decodes rows returned by `SELECT step_type, step_payload FROM steps ...`.
+pub(crate) fn decode_step_payloads(rows: Vec<Vec<SqliteValue>>) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let [step_type, payload]: [SqliteValue; 2] = row
+            .try_into()
+            .map_err(|_| "unexpected column count from step_payload query".to_owned())?;
+        let step_type = as_u64(&step_type).ok_or_else(|| "invalid steps.step_type value".to_owned())?;
+        let payload = decode_blob(payload)?;
+        out.push((step_type, payload));
+    }
+    Ok(out)
+}
+
 /// Decodes the row returned by `SELECT step_type, step_payload FROM steps ORDER BY idx DESC LIMIT 1`.
 pub(crate) fn decode_last_step(rows: Vec<Vec<SqliteValue>>) -> Result<Option<(u64, Vec<u8>)>, String> {
-    let Some(row) = rows.into_iter().next() else {
-        return Ok(None);
-    };
-    let [step_type, payload]: [SqliteValue; 2] = row
-        .try_into()
-        .map_err(|_| "unexpected column count from last_step query".to_owned())?;
-    let step_type = as_u64(&step_type).ok_or_else(|| "invalid steps.step_type value".to_owned())?;
-    let payload = decode_blob(payload)?;
-    Ok(Some((step_type, payload)))
+    Ok(decode_step_payloads(rows)?.into_iter().next())
 }
 
 fn decode_blob(value: SqliteValue) -> Result<Vec<u8>, String> {
@@ -329,6 +340,7 @@ impl Recorder {
                 self.unfinished.insert(step.idx);
                 if step.status == RUNNING
                     && running_call_id.is_none()
+                    && step_tool_name(&step.payload).as_deref().is_some_and(tools::is_server_tool)
                     && let Some(call_id) = step_call_id(&step.payload)
                     && !self.mcp_calls.contains_key(&call_id)
                 {
@@ -400,7 +412,13 @@ impl Recorder {
                     }
                 }
                 PLANNER_RESPONSE => {
-                    let calls = planner_call_ids(&step.payload);
+                    let calls: Vec<String> = planner_tool_calls(&step.payload)
+                        .into_iter()
+                        .filter(|(_, tc)| {
+                            tool_call_name(tc).as_deref().is_some_and(tools::is_server_tool)
+                        })
+                        .map(|(id, _)| id)
+                        .collect();
                     if !calls.is_empty() {
                         self.response_calls.clear();
                         self.response_calls.extend(calls);
@@ -694,9 +712,10 @@ fn write_varint(into: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-/// All `ChatToolCall` raw protobuf messages (and their ids) inside a
-/// `PLANNER_RESPONSE` step's `20.7` repeated field, in order.
-pub(crate) fn planner_tool_calls(step_payload: &[u8]) -> Vec<(String, Vec<u8>)> {
+/// All `ChatToolCall` raw protobuf messages inside a `PLANNER_RESPONSE`
+/// step's `20.7` repeated field, in order, regardless of whether an `id` is
+/// present.
+pub(crate) fn planner_raw_tool_calls(step_payload: &[u8]) -> Vec<&[u8]> {
     let Some(fields) = parse_wire(step_payload) else {
         return Vec::new();
     };
@@ -709,9 +728,8 @@ pub(crate) fn planner_tool_calls(step_payload: &[u8]) -> Vec<(String, Vec<u8>)> 
             for pf in p_fields {
                 if pf.number == 7
                     && let WireValue::Bytes(tc) = pf.value
-                    && let Some(id) = tool_call_id(tc)
                 {
-                    out.push((id, tc.to_owned()));
+                    out.push(tc);
                 }
             }
         }
@@ -719,19 +737,35 @@ pub(crate) fn planner_tool_calls(step_payload: &[u8]) -> Vec<(String, Vec<u8>)> 
     out
 }
 
-/// The call ids declared by a `PLANNER_RESPONSE` step (`20.7[].1`), in order.
-pub(crate) fn planner_call_ids(step_payload: &[u8]) -> Vec<String> {
-    planner_tool_calls(step_payload)
+/// All `ChatToolCall` raw protobuf messages (and their ids) inside a
+/// `PLANNER_RESPONSE` step's `20.7` repeated field, in order.
+pub(crate) fn planner_tool_calls(step_payload: &[u8]) -> Vec<(String, Vec<u8>)> {
+    planner_raw_tool_calls(step_payload)
         .into_iter()
-        .map(|(id, _)| id)
+        .filter_map(|tc| tool_call_id(tc).map(|id| (id, tc.to_owned())))
         .collect()
 }
 
-/// The `metadata.tool_call.id` (`5.4.1`) of any tool step (`GENERIC = 132`,
-/// `LIST_RESOURCES = 51`, `READ_RESOURCE = 52`, etc.).
-pub(crate) fn step_call_id(step_payload: &[u8]) -> Option<String> {
-    let fields = parse_wire(step_payload)?;
-    for field in fields {
+/// Whether a `PLANNER_RESPONSE` step carries non-empty assistant text in
+/// `20.1` (`response`) or `20.8` (`modified_response`).
+pub(crate) fn planner_has_text(step_payload: &[u8]) -> bool {
+    let Some(fields) = parse_wire(step_payload) else {
+        return false;
+    };
+    fields.into_iter().any(|field| {
+        field.number == 20
+            && matches!(field.value, WireValue::Bytes(planner) if parse_wire(planner).is_some_and(|p_fields| {
+                p_fields.into_iter().any(|pf| {
+                    matches!(pf.number, 1 | 8)
+                        && matches!(pf.value, WireValue::Bytes(bytes) if !bytes.is_empty())
+                })
+            }))
+    })
+}
+
+/// The `metadata.tool_call` (`5.4`) raw protobuf message of a tool step.
+fn step_tool_call(step_payload: &[u8]) -> Option<&[u8]> {
+    for field in parse_wire(step_payload)? {
         if field.number == 5
             && let WireValue::Bytes(meta) = field.value
         {
@@ -739,7 +773,7 @@ pub(crate) fn step_call_id(step_payload: &[u8]) -> Option<String> {
                 if mf.number == 4
                     && let WireValue::Bytes(tc) = mf.value
                 {
-                    return tool_call_id(tc);
+                    return Some(tc);
                 }
             }
         }
@@ -747,13 +781,149 @@ pub(crate) fn step_call_id(step_payload: &[u8]) -> Option<String> {
     None
 }
 
+/// The `metadata.tool_call.id` (`5.4.1`) of any tool step (`GENERIC = 132`,
+/// `LIST_RESOURCES = 51`, `READ_RESOURCE = 52`, etc.).
+pub(crate) fn step_call_id(step_payload: &[u8]) -> Option<String> {
+    tool_call_id(step_tool_call(step_payload)?)
+}
+
+/// The `metadata.tool_call.name` (`5.4.2`) of any tool step.
+pub(crate) fn step_tool_name(step_payload: &[u8]) -> Option<String> {
+    tool_call_name(step_tool_call(step_payload)?)
+}
+
 /// The `id` (field `1`) of a `ChatToolCall` protobuf message.
 pub(crate) fn tool_call_id(tc: &[u8]) -> Option<String> {
-    for field in parse_wire(tc)? {
-        if field.number == 1
+    string_field(tc, 1)
+}
+
+/// The `name` (field `2`) of a `ChatToolCall` protobuf message.
+pub(crate) fn tool_call_name(tc: &[u8]) -> Option<String> {
+    string_field(tc, 2)
+}
+
+/// Formats a `search_web` query with its optional `domain` restriction.
+pub(crate) fn format_search_query(query: Option<&str>, domain: Option<&str>) -> Option<String> {
+    let query = query.map(str::trim).filter(|text| !text.is_empty());
+    let domain = domain.map(str::trim).filter(|text| !text.is_empty());
+    match (query, domain) {
+        (Some(query), Some(domain)) => {
+            if query.to_ascii_lowercase().contains("site:") {
+                Some(query.to_owned())
+            } else {
+                Some(format!("site:{domain} {query}"))
+            }
+        }
+        (Some(query), None) => Some(query.to_owned()),
+        (None, Some(domain)) => Some(format!("site:{domain}")),
+        (None, None) => None,
+    }
+}
+
+/// Extracts the formatted query and deduplicated sources from a finished
+/// `search_web` step (`GENERIC = 132` field `140.2.6`, or `SEARCH_WEB = 33`
+/// field `42`).
+pub(crate) fn search_web_sources(
+    step_type: u64,
+    step_payload: &[u8],
+) -> (Option<String>, Vec<SearchSource>) {
+    let Some(fields) = parse_wire(step_payload) else {
+        return (None, Vec::new());
+    };
+    if step_type == SEARCH_WEB {
+        for field in fields {
+            if field.number == 42
+                && let WireValue::Bytes(search) = field.value
+            {
+                return decode_search_web_message(search, 1, 3, 2);
+            }
+        }
+        return (None, Vec::new());
+    }
+    for field in fields {
+        if field.number == 140
+            && let WireValue::Bytes(generic) = field.value
+            && let Some(g_fields) = parse_wire(generic)
+        {
+            for gf in g_fields {
+                if gf.number == 2
+                    && let WireValue::Bytes(result) = gf.value
+                    && let Some(r_fields) = parse_wire(result)
+                {
+                    for rf in r_fields {
+                        if rf.number == 6
+                            && let WireValue::Bytes(any) = rf.value
+                            && string_field(any, 1)
+                                .as_deref()
+                                .is_some_and(|url| url.ends_with(SEARCH_WEB_TYPE_URL_SUFFIX))
+                            && let Some(value) = bytes_field(any, 2)
+                        {
+                            return decode_search_web_message(value, 1, 2, 3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (None, Vec::new())
+}
+
+/// Decodes a `SearchWeb` (`140.2.6.2`) or `CortexStepSearchWeb` (`42`)
+/// message into its formatted query and deduplicated `KnowledgeBaseItem`
+/// sources (`url` field `3`, `title` field `4`).
+fn decode_search_web_message(
+    bytes: &[u8],
+    query_field: u64,
+    domain_field: u64,
+    documents_field: u64,
+) -> (Option<String>, Vec<SearchSource>) {
+    let Some(fields) = parse_wire(bytes) else {
+        return (None, Vec::new());
+    };
+    let mut query: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut seen = HashSet::new();
+    let mut sources = Vec::new();
+    for field in fields {
+        let WireValue::Bytes(raw) = field.value else {
+            continue;
+        };
+        if field.number == query_field {
+            if let Ok(text) = std::str::from_utf8(raw) {
+                query = Some(text.to_owned());
+            }
+        } else if field.number == domain_field {
+            if let Ok(text) = std::str::from_utf8(raw) {
+                domain = Some(text.to_owned());
+            }
+        } else if field.number == documents_field
+            && let Some(url) = string_field(raw, 3)
+        {
+            let url = url.trim().to_owned();
+            if (url.starts_with("http://") || url.starts_with("https://"))
+                && seen.insert(url.clone())
+            {
+                let title = string_field(raw, 4)
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
+                sources.push(SearchSource { url, title });
+            }
+        }
+    }
+    (format_search_query(query.as_deref(), domain.as_deref()), sources)
+}
+
+fn string_field(message: &[u8], number: u64) -> Option<String> {
+    let bytes = bytes_field(message, number)?;
+    String::from_utf8(bytes.to_owned()).ok()
+}
+
+fn bytes_field(message: &[u8], number: u64) -> Option<&[u8]> {
+    for field in parse_wire(message)? {
+        if field.number == number
             && let WireValue::Bytes(bytes) = field.value
         {
-            return String::from_utf8(bytes.to_owned()).ok();
+            return Some(bytes);
         }
     }
     None

@@ -395,8 +395,8 @@ impl MediaPatch {
 }
 
 /// The switches of the vendor's own searches, each null when the entry's
-/// vendor has no such search, and on from the start: Web Search
-/// for Codex, Claude Code and Grok Build, X Search for Grok Build.
+/// vendor has no such search, and on from the start: Web Search for Codex,
+/// Claude Code, Antigravity and Grok Build, X Search for Grok Build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EntrySearch {

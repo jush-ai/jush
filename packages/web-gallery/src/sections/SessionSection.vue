@@ -2280,7 +2280,7 @@ onBeforeUnmount(() => {
 
       <GallerySection
         title="ModelSelector"
-        note="The model dropdown aligns to the trigger’s right edge, extending to the left. A new conversation inherits the saved model, reasoning and Fast Mode; the product adapter persists this preference to the backend. When a model offers Persistent reasoning, it sits at the bottom of the Reasoning submenu below a divider with an infinity icon on root conversations, and is omitted on subagent profiles and the small model. A model of 500K or more offers a Context row: the limit is the user’s for that model in every conversation, so the context specimens share one store, and the usage indicator counts against the limit."
+        note="The model dropdown aligns to the trigger’s right edge, extending to the left. A new conversation inherits the saved model, reasoning and Fast Mode; the product adapter persists this preference to the backend. When a model offers Persistent reasoning, it sits at the bottom of the Reasoning submenu below a divider with an infinity icon. A model of 500K or more offers a Context row: the limit is the user’s for that model in every conversation, so the context specimens share one store, and the usage indicator counts against the limit."
       >
         <div class="specimen-stack">
           <GallerySpecimen variant="new conversation · saved choice">

@@ -11,7 +11,7 @@ use std::str::FromStr;
 use jush_agent_tools::{ConversationProfiles, OfferedChild, OfferedSubagents};
 use jush_core_device_access::transition::ChangeRefusal;
 use jush_plugin_interface::{OfferedModel, SubagentOffer};
-use jush_shared_types::{ContextChoice, EFFORT_OFF, ModelSelection, PERSISTENT_EFFORT, THINKING_OFF, UnavailableSetting};
+use jush_shared_types::{ContextChoice, EFFORT_OFF, ModelSelection, THINKING_OFF, UnavailableSetting};
 use jush_web_api_protocol::conversations::ModelSettings;
 use jush_web_api_protocol::ids::ConversationId;
 
@@ -101,9 +101,6 @@ impl Core {
             }),
             service_tier_id: model.tier.clone(),
         };
-        if chosen.thinking_effort.as_deref() == Some(PERSISTENT_EFFORT) {
-            return Err("persistent mode is available only on root conversations; change the profile's effort".to_owned());
-        }
         let selection = self.chosen_selection(&chosen).await.map_err(|refusal| match refusal {
             ChangeRefusal::SettingUnavailable(UnavailableSetting::Effort(effort)) => {
                 format!("model \"{id}\" does not offer the effort \"{effort}\"; change the profile's effort")

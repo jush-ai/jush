@@ -1641,12 +1641,14 @@ impl AgentSession {
     /// A runtime fork of the session's current runtime, when that runtime
     /// serves the provider entry `provider_id`.
     ///
-    /// The fork has the same provider and configuration and none of its
-    /// execution state. It is none when the runtime serves another entry. A run
-    /// in progress holds the runtime, so the fork waits until it is back.
+    /// The fork has the same provider and model configuration and none of its
+    /// execution state. It is none when the runtime serves another entry or
+    /// another model (whose cached wire facts differ). A run in progress holds
+    /// the runtime, so the fork waits until it is back.
     pub async fn fork_runtime_for(
         &self,
         provider_id: &str,
+        model_id: &str,
     ) -> Result<Option<Box<dyn ProviderRuntime>>, AdmissionError> {
         loop {
             let returned = self.shared.runtime_returned.notified();
@@ -1657,7 +1659,7 @@ impl AgentSession {
                     return Some(Err(AdmissionError::Closed));
                 }
                 // The runtime serves the selection the last request landed.
-                if core.model.provider_id != provider_id {
+                if core.model.provider_id != provider_id || core.model.model.id != model_id {
                     return Some(Ok(None));
                 }
                 core.provider.held().map(|runtime| Ok(Some(runtime.fresh())))

@@ -195,16 +195,10 @@ pub const THINKING_OFF: &str = "disabled";
 /// The word an agent's commands say and take for [`THINKING_OFF`].
 pub const EFFORT_OFF: &str = "off";
 
-/// The catalog effort name for persistent reasoning, which is root-only and
-/// never inherited or configured on subagents or small models.
+/// The catalog effort name for persistent reasoning.
 pub const PERSISTENT_EFFORT: &str = "persistent";
 
-/// Preferred fixed effort when clamping a persistent selection for a subagent
-/// or small model; falls back to the highest non-persistent effort in the
-/// model's capabilities when not offered.
-const NON_PERSISTENT_FALLBACK: &str = "xhigh";
-
-/// Preferred fixed effort when clamping a persistent selection for a
+/// Preferred fixed effort when clamping a persistent selection for an internal
 /// compaction summary request; falls back to the lowest non-persistent effort
 /// in the model's capabilities when not offered.
 const COMPACTION_PERSISTENT_EFFORT: &str = "low";
@@ -225,20 +219,9 @@ impl ModelSelection {
     }
 
     /// Returns this selection unchanged unless it selects [`PERSISTENT_EFFORT`],
-    /// in which case it clamps to `"xhigh"` when offered, else the highest
-    /// non-persistent effort the model lists, else no thinking setting.
-    pub fn without_persistent(self) -> Self {
-        self.clamp_persistent(NON_PERSISTENT_FALLBACK, false)
-    }
-
-    /// Returns this selection unchanged unless it selects [`PERSISTENT_EFFORT`],
     /// in which case it clamps to `"low"` when offered, else the lowest
     /// non-persistent effort the model lists, else no thinking setting.
-    pub fn without_persistent_low(self) -> Self {
-        self.clamp_persistent(COMPACTION_PERSISTENT_EFFORT, true)
-    }
-
-    fn clamp_persistent(mut self, preferred: &str, prefer_lowest_fallback: bool) -> Self {
+    pub fn without_persistent_low(mut self) -> Self {
         if self.thinking_effort() != Some(PERSISTENT_EFFORT) {
             return self;
         }
@@ -250,18 +233,11 @@ impl ModelSelection {
             };
             let chosen = efforts
                 .iter()
-                .find(|effort| effort.as_str() == preferred)
+                .find(|effort| effort.as_str() == COMPACTION_PERSISTENT_EFFORT)
                 .or_else(|| {
-                    if prefer_lowest_fallback {
-                        efforts
-                            .iter()
-                            .find(|effort| effort.as_str() != PERSISTENT_EFFORT)
-                    } else {
-                        efforts
-                            .iter()
-                            .rev()
-                            .find(|effort| effort.as_str() != PERSISTENT_EFFORT)
-                    }
+                    efforts
+                        .iter()
+                        .find(|effort| effort.as_str() != PERSISTENT_EFFORT)
                 })?;
             Some(chosen.clone())
         });

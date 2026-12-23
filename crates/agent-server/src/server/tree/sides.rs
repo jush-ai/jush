@@ -225,11 +225,6 @@ impl<H: DeviceResolver> Tree<H> {
                 .prepare_fork(ForkEnd::Side(&of.block))
                 .await
                 .map_err(|error| AskError::Target(error.to_string()))?;
-            // Side questions are brief root-forked queries and never inherit
-            // persistent mode; clamping here, with the notice of a plugin that
-            // guides the effort (`side` in its context request), keeps the
-            // forked prefix cacheable.
-            seed.checkpoint.state.model = seed.checkpoint.state.model.without_persistent();
             // Its first message's turn is the side question's own id, which
             // names that message to a page whatever pages it holds.
             let turn = TurnId::try_from(id.as_str()).map_err(|error| AskError::Target(error.to_string()))?;

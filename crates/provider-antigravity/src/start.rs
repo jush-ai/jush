@@ -13,12 +13,14 @@
 //!   process of the account shares one sign-in.
 //! - A session's processes run Jush's agent, a custom agent whose prompt is
 //!   the request's system prompt, whose one MCP server is Jush's
-//!   (`tools.rs`) and which has none of `agy`'s own tools; the process that
-//!   makes a session for its history to be written into has the agent and
-//!   no server (`history.rs`).
+//!   (`tools.rs`) and which exposes only `search_web` when web search is
+//!   enabled for the request (and none of `agy`'s other built-in tools);
+//!   the process that makes a session for its history to be written into
+//!   has the same agent definition and no server (`history.rs`).
 //! - `agy` asks before every call it does not allow by itself, and Jush
-//!   allows only its own tools' (`live.rs`): the machine holds every
-//!   account's sign-in, which no model may read.
+//!   allows only its own MCP tools and, when enabled, `search_web`
+//!   (`live.rs`): the account's device holds its sign-in, which no model
+//!   may read.
 //! - A usage read runs `agy --print /usage`, which prints the account's usage
 //!   and ends (`quota.rs`).
 //! - No API key in the machine's environment reaches `agy`, so the account
@@ -38,9 +40,9 @@ use bytes::Bytes;
 use jush_device_interface::{SpawnEnv, SpawnRequest};
 use jush_provider_subscription_cli::{CliSite, CliStart};
 
-use crate::CLI;
 use crate::account::SIGN_IN;
 use crate::tools;
+use crate::{CLI, WEB_SEARCH};
 
 /// The name of Jush's agent, and of its file in the process's directory, its
 /// working directory, where `agy` finds the agent it starts with.
@@ -128,21 +130,31 @@ pub(crate) fn usage(site: &CliSite) -> CliStart {
 }
 
 /// The request that starts a process at `site` that makes a session of Jush's
-/// agent, with `system_prompt` as its prompt, for its history to be written
-/// into: it has no MCP server, since it makes no model request.
-pub(crate) fn maker(site: &CliSite, system_prompt: &str) -> CliStart {
+/// agent, with `system_prompt` as its prompt and `web_search` matching the
+/// process that will load it, for its history to be written into: it has no
+/// MCP server, since it makes no model request.
+pub(crate) fn maker(site: &CliSite, system_prompt: &str, web_search: bool) -> CliStart {
     let mut start = acp(site, agent_args(), false);
-    start.files.push((AGENT_FILE.to_owned(), agent(system_prompt)));
+    start
+        .files
+        .push((AGENT_FILE.to_owned(), agent(system_prompt, web_search)));
     start
 }
 
 /// The request that starts a session's process at `site`, kept between its
 /// turns, with Jush's agent and its tools; `session` is a session's database
 /// with its history, by its id, which the process loads.
-pub(crate) fn turn(site: &CliSite, system_prompt: &str, session: Option<(&str, Bytes)>) -> CliStart {
+pub(crate) fn turn(
+    site: &CliSite,
+    system_prompt: &str,
+    web_search: bool,
+    session: Option<(&str, Bytes)>,
+) -> CliStart {
     let home = home(site);
     let mut start = acp(site, agent_args(), true);
-    start.files.push((AGENT_FILE.to_owned(), agent(system_prompt)));
+    start
+        .files
+        .push((AGENT_FILE.to_owned(), agent(system_prompt, web_search)));
     start.files.push((tools::CONFIG.to_owned(), tools::config(&home)));
     if let Some((id, database)) = session {
         start.files.push((format!("{CONVERSATIONS}/{id}.db"), database));
@@ -194,11 +206,12 @@ fn agent_args() -> Vec<String> {
     ["--agent", AGENT].map(String::from).to_vec()
 }
 
-/// Jush's agent: Jush's MCP server and none of `agy`'s tools, never a
-/// subagent of another, and `system_prompt` as its prompt.
+/// Jush's agent: Jush's MCP server and only `search_web` when `web_search` is
+/// enabled, never a subagent of another, and `system_prompt` as its prompt.
 ///
-/// `agy`'s `read_file` would read only the machine `agy` runs on, never the
-/// user's devices, yet the model takes it for a reader of the user's files.
+/// `agy`'s `read_file` would read only the device `agy` runs on, which need
+/// not be one the conversation works on, yet the model takes it for a reader
+/// of the conversation's files.
 /// The one thing only it reads is what `agy` saves of a tool result over
 /// 10,240 bytes: an image of a result reaches the model in a prompt instead
 /// (`live.rs`).
@@ -207,9 +220,14 @@ fn agent_args() -> Vec<String> {
 /// agent's prompt, about 2,100 tokens a request (measured): its workspace,
 /// artifact, messaging and link-style instructions, which name `agy`'s own
 /// directories and ways and contradict Jush's prompt.
-fn agent(system_prompt: &str) -> Bytes {
+fn agent(system_prompt: &str, web_search: bool) -> Bytes {
+    let tools = if web_search {
+        format!("[{WEB_SEARCH}]")
+    } else {
+        "[]".to_owned()
+    };
     let header = format!(
-        "---\nname: {AGENT}\ndescription: Jush's agent.\ntools: []\nmcpServers:\n  - name: {}\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\n---\n",
+        "---\nname: {AGENT}\ndescription: Jush's agent.\ntools: {tools}\nmcpServers:\n  - name: {}\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\n---\n",
         tools::SERVER
     );
     Bytes::from(format!("{header}{system_prompt}\n"))

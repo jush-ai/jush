@@ -247,6 +247,7 @@ function gallerySearch(family: string): MockProvider['search'] {
   switch (family) {
     case 'grok-build':
       return { web: true, x: false, images: true, videos: true }
+    case 'antigravity':
     case 'codex':
     case 'claude-code':
       return { web: true, x: null, images: null, videos: null }

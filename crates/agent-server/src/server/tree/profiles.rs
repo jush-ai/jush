@@ -740,8 +740,7 @@ fn parents_model<H: DeviceResolver>(owner: &Node<H>) -> (ModelSelection, Option<
     let model = record
         .model
         .clone()
-        .unwrap_or_else(|| owner.session().latest_model())
-        .without_persistent();
+        .unwrap_or_else(|| owner.session().latest_model());
     (model, record.context_limit)
 }
 

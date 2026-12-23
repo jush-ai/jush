@@ -14,8 +14,6 @@ import { profileContextChoice, profileContextOptions } from '../agent/context-li
 import {
   applyModelChange,
   initialModelSettings,
-  nonPersistentEffort,
-  PERSISTENT_EFFORT,
   type ModelSettings,
   type ModelSettingsChange,
 } from '../agent/model-selection'
@@ -74,18 +72,12 @@ const emit = defineEmits<{
   delete: []
 }>()
 
-/** The draft as the dialog edits it: blank instructions stand for none, and a legacy persistent effort clamps to the fixed effort the backend runs. */
+/** The draft as the dialog edits it: blank instructions stand for none. */
 function fields(profile: SettingsSubagentDraft) {
-  const model = profile.model && profile.model.thinkingEffort === PERSISTENT_EFFORT
-    ? {
-        ...profile.model,
-        thinkingEffort: nonPersistentEffort(ownModel(profile.model)),
-      }
-    : profile.model
   return {
     name: profile.name,
     description: profile.description,
-    model,
+    model: profile.model,
     contextLimit: profile.contextLimit,
     instructions: profile.instructions ?? '',
     canSpawn: profile.canSpawn,
@@ -243,7 +235,6 @@ const title = computed(() => (props.mode === 'create' ? t('profile.new') : t('pr
                   :settings="draft.model"
                   :stand-in="parentChoice"
                   without-context
-                  without-persistent
                   @stand-in="chooseParentModel"
                   @change="changeModel"
                 />

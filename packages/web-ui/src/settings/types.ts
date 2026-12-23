@@ -571,8 +571,8 @@ export interface SettingsProviderEntry {
   media: { [K in SettingsMediaKind]: SettingsEntryMedia<K> }
   /**
    * The switches of its vendor's own searches, each null when the vendor has
-   * no such search: Web Search for Codex, Claude Code and Grok Build, X Search
-   * for Grok Build.
+   * no such search: Web Search for Codex, Claude Code, Antigravity and Grok
+   * Build, X Search for Grok Build.
    */
   search: SettingsEntrySearch
   /**
