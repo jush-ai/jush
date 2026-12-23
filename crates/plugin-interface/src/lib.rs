@@ -73,7 +73,7 @@ pub use conversations::{
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled, decode_args};
 pub use port::{
     CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
-    DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,
+    CoreDevice, DeviceFacts, GitEntry, GitFile, GitRefusal, GitTree, Machine, MachineGpu, MachineUsage,
     DeviceReport, StoredReport, StoredValue,
 };
 pub use providers::{
@@ -83,7 +83,7 @@ pub use providers::{
     MadeVideo, MediaListing, MediaModel, MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PriceRate, Unable,
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };
-pub use request::{PluginError, Reply, Request, RunAction, RunMessage, SourceBlock, WatchSubject};
+pub use request::{PluginError, Reply, Request, RunAction, RunMessage, ShellDevice, SourceBlock, WatchSubject};
 pub use subagents::{OfferedModel, OfferedProfile, SubagentOffer};
 /// What a project or home search names to watch (`Reply::Search`).
 pub use jush_web_api_protocol::files::SubscriptionKind;

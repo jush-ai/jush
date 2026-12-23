@@ -1030,9 +1030,10 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         })
     }
 
-    /// The `shell` tool, and only it.
+    /// The `shell` tool, and only it, with its field `device` while the
+    /// product names other devices.
     fn tools(&self) -> Arc<[ToolDefinition]> {
-        definitions()
+        definitions(self.devices.names_devices())
     }
 
     /// None for a side question, which is no agent.

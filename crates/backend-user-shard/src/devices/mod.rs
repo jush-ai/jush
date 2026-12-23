@@ -32,10 +32,10 @@ use std::time::Duration;
 
 use jush_backend_product_store::devices::{DeviceOrigin, ProductDevice};
 use jush_core::Core;
-use jush_core_device_access::device_commands::DeviceFacts;
 use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
 use jush_core_sync::Part;
+use jush_plugin_devices::server::ServerFacts;
 use jush_runner_protocol::installation::start_command;
 use jush_web_api_protocol::devices::{
     DeviceDto, DeviceKind, DeviceLogo, DeviceMark, DeviceState, ListedDevice, ListedDeviceState,
@@ -43,6 +43,7 @@ use jush_web_api_protocol::devices::{
 use jush_web_api_protocol::ids::DeviceId;
 
 use crate::list::{ConversationList, projects_changed};
+use crate::port_forwards;
 use crate::server_starter::{ServerCore, ServerSide};
 use expiry::EphemeralExpiry;
 use updates::RunnerUpdates;
@@ -170,12 +171,12 @@ fn listed(core: &Core, record: DeviceRecord, row: ProductDevice) -> ListedDevice
 
 /// What the server knows of the user's devices that `jush device` tells the
 /// agent.
-pub(crate) async fn facts(core: &Core) -> Result<DeviceFacts, StorageError> {
+pub(crate) async fn facts(core: &Core) -> Result<ServerFacts, StorageError> {
     let store = ConversationList::of(core).store();
     let updates = &DeviceSide::of(core).updates;
-    let mut facts = DeviceFacts {
+    let mut facts = ServerFacts {
         cloud: store.cloud(),
-        ..DeviceFacts::default()
+        ..ServerFacts::default()
     };
     for row in store.devices().await? {
         if updates.shows(&row.id) {
@@ -246,5 +247,7 @@ pub(crate) async fn removed(core: &Core, device: &DeviceId) -> Result<Vec<String
     let store = ConversationList::of(core).store();
     let projects = store.projects().await?;
     projects_changed(core, store.remove_device(device.clone()).await?);
+    // Its port forwards went with its row.
+    port_forwards::give(core).await?;
     Ok(projects.into_iter().filter(|project| project.device == *device).map(|project| project.name).collect())
 }

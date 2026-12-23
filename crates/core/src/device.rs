@@ -10,12 +10,11 @@ use std::sync::Arc;
 use jush_agent_store::Placement;
 use jush_core_blobs::blobs::UserBlobs;
 use jush_core_device_access::account_machines::AccountMachines;
-use jush_core_device_access::device_commands::{DeviceFacts, PairOptions};
 use jush_core_device_access::keeper::{Asks, DeviceHold, DeviceKeeper, StartError};
 use jush_core_store::store::CoreStore;
 use jush_core_store::conversation_index::ConversationChange;
-use jush_core_store::StorageError;
 use jush_core_store::conversations::ConversationDb;
+use jush_core_store::StorageError;
 use jush_core_device_access::{conversation_of, root_of};
 use jush_core_device_access::transition::{ChangeRefusal, Switched};
 use jush_core_sync::Part;
@@ -26,7 +25,6 @@ use jush_core_device_access::plugin_files::{DirectorySets, PluginInstalls};
 use jush_runner_client::{Pipes, RemoteDevice};
 use jush_core_devices::devices::Devices;
 use jush_core_devices::packages::Packages;
-use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_core_devices::router::CommandRouter;
 use jush_shared_types::Clock;
 use jush_web_api_protocol::conversations::ConversationTarget;
@@ -77,19 +75,6 @@ impl DeviceCore for Core {
         self.services.packages.as_ref()
     }
 
-    fn pair<'a>(&'a self, code: &'a str, options: PairOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
-        self.starter().pair(code, options)
-    }
-
-    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<Vec<String>, String>> {
-        let core = Core::this(self);
-        Box::pin(async move { core.remove_device(device).await.map_err(|error| error.to_string()) })
-    }
-
-    fn install_commands(&self) -> Option<InstallCommands> {
-        self.starter().install_commands()
-    }
-
     fn tasks(&self) -> &TaskTracker {
         &self.tasks
     }
@@ -104,14 +89,6 @@ impl DeviceCore for Core {
 
     fn account_machines(&self) -> Option<Rc<dyn AccountMachines>> {
         self.starter().account_machines()
-    }
-
-    fn device_facts(&self) -> LocalBoxFuture<'_, Result<DeviceFacts, StorageError>> {
-        self.starter().device_facts()
-    }
-
-    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceId, String>> {
-        self.starter().cloud_device()
     }
 
     fn this(&self) -> Rc<dyn DeviceCore> {
@@ -219,21 +196,6 @@ impl DeviceCore for Core {
         placement: Placement,
     ) -> LocalBoxFuture<'a, Result<(), String>> {
         Box::pin(async move { self.agent.move_agent(&root_of(conversation), node, placement).await })
-    }
-
-    fn port_forwards(&self) -> LocalBoxFuture<'_, Result<Vec<jush_web_api_protocol::port_forwards::PortForwardDto>, String>> {
-        Box::pin(async move { self.port_forward_list().await.map_err(|error| error.to_string()) })
-    }
-
-    fn add_port_forward(
-        &self,
-        patch: jush_web_api_protocol::port_forwards::PortForwardPatch,
-    ) -> LocalBoxFuture<'_, Result<jush_web_api_protocol::port_forwards::PortForwardDto, String>> {
-        Box::pin(async move { self.create_port_forward(patch).await.map_err(|error| error.to_string()) })
-    }
-
-    fn remove_port_forward(&self, id: jush_web_api_protocol::ids::PortForwardId) -> LocalBoxFuture<'_, Result<(), String>> {
-        Box::pin(async move { Core::remove_port_forward(self, id).await.map_err(|error| error.to_string()) })
     }
 }
 

@@ -45,8 +45,8 @@
 //! starts idle, with no queue, pending steer, edit receipt, child, running
 //! command or wait for the user.
 //!
-//! Attached devices are copied as configuration, but a device revoked before
-//! publication is left out, as its revocation detached it from the source.
+//! The devices the source reached are not the destination's: its work left
+//! nothing there.
 //!
 //! The destination's execution-context revision starts where the source's
 //! stood, so the context blocks its copied transcript holds are older than any
@@ -56,7 +56,7 @@ use jush_core_store::store::CoreStore;
 use jush_web_api_protocol::ids::UserId;
 use jush_agent_session::ForkError;
 use jush_core_store::StorageError;
-use jush_core_store::conversation_index::{AttachedDevice, ConversationRecord};
+use jush_core_store::conversation_index::ConversationRecord;
 use jush_core_store::forks::{ForkMetadata, ForkOperation, ForkPoint};
 use jush_core_store::tree;
 use jush_core_store::{command_outputs, conversation_attachments, sequences};
@@ -189,11 +189,6 @@ impl Core {
                         plugin_versions: source.plugin_versions.clone(),
                         context_limit: source.context_limit,
                         created_at: services.clock.now(),
-                        attached_devices: store.attached_devices(source.id.clone())
-                            .await?
-                            .iter()
-                            .map(AttachedDevice::record)
-                            .collect(),
                         context_version: source.context_version,
                     },
                 };

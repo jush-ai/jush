@@ -59,7 +59,7 @@ import { sideQuestions, type SideQuestions } from './side-questions'
 /** A plugin's part of one conversation: its state, and its methods about it. */
 export interface ConversationPlugins {
   state(plugin: string): Promise<PluginStateAnswer>
-  /** Calls the plugin's method `method` about the conversation, of its attached `device` when named. */
+  /** Calls the plugin's method `method` about the conversation, on `device`, another one the conversation reached, when named. */
   call(plugin: string, method: string, input?: unknown, options?: { device?: string }): Promise<unknown>
 }
 
@@ -361,11 +361,6 @@ export class Conversation {
   /** What the calls of the last hour or day cost, by agent. */
   cost(window: CostWindow): Promise<RecentCost> {
     return this.routes.json('GET', `/conversations/${segment(this.id)}/cost/recent${query({ window })}`, recentCostSchema)
-  }
-
-  /** Detaches the device `device` the conversation brought in. */
-  detach(device: string): Promise<void> {
-    return this.routes.send('DELETE', `/conversations/${segment(this.id)}/devices/${segment(device)}`)
   }
 
   /**

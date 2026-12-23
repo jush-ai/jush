@@ -19,6 +19,7 @@ import {
   replySchema,
   type Commands,
   type ContextBlockKind,
+  type ConversationTarget,
   type Group,
   type HostMessage,
   type Leaf,
@@ -28,6 +29,7 @@ import {
   type Placement,
   type PluginError,
   type PluginMessage,
+  type ShellDevice,
   type SubagentOffer,
   type PortAnswer,
   type PortMessage,
@@ -147,7 +149,11 @@ export interface PluginDefinition {
   onConversationCreated?(request: Extract<PluginRequest, { type: 'conversation_created' }>, port: PluginPort): Promise<void>
   onConversationDeleted?(request: Extract<PluginRequest, { type: 'conversation_deleted' }>, port: PluginPort): Promise<void>
   onConversationForked?(request: Extract<PluginRequest, { type: 'conversation_forked' }>, port: PluginPort): Promise<void>
-  /** A conversation works in another directory from now on, `directory` on `device`, such as after `jush device move`. */
+  /**
+   * A conversation works in another directory from now on, `directory` on
+   * `device`, such as after `conversation.update`; it worked in
+   * `fromDirectory` on `fromDevice` until then.
+   */
   onConversationMoved?(request: Extract<PluginRequest, { type: 'conversation_moved' }>, port: PluginPort): Promise<void>
   /**
    * A conversation started or stopped running, with the main agent's latest
@@ -198,6 +204,19 @@ export interface PluginDefinition {
     request: Extract<PluginRequest, { type: 'readable_history' }>,
     port: PluginPort,
   ): Promise<boolean> | boolean
+  /**
+   * Where a `shell` call that names the device `name` runs. The agents'
+   * `shell` tool has the field `device` while a plugin has it. It answers a
+   * device of the core, starting in `directory` there or in its home for
+   * none, `{ refuse: reason }`, which the agent reads as the call's failure,
+   * or nothing, which leaves the call to the next plugin; a call no plugin
+   * answers is refused. An error it throws refuses the call with the error's
+   * message, and so does no answer within 10 seconds.
+   */
+  shellDevice?(
+    request: Extract<PluginRequest, { type: 'shell_device' }>,
+    port: PluginPort,
+  ): Promise<ShellDevice | void> | ShellDevice | void
   /** Every user has it on, and no one can turn it off. */
   fixed?: boolean
 }
@@ -258,6 +277,7 @@ export function definePlugin(definition: PluginDefinition): Plugin {
     ...(definition.beforeRun === undefined ? {} : { beforeRun: true }),
     ...(definition.subagents === undefined ? {} : { subagents: true }),
     ...(definition.readableHistory === undefined ? {} : { readableHistory: true }),
+    ...(definition.shellDevice === undefined ? {} : { shellDevice: true }),
   }
   return { manifest, definition }
 }
@@ -370,6 +390,26 @@ export interface CommandCall extends PluginPort {
   readStdin(): Promise<Uint8Array | null>
   /** Hands the command's job a medium, as a leaf that declares `media` may. */
   medium(facts: MediumFacts, bytes: Uint8Array): Promise<void>
+  /**
+   * Runs `script` on `device`, starting in `directory` there or in its home
+   * for none, and answers its exit status. The script has the command's
+   * standard output, and its standard input unless `stdin` is false; the
+   * bytes go between the two devices, never through the plugin. It stops with
+   * the command.
+   */
+  runOn(run: { device: string; directory?: string; script: string; stdin?: boolean }): Promise<number>
+  /**
+   * Moves the conversation to `target`, as `conversation.update({ target })`
+   * does, or, with `agent`, that subagent alone. Answers the directory it
+   * works in now; undefined when it worked there already.
+   */
+  move(move: { target: ConversationTarget; agent?: string }): Promise<string | undefined>
+  /**
+   * Takes `device` back from the conversation: what the conversation runs
+   * there stops, but what a subagent that works there runs, and its browser
+   * there closes. The files it wrote there stay.
+   */
+  leaveDevice(leave: { device: string }): Promise<void>
 }
 
 /** A request in flight: its port messages' answers, and its cancellation. */
@@ -487,6 +527,21 @@ function commandCall(invocation: RpcInvocation, port: PluginPort): CommandCall {
     }
     return answer.response
   }
+  /** Asks `message`, whose answer is of `type`; a refusal throws, in the core's words. */
+  const asked = async <Type extends PortAnswer['type']>(
+    message: PortMessage,
+    type: Type,
+  ): Promise<Extract<PortAnswer, { type: Type }>> => {
+    const answer = await port.ask(message)
+    if (answer.type === 'refused') {
+      const { refusal } = answer
+      throw new PortFailure('message' in refusal ? refusal.message : `The core refused ${message.type}: ${refusal.type}`, refusal)
+    }
+    if (answer.type !== type) {
+      throw new PortFailure(`The port answered ${answer.type} to ${message.type}`)
+    }
+    return answer as Extract<PortAnswer, { type: Type }>
+  }
   const bytes = (data: string | Uint8Array): Uint8Array<ArrayBuffer> => typeof data === 'string'
     ? new TextEncoder().encode(data)
     : data.buffer instanceof ArrayBuffer
@@ -502,6 +557,9 @@ function commandCall(invocation: RpcInvocation, port: PluginPort): CommandCall {
       return response.type === 'input' ? (response.bytes ?? null) : null
     },
     medium: async (facts, data) => void (await rpc({ type: 'medium', facts, bytes: bytes(data) })),
+    runOn: async (run) => (await asked({ type: 'run_on', ...run }, 'exit')).code,
+    move: async (move) => (await asked({ type: 'move', ...move }, 'moved')).directory ?? undefined,
+    leaveDevice: async (leave) => void (await asked({ type: 'leave_device', ...leave }, 'done')),
   }
 }
 
@@ -587,6 +645,13 @@ async function answer(definition: PluginDefinition, call: PluginRequest, port: P
         throw undeclared('answer to whether a history may be read')
       }
       return { type: 'readable_history', readable: await definition.readableHistory(call, port) }
+    case 'shell_device': {
+      if (definition.shellDevice === undefined) {
+        throw undeclared('answer to where a shell runs')
+      }
+      const device = await definition.shellDevice(call, port)
+      return { type: 'shell_device', ...(device ? { answer: device } : {}) }
+    }
     default:
       throw undeclared(call.type)
   }

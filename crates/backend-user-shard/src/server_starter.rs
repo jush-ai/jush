@@ -7,21 +7,18 @@ use std::sync::Arc;
 use jush_agent_session::AskedTurnEnd;
 use jush_backend_product_store::projects::ProjectsChanged;
 use jush_backend_cloud::CloudSide;
-use jush_backend_cloud::user_core::{CloudOfCore, UserCloud};
+use jush_backend_cloud::user_core::UserCloud;
 use jush_core::extensions::Extensions;
 use jush_core::pool::Opener;
 use jush_core_store::store::CoreStore;
 use jush_core_device_access::account_machines::AccountMachines;
-use jush_core_device_access::device_commands::{DeviceFacts, PairOptions};
 use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
-use jush_backend_runners::install::install_commands;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
 use jush_runner_protocol::wire::LinkedWorktree;
 use jush_shared_gates::SerialGate;
 use jush_shared_types::{BlobRef, SentBy};
-use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::push::PushMessage;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
@@ -30,6 +27,7 @@ use crate::acp::ShownTurns;
 use crate::devices::{self, DeviceSide};
 use crate::list::{ConversationList, projects_changed};
 use crate::page_notifications::PageNotifications;
+use crate::port_forwards;
 use crate::services::Services;
 use jush_core::Core;
 use crate::lent_media::LentJobs;
@@ -218,6 +216,9 @@ pub struct ServerSide {
     /// Held by the command that changes the provider entries
     /// (`plugin_providers.rs`).
     pub(crate) provider_changes: SerialGate,
+    /// Held while the core is given the port forwards that run
+    /// (`port_forwards.rs`).
+    pub(crate) forwards_given: SerialGate,
 }
 
 impl ServerSide {
@@ -230,6 +231,7 @@ impl ServerSide {
             lent_jobs: LentJobs::default(),
             shown_turns: ShownTurns::default(),
             provider_changes: SerialGate::new(),
+            forwards_given: SerialGate::new(),
         }
     }
 
@@ -252,6 +254,16 @@ impl ServerCore for Core {
 }
 
 impl Starter for ServerStarter {
+    fn opened(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(core) = self.core.upgrade() else { return };
+            if let Err(error) = port_forwards::give(&core).await {
+                // They run from the next change on.
+                tracing::error!(event = "port_forwards.read_failed", user = %self.user, error = &error as &dyn std::error::Error, "the core was not given the user's port forwards");
+            }
+        })
+    }
+
     fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
         Some(Rc::new(UserCloud(self.core.upgrade()?)))
     }
@@ -272,40 +284,6 @@ impl Starter for ServerStarter {
         if let Some(core) = self.core.upgrade() {
             devices::left(&core, device);
         }
-    }
-
-    fn device_facts(&self) -> LocalBoxFuture<'_, Result<DeviceFacts, StorageError>> {
-        Box::pin(async move {
-            match self.core.upgrade() {
-                Some(core) => devices::facts(&core).await,
-                None => Ok(DeviceFacts::default()),
-            }
-        })
-    }
-
-    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceId, String>> {
-        Box::pin(async move {
-            let core = self.core.upgrade().ok_or("the core is closing")?;
-            let device = core.cloud_core().cloud_device().await.map_err(|error| error.to_string())?;
-            Ok(device.id)
-        })
-    }
-
-    fn pair<'a>(&'a self, code: &'a str, options: PairOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
-        Box::pin(async move {
-            let core = self.core.upgrade().ok_or("the core is closing")?;
-            let paired = devices::claims::claim(&self.services, &self.user, code, options)
-                .await
-                .map_err(|refusal| devices::claims::told_agent(code, refusal))?;
-            let record = core.store().device(paired.id).await.map_err(|error| error.to_string())?;
-            let record = record.ok_or("the device was removed again")?;
-            Ok(core.devices().dto(record))
-        })
-    }
-
-    fn install_commands(&self) -> Option<InstallCommands> {
-        let backend = self.services.public_url.get()?;
-        Some(install_commands(backend.url()))
     }
 
     fn sign_in_return(&self, plugin: &str) -> Option<url::Url> {
@@ -412,8 +390,9 @@ impl Starter for ServerStarter {
     /// messages and the credentials plugin's requests reach the user's
     /// browsers, the schedules plugin names the owners of its URLs and asks
     /// their addresses, the conversations plugin reads and changes the
-    /// conversation list, and the providers plugin the provider entries. Any of
-    /// them may ask how the list shows a conversation.
+    /// conversation list, the providers plugin the provider entries, and the
+    /// devices plugin the user's devices and port forwards. Any of them may ask
+    /// how the list shows a conversation.
     fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
         use jush_conversation_list_protocol::ListAsk;
         use serde::Deserialize as _;
@@ -438,6 +417,12 @@ impl Starter for ServerStarter {
                     let message =
                         serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
                     crate::plugin_providers::answer(&core, message).await
+                }
+                jush_plugin_devices::PLUGIN => {
+                    let core = self.core.upgrade().ok_or("the core is closing")?;
+                    let message =
+                        serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
+                    crate::plugin_devices::answer(&core, message).await
                 }
                 plugin => Err(format!("the server takes no message from the plugin \"{plugin}\"")),
             }

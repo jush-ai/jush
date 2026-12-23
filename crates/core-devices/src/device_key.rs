@@ -8,7 +8,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 
 /// Whose a device handle is.
 pub(crate) enum DeviceOwner<'a> {
-    /// A conversation's primary or attached device, reached through the
+    /// A conversation's primary device or another it reached, through the
     /// conversation's device access.
     Conversation(&'a ConversationId),
     /// Device access, which touches no conversation's files.

@@ -68,7 +68,7 @@ impl dyn DeviceCore + '_ {
     }
 
     /// A subagent's own device on `device`, which the conversation reaches as
-    /// its primary device, an attached one, or the device a live subagent works
+    /// its primary device, one it reached, or the device a live subagent works
     /// on (`crates/core-device-access/src/access.rs`), and whose shells start
     /// where the device's do, whichever it is. The device access admits it and
     /// lets it go at once, as [`Self::conversation_device`].
@@ -169,7 +169,7 @@ impl dyn DeviceCore + '_ {
             .conversations()
             .slot(id)
             .hold_job(device.clone(), agent, Some(admitted), withdrawal.clone());
-        // A detach that committed since the admission ends it here, before
+        // A leave that committed since the admission ends it here, before
         // it starts.
         self.reaches(id, &device, &withdrawal).await?;
         self.check_installed(&device);
@@ -196,7 +196,7 @@ impl dyn DeviceCore + '_ {
 
     /// Registers a job taken up again after a restart, which runs on the
     /// device `key` names, with its conversation until the answer is dropped,
-    /// so a detach of the device stops it as it stops a job that ran from the
+    /// so a leave of the device stops it as it stops a job that ran from the
     /// start. A device the conversation no longer reaches stops it at once.
     pub async fn hold_adopted(
         &self,
@@ -216,8 +216,8 @@ impl dyn DeviceCore + '_ {
         Some(Box::new(held))
     }
 
-    /// Whether `device` is still the conversation's primary device or one
-    /// attached to it. When it is not, the job's `withdrawal` is made, and
+    /// Whether the conversation still reaches `device`. When it does not, the
+    /// job's `withdrawal` is made, and
     /// the answer is the error that ends the job without starting it. A
     /// withdrawal made already ends it the same way.
     pub(crate) async fn reaches(
@@ -241,7 +241,7 @@ impl dyn DeviceCore + '_ {
             Ok(Some(record)) => record.name,
             _ => device.to_string(),
         };
-        let reason = crate::transition::detached_reason(&name);
+        let reason = crate::transition::left_reason(&name);
         withdrawal.withdraw(&reason);
         Err(DeviceError::new(DeviceErrorKind::Unavailable, reason))
     }
@@ -261,7 +261,7 @@ impl From<DeviceAccessError> for DeviceError {
             DeviceAccessError::Missing
             | DeviceAccessError::Start(_)
             | DeviceAccessError::Refused(
-                Refusal::NotAttached
+                Refusal::NotReached
                 | Refusal::Busy
                 | Refusal::Stopped
                 | Refusal::DeviceGone

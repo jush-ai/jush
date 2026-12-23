@@ -37,19 +37,19 @@ use crate::store::StoreError;
 use crate::store::{MirrorOutcome, WorkOutcome};
 use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
 use jush_command_declarations::NativeOperation;
-use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
+use jush_device_interface::{CommandList, CommandSet, GroupBuilder, JobCaller, PortError, RpcInvocation, RpcPort};
 use jush_plugin_interface::{
     AgentFacts, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Manifest, Reach, RunAction, RunMessage, ScratchFile,
     SmallAsk, SubagentOffer, TranscriptAt, TurnStanding,
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
-    StoredReport, StoredValue, DeviceFacts, DeviceName, GitTree, SourceBlock,
+    StoredReport, StoredValue, CoreDevice, DeviceFacts, GitTree, ShellDevice, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, SentBy, Timestamp, TurnId, opened_assignment};
 use jush_web_api_protocol::attachments::ConversationAttachment;
-use jush_web_api_protocol::conversations::{PluginRevision, TranscriptPage};
+use jush_web_api_protocol::conversations::{ConversationTarget, PluginRevision, TranscriptPage};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::work::{CreateWorkTab, HeldState, WorkChange, WorkEffect, Work};
@@ -185,8 +185,9 @@ pub trait ProductPort {
     /// entries that offer it.
     fn media_models(&self, kind: MediaKind) -> LocalBoxFuture<'_, Result<MediaListing, PortFailure>>;
 
-    /// The user's paired devices, each with whether its runner is connected.
-    fn devices(&self) -> LocalBoxFuture<'_, Result<Vec<DeviceName>, PortFailure>>;
+    /// The core's devices, each with what its runner last reported and
+    /// whether it is connected.
+    fn devices(&self) -> LocalBoxFuture<'_, Result<Vec<CoreDevice>, PortFailure>>;
 
     /// What the user calls `device` and how it writes its paths.
     fn describe_device<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<DeviceFacts, PortFailure>>;
@@ -200,8 +201,8 @@ pub trait ProductPort {
     fn home_searches_changed(&self, plugin: &PluginId);
 
     /// The devices the conversation reaches, as its device access admits
-    /// them: its primary device first, then the attached ones, then those a
-    /// live subagent works on. It asks no device.
+    /// them: its primary device first, then the others it reached, then those
+    /// a live subagent works on. It asks no device.
     fn reached_devices<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, Result<Vec<DeviceId>, PortFailure>>;
 
     /// The commit `url`'s default branch points to, as the user's paired
@@ -396,6 +397,44 @@ pub trait ProductPort {
         agent: Option<NodeId>,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Reach, PortFailure>>;
+
+    /// Runs `script` on `device` for the command `invocation` of
+    /// `conversation`, with the command's standard output and, while
+    /// `stdin`, its standard input; answers the exit status
+    /// ([`PortMessage::RunOn`]). It stops as `rpc` does.
+    fn run_on<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        invocation: &'a RpcInvocation,
+        rpc: &'a RpcPort,
+        script: ScriptOn,
+    ) -> LocalBoxFuture<'a, Result<u8, PortFailure>>;
+
+    /// Moves `conversation` to `target`, or its subagent `agent` alone
+    /// ([`PortMessage::Move`]); answers the directory it works in now, none
+    /// when it worked there already. `cancel` ends it until its commit
+    /// starts.
+    fn move_to<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        target: ConversationTarget,
+        agent: Option<NodeId>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Option<String>, PortFailure>>;
+
+    /// Takes `device` back from `conversation` ([`PortMessage::LeaveDevice`]).
+    fn leave_device<'a>(&'a self, conversation: &'a ConversationId, device: DeviceId) -> LocalBoxFuture<'a, Result<(), PortFailure>>;
+}
+
+/// A script a plugin runs on a device ([`PortMessage::RunOn`]).
+#[derive(Debug, Clone)]
+pub struct ScriptOn {
+    pub device: DeviceId,
+    /// Where it starts; the device's home for none.
+    pub directory: Option<String>,
+    pub script: String,
+    /// Whether the command's standard input is the script's.
+    pub stdin: bool,
 }
 
 /// A plugin's message to an agent ([`PortMessage::Send`]).
@@ -681,6 +720,10 @@ impl Shared {
             Request::PackageMessage { device, .. } | Request::PackageLost { device, .. } => Some(device.clone()),
             _ => None,
         };
+        let invocation = match &request {
+            Request::Command { invocation, .. } => Some(invocation.clone()),
+            _ => None,
+        };
         let transport = RequestPort {
             shared: self.clone(),
             plugin,
@@ -691,6 +734,7 @@ impl Shared {
             read_on,
             device,
             caller,
+            invocation,
             call,
             media_asked: std::cell::Cell::new(0),
             video: RefCell::new(None),
@@ -709,6 +753,7 @@ impl Shared {
                 | Request::BeforeRun { .. }
                 | Request::Subagents { .. }
                 | Request::ReadableHistory { .. }
+                | Request::ShellDevice { .. }
                 | Request::Context { .. }
                 | Request::ConversationRunning { .. }
         );
@@ -1712,6 +1757,72 @@ impl UserPlugins {
         Ok(false)
     }
 
+    /// Whether some plugin of the program, in some version, says where a
+    /// `shell` call that names a device runs: without one, the `shell` tool
+    /// has no field `device`.
+    pub fn names_devices(&self) -> bool {
+        self.0.registry().plugins.iter().any(|registered| registered.declares(|manifest| manifest.shell_device))
+    }
+
+    /// Where the `shell` call of `agent` in `conversation` that names the
+    /// device `name` runs: the first answer of the plugins the user has on
+    /// that say, asked in their order, one after another, in the versions
+    /// the conversation names. None when none answers. One that fails, or
+    /// does not answer within [`DECISION_LIMIT`], refuses, so a program that
+    /// is away opens no device.
+    pub async fn shell_device(
+        &self,
+        conversation: &ConversationId,
+        agent: CallingAgent,
+        name: &str,
+    ) -> Result<Option<ShellDevice>, String> {
+        let registry = self.0.registry();
+        let enabled = self.enabled(&registry).await.map_err(|error| error.to_string())?;
+        let versions = self.0.versions_of(conversation).await.map_err(|error| error.to_string())?;
+        let says: Vec<usize> = registry
+            .plugins
+            .iter()
+            .enumerate()
+            .filter(|(index, registered)| {
+                let version = versions.get(registered.id().as_str()).map(String::as_str);
+                enabled[*index]
+                    && match registered.chosen(version) {
+                        Some(chosen) => chosen.factory.manifest().shell_device,
+                        None => version.is_some() && registered.declares(|manifest| manifest.shell_device),
+                    }
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for plugin in says {
+            let request = Request::ShellDevice {
+                user: self.0.user.clone(),
+                conversation: conversation.clone(),
+                agent: agent.clone(),
+                name: name.to_owned(),
+            };
+            let asked = self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new());
+            let reason = match tokio::time::timeout(DECISION_LIMIT, asked).await {
+                Ok(Ok(Reply::ShellDevice { answer: None })) => continue,
+                Ok(Ok(Reply::ShellDevice { answer: Some(answer) })) => return Ok(Some(answer)),
+                Ok(Ok(reply)) => format!("the plugin answered with {reply:?}"),
+                Ok(Err(PluginError::Ended { message })) => message,
+                Ok(Err(error)) => return Ok(Some(ShellDevice::Refuse { refuse: format!("{name}: {error}") })),
+                Err(_) => "no answer in time".to_owned(),
+            };
+            tracing::warn!(
+                event = "shell_device.missing",
+                plugin = self.0.plugin_id(plugin),
+                %conversation,
+                reason,
+                "a plugin did not say where a shell call runs, which refuses it"
+            );
+            return Ok(Some(ShellDevice::Refuse {
+                refuse: format!("{name}: the program did not say where this device is"),
+            }));
+        }
+        Ok(None)
+    }
+
     /// The subagents the plugins that give them have for `conversation`: the
     /// first offer in the order of the plugins; none when no plugin makes one.
     ///
@@ -1782,9 +1893,15 @@ impl UserPlugins {
         // context source.
         let versions = self.0.versions_of(&asked.conversation).await.map_err(PluginError::failed)?;
         let version = versions.get(plugin.as_str()).map(String::as_str);
-        let Some(kind) = registered.chosen(version).and_then(|chosen| chosen.factory.manifest().context) else {
+        let Some(manifest) = registered.chosen(version).map(|chosen| chosen.factory.manifest()) else {
             return Ok(None);
         };
+        let Some(kind) = manifest.context else {
+            return Ok(None);
+        };
+        // The list names no `shell` call, so a plugin that says where one
+        // runs tells the agent of its devices whatever the list names.
+        let commands = commands.filter(|_| !manifest.shell_device);
         let enabled = Self::reached(&registry, self.enabled(&registry).await.map_err(PluginError::failed)?, commands, &versions);
         if !enabled[index] {
             let retired = format!(
@@ -2222,18 +2339,20 @@ impl UserPlugins {
         }
     }
 
-    /// `conversation` works in `directory` on `device` from now on: each
-    /// plugin that keeps something of a conversation, on or off, is told
-    /// (`Request::ConversationMoved`), and the answer waits for every one,
-    /// [`TOLD_LIMIT`] at most. A failure is logged: the move stands whatever a
-    /// plugin answers.
-    pub async fn conversation_moved(&self, conversation: &ConversationId, device: Option<DeviceId>, directory: &str) {
+    /// `conversation` works in `to`'s directory on its device from now on,
+    /// after `from`'s: each plugin that keeps something of a conversation, on
+    /// or off, is told (`Request::ConversationMoved`), and the answer waits
+    /// for every one, [`TOLD_LIMIT`] at most. A failure is logged: the move
+    /// stands whatever a plugin answers.
+    pub async fn conversation_moved(&self, conversation: &ConversationId, from: Option<(&DeviceId, &str)>, to: (Option<&DeviceId>, &str)) {
         let requests = self.keepers().into_iter().map(|plugin| {
             let request = Request::ConversationMoved {
                 user: self.0.user.clone(),
                 conversation: conversation.clone(),
-                device: device.clone(),
-                directory: directory.to_owned(),
+                device: to.0.cloned(),
+                directory: to.1.to_owned(),
+                from_device: from.map(|(device, _)| device.clone()),
+                from_directory: from.map(|(_, directory)| directory.to_owned()),
             };
             async move {
                 let told = self.0.request(plugin, request, Some(conversation.clone()), None, CancellationToken::new());
@@ -2728,6 +2847,9 @@ struct RequestPort {
     /// The job that called the command, for a command an agent's job
     /// called.
     caller: Option<JobCaller>,
+    /// The command the request runs, which a script on a device takes its
+    /// pipes from; none for another request.
+    invocation: Option<Box<RpcInvocation>>,
     /// The id of the request's call, and whether the runner sent it again.
     call: (String, bool),
     /// How many media requests it made.
@@ -3135,6 +3257,27 @@ impl RequestPort {
                 PortAnswer::Ran {
                     run: product.run_command(&conversation, agent, command, &self.cancel).await?,
                 }
+            }
+            PortMessage::RunOn { device, directory, script, stdin } => {
+                let (Some(invocation), Some(rpc)) = (&self.invocation, &self.rpc) else {
+                    return Err(PortError::Unexpected {
+                        asked: "run_on",
+                        answered: "no command: only a command's request runs a script",
+                    }
+                    .into());
+                };
+                let conversation = self.conversation()?;
+                let script = ScriptOn { device, directory, script, stdin };
+                PortAnswer::Exit {
+                    code: product.run_on(conversation, invocation, rpc, script).await?,
+                }
+            }
+            PortMessage::Move { target, agent } => PortAnswer::Moved {
+                directory: product.move_to(self.conversation()?, target, agent, &self.cancel).await?,
+            },
+            PortMessage::LeaveDevice { device } => {
+                product.leave_device(self.conversation()?, device).await?;
+                PortAnswer::Done
             }
             PortMessage::WriteScratch { conversation, agent, files } => PortAnswer::Paths {
                 paths: product.write_scratch(&conversation, agent, files, &self.cancel).await?,

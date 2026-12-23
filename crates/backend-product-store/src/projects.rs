@@ -401,13 +401,14 @@ impl ProductStore {
         .await
     }
 
-    /// `device` is removed: its row and its projects go, with what it reported
-    /// of their worktrees. Called before the core lets the device go, after
+    /// `device` is removed: its row, its port forwards and its projects go,
+    /// with what it reported of their worktrees. Called before the core lets the device go, after
     /// which its conversations are in no project.
     pub async fn remove_device(&self, device: DeviceId) -> Result<ProjectsChanged, StorageError> {
         self.placed(None, move |connection, now| {
             let transaction = connection.transaction()?;
             let changed = remove_device(&transaction, &device, now)?;
+            crate::port_forwards::remove_device(&transaction, device.as_str())?;
             transaction.execute("DELETE FROM devices WHERE id = ?1", [device.as_str()])?;
             transaction.commit()?;
             Ok(changed)

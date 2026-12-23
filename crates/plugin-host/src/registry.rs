@@ -210,6 +210,15 @@ impl Registry {
             .collect()
     }
 
+    /// Whether a current plugin has the command `path` under `jush`.
+    pub fn has_command(&self, path: &[&str]) -> bool {
+        self.plugins
+            .iter()
+            .filter(|registered| registered.current)
+            .flat_map(|registered| &registered.commands)
+            .any(|commands| commands.placement == Placement::Jush && is_command(&commands.tree, path))
+    }
+
     /// The registry of `factories`, in their order. What binds an operation
     /// `serves` refuses is left out, and logged; a manifest that breaks a
     /// rule stops the start.
@@ -570,6 +579,18 @@ fn served(
         declaration,
         current: true,
         versions: BTreeMap::new(),
+    }
+}
+
+/// Whether `path` is the way from `tree`, itself included, to one of its
+/// leaves.
+fn is_command(tree: &Node<NativeOperation>, path: &[&str]) -> bool {
+    match (tree, path.split_first()) {
+        (Node::Leaf(leaf), Some((name, []))) => leaf.name == *name,
+        (Node::Group(group), Some((name, below))) => {
+            group.name == *name && group.subcommands.iter().any(|child| is_command(child, below))
+        }
+        _ => false,
     }
 }
 

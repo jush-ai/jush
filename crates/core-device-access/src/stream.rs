@@ -21,7 +21,7 @@
 //! Once admitted, a stream does not hold the conversation's file gate, so a
 //! transition ends it instead of waiting for it: an archive and a target or
 //! directory change end the conversation's streams and one-shot calls as they
-//! end its file transfers, and a detach those that reached the detached device, and a Cloud stop or reset ends them
+//! end its file transfers, and a leave those that reached the device it left, and a Cloud stop or reset ends them
 //! with the device's other work. The page reopens its streams by itself
 //! afterwards.
 
@@ -319,10 +319,10 @@ impl dyn DeviceCore + '_ {
     }
 
     /// Runs `operation`, a look at the device of `device` that an agent wrote
-    /// a reply on, while the conversation reaches it: its primary device, an
-    /// attached one or one a live subagent works on. A subagent's reply may
-    /// complete as the subagent ends, while the device stays attached after
-    /// a move. None when the conversation reaches no device of `device`, so
+    /// a reply on, while the conversation reaches it: its primary device, one
+    /// it reached or one a live subagent works on. A subagent's reply may
+    /// complete as the subagent ends, while the conversation still reaches
+    /// the device after a move. None when the conversation reaches no device of `device`, so
     /// the look never reads the same path on another device.
     ///
     /// It is admitted as [`look_at_device`](Self::look_at_device) is: a stopped
@@ -335,7 +335,7 @@ impl dyn DeviceCore + '_ {
         operation: impl AsyncFnOnce(&ConversationDevice) -> T,
     ) -> Result<Option<T>, DeviceAccessError> {
         let access = match self.admit_stream(id, Some(device), Attention::Looks, cancel).await {
-            Err(DeviceAccessError::Refused(Refusal::NotAttached)) => return Ok(None),
+            Err(DeviceAccessError::Refused(Refusal::NotReached)) => return Ok(None),
             access => access?,
         };
         let waits = Waits::until_ended(cancel, &access.open.ended);

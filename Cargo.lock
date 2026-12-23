@@ -4996,6 +4996,7 @@ dependencies = [
  "jush-machine-manager-protocol",
  "jush-plugin-conversations",
  "jush-plugin-credentials",
+ "jush-plugin-devices",
  "jush-plugin-image",
  "jush-plugin-instructions",
  "jush-plugin-interface",
@@ -5213,6 +5214,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-rusqlite",
  "uuid",
@@ -5284,6 +5286,7 @@ dependencies = [
  "jush-machine-manager-protocol",
  "jush-plugin-conversations",
  "jush-plugin-credentials",
+ "jush-plugin-devices",
  "jush-plugin-host",
  "jush-plugin-interface",
  "jush-plugin-notifications",
@@ -6156,6 +6159,23 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "jush-plugin-devices"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-command-declarations",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-runner-protocol",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

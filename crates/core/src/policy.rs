@@ -46,7 +46,6 @@ use std::rc::{Rc, Weak};
 
 use bytes::Bytes;
 use jush_core_store::sequences;
-use jush_core_device_access::device_commands::reachable;
 use jush_core_device_access::root_of;
 use jush_plugin_host::Lost;
 use jush_runner_client::{CommandCatalog, DirectAdmission, ForwardEvent, DeviceLog, JobOrigin, LinkPolicy, PackageEvent};
@@ -386,11 +385,13 @@ impl LinkPolicy for CorePolicy {
 }
 
 /// `conversation`, a conversation of the user that reaches `device`, as its
-/// primary device or an attached one; or why it is none.
+/// primary device or another it reached; or why it is none.
 async fn reaching(core: &Core, conversation: &str, device: &DeviceId) -> Result<ConversationId, String> {
     let conversation = ConversationId::try_from(conversation)
         .map_err(|_| format!("no conversation {conversation}"))?;
-    let devices = reachable(core.device_core(), &conversation)
+    let devices = core
+        .device_core()
+        .conversation_devices(&conversation)
         .await
         .map_err(|error| error.to_string())?;
     if !devices.iter().any(|each| &each.device == device) {

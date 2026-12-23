@@ -51,6 +51,7 @@ import { logStorageFailed, pageLog } from '@jush-agent/web-ui/infra/log'
 import { browserOnline } from '@jush-agent/web-ui/transport/liveness'
 import { useConversations } from '../conversation/store'
 import { useProduct } from '../state/product'
+import { attachedDevices } from '../targets/attached'
 import { executionFor } from '../targets/execution'
 import { DEVICE_PATHS, statusPath, type DevicePath, type PathStatus, type DeviceRoute, type DirectStatus } from '@jush-agent/web-ui/devices/direct'
 import { DeviceDirect, directState, type DirectState, type Permission } from './device'
@@ -126,11 +127,11 @@ export function directRouteOn(conversationId: string, deviceId: string | null): 
     return null
   if (deviceId === null || deviceId === executionFor(summary).deviceId)
     return directRoute(conversationId)
-  const attached = summary.attachedDevices.shown.value?.find((each) => each.deviceId === deviceId)
+  const attached = attachedDevices(conversationId).find((each) => each.deviceId === deviceId)
   const device = useProduct().snapshot?.devices?.find((candidate) => candidate.id === deviceId)
   if (!attached || device?.kind !== 'user' || device.state !== 'online')
     return null
-  const home = attached.cwd ?? device.home
+  const home = attached.directory ?? device.home
   if (!home)
     return null
   const used = use(deviceId)

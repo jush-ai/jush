@@ -55,9 +55,9 @@ pub struct RpcInvocation {
     /// Whether the caller passed `--json`.
     pub json: bool,
     /// The id of the device whose device the invoking job runs on: the
-    /// conversation's primary device, or an attached device for a job `jush device
-    /// shell` started there. A handler that reads or writes the invoker's
-    /// files does so on this device, beside `cwd`.
+    /// conversation's primary device, or another one a plugin started the job
+    /// on. A handler that reads or writes the invoker's files does so on this
+    /// device, beside `cwd`.
     pub device: String,
     pub cwd: String,
     pub env: BTreeMap<String, String>,

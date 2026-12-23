@@ -23,7 +23,7 @@ import type { SubagentRecord } from '@jush-agent/web-ui/agent/subagents'
 import type { EndedOutputRead, EndedOutputText, TerminalRecord } from '@jush-agent/web-ui/agent/terminals'
 import type { Raw } from 'vue'
 import type { Slot } from '@jush-agent/web-ui/infra/slot'
-import type { AttachedDevice, ConversationMetadata, ListedTarget, CostWindow, DeviceKind, RecentCost, SuggestedReplies } from '@jush-agent/protocol'
+import type { ConversationMetadata, ListedTarget, CostWindow, DeviceKind, RecentCost, SuggestedReplies } from '@jush-agent/protocol'
 import type { WorkflowChoice } from '@jush-agent/plugin-workflows'
 import type { HeldTranscript } from '@jush-agent/web-ui/transport/protocol'
 import type { RecordSlot } from '../conversation/record'
@@ -168,8 +168,6 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   removing: string[]
   messageEdit: MessageEditState | null
   scroll: PersistedScrollState | null
-  /** The devices the conversation's agents attached, as a slot under the revision the metadata's devices carry. */
-  attachedDevices: Raw<Slot<AttachedDevice[]>>
   /**
    * The descriptions of the attachments its replies name, by their ids, such
    * as `a3`, whichever agent uploaded them: what the transcript's frames and

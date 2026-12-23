@@ -154,6 +154,17 @@ pub enum Request {
         conversation: ConversationId,
         other: ConversationId,
     },
+    /// A `shell` call of `agent` in `conversation` named the device `name`,
+    /// and the plugin, which declares [`crate::Manifest::shell_device`] and
+    /// the user has on, says where it runs with [`Reply::ShellDevice`]: a
+    /// device, a refusal the agent reads, or nothing, which leaves the call
+    /// to the next plugin. Without an answer from any, the call is refused.
+    ShellDevice {
+        user: UserId,
+        conversation: ConversationId,
+        agent: CallingAgent,
+        name: String,
+    },
     /// The plugin declares a project search: it searches `directory`, the
     /// conversation's project directory, on its primary device, with the port's
     /// reads, and answers what it found and what tells of a change to it.
@@ -319,13 +330,18 @@ pub enum Request {
     /// `device`, for a plugin that keeps something of a conversation
     /// ([`crate::Manifest::conversations`]), on or off. It is told before
     /// the conversation's pages are. `device` is none for a directory on a
-    /// Cloud that was never made.
+    /// Cloud that was never made. `from_device` and `from_directory` are
+    /// where it worked before, none where that is not known.
     ConversationMoved {
         user: UserId,
         conversation: ConversationId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<DeviceId>,
         directory: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_device: Option<DeviceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_directory: Option<String>,
     },
     /// A message from whoever runs the core, the server or a program, to the
     /// plugin, which answers [`Reply::Result`]: the reverse of
@@ -400,6 +416,24 @@ pub struct RunMessage {
     pub sent_by: Option<String>,
 }
 
+/// Where a `shell` call that names a device runs ([`Reply::ShellDevice`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ShellDevice {
+    /// On `device`, a device by its id, starting in `directory` there. For
+    /// none it starts where the agent works on its own device, in the
+    /// conversation's directory on the conversation's, and in the home of
+    /// any other. A device without a runner is brought as any work brings
+    /// it.
+    Device {
+        device: DeviceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+    },
+    /// Nowhere: `refuse` is what the agent reads as the call's failure.
+    Refuse { refuse: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
@@ -440,6 +474,12 @@ pub enum Reply {
     },
     /// Whether an agent may read another conversation's history.
     ReadableHistory { readable: bool },
+    /// Where a `shell` call that names a device runs; none to leave it to
+    /// the next plugin.
+    ShellDevice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<ShellDevice>,
+    },
     /// The page state, valid against its scope's declared schema.
     State { state: Value },
     /// A page call's result, valid against the method's result schema.

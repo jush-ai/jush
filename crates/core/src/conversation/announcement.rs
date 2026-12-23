@@ -7,10 +7,11 @@
 //! 1. The primary device with its system and the directory its shells start in.
 //! 2. What the program said since about a device of the conversation
 //!    ([`Core::announce_device`]), such as that its files are new.
-//! 3. After a switch, the departed and current targets, that no files moved, and
-//!    the departed device under the name it stays attached as.
-//! 4. After a change of the attached devices, that change.
-//! 5. The attached devices as they now stand.
+//! 3. After a switch, the departed and current targets, and that no files
+//!    moved.
+//!
+//! A plugin tells of the other devices the agent reaches in a block of its
+//! own.
 //!
 //! What a node saw is the context blocks of its own transcript since its last
 //! compaction: each block names the revision it describes, and a node is told
@@ -18,10 +19,7 @@
 //! or a later one.
 
 use jush_core_store::StorageError;
-use jush_device_interface::CommandList;
-use jush_core_store::conversation_index::{
-    AttachedDevice, ExecutionTarget, TargetSwitch,
-};
+use jush_core_store::conversation_index::{ExecutionTarget, TargetSwitch};
 use jush_core_store::devices::DeviceRecord;
 use jush_agent_store::Placement;
 use jush_conversation_lane_protocol::{AgentEntry, Version};
@@ -72,15 +70,6 @@ const WINDOWS_UTILITIES: &str = "sh, bash and the standard utilities that write 
 /// otherwise guesses Git Bash or MSYS, and which drive path a program takes.
 const WINDOWS_SHELLS: &str = "Shells are bash (Jush's own, not Git Bash or WSL); Windows programs such as cmd, powershell and git run by name. The shell and its utilities read /c/Users/… as C:/Users/…, a Windows program only C:/Users/…; quote a path with backslashes.";
 
-/// The line of a block after the conversation's attached devices changed.
-const ATTACHED_CHANGED: &str = "[Attached devices changed]";
-
-/// What opens a block's line of attached devices.
-const ATTACHED: &str = "Attached devices: ";
-
-/// What follows each attached device's connection in that line.
-const STARTS_IN: &str = ", shells start in ";
-
 impl Core {
     /// The context block for a node of the conversation `id` whose
     /// transcript holds the context texts `seen`, oldest first; none when
@@ -99,18 +88,6 @@ impl Core {
             return Ok(None);
         }
         let primary = self.device_core().resolve_target(&record).await?;
-        let attached = store.attached_devices(record.id.clone()).await?;
-        // A sentence that tells of a command the conversation's list leaves
-        // out goes with it.
-        let list = record.commands.as_deref().map(CommandList::new);
-        let has = |path: &[&str]| {
-            list.as_ref()
-                .is_none_or(|list| list.names(&path.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))
-        };
-        let tells = Tells {
-            device_list: has(&["jush", "device", "list"]),
-            device_shell: has(&["jush", "device", "shell"]),
-        };
         let mut lines = vec![marker, self.primary_device_line(&primary).await?];
         // A node was told what made a revision when it read a block of that
         // revision or a later one, whatever the block called the devices:
@@ -124,31 +101,17 @@ impl Core {
                 lines.push(notice.text);
             }
         }
-        let announced = match store.last_switch(record.id.clone()).await? {
-            Some((switch, revision)) if untold(revision) => {
+        if let Some((switch, revision)) = store.last_switch(record.id.clone()).await? {
+            if untold(revision) {
                 let description = format!(
                     "Previous target: {}. Current target: {}. New shells start in {}.",
                     self.describe(&switch.from).await?,
                     self.describe(&switch.to).await?,
                     switch.to.path
                 );
-                Some(switch_lines(&switch, description, &attached, tells))
+                lines.extend(switch_lines(&switch, description));
             }
-            _ => None,
-        };
-        // A node that read an earlier revision learns that the attached
-        // devices changed since, when they did; a block a runner's report
-        // caused names no change, and one a node reads first learns the
-        // context as it stands.
-        let earlier = seen.iter().rev().find(|text| text.contains(CONTEXT));
-        match announced {
-            Some(announcement) => lines.extend(announcement),
-            None if earlier.is_some_and(|text| attached_changed(text, &attached)) => {
-                lines.push(ATTACHED_CHANGED.to_owned());
-            }
-            None => {}
         }
-        lines.push(self.attached_devices_line(&attached, tells));
         Ok(Some(lines.join("\n")))
     }
 
@@ -254,41 +217,6 @@ impl Core {
         };
         Ok(format!("directory {} on device {name}", target.path))
     }
-
-    /// The attached devices as one line: each one's name, connection and
-    /// directory, and how to reach them.
-    fn attached_devices_line(&self, attached: &[AttachedDevice], tells: Tells) -> String {
-        const LIST: &str = " `jush device list` shows all of the user's devices; a `shell` call with `device` runs on any of them, attaching it first.";
-        let list = if tells.device_list { LIST } else { "" };
-        if attached.is_empty() {
-            return format!("{ATTACHED}none.{list}");
-        }
-        let entries: Vec<String> = attached
-            .iter()
-            .map(|each| {
-                let state = if self.devices().online(&each.device) {
-                    "online"
-                } else {
-                    "offline"
-                };
-                let directory = each
-                    .cwd
-                    .clone()
-                    .or_else(|| self.devices().home(&each.device))
-                    .unwrap_or_else(|| "its home directory".into());
-                format!("{}{state}{STARTS_IN}{directory})", entry(each))
-            })
-            .collect();
-        format!("{ATTACHED}{}.{list}", entries.join(", "))
-    }
-}
-
-/// Which of the context's sentences that tell of a command the
-/// conversation has.
-#[derive(Clone, Copy)]
-struct Tells {
-    device_list: bool,
-    device_shell: bool,
 }
 
 /// The revision the context block `text` describes, which its first line
@@ -298,62 +226,13 @@ fn read_revision(text: &str) -> Option<u64> {
     rest.split_once(']')?.0.parse().ok()
 }
 
-/// How an attached device's entry in a block's line of attached devices opens:
-/// its name and its device.
-fn entry(attached: &AttachedDevice) -> String {
-    format!("\"{}\" (attached {}, ", attached.name, attached.device)
-}
-
-/// Whether the devices `attached` now are others than the ones the block `seen`, a
-/// node's latest, listed, in order.
-///
-/// The attached devices changed when a device joined or left, or a name now stands
-/// for another device, as when a rename gives a device the name another went by.
-/// A device's connection or directory is no change of the attached devices.
-fn attached_changed(seen: &str, attached: &[AttachedDevice]) -> bool {
-    let Some(listed) = seen.lines().find(|line| line.starts_with(ATTACHED)) else {
-        return true;
-    };
-    if listed.matches(STARTS_IN).count() != attached.len() {
-        return true;
-    }
-    let mut rest = listed;
-    for device in attached {
-        let entry = entry(device);
-        let Some(at) = rest.find(&entry) else {
-            return true;
-        };
-        rest = &rest[at + entry.len()..];
-    }
-    false
-}
-
-/// A switch's announcement: what changed, that no file moved, and how to
-/// reach the device left behind.
-fn switch_lines(
-    switch: &TargetSwitch,
-    description: String,
-    attached: &[AttachedDevice],
-    tells: Tells,
-) -> Vec<String> {
+/// A switch's announcement: what changed, and that no file moved.
+fn switch_lines(switch: &TargetSwitch, description: String) -> Vec<String> {
     let mut lines = vec![
         SWITCHED.to_owned(),
         description,
         "No files were moved: everything created earlier lives on the previous target, and file paths from before the switch — including the full outputs of earlier commands — are stale here.".to_owned(),
     ];
-    if let Some(departed) = attached.iter().find(|each| each.device == switch.from.device) {
-        let name = &departed.name;
-        let from = &switch.from.path;
-        lines.push(if tells.device_shell {
-            format!(
-                "The previous device stays attached as \"{name}\": a `shell` call with `device: {name}` runs there, starting in {from}, and `jush device shell --device {name}` streams bytes between it and here (e.g. `jush device shell --device {name} \"tar c -C {from} .\" | tar x` pulls its files into the current directory)."
-            )
-        } else {
-            format!(
-                "The previous device stays attached as \"{name}\": a `shell` call with `device: {name}` runs there, starting in {from}."
-            )
-        });
-    }
     if switch.from.device == switch.to.device {
         lines.push(format!(
             "The previous directory {} is on the same device, so it is also directly accessible from this shell.",

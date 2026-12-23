@@ -1,16 +1,16 @@
-//! The conversation's device access: the one way to a conversation's primary or
-//! attached device.
+//! The conversation's device access: the one way to a conversation's primary
+//! device or another one it reached.
 //!
 //! The crate holds:
 //!
 //! - Target resolution, and the transitions that end what a conversation holds
-//!   on a device (a switch, a release, a detach).
+//!   on a device (a switch, a release, a leave).
 //! - File transfers, uploads, remote files, user streams and the file watch.
 //! - The shell environments of the agent's nodes over the access.
 //! - The owner's scripts on a device, which no transcript holds.
 //! - The conversation's attachments: a file copied from a device, and one
 //!   written on a device.
-//! - The product's `jush device` group.
+//! - A plugin command's script on a device, with the command's pipes.
 //!
 //! The operations are methods of `dyn DeviceCore`, what device access needs of its
 //! user's core (`crates/core/src/lib.rs`), which the core
@@ -87,14 +87,12 @@ pub mod attachments;
 pub mod device_git;
 pub mod directories;
 pub mod file_watch;
-pub mod forward_commands;
-pub mod device_commands;
 pub mod keeper;
 pub mod kept;
 pub mod lease;
-mod machine;
 pub mod plugin_files;
 pub mod remote_files;
+pub mod run_on;
 pub mod scripts;
 pub mod shells;
 pub mod stream;
@@ -113,7 +111,6 @@ use jush_core_store::conversations::ConversationDb;
 use jush_runner_client::Pipes;
 use jush_core_devices::devices::Devices;
 use jush_core_devices::packages::Packages;
-use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_core_devices::router::CommandRouter;
 use jush_core_store::conversation_index::ConversationChange;
 use jush_web_api_protocol::conversations::ConversationTarget;
@@ -126,7 +123,6 @@ use tokio_util::task::TaskTracker;
 use futures_util::future::LocalBoxFuture;
 
 use self::access::Conversations;
-use self::device_commands::{DeviceFacts, PairOptions};
 use self::plugin_files::{DirectorySets, PluginInstalls};
 use self::transition::{ChangeRefusal, Switched};
 
@@ -151,19 +147,6 @@ pub trait DeviceCore {
     fn conversation_db(&self, conversation: &ConversationId) -> ConversationDb;
     /// The command packages the conversations' commands bind to.
     fn packages(&self) -> &dyn Packages;
-
-    /// Pairs the runner waiting under the pairing code `code` with the user,
-    /// on a new device or in the place of the one `options` names, as `jush
-    /// device pair` asks; a refusal says why in the words the agent reads.
-    fn pair<'a>(&'a self, code: &'a str, options: PairOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
-    /// Revokes the paired device `device`, as `jush device revoke` asks: its
-    /// runner removes itself. Answers the names of the projects that went
-    /// with it.
-    fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<Vec<String>, String>>;
-    /// The commands that install a runner that connects here, which
-    /// `jush device install-command` prints; none while nothing serves the
-    /// installers.
-    fn install_commands(&self) -> Option<InstallCommands>;
     /// Every task the core spawns, which its close waits for.
     fn tasks(&self) -> &TaskTracker;
     /// Resolves once the core starts closing.
@@ -172,11 +155,6 @@ pub trait DeviceCore {
     fn keeper(&self) -> Option<Rc<dyn keeper::DeviceKeeper>>;
     /// The machines subscription accounts run on; none where no machine runs.
     fn account_machines(&self) -> Option<Rc<dyn account_machines::AccountMachines>>;
-    /// What whoever runs the core keeps of the user's devices that `jush
-    /// device` tells the agent.
-    fn device_facts(&self) -> LocalBoxFuture<'_, Result<DeviceFacts, StorageError>>;
-    /// The user's Cloud, made on its first use; a refusal where none runs.
-    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceId, String>>;
     /// The core, for a task that outlives the call that starts it.
     fn this(&self) -> Rc<dyn DeviceCore>;
     /// The placements of the conversation's live subagents, each a device and
@@ -250,18 +228,6 @@ pub trait DeviceCore {
     /// (`CoreStore::name_directory`). Never waits: the operation that named
     /// it holds a conversation's file gate.
     fn directory_named(&self, conversations: Vec<ConversationId>);
-    /// The user's port forwards, as `jush device forward list` names them.
-    fn port_forwards(&self) -> LocalBoxFuture<'_, Result<Vec<jush_web_api_protocol::port_forwards::PortForwardDto>, String>>;
-    /// Adds a port forward from its defaults with `patch` over them.
-    fn add_port_forward(
-        &self,
-        patch: jush_web_api_protocol::port_forwards::PortForwardPatch,
-    ) -> LocalBoxFuture<'_, Result<jush_web_api_protocol::port_forwards::PortForwardDto, String>>;
-    /// Removes the port forward `id`.
-    fn remove_port_forward(
-        &self,
-        id: jush_web_api_protocol::ids::PortForwardId,
-    ) -> LocalBoxFuture<'_, Result<(), String>>;
 }
 
 /// The root node of a conversation's tree, whose id is the conversation's in

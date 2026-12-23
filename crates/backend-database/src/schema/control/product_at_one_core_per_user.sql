@@ -1,6 +1,7 @@
 -- What Jush's server keeps of a user for the web app, `product.sqlite` beside
 -- the user's core (`crates/backend-product-store/src/lib.rs`): the list of
--- conversations, the preferences and what only the server knows of a device.
+-- conversations, the preferences, what only the server knows of a device and
+-- the port forwards.
 -- A device and a conversation are the core's, whose database no key here can
 -- name.
 
@@ -30,6 +31,21 @@ CREATE TABLE devices (
 ) STRICT;
 
 CREATE UNIQUE INDEX devices_of_one ON devices (origin) WHERE origin IN ('cloud', 'subscriptions');
+
+-- The user's port forwards between their devices, which the core runs
+-- (`port_forwards.rs`).
+CREATE TABLE port_forwards (
+  id                TEXT PRIMARY KEY,
+  listen_device_id  TEXT NOT NULL REFERENCES devices (id),
+  listen_port       INTEGER NOT NULL CHECK (listen_port BETWEEN 1 AND 65535),
+  -- Null until the user chose the device it connects on.
+  connect_device_id TEXT REFERENCES devices (id),
+  connect_address   TEXT NOT NULL,
+  enabled           INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  created_at        INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX port_forwards_order ON port_forwards (created_at);
 
 CREATE TABLE workspaces (
   id         TEXT PRIMARY KEY,

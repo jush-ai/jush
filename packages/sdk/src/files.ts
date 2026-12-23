@@ -32,19 +32,19 @@ import {
 import { query, segment, type CoreRoutes } from './routes'
 
 export interface ConversationFiles {
-  /** The entries of the directory `path` on the conversation's primary device, its working directory when absent, or on its attached `device`. */
+  /** The entries of the directory `path` on the conversation's primary device, its working directory when absent, or on `device`, another one the conversation reached. */
   list(options?: { path?: string; device?: string }): Promise<Directory>
-  /** The logical drives of the primary device, or of the attached `device`, when it runs Windows; none on another system. */
+  /** The logical drives of the primary device, or of `device`, when it runs Windows; none on another system. */
   drives(options?: { device?: string }): Promise<DeviceDrives>
   /** Several directories' entries, read together. */
   lists(paths: string[]): Promise<ListedDirectories>
-  /** A file's text, by its path from the working directory or an absolute one, on the primary device or the attached `device`. */
+  /** A file's text, by its path from the working directory or an absolute one, on the primary device or `device`. */
   read(path: string, options?: { device?: string }): Promise<FileText>
-  /** A file's bytes, on the primary device or the attached `device`. */
+  /** A file's bytes, on the primary device or `device`. */
   readBytes(path: string, options?: { device?: string }): Promise<Uint8Array>
   /** Writes `bytes` as the file `path`, whole or not at all; `replace` overwrites one that is there. */
   write(path: string, bytes: Uint8Array | ArrayBuffer | Blob, options?: { replace?: boolean }): Promise<void>
-  /** Makes the directory `path`, with its parents, on the primary device or the attached `device`. */
+  /** Makes the directory `path`, with its parents, on the primary device or `device`. */
   makeDirectory(path: string, options?: { device?: string }): Promise<CreatedDirectory>
   /** Deletes a file, or a directory with what is in it, by an absolute path or one under `~/`. */
   remove(path: string): Promise<void>
@@ -80,7 +80,7 @@ export interface DeviceFiles {
 
 export function conversationFiles(routes: CoreRoutes, id: string): ConversationFiles {
   const base = `/conversations/${segment(id)}`
-  // The files of the primary device, or of the attached `device`.
+  // The files of the primary device, or of `device`.
   const fs = (device?: string) => device === undefined ? `${base}/fs` : `${base}/devices/${segment(device)}/fs`
   return {
     list: (options = {}) => routes.json('GET', `${fs(options.device)}${query({ path: options.path })}`, directorySchema),

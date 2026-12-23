@@ -16,13 +16,18 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_core_device_access::{DeviceCore, attachments};
 use jush_core_device_access::device_git::DeviceGitError;
-use jush_plugin_interface::{DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
+use jush_plugin_interface::{CoreDevice, DeviceFacts, GitEntry, GitFile, GitRefusal, GitTree, Machine, MachineGpu, MachineUsage};
 use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::plugin_files::{ReadFilesError, look_files};
 use jush_core_device_access::root_of;
 use jush_core_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
-use jush_core_device_access::device_commands::reachable;
-use jush_plugin_host::{CommandToRun, Lost, MediaCall, Place, PluginMessage, ProductPort, ReadOn, VideoJob};
+use jush_plugin_host::{CommandToRun, Lost, MediaCall, Place, PluginMessage, ProductPort, ReadOn, ScriptOn, VideoJob};
+use jush_agent_store::Placement;
+use jush_core_store::conversation_index::RecordChange;
+use jush_core_store::devices::DeviceRecord;
+use jush_device_interface::{Device as _, FileKind, RpcInvocation, RpcPort};
+use jush_runner_client::Link;
+use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_core_store::conversation_attachments::AttachmentRow;
 use jush_core_store::seal::{Row, VaultKey};
 use jush_runner_client::ResidentCallError;
@@ -284,19 +289,29 @@ impl ProductPort for CorePort {
         })
     }
 
-    fn devices(&self) -> LocalBoxFuture<'_, Result<Vec<DeviceName>, PortFailure>> {
+    fn devices(&self) -> LocalBoxFuture<'_, Result<Vec<CoreDevice>, PortFailure>> {
         Box::pin(async move {
             let core = self.core()?;
             let records = core
                 .store().devices()
                 .await
                 .map_err(|error| failed(format!("the devices cannot be read: {error}")))?;
+            let now = core.clock().now();
             Ok(records
                 .into_iter()
-                .map(|record| DeviceName {
-                    online: core.device_core().devices().link(&record.id).is_some(),
-                    id: record.id,
-                    name: record.name,
+                .filter(DeviceRecord::is_device)
+                .map(|record| {
+                    let link = core.device_core().devices().link(&record.id);
+                    CoreDevice {
+                        online: core.device_core().devices().online(&record.id),
+                        machine: machine_of(&record, link.as_ref(), now),
+                        runner: record.report.as_ref().map(|report| report.version.clone()),
+                        id: record.id,
+                        name: record.name,
+                        about: record.about,
+                        home: record.home,
+                        last_seen_at: record.last_seen_at,
+                    }
                 })
                 .collect())
         })
@@ -587,6 +602,142 @@ impl ProductPort for CorePort {
     ) -> LocalBoxFuture<'a, Result<Reach, PortFailure>> {
         Box::pin(async move { self.core()?.plugin_reach(conversation, agent, cancel).await })
     }
+
+    fn run_on<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        invocation: &'a RpcInvocation,
+        rpc: &'a RpcPort,
+        script: ScriptOn,
+    ) -> LocalBoxFuture<'a, Result<u8, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let refused = |message: String| PortFailure::Refused(PortRefusal::Script { message });
+            let ScriptOn { device, directory, script, stdin } = script;
+            let record = core
+                .device_named(&device)
+                .await
+                .map_err(|error| refused(error.to_string()))?
+                .ok_or_else(|| refused(format!("{device}: no such device")))?;
+            jush_core_device_access::run_on::run_on(core.device_core(), conversation, record, directory, script, stdin, invocation, rpc)
+                .await
+                .map_err(refused)
+        })
+    }
+
+    fn move_to<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        target: ConversationTarget,
+        agent: Option<NodeId>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Option<String>, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let refused = |message: String| PortFailure::Refused(PortRefusal::Conversation { message });
+            // One the core has none of is refused by the move itself.
+            core.device_named(&target.device).await.map_err(|error| refused(error.to_string()))?;
+            match agent.filter(|node| *node != root_of(conversation)) {
+                None => {
+                    let moved = core
+                        .device_core()
+                        .move_conversation(conversation, target, cancel)
+                        .await
+                        .map_err(|refusal| refused(refusal.to_string()))?;
+                    Ok(moved.map(|switched| switched.switch.to.path))
+                }
+                Some(node) => core.move_agent_to(conversation, &node, target, cancel).await.map(Some).map_err(refused),
+            }
+        })
+    }
+
+    fn leave_device<'a>(&'a self, conversation: &'a ConversationId, device: DeviceId) -> LocalBoxFuture<'a, Result<(), PortFailure>> {
+        Box::pin(async move {
+            self.core()?
+                .device_core()
+                .transition(conversation, RecordChange::Leave(device).into())
+                .await
+                .map_err(|refusal| PortFailure::Refused(PortRefusal::Conversation { message: refusal.to_string() }))
+        })
+    }
+}
+
+impl Core {
+    /// Moves the subagent `node` of `conversation` alone to `target`: the
+    /// directory, its device's home when none, must be one on that device.
+    /// Answers the directory it works in now.
+    async fn move_agent_to(
+        &self,
+        conversation: &ConversationId,
+        node: &NodeId,
+        target: ConversationTarget,
+        cancel: &CancellationToken,
+    ) -> Result<String, String> {
+        // Refused before the device is looked at, which may start it.
+        self.device_core().agent_may_move(conversation, node)?;
+        let name = self.device_name(&target.device).await;
+        let checked = self
+            .device_core()
+            .with_agent_device(conversation, &target.device, cancel, async |device| {
+                // Its home is known once its runner connected.
+                let Some(directory) = target.path.or_else(|| device.home.clone()) else {
+                    return Err("its home directory is not known yet".to_owned());
+                };
+                let paths = device.device.identity().paths;
+                if !paths.is_absolute(&directory) {
+                    return Err(format!("{directory}: not an absolute path"));
+                }
+                let path = paths.resolve(&directory, ".");
+                match device.device.fs().stat(&path).await {
+                    Ok(stat) if stat.kind == FileKind::Directory => Ok(path),
+                    Ok(_) => Err(format!("{path}: not a directory")),
+                    Err(error) if error.code() == Some("ENOENT") => Err(format!("{path}: no such directory")),
+                    Err(error) => Err(format!("{path}: {error}")),
+                }
+            })
+            .await
+            .map_err(|error| format!("{name}: {error}"))?
+            .map_err(|error| format!("{name}: {error}"))?;
+        let placement = Placement {
+            device: Some(target.device.to_string()),
+            directory: checked.clone(),
+        };
+        self.device_core().move_agent(conversation, node, placement).await?;
+        Ok(checked)
+    }
+}
+
+/// `device`'s machine, with its usage while `link` serves it.
+fn machine_of(device: &DeviceRecord, link: Option<&Link>, now: Timestamp) -> Machine {
+    let hardware = device.report.as_ref().and_then(|report| report.hardware.as_ref());
+    let usage = link.and_then(|link| {
+        let usage = link.usage()?;
+        let up = now.as_millisecond().saturating_sub(link.booted_at().0) / 1000;
+        Some(MachineUsage {
+            cpu_percent: usage.cpu_percent,
+            memory_used_bytes: usage.memory_used,
+            disk_available_bytes: usage.disk_available,
+            up_seconds: u64::try_from(up).unwrap_or(0),
+        })
+    });
+    Machine {
+        system: device.os().map(|os| os.name.clone()),
+        arch: device.os().map(|os| os.arch.clone()),
+        cpu: hardware.and_then(|hardware| hardware.cpu.clone()),
+        cores: hardware.map(|hardware| hardware.cores),
+        memory_bytes: hardware.map(|hardware| hardware.memory),
+        disk_bytes: hardware.and_then(|hardware| hardware.disk),
+        gpus: hardware
+            .map(|hardware| {
+                hardware
+                    .gpus
+                    .iter()
+                    .map(|gpu| MachineGpu { name: gpu.name.clone(), memory_bytes: gpu.memory })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        usage,
+    }
 }
 
 /// The client of a shard thread's plugins' outbound requests
@@ -751,7 +902,7 @@ impl Core {
         };
         let mut reaching = Vec::new();
         for conversation in with_tabs {
-            match reachable(self.device_core(), &conversation).await {
+            match self.device_core().conversation_devices(&conversation).await {
                 Ok(devices) if devices.iter().any(|each| &each.device == device) => {
                     reaching.push(conversation);
                 }

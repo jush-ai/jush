@@ -6,6 +6,7 @@ import type { Conversation, Device } from '../state/types'
 import { useProduct } from '../state/product'
 import { directPath, lastDirectPath } from '../direct'
 import { cloudDeviceIn, deviceMarkOf, targetKindOf, deviceLabel } from '../state/devices'
+import { attachedDevices } from './attached'
 
 /** Resolve display metadata from the canonical target and account snapshot. */
 export function executionFor(conversation: Pick<Conversation, 'target' | 'cwd'>) {
@@ -50,7 +51,7 @@ export function executionFor(conversation: Pick<Conversation, 'target' | 'cwd'>)
  * or attached, as a move away from it leaves it: its windows say what starts.
  */
 export function sessionDevices(
-  conversation: Pick<Conversation, 'target' | 'cwd' | 'attachedDevices' | 'subagents'>,
+  conversation: Pick<Conversation, 'id' | 'target' | 'cwd' | 'subagents'>,
 ): SessionDevice[] {
   const execution = executionFor(conversation)
   const devices = useProduct().snapshot?.devices ?? []
@@ -58,7 +59,7 @@ export function sessionDevices(
   const listed: SessionDevice[] = execution.deviceId === null
     ? []
     : [{ id: execution.deviceId, name: execution.name, primary: true, offline: execution.kind === 'device' && execution.state === 'offline' }]
-  for (const attached of conversation.attachedDevices.shown.value ?? []) {
+  for (const attached of attachedDevices(conversation.id)) {
     if (listed.some((device) => device.id === attached.deviceId)) {
       continue
     }

@@ -365,8 +365,9 @@ impl SubagentSource for SubagentSettings {
 
 /// Where a `shell` call that names a device runs.
 pub enum Named<D> {
-    /// The node's own device, as if the call named none.
-    Own,
+    /// The node's own device, whose shell starts in `directory`, or where
+    /// the node works for none, as if the call named no device.
+    Own { directory: Option<String> },
     /// Another device, whose shell starts in `directory`, the one
     /// `jush device list` shows for it, or in its home where that is not known
     /// before its runner first connects, and which the user calls `name`.
@@ -432,12 +433,16 @@ pub trait DeviceResolver: 'static {
         self.device(context).await
     }
 
-    /// Where a `shell` call that names `device` runs: that device, by its
-    /// name or id among the user's devices (`jush device list`), and the
-    /// directory a shell starts in there; [`Named::Own`] for the node's own
-    /// device, where the call runs as one that names none. A device the
-    /// conversation does not reach yet is attached first; one that is offline
-    /// fails the call. By default there is none.
+    /// Whether a `shell` call may name another device: the tool has its
+    /// field `device` only then. By default not.
+    fn names_devices(&self) -> bool {
+        false
+    }
+
+    /// Where a `shell` call that names `device` runs: the device the product
+    /// gives for the name, and the directory a shell starts in there;
+    /// [`Named::Own`] for the node's own device, where the call runs as one
+    /// that names none. A refusal fails the call. By default there is none.
     async fn named_device(&self, _context: NodeContext<'_>, _device: &str) -> Result<Named<Self::Device>, DeviceError> {
         Err(DeviceError::new(
             DeviceErrorKind::Unavailable,
@@ -454,7 +459,7 @@ pub trait DeviceResolver: 'static {
         _context: NodeContext<'_>,
         _device: &str,
     ) -> Result<Named<Self::Device>, DeviceError> {
-        Ok(Named::Own)
+        Ok(Named::Own { directory: None })
     }
 
     /// The name of the device whose device is `device`, as the user's pages

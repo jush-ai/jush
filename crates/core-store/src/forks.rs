@@ -21,8 +21,7 @@ use super::columns::{decode, json, to_json};
 use super::store::CoreStore;
 use super::selection::select;
 use super::conversation_index::{
-    AttachedDeviceRecord, ConversationRecord, NewConversation, conversation_by_id,
-    insert_attached_device, insert_conversation,
+    ConversationRecord, NewConversation, conversation_by_id, insert_conversation,
 };
 
 /// One creation attempt.
@@ -83,8 +82,6 @@ pub struct ForkMetadata {
     pub context_limit: Option<u32>,
     #[garde(skip)]
     pub created_at: Timestamp,
-    #[garde(dive)]
-    pub attached_devices: Vec<AttachedDeviceRecord>,
     /// The source's execution-context revision at the Fork, which the
     /// destination starts at, so the context blocks it copies are older
     /// than any it is announced.
@@ -175,11 +172,9 @@ impl CoreStore {
     }
 
     /// Publishes the destination `id` reserved: its conversation, with the
-    /// target, model and attached devices of the attempt.
+    /// target and model of the attempt.
     ///
     /// - A destination published already is answered as it is.
-    /// - An attached device whose device is gone since is left out, as its
-    ///   revocation left the source.
     /// - Its directory is selected as a move's is
     ///   (`crates/core-store/src/selection.rs`).
     /// - One whose device was removed since the Fork began keeps its directory
@@ -195,7 +190,7 @@ impl CoreStore {
                 })?;
             let metadata = &operation.metadata;
             let target = select(&transaction, &metadata.target)?.unwrap_or_else(|_| metadata.target.clone());
-            let inserted = insert_conversation(
+            insert_conversation(
                 &transaction,
                 &NewConversation {
                     id: &operation.id,
@@ -210,11 +205,6 @@ impl CoreStore {
                     at: metadata.created_at,
                 },
             )?;
-            if inserted == 1 {
-                for attached in &metadata.attached_devices {
-                    insert_attached_device(&transaction, &operation.id, attached, metadata.created_at)?;
-                }
-            }
             let record = conversation_by_id(&transaction, &operation.id)?
                 .ok_or_else(|| StorageError::Corrupt {
                     table: "conversations",

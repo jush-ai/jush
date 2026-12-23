@@ -22,6 +22,7 @@
     "crates/plugin-instructions/page",
     "crates/plugin-notifications/page",
     "crates/plugin-pins/page",
+    "crates/plugin-devices/page",
     "crates/plugin-workflows/page",
     "crates/plugin-schedules/page",
     "packages/web-gallery",

@@ -14,6 +14,7 @@
     "@jush-agent/plugin-mobile": "workspace:^",
     "@jush-agent/plugin-instructions": "workspace:^",
     "@jush-agent/plugin-notifications": "workspace:^",
+    "@jush-agent/plugin-devices": "workspace:^",
     "@jush-agent/plugin-pins": "workspace:^",
     "@jush-agent/plugin-workflows": "workspace:^",
     "@jush-agent/plugin-changes": "workspace:^",

@@ -256,6 +256,7 @@ impl Plugin for Instance {
                 Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
+                Request::ShellDevice { .. } => Err(PluginError::undeclared("shell device")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),

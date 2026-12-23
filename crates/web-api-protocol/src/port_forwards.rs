@@ -157,6 +157,53 @@ pub struct PortForwardPatch {
     pub enabled: Option<bool>,
 }
 
+/// A forward that runs, as whoever runs the core gives it
+/// (`PUT /port-forwards`): the Listen On runner listens on `listenPort`, and
+/// each connection reaches `connectAddress` on the Connect To device. The
+/// core keeps none: the list holds until the core closes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortForward {
+    #[garde(skip)]
+    pub id: PortForwardId,
+    #[garde(skip)]
+    pub listen_device: DeviceId,
+    #[schemars(range(min = 1))]
+    #[garde(range(min = 1))]
+    pub listen_port: u16,
+    #[garde(skip)]
+    pub connect_device: DeviceId,
+    #[garde(skip)]
+    pub connect_address: ForwardAddress,
+}
+
+/// `PUT /port-forwards`: every forward that runs, which replaces those that
+/// ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct PortForwards {
+    #[garde(dive, custom(each_id_once))]
+    pub forwards: Vec<PortForward>,
+}
+
+/// Refuses two forwards of one id, which a runner tells apart by it.
+fn each_id_once(forwards: &[PortForward], _: &()) -> garde::Result {
+    let mut ids = std::collections::BTreeSet::new();
+    match forwards.iter().find(|forward| !ids.insert(forward.id.as_str())) {
+        Some(twice) => Err(garde::Error::new(format!("two forwards have the id {}", twice.id.as_str()))),
+        None => Ok(()),
+    }
+}
+
+/// What a forward's Listen On runner last announced of it, in the core's
+/// state; a forward of which it said nothing has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortForwardState {
+    pub id: PortForwardId,
+    pub state: ForwardRunState,
+}
+
 /// The words a refused forward body says to the user, who reads them as
 /// they are.
 pub fn refusal(report: &garde::Report) -> String {

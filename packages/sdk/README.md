@@ -273,6 +273,28 @@ agent cannot see by itself, such as that its files are new.
 between this device and another may go from one to the other without passing
 through the core.
 
+### Forwarding a port to another device
+
+`core.portForwards.set` lets the programs of one device reach a port of
+another, such as a database from the container an agent works in:
+
+```ts
+await core.portForwards.set([
+  { id: 'team-a-db', listenDevice: 'team-a', listenPort: 5432, connectDevice: 'db-host', connectAddress: 'localhost:5432' },
+])
+```
+
+- `team-a`'s runner listens on `127.0.0.1:5432`, for the programs of that device
+  only, and each connection reaches `localhost:5432` as `db-host` sees it.
+- The list takes the place of the one before, and an empty one ends every
+  forward. The core keeps it until it closes, so set it each time you open the
+  core.
+- `core.state.portForwards` says what each forward does now, by its `id`:
+  `listening` with its open connections, or `portInUse` while another program
+  holds the port. A forward whose runner said nothing yet is not in it.
+- A core an earlier release made kept its forwards itself, and drops them when
+  it opens.
+
 ### Runners that dial the process
 
 A runner that your program cannot reach, such as one in a container on
@@ -584,6 +606,10 @@ await conversation.run([
 ])
 ```
 
+The agent reads the file from its device when it needs it. A file of another
+device than the conversation's takes a plugin that gives the agent [that
+device](#a-second-device).
+
 A file your program holds, such as a photo a user sent you, goes up with
 `core.upload`. The upload answers a block, which sends the file in a
 message, a steer or a run:
@@ -808,8 +834,9 @@ commands: {
 
 A plugin can also add context blocks to the agents' requests (`context`,
 [Context blocks](#context-blocks)), give a conversation its subagents
-(`subagents`, [Subagents](#the-subagents-of-a-conversation)), decide whether
-a message is taken (`beforeRun`, [Deciding whether a conversation
+(`subagents`, [Subagents](#the-subagents-of-a-conversation)), let it work on
+another device (`shellDevice`, [A second device](#a-second-device)), decide
+whether a message is taken (`beforeRun`, [Deciding whether a conversation
 runs](#deciding-whether-a-conversation-runs)), follow
 conversations being created, deleted, forked or moved to another directory
 (`onConversationMoved`), hear a conversation start or stop running with its
@@ -980,6 +1007,67 @@ const chat = await core.conversations.create({ model, target, pluginOptions: { t
   `startedBy`: the plugins read it as `startedBy` and can give the new one the
   same. An error it throws refuses the creation, and no conversation remains.
 
+### A second device
+
+An agent works on the device of its conversation, and reaches no other device of
+the core unless a plugin of yours gives it one. The following plugin gives each
+team's agents their team's build machine:
+
+```ts
+const machines = definePlugin({
+  id: 'machines',
+  name: 'Build Machines',
+  description: 'Gives each agent its team\'s build machine.',
+  fixed: true,
+  shellDevice({ conversation, name }) {
+    if (name !== 'build') {
+      return { refuse: 'There is one other device, `build`.' }
+    }
+    return { device: `${teamOf(conversation)}-build`, directory: '/work' }
+  },
+  async context({ seen }) {
+    return seen.length === 0 ? 'A `shell` call with `device: build` runs on your team\'s build machine.' : undefined
+  },
+})
+```
+
+- The agents' `shell` tool has the field `device` while a plugin has
+  `shellDevice`. A call that names one asks your plugin, which answers the
+  device's id and the directory the script starts in; or `{ refuse }`, whose
+  words the agent reads; or nothing, which leaves the call to the next plugin. A
+  call no plugin answers is refused.
+- Without a `directory`, the script starts in the device's home, or where the
+  agent works when the device is its own.
+- What the names mean is yours, so tell the agents of them, as `context` does
+  above. No agent learns the core's other devices from Jush.
+- Your `start` is called for the device when no runner serves it, as for the
+  conversation's own.
+- An error your function throws, and no answer within 10 seconds, refuse the
+  call.
+
+A command of yours works with another device too:
+
+```ts
+fetch: leaf({
+  summary: 'Unpacks the last build here, from the build machine',
+  async run(_, call) {
+    return await call.runOn({ device: 'team-a-build', directory: '/work', script: 'cat dist.tar', stdin: false })
+  },
+}),
+```
+
+- `call.runOn` runs a script on the device with your command's own standard input
+  and output, so `jush build fetch | tar x` unpacks here what the build machine
+  sends. The bytes go between the two devices, not through your program. It
+  answers the script's exit status, and the script stops with the command.
+- `call.move({ target })` moves the conversation, as
+  `conversation.update({ target })` does, and with `agent`, the caller's id, a
+  subagent alone.
+- `call.leaveDevice({ device })` takes a device back: what the conversation runs
+  there stops, and its browser there closes. The files it wrote there stay.
+- `onConversationMoved` hears each move, with the `fromDevice` and
+  `fromDirectory` it left.
+
 ### Reading another conversation's history
 
 An agent reads the history of its own conversation with `jush history`, also
@@ -1144,12 +1232,12 @@ acme post: You only read. Put what you found in your reply; the main agent posts
 
 Jush asks about every `jush` command and every plugin's command an agent's
 work runs, whichever process runs it: the agent's shell, a script, a program
-the script starts, a background command, or `jush device shell` on another
-device. It asks before the command starts, and not about `--help` or
-arguments that do not fit. It asks once, and again only when a dropped
-connection lost the question or its answer. Other programs, such as `curl` or
-`git`, never reach Jush: to stop those, keep their credentials off the device
-or use a sandbox.
+the script starts, a background command, or a script on [a second
+device](#a-second-device). It asks before the command starts, and not about
+`--help` or arguments that do not fit. It asks once, and again only when a
+dropped connection lost the question or its answer. Other programs, such as
+`curl` or `git`, never reach Jush: to stop those, keep their credentials off the
+device or use a sandbox.
 
 A command is refused when your program does not answer within 10 seconds, a
 restart of it included, and when `beforeCommand` throws, with the error's
@@ -1246,8 +1334,8 @@ await conversation.update({ pluginVersions: {} })
 
 A conversation's agents run the commands of the version it names of the
 plugin, with their `--help`, the index of its system prompt, its context,
-its `beforeCommand` and its `beforeRun`; a plugin it names none of runs on
-its current version. Everything
+its `beforeCommand`, its `beforeRun` and its `shellDevice`; a plugin it names
+none of runs on its current version. Everything
 else of a plugin is its current version's: what it keeps of a conversation
 as it is forked or deleted, a project's search, and its sign-ins. A change
 of `pluginVersions` gives its agents their commands at once; a command
@@ -1264,8 +1352,8 @@ connection with `pluginVersion`.
 
 `core.state` is the core's product state: its provider entries and their
 models, its devices, its conversations as `core.conversations.list()` answers
-them, and its sign-ins. `core.on('state', listener)` calls the listener at
-each change, and answers a function that stops it.
+them, its port forwards and its sign-ins. `core.on('state', listener)` calls the
+listener at each change, and answers a function that stops it.
 
 ## Usage
 
@@ -1514,7 +1602,7 @@ await core.subagents.update({ enabled: false })
 | Object | Methods |
 | --- | --- |
 | `core.conversations` | `list()`, `get(id)`, `create`, `open`, `remove(id)` |
-| `conversation` | `get()`, `update`, `release()`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')`, `detach(device)` |
+| `conversation` | `get()`, `update`, `release()`, `remove()`, `fork`, `search(text)`, `cost('hour' \| 'day')` |
 | `conversation.history` | `transcript(node, page)`, `block(node, id)`, `turn(id)`, `commandOrigin(id)`, `commandOutput(id)` |
 | `conversation.sideQuestions` | `ask`, `followUp`, `retry`, `stop`, `fold`, `remove` |
 | `conversation.files` | `list`, `drives`, `lists`, `read`, `readBytes`, `write`, `makeDirectory`, `remove`, `search` |

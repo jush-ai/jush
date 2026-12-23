@@ -17,7 +17,7 @@
 //! A deletion goes in four steps:
 //!
 //! 1. One transaction of the control database removes the conversation's record
-//!    and every record that belongs to it (its work, attached devices, waits
+//!    and every record that belongs to it (its work, the devices it reached, waits
 //!    for the user, shares, and its commands' rows in the command history,
 //!    which hold its scripts), except the usage ledger's rows,
 //!    which are the user's record of what was used. It records the deletion as
@@ -49,7 +49,7 @@ use super::conversation_index::conversation_by_id;
 
 impl CoreStore {
     /// Step 1 of a deletion: removes the conversation `id` with its work,
-    /// attached devices, waits for the user and its commands' rows, and
+    /// the devices it reached, waits for the user and its commands' rows, and
     /// records the deletion as pending, in one transaction.
     ///
     /// Answers the id as the record spelled it, which names its database; none
@@ -63,7 +63,7 @@ impl CoreStore {
             };
             let id = record.id;
             // The work and the waits for the user go with the record through
-            // their foreign keys; the attached devices do not cascade.
+            // their foreign keys; the devices it reached do not cascade.
             transaction.execute(
                 "DELETE FROM conversation_devices WHERE conversation_id = ?1",
                 [id.as_str()],

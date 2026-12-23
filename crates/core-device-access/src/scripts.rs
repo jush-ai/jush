@@ -3,7 +3,7 @@
 //! program's script (`POST /devices/:id/exec`).
 //!
 //! The script is one job on the device, driven as `jush device shell` drives
-//! its far job (`device_commands.rs`): no record keeps it and no page follows
+//! its far job (`run_on.rs`): no record keeps it and no page follows
 //! it. Its output is what the job's views carried when they hold all of it,
 //! else the output the device keeps, read at its end; a read that fails
 //! leaves the views' first and newest bytes, as the agent's shell does

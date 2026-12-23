@@ -31,7 +31,7 @@ use crate::user::Shared;
 use crate::{Registry, RegistryError};
 
 /// The `jush` groups the agent runtime and the product own.
-pub(crate) const TAKEN_GROUPS: &[&str] = &["agent", "shell", "device", "history"];
+pub(crate) const TAKEN_GROUPS: &[&str] = &["agent", "shell", "history"];
 
 /// The command set of the plugins of `registry` that `include` takes, by
 /// their index, each in the version `versions` names of it by its id or

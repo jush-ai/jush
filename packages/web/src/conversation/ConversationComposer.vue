@@ -19,6 +19,7 @@ import { composerCapsule } from '@jush-agent/web-ui/agent/message-editor/capsule
 import { savedParts, type SavedRow } from '@jush-agent/web-ui/agent/saved'
 import type { DraftFile } from '@jush-agent/protocol'
 import { turnStartingMessage, type SendWay } from '@jush-agent/web-ui/agent/send-way'
+import { attachedDevices } from '../targets/attached'
 import { executionFor, deviceOptions, moveLock, primaryDeviceOf } from '../targets/execution'
 import type { OfflineDevice } from '@jush-agent/web-ui/agent/offline-device'
 import type { DeviceChoice } from '@jush-agent/web-ui/targets/types'
@@ -231,6 +232,7 @@ const offlineDevice = keptComputed<OfflineDevice | null>(() => {
 })
 const remoteDevices = keptComputed(() => {
   const primary = execution.value
+  const attached = attachedDevices(props.conversation.id)
   const devices = [
     ...(primary.deviceId
       ? [
@@ -241,24 +243,18 @@ const remoteDevices = keptComputed(() => {
           },
         ]
       : []),
-    ...(props.conversation.attachedDevices.shown.value ?? [])
-      .filter((device) =>
-        resources.deviceById(device.deviceId) !== null,
-      )
-      .map((attached) => ({
-        id: attached.deviceId,
-        label: attached.name,
-        state: resources.deviceById(attached.deviceId)?.state ?? 'offline',
-      })),
+    ...attached.map((each) => ({
+      id: each.deviceId,
+      label: each.name,
+      state: resources.deviceById(each.deviceId)?.state ?? 'offline',
+    })),
   ]
   return devices.map((each) => {
     const device = resources.deviceById(each.id)
     const cwd =
       each.id === primary.deviceId
         ? primary.path
-        : props.conversation.attachedDevices.shown.value?.find(
-            (attached) => attached.deviceId === each.id,
-          )?.cwd
+        : attached.find((other) => other.deviceId === each.id)?.directory
     return {
       ...each,
       canWake: targetKindOf(device) === 'cloud',

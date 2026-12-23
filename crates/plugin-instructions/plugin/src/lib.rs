@@ -195,6 +195,7 @@ impl Plugin for Instance {
                 Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
+                Request::ShellDevice { .. } => Err(PluginError::undeclared("shell device")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),

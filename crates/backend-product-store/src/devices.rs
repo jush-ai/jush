@@ -189,7 +189,7 @@ pub(crate) fn cloud(connection: &Connection) -> Result<Option<DeviceId>, Storage
 }
 
 /// Drops the row of each paired computer and each account's machine that is
-/// none of `devices`, the core's.
+/// none of `devices`, the core's, with its port forwards.
 pub(crate) fn settle(connection: &Connection, devices: &BTreeSet<DeviceId>) -> Result<(), StorageError> {
     let kept: Vec<String> = connection
         .prepare("SELECT id FROM devices WHERE origin IN ('paired', 'account')")?
@@ -197,6 +197,7 @@ pub(crate) fn settle(connection: &Connection, devices: &BTreeSet<DeviceId>) -> R
         .collect::<Result<_, _>>()?;
     for id in kept {
         if !devices.iter().any(|device| device.as_str() == id) {
+            crate::port_forwards::remove_device(connection, &id)?;
             connection.execute("DELETE FROM devices WHERE id = ?1", [&id])?;
         }
     }

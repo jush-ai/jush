@@ -208,6 +208,7 @@ impl Plugin for Instance {
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
+                Request::ShellDevice { .. } => Err(PluginError::undeclared("shell device")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),
                 Request::TabClosed { .. } => Err(PluginError::undeclared("tab kind")),

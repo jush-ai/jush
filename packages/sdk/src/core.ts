@@ -53,7 +53,7 @@ import { DeviceCalls, Devices, type DeviceHandlers } from './devices'
 import { models, usage, type Models, type Usage } from './models'
 import { commands, history, type CoreCommands, type CoreHistory } from './commands'
 import { servePlugin, type Plugin } from './plugin'
-import { portForwards, type PortForwards } from './port-forwards'
+import { portForwards, type CorePortForwards } from './port-forwards'
 import type { Process } from './process'
 import { CoreRoutes, JsonLines, query, segment } from './routes'
 import {
@@ -104,7 +104,7 @@ export class Core {
   readonly commands: CoreCommands
   /** Every conversation's history, searched at once. */
   readonly history: CoreHistory
-  readonly portForwards: PortForwards
+  readonly portForwards: CorePortForwards
   private readonly routes: CoreRoutes
   private readonly connection: PageConnection
   /** The version the program's plugins are; none for their current one. */

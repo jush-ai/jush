@@ -17,6 +17,7 @@ use jush_conversation_lane_protocol::{Held, Version};
 use crate::ids::ConversationId;
 use crate::passkeys::PasskeyDto;
 use crate::plugins::PluginEntry;
+use crate::port_forwards::{PortForwardDto, PortForwardState};
 use crate::projects::ProjectDto;
 use crate::providers::{ListedLogin, ModelCatalog, ProviderState};
 use crate::sessions::SessionDto;
@@ -87,6 +88,9 @@ pub struct CoreState {
     /// Its devices, the first added first.
     pub devices: Vec<DeviceDto>,
     pub conversations: Vec<ConversationSummary>,
+    /// What the runners last announced of the port forwards the program gave
+    /// the core; a forward of which none was announced is left out.
+    pub port_forwards: Vec<PortForwardState>,
 }
 
 /// The product state the server's `GET /state` answers: the shared parts of
@@ -317,9 +321,16 @@ pub enum SyncEvent {
     /// runner announced a new state of it: the user's forwards.
     PortForwards {
         #[serde(rename = "portForwards")]
-        port_forwards: Vec<crate::port_forwards::PortForwardDto>,
+        port_forwards: Vec<PortForwardDto>,
         /// The entity tag of the list's route's answer; empty when it has none.
         etag: String,
+    },
+    /// The program gave its core other port forwards, or a runner announced a
+    /// new state of one: what [`CoreState::port_forwards`] holds. A server's
+    /// page receives [`Self::PortForwards`] instead.
+    PortForwardStates {
+        #[serde(rename = "portForwards")]
+        port_forwards: Vec<PortForwardState>,
     },
     /// A passkey was added, renamed, removed or signed in with: the user's
     /// passkeys, as `GET /auth/passkeys` lists them.

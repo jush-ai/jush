@@ -193,7 +193,6 @@ const ROUTES: &[(Option<Method>, &str, Needs)] = &[
     (Some(Method::GET), "/conversations/{id}/fs/file", Operation(Files)),
     (Some(Method::GET), "/conversations/{id}/fs/raw", Operation(Files)),
     (Some(Method::PUT), "/conversations/{id}/fs/raw", Operation(WriteFiles)),
-    (Some(Method::DELETE), "/conversations/{id}/devices/{device}", Operation(ChooseDevice)),
     (Some(Method::GET), "/conversations/{id}/devices/{device}/fs", Operation(Files)),
     (Some(Method::POST), "/conversations/{id}/devices/{device}/fs", Operation(WriteFiles)),
     (Some(Method::GET), "/conversations/{id}/devices/{device}/fs/drives", Operation(Files)),
@@ -475,15 +474,15 @@ impl Beside {
         let Some(record) = core.store().conversation(scope.conversation.clone()).await? else {
             return Ok(Self::default());
         };
-        let target = record.target.device.clone();
+        let mut devices: BTreeSet<DeviceId> =
+            core.store().reached_devices(scope.conversation.clone()).await?.into_iter().collect();
+        devices.insert(record.target.device.clone());
         let metadata = core.conversation_metadata(record).await?;
-        let mut beside = Self {
-            devices: metadata.devices.devices.iter().map(|attached| attached.device_id.clone()).collect(),
+        Ok(Self {
+            devices,
             provider: metadata.model.as_ref().map(|model| model.provider_id.clone()),
             model: metadata.model.as_ref().map(|model| model.model_id.clone()),
-        };
-        beside.devices.insert(target);
-        Ok(beside)
+        })
     }
 }
 
@@ -500,6 +499,7 @@ pub async fn state(scope: &PageScope, core: &Core, state: CoreState) -> Result<C
     Ok(CoreState {
         preferences: state.preferences,
         conversations,
+        port_forwards: Vec::new(),
         devices: if scope.allows(PageOperation::ChooseDevice) {
             state.devices
         } else {
@@ -559,6 +559,7 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
         | SyncEvent::Logins { .. }
         | SyncEvent::Subagents { .. }
         | SyncEvent::PortForwards { .. }
+        | SyncEvent::PortForwardStates { .. }
         | SyncEvent::Passkeys { .. }
         | SyncEvent::Sessions { .. }
         | SyncEvent::Users { .. }

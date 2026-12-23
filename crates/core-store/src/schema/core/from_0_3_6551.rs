@@ -31,6 +31,9 @@
 //!   beside its logo, when a Cloud booted and whether it is ephemeral are its
 //!   program's. A conversation runs on a device and in a directory there, none
 //!   for its home; no program's core had a Cloud.
+//! - The devices attached to a conversation, with their directories, and the
+//!   port forwards are Jush's server's. The core keeps only on which devices
+//!   a conversation left something, so it lets go of them.
 
 use super::Migration;
 
@@ -259,5 +262,10 @@ CREATE INDEX usage_ledger_agent ON usage_ledger (conversation_id, agent);
 CREATE INDEX usage_ledger_cache_writes ON usage_ledger (conversation_id, agent, model_id)
   WHERE call_number IS NOT NULL AND cache_write_tokens > 0;
 CREATE INDEX usage_ledger_turn ON usage_ledger (conversation_id, turn_id)
-  WHERE turn_id IS NOT NULL;",
+  WHERE turn_id IS NOT NULL;
+DROP TABLE port_forwards;
+ALTER TABLE conversations DROP COLUMN devices_revision;
+ALTER TABLE conversation_devices DROP COLUMN cwd;
+ALTER TABLE conversation_devices RENAME COLUMN attached_at TO reached_at;
+UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.attachedDevices');",
 );

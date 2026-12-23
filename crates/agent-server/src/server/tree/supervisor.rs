@@ -147,7 +147,7 @@ const RESULT_MAX_BYTES: usize = 32 * 1024;
 /// context window.
 const SHOW_RECENT_TOOLS: usize = 8;
 /// Why the root's directory does not change (`crates/agent-server/src/node/mod.rs`).
-const ROOT_CWD: &str = "The main agent works in the conversation's directory; move the conversation with `jush device move` to work elsewhere.";
+const ROOT_CWD: &str = "The main agent works in the conversation's directory, which changes only as the conversation moves.";
 /// Why a side question starts no subagent, sends no message and keeps its
 /// directory.
 const SIDE_SPAWNS: &str = "a side question cannot start subagents";

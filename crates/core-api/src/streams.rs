@@ -45,7 +45,7 @@ pub(crate) async fn open(
     let device = device
         .map(|device| {
             DeviceId::try_from(device)
-                .map_err(|_| ApiError::from(DeviceAccessError::from(Refusal::NotAttached)))
+                .map_err(|_| ApiError::from(DeviceAccessError::from(Refusal::NotReached)))
         })
         .transpose()?;
     let record = owned(&state.services, user, id).await?;

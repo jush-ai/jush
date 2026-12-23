@@ -1,22 +1,14 @@
-//! The caller's port forwards (`crates/runner-protocol/src/forward.rs`).
-//!
-//! - Each route acts in the caller's core.
-//! - A change reaches the caller's pages as the `portForwards` part.
-//! - Each refusal is in words for the user, which the page shows as they are.
+//! The port forwards that run in a program's core
+//! (`crates/core/src/port_forwards.rs`), whose list the program keeps.
 
-use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
-use jush_core_store::port_forwards::PortForwardRefusal;
-use jush_core::port_forwards::PortForwardError;
-use jush_web_api_protocol::error::ErrorCode;
-use jush_web_api_protocol::ids::PortForwardId;
-use jush_web_api_protocol::port_forwards::{PortForwardAnswer, PortForwardList, PortForwardPatch, refusal};
+use jush_web_api_protocol::port_forwards::{PortForwardPatch, PortForwards, refusal};
 
 use crate::api::Api;
-use crate::body::{Worded, WordedBody};
-use crate::error::ApiError;
+use crate::body::{JsonBody, Worded};
 use crate::caller::Principal;
+use crate::error::ApiError;
 
 impl Worded for PortForwardPatch {
     fn refusal(report: &garde::Report) -> String {
@@ -24,100 +16,16 @@ impl Worded for PortForwardPatch {
     }
 }
 
-/// `GET /port-forwards`.
-pub(crate) async fn list(
+/// `PUT /port-forwards`: the forwards that run from now on.
+pub(crate) async fn set(
     State(state): State<Api>,
     Principal(user): Principal,
-) -> Result<Json<PortForwardList>, ApiError> {
-    let forwards = state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move { core.port_forward_list().await })
-        .await??;
-    Ok(Json(PortForwardList { forwards }))
-}
-
-/// `POST /port-forwards`: answers 201 with the forward as stored.
-pub(crate) async fn create(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    WordedBody(patch): WordedBody<PortForwardPatch>,
-) -> Result<(StatusCode, Json<PortForwardAnswer>), ApiError> {
-    let forward = state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move { core.create_port_forward(patch).await })
-        .await?
-        .map_err(refused)?;
-    Ok((StatusCode::CREATED, Json(PortForwardAnswer { forward })))
-}
-
-/// `PATCH /port-forwards/:id`.
-pub(crate) async fn patch(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    Path(id): Path<String>,
-    WordedBody(patch): WordedBody<PortForwardPatch>,
-) -> Result<Json<PortForwardAnswer>, ApiError> {
-    let id = forward_id(id)?;
-    let forward = state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move { core.change_port_forward(id, patch).await })
-        .await?
-        .map_err(refused)?;
-    Ok(Json(PortForwardAnswer { forward }))
-}
-
-/// `DELETE /port-forwards/:id`.
-pub(crate) async fn delete(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    Path(id): Path<String>,
+    JsonBody(PortForwards { forwards }): JsonBody<PortForwards>,
 ) -> Result<StatusCode, ApiError> {
-    let id = forward_id(id)?;
     state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.remove_port_forward(id).await })
-        .await?
-        .map_err(refused)?;
+        .call(move |core, _| async move { core.set_port_forwards(forwards).await })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /port-forwards/:id/retry`: Try Again.
-pub(crate) async fn retry(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let id = forward_id(id)?;
-    state
-        .shards
-        .of(&user)
-        .call(move |core, _| async move { core.retry_port_forward(id).await })
-        .await?
-        .map_err(refused)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The forward id a path names; an empty one names none of the caller's.
-fn forward_id(id: String) -> Result<PortForwardId, ApiError> {
-    PortForwardId::try_from(id).map_err(|_| refused(PortForwardRefusal::NotFound.into()))
-}
-
-fn refused(error: PortForwardError) -> ApiError {
-    let message = error.to_string();
-    match error {
-        PortForwardError::Refused(PortForwardRefusal::NotFound) => {
-            ApiError::new(StatusCode::NOT_FOUND, ErrorCode::PortForwardNotFound, message)
-        }
-        PortForwardError::Refused(PortForwardRefusal::NoSuchDevice) => {
-            ApiError::new(StatusCode::NOT_FOUND, ErrorCode::DeviceNotFound, message)
-        }
-        PortForwardError::Storage(error) => error.into(),
-        PortForwardError::NoDevice(message) => {
-            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::CloudUnavailable, message)
-        }
-    }
 }

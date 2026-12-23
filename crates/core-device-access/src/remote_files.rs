@@ -2,16 +2,19 @@
 //!
 //! - Every referenced device must be the user's and connected before any is
 //!   granted.
-//! - A device that is not the conversation's primary device is attached, which
-//!   the conversation's nodes hear of at their next context block.
-//! - Each reference keeps its device's identity and the shell-quoted `jush device
-//!   shell --device` command that reads the file when the agent runs it.
+//! - A device that is not the conversation's primary device is reached, so
+//!   its release waits for the conversation to let go of it.
+//! - Each reference keeps its device's identity and the shell-quoted command
+//!   that reads the file when the agent runs it: `jush device shell --device`,
+//!   which reads it wherever the conversation works by then, and where no
+//!   plugin has that command, `cat` for a file of the conversation's own device
+//!   and none for another's, which only a plugin of the program's reaches.
 //!
 //! A reference is no snapshot of the file's bytes: a device revoked or
 //! disconnected before the read makes the command fail.
 
 use jush_core_store::StorageError;
-use jush_core_store::conversation_index::{AttachedDeviceRecord, ChangeOutcome, RecordChange};
+use jush_core_store::conversation_index::{ChangeOutcome, RecordChange};
 use jush_core_store::devices::DeviceRecord;
 use jush_shared_types::UserContentBlock;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -40,11 +43,13 @@ pub enum RemoteFileRefusal {
 }
 
 impl dyn DeviceCore + '_ {
-    /// The reference each of `files` stands for, in their order.
+    /// The reference each of `files` stands for, in their order;
+    /// `device_shell` says whether a plugin has `jush device shell`.
     pub async fn reference_remote_files(
         &self,
         conversation: &ConversationId,
         files: &[RemoteFile],
+        device_shell: bool,
     ) -> Result<Vec<UserContentBlock>, RemoteFileRefusal> {
         let store = self.store();
         let record = store
@@ -68,6 +73,7 @@ impl dyn DeviceCore + '_ {
             }
             devices.push(device);
         }
+        let primary = record.target.device;
         let references = files
             .iter()
             .map(|file| {
@@ -75,22 +81,23 @@ impl dyn DeviceCore + '_ {
                     .iter()
                     .find(|device| device.id.as_str() == file.device)
                     .expect("every referenced device was checked");
-                reference(device, &file.path)
+                let read = format!("cat -- {}", quote(&file.path)?);
+                let command = if device_shell {
+                    Some(format!("jush device shell --device {} {}", quote(device.id.as_str())?, quote(&read)?))
+                } else {
+                    (device.id == primary).then_some(read)
+                };
+                Ok(reference(device, &file.path, command.as_deref()))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let primary = record.target.device;
+            .collect::<Result<Vec<_>, RemoteFileRefusal>>()?;
         for device in devices {
             if device.id == primary {
                 continue;
             }
-            let attached = AttachedDeviceRecord {
-                device: device.id,
-                cwd: None,
-            };
-            let attached = store
-                .change_conversation(record.id.clone(), RecordChange::Attach(attached))
+            let reached = store
+                .change_conversation(record.id.clone(), RecordChange::Reach(device.id))
                 .await?;
-            if attached != ChangeOutcome::Applied {
+            if reached == ChangeOutcome::Missing {
                 return Err(RemoteFileRefusal::NotAccessible);
             }
         }
@@ -99,23 +106,17 @@ impl dyn DeviceCore + '_ {
 }
 
 /// The text a model reads for `path` on `device`: a `file:` URL of the path
-/// that names the device and the command that reads the file.
-fn reference(device: &DeviceRecord, path: &str) -> Result<UserContentBlock, RemoteFileRefusal> {
-    let read = format!("cat -- {}", quote(path)?);
-    let command = format!(
-        "jush device shell --device {} {}",
-        quote(device.id.as_str())?,
-        quote(&read)?
-    );
+/// that names the device and `command`, which reads the file.
+fn reference(device: &DeviceRecord, path: &str, command: Option<&str>) -> UserContentBlock {
     let mut url = url::Url::parse("file:///").expect("the root file URL parses");
     url.set_path(path);
-    url.query_pairs_mut()
-        .append_pair("device", &device.name)
-        .append_pair("deviceId", device.id.as_str())
-        .append_pair("readCommand", &command);
-    Ok(UserContentBlock::Reference {
-        reference: url.into(),
-    })
+    let mut query = url.query_pairs_mut();
+    query.append_pair("device", &device.name).append_pair("deviceId", device.id.as_str());
+    if let Some(command) = command {
+        query.append_pair("readCommand", command);
+    }
+    drop(query);
+    UserContentBlock::Reference { reference: url.into() }
 }
 
 /// `word` as one shell word.

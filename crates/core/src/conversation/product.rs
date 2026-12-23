@@ -3,10 +3,10 @@
 //! - The product's instructions and guide, or the system prompt a
 //!   conversation names.
 //! - The toolset of the plugins the user has on, with the product's
-//!   `jush device` and `jush history` groups, narrowed to the commands the
-//!   conversation names.
+//!   `jush history` group, narrowed to the commands the conversation names.
 //! - The user's subagent settings, which each spawn reads.
-//! - The device each node reaches, and the conversation's current primary device.
+//! - The device each node reaches, the conversation's current primary device,
+//!   and another device a plugin gives a `shell` call that names one.
 //! - The execution context source, which tells a node that the conversation's
 //!   execution context changed.
 //! - The plugins that are context sources.
@@ -27,13 +27,13 @@ use jush_shared_types::{
 };
 
 use super::runs_on::runs_on;
-use jush_core_device_access::device_commands::device_group;
 
 use super::history::history_group;
 use jush_core_device_access::access::DeviceRole;
-use jush_core_device_access::device_commands::{call_device, resolve_device};
-use jush_core_device_access::{DeviceCore, conversation_of};
-use jush_plugin_host::{ContextAsk, PluginBlock};
+use jush_core_device_access::conversation_of;
+use jush_core_store::conversation_index::RecordChange;
+use jush_plugin_interface::ShellDevice;
+use jush_plugin_host::{ContextAsk, PluginBlock, Registry};
 use jush_runner_client::RemoteDevice;
 use jush_agent_store::Placement;
 use jush_web_api_protocol::ids::DeviceId;
@@ -54,20 +54,21 @@ const INSTRUCTIONS: &str = "You are Jush, an agent that works for the user on th
 
 /// The harness guide Jush's system prompt carries after its identity, a
 /// profile's node too. A sentence that tells of a command is left out where
-/// the conversation's list does not name it.
+/// no plugin has it or the conversation's list does not name it.
 const GUIDE_START: &str = "Guidelines:\n- Commands run on the conversation's primary device, in its working directory; a context block names both. The directory stays between turns, and Files shows it";
 const GUIDE_MOVE: &str = "; to work in another directory, move there with `jush device move` first";
 const GUIDE_WAIT: &str = ".\n- To wait for a command or a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop.\n- The user reads only your replies, rendered as Markdown. Be concise.";
-const GUIDE_LINKS: &str = "\n- Link what the user can open: a device file `[runner.md](docs/runner.md#L438)`, or `device:<id>/abs/path` on an attached device, a subagent `[File icons](agent:4)`, a commit `[Fix the cart total](commit:3f2a9c1)`, or `commit:src/v8@86229da` in another repository, a conversation `[Login test](conversation:<id>)`.";
+const GUIDE_LINKS: &str = "\n- Link what the user can open: a device file `[runner.md](docs/runner.md#L438)`, or `device:<id>/abs/path` on another device, a subagent `[File icons](agent:4)`, a commit `[Fix the cart total](commit:3f2a9c1)`, or `commit:src/v8@86229da` in another repository, a conversation `[Login test](conversation:<id>)`.";
 
 /// The guide of a conversation whose list names `commands`, every command
-/// when none.
-fn guide(commands: Option<&CommandList>) -> String {
+/// of `plugins` when none.
+fn guide(plugins: &Registry, commands: Option<&CommandList>) -> String {
     let has = |path: &[&str]| {
-        commands.is_none_or(|list| list.names(&path.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))
+        plugins.has_command(path)
+            && commands.is_none_or(|list| list.names(&path.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))
     };
     let mut guide = GUIDE_START.to_owned();
-    if has(&["jush", "device", "move"]) {
+    if has(&["device", "move"]) {
         guide.push_str(GUIDE_MOVE);
     }
     guide.push_str(GUIDE_WAIT);
@@ -106,7 +107,7 @@ impl PromptSource for CorePrompts {
                 },
                 None => ProductPrompt {
                     identity: Rc::from(INSTRUCTIONS),
-                    guide: Rc::from(guide(commands.as_ref())),
+                    guide: Rc::from(guide(&core.services().plugins.current(), commands.as_ref())),
                 },
             })
         })
@@ -137,7 +138,7 @@ pub(crate) fn toolset_revision(plugins: String, histories: bool, commands: Optio
 }
 
 /// What a conversation's tree opens with: the commands of the plugins the
-/// user has on, with the product's `jush device` and `jush history` groups.
+/// user has on, with the product's `jush history` group.
 pub(crate) struct CoreToolsets {
     /// Weak: the core owns the agent server that holds the source.
     pub(crate) core: Weak<Core>,
@@ -168,14 +169,10 @@ impl ToolsetSource for CoreToolsets {
                 .upgrade()
                 .ok_or_else(|| "the backend is shutting down".to_owned())?;
             let (named, versions) = core.tools_named(root).await.map_err(|error| error.to_string())?;
-            let devices: Weak<dyn DeviceCore> = self.core.clone();
             let histories = core.plugins().opens_histories(&versions).await.map_err(|error| error.to_string())?;
             let toolset = core
                 .plugins()
-                .toolset(vec![
-                    device_group(devices),
-                    history_group(self.core.clone(), histories),
-                ], named.as_ref(), &versions)
+                .toolset(vec![history_group(self.core.clone(), histories)], named.as_ref(), &versions)
                 .await
                 .map_err(|error| error.to_string())?;
             let revision = toolset_revision(toolset.revision, histories, named.as_ref());
@@ -349,38 +346,60 @@ impl DeviceResolver for CoreDevices {
         }
     }
 
+    fn names_devices(&self) -> bool {
+        self.core.upgrade().is_some_and(|core| core.plugins().names_devices())
+    }
+
+    /// Asks the plugins that say where a `shell` call runs; the device one
+    /// gives is reached before the call runs there, so a leave or a release
+    /// lets go of it.
     async fn named_device(&self, context: NodeContext<'_>, device: &str) -> Result<Named<RemoteDevice>, DeviceError> {
         let core = self
             .core
             .upgrade()
             .ok_or_else(|| DeviceError::offline("the backend is shutting down"))?;
         let conversation = conversation_of(context.root);
-        let named = resolve_device(core.device_core(), &conversation, device)
-            .await
-            .map_err(|error| DeviceError::failed(None, error.to_string()))?;
-        if own_device(&core, &conversation, context.placement).await?.as_ref() == Some(&named.device) {
-            return Ok(Named::Own);
+        let failed = |error: String| DeviceError::failed(None, error);
+        let agent = core.calling_agent(&conversation, context.node).await.map_err(failed)?;
+        let (id, directory) = match core.plugins().shell_device(&conversation, agent, device).await.map_err(failed)? {
+            None => return Err(failed(format!("{device}: no device of this name"))),
+            Some(ShellDevice::Refuse { refuse }) => return Err(failed(refuse)),
+            Some(ShellDevice::Device { device, directory }) => (device, directory),
+        };
+        if own_device(&core, &conversation, context.placement).await?.as_ref() == Some(&id) {
+            return Ok(Named::Own { directory });
         }
         let record = core
-            .store()
-            .device(named.device.clone())
+            .device_named(&id)
             .await
-            .map_err(|error| DeviceError::failed(None, error.to_string()))?
-            .ok_or_else(|| DeviceError::offline(format!("{} is gone", named.name)))?;
+            .map_err(|error| failed(error.to_string()))?
+            .ok_or_else(|| failed(format!("{device}: no device of this name")))?;
         // A device that whoever runs the core starts comes for the work; any
         // other that is away, past the wait a dropped connection gets, runs
-        // nothing now, and is not brought into the conversation for it.
-        if !core.starts(&named.device) && !core.device_core().devices().reached(&named.device).await {
+        // nothing now, and is not reached for it.
+        if !core.starts(&id) && !core.device_core().devices().reached(&id).await {
             return Err(core.device_core().offline(&record));
         }
-        let reached = call_device(core.device_core(), &conversation, &named)
+        let worked_in = core
+            .device_core()
+            .conversation_devices(&conversation)
             .await
-            .map_err(|error| DeviceError::failed(None, error))?;
-        let device = core.device_core().agent_device(&conversation, &reached.device).await?;
+            .map_err(|error| failed(error.to_string()))?
+            .into_iter()
+            .find(|each| each.role == DeviceRole::Primary && each.device == id)
+            .map(|primary| primary.path);
+        if worked_in.is_none() {
+            core.device_core()
+                .transition(&conversation, RecordChange::Reach(id.clone()).into())
+                .await
+                .map_err(|refusal| failed(format!("{}: {refusal}", record.name)))?;
+        }
+        let remote = core.device_core().agent_device(&conversation, &id).await?;
         Ok(Named::Other {
-            device,
-            directory: Some(reached.path).filter(|path| !path.is_empty()),
-            name: reached.name,
+            // Its home is not known before its runner first connects.
+            directory: directory.or(worked_in).or_else(|| core.device_core().devices().home(&id)),
+            device: remote,
+            name: record.name,
         })
     }
 
@@ -395,10 +414,10 @@ impl DeviceResolver for CoreDevices {
             .ok_or_else(|| DeviceError::offline("the backend is shutting down"))?;
         let conversation = conversation_of(context.root);
         let Ok(device) = DeviceId::try_from(device.to_owned()) else {
-            return Ok(Named::Own);
+            return Ok(Named::Own { directory: None });
         };
         if own_device(&core, &conversation, context.placement).await?.as_ref() == Some(&device) {
-            return Ok(Named::Own);
+            return Ok(Named::Own { directory: None });
         }
         let name = core
             .store()
@@ -509,8 +528,7 @@ impl ContextSource for UserCapabilities {
 }
 
 /// The context source that announces a change of the conversation's
-/// execution context: a target switch, attached devices, what the program
-/// says of a device.
+/// execution context: a target switch, what the program says of a device.
 pub(crate) struct ExecutionContext {
     pub(crate) core: Weak<Core>,
 }

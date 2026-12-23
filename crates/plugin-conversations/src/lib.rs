@@ -171,6 +171,7 @@ impl Plugin for Instance {
                 }
                 // Every conversation of the core is its user's.
                 Request::ReadableHistory { .. } => Ok(Reply::ReadableHistory { readable: true }),
+                Request::ShellDevice { .. } => Err(PluginError::undeclared("shell device")),
                 Request::ConversationRunning { conversation, running, last_turn, asked_turn, .. } => {
                     let told = ToServer::Running {
                         conversation: conversation.clone(),

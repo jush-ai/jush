@@ -11,8 +11,9 @@
 //!   like them ended, and its file gate reserved. It commits, then tells the
 //!   connected devices the conversation reaches to let go of it, and waits for
 //!   none (`crates/core/src/lifecycle/conversations.rs`).
-//! - A detach applies at once and waits for no device, whatever the conversation
-//!   does, as a move does: the device leaves, its jobs are asked to stop, those
+//! - A leave of a device the conversation reached applies at once and waits
+//!   for no device, whatever the conversation does, as a move does: the
+//!   device leaves, its jobs are asked to stop, those
 //!   of a subagent that works there excepted, and it answers; the device hears
 //!   the release once they and that subagent ended.
 //! - A move stops and waits for nothing: it reads its destination as typed, ends the
@@ -159,14 +160,14 @@ impl Core {
                 let _turn = slot.settings.acquire().await;
                 self.change_settings(&record.id, change).await.map(|()| None)
             }
-            ConversationChange::Record(RecordChange::Detach(device)) => {
-                // A detach holds nothing and waits for no work: it ends the
+            ConversationChange::Record(RecordChange::Leave(device)) => {
+                // A leave holds nothing and waits for no work: it ends the
                 // conversation's jobs on the device except those of a
                 // subagent that works there
                 // (`crates/core-device-access/src/transition.rs`).
-                let removed = access.detach(&record, device.clone()).await?;
+                let removed = access.leave(&record, device.clone()).await?;
                 if removed {
-                    self.release_detached(&record.id, device);
+                    self.release_left(&record.id, device);
                 }
                 Ok(None)
             }
@@ -197,8 +198,8 @@ impl Core {
                         .file_gate()
                         .enter(Purpose::Demand)
                         .await;
-                    if let RecordChange::Attach(attached) = &change {
-                        if record.target.device == attached.device {
+                    if let RecordChange::Reach(device) = &change {
+                        if record.target.device == *device {
                             return Err(ChangeRefusal::DeviceIsPrimary);
                         }
                     }
@@ -331,8 +332,10 @@ impl Core {
         };
         // The plugins know where the conversation works before its pages do,
         // so what they keep by its directory is there when a page reads it.
-        let to = &switched.switch.to;
-        self.plugins().conversation_moved(&record.id, Some(to.device.clone()), &to.path).await;
+        let (from, to) = (&switched.switch.from, &switched.switch.to);
+        self.plugins()
+            .conversation_moved(&record.id, Some((&from.device, &from.path)), (Some(&to.device), &to.path))
+            .await;
         if let Some(device) = &leaving {
             self.fail_waiting_for(record, device).await?;
         }
@@ -370,15 +373,15 @@ impl Core {
         });
     }
 
-    /// Releases `device`, which a detach of the conversation `id` removed,
+    /// Releases `device`, which a leave of the conversation `id` removed,
     /// once the commands running there and the subagents working there
     /// ended, as a task of the core; the core's close ends the wait.
-    fn release_detached(&self, id: &ConversationId, device: DeviceId) {
+    fn release_left(&self, id: &ConversationId, device: DeviceId) {
         let core = self.this();
         let id = id.clone();
         self.tasks().spawn_local(async move {
             tokio::select! {
-                () = core.device_core().release_detached(&id, &device) => {}
+                () = core.device_core().release_left(&id, &device) => {}
                 () = core.closed() => {}
             }
         });

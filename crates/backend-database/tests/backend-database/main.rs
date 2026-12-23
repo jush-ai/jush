@@ -132,9 +132,13 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
                context_version, created_at, updated_at, workspace_id) VALUES
                ('menu', 'alex', 'Fix the menu', 'user', 3, 0, 3, 0,
                 'project', 'laptop', '/Users/alex/site', 'site', 'site-2', '/Users/alex/site-2', 1, 1, 1, 'home-a');
+             INSERT INTO conversation_devices (conversation_id, device_id, cwd, attached_at) VALUES
+               ('menu', 'cloud', NULL, 3), ('draft', 'laptop', '/Users/alex', 2);
+             INSERT INTO port_forwards (id, user_id, listen_device_id, listen_port, connect_device_id, connect_address,
+               enabled, created_at) VALUES ('models', 'alex', 'laptop', 8080, 'cloud', 'localhost:11434', 1, 1);
              INSERT INTO conversation_fork_operations (id, user_id, source_id, block_id, metadata) VALUES
                ('menu-fork', 'alex', 'menu', 'b1',
-                '{\"title\":\"Fix the menu (Fork)\",\"target\":{\"kind\":\"project\",\"projectId\":\"site\"}}'),
+                '{\"title\":\"Fix the menu (Fork)\",\"target\":{\"kind\":\"project\",\"projectId\":\"site\"},\"attachedDevices\":[]}'),
                ('lost-fork', 'kim', 'lost', 'b1',
                 '{\"title\":\"Plan (Fork)\",\"target\":{\"kind\":\"project\",\"projectId\":\"removed\"}}');
              INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES ('gone', 'alex', 2);
@@ -201,6 +205,8 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "file users/sam/product.sqlite",
         "file users/sam/search.sqlite = search/sam.sqlite",
         "users/alex/core conversation_deletions gone",
+        "users/alex/core conversation_devices draft laptop 2",
+        "users/alex/core conversation_devices menu cloud 3",
         "users/alex/core conversation_fork_operations menu-fork {\"target\":{\"device\":\"laptop\",\"path\":\"/Users/alex/site\"}}",
         "users/alex/core conversations Plan cloud /home/jush/sessions/Plan",
         "users/alex/core conversations draft cloud /home/jush/sessions/draft {\"from\":{\"device\":\"laptop\",\"path\":\"/Users/alex\"},\"to\":{\"device\":\"cloud\",\"path\":\"/home/jush/sessions/draft\"}}",
@@ -208,6 +214,8 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "users/alex/core device_notices draft cloud reset-1 4",
         "users/alex/core devices cloud Cloud linux server /home/jush 18446744073709551615",
         "users/alex/core devices laptop Alex's MacBook darwin automatic",
+        "users/alex/core plugin_values devices.draft {\"devices\":[{\"device\":\"laptop\",\"directory\":\"/Users/alex\"}]}",
+        "users/alex/core plugin_values devices.menu {\"devices\":[{\"device\":\"cloud\"}]}",
         "users/alex/core plugin_values schedule.daily",
         "users/alex/core providers codex",
         "users/alex/core usage_costs gone",
@@ -220,6 +228,7 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "users/alex/product devices cloud cloud 1 0 5",
         "users/alex/product devices laptop paired 1 apple 2 0",
         "users/alex/product directory_worktrees /Users/alex/site site-2",
+        "users/alex/product port_forwards models laptop 8080 cloud localhost:11434 1",
         "users/alex/product projects site",
         "users/alex/product saved_messages note",
         "users/alex/product saved_messages pinned",
@@ -538,10 +547,11 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
                     "concat_ws(' ', id, target_device_id, target_path, last_switch, CASE released WHEN 1 THEN 'released' END)",
                 ),
                 ("device_notices", "concat_ws(' ', conversation_id, device_id, id, revision)"),
+                ("conversation_devices", "concat_ws(' ', conversation_id, device_id, reached_at)"),
                 ("conversation_deletions", "id"),
                 ("conversation_fork_operations", "id || ' ' || metadata"),
                 ("providers", "id"),
-                ("plugin_values", "key"),
+                ("plugin_values", "concat_ws(' ', key, CASE plugin WHEN 'devices' THEN document END)"),
                 ("usage_ledger", "id"),
                 ("usage_costs", "conversation_id"),
                 ("user_preferences", "preferences"),
@@ -550,6 +560,10 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
             &[
                 ("devices", "concat_ws(' ', id, origin, added_at, logo, mark_number, ephemeral, booted_at)"),
                 ("workspaces", "id"),
+                (
+                    "port_forwards",
+                    "concat_ws(' ', id, listen_device_id, listen_port, connect_device_id, connect_address, enabled)",
+                ),
                 ("projects", "id"),
                 ("directory_worktrees", "path || ' ' || name"),
                 ("conversations", "concat_ws(' ', id, title, CASE WHEN archived_at IS NOT NULL THEN 'archived' END)"),

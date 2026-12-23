@@ -91,7 +91,6 @@ import {
   conversationMetadataSchema,
   savedListingSchema,
   transcriptPageSchema,
-  type AttachedDevice,
   type ListedBatch,
   type ListedDetail,
   type ConversationDraft,
@@ -128,6 +127,8 @@ import { createConversationHistoryReads } from './history'
 import { SCHEDULES, withSchedules } from './schedules'
 import { WORKFLOWS, startingWorkflow, withStartingWorkflow } from './workflows'
 import type { DeleteSchedule, UpdateSchedule } from '@jush-agent/plugin-schedules'
+import { PLUGIN as DEVICES, type Detach } from '@jush-agent/plugin-devices'
+import { PluginCallError } from '@jush-agent/web-ui/plugins/page'
 import { callPlugin } from '../plugins/host'
 import type { SideWriting } from './side-questions'
 import { createConversationCopies } from './offline'
@@ -492,7 +493,6 @@ export const useConversations = defineStore('conversations', () => {
     if (shown.model) {
       conversation.model = { ...shown.model }
     }
-    conversation.attachedDevices.replace(shown.devices.devices, { revisions: { '': shown.devices.revision } })
   }
 
   /** Takes `metadata` as a read of the conversation's, as its lane or a read of it brings it, in the backend's run `run`. */
@@ -609,7 +609,6 @@ export const useConversations = defineStore('conversations', () => {
       removing: [],
       messageEdit: null,
       scroll: null,
-      attachedDevices: markRaw(new Slot<AttachedDevice[]>([])),
       attachmentDescriptions: {},
       replyBlockFacts: {},
       subagents: [],
@@ -1306,10 +1305,7 @@ export const useConversations = defineStore('conversations', () => {
     const carried = conversation.files.find(
       (item) => item.kind === 'reference' && item.deviceId === file.deviceId && item.path === file.path,
     )
-    const device =
-      conversation.attachedDevices.shown.value?.find((attached) => attached.deviceId === file.deviceId)?.name ??
-      resources.deviceById(file.deviceId)?.name ??
-      file.deviceId
+    const device = resources.deviceById(file.deviceId)?.name ?? file.deviceId
     return carried ?? { ...composerRemoteAttachment({ device, path: file.path }), deviceId: file.deviceId }
   }
 
@@ -3194,30 +3190,18 @@ export const useConversations = defineStore('conversations', () => {
   /**
    * Detaches a device the conversation's agents attached; a draft has none.
    * It ends the device's access, so the device menu shows it in progress until
-   * the backend answers.
+   * the backend answers; the device leaves with the plugin's next state.
    */
   async function detachDevice(
     conversation: Conversation,
     deviceId: string,
   ): Promise<void> {
+    const params: Detach = { device: deviceId }
     try {
-      const sentAt = conversation.attachedDevices.now()
-      await apiRequest(
-        `/conversations/${encodeURIComponent(
-          conversation.id,
-        )}/devices/${encodeURIComponent(deviceId)}`,
-        {
-          method: 'DELETE',
-          signal: lifetime.signal,
-        },
-      )
-      // The answer says the device is detached.
-      conversation.attachedDevices.answered([''], sentAt, {
-        value: (devices) => devices.filter((device) => device.deviceId !== deviceId),
-      })
+      await callPlugin(DEVICES, 'detach', params, { conversation: conversation.id, device: null }, { signal: lifetime.signal })
     } catch (error) {
       // A conversation another page deleted meanwhile has no device attached.
-      if (errorCode(error) !== 'conversation_not_found') {
+      if (!(error instanceof PluginCallError && error.reason === 'conversation_not_found')) {
         report('failures.detachDevice', t('failures.detachDevice'), error)
       }
     }

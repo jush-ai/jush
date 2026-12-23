@@ -17,7 +17,6 @@ use jush_backend_product_store::devices::DeviceOrigin;
 use jush_core::pool::Shards;
 use jush_core::{Core, PairedRunner};
 use jush_core_api::runner_socket::{Unknown, closing_refused, refuse};
-use jush_core_device_access::device_commands::PairOptions;
 use jush_core_devices::devices::{RunnerSocket, send};
 use jush_core_devices::tokens::new_device_token;
 use jush_core_store::StorageError;
@@ -28,7 +27,7 @@ use jush_runner_protocol::wire::{HelloErrorCode, Inbound, RunnerInfo};
 use jush_web_api_protocol::ids::DeviceId;
 use tokio::sync::oneshot;
 
-use super::claims::{ClaimGrant, ClaimRefusal};
+use super::claims::{ClaimGrant, ClaimRefusal, PairOptions};
 use super::codes::ClaimCode;
 use super::listed_device;
 use crate::list::ConversationList;

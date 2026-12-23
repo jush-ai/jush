@@ -3,7 +3,7 @@
 //! one of them changed.
 //!
 //! A conversation's watch carries its primary device's subscriptions and, under a
-//! subscription's `device`, an attached device's. Each device:
+//! subscription's `device`, another device's that it reached. Each device:
 //!
 //! - Is admitted as a user stream is when a subscription first names it.
 //! - Never wakes a stopped Cloud, whose files cannot change. The page opens its
@@ -74,7 +74,7 @@ impl dyn DeviceCore + '_ {
     ///
     /// Nothing is admitted yet: each device is admitted, without waking a stopped
     /// Cloud and without activity, when a subscription first names it, so a
-    /// watch of an attached device does not hang on the primary device.
+    /// watch of another device does not hang on the primary device.
     pub async fn open_file_watch(
         &self,
         id: &ConversationId,
@@ -158,7 +158,7 @@ enum Reach {
 }
 
 /// A page's subscriptions on one device: the conversation's primary device's
-/// (`device` none), or an attached device's.
+/// (`device` none), or another device's that it reached.
 struct DeviceWatch {
     device: Option<DeviceId>,
     subscriber: DeviceSubscriber,
@@ -349,7 +349,7 @@ impl Relay {
             return Admission::Over(End::Offline);
         };
         // Only the primary device has the conversation's working tree; all of
-        // an attached device's subscriptions are outside it.
+        // another device's subscriptions are outside it.
         let root = access.primary.then(|| access.admitted.root.clone());
         Admission::Watching(DeviceWatch {
             device: device.cloned(),

@@ -193,6 +193,7 @@ pub fn web() -> Vec<Root> {
         receives::<port_forwards::PortForwardList>(),
         receives::<port_forwards::PortForwardAnswer>(),
         sends::<port_forwards::PortForwardPatch>(),
+        sends::<port_forwards::PortForwards>(),
         receives::<subagents::SubagentSettings>(),
         sends::<subagents::SubagentsPatch>(),
         sends::<subagents::NewProfile>(),

@@ -1,28 +1,27 @@
-//! The user's port forwards in their core.
+//! The port forwards that run in the core.
 //!
 //! The module serves:
 //!
-//! - what Settings › Port Forwarding and `jush device forward` read and change;
+//! - the list of forwards that run, which whoever runs the core gives whole
+//!   and keeps: what a forward is called, whether it is on and the Settings
+//!   page are its, and the core stores none;
 //! - what each runner is told of the forwards it is an end of, and what the
 //!   Listen On runners announce of them;
-//! - the backend's part in a connection: the relay's pipes from one runner to the
+//! - the core's part in a connection: the relay's pipes from one runner to the
 //!   other, and the introduction of two runners to each other, as a page is
 //!   introduced to a runner (`crates/runner-direct/src/lib.rs`).
+//!
+//! Whoever runs the core cannot build these: both ends are in the runners, and
+//! the core holds their connections.
 //!
 //! Every way to the two devices is device access: a stopped Cloud is not woken, and
 //! a connection to an offline device is refused at once
 //! (`crates/core-device-access/src/lib.rs`).
 //!
-//! # What a forward is
-//!
-//! A forward is `ssh -L` between the user's own devices, a paired device or their
-//! Cloud: a program on the Cloud that connects to `127.0.0.1:11434` talks to the
-//! Ollama on the user's Mac.
-//!
 //! - It connects devices to each other; nothing listens on the backend's server,
 //!   where on a shared instance every user's programs could connect.
-//! - It belongs to the user and runs whenever its Listen On Device's runner runs,
-//!   so it runs again after any restart with no one asking.
+//! - It runs whenever its Listen On Device's runner runs, so it runs again
+//!   after any restart of the runner with no one asking.
 //! - A forward between one device and itself joins its connections on that device,
 //!   without a runner or the backend between them, and counts them as Direct.
 //!
@@ -49,10 +48,10 @@
 //! - Either runner may open the pair's peer, for a forward between them or
 //!   for a pipe between them that may go direct; the backend introduces them
 //!   only then.
-//! - A forward that is turned off, removed, or changed in where it listens or
-//!   connects ends its listener and open connections, and new ones follow the
+//! - A forward that leaves the list, or changes in where it listens or
+//!   connects, ends its listener and open connections, and new ones follow the
 //!   change.
-//! - Removing a device removes the forwards that name it.
+//! - A forward that names a device the core does not have runs nowhere.
 //!
 //! # Scope
 //!
@@ -63,16 +62,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
-use jush_core_store::port_forwards::{PortForwardChange, PortForwardRecord, PortForwardRefusal};
 use jush_core_sync::Part;
 use jush_runner_client::{DirectAnswer, ForwardEvent, Link, PeerEvent};
 use jush_runner_protocol::direct::{CONNECT_TIMEOUT, DialRefusal, Introduced, OfferRefusal};
 use jush_runner_protocol::forward::{DEADLINE, Forward, ForwardRunState};
 use jush_runner_protocol::pairs::PairRoute;
 use jush_web_api_protocol::ids::{DeviceId, PortForwardId};
-use jush_web_api_protocol::port_forwards::{PortForwardDto, PortForwardPatch};
+use jush_web_api_protocol::port_forwards::{PortForward, PortForwardState};
 use tokio_util::sync::CancellationToken;
 
 use super::Core;
@@ -80,11 +77,13 @@ use super::Core;
 /// How long the backend waits for the other runner's answer to an offer.
 const ANSWER_TIMEOUT: Duration = CONNECT_TIMEOUT;
 
-/// What the core keeps of the user's forwards while it runs: what each
-/// Listen On runner last announced, and the peers it introduced between two
-/// runners, by the peer's id.
+/// What the core keeps of the forwards while it runs: the list it was given,
+/// what each Listen On runner last announced, and the peers it introduced
+/// between two runners, by the peer's id.
 #[derive(Default)]
 pub(crate) struct ForwardsHeld {
+    /// The forwards that run, as whoever runs the core gave them last.
+    list: std::cell::RefCell<Vec<PortForward>>,
     /// What each runner announced of each forward, by the forward and the
     /// runner: a forward shows what its current Listen On said, so a late
     /// word of the device it listened on before changes nothing.
@@ -104,139 +103,77 @@ struct IntroducedPeer {
     answering: DeviceId,
 }
 
-/// Why a change of a forward was refused.
-#[derive(Debug, thiserror::Error)]
-pub enum PortForwardError {
-    #[error(transparent)]
-    Refused(#[from] PortForwardRefusal),
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    /// The user has no device, and no Cloud runs to listen on.
-    #[error("{0}")]
-    NoDevice(String),
-}
-
-/// What a page's or a command's patch changes.
-fn change_of(patch: PortForwardPatch) -> PortForwardChange {
-    {
-        PortForwardChange {
-            listen_device: patch.listen_device,
-            listen_port: patch.listen_port,
-            connect_device: patch.connect_device,
-            connect_address: patch.connect_address,
-            enabled: patch.enabled,
-        }
-    }
-}
-
 impl Core {
-    /// The user's forwards as a page lists them, oldest first, each with
-    /// what its Listen On runner last announced of it.
-    pub async fn port_forward_list(&self) -> Result<Vec<PortForwardDto>, StorageError> {
-        let records = self.store().port_forwards().await?;
-        Ok(records.into_iter().map(|record| self.forward_dto(record)).collect())
+    /// The forwards that run, as whoever runs the core gave them last.
+    pub fn port_forwards(&self) -> Vec<PortForward> {
+        self.forwards.list.borrow().clone()
     }
 
-    fn forward_dto(&self, record: PortForwardRecord) -> PortForwardDto {
-        let state = self
-            .forwards
-            .states
+    /// What the Listen On runner of each forward last announced of it, in
+    /// the list's order; a forward of which it said nothing is left out.
+    pub fn port_forward_states(&self) -> Vec<PortForwardState> {
+        let states = self.forwards.states.borrow();
+        self.forwards
+            .list
             .borrow()
-            .get(&(record.id.to_string(), record.listen_device.clone()))
-            .cloned();
-        PortForwardDto {
-            id: record.id,
-            listen_device: record.listen_device,
-            listen_port: record.listen_port,
-            connect_device: record.connect_device,
-            connect_address: record.connect_address,
-            enabled: record.enabled,
-            state,
-            created_at: record.created_at,
-        }
+            .iter()
+            .filter_map(|forward| {
+                let state = states.get(&(forward.id.to_string(), forward.listen_device.clone()))?;
+                Some(PortForwardState {
+                    id: forward.id.clone(),
+                    state: state.clone(),
+                })
+            })
+            .collect()
     }
 
-    /// `POST /port-forwards` and `jush device forward add`: a forward from its
-    /// defaults with `patch` over them, listening by default on the first
-    /// of the user's devices that nobody starts, or else on the Cloud.
-    pub async fn create_port_forward(&self, patch: PortForwardPatch) -> Result<PortForwardDto, PortForwardError> {
-        let mut devices = self.store().devices().await?.into_iter();
-        let first = match devices.find(|device| !self.starts(&device.id)) {
-            Some(device) => device.id,
-            None => self.starter().cloud_device().await.map_err(PortForwardError::NoDevice)?,
+    /// Makes `list` the forwards that run: a forward that left it, or moved,
+    /// ends its listener and connections, and every runner hears the
+    /// forwards it is an end of.
+    pub async fn set_port_forwards(&self, list: Vec<PortForward>) {
+        self.forwards.states.borrow_mut().retain(|(forward, listen), _| {
+            list.iter().any(|kept| kept.id.as_str() == forward && kept.listen_device == *listen)
+        });
+        *self.forwards.list.borrow_mut() = list;
+        self.forwards_changed().await;
+    }
+
+    /// Asks the Listen On runner of the forward `id` to listen again, as it
+    /// does by itself when its port was in use: nothing while that runner is
+    /// offline, whose next start tries. False for a forward not in the list.
+    pub fn retry_port_forward(&self, id: &PortForwardId) -> bool {
+        let list = self.forwards.list.borrow();
+        let Some(forward) = list.iter().find(|forward| forward.id == *id) else {
+            return false;
         };
-        let stored = self
-            .store().create_port_forward(first, change_of(patch))
-            .await??;
-        self.forwards_changed().await;
-        Ok(self.forward_dto(stored))
-    }
-
-    /// `PATCH /port-forwards/:id`.
-    pub async fn change_port_forward(
-        &self,
-        id: PortForwardId,
-        patch: PortForwardPatch,
-    ) -> Result<PortForwardDto, PortForwardError> {
-        let stored = self
-            .store().change_port_forward(id, change_of(patch))
-            .await??;
-        self.forwards_changed().await;
-        Ok(self.forward_dto(stored))
-    }
-
-    /// `DELETE /port-forwards/:id` and `jush device forward remove`: its
-    /// listener closes and its connections end.
-    pub async fn remove_port_forward(&self, id: PortForwardId) -> Result<(), PortForwardError> {
-        let removed = self
-            .store().remove_port_forward(id.clone())
-            .await?;
-        if !removed {
-            return Err(PortForwardRefusal::NotFound.into());
-        }
-        self.forwards.states.borrow_mut().retain(|(forward, _), _| forward != id.as_str());
-        self.forwards_changed().await;
-        Ok(())
-    }
-
-    /// `POST /port-forwards/:id/retry`: Try Again, which its Listen On
-    /// runner does when its port was in use; nothing while that runner is
-    /// offline, whose next start tries.
-    pub async fn retry_port_forward(&self, id: PortForwardId) -> Result<(), PortForwardError> {
-        let records = self.store().port_forwards().await?;
-        let forward = records
-            .into_iter()
-            .find(|record| record.id == id)
-            .ok_or(PortForwardRefusal::NotFound)?;
         if let Some(link) = self.devices().link(&forward.listen_device) {
             link.forward_retry(forward.id.as_str());
         }
-        Ok(())
+        true
     }
 
-    /// The user's forwards or devices changed: every page receives the
-    /// forwards, and every connected runner the forwards it is an end of.
+    /// The forwards or the devices changed: every page receives the
+    /// forwards' states, and every connected runner the forwards it is an end
+    /// of.
     pub(crate) async fn forwards_changed(&self) {
         self.mark(Part::PortForwards);
-        let (records, devices) = match (
-            self.store().port_forwards().await,
-            self.store().devices().await,
-        ) {
-            (Ok(records), Ok(devices)) => (records, devices),
-            (Err(error), _) | (_, Err(error)) => {
+        let devices = match self.store().devices().await {
+            Ok(devices) => devices,
+            Err(error) => {
                 // The runners keep the forwards they were told last, until
                 // the next change or connection tells them again.
-                tracing::warn!(event = "port_forwards.announce_failed", error = &error as &dyn std::error::Error, "the runners were not told of the user's forwards");
+                tracing::warn!(event = "port_forwards.announce_failed", error = &error as &dyn std::error::Error, "the runners were not told of the forwards");
                 return;
             }
         };
+        let list = self.port_forwards();
         // Each runner hears its forwards when they differ from what it was
         // told last, so one that has none hears nothing.
         for device in &devices {
             let Some(link) = self.devices().link(&device.id) else {
                 continue;
             };
-            let forwards = self.runner_forwards(&device.id, &records, &devices);
+            let forwards = self.runner_forwards(&device.id, &list, &devices);
             let mut told = self.forwards.told.borrow_mut();
             if told.get(&device.id).map_or(forwards.is_empty(), |last| *last == forwards) {
                 continue;
@@ -246,31 +183,27 @@ impl Core {
         }
     }
 
-    /// The forwards that run with `device` at an end: on, with a Connect To.
-    fn runner_forwards(&self, device: &DeviceId, records: &[PortForwardRecord], devices: &[DeviceRecord]) -> Vec<Forward> {
+    /// The forwards that run with `device` at an end, whose other end is a
+    /// device of the core.
+    fn runner_forwards(&self, device: &DeviceId, list: &[PortForward], devices: &[DeviceRecord]) -> Vec<Forward> {
         let find = |id: &DeviceId| devices.iter().find(|device| device.id == *id);
-        records
-            .iter()
-            .filter(|record| record.enabled)
-            .filter_map(|record| {
-                let connect = record.connect_device.as_ref()?;
-                let listens = record.listen_device == *device;
+        list.iter()
+            .filter_map(|forward| {
+                let connect = &forward.connect_device;
+                let listens = forward.listen_device == *device;
                 let connects = connect == device;
                 if !listens && !connects {
                     return None;
                 }
-                let peer = if listens { connect } else { &record.listen_device };
-                let route = match (find(&record.listen_device), find(connect)) {
-                    (Some(listen), Some(connect)) => listen.pair_route(connect),
-                    _ => PairRoute::Relay,
-                };
+                let (listen, connect_record) = (find(&forward.listen_device)?, find(connect)?);
+                let peer = if listens { connect } else { &forward.listen_device };
                 Some(Forward {
-                    id: record.id.to_string(),
-                    listen: listens.then_some(record.listen_port),
-                    connect: connects.then(|| record.connect_address.to_string()),
+                    id: forward.id.to_string(),
+                    listen: listens.then_some(forward.listen_port),
+                    connect: connects.then(|| forward.connect_address.to_string()),
                     peer: peer.to_string(),
                     peer_online: self.devices().connected(peer),
-                    route,
+                    route: listen.pair_route(connect_record),
                 })
             })
             .collect()
@@ -345,27 +278,22 @@ impl Core {
         let Some(link) = self.devices().link(&device) else {
             return;
         };
-        let (records, devices) = match (self.store().port_forwards().await, self.store().devices().await) {
-            (Ok(records), Ok(devices)) => (records, devices),
-            (Err(error), _) => {
-                link.forward_opened(id, Err(error.to_string()));
-                return;
-            }
-            (_, Err(error)) => {
+        let devices = match self.store().devices().await {
+            Ok(devices) => devices,
+            Err(error) => {
                 link.forward_opened(id, Err(error.to_string()));
                 return;
             }
         };
-        let record = records
+        let record = self
+            .port_forwards()
             .into_iter()
-            .find(|record| record.id.as_str() == forward && record.listen_device == device && record.enabled);
-        let Some((record, connect)) = record.and_then(|record| {
-            let connect = record.connect_device.clone()?;
-            Some((record, connect))
-        }) else {
+            .find(|record| record.id.as_str() == forward && record.listen_device == device);
+        let Some(record) = record else {
             link.forward_opened(id, Err("The forward does not run".into()));
             return;
         };
+        let connect = record.connect_device.clone();
         let Some(other) = self.devices().link(&connect) else {
             link.forward_opened(id, Err("The device it connects to is offline".into()));
             return;
@@ -402,15 +330,16 @@ impl Core {
             refuse(DialRefusal::Unavailable, "No such device");
             return;
         };
-        let route = match (self.store().port_forwards().await, self.store().devices().await) {
-            (Ok(records), Ok(devices)) => {
+        let route = match self.store().devices().await {
+            Ok(devices) => {
+                let records = self.port_forwards();
                 let find = |id: &DeviceId| devices.iter().find(|device| device.id == *id);
                 // Either runner opens the pair's peer, for a forward between
                 // them or for a pipe that may go direct.
                 let between = |one: &DeviceId, two: &DeviceId| {
                     records
                         .iter()
-                        .any(|record| record.enabled && record.listen_device == *one && record.connect_device.as_ref() == Some(two))
+                        .any(|record| record.listen_device == *one && record.connect_device == *two)
                 };
                 let linked = between(&device, &other)
                     || between(&other, &device)

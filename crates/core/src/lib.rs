@@ -319,6 +319,9 @@ impl Core {
         core
             .tasks
             .spawn_local(core.clone().follow_rotation_changes(changes));
+        // Whoever runs the core gives it what it keeps for it.
+        let started = core.clone();
+        core.tasks.spawn_local(async move { started.starter().opened().await });
         // And the plugins that do work of their own while the
         // core runs, which its close stops.
         let opened = core.clone();

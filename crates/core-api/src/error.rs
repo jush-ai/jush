@@ -27,6 +27,7 @@ use jush_shared_types::ReadAt;
 
 use jush_core_device_access::access::{DeviceAccessError, device_error_code};
 use jush_core_device_access::stream::StreamError;
+use jush_core_device_access::transition::ChangeRefusal;
 use jush_core::cores::CoreUnavailable;
 
 /// The header that carries the device's number a read answer was read at.
@@ -513,6 +514,18 @@ impl From<&DeviceAccessError> for ApiError {
             error => {
                 let (code, status) = error.code();
                 Self::new(status_of(status), code, error.to_string())
+            }
+        }
+    }
+}
+
+impl From<ChangeRefusal> for ApiError {
+    fn from(refusal: ChangeRefusal) -> Self {
+        match refusal {
+            ChangeRefusal::Storage(error) => error.into(),
+            refusal => {
+                let (code, status) = refusal.code();
+                Self::new(status_of(status), code, refusal.to_string())
             }
         }
     }

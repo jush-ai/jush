@@ -1477,9 +1477,10 @@ impl ContentResolver for ConversationFiles {
             let mut references = if remote.is_empty() {
                 Vec::new().into_iter()
             } else {
+                let device_shell = core.services().plugins.current().has_command(&["device", "shell"]);
                 core
                     .device_core()
-                    .reference_remote_files(&self.conversation, &remote)
+                    .reference_remote_files(&self.conversation, &remote, device_shell)
                     .await
                     .map_err(remote_file_refused)?
                     .into_iter()

@@ -51,7 +51,7 @@ pub(crate) async fn list(
     list_on(&state, &user, &id, None, query).await
 }
 
-/// A directory on one of the conversation's attached devices.
+/// A directory on a device the conversation reached.
 pub(crate) async fn list_on_device(
     State(state): State<Api>,
     Principal(user): Principal,
@@ -256,7 +256,7 @@ pub(crate) async fn text(
     text_on(&state, &user, &id, None, &headers, query).await
 }
 
-/// A file's text on one of the conversation's attached devices.
+/// A file's text on a device the conversation reached.
 pub(crate) async fn text_on_device(
     State(state): State<Api>,
     Principal(user): Principal,
@@ -336,7 +336,7 @@ pub(crate) async fn raw(
     raw_on(&state, &user, &peer, method, &headers, &id, None, query).await
 }
 
-/// A file's bytes on one of the conversation's attached devices.
+/// A file's bytes on a device the conversation reached.
 pub(crate) async fn raw_on_device(
     State(state): State<Api>,
     Principal(user): Principal,
@@ -836,7 +836,7 @@ fn device_id(device: Option<&str>) -> Result<Option<DeviceId>, ApiError> {
     device
         .map(|device| {
             DeviceId::try_from(device)
-                .map_err(|_| ApiError::from(DeviceAccessError::from(Refusal::NotAttached)))
+                .map_err(|_| ApiError::from(DeviceAccessError::from(Refusal::NotReached)))
         })
         .transpose()
 }

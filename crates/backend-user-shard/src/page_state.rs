@@ -1,9 +1,9 @@
 //! The server's parts of the product state and of a page's synchronization
 //! channel, beside the core's (`crates/core-api/src/state.rs`): the user's
-//! list of conversations with its projects and workspaces, the user's devices,
-//! the page's preferences, the signed-in user, the passkeys, the sessions, the accounts,
-//! the Cloud and its isolation, the server's updates, and the installers'
-//! runner release.
+//! list of conversations with its projects and workspaces, the user's devices
+//! and port forwards, the page's preferences, the signed-in user, the
+//! passkeys, the sessions, the accounts, the Cloud and its isolation, the
+//! server's updates, and the installers' runner release.
 //!
 //! An account still to choose its password sees its account alone, until it
 //! is chosen; an account made an administrator starts to see the accounts
@@ -22,6 +22,7 @@ use jush_core_store::StorageError;
 use jush_core_sync::{Part, etag_of};
 use jush_web_api_protocol::auth::{Role, UserDto};
 use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::port_forwards::PortForwardList;
 use jush_web_api_protocol::sessions::SessionId;
 use jush_web_api_protocol::state::{ProductState, SyncEvent};
 use jush_web_api_protocol::users::Users;
@@ -32,6 +33,7 @@ use crate::list::starting::starting_choices_by_place;
 use crate::list::{ConversationList, listed_conversation, listed_conversations};
 use crate::page_notifications::OpenPage;
 use crate::page_preferences::page_preferences;
+use crate::port_forwards::port_forwards;
 use crate::server_starter::{ServerCore, ServerSide};
 
 /// The product state `user`'s page reads, on the user's core: the core's,
@@ -131,10 +133,11 @@ impl CallerPage for SessionPage {
     }
 
     /// The core knows a conversation without its row in the list, which the
-    /// page shows it by, a device without the server's row of it, and the
-    /// preferences without the web app's own.
+    /// page shows it by, a device without the server's row of it, the
+    /// preferences without the web app's own, and of the port forwards those
+    /// that run.
     fn reads(&self, part: &Part) -> bool {
-        matches!(part, Part::Conversation(_) | Part::Devices | Part::Preferences) || !is_core_part(part)
+        matches!(part, Part::Conversation(_) | Part::Devices | Part::Preferences | Part::PortForwards) || !is_core_part(part)
     }
 
     fn read<'a>(&'a self, core: &'a Core, part: &'a Part) -> LocalBoxFuture<'a, Result<Option<SyncEvent>, StateError>> {
@@ -186,6 +189,13 @@ async fn read_server_part(
         Part::Preferences => SyncEvent::PagePreferences {
             preferences: page_preferences(core.store(), list).await?,
         },
+        Part::PortForwards => {
+            let list = PortForwardList { forwards: port_forwards(core).await? };
+            SyncEvent::PortForwards {
+                etag: etag_of(&list),
+                port_forwards: list.forwards,
+            }
+        }
         Part::ConversationOrder => SyncEvent::ConversationOrder {
             ids: list.conversation_order().await?,
         },

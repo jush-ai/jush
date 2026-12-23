@@ -36,10 +36,9 @@ use jush_agent_transcript::agent_message_envelope;
 use jush_core_store::{search::{HistoryBound, HistoryQuery, SearchKind, occurrences, searchable_text}};
 use jush_core_store::running::{self, Standing};
 use jush_core_store::{tree::{self, Transcript}};
-use jush_core_device_access::device_commands::conversation_of;
 use jush_core_device_access::{DeviceCore, root_of};
 use jush_device_interface::{
-    Call, GroupBuilder, Device as _, LeafBuilder, RpcError, RpcPort, TypedRpc, WhenExists, WriteOptions,
+    Call, GroupBuilder, Device as _, LeafBuilder, RpcError, RpcInvocation, RpcPort, TypedRpc, WhenExists, WriteOptions,
 };
 use jush_shared_types::{
     AgentMessageEvent, Block, CommandEnd, CommandId, DocumentSource, MediaSource, NodeId, ShellViewStatus, Timestamp,
@@ -276,7 +275,7 @@ fn flags(conversation: &Option<ConversationId>, agent: Option<u32>) -> String {
 
 impl Reader {
     async fn of<A>(core: &Core, call: &Call<A>, target: &Target) -> Result<Self, RpcError> {
-        let here = conversation_of(&call.invocation)?;
+        let here = called_from(&call.invocation)?;
         // A zone of the command context that this build does not know shows
         // the times in UTC rather than refusing the read.
         let zone = TimeZone::get(&call.invocation.context.locale.time_zone).unwrap_or(TimeZone::UTC);
@@ -1382,7 +1381,7 @@ async fn save<A>(
         blobs,
         blob.clone(),
     );
-    let conversation = conversation_of(invocation)?;
+    let conversation = called_from(invocation)?;
     let device = DeviceId::try_from(invocation.device.as_str())
         .map_err(|_| failed(format!("{}: names no device", invocation.device)))?;
     let file = format!("{name}-{file_name}");
@@ -1430,4 +1429,10 @@ fn extension(media_type: &str) -> &str {
         "audio/mp4" => "m4a",
         other => other.split('/').nth(1).unwrap_or("bin"),
     }
+}
+
+/// The conversation `invocation` was made in.
+fn called_from(invocation: &RpcInvocation) -> Result<ConversationId, RpcError> {
+    ConversationId::try_from(invocation.context.conversation.as_str())
+        .map_err(|_| RpcError::Failed("this session has no conversation".into()))
 }

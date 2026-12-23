@@ -1,8 +1,9 @@
 // The product state as a client holds it, and how a part replaces its own
 // in it: what the synchronization channel's messages and a write's answers
 // change, alike in the web app and a program's SDK. The web app holds the
-// conversations and the devices as Jush's server lists them and the
-// preferences with its own among them, a program each as its core does.
+// conversations, the devices and the port forwards as Jush's server lists
+// them and the preferences with its own among them, a program each as its
+// core does.
 import { z } from 'zod'
 import {
   cloudIsolationSchema,
@@ -18,6 +19,8 @@ import {
   type ListedConversation,
   type ListedDevice,
   type PagePreferences,
+  type PortForwardDto,
+  type PortForwardState,
   type Preferences,
   type SyncEvent,
 } from './generated/web-api'
@@ -55,10 +58,11 @@ export const coreReadStateSchema = coreStateSchema.extend(heldListsShape)
 export type PageState = Partial<ReadState>
 
 /** What a client holds: a page's state, or a program's of its core. */
-export type ClientState = Omit<PageState, 'conversations' | 'devices' | 'preferences'> & {
+export type ClientState = Omit<PageState, 'conversations' | 'devices' | 'preferences' | 'portForwards'> & {
   conversations?: ListedConversation[] | ConversationSummary[]
   devices?: ListedDevice[] | DeviceDto[]
   preferences?: PagePreferences | Preferences
+  portForwards?: PortForwardDto[] | PortForwardState[]
 }
 
 /** `event` without the entity tag a list's message carries, which an answer of a write has none of. */
@@ -71,7 +75,10 @@ export type PartEvent = Untagged<Exclude<SyncEvent, { type: 'synced' | 'stale' |
 export type Part =
   | `conversation:${string}`
   | `plugin:${string}`
-  | Exclude<PartEvent['type'], 'conversation' | 'listed_conversation' | 'conversation_deleted' | 'listed_devices' | 'page_preferences' | 'plugin'>
+  | Exclude<
+    PartEvent['type'],
+    'conversation' | 'listed_conversation' | 'conversation_deleted' | 'listed_devices' | 'page_preferences' | 'port_forward_states' | 'plugin'
+  >
 
 /** The part `event` carries. */
 export function partOf(event: PartEvent): Part {
@@ -85,6 +92,8 @@ export function partOf(event: PartEvent): Part {
       return 'devices'
     case 'page_preferences':
       return 'preferences'
+    case 'port_forward_states':
+      return 'port_forwards'
     case 'plugin':
       return `plugin:${event.plugin}`
     default:
@@ -272,6 +281,7 @@ export function withPart<State extends ClientState>(
     case 'users':
       return { ...state, users: { users: event.users, cloudStorageLimits: event.cloudStorageLimits } }
     case 'port_forwards':
+    case 'port_forward_states':
       return { ...state, portForwards: event.portForwards }
     case 'cloud_isolation':
       return { ...state, cloudIsolation: event.isolation }

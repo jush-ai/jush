@@ -27,7 +27,6 @@ use jush_core_providers::vault::entries::Vault;
 use jush_core_store::StorageError;
 use jush_core_sync::{Part, etag_of};
 use jush_plugin_interface::PluginError;
-use jush_web_api_protocol::port_forwards::PortForwardList;
 use jush_web_api_protocol::providers::{ProviderReading, ProviderState};
 use jush_web_api_protocol::state::{CoreState, SharedState, SyncEvent};
 use futures_util::future::join_all;
@@ -109,6 +108,7 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
         preferences,
         devices,
         conversations,
+        port_forwards: core.port_forward_states(),
     })
 }
 
@@ -230,14 +230,9 @@ pub async fn read_core_part(core: &Core, part: &Part) -> Result<Option<SyncEvent
                 subagents,
             }
         }
-        Part::PortForwards => {
-            let forwards = core.port_forward_list().await?;
-            let list = PortForwardList { forwards };
-            SyncEvent::PortForwards {
-                etag: etag_of(&list),
-                port_forwards: list.forwards,
-            }
-        }
+        Part::PortForwards => SyncEvent::PortForwardStates {
+            port_forwards: core.port_forward_states(),
+        },
         Part::Plugins => SyncEvent::Plugins {
             plugins: core.plugins().entries().await.map_err(StorageError::from)?,
         },

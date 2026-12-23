@@ -20,7 +20,6 @@ use crate::error::ErrorCode;
 use crate::ids::{BrowserProfileName, ConversationId, DeviceId, ProviderId};
 use crate::query::StrictBool;
 use crate::drafts::ConversationDraft;
-use crate::attached_devices::ConversationDevices;
 use crate::work::{HeldState, Work};
 use crate::listed::SuggestedReplies;
 use crate::saved::SavedListing;
@@ -290,9 +289,6 @@ pub struct ConversationMetadata {
     /// conversation.
     #[garde(dive)]
     pub held_states: Vec<HeldState>,
-    /// The conversation's attached devices, under a revision an attach, a
-    /// detach or a rename raises.
-    pub devices: ConversationDevices,
     /// The number of the conversation's latest attachment, 3 for `a3`, 0
     /// before its first (`crates/core-device-access/src/attachments.rs`): a message
     /// that names a higher number names one still to come, whose description

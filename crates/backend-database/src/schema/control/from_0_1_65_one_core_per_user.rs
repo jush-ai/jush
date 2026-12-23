@@ -22,6 +22,10 @@
 //! conversation on it works in a directory there: its own, below the Cloud's
 //! `sessions`, for one that named none.
 //!
+//! The devices attached to a conversation, with their directories, become a
+//! value of the server's devices plugin; the core keeps that the conversation
+//! reached them. The user's port forwards leave for the server's database.
+//!
 //! The user's credentials become the values and secrets of the server's
 //! credentials plugin, each one's values sealed again for the plugin's
 //! secret; their requests, whose commands ended with the server, go.
@@ -92,7 +96,7 @@ const TABLES: &[(&str, Keeper, &str)] = &[
     ("devices", Keeper::Both, OF_USER),
     ("workspaces", Keeper::Product, OF_USER),
     ("projects", Keeper::Product, OF_USER),
-    ("port_forwards", Keeper::Core, OF_USER),
+    ("port_forwards", Keeper::Product, OF_USER),
     ("user_plugins", Keeper::Core, OF_USER),
     ("user_plugin_features", Keeper::Core, OF_USER),
     ("plugin_values", Keeper::Core, OF_USER),
@@ -213,6 +217,7 @@ const COMPUTED: &[(&str, &str, &str)] = &[
         ),
     ),
     ("conversations", "released", "archived_at IS NOT NULL"),
+    ("conversation_devices", "reached_at", "attached_at"),
     ("plugin_directories", "scope", "workspace_id"),
     (
         "conversation_fork_operations",
@@ -417,10 +422,12 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
         copy_notifications_cards(transaction, written, user)?;
         copy_instructions(transaction, written, user)?;
         copy_pins(transaction, written, user)?;
+        copy_attached_devices(transaction, written, user)?;
         copy_workflows(transaction, written, user)?;
         copy_wakes(transaction, written, user)?;
         // A usage row a media job keeps for its end named its user, and a Fork
-        // under way its title, which the list has, and its source's pins and
+        // under way its title, which the list has, its source's attached
+        // devices, of which a fork has none, and its source's pins and
         // workflow, which their plugins copy as it is retried; one whose root
         // had committed goes without them.
         written.execute_batch(
@@ -433,7 +440,8 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
                '$.lastProjectDevice', '$.language', '$.locale', '$.sendWhileRunning', '$.enterOnPhone',
                '$.showUnexpectedErrors', '$.multiAccountWarned', '$.suggestedReplies', '$.outputSpeed', '$.taskbarPins',
                '$.fileTree');
-             UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.title', '$.pins', '$.workflow');",
+             UPDATE conversation_fork_operations
+             SET metadata = json_remove(metadata, '$.title', '$.attachedDevices', '$.pins', '$.workflow');",
         )
     })
 }
@@ -894,6 +902,36 @@ fn copy_pins(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result
         to.execute(
             "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
             params![PINS_PLUGIN, format!("pins.{conversation}"), document.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The devices plugin's id (`crates/plugin-devices/plugin/src/lib.rs`).
+const DEVICES_PLUGIN: &str = "devices";
+
+/// Writes the attached devices of each of the user's conversations as the
+/// devices plugin keeps them (`crates/plugin-devices/plugin/src/store.rs`):
+/// the value `devices.<conversation>`, first attached first.
+fn copy_attached_devices(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(
+        "SELECT c.id AS conversation, d.device_id, d.cwd
+           FROM conversation_devices d JOIN conversations c ON c.id = d.conversation_id
+          WHERE c.user_id = ?1 ORDER BY c.id, d.attached_at, d.rowid",
+    )?;
+    let mut rows = rows.query([user])?;
+    let mut attached: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let mut device = serde_json::json!({ "device": row.get::<_, String>("device_id")? });
+        if let Some(directory) = row.get::<_, Option<String>>("cwd")? {
+            device["directory"] = directory.into();
+        }
+        attached.entry(row.get("conversation")?).or_default().push(device);
+    }
+    for (conversation, devices) in attached {
+        to.execute(
+            "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
+            params![DEVICES_PLUGIN, format!("devices.{conversation}"), serde_json::json!({ "devices": devices }).to_string()],
         )?;
     }
     Ok(())

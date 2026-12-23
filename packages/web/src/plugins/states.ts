@@ -133,7 +133,16 @@ export function conversationStates(
     }
   }
 
-  return { follow, hold }
+  /**
+   * The state of `plugin` the page holds of the conversation, read
+   * reactively: the last one read, or for a held state the one its metadata
+   * brought; undefined before the first.
+   */
+  function heldState(plugin: string, conversation: string): unknown {
+    return held.get(`${conversation}\u0000${plugin}`)?.state
+  }
+
+  return { follow, hold, held: heldState }
 }
 
 /**

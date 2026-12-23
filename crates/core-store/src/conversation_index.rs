@@ -36,7 +36,7 @@ pub struct ConversationRecord {
     /// Where it runs (`crates/core-store/src/selection.rs`).
     pub target: ConversationTarget,
     /// Advanced by every change of the conversation's execution context,
-    /// such as a target switch or a device attached.
+    /// such as a target switch.
     pub context_version: u64,
     /// The conversation's model selection; none until its first model is
     /// chosen.
@@ -49,9 +49,6 @@ pub struct ConversationRecord {
     /// The revision of the conversation's work, 0 before its first
     /// change.
     pub work_revision: u64,
-    /// The revision of the conversation's attached devices, raised by each
-    /// change of them; 0 before the first.
-    pub devices_revision: u64,
     /// When each call of the conversation's plugins that waits for the user
     /// said so, oldest first.
     pub waits: Vec<Timestamp>,
@@ -147,11 +144,12 @@ pub enum RecordChange {
     /// The tokens of the context window its agents use now; none for the
     /// limit set on their model.
     ContextLimit(Option<u32>),
-    /// A device of the user's attached; one attached already stays as it is.
-    Attach(AttachedDeviceRecord),
-    /// A detach of an attached device; a device that is not attached
-    /// detaches as nothing.
-    Detach(DeviceId),
+    /// The conversation left something on a device beside its primary one,
+    /// such as a command; one it reached already stays as it is.
+    Reach(DeviceId),
+    /// The conversation lets go of a device it reached; one it did not reach
+    /// is left as nothing.
+    Leave(DeviceId),
 }
 
 /// What a release of a device's work found.
@@ -170,7 +168,8 @@ pub enum WorkRelease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeOutcome {
     Applied,
-    /// A detach of a device that is not attached: nothing changed.
+    /// A device let go of that the conversation did not reach: nothing
+    /// changed.
     Unchanged,
     /// No conversation has the id.
     Missing,
@@ -218,7 +217,7 @@ pub enum Creation {
 }
 
 const CONVERSATION_COLUMNS: &str = "id, target_device_id, target_path, context_version, model,
-     created_at, updated_at, released, devices_revision, browser_profile, browser_profile_revision,
+     created_at, updated_at, released, browser_profile, browser_profile_revision,
      system_prompt, commands, plugin_versions, context_limit,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
      (SELECT json_group_array(said_at ORDER BY said_at) FROM waits_for_user
@@ -330,7 +329,7 @@ impl CoreStore {
     }
 
     /// The conversations a device is to hold residents for: those not
-    /// released that run on `device`, or that `device` is attached to.
+    /// released that run on `device`, or that reached it beside their own.
     pub async fn conversations_on(
         &self,
         device: DeviceId,
@@ -375,9 +374,9 @@ impl CoreStore {
     /// Drops what the conversation holds of `device`, a device it no longer
     /// reaches: its work tabs, without retiring them
     /// (`WorkDocument::release_device`), and the plugins' reports from it,
-    /// so a later attach starts from what the device reports then. A device
-    /// the records say it reaches again, its primary device or an attached
-    /// one, keeps them: an attach or a move may come between the caller's
+    /// so a later reach starts from what the device reports then. A device
+    /// the records say it reaches again, its primary device or one reached
+    /// beside it, keeps them: a reach or a move may come between the caller's
     /// check and this.
     pub async fn release_device_work(
         &self,
@@ -484,13 +483,11 @@ impl CoreStore {
                     "UPDATE conversations SET context_limit = ?2 WHERE id = ?1 AND context_limit IS NOT ?2",
                     params![id.as_str(), limit],
                 )?,
-                RecordChange::Attach(attached) => {
-                    if insert_attached_device(&transaction, &id, attached, now)? {
-                        advance_context(&transaction, &id)?;
-                    }
+                RecordChange::Reach(device) => {
+                    insert_reached_device(&transaction, &id, device, now)?;
                     1
                 }
-                RecordChange::Detach(device) => {
+                RecordChange::Leave(device) => {
                     let removed = transaction.execute(
                         "DELETE FROM conversation_devices WHERE conversation_id = ?1 AND device_id = ?2",
                         params![id.as_str(), device.as_str()],
@@ -498,8 +495,6 @@ impl CoreStore {
                     if removed == 0 {
                         return Ok(ChangeOutcome::Unchanged);
                     }
-                    advance_context(&transaction, &id)?;
-                    raise_devices_revision(&transaction, &id)?;
                     removed
                 }
             };
@@ -540,12 +535,12 @@ impl CoreStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceUse {
     pub id: ConversationId,
-    /// Whether it runs there; else the device is attached to it.
+    /// Whether it runs there; else it reached the device beside its own.
     pub runs: bool,
 }
 
 /// The conversations that are not released and run on `device`, or that
-/// `device` is attached to.
+/// reached it beside their own.
 fn uses_of(connection: &Connection, device: &DeviceId) -> Result<Vec<DeviceUse>, StorageError> {
     let mut statement = connection.prepare_cached(
         "SELECT id, target_device_id = ?1 AS runs FROM conversations
@@ -724,11 +719,6 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "revision",
             u64::try_from(row.get::<_, i64>("work_revision")?),
         )?,
-        devices_revision: decode(
-            TABLE,
-            "devices_revision",
-            u64::try_from(row.get::<_, i64>("devices_revision")?),
-        )?,
         waits: decode("waits_for_user", "said_at", serde_json::from_str::<Vec<i64>>(&row.get::<_, String>("waits")?))?
             .into_iter()
             .map(|said| decode("waits_for_user", "said_at", Timestamp::from_millisecond(said)))
@@ -759,74 +749,38 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
     })
 }
 
-/// A device attached to a conversation: a device the conversation reaches besides its primary one.
-/// A Fork keeps its source's in its operation's metadata. It has no name of
-/// its own: it goes by its device's, which [`AttachedDevice`] carries as read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AttachedDeviceRecord {
-    #[garde(skip)]
-    pub device: DeviceId,
-    /// The directory its commands start in, fixed when it was attached: the
-    /// conversation's directory there for a departed primary target; none
-    /// for a device `jush device attach` attached, whose commands start in its
-    /// home.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[garde(skip)]
-    pub cwd: Option<String>,
-}
-
-/// An attached device as the conversation reaches it: its device, the name it
-/// goes by, which is its device's current name, with `-2`, `-3` and so on
-/// after the name when the primary device or a device attached before it goes by
-/// that name already, and the directory its commands start in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttachedDevice {
-    pub device: DeviceId,
-    pub name: String,
-    pub cwd: Option<String>,
-}
-
-impl AttachedDevice {
-    /// What storage keeps of it, which a Fork copies.
-    pub fn record(&self) -> AttachedDeviceRecord {
-        AttachedDeviceRecord {
-            device: self.device.clone(),
-            cwd: self.cwd.clone(),
-        }
-    }
-}
-
 impl CoreStore {
-    /// The conversation's attached devices, first attached first.
-    pub async fn attached_devices(
-        &self,
-        id: ConversationId,
-    ) -> Result<Vec<AttachedDevice>, StorageError> {
-        let listed = self
-            .call(move |connection, _| attached_rows(connection, &id))
-            .await?;
-        Ok(listed.into_iter().map(|(device, _)| device).collect())
-    }
-
-    /// The conversation's attached devices with when each was attached, first
-    /// attached first, as the web app lists them.
-    pub async fn attached_device_listing(
-        &self,
-        id: ConversationId,
-    ) -> Result<Vec<(AttachedDevice, Timestamp)>, StorageError> {
-        self.call(move |connection, _| attached_rows(connection, &id))
-            .await
+    /// The devices beside its primary one where the conversation left
+    /// something, first reached first.
+    pub async fn reached_devices(&self, id: ConversationId) -> Result<Vec<DeviceId>, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(
+                "SELECT device_id FROM conversation_devices WHERE conversation_id = ?1
+                 ORDER BY reached_at, rowid",
+            )?;
+            let mut rows = statement.query([id.as_str()])?;
+            let mut reached = Vec::new();
+            while let Some(row) = rows.next()? {
+                reached.push(decode(
+                    "conversation_devices",
+                    "device_id",
+                    DeviceId::try_from(row.get::<_, String>(0)?),
+                )?);
+            }
+            Ok(reached)
+        })
+        .await
     }
 }
 
 /// The two ends of a target switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchEnds {
-    /// The device the switch leaves, attached afterwards where it was left.
-    pub departed: (DeviceId, String),
-    /// The device the switch reaches, detached if it was attached: a device is
-    /// primary or attached, never both.
+    /// The device the switch leaves, which the conversation still reaches
+    /// afterwards: it left work there.
+    pub departed: DeviceId,
+    /// The device the switch reaches, which is no longer one reached beside
+    /// it: a device is primary or reached beside it, never both.
     pub arriving: DeviceId,
 }
 
@@ -897,30 +851,13 @@ impl CoreStore {
                 return Ok(SwitchWrite::Conflict);
             };
             let revision = decode("conversations", "context_version", u64::try_from(revision))?;
-            let SwitchEnds { departed: (departed, cwd), arriving } = ends;
-            let removed = transaction.execute(
+            let SwitchEnds { departed, arriving } = ends;
+            transaction.execute(
                 "DELETE FROM conversation_devices WHERE conversation_id = ?1 AND device_id = ?2",
                 params![id.as_str(), arriving.as_str()],
             )?;
-            if removed > 0 {
-                raise_devices_revision(&transaction, &id)?;
-            }
             if departed != arriving {
-                let attached = AttachedDeviceRecord {
-                    device: departed,
-                    cwd: Some(cwd),
-                };
-                insert_attached_device(&transaction, &id, &attached, now)?;
-            }
-            // The attached devices' names avoid the primary device's, so a new
-            // primary can change them.
-            let attached: bool = transaction.query_row(
-                "SELECT EXISTS (SELECT 1 FROM conversation_devices WHERE conversation_id = ?1)",
-                [id.as_str()],
-                |row| row.get(0),
-            )?;
-            if attached {
-                raise_devices_revision(&transaction, &id)?;
+                insert_reached_device(&transaction, &id, &departed, now)?;
             }
             transaction.commit()?;
             Ok(SwitchWrite::Switched { switch, revision })
@@ -929,90 +866,27 @@ impl CoreStore {
     }
 }
 
-/// The conversation's attached devices, first attached first, each by its device's
-/// current name.
-///
-/// - A device whose name the primary device or one attached before it goes by already
-///   takes the first free `name-2`, `name-3` and so on, so no name stands for two
-///   devices and a name stays the same device while the target, the devices and their
-///   devices' names do.
-/// - devices attached at one time, as a Fork's are, keep the order they were
-///   attached in, which their row ids hold.
-/// - The primary device goes by its own name.
-fn attached_rows(
-    connection: &Connection,
-    id: &ConversationId,
-) -> Result<Vec<(AttachedDevice, Timestamp)>, StorageError> {
-    const TABLE: &str = "conversation_devices";
-    let primary: Option<String> = connection
-        .prepare_cached(
-            "SELECT device.name FROM conversations conversation
-               JOIN devices device ON device.id = conversation.target_device_id
-             WHERE conversation.id = ?1",
-        )?
-        .query_row([id.as_str()], |row| row.get(0))
-        .optional()?;
-    let mut statement = connection.prepare_cached(
-        "SELECT attached.device_id, device.name, attached.cwd, attached.attached_at
-         FROM conversation_devices attached JOIN devices device ON device.id = attached.device_id
-         WHERE attached.conversation_id = ?1
-         ORDER BY attached.attached_at, attached.rowid",
-    )?;
-    let mut rows = statement.query([id.as_str()])?;
-    let mut taken: std::collections::HashSet<String> = primary.into_iter().collect();
-    let mut attached = Vec::new();
-    while let Some(row) = rows.next()? {
-        let device: String = row.get("name")?;
-        let mut name = device.clone();
-        let mut suffix = 2;
-        while taken.contains(&name) {
-            name = format!("{device}-{suffix}");
-            suffix += 1;
-        }
-        taken.insert(name.clone());
-        let each = AttachedDevice {
-            device: decode(
-                TABLE,
-                "device_id",
-                DeviceId::try_from(row.get::<_, String>("device_id")?),
-            )?,
-            name,
-            cwd: row.get("cwd")?,
-        };
-        attached.push((each, instant(row, TABLE, "attached_at")?));
-    }
-    Ok(attached)
-}
-
-/// Attaches `attached` to the conversation. A device attached already keeps
-/// its row, and one revoked is not attached; the answer is then false. For a
-/// transaction that attaches devices with its other writes, such as a target
-/// switch's, whose departed device may be the one revoked, or a Fork's.
-pub fn insert_attached_device(
+/// Records that the conversation reached `device`, a device of the core's.
+/// A device reached already keeps its row, and one removed is not recorded;
+/// the answer is then false. For a transaction that records it with its other
+/// writes, such as a target switch's, whose departed device may be the one
+/// removed.
+pub fn insert_reached_device(
     connection: &Connection,
     conversation: &ConversationId,
-    attached: &AttachedDeviceRecord,
+    device: &DeviceId,
     now: Timestamp,
 ) -> Result<bool, StorageError> {
-    let inserted = connection.execute(
-        "INSERT INTO conversation_devices (conversation_id, device_id, cwd, attached_at)
-         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM devices WHERE id = ?2)
+    Ok(connection.execute(
+        "INSERT INTO conversation_devices (conversation_id, device_id, reached_at)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM devices WHERE id = ?2)
          ON CONFLICT (conversation_id, device_id) DO NOTHING",
-        params![
-            conversation.as_str(),
-            attached.device.as_str(),
-            attached.cwd,
-            now.as_millisecond()
-        ],
-    )? == 1;
-    if inserted {
-        raise_devices_revision(connection, conversation)?;
-    }
-    Ok(inserted)
+        params![conversation.as_str(), device.as_str(), now.as_millisecond()],
+    )? == 1)
 }
 
 /// Whether the conversation reaches `device`: its primary device, or a device
-/// attached to it.
+/// it reached beside it.
 fn reaches_device(
     connection: &Connection,
     conversation: &ConversationId,
@@ -1024,19 +898,6 @@ fn reaches_device(
         params![conversation.as_str(), device.as_str()],
         |row| row.get(0),
     )?)
-}
-
-/// Raises the revision of the conversation's attached devices, which its
-/// summary carries, so a page that shows them reads them again.
-pub fn raise_devices_revision(
-    connection: &Connection,
-    conversation: &ConversationId,
-) -> Result<(), StorageError> {
-    connection.execute(
-        "UPDATE conversations SET devices_revision = devices_revision + 1 WHERE id = ?1",
-        [conversation.as_str()],
-    )?;
-    Ok(())
 }
 
 /// Advances the conversation's execution-context revision, which every node

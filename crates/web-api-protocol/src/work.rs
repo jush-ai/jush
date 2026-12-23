@@ -84,7 +84,7 @@ pub struct WorkTab {
     #[garde(length(min = 1))]
     pub kind: String,
     /// The device whose thing it shows, such as a browser's tab, a simulator
-    /// or a file of an attached device; none for a tab of no one device,
+    /// or a file of a device beside it; none for a tab of no one device,
     /// which follows the conversation's primary device.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "DeviceId")]

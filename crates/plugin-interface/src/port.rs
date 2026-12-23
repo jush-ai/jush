@@ -9,8 +9,9 @@ use std::rc::Rc;
 use jush_command_declarations::NativeOperation;
 use jush_device_paths::DevicePaths;
 use jush_device_interface::{DeviceFile, DeviceRead, PortError, PortRequest, PortResponse, PortTransport, RpcPort};
-use jush_shared_types::{B64Bytes, BlobRef, Labels, MediaKind, NodeId, TurnId};
+use jush_shared_types::{B64Bytes, BlobRef, Labels, MediaKind, NodeId, Timestamp, TurnId};
 use jush_web_api_protocol::attachments::ConversationAttachment;
+use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::conversations::TranscriptPage;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -166,7 +167,8 @@ pub enum PortMessage {
     /// The request's conversation's work, with only the tabs of the
     /// plugin's own tab kinds.
     WorkTabs,
-    /// The user's paired devices, each with whether its runner is connected.
+    /// The core's devices, each with what its runner last reported and
+    /// whether it is connected.
     Devices,
     /// What the user calls `device` and how it writes its paths; any device of
     /// the user's, a Cloud included. It asks no device.
@@ -365,6 +367,35 @@ pub enum PortMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<NodeId>,
     },
+    /// Runs `script` on `device`, starting in `directory` there, or in its
+    /// home for none, with the standard output of the request's command, and
+    /// its standard input while `stdin`, and answers the script's exit
+    /// status. The bytes go between the two devices, never through the
+    /// plugin, and the script stops with the command. Only a command's
+    /// request runs one.
+    RunOn {
+        device: DeviceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+        script: String,
+        #[serde(default = "yes")]
+        stdin: bool,
+    },
+    /// Moves the request's conversation to `target`, as a page's move does,
+    /// or, with `agent`, that subagent alone, to a directory that exists
+    /// there. The answer is the directory it works in now; none when it works
+    /// there already.
+    Move {
+        target: ConversationTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<NodeId>,
+    },
+    /// Takes `device` back from the request's conversation: what the
+    /// conversation runs there stops, but what a subagent that works there
+    /// runs, and its browser there closes. The files it wrote there stay.
+    LeaveDevice {
+        device: DeviceId,
+    },
     /// The models of `kind` of the user's provider entries, each with the
     /// entries that offer it.
     MediaModels {
@@ -481,7 +512,7 @@ pub enum PortAnswer {
         work: Work,
     },
     Devices {
-        devices: Vec<DeviceName>,
+        devices: Vec<CoreDevice>,
     },
     DeviceFacts {
         device: DeviceFacts,
@@ -577,6 +608,16 @@ pub enum PortAnswer {
     Reach {
         reach: Reach,
     },
+    /// A script's exit status.
+    Exit {
+        code: u8,
+    },
+    /// The directory an agent works in after a move; none when it worked
+    /// there already.
+    Moved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+    },
     Refused {
         refusal: PortRefusal,
     },
@@ -629,6 +670,8 @@ impl PortAnswer {
             Self::Transcript { .. } => "transcript",
             Self::Asked { .. } => "asked",
             Self::Reach { .. } => "reach",
+            Self::Exit { .. } => "exit",
+            Self::Moved { .. } => "moved",
             Self::Refused { .. } => "refused",
         }
     }
@@ -677,14 +720,78 @@ pub struct DeviceDirectory {
     pub scope: Option<String>,
 }
 
-/// A paired device of the user's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// A device of the core.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DeviceName {
+pub struct CoreDevice {
     pub id: DeviceId,
     pub name: String,
     /// Its runner is connected.
     pub online: bool,
+    /// What the program says about it beside its system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// Its home as its runner last reported it; none before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// The runner release it last connected with; none before its first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<Timestamp>,
+    pub machine: Machine,
+}
+
+/// What a device's machine is, as its runner last reported it, and how busy
+/// it is now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Machine {
+    /// Its operating system, such as `Ubuntu 24.04 (WSL)` or `macOS 26.5`;
+    /// null before its runner first connected.
+    pub system: Option<String>,
+    /// The processor architecture, such as `x86_64` or `aarch64`.
+    pub arch: Option<String>,
+    /// The processor's name; null when the system does not tell it, or
+    /// before its runner first reported it.
+    pub cpu: Option<String>,
+    /// Logical cores, which `usage.cpu_percent` is a share of.
+    pub cores: Option<u32>,
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub memory_bytes: Option<u64>,
+    /// The size of the volume that holds the device's home.
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub disk_bytes: Option<u64>,
+    pub gpus: Vec<MachineGpu>,
+    /// How busy it is, as its runner reported in the last 10 seconds; null
+    /// for a device that is not connected.
+    pub usage: Option<MachineUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineGpu {
+    pub name: String,
+    /// Its own memory; null for a GPU that shares the system's.
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineUsage {
+    /// The whole machine's processor use, 0 to 100, over the last 10
+    /// seconds.
+    #[schemars(with = "f64")]
+    pub cpu_percent: f32,
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub memory_used_bytes: u64,
+    /// Free space on the home's volume, read every 5 minutes.
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub disk_available_bytes: Option<u64>,
+    /// Seconds since the machine started.
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub up_seconds: u64,
 }
 
 /// A device of the user's, as a plugin names it.
@@ -921,6 +1028,10 @@ pub enum PortRefusal {
     /// asked of it, in the core's words.
     #[error("{message}")]
     Conversation { message: String },
+    /// A script did not run on its device, or did not end there, in the
+    /// core's words.
+    #[error("{message}")]
+    Script { message: String },
 }
 
 /// Why a typed port operation did not answer.
@@ -1239,7 +1350,7 @@ impl PluginPort {
     }
 
     /// The user's paired devices.
-    pub async fn devices(&self) -> Result<Vec<DeviceName>, PortFailure> {
+    pub async fn devices(&self) -> Result<Vec<CoreDevice>, PortFailure> {
         match self.ask(PortMessage::Devices).await? {
             PortAnswer::Devices { devices } => Ok(devices),
             answer => Err(unexpected("devices", &answer)),
@@ -1499,6 +1610,39 @@ impl PluginPort {
         }
     }
 
+    /// Runs `script` on `device` with the request's command's standard
+    /// output, and its standard input while `stdin`; answers its exit status.
+    pub async fn run_on(
+        &self,
+        device: DeviceId,
+        directory: Option<String>,
+        script: String,
+        stdin: bool,
+    ) -> Result<u8, PortFailure> {
+        match self.ask(PortMessage::RunOn { device, directory, script, stdin }).await? {
+            PortAnswer::Exit { code } => Ok(code),
+            answer => Err(unexpected("run_on", &answer)),
+        }
+    }
+
+    /// Moves the request's conversation to `target`, or `agent` alone;
+    /// answers the directory it works in now, none when it worked there
+    /// already.
+    pub async fn move_to(&self, target: ConversationTarget, agent: Option<NodeId>) -> Result<Option<String>, PortFailure> {
+        match self.ask(PortMessage::Move { target, agent }).await? {
+            PortAnswer::Moved { directory } => Ok(directory),
+            answer => Err(unexpected("move", &answer)),
+        }
+    }
+
+    /// Takes `device` back from the request's conversation.
+    pub async fn leave_device(&self, device: DeviceId) -> Result<(), PortFailure> {
+        match self.ask(PortMessage::LeaveDevice { device }).await? {
+            PortAnswer::Done => Ok(()),
+            answer => Err(unexpected("leave_device", &answer)),
+        }
+    }
+
     /// Sends `request`, and answers the vendor's response whatever its
     /// status; [`PortRefusal::Web`] when none came.
     pub async fn send(&self, request: WebRequest) -> Result<WebResponse, PortFailure> {
@@ -1639,4 +1783,9 @@ impl PortTransport for RpcMessages {
             }
         })
     }
+}
+
+/// A switch that is on unless a message says otherwise.
+fn yes() -> bool {
+    true
 }

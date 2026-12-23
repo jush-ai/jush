@@ -277,7 +277,7 @@ pub(super) async fn search(
 /// A refusal of the list as the route's answer.
 pub(super) fn refused(refusal: ListRefusal) -> ApiError {
     match refusal {
-        ListRefusal::Core(refusal) => jush_core_api::attached_devices::refused(refusal),
+        ListRefusal::Core(refusal) => refusal.into(),
         ListRefusal::Storage(error) => error.into(),
         refusal => {
             let (code, status) = refusal.code();

@@ -7,6 +7,7 @@ import type { Conversation } from '../state/types'
 import { useResources } from '../state/resources'
 import { targetKindOf } from '../state/devices'
 import type { MoveLock } from '@jush-agent/web-ui/targets/move-question'
+import { attachedDevices } from './attached'
 import { executionFor, deviceOptions, primaryDeviceOf } from './execution'
 import { useConversations } from '../conversation/store'
 import { programPage } from '../program-page'
@@ -27,8 +28,8 @@ const store = useConversations()
 
 const primaryDevice = keptComputed(() => primaryDeviceOf(executionFor(props.conversation)))
 const devices = keptComputed(() => deviceOptions(resources.devices))
-const attachedDevices = computed<MenuDevice[]>(() =>
-  (props.conversation.attachedDevices.shown.value ?? []).map((attached) => {
+const attached = computed<MenuDevice[]>(() =>
+  attachedDevices(props.conversation.id).map((attached) => {
     const device = resources.deviceById(attached.deviceId)
     return {
       id: attached.deviceId,
@@ -47,7 +48,7 @@ const attachedDevices = computed<MenuDevice[]>(() =>
     :conversation-id="conversation.id"
     :pending="store.pendingChanges.includes(conversation.id)"
     :devices="devices"
-    :attached-devices="attachedDevices"
+    :attached-devices="attached"
     :choose-directory="conversation.target.kind === 'project'"
     :of-program="programPage() !== null"
     :locked="locked"

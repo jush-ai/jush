@@ -1,5 +1,5 @@
-//! The conversation's device access: the one way to a conversation's primary or
-//! attached device, or to a device one of its live subagents works on
+//! The conversation's device access: the one way to a conversation's primary
+//! device, another it reached, or a device one of its live subagents works on
 //! (`crates/agent-server/src/node/mod.rs`).
 //!
 //! Each conversation has one slot in its user's core, with its file gate, its
@@ -16,8 +16,8 @@
 //!   runners connect again by themselves within seconds.
 //! - After the grace, an agent's job on its own device, the primary one or a
 //!   subagent's, waits for its device's runner however long it takes, when
-//!   nobody starts the device. An attached device without a live runner is
-//!   refused with its offline error.
+//!   nobody starts the device. Another device it reached without a live
+//!   runner is refused with its offline error.
 //! - A device that whoever runs the core starts and stops is held, which
 //!   starts it when no runner serves it (`crates/core-device-access/src/keeper.rs`).
 //!
@@ -52,7 +52,7 @@
 //! primary device through this entry, its uploads written through that admission.
 //!
 //! Going back to step 1 repeats every check, since while the attempt waited the
-//! conversation may have been released, switched or had its device detached.
+//! conversation may have been released, switched or have left the device.
 //! Only an attempt that has not dispatched its operation waits and starts over.
 //! A dispatched operation runs once and is never retried: if a reset or the
 //! loss of its device cuts it off, it fails with that cause.
@@ -116,13 +116,9 @@ pub struct ConversationSlot {
     /// time; an open of its tree takes the same turn, so it opens with the
     /// selection the record holds.
     pub settings: SerialGate,
-    /// Orders the `shell` calls that bring a device into the conversation,
-    /// one at a time, so a call that names a device another call is bringing
-    /// in finds it attached rather than attaching it a second time.
-    pub bringing: SerialGate,
     /// Its running shell jobs, each with its device, the admission it holds
-    /// when it holds one, and the request that stops it when that device is
-    /// detached.
+    /// when it holds one, and the request that stops it when the conversation
+    /// leaves that device.
     jobs: RefCell<Vec<Rc<JobAdmission>>>,
     /// Told whenever a job lets go of its admission.
     jobs_ended: Notify,
@@ -174,13 +170,13 @@ impl Drop for HeldWait {
     }
 }
 
-/// Whose a job is, which decides what a move and a detach do to it.
+/// Whose a job is, which decides what a move and a leave do to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobAgent {
     /// The root's or a side question's, which work where the conversation
     /// does, or a `jush device shell`'s.
     Following,
-    /// The subagent `node`'s: a move leaves it where it runs, and a detach
+    /// The subagent `node`'s: a move leaves it where it runs, and a leave
     /// stops it unless the subagent works on that device then. Whether a
     /// call named the device decides nothing: the subagent's calls that name
     /// a device and those on its own device share one environment there,
@@ -198,7 +194,7 @@ impl JobAgent {
 /// A running job, held until the job ends: its admission, unless a move
 /// away from the job's offline device leaves the job to that device's runner
 /// without it, or the job holds none of its own, and the request that ends it
-/// when its device is detached (`crates/core-device-access/src/transition.rs`).
+/// when the conversation leaves its device (`crates/core-device-access/src/transition.rs`).
 struct JobAdmission {
     device: DeviceId,
     agent: JobAgent,
@@ -240,7 +236,7 @@ impl Drop for HeldJob {
 impl ConversationSlot {
     /// Holds the job on `device` while it runs, with its `admitted` when it
     /// holds one: a job that runs inside an admission of its own holds none.
-    /// A detach of `device` makes `withdrawal`'s request, as
+    /// A leave of `device` makes `withdrawal`'s request, as
     /// [`Self::withdraw_jobs_on`] says.
     pub(crate) fn hold_job(
         self: &Rc<Self>,
@@ -304,7 +300,7 @@ impl ConversationSlot {
             .any(|entry| entry.device == *device && (entry.unadmitted || entry.admitted.borrow().is_some()))
     }
 
-    /// Asks every job of the conversation on `device`, a device it detached, to
+    /// Asks every job of the conversation on `device`, a device it left, to
     /// stop for `reason`, except the jobs of a subagent that `works_there`
     /// says still works there; waits for none.
     pub fn withdraw_jobs_on(&self, device: &DeviceId, reason: &str, works_there: impl Fn(&NodeId) -> bool) {
@@ -383,7 +379,6 @@ impl Conversations {
                     streams: ActivityGate::new(),
                     transfers: TransferSet::new(),
                     settings: SerialGate::new(),
-                    bringing: SerialGate::new(),
                     jobs: RefCell::default(),
                     jobs_ended: Notify::new(),
                     waiting: RefCell::default(),
@@ -434,7 +429,7 @@ impl DeviceAccessError {
     pub fn code(&self) -> (ErrorCode, u16) {
         match self {
             Self::Missing => (ErrorCode::ConversationNotFound, 404),
-            Self::Refused(Refusal::NotAttached) => (ErrorCode::DeviceNotAttached, 404),
+            Self::Refused(Refusal::NotReached) => (ErrorCode::DeviceNotAttached, 404),
             Self::Refused(Refusal::Busy) => (ErrorCode::ConversationBusy, 409),
             Self::Refused(Refusal::Stopped) => (ErrorCode::DeviceStopped, 409),
             Self::Refused(Refusal::DeviceGone) => (ErrorCode::DeviceNotFound, 404),
@@ -470,9 +465,9 @@ pub fn device_error_code(error: &DeviceError) -> (ErrorCode, u16) {
 /// What the conversation's state refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-    /// The device is neither the primary device nor attached.
+    /// The conversation neither runs on the device nor reached it.
     #[error("No such device in this conversation")]
-    NotAttached,
+    NotReached,
     /// A transition is ending the conversation's transfers and streams.
     #[error("The conversation is changing; its file transfers and streams are closed")]
     Busy,
@@ -691,13 +686,13 @@ struct Selected {
     root: String,
     /// The directory as the conversation's target keeps it, which its device
     /// creates and names on its first use over a connection
-    /// (`first_use`); none for a device's home, an attached device's directory,
+    /// (`first_use`); none for a device's home, a directory on another device,
     /// a stream and a read the user asks for, which create nothing.
     typed: Option<String>,
     /// Whether it is the conversation's primary device. An agent's job waits for
     /// it while its runner is away. Its other operations are admitted, as a
-    /// command taken up again is, and the device answers them offline. An
-    /// attached device is refused.
+    /// command taken up again is, and the device answers them offline.
+    /// Another device the conversation reached is refused.
     primary: bool,
 }
 
@@ -714,7 +709,8 @@ pub struct ReachableDevice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceRole {
     Primary,
-    Attached,
+    /// A device the conversation left something on beside its primary one.
+    Reached,
     /// A device a live subagent of the conversation works on, which a move of
     /// the conversation left it on (`crates/agent-server/src/node/mod.rs`):
     /// its jobs wait for its device as the primary device's do.
@@ -811,7 +807,7 @@ impl dyn DeviceCore + '_ {
     /// Admits an operation on the conversation's device (§ device operations):
     /// each attempt takes the file gate and checks the conversation again,
     /// since while it waited the conversation may have been released or
-    /// switched, or its device detached.
+    /// switched, or have left its device.
     pub async fn admit_device(
         &self,
         id: &ConversationId,
@@ -877,7 +873,7 @@ impl dyn DeviceCore + '_ {
             }
             let away = held.is_none() && !connected;
             // An agent's job waits for its primary device however long it
-            // takes, holding no file lease, so a move can fail it. An attached
+            // takes, holding no file lease, so a move can fail it. Another
             // device without a live runner is refused with its offline error.
             // Any other operation on the primary device is admitted, and its device
             // answers it offline at once (§ device operations).
@@ -961,7 +957,7 @@ impl dyn DeviceCore + '_ {
         if !self.devices().connected(&selected.device.id) {
             return Err(self.away(&selected.device));
         }
-        // A detach of its device ends it.
+        // A leave of its device ends it.
         open.bind(&selected.device.id).map_err(|_| Refusal::Busy)?;
         // A stream shows what the conversation's work left: it makes no
         // directory.
@@ -1056,7 +1052,7 @@ impl dyn DeviceCore + '_ {
                         path: String::new(),
                         role: DeviceRole::Agent,
                     }),
-                    None => return Err(Refusal::NotAttached.into()),
+                    None => return Err(Refusal::NotReached.into()),
                 }
             }
         };
@@ -1196,14 +1192,13 @@ impl dyn DeviceCore + '_ {
     }
 
     /// The devices the user's conversation `id` reaches, which the web app's device
-    /// routes and `jush device shell --device` accept
-    /// (`crates/core-store/src/conversation_index.rs`), the plugins' reports
-    /// are read from and the pages show the work of: its primary device, then its
-    /// attached ones, then those its live subagents work on.
+    /// routes accept (`crates/core-store/src/conversation_index.rs`), the
+    /// plugins' reports are read from and the pages show the work of: its
+    /// primary device, then the others it reached, then those its live
+    /// subagents work on.
     ///
     /// A command on the primary device starts in the conversation's directory
-    /// there. A command on an attached device starts in the directory fixed when
-    /// it was attached, or in its home when none was.
+    /// there; the path of another is its home.
     pub async fn conversation_devices(
         &self,
         id: &ConversationId,
@@ -1230,19 +1225,19 @@ impl dyn DeviceCore + '_ {
             path: target.path.clone(),
             role: DeviceRole::Primary,
         }];
-        for attached in store.attached_devices(record.id.clone()).await? {
-            if attached.device == *primary {
+        for device in store.reached_devices(record.id.clone()).await? {
+            if device == *primary {
                 continue;
             }
-            let path = attached
-                .cwd
-                .or_else(|| self.devices().home(&attached.device))
-                .unwrap_or_default();
+            let name = store
+                .device(device.clone())
+                .await?
+                .map_or_else(|| device.to_string(), |record| record.name);
             reached.push(ReachableDevice {
-                name: attached.name,
-                device: attached.device,
-                path,
-                role: DeviceRole::Attached,
+                name,
+                path: self.devices().home(&device).unwrap_or_default(),
+                device,
+                role: DeviceRole::Reached,
             });
         }
         for placement in self.agent_placements(&record.id) {

@@ -59,5 +59,5 @@ pub use commands::PluginCapability;
 pub use user::{
     Adopted, CommandAsk, CommandToRun, Place, PluginMessage, ReadOn, RunAsk,
     ContextAsk, Found, Lost, MediaCall, PluginBlock, Searches, PageCall, PageCallError, WorkError, PluginToolset, ProductPort,
-    SwitchError, Switched, UserPlugins, VideoJob,
+    ScriptOn, SwitchError, Switched, UserPlugins, VideoJob,
 };

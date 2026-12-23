@@ -35,6 +35,7 @@ jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
 jush-plugin-conversations = { path = "../plugin-conversations" }
 jush-plugin-credentials = { path = "../plugin-credentials/plugin" }
+jush-plugin-devices = { path = "../plugin-devices/plugin" }
 jush-plugin-notifications = { path = "../plugin-notifications/plugin" }
 jush-plugin-providers = { path = "../plugin-providers" }
 jush-plugin-schedules = { path = "../plugin-schedules/plugin" }

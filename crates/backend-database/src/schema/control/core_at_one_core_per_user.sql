@@ -77,18 +77,6 @@ CREATE UNIQUE INDEX devices_one_machine ON devices (machine) WHERE machine = 'su
 
 CREATE UNIQUE INDEX devices_token_hash ON devices (token_hash) WHERE token_hash IS NOT NULL;
 
-CREATE TABLE port_forwards (
-  id                TEXT PRIMARY KEY,
-  listen_device_id  TEXT NOT NULL REFERENCES devices (id),
-  listen_port       INTEGER NOT NULL CHECK (listen_port BETWEEN 1 AND 65535),
-  connect_device_id TEXT REFERENCES devices (id),
-  connect_address   TEXT NOT NULL,
-  enabled           INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-  created_at        INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX port_forwards_order ON port_forwards (created_at);
-
 CREATE TABLE user_plugins (
   plugin  TEXT NOT NULL,
   enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
@@ -155,9 +143,6 @@ CREATE TABLE conversations (
   updated_at          INTEGER NOT NULL,
   -- Whether its devices hold nothing of it: released, and not used since.
   released            INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
-  -- The revision of its attached devices, raised by each change of them; 0
-  -- before the first.
-  devices_revision    INTEGER NOT NULL DEFAULT 0 CHECK (devices_revision >= 0),
   -- The browser profile it names, whose Chrome its browser shares with every
   -- conversation that names it on the device; null for a profile of its own.
   -- How many times that changed, which tells a command of a job that saw an
@@ -192,13 +177,13 @@ CREATE TABLE running_jobs (
 
 CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
 
+-- The devices beside its primary one where a conversation left something,
+-- such as a command, a browser or scratch files, which it lets go of as it is
+-- released or deleted.
 CREATE TABLE conversation_devices (
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id),
   device_id       TEXT NOT NULL REFERENCES devices (id),
-  -- The directory its commands start in, fixed when it was attached; null
-  -- for a device attached by name, whose commands start in its home.
-  cwd             TEXT,
-  attached_at     INTEGER NOT NULL,
+  reached_at      INTEGER NOT NULL,
   PRIMARY KEY (conversation_id, device_id)
 ) STRICT;
 

@@ -31,7 +31,6 @@ pub mod diagnostics;
 pub mod drafts;
 pub mod error;
 pub mod files;
-pub mod attached_devices;
 pub mod ids;
 pub mod work;
 pub mod page;

@@ -182,6 +182,12 @@ pub struct Manifest {
     /// plugin is on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub readable_history: bool,
+    /// Whether it says where a `shell` call that names a device runs
+    /// ([`Request::ShellDevice`](crate::Request::ShellDevice)). The `shell`
+    /// tool has its field `device` only while a plugin of the program
+    /// declares it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell_device: bool,
     /// Its part of the web app's data and calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
@@ -212,6 +218,7 @@ impl Manifest {
             before_run: false,
             subagents: false,
             readable_history: false,
+            shell_device: false,
             page: None,
             oauth: None,
         }

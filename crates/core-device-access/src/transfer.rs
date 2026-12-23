@@ -3,8 +3,8 @@
 //!
 //! The core admits a transfer like any operation and hands the edge the pipe
 //! end and a lease. An archive or a target change ends the conversation's open
-//! transfers instead of waiting for them, and a detach those that reached the
-//! detached device. This module also
+//! transfers instead of waiting for them, and a leave those that reached the
+//! device it left. This module also
 //! decides what a download answers from the file's metadata: its version, a
 //! conditional request, and the part a `Range` asks for.
 //!
@@ -382,7 +382,7 @@ impl dyn DeviceCore + '_ {
     }
 }
 
-/// Binds `open` to the device `admitted` reaches, so a detach of it ends the
+/// Binds `open` to the device `admitted` reaches, so a leave of it ends the
 /// transfer.
 fn bind_to(open: &OpenTransfer, admitted: &Admitted) -> Result<(), Refusal> {
     let device = admitted
@@ -407,9 +407,9 @@ pub struct TransferSet {
     /// new transfer is refused.
     closings: Cell<u32>,
     /// The open transfers and streams, each with the device it reached once
-    /// admitted, which a detach of that device ends.
+    /// admitted, which a leave of that device ends.
     entries: RefCell<Vec<Entry>>,
-    /// The devices a detach is ending the transfers of: one is not bound to
+    /// The devices a leave is ending the transfers of: one is not bound to
     /// them meanwhile.
     closed_devices: RefCell<Vec<DeviceId>>,
     next: Cell<u64>,
@@ -436,7 +436,7 @@ pub struct OpenTransfer {
     pub ended: CancellationToken,
 }
 
-/// A detach's hold that keeps new transfers and streams from reaching a
+/// A leave's hold that keeps new transfers and streams from reaching a
 /// device; dropping it lets them in again.
 pub struct DeviceClosed {
     set: Rc<TransferSet>,
@@ -444,8 +444,8 @@ pub struct DeviceClosed {
 }
 
 impl OpenTransfer {
-    /// Says which device the admitted transfer reaches, so a detach of it
-    /// ends this one. Refused while a detach of that device is ending its
+    /// Says which device the admitted transfer reaches, so a leave of it
+    /// ends this one. Refused while a leave of that device is ending its
     /// transfers.
     pub fn bind(&self, device: &DeviceId) -> Result<(), TransfersBusy> {
         if self.set.closed_devices.borrow().contains(device) {

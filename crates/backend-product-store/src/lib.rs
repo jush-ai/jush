@@ -1,7 +1,8 @@
 //! What Jush's server keeps of a user for the web app: the list of
 //! conversations, which is what the sidebar shows of each beside what its
-//! core says, the preferences no core acts on (`preferences.rs`), and what the
-//! server knows of a device that its core does not (`devices.rs`).
+//! core says, the preferences no core acts on (`preferences.rs`), what the
+//! server knows of a device that its core does not (`devices.rs`), and the
+//! user's port forwards (`port_forwards.rs`).
 //!
 //! A core runs conversations and names each by its id alone. This crate keeps
 //! the rest in the user's `product.sqlite`, beside the core's own databases:
@@ -39,6 +40,7 @@ pub mod devices;
 pub mod drafts;
 pub mod order;
 mod places;
+pub mod port_forwards;
 mod preferences;
 pub mod projects;
 pub mod saved;

@@ -38,7 +38,6 @@ use crate::body::{JSON_BODY_LIMIT, JsonBody, Lines, too_large};
 use crate::connection::Opened;
 use crate::error::ApiError;
 use crate::caller::{Caller, CallerOf, Principal};
-use crate::attached_devices;
 use jush_core::conversation::{AgentsError, ForkPoint, ForkRefusal};
 use jush_core::conversation::subagent_messages::SubagentMessageRefusal;
 use jush_shared_types::NodeId;
@@ -158,13 +157,12 @@ pub(crate) async fn create(
     } else {
         let JsonBody(request) = JsonBody::<CreateConversation>::from_request(body, &()).await?;
         creating(request, None).await
-    }?
-    .map_err(attached_devices::refused)?;
+    }??;
     let (status, record) = match creation {
         Creation::Created(record) => (StatusCode::CREATED, record),
         Creation::Existing(record) => (StatusCode::OK, record),
         Creation::Unavailable => return Err(id_unavailable()),
-        Creation::DeviceUnknown => return Err(attached_devices::refused(ChangeRefusal::DeviceNotFound)),
+        Creation::DeviceUnknown => return Err(ChangeRefusal::DeviceNotFound.into()),
     };
     let (conversation, metadata) = state
         .shards
@@ -372,8 +370,7 @@ pub(crate) async fn release(
         .shards
         .of(&user)
         .call(move |core, _| async move { core.release(&id).await })
-        .await?
-        .map_err(attached_devices::refused)?;
+        .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 

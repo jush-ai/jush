@@ -23,15 +23,14 @@ use super::StorageError;
 use super::tokens::TokenHash;
 use super::columns::{decode, instant, json, to_json};
 use super::store::CoreStore;
-use super::conversation_index::{advance_context, raise_devices_revision};
+use super::conversation_index::advance_context;
 use super::selection::settle_home;
 
 /// What a device's deletion removed with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceRemoval {
     /// The conversations the device's removal changed: those that ran on
-    /// it, which keep their directories there, where they no longer run,
-    /// and those it was attached to, each once.
+    /// it, which keep their directories there, where they no longer run.
     pub conversations: Vec<ConversationId>,
     /// The conversations that recorded commands running on the device, which
     /// the removal's cascade forgot in the control database's index of them.
@@ -405,14 +404,13 @@ impl CoreStore {
         .await
     }
 
-    /// Deletes the device with its attachments to conversations and the port
-    /// forwards it is an end of, one transaction. The conversations that ran
-    /// on it keep their directories there, one in its home the directory the
-    /// home was, and no longer run.
+    /// Deletes the device, and that conversations reached it, one
+    /// transaction. The conversations that ran on it keep their directories
+    /// there, one in its home the directory the home was, and no longer run.
     pub async fn delete_device(&self, device: DeviceId) -> Result<DeviceRemoval, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            let mut conversations = {
+            let conversations = {
                 let mut statement = transaction.prepare_cached(
                     "UPDATE conversations
                      SET target_path = COALESCE(target_path, (SELECT home FROM devices WHERE id = ?1))
@@ -430,37 +428,10 @@ impl CoreStore {
                 }
                 conversations
             };
-            let detached = {
-                let mut statement = transaction.prepare_cached(
-                    "DELETE FROM conversation_devices WHERE device_id = ?1 RETURNING conversation_id",
-                )?;
-                let mut rows = statement.query([device.as_str()])?;
-                let mut detached = Vec::new();
-                while let Some(row) = rows.next()? {
-                    detached.push(decode(
-                        "conversation_devices",
-                        "conversation_id",
-                        ConversationId::try_from(row.get::<_, String>("conversation_id")?),
-                    )?);
-                }
-                detached
-            };
-            // As a detach: its agents hear on their next call that it went.
-            for conversation in detached {
-                super::conversation_index::advance_context(&transaction, &conversation)?;
-                raise_devices_revision(&transaction, &conversation)?;
-                if !conversations.contains(&conversation) {
-                    conversations.push(conversation);
-                }
-            }
+            transaction.execute("DELETE FROM conversation_devices WHERE device_id = ?1", [device.as_str()])?;
             let running = running_on(&transaction, &device)?;
-            // A forward of which the device was an end goes with it. A
-            // provider entry that connects through it keeps naming it, and
+            // A provider entry that connects through it keeps naming it, and
             // fails until another is chosen.
-            transaction.execute(
-                "DELETE FROM port_forwards WHERE listen_device_id = ?1 OR connect_device_id = ?1",
-                [device.as_str()],
-            )?;
             transaction.execute("DELETE FROM devices WHERE id = ?1", [device.as_str()])?;
             transaction.commit()?;
             Ok(DeviceRemoval {
@@ -528,9 +499,8 @@ impl CoreStore {
     ///
     /// - When the system changed, for the conversations whose primary device the
     ///   device is.
-    /// - When the home changed, for the conversations whose context names it:
-    ///   one that works in the device's home, and one the device is attached
-    ///   to without a directory of its own.
+    /// - When the home changed, for the conversations that work in the
+    ///   device's home.
     pub async fn set_device_runner(
         &self,
         device: DeviceId,
@@ -552,11 +522,7 @@ impl CoreStore {
             if system_changed || home_changed {
                 transaction.execute(
                     "UPDATE conversations SET context_version = context_version + 1
-                     WHERE (?2 AND target_device_id = ?1)
-                       OR (?3 AND (
-                         (target_device_id = ?1 AND target_path IS NULL)
-                         OR id IN (SELECT conversation_id FROM conversation_devices
-                                   WHERE device_id = ?1 AND cwd IS NULL)))",
+                     WHERE target_device_id = ?1 AND (?2 OR (?3 AND target_path IS NULL))",
                     params![device.as_str(), system_changed, home_changed],
                 )?;
             }
@@ -567,7 +533,7 @@ impl CoreStore {
     }
 
     /// Tells the agents of each conversation that reaches `device`, as its
-    /// primary device or an attached one, `text` once, before their next
+    /// primary device or one reached beside it, `text` once, before their next
     /// request: their execution contexts advance. `id` names the notice, and
     /// telling it again tells nobody. The same text of an earlier notice goes,
     /// so a device that says one thing many times keeps one row of it in each
@@ -629,11 +595,9 @@ impl CoreStore {
 
     /// Sets what `change` names of `device`; none when there is no such device.
     ///
-    /// A conversation that reaches the device, as an attached device or as its
-    /// primary one, calls it by its name, which its attached devices' names count, so
-    /// a new name advances the execution context and the attached devices' revision
-    /// of each. A new sentence about it advances the context of each conversation
-    /// that runs on it. The answer names those conversations.
+    /// A conversation that runs on the device calls it by its name, and reads
+    /// the sentence about it: a new one of either advances its execution
+    /// context. The answer names those conversations.
     pub async fn change_device(
         &self,
         device: DeviceId,
@@ -659,13 +623,11 @@ impl CoreStore {
             } else {
                 transaction
                     .prepare_cached(
-                        "UPDATE conversations SET context_version = context_version + 1,
-                           devices_revision = devices_revision + ?2
+                        "UPDATE conversations SET context_version = context_version + 1
                          WHERE target_device_id = ?1
-                           OR (?2 AND id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1))
                          RETURNING id",
                     )?
-                    .query_map(params![device.as_str(), changed.name != before.name], |row| row.get::<_, String>(0))?
+                    .query_map(params![device.as_str()], |row| row.get::<_, String>(0))?
                     .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
                     .collect::<Result<Vec<_>, _>>()?
             };

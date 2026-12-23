@@ -81,6 +81,17 @@ impl Core {
         Ok(device)
     }
 
+    /// The core's record of `device`, which a plugin named as a device to
+    /// work on. One the core has none of is made when whoever runs the core
+    /// starts it, since a program names its devices before they are there.
+    pub(crate) async fn device_named(&self, device: &DeviceId) -> Result<Option<DeviceRecord>, StorageError> {
+        let record = match self.starts(device) {
+            true => Some(self.ensure_device(device.clone(), NewDevice::default()).await?),
+            false => self.store().device(device.clone()).await?,
+        };
+        Ok(record.filter(DeviceRecord::is_device))
+    }
+
     /// A new token for the runner of `device`, which dials the core with it.
     /// The one before reaches nothing from now on, and a runner that serves
     /// the device is disconnected.

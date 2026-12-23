@@ -20,8 +20,8 @@ use crate::ids::DeviceId;
 use crate::query::StrictBool;
 
 /// One subscription a page asks of a conversation's file watch, under a
-/// key of its own: a [`PageSubscription`], on the attached device `device`
-/// names, or on the conversation's primary device without one.
+/// key of its own: a [`PageSubscription`], on the device `device` names, which
+/// the conversation reached, or on its primary device without one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationSubscription {
@@ -80,7 +80,7 @@ impl From<FileWatchRequest> for ConversationWatchRequest {
 
 /// A message the page sends on a conversation's file watch, a `file_watch`
 /// lane: a [`FileWatchRequest`] whose
-/// subscriptions may name an attached device.
+/// subscriptions may name another device than the primary one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConversationWatchRequest {

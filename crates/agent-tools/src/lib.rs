@@ -236,19 +236,36 @@ impl OwnPlacement for Option<Placement> {
 /// The tool's name, by which a transcript's `tool_call` block names it.
 pub const SHELL: &str = "shell";
 
-/// What the `shell` tool does, as the model is told.
-const SHELL_DESCRIPTION: &str = "Run a shell script on the conversation's device, or with device on another one. The call returns the output when the script ends; a command that moves to the background wakes you when it ends. background: true starts a command you do not wait for, such as a long build: the call returns at once, and its end wakes you. service: true runs a command until it is stopped, such as a server: the call returns once its output is quiet for 2 s, and only its exit wakes you. Calls in one response run in parallel.";
+/// What the `shell` tool does, as the model is told, after where it runs.
+const SHELL_DESCRIPTION: &str = "The call returns the output when the script ends; a command that moves to the background wakes you when it ends. background: true starts a command you do not wait for, such as a long build: the call returns at once, and its end wakes you. service: true runs a command until it is stopped, such as a server: the call returns once its output is quiet for 2 s, and only its exit wakes you. Calls in one response run in parallel.";
 
-/// The definitions the model receives, made once: the `shell` tool alone.
-pub fn definitions() -> Arc<[ToolDefinition]> {
-    static DEFINITIONS: LazyLock<Arc<[ToolDefinition]>> = LazyLock::new(|| {
+/// Where the `shell` tool runs, as the model is told, while the product names
+/// other devices.
+const SHELL_DEVICES: &str = "Run a shell script on the conversation's device, or with device on another one.";
+
+/// Where the `shell` tool runs, as the model is told, while it names none.
+const SHELL_OWN: &str = "Run a shell script on the conversation's device.";
+
+/// The definitions the model receives, each made once: the `shell` tool
+/// alone, with its field `device` while the product `names_devices`
+/// ([`DeviceResolver::names_devices`]).
+pub fn definitions(names_devices: bool) -> Arc<[ToolDefinition]> {
+    fn made(names_devices: bool) -> Arc<[ToolDefinition]> {
+        let schema = input::schema::<ShellInput>();
+        let (lead, schema) = if names_devices {
+            (SHELL_DEVICES, schema)
+        } else {
+            (SHELL_OWN, input::schema_without(schema, input::DEVICE_FIELD))
+        };
         Arc::new([ToolDefinition {
             name: SHELL.to_owned(),
-            description: SHELL_DESCRIPTION.to_owned(),
-            input_schema: input::schema::<ShellInput>(),
+            description: format!("{lead} {SHELL_DESCRIPTION}"),
+            input_schema: schema,
         }])
-    });
-    DEFINITIONS.clone()
+    }
+    static NAMING: LazyLock<Arc<[ToolDefinition]>> = LazyLock::new(|| made(true));
+    static OWN: LazyLock<Arc<[ToolDefinition]>> = LazyLock::new(|| made(false));
+    if names_devices { NAMING.clone() } else { OWN.clone() }
 }
 
 /// Whether consecutive calls of `tool` in one round run together as one
@@ -482,7 +499,15 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
         };
         let placement = self.placement_now();
         let named = match &input.device {
-            None => Named::Own,
+            None => Named::Own { directory: None },
+            // The model was offered no such field.
+            Some(_) if !self.devices.names_devices() => {
+                ended(None, "failed_to_start", None, None);
+                return Ok(ToolOutcome::error(format!(
+                    "{SHELL} input is invalid:\n{}: unknown field",
+                    input::DEVICE_FIELD
+                )));
+            }
             Some(device) => {
                 let context = NodeContext {
                     node: self.node,
@@ -504,9 +529,9 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             }
         };
         let (environment, cwd) = match named {
-            Named::Own => (
+            Named::Own { directory } => (
                 self.environment(Handle::None, placement.as_ref()).await?.1,
-                placement.map(|placement| placement.directory),
+                directory.or(placement.map(|placement| placement.directory)),
             ),
             Named::Other { device, directory, name } => (
                 self.environment_of(Handle::None, device, Some(&name)).await?.1,
@@ -641,7 +666,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             .map_err(|error| CallError::Failed(error.to_string()))?;
         let (_, environment) = match named {
             Named::Other { device, name, .. } => self.environment_of(Handle::None, device, Some(&name)).await?,
-            Named::Own => self.environment_on(Handle::None, placement.as_ref(), true).await?,
+            Named::Own { .. } => self.environment_on(Handle::None, placement.as_ref(), true).await?,
         };
         environment.adopt(TakenUp {
             command: running.command.clone(),

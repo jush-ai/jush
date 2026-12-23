@@ -160,9 +160,11 @@ impl Follows {
         self.state.borrow().is_some()
     }
 
-    /// Whether any value `part` is a part of is followed.
-    fn wants(&self, part: &Part) -> bool {
-        match list_of(part) {
+    /// Whether any value `part` is a part of is followed. The port forwards
+    /// are a list where the mount reads them (`mount_reads`), which keeps
+    /// them; what the core says of them is a part of the state.
+    fn wants(&self, part: &Part, mount_reads: bool) -> bool {
+        match list_of(part).filter(|list| mount_reads || *list != SyncFollowed::PortForwards) {
             Some(list) => self.lists.borrow().contains_key(&list),
             None => self.follows_state(),
         }
@@ -316,7 +318,8 @@ impl Channel<'_> {
                         if only.as_ref().is_some_and(|only| *only != part) {
                             continue;
                         }
-                        if only.is_none() && !self.follows.wants(&part) {
+                        let mount_reads = self.caller_page.borrow().reads(&part);
+                        if only.is_none() && !self.follows.wants(&part, mount_reads) {
                             continue;
                         }
                         let Some(event) = self.read_part(&part).await? else {

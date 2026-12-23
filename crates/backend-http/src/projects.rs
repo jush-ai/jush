@@ -69,8 +69,7 @@ pub(crate) async fn create(
                 .shards
                 .of(&user)
                 .call(move |core, _| async move { core.device_core().destination(named).await })
-                .await?
-                .map_err(jush_core_api::attached_devices::refused)?;
+                .await??;
             // A device removed meanwhile is none of the user's.
             let kept = state.services.stores.of(&user).await?.selected(named).await?.map_err(|_| device_not_found())?;
             let Some(path) = kept.path else {

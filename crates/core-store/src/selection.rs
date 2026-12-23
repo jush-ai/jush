@@ -77,8 +77,7 @@ fn directory(paths: DevicePaths, home: Option<&str>, path: &str) -> Option<Strin
 
 /// Puts each directory that conversations keep on `device` where its first
 /// home, `home`, says it is, in place of the home `expected` until then, and
-/// advances the context of each conversation that works there or in the home,
-/// and of each the device is attached to without a directory of its own.
+/// advances the context of each conversation that works there or in the home.
 /// Answers those that work on the device.
 pub(crate) fn settle_home(
     connection: &Connection,
@@ -106,21 +105,6 @@ pub(crate) fn settle_home(
         let id = decode("conversations", "id", ConversationId::try_from(id))?;
         advance_context(connection, &id)?;
         moved.push(id);
-    }
-    let attached = connection
-        .prepare("SELECT conversation_id, cwd FROM conversation_devices WHERE device_id = ?1")?
-        .query_map([device.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (conversation, cwd) in attached {
-        let settled = cwd.as_deref().and_then(settle);
-        if settled.is_some() && settled == cwd {
-            continue;
-        }
-        connection.execute(
-            "UPDATE conversation_devices SET cwd = ?3 WHERE conversation_id = ?1 AND device_id = ?2",
-            params![conversation, device.as_str(), settled],
-        )?;
-        advance_context(connection, &decode("conversation_devices", "conversation_id", ConversationId::try_from(conversation))?)?;
     }
     Ok(moved)
 }

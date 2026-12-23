@@ -62,7 +62,7 @@ export type { ConversationHistory, TranscriptPageOptions } from './history'
 export type { Input, MessageOptions } from './input'
 export type { Models, Usage, UsageReportOptions } from './models'
 export type { CommandHistoryOptions, CoreCommands, CoreHistory, HistorySearchOptions } from './commands'
-export type { PortForwards } from './port-forwards'
+export type { CorePortForwards } from './port-forwards'
 export type { CorePlugins, Subagents } from './settings'
 export type { SideQuestionAsk, SideQuestions } from './side-questions'
 // The types the methods take and answer, which `@jush-agent/protocol`

@@ -15,7 +15,7 @@
 //! runner (`crates/core-device-access/src/access.rs`). Telling takes no file
 //! gate beyond the transition's own commit, wakes nothing, stores nothing and
 //! waits for no device. It also goes to the device a conversation stops using (a
-//! target switch, a detach) and to every device when the conversation's keeper
+//! target switch, a leave) and to every device when the conversation's keeper
 //! releases it (`Core::release`) or it is deleted.
 //!
 //! The runner forwards it to each resident on the device, which ends
@@ -23,7 +23,7 @@
 //! its tabs).
 //!
 //! It says whether the conversation is over: its keeper's release and a
-//! deletion say so, the idle clock, a target switch and a detach do not. The
+//! deletion say so, the idle clock, a target switch and a leave do not. The
 //! runner removes the conversation's recordings only when it is, and a runner
 //! that was offline then learns it from its hello, which names the released
 //! conversations (`crates/runner-jobs/src/scratch.rs`).
@@ -31,7 +31,7 @@
 //! It can be sent without checking what runs there because no job of the
 //! conversation runs there when it is sent: the keeper's and the idle clock
 //! send it only while the backend holds the conversation's file gate, and
-//! every job runs in a lease of that gate; a move and a detach send it once
+//! every job runs in a lease of that gate; a move and a leave send it once
 //! the jobs of the conversation on the device they left ended
 //! (`crates/core-device-access/src/transition.rs`). Repeating one is
 //! harmless, and it never starts a resident.
@@ -42,7 +42,7 @@
 //! keeps what it holds until its next connection, whose hello names the
 //! conversations it is to hold (`crates/core/src/adoption.rs`)
 //! and has it release every other. A device is to hold a conversation that is not
-//! released, deleted or detached from it, and that the idle clock did not
+//! released, deleted or left by it, and that the idle clock did not
 //! release; a conversation used on a device again is held there again, since its
 //! next admission ends its release, starts the watch afresh and takes it off
 //! the idle-released ones. The idle-released conversations are kept in memory only: after a
@@ -54,7 +54,7 @@
 //! reason, and changes nothing. A release has no time limit; the connection's
 //! own liveness ends it when the device is gone.
 //!
-//! A release, a move and a detach are changes a user waits for, and none waits
+//! A release, a move and a leave are changes a user waits for, and none waits
 //! for a device's cleanup, so the watch ends as soon as its release is sent.
 //!
 //! Forking releases nothing.

@@ -1,5 +1,5 @@
 //! The changes that end what a conversation holds on its devices: a move (a
-//! target switch), a release and a detach.
+//! target switch), a release and a leave.
 //!
 //! A release runs while the conversation is held for it
 //! (`hold_for_transition`):
@@ -16,14 +16,14 @@
 //! admission to a device ends the release. The core's `transition` is the one
 //! entry every change of a conversation goes through.
 //!
-//! A detach holds nothing and waits for no work and no device, whatever the
-//! conversation does, in order:
+//! A leave of a device the conversation reached holds nothing and waits for
+//! no work and no device, whatever the conversation does, in order:
 //!
 //! ```text
 //! 1. end the device's transfers, streams and the one-shot calls like them;
 //!    await them
 //! 2. commit: the device leaves the conversation's, and each agent's next
-//!    request says so; nothing more when it was not attached
+//!    request says so; nothing more when it did not reach it
 //! 3. ask every job of the conversation on the device to stop, except those of
 //!    a subagent that works there, which goes on, and answer
 //! 4. once the jobs ended and no subagent works there any longer, drop the
@@ -37,7 +37,7 @@
 //! that task missed is released then (`release_unreached`).
 //!
 //! A job is stopped as an abort stops it, and its end says the device was
-//! detached. One whose device cannot be reached at that moment ends as lost with
+//! left. One whose device cannot be reached at that moment ends as lost with
 //! the same reason, since nothing could report the stop. A job that was
 //! admitted before the commit and registers after it, or has not started, ends
 //! without starting: each registers with the conversation, then checks that
@@ -50,7 +50,8 @@
 //! ```text
 //! 1. read the destination as typed, `~` expanded: no question to its device
 //! 2. end transfers, streams and the one-shot calls like them; await them
-//! 3. commit the target and attachment changes against the expected selection
+//! 3. commit the target and reached-device changes against the expected
+//!    selection
 //! 4. advance the execution-context revision; each agent's next request names
 //!    the new device and directory
 //! 5. once the conversation's commands on the device it left ended, tell it to
@@ -76,9 +77,9 @@
 //! until it is back. A subagent's commands there wait and hold on, as the
 //! subagent stays.
 //!
-//! The device a move leaves stays attached, its commands starting in the
-//! conversation's directory there, and the incoming device leaves the
-//! attachment set. A move of directory on the same device adds no duplicate.
+//! The conversation still reaches the device a move leaves, and the incoming
+//! device, primary now, leaves the reached ones. A move of directory on the
+//! same device adds no duplicate.
 //! Files do not move, and a path keeps referring to its original device.
 
 use jush_core_store::conversation_index::{
@@ -136,7 +137,7 @@ pub enum ChangeRefusal {
     /// Another switch changed the target first.
     #[error("Another target change came first")]
     Conflict,
-    /// The device to attach is the conversation's primary device.
+    /// The device to reach is the conversation's primary device.
     #[error("That device is the conversation's primary device")]
     DeviceIsPrimary,
     /// The versions of the program's plugins it would name: a plugin of the
@@ -189,7 +190,7 @@ impl From<DeviceUnknown> for ChangeRefusal {
 
 /// What a command that a detach stopped says of its device: the reason its end
 /// tells and the failure of a call made there.
-pub fn detached_reason(device: &str) -> String {
+pub fn left_reason(device: &str) -> String {
     format!("{device} was detached from this conversation")
 }
 
@@ -265,7 +266,8 @@ impl dyn DeviceCore + '_ {
 
     /// A move's commit (§ steps 3 and 4), its destination `to` checked:
     ///
-    /// - The device it leaves stays attached where it was left.
+    /// - The conversation still reaches the device it leaves, where its work
+    ///   may go on.
     /// - The device it reaches is primary alone.
     /// - The commit selects `to`'s directory against the selection the move
     ///   started from (§ Resolve a target).
@@ -285,7 +287,7 @@ impl dyn DeviceCore + '_ {
         }
         let from = self.resolve_target(expected).await?;
         let ends = SwitchEnds {
-            departed: (from.device.clone(), from.path.clone()),
+            departed: from.device.clone(),
             arriving: to.device.clone(),
         };
         match store
@@ -335,47 +337,51 @@ impl dyn DeviceCore + '_ {
         Ok(())
     }
 
-    /// The detach of `device`, in the steps of this module's comment:
+    /// The leave of `device`, in the steps of this module's comment:
     /// answers once the device has left the conversation and its jobs,
     /// except those of a subagent that works there, were asked to stop, and
     /// none waits for the device. Answers whether the
     /// commit removed the device, which is when the jobs were asked and the
-    /// release is due ([`release_detached`](Self::release_detached)): a device
-    /// that is not attached detaches as nothing, ending no transfer.
-    pub async fn detach(
+    /// release is due ([`release_left`](Self::release_left)): a device the
+    /// conversation did not reach is left as nothing, ending no transfer.
+    pub async fn leave(
         &self,
         record: &ConversationRecord,
         device: DeviceId,
     ) -> Result<bool, ChangeRefusal> {
-        let attached = self.store().attached_devices(record.id.clone()).await?;
-        let Some(detached) = attached.into_iter().find(|each| each.device == device) else {
+        let reached = self.store().reached_devices(record.id.clone()).await?;
+        if !reached.contains(&device) {
             return Ok(false);
+        }
+        let name = match self.store().device(device.clone()).await? {
+            Some(record) => record.name,
+            None => device.to_string(),
         };
         let slot = self.conversations().slot(&record.id);
         let transfers = slot.transfers.close_device(&device).await;
         let committed = self
             .store()
-            .change_conversation(record.id.clone(), RecordChange::Detach(device.clone()))
+            .change_conversation(record.id.clone(), RecordChange::Leave(device.clone()))
             .await;
         drop(transfers);
         match committed? {
             ChangeOutcome::Applied => {}
-            // Another detach or a move to the device came first.
+            // Another leave or a move to the device came first.
             ChangeOutcome::Unchanged => return Ok(false),
             ChangeOutcome::Missing => return Err(ChangeRefusal::NotFound),
         }
-        let reason = detached_reason(&detached.name);
+        let reason = left_reason(&name);
         slot.withdraw_jobs_on(&device, &reason, |node| self.agent_works_on(&record.id, node, &device));
         Ok(true)
     }
 
-    /// The release of `device`, which a detach of the conversation `id`
+    /// The release of `device`, which a leave of the conversation `id`
     /// removed (§ step 4): made once the conversation's jobs there ended and
     /// the last subagent working there ended too, and not made when the
     /// conversation reaches the device again by then, a move to it or a new
-    /// attach having come first. A read of the devices that fails leaves the
+    /// reach having come first. A read of the devices that fails leaves the
     /// device as it is.
-    pub async fn release_detached(&self, id: &ConversationId, device: &DeviceId) {
+    pub async fn release_left(&self, id: &ConversationId, device: &DeviceId) {
         loop {
             self.conversations().slot(id).jobs_ended_on(device).await;
             // Taken before the devices are read, so a subagent that ends
@@ -396,13 +402,13 @@ impl dyn DeviceCore + '_ {
                 // A conversation deleted meanwhile was released by its deletion.
                 Err(error) => {
                     if !matches!(error, DeviceAccessError::Missing) {
-                        tracing::warn!(event = "device.release_unread", conversation = %id, device = %device, %error, "a detached device's release cannot read the conversation's devices");
+                        tracing::warn!(event = "device.release_unread", conversation = %id, device = %device, %error, "the release of a device the conversation left cannot read its devices");
                     }
                     return;
                 }
             }
         }
-        self.leave_device(id, device).await;
+        self.let_go_of(id, device).await;
     }
 
     /// Releases every device the conversation keeps work tabs or plugin
@@ -425,16 +431,16 @@ impl dyn DeviceCore + '_ {
             if reached.iter().any(|each| each.device == device) || slot.jobs_run_on(&device) {
                 continue;
             }
-            self.leave_device(id, &device).await;
+            self.let_go_of(id, &device).await;
         }
     }
 
     /// Drops the work tabs and plugin reports of `device`, which the
-    /// conversation no longer reaches, so a later attach starts from what
+    /// conversation no longer reaches, so a later reach starts from what
     /// the device reports then, and tells the device to let go of the
     /// conversation. A device the conversation reaches again by then keeps
     /// them, and hears nothing.
-    async fn leave_device(&self, id: &ConversationId, device: &DeviceId) {
+    async fn let_go_of(&self, id: &ConversationId, device: &DeviceId) {
         let works_there =
             |shard: &Self| shard.agent_placements(id).iter().any(|placement| placement.device.as_deref() == Some(device.as_str()));
         if works_there(self) {

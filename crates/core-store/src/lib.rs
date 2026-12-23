@@ -102,7 +102,6 @@ pub mod plugin_reports;
 pub mod plugin_secrets;
 mod plugin_store;
 pub mod plugin_values;
-pub mod port_forwards;
 pub mod providers;
 pub mod proxies;
 mod records;

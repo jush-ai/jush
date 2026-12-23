@@ -5,8 +5,8 @@
 //! from its last checkpoint, and its output revision. Metadata comes with the
 //! directory its work runs in, its root's latest ended turn, from that same
 //! checkpoint, the cost of its rows of no agent, and each list its view shows
-//! whole under its revision: the states plugins hold for it, its attached
-//! devices and the commands its calls left running that ended. Each is read
+//! whole under its revision: the states plugins hold for it and the commands
+//! its calls left running that ended. Each is read
 //! with an indexed query that touches no transcript row. The work's tabs are
 //! the summary's, so the page draws the work as soon as the conversation is
 //! listed.
@@ -22,7 +22,6 @@ use jush_shared_types::{ModelSelection, SessionPhase};
 use jush_web_api_protocol::conversations::{
     ConversationMetadata, ConversationStatus, ConversationSummary, EndedCommand, LastTurn, ModelSettings, TurnOutcome,
 };
-use jush_web_api_protocol::attached_devices::{AttachedDevice, ConversationDevices};
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
 use jush_web_api_protocol::work::Work;
 use futures_util::future::try_join_all;
@@ -98,16 +97,6 @@ impl Core {
     pub async fn conversation_metadata(&self, record: ConversationRecord) -> Result<ConversationMetadata, StorageError> {
         let facts = self.summary_facts(&record.id).await;
         let resolved = self.device_core().resolve_target(&record).await?;
-        let devices = self.store().attached_device_listing(record.id.clone())
-            .await?
-            .into_iter()
-            .map(|(attached, attached_at)| AttachedDevice {
-                device_id: attached.device,
-                name: attached.name,
-                cwd: attached.cwd,
-                attached_at,
-            })
-            .collect();
         self.keep_shown_searches(&record.id).await;
         let held_states = self
             .plugins()
@@ -135,10 +124,6 @@ impl Core {
             other_cost,
             first_call_at,
             held_states,
-            devices: ConversationDevices {
-                revision: record.devices_revision,
-                devices,
-            },
             last_attachment: facts.last_attachment,
             plugin_revisions: self.plugins().plugin_revisions(&record.id),
             ended_commands,

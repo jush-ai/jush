@@ -15,11 +15,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use jush_backend_product_store::devices::DeviceOrigin;
-pub use jush_core_device_access::device_commands::PairOptions;
 use jush_core_store::StorageError;
 use jush_shared_gates::RateWindow;
 use jush_web_api_protocol::devices::ListedDevice;
-use jush_web_api_protocol::ids::UserId;
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 use tokio::sync::oneshot;
 
 use super::codes::ClaimCode;
@@ -42,6 +41,18 @@ pub struct PendingClaims {
 struct State {
     waiting: HashMap<ClaimCode, oneshot::Sender<ClaimGrant>>,
     closed: bool,
+}
+
+/// What a claim asks beside its code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairOptions {
+    /// The user's paired device whose place the runner takes, which keeps its
+    /// id, name, projects, conversations and forwards; none to pair a new
+    /// device.
+    pub replace: Option<DeviceId>,
+    /// Whether the device is revoked once it has been offline for a while
+    /// (`expiry.rs`).
+    pub ephemeral: bool,
 }
 
 /// Why a claim paired no device.

@@ -14,8 +14,11 @@ const BACKGROUND: &str = "A command you do not wait for, such as a long build.";
 const SERVICE: &str = "A command that runs until stopped, such as a development server.";
 
 /// What `device` tells the model.
-const DEVICE: &str =
-    "A device from `jush device list` to run on, attached first if needed; the conversation's own when left out.";
+const DEVICE: &str = "Another device to run on, by its name; the conversation's own when left out.";
+
+/// The field a node's tool lacks while the product names no device
+/// (`DeviceResolver::names_devices`).
+pub(super) const DEVICE_FIELD: &str = "device";
 
 /// What a call's `description` asks of the model: the title the user sees,
 /// which the model writes before the step runs.
@@ -97,6 +100,17 @@ pub(super) fn schema<T: JsonSchema>() -> Map<String, Value> {
     };
     object.remove("title");
     object
+}
+
+/// `schema`, without the property `field`.
+pub(super) fn schema_without(mut schema: Map<String, Value>, field: &str) -> Map<String, Value> {
+    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+        properties.remove(field);
+    }
+    if let Some(Value::Array(required)) = schema.get_mut("required") {
+        required.retain(|each| each != field);
+    }
+    schema
 }
 
 /// Decodes and checks a call's input: every rule is in the type, so the one

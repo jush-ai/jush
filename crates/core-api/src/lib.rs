@@ -21,7 +21,6 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 mod accounts;
 pub mod api;
-pub mod attached_devices;
 pub mod attachments;
 pub mod blobs;
 mod channel;
@@ -80,9 +79,9 @@ use crate::api::Api;
 
 /// What a program asks its core of its preferences, of its conversations as
 /// a whole (their list, their creation, changes and deletion, and what it has
-/// the core do beside one), and of its devices as records. A product that
-/// keeps lists and preferences of its own answers these itself, as Jush's
-/// server does.
+/// the core do beside one), of its devices as records, and of the port
+/// forwards that run. A product that keeps lists and preferences of its own
+/// answers these itself, as Jush's server does.
 pub fn program_routes() -> Router<Api> {
     Router::new()
         .route(
@@ -104,6 +103,7 @@ pub fn program_routes() -> Router<Api> {
         .route("/devices/{id}/online", get(devices::online))
         .route("/devices/{id}/token", post(devices::token))
         .route("/devices/{id}/announcements", post(devices::announce))
+        .route("/port-forwards", put(port_forwards::set))
         // The reads' caching (`revalidate.rs`): the routes' answers only.
         .layer(middleware::from_fn(revalidate::reads))
 }
@@ -191,9 +191,6 @@ pub fn routes() -> Router<Api> {
         .route("/source-blocks", post(sources::read))
         .route("/plugins/{plugin}", put(plugins::switch))
         .route("/plugins/{plugin}/features/{feature}", put(plugins::switch_feature))
-        .route("/port-forwards", get(port_forwards::list).post(port_forwards::create))
-        .route("/port-forwards/{id}", patch(port_forwards::patch).delete(port_forwards::delete))
-        .route("/port-forwards/{id}/retry", post(port_forwards::retry))
         .route("/subagents", put(subagents::switch))
         .route("/subagents/profiles", post(subagents::create))
         .route("/subagents/profiles/{id}", patch(subagents::patch).delete(subagents::delete))
@@ -210,7 +207,6 @@ pub fn routes() -> Router<Api> {
         .route("/conversations/{id}/fs/html", post(html_view::grant))
         .route("/conversations/{id}/fs/file", get(files::text))
         .route("/conversations/{id}/fs/raw", get(files::raw).put(files::upload))
-        .route("/conversations/{id}/devices/{device}", delete(attached_devices::detach))
         .route(
             "/conversations/{id}/devices/{device}/fs",
             get(files::list_on_device).post(files::make_directory_on_device),

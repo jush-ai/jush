@@ -42,6 +42,7 @@ mod lending;
 mod listener;
 mod manage;
 mod passkeys;
+mod port_forwards;
 mod preferences;
 mod projects;
 mod proxies;
@@ -475,6 +476,9 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/devices/{id}", delete(devices::revoke).patch(devices::change))
         .route("/devices/{id}/elevation", post(devices::elevate))
         .route("/devices/{id}/storage", post(storage::device))
+        .route("/port-forwards", get(port_forwards::list).post(port_forwards::create))
+        .route("/port-forwards/{id}", patch(port_forwards::change).delete(port_forwards::delete))
+        .route("/port-forwards/{id}/retry", post(port_forwards::retry))
         .route("/users", get(users::list).post(users::create))
         .route("/users/{id}", patch(users::change))
         .route("/users/{id}/password", post(users::new_first_password))

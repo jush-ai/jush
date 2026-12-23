@@ -12,7 +12,8 @@
 //! - the ACP clients' sessions (`acp`), each a client of a conversation as a
 //!   page's lane is;
 //! - the user's devices beside the core's records of them: pairing, the
-//!   runners' updates, and what a page shows of a device (`devices`);
+//!   runners' updates, and what a page shows of a device (`devices`), and
+//!   the user's port forwards (`port_forwards`);
 //! - the preferences of the user's pages, which are the core's and the
 //!   server's own (`page_preferences`);
 //! - what is the server's alone: the pages' product state and
@@ -61,7 +62,9 @@ pub mod lent_media;
 pub mod list;
 mod page_notifications;
 pub mod page_preferences;
+mod plugin_devices;
 mod plugin_providers;
+pub mod port_forwards;
 pub mod prefetch;
 pub mod provider_sharing;
 pub mod product_stores;

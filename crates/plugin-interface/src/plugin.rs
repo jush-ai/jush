@@ -211,6 +211,7 @@ impl Plugin for CommandPlugin {
                 Request::BeforeRun { .. } => Err(PluginError::undeclared("before run")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
                 Request::ReadableHistory { .. } => Err(PluginError::undeclared("readable history")),
+                Request::ShellDevice { .. } => Err(PluginError::undeclared("shell device")),
                 Request::PackageMessage { .. } | Request::PackageLost { .. } => {
                     Err(PluginError::undeclared("package messages"))
                 }
@@ -255,6 +256,7 @@ impl Plugin for NoRequests {
             Request::BeforeRun { .. } => "before run",
             Request::Subagents { .. } => "subagents",
             Request::ReadableHistory { .. } => "readable_history",
+            Request::ShellDevice { .. } => "shell device",
             Request::PackageMessage { .. } | Request::PackageLost { .. } => "package messages",
         };
         Box::pin(async move { Err(PluginError::undeclared(what)) })
