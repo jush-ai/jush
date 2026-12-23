@@ -4,6 +4,7 @@
 //! It serves:
 //!
 //! - package calls and reads of a conversation through its device access;
+//! - the attachments they copy from a device and write on one;
 //! - the user's blobs;
 //! - the Providers service's images.
 //!
@@ -13,7 +14,7 @@ use std::rc::Weak;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use jush_core_device_access::DeviceCore;
+use jush_core_device_access::{DeviceCore, attachments};
 use jush_core_device_access::device_git::DeviceGitError;
 use jush_plugin_interface::{DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
 use jush_web_api_protocol::devices::DeviceKind;
@@ -22,7 +23,8 @@ use jush_core_device_access::plugin_files::{ReadFilesError, look_files};
 use jush_core_device_access::root_of;
 use jush_core_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
 use jush_core_device_access::device_commands::reachable;
-use jush_plugin_host::{CommandToRun, Lost, MediaCall, PluginMessage, ProductPort, ReadOn, VideoJob};
+use jush_plugin_host::{CommandToRun, Lost, MediaCall, Place, PluginMessage, ProductPort, ReadOn, VideoJob};
+use jush_core_store::conversation_attachments::AttachmentRow;
 use jush_core_store::seal::{Row, VaultKey};
 use jush_runner_client::ResidentCallError;
 use jush_command_declarations::NativeOperation;
@@ -34,6 +36,7 @@ use jush_plugin_interface::{
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, Timestamp, TurnId};
+use jush_web_api_protocol::attachments::ConversationAttachment;
 use jush_web_api_protocol::conversations::{TranscriptPage, TranscriptQuery};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -162,6 +165,57 @@ impl ProductPort for CorePort {
                     Ok((files, _)) => Ok(files),
                     Err(error) => Err(access_refusal(DeviceAccessError::Device(error))),
                 },
+                () = cancel.cancelled() => Err(PortError::Ended("the request ended".into()).into()),
+            }
+        })
+    }
+
+    fn attach_file<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        place: &'a Place,
+        caller: Option<&'a JobCaller>,
+        path: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<ConversationAttachment, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let node = caller.map(|caller| caller.node.clone());
+            let attached = attachments::attach_file(
+                core.device_core(),
+                conversation,
+                &place.device,
+                place.directory.as_deref(),
+                node,
+                path,
+            );
+            tokio::select! {
+                attached = attached => attached.map(AttachmentRow::description).map_err(attachment_refusal),
+                () = cancel.cancelled() => Err(PortError::Ended("the request ended".into()).into()),
+            }
+        })
+    }
+
+    fn save_attachment<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        place: &'a Place,
+        directory: &'a str,
+        id: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<String, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let saved = attachments::save_attachment(
+                core.device_core(),
+                conversation,
+                &place.device,
+                place.directory.as_deref(),
+                directory,
+                id,
+            );
+            tokio::select! {
+                saved = saved => saved.map_err(attachment_refusal),
                 () = cancel.cancelled() => Err(PortError::Ended("the request ended".into()).into()),
             }
         })
@@ -550,6 +604,10 @@ pub fn web_client(services: &CoreServices) -> reqwest::Client {
 
 fn failed(error: impl ToString) -> PortFailure {
     PortFailure::Port(PortError::Failed(error.to_string()))
+}
+
+fn attachment_refusal(message: String) -> PortFailure {
+    PortFailure::Refused(PortRefusal::Attachment { message })
 }
 
 /// The conversation's device access refused, as its routes would answer.

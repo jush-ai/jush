@@ -48,6 +48,7 @@ use jush_plugin_interface::{
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, SentBy, Timestamp, TurnId, opened_assignment};
+use jush_web_api_protocol::attachments::ConversationAttachment;
 use jush_web_api_protocol::conversations::{PluginRevision, TranscriptPage};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -143,6 +144,29 @@ pub trait ProductPort {
         reads: Vec<DeviceRead>,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Vec<DeviceFile>, PortFailure>>;
+
+    /// Copies the file at `path` into `conversation`
+    /// ([`PortMessage::AttachFile`]) as the upload of the agent whose job is
+    /// `caller`, if any.
+    fn attach_file<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        place: &'a Place,
+        caller: Option<&'a JobCaller>,
+        path: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<ConversationAttachment, PortFailure>>;
+
+    /// Writes the attachment `id` of `conversation` into `directory`, and
+    /// answers its path ([`PortMessage::SaveAttachment`]).
+    fn save_attachment<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        place: &'a Place,
+        directory: &'a str,
+        id: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<String, PortFailure>>;
 
     /// What `plugin`'s search of the directory the main agent of
     /// `conversation` works in last found ([`PortMessage::WorkingDirectory`]).
@@ -393,6 +417,15 @@ pub struct CommandToRun {
     pub tail: u64,
     pub labels: Labels,
     pub assignment: Option<TurnId>,
+}
+
+/// Where a request copies a file from or writes an attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub device: DeviceId,
+    /// The directory a relative path is read against, a command's on its own
+    /// device; none where a path must be absolute.
+    pub directory: Option<String>,
 }
 
 /// Where a request's reads of files go (`crates/plugin-interface/src/lib.rs`).
@@ -2849,6 +2882,22 @@ impl RequestPort {
                     files: product.read_device_files(self.conversation()?, on, reads, &self.cancel).await?,
                 }
             }
+            PortMessage::AttachFile { path, device } => {
+                let conversation = self.conversation()?;
+                let place = self.place(device).await?;
+                PortAnswer::Attachment {
+                    attachment: product
+                        .attach_file(conversation, &place, self.caller.as_ref(), &path, &self.cancel)
+                        .await?,
+                }
+            }
+            PortMessage::SaveAttachment { id, directory, device } => {
+                let conversation = self.conversation()?;
+                let place = self.place(device).await?;
+                PortAnswer::SavedAttachment {
+                    path: product.save_attachment(conversation, &place, &directory, &id, &self.cancel).await?,
+                }
+            }
             PortMessage::Changed { scope } => {
                 let conversation = match scope {
                     Scope::User => None,
@@ -3202,6 +3251,16 @@ fn job_failure(message: &str) -> PortFailure {
         self.conversation
             .as_ref()
             .ok_or(PortFailure::Refused(PortRefusal::NoConversation))
+    }
+
+    /// Where a message that names `device`, or no device, copies files.
+    async fn place(&self, named: Option<DeviceId>) -> Result<Place, PortFailure> {
+        let device = self.device_of(named).await?.ok_or(PortFailure::Refused(PortRefusal::NotRunning))?;
+        let directory = match &self.read_on {
+            ReadOn::Job { device: job, directory } if *job == device => Some(directory.clone()),
+            _ => None,
+        };
+        Ok(Place { device, directory })
     }
 
     /// The device a message is about: the one it names, else the request's,

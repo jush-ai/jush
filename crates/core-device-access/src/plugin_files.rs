@@ -7,7 +7,7 @@
 //! - The plugins' directories, which each device of the user receives in the
 //!   background, once per runner connection, set and scopes using it.
 //!
-//! A plugin never writes a device: it names the directories its user needs and
+//! A plugin never writes these directories: it names the ones its user needs and
 //! device access installs them, apart from any command: a command never waits
 //! for them or fails with them, and a skill not there yet is a path that does
 //! not exist for that moment.

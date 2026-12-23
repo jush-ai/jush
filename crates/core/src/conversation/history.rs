@@ -1378,7 +1378,7 @@ async fn save<A>(
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("the file's bytes are no longer stored"))?;
-    let stream = jush_core_device_access::attachment_commands::blob_offer_stream(
+    let stream = jush_core_device_access::attachments::blob_offer_stream(
         blobs,
         blob.clone(),
     );

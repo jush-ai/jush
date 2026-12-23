@@ -47,6 +47,7 @@ jush-provider-subscription-cli = { path = "../provider-subscription-cli" }
 jush-plugin-browser = { path = "../plugin-browser/plugin" }
 jush-plugin-mobile = { path = "../plugin-mobile/plugin" }
 jush-plugin-file = { path = "../plugin-file/plugin" }
+jush-plugin-attachments = { path = "../plugin-attachments/plugin" }
 jush-plugin-skills = { path = "../plugin-skills/plugin" }
 jush-plugin-web = { path = "../plugin-web/plugin" }
 jush-plugin-image = { path = "../plugin-image/plugin" }

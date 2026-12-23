@@ -5555,6 +5555,7 @@ dependencies = [
  "jush-core-sync",
  "jush-device-interface",
  "jush-device-paths",
+ "jush-plugin-attachments",
  "jush-plugin-audio",
  "jush-plugin-browser",
  "jush-plugin-changes",
@@ -6052,6 +6053,20 @@ dependencies = [
  "windows-sys 0.61.2",
  "zip",
  "zstd 0.13.3",
+]
+
+[[package]]
+name = "jush-plugin-attachments"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

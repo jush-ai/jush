@@ -23,7 +23,7 @@ use jush_shared_types::{B64Bytes, UserContentBlock};
 use jush_web_api_protocol::ids::{AttachmentId, ConversationId};
 
 use crate::DeviceCore;
-use crate::attachment_commands::{Numbering, Unnumbered, commit};
+use crate::attachments::{Numbering, Unnumbered, commit};
 
 impl dyn DeviceCore + '_ {
     /// The blocks the upload `reference` becomes in a message of the user's

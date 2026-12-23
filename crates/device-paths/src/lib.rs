@@ -33,7 +33,7 @@ impl DevicePaths {
     }
 
     /// Whether `c` separates components on the device.
-    fn separates(self, c: char) -> bool {
+    pub fn separates(self, c: char) -> bool {
         c == '/' || (self == Self::Windows && c == '\\')
     }
 

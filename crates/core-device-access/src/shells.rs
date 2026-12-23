@@ -48,7 +48,7 @@ use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{DeviceWait, DeviceAccessError, JobAgent, Refusal, ShowWait, Waits};
-use crate::attachment_commands::{Numbering, Unnumbered, commit};
+use crate::attachments::{Numbering, Unnumbered, commit};
 use crate::{DeviceCore, conversation_of};
 
 impl dyn DeviceCore + '_ {

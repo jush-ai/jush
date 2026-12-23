@@ -10,6 +10,7 @@ use jush_command_declarations::NativeOperation;
 use jush_device_paths::DevicePaths;
 use jush_device_interface::{DeviceFile, DeviceRead, PortError, PortRequest, PortResponse, PortTransport, RpcPort};
 use jush_shared_types::{B64Bytes, BlobRef, Labels, MediaKind, NodeId, TurnId};
+use jush_web_api_protocol::attachments::ConversationAttachment;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::conversations::TranscriptPage;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -86,6 +87,29 @@ pub enum PortMessage {
     /// a search, and the conversation's primary device of another request.
     ReadDeviceFiles {
         reads: Vec<DeviceRead>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
+    },
+    /// Copies the file at `path` on `device`, one the request's conversation
+    /// reaches, or without one on the request's device, into that
+    /// conversation as an attachment. A file with the same bytes as an
+    /// attachment answers that attachment. A command's relative path starts at
+    /// its working directory while it names no other device; any other path is
+    /// absolute. It streams with no size cap, and wakes a stopped Cloud as a
+    /// command does.
+    AttachFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
+    },
+    /// Writes the attachment `id` of the request's conversation, such as
+    /// `a3`, into `directory` on the device that [`PortMessage::AttachFile`]
+    /// would read, under the attachment's name or the first free one after
+    /// it; the same file already there is that file. `directory` is read as
+    /// that message reads its path.
+    SaveAttachment {
+        id: String,
+        directory: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<DeviceId>,
     },
@@ -418,6 +442,15 @@ pub enum PortAnswer {
     DeviceFiles {
         files: Vec<DeviceFile>,
     },
+    /// The attachment a file is, as a reply shows one.
+    Attachment {
+        attachment: ConversationAttachment,
+    },
+    /// Where an attachment was written: the directory as it was given, joined
+    /// with the name it took.
+    SavedAttachment {
+        path: String,
+    },
     /// What a search last found; none until one answered.
     Found {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -560,6 +593,8 @@ impl PortAnswer {
             Self::Bytes { .. } => "bytes",
             Self::Directories { .. } => "directories",
             Self::DeviceFiles { .. } => "device_files",
+            Self::Attachment { .. } => "attachment",
+            Self::SavedAttachment { .. } => "saved_attachment",
             Self::Done => "done",
             Self::Called { .. } => "called",
             Self::Reports { .. } => "reports",
@@ -838,6 +873,10 @@ pub enum PortRefusal {
     /// (`crates/runner-jobs/src/commands/streams.rs`).
     #[error("{message}")]
     Resident { message: String },
+    /// The file was not copied into the conversation, or the attachment not
+    /// written on the device.
+    #[error("{message}")]
+    Attachment { message: String },
     /// Another write of the value came first.
     #[error("the value changed since it was read")]
     Conflict,
@@ -901,8 +940,8 @@ pub trait PluginTransport {
 
 /// The plugin's side of one request.
 ///
-/// Its package calls, its reads of files, its report and the tabs it mirrors
-/// are of one device of the request's conversation: the request's own, unless [`Self::on`]
+/// Its package calls, its reads of files, the attachments it copies and
+/// writes, its report and the tabs it mirrors are of one device of the request's conversation: the request's own, unless [`Self::on`]
 /// names another. A command's is the device its job runs on; a page's call
 /// names its device or none; a tab's close is its tab's device; a package's
 /// word is the device it came from. Without one, it is the conversation's
@@ -921,7 +960,8 @@ impl PluginPort {
     }
 
     /// The port of the same request whose package calls, reads of files,
-    /// report and mirrored tabs are on `device`, which the conversation must reach.
+    /// attachments, report and mirrored tabs are on `device`, which the
+    /// conversation must reach.
     pub fn on(&self, device: DeviceId) -> Self {
         Self { device: Some(device), ..self.clone() }
     }
@@ -1047,6 +1087,36 @@ impl PluginPort {
         match self.ask(PortMessage::ReadDeviceFiles { reads, device: self.device.clone() }).await? {
             PortAnswer::DeviceFiles { files } => Ok(files),
             answer => Err(unexpected("read_device_files", &answer)),
+        }
+    }
+
+    /// Copies the file at `path` on the port's device into the request's
+    /// conversation ([`PortMessage::AttachFile`]); [`PortRefusal::Attachment`]
+    /// when it cannot.
+    pub async fn attach_file(&self, path: impl Into<String>) -> Result<ConversationAttachment, PortFailure> {
+        match self.ask(PortMessage::AttachFile { path: path.into(), device: self.device.clone() }).await? {
+            PortAnswer::Attachment { attachment } => Ok(attachment),
+            answer => Err(unexpected("attach_file", &answer)),
+        }
+    }
+
+    /// Writes the attachment `id` of the request's conversation into
+    /// `directory` on the port's device, and answers its path
+    /// ([`PortMessage::SaveAttachment`]); [`PortRefusal::Attachment`] when it
+    /// cannot.
+    pub async fn save_attachment(
+        &self,
+        id: impl Into<String>,
+        directory: impl Into<String>,
+    ) -> Result<String, PortFailure> {
+        let message = PortMessage::SaveAttachment {
+            id: id.into(),
+            directory: directory.into(),
+            device: self.device.clone(),
+        };
+        match self.ask(message).await? {
+            PortAnswer::SavedAttachment { path } => Ok(path),
+            answer => Err(unexpected("save_attachment", &answer)),
         }
     }
 

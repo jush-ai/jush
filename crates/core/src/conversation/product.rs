@@ -3,8 +3,8 @@
 //! - The product's instructions and guide, or the system prompt a
 //!   conversation names.
 //! - The toolset of the plugins the user has on, with the product's
-//!   `jush device` and `jush attachment` groups, narrowed to the commands
-//!   the conversation names.
+//!   `jush device`, `jush history` and `jush providers` groups, narrowed to the
+//!   commands the conversation names.
 //! - The user's subagent settings, which each spawn reads.
 //! - The device each node reaches, and the conversation's current primary device.
 //! - The execution context source, which tells a node that the conversation's
@@ -27,7 +27,6 @@ use jush_shared_types::{
 };
 
 use super::runs_on::runs_on;
-use jush_core_device_access::attachment_commands::attachment_group;
 use jush_core_device_access::device_commands::device_group;
 
 use super::history::history_group;
@@ -61,7 +60,6 @@ const INSTRUCTIONS: &str = "You are Jush, an agent that works for the user on th
 const GUIDE_START: &str = "Guidelines:\n- Commands run on the conversation's primary device, in its working directory; a context block names both. The directory stays between turns, and Files shows it";
 const GUIDE_MOVE: &str = "; to work in another directory, move there with `jush device move` first";
 const GUIDE_WAIT: &str = ".\n- To wait for a command or a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop.\n- The user reads only your replies, rendered as Markdown. Be concise.";
-const GUIDE_ATTACHMENT: &str = "\n- Deliver a file as an attachment: `jush attachment upload`, then `<attachment id=\"a3\" />` on its own line; a medium a tool result showed you has its `attachment_id` already.";
 const GUIDE_LINKS: &str = "\n- Link what the user can open: a device file `[runner.md](docs/runner.md#L438)`, or `device:<id>/abs/path` on an attached device, a subagent `[File icons](agent:4)`, a commit `[Fix the cart total](commit:3f2a9c1)`, or `commit:src/v8@86229da` in another repository, a conversation `[Login test](conversation:<id>)`.";
 
 /// The guide of a conversation whose list names `commands`, every command
@@ -75,9 +73,6 @@ fn guide(commands: Option<&CommandList>) -> String {
         guide.push_str(GUIDE_MOVE);
     }
     guide.push_str(GUIDE_WAIT);
-    if has(&["jush", "attachment", "upload"]) {
-        guide.push_str(GUIDE_ATTACHMENT);
-    }
     guide.push_str(GUIDE_LINKS);
     guide
 }
@@ -144,8 +139,8 @@ pub(crate) fn toolset_revision(plugins: String, histories: bool, commands: Optio
 }
 
 /// What a conversation's tree opens with: the commands of the plugins the
-/// user has on, with the product's `jush device`, `jush attachment`, `jush
-/// history` and `jush providers` groups.
+/// user has on, with the product's `jush device`, `jush history` and `jush
+/// providers` groups.
 pub(crate) struct CoreToolsets {
     /// Weak: the core owns the agent server that holds the source.
     pub(crate) core: Weak<Core>,
@@ -181,8 +176,7 @@ impl ToolsetSource for CoreToolsets {
             let toolset = core
                 .plugins()
                 .toolset(vec![
-                    device_group(devices.clone()),
-                    attachment_group(devices),
+                    device_group(devices),
                     history_group(self.core.clone(), histories),
                     providers_group(self.core.clone()),
                 ], named.as_ref(), &versions)
@@ -817,7 +811,7 @@ impl jush_agent_server::ReplyFiles for CoreReplyFiles {
                 }
                 None => path.to_owned(),
             };
-            jush_core_device_access::attachment_commands::copy_picture(
+            jush_core_device_access::attachments::copy_picture(
                 core.device_core(),
                 &conversation,
                 &device,

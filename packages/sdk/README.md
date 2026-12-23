@@ -976,6 +976,61 @@ await port.ask({
   turn ended (`lastTurn`). A message can end its turn while work it started goes
   on.
 
+### Sending files to your chat
+
+An agent works with files of its device. A plugin takes one from there with
+`attach_file`, which copies it into the conversation. The following command
+posts a file to the chat:
+
+```ts
+'send-file': leaf({
+  summary: 'Posts a file of this device to the chat',
+  input: z.object({ file: z.string().describe('The file, relative to the current directory or absolute') }),
+  positionals: ['file'],
+  async run({ file }, call) {
+    const answer = await call.ask({ type: 'attach_file', path: file })
+    if (answer.type !== 'attachment') {
+      const why = answer.type === 'refused' && answer.refusal.type === 'attachment' ? answer.refusal.message : 'not read'
+      await call.stderr(`${file}: ${why}\n`)
+      return 1
+    }
+    const { name, blob } = answer.attachment
+    await postFileToChat(call.invocation.context.conversation, name, await core.blob(blob))
+  },
+}),
+```
+
+`save_attachment` is the way back: it writes an attachment of the
+conversation, such as a file your user sent, on the device.
+
+```ts
+const answer = await call.ask({ type: 'save_attachment', id: 'a1', directory: '.' })
+// { type: 'saved_attachment', path: 'orders.csv' }
+```
+
+- A relative path starts at the command's working directory. In any other
+  request, and with a `device` other than the command's, the path is absolute.
+  `device` names a device the conversation reaches; without it, the file is on
+  the device the request is of, a command's own.
+- Neither has a size limit. `core.blob` holds the whole file in your program's
+  memory.
+- An attachment is a copy: a later change of the file leaves it as it is. The
+  same bytes keep one attachment, so asking again after a lost answer is safe.
+- `save_attachment` never replaces a file. It takes the first free name, or the
+  name of a file with the same bytes that is there already, and answers the
+  path.
+- A file that cannot be read or written answers
+  `{ type: 'refused', refusal: { type: 'attachment', message } }`, as in the
+  example, and so do an empty file, an attachment that does not exist and a
+  device that is away. A request outside a command, in a conversation that has
+  no device yet, answers `{ type: 'refused', refusal: { type: 'not_running' } }`.
+
+The agents have `jush attachment upload` and `download` for the same. A reply
+shows an uploaded file with a line such as `<attachment id="a3" />`, which
+[your pages](#showing-conversations-on-your-pages) draw. In a chat that draws
+no such line, leave the group out of the conversation's `commands` and give the
+agents commands of your own.
+
 ### Deciding whether a command runs
 
 A plugin with `beforeCommand` is asked before each command of an agent runs,

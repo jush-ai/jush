@@ -19,7 +19,7 @@ use crate::{AgentEntry, CacheChart, ClientFrameKind, Followed, TranscriptPatch, 
 pub type Failures = BTreeMap<BlockId, ProviderFailureFacts>;
 
 /// An attachment of the conversation as a reply shows it
-/// (`crates/core-device-access/src/attachment_commands.rs`): what its card
+/// (`crates/core-device-access/src/attachments.rs`): what its card
 /// or its picture needs before its bytes. It never changes.
 ///
 /// A frame or a page that carries blocks carries the attachments their texts

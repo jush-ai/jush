@@ -241,7 +241,7 @@ impl Core {
                 .await?;
         }
         // The attachments its messages name are its too, with the blobs shared
-        // (`crates/core-device-access/src/attachment_commands.rs`). They are read
+        // (`crates/core-device-access/src/attachments.rs`). They are read
         // before the sequences, so every number copied lies below the next one.
         //
         // The source's root uploaded what the destination's root, which holds its

@@ -313,7 +313,7 @@ pub struct ConversationMetadata {
     /// detach or a rename raises.
     pub devices: ConversationDevices,
     /// The number of the conversation's latest attachment, 3 for `a3`, 0
-    /// before its first (`crates/core-device-access/src/attachment_commands.rs`): a message
+    /// before its first (`crates/core-device-access/src/attachments.rs`): a message
     /// that names a higher number names one still to come, whose description
     /// the socket sends once it is uploaded.
     #[garde(range(max = MAX_SAFE_INTEGER))]

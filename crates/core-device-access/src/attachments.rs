@@ -1,14 +1,12 @@
-//! The product's `jush attachment` group: `upload` and `download` move files
-//! between the device and the conversation's attachments.
+//! The conversation's attachments and its devices: a file of a device copied
+//! into the conversation, and an attachment written on a device. A plugin asks
+//! for both through its port (`crates/plugin-interface/src/port.rs`), as `jush
+//! attachment` does.
 //!
-//! `upload` copies files of the device into the conversation as attachments `a1`,
-//! `a2`, …, which the agent's messages then deliver as `<attachment id="a3" />`
-//! blocks.
+//! A file is copied ([`attach_file`]) as an attachment `a1`, `a2`, …:
 //!
-//! 1. The runner of the invocation's device, the conversation's primary device or
-//!    an attached one a `jush device shell` job runs on, hashes each file beside
-//!    the invocation, through the conversation's device access, streaming on the
-//!    device with no file-size cap.
+//! 1. The runner of the device hashes the file, through the conversation's
+//!    device access, streaming on the device with no file-size cap.
 //! 2. A blob the conversation owner's namespace holds already is not read
 //!    again from the device. Its first 64 KiB come from the object store, for
 //!    its media type, and the whole of an image or a video, for its size.
@@ -20,36 +18,29 @@
 //!    with its number, as a medium a tool showed does, so one file is one
 //!    attachment. Otherwise it stores the record under the next number of the
 //!    conversation's `attachment` sequence, with the file it came from: the
-//!    invocation's device and the file's full path as that device writes it,
-//!    which a card of a file that is no image or video opens in the Files
-//!    window in the copy's place while the page can read it.
-//!
-//! The command returns no medium: the attachment is for the user.
+//!    device and the file's full path as that device writes it, which a card of
+//!    a file that is no image or video opens in the Files window in the copy's
+//!    place while the page can read it.
 //!
 //! The same copy is made for a picture of the device that a reply shows, when
 //! the reply ends ([`copy_picture`]): the device is
 //! then looked at, never woken, only while it is the device the agent ran on,
 //! and the file must be an image.
 //!
-//! `download` writes attachments of the conversation, the user's or the
-//! agent's, into the invocation's directory. The runner downloads each from
-//! this backend as every file Jush downloads, resumed after a break
+//! An attachment, the user's or an agent's, is written into a directory of a
+//! device ([`save_attachment`]). The runner downloads it from this backend as
+//! every file Jush downloads, resumed after a break
 //! (`crates/shared-artifacts/src/download.rs`), and takes the first free name,
 //! the same bytes under the name being that file.
 //!
-//! An attachment is a copy of the file's bytes as they were when the command
-//! ran, and nothing changes or removes it afterwards, so a message shows it
+//! An attachment is a copy of the file's bytes as they were when it was made,
+//! and nothing changes or removes it afterwards, so a message shows it
 //! whatever becomes of the file, the device or the conversation. Its number and
 //! its record are stored in one transaction, and a Fork's destination keeps its
 //! source's attachments, since its history names them.
-//!
-//! A send writes nothing to a device: the model reads an image, a video, audio or a PDF
-//! from the message itself, and fetches a file with `download` only for a
-//! command that works on it, which never replaces a file.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -65,158 +56,33 @@ use jush_core_store::conversations::ConversationDb;
 use jush_core_store::{StorageError, sequences};
 use jush_runner_client::OfferStream;
 use jush_runner_protocol::wire::FileHash;
+use jush_shared_gates::Purpose as GatePurpose;
 use jush_device_interface::{
-    ByteRange, Call, GroupBuilder, Device as _, DeviceError, DeviceErrorKind, LeafBuilder, RpcError, RpcPort, TypedRpc, WhenExists, WriteOptions,
+    ByteRange, Device as _, DeviceError, DeviceErrorKind, WhenExists, WriteOptions,
 };
 use jush_shared_types::{
     BlobRef, NodeId, PictureFailure, PixelSize, Sequence, preview_media_type,
-    output::{Cell, Table},
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::DeviceCore;
 use crate::access::{ConversationDevice, DeviceAccessError};
-use crate::device_commands::{conversation_of, verb};
-
-const SUMMARY: &str = "Give the user files of this device as attachments of the conversation, which your messages show, and fetch the conversation's attachments as files.";
-
-/// The group's entry in the model's capability index.
-const ENTRY: &str = "Makes a device file an attachment of the conversation, or downloads one.";
-
-const UPLOAD_SUMMARY: &str = "Copy files into the conversation as attachments a1, a2, ..., each kept as it is now, whatever later becomes of the file, and print each one's number. Deliver one in your reply as <attachment id=\"a3\" /> on a line of its own, not also a link to its path: an image shows, a video and audio play, and any other file is a card the user opens. Returns no medium; jush file view shows you a file.";
-
-const DOWNLOAD_SUMMARY: &str = "Write attachments of the conversation, such as a file the user sent as <attachment id=\"a7\" ... />, into the current directory, or the one --dir names, under their names, and print each one's path. A file never replaces another: it takes the first free name, and the same file already there is that file.";
 
 /// What the media type falls back to when neither the bytes nor the file's
 /// name tell it.
 const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
 
-/// The input of `jush attachment upload`.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct UploadArgs {
-    /// Files to upload, relative to the current directory or absolute
-    #[schemars(length(min = 1))]
-    path: Vec<String>,
-}
-
-/// An attachment of `jush attachment upload --json`, which lists them in
-/// the order of their paths.
-#[derive(Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-struct UploadedAttachment {
-    /// Its number, such as `a3`.
-    id: String,
-    /// The path as it was given.
-    path: String,
-    media_type: String,
-    /// In bytes.
-    size: u64,
-}
-
-/// The input of `jush attachment download`.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct DownloadArgs {
-    /// Attachments to download, such as a7
-    #[schemars(length(min = 1))]
-    id: Vec<String>,
-    /// Directory to write them into, relative to the current directory or
-    /// absolute; the current directory when omitted
-    dir: Option<String>,
-}
-
-/// An attachment of `jush attachment download --json`, which lists them in
-/// the order of their numbers as given.
-#[derive(Serialize, JsonSchema)]
-struct DownloadedAttachment {
-    /// Its number, such as `a7`.
-    id: String,
-    /// Where it was written, as the directory was given joined with its
-    /// name.
-    path: String,
-}
-
-/// The `attachment` group, whose handlers act in `core`.
-pub fn attachment_group(core: Weak<dyn DeviceCore>) -> GroupBuilder {
-    GroupBuilder::new("attachment", SUMMARY)
-        .index_entry(ENTRY)
-        .leaf(
-            LeafBuilder::rpc("upload", UPLOAD_SUMMARY)
-                .input::<UploadArgs>()
-                .positionals(["path"])
-                .json_output::<Vec<UploadedAttachment>>()
-                .output("a table of the files uploaded: each one's attachment id, such as a3, its media type, size and path")
-                .failure("a file that cannot be uploaded writes its path and why to stderr; the others are still uploaded, and the command exits 1")
-                .bind(TypedRpc::new(verb(core.clone(), upload))),
-        )
-        .leaf(
-            LeafBuilder::rpc("download", DOWNLOAD_SUMMARY)
-                .input::<DownloadArgs>()
-                .positionals(["id"])
-                .json_output::<Vec<DownloadedAttachment>>()
-                .output("a table of the attachments written: each one's id and path")
-                .failure("an attachment that cannot be written writes its id and why to stderr; the others are still written, and the command exits 1")
-                .bind(TypedRpc::new(verb(core, download))),
-        )
-}
-
-async fn download(
-    core: Rc<dyn DeviceCore>,
-    call: Call<DownloadArgs>,
-    port: RpcPort,
-) -> Result<u8, RpcError> {
-    let Call { args, invocation } = call;
-    let conversation = conversation_of(&invocation)?;
-    let device = DeviceId::try_from(invocation.device.as_str())
-        .map_err(|_| RpcError::Failed(format!("{}: names no device", invocation.device)))?;
-    let directory = args.dir.as_deref().unwrap_or(".");
-    let mut written = Vec::new();
-    let mut failed = false;
-    for id in args.id {
-        let fetched = tokio::select! {
-            fetched = fetch(&*core, &conversation, &device, &invocation.cwd, directory, &id) => fetched,
-            () = port.cancelled() => return Ok(130),
-        };
-        match fetched {
-            Ok(name) => written.push(DownloadedAttachment {
-                path: if directory == "." { name } else { format!("{}/{name}", directory.trim_end_matches(['/', '\\'])) },
-                id,
-            }),
-            Err(reason) => {
-                failed = true;
-                port.stderr(format!("{}: {id}: {reason}\n", invocation.path.join(" ")))
-                    .await?;
-            }
-        }
-    }
-    let printed = if invocation.json {
-        let json = serde_json::to_string(&written)
-            .map_err(|error| RpcError::Failed(error.to_string()))?;
-        format!("{json}\n")
-    } else {
-        let mut table = Table::new(["id", "path"]);
-        for attachment in &written {
-            table.row::<Cell>([attachment.id.as_str().into(), attachment.path.as_str().into()]);
-        }
-        table.render()
-    };
-    port.stdout(printed).await?;
-    Ok(u8::from(failed))
-}
-
-/// Writes the conversation's attachment `id` into `directory`, beside `cwd`,
-/// on the conversation's device on `device`, and answers the name it took.
-/// Answers why when it cannot.
-async fn fetch(
+/// Writes the conversation's attachment `id` into `directory` on `device`, one
+/// the conversation reaches, and answers its path: `directory` as it was given,
+/// joined with the name it took. A relative `directory` is read against `cwd`;
+/// without one, it must be absolute. Answers why when it cannot.
+pub async fn save_attachment(
     core: &dyn DeviceCore,
     conversation: &ConversationId,
     device: &DeviceId,
-    cwd: &str,
+    cwd: Option<&str>,
     directory: &str,
     id: &str,
 ) -> Result<String, String> {
@@ -226,7 +92,7 @@ async fn fetch(
             %conversation,
             attachment = id,
             outcome,
-            by = "model",
+            by = "plugin",
             "an attachment was looked up"
         );
     };
@@ -257,89 +123,70 @@ async fn fetch(
     core
         .with_device(conversation, Some(device), &CancellationToken::new(), async |admitted| {
             let paths = admitted.device.identity().paths;
-            let path = paths.join(&paths.resolve(cwd, directory), &row.name);
-            admitted.device
+            let base = cwd
+                .or_else(|| paths.is_absolute(directory).then_some(directory))
+                .ok_or_else(|| not_absolute(directory))?;
+            let path = paths.join(&paths.resolve(base, directory), &row.name);
+            let name = admitted.device
                 .download_stream(&path, size, stream, row.blob.as_str().to_owned(), options)
                 .await
+                .map_err(|error| error.message)?;
+            // Joined with `/`, which every shell of a device reads, whatever
+            // separator its system writes.
+            Ok(match directory {
+                "." => name,
+                _ => format!("{}/{name}", directory.trim_end_matches(|c| paths.separates(c))),
+            })
         })
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| error.message)
 }
 
-async fn upload(
-    core: Rc<dyn DeviceCore>,
-    call: Call<UploadArgs>,
-    port: RpcPort,
-) -> Result<u8, RpcError> {
-    let Call { args, invocation } = call;
-    let conversation = conversation_of(&invocation)?;
-    let device = DeviceId::try_from(invocation.device.as_str())
-        .map_err(|_| RpcError::Failed(format!("{}: names no device", invocation.device)))?;
-    // The node of the agent that runs the command, a side question's
-    // included, is recorded as the files' uploader; none when the user runs it.
-    let node = invocation.caller.as_ref().map(|caller| caller.node.clone());
-    let mut uploaded = Vec::new();
-    let mut failed = false;
-    for path in args.path {
-        let stored = tokio::select! {
-            stored = store(&*core, &conversation, &device, &invocation.cwd, node.clone(), &path, Purpose::Upload) => stored,
-            () = port.cancelled() => return Ok(130),
-        };
-        match stored {
-            Ok(row) => uploaded.push(UploadedAttachment {
-                id: row.number.to_string(),
-                path,
-                media_type: row.media_type,
-                size: row.size,
-            }),
-            Err(reason) => {
-                failed = true;
-                port.stderr(format!("{}: {path}: {reason}\n", invocation.path.join(" ")))
-                    .await?;
-            }
-        }
-    }
-    let printed = if invocation.json {
-        let json = serde_json::to_string(&uploaded)
-            .map_err(|error| RpcError::Failed(error.to_string()))?;
-        format!("{json}\n")
-    } else {
-        let mut table = Table::new(["id", "media type", "size (bytes)", "path"]);
-        for attachment in &uploaded {
-            table.row::<Cell>([
-                attachment.id.as_str().into(),
-                attachment.media_type.as_str().into(),
-                attachment.size.into(),
-                attachment.path.as_str().into(),
-            ]);
-        }
-        table.render()
-    };
-    port.stdout(printed).await?;
-    Ok(u8::from(failed))
+/// Why a path of a request that has no directory is refused.
+fn not_absolute(path: &str) -> String {
+    format!("{path} is not an absolute path")
+}
+
+/// Copies the file at `path` on `device`, one the conversation reaches, into
+/// the conversation, as the upload of the agent of `node`, a side question's
+/// included; none when no agent asked. A relative `path` is read against
+/// `cwd`; without one, it must be absolute. Answers why when it cannot.
+pub async fn attach_file(
+    core: &dyn DeviceCore,
+    conversation: &ConversationId,
+    device: &DeviceId,
+    cwd: Option<&str>,
+    node: Option<NodeId>,
+    path: &str,
+) -> Result<AttachmentRow, String> {
+    store(core, conversation, device, cwd, node, path, Purpose::Attach)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Why a file of the device is copied into the conversation, which decides how
 /// the device is reached and what the copy may be.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
-    /// An agent's `jush attachment upload`: the command wakes a stopped Cloud
-    /// as any command does, and any file is a copy.
-    Upload,
+    /// A plugin asks for it, as `jush attachment upload` does: a stopped Cloud
+    /// is woken, as by any command, and any file is a copy.
+    Attach,
     /// A picture a reply shows: the device is looked at, never woken, and only
     /// while it is the device the agent ran on; the file must be an image.
     Picture,
 }
 
 /// Why a file of the device was not copied into the conversation. The words
-/// are the upload command's; a picture of a reply keeps the cause alone
+/// are what [`attach_file`] answers; a picture of a reply keeps the cause alone
 /// ([`CopyError::failure`]).
 #[derive(Debug, thiserror::Error)]
 enum CopyError {
     /// The device has no such file.
     #[error("{0}")]
     Missing(String),
+    /// The path is relative, and the request has no directory it starts in.
+    #[error("{}", not_absolute(.0))]
+    NotAbsolute(String),
     /// The file holds zero bytes.
     #[error("the file is empty")]
     Empty,
@@ -362,7 +209,7 @@ impl CopyError {
     fn failure(&self) -> PictureFailure {
         match self {
             Self::Missing(_) => PictureFailure::Missing,
-            Self::Empty => PictureFailure::Unreadable,
+            Self::NotAbsolute(_) | Self::Empty => PictureFailure::Unreadable,
             Self::TooLarge { size } => PictureFailure::TooLarge { size: *size },
             Self::NotAnImage(media_type) => PictureFailure::NotAnImage {
                 media_type: media_type.clone(),
@@ -419,7 +266,7 @@ async fn on_device<T>(
 ) -> Result<T, CopyError> {
     let cancel = CancellationToken::new();
     match purpose {
-        Purpose::Upload => Ok(core.with_device(conversation, Some(device), &cancel, operation).await?),
+        Purpose::Attach => Ok(core.with_device(conversation, Some(device), &cancel, operation).await?),
         Purpose::Picture => core
             .look_at_reachable_device(conversation, device, &cancel, operation)
             .await?
@@ -442,7 +289,7 @@ pub async fn copy_picture(
     node: NodeId,
     path: &str,
 ) -> Result<String, PictureFailure> {
-    let row = store(core, conversation, device, cwd, Some(node), path, Purpose::Picture)
+    let row = store(core, conversation, device, Some(cwd), Some(node), path, Purpose::Picture)
         .await
         .map_err(|error| {
             tracing::warn!(event = "reply_picture.copy_failed", %conversation, %path, %error, "a picture of a reply was not copied");
@@ -462,15 +309,19 @@ async fn store(
     core: &dyn DeviceCore,
     conversation: &ConversationId,
     device: &DeviceId,
-    cwd: &str,
+    cwd: Option<&str>,
     node: Option<NodeId>,
     path: &str,
     purpose: Purpose,
 ) -> Result<AttachmentRow, CopyError> {
-    let hash = on_device(core, conversation, device, purpose, async |admitted| {
-        admitted.device
-            .hash_file_in(cwd, path, u64::MAX)
-            .await
+    let (hash, name) = on_device(core, conversation, device, purpose, async |admitted| {
+        let paths = admitted.device.identity().paths;
+        if cwd.is_none() && !paths.is_absolute(path) {
+            return Err(CopyError::NotAbsolute(path.to_owned()));
+        }
+        // The device reads an absolute path as it is, beside any directory.
+        let hash = admitted.device.hash_file_in(cwd.unwrap_or(path), path, u64::MAX).await?;
+        Ok((hash, paths.file_name(path).to_owned()))
     })
     .await??;
     // The full path of the file the device read, as it writes it, which a file
@@ -497,7 +348,7 @@ async fn store(
             let fetched = blobs
                 .fetch_once_stream(&sha256, Some(file_size), async |upload| {
                     on_device(core, conversation, device, purpose, async |admitted| {
-                        stream_pipe_into(&admitted.device, cwd, path, upload).await
+                        stream_pipe_into(&admitted.device, cwd.unwrap_or(path), path, upload).await
                     })
                     .await?
                 })
@@ -523,12 +374,6 @@ async fn store(
     } else {
         None
     };
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(path)
-        .to_owned();
     let attachment = Unnumbered {
         name,
         media_type,
@@ -541,10 +386,19 @@ async fn store(
             path: full_path,
         }),
     };
+    // A deletion reserves the file gate and then removes the conversation's
+    // database, which a record written later would make again. So the record is
+    // written under a lease of the gate, once the conversation is known to be
+    // there, and the write holds the lease until it ends, whoever waits for it.
+    let files = core.conversations().slot(conversation).file_gate().enter(GatePurpose::Demand).await;
+    core.owned_conversation(conversation).await?;
     let announce = {
         let core = core.this();
         let conversation = conversation.clone();
-        move || core.summary_changed(&conversation)
+        move || {
+            core.summary_changed(&conversation);
+            drop(files);
+        }
     };
     let node_id = attachment.node.clone();
     let stored = commit(core.tasks(), core.conversation_db(conversation), attachment, Numbering::SameBytes, announce)
@@ -557,7 +411,7 @@ async fn store(
         attachment = %stored.number,
         bytes = stored.size,
         deduplicated,
-        by = if purpose == Purpose::Picture { "reply_picture" } else { "command" },
+        by = if purpose == Purpose::Picture { "reply_picture" } else { "plugin" },
         "an attachment was stored"
     );
     Ok(stored)
@@ -571,7 +425,8 @@ pub(crate) struct Unnumbered {
     pub(crate) pixels: Option<PixelSize>,
     pub(crate) blob: BlobRef,
     /// The node of the agent that uploads it; none for a file the user
-    /// sends (`conversation_attachments::StoredAttachment`).
+    /// sends, and for one no agent asked for
+    /// (`conversation_attachments::StoredAttachment`).
     pub(crate) node: Option<NodeId>,
     /// The file it is copied from; none for a file the user sends.
     pub(crate) source: Option<AttachmentSource>,

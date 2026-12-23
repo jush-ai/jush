@@ -4,6 +4,7 @@
 //! own after it (`jush_backend::server_plugins`). A plugin leaves a release
 //! by leaving this list.
 
+use jush_plugin_attachments::Attachments;
 use jush_plugin_audio::Audio;
 use jush_plugin_browser::Browser;
 use jush_plugin_changes::Changes;
@@ -22,6 +23,7 @@ use jush_plugin_widget::Widgets;
 pub fn plugins(skills: Skills) -> Vec<Box<dyn PluginFactory>> {
     vec![
         Box::new(File::new()),
+        Box::new(Attachments::new()),
         Box::new(Browser::new()),
         Box::new(Mobile::new()),
         Box::new(skills),

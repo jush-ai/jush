@@ -55,8 +55,8 @@ A plugin contributes the following, all as messages:
 Three parties supply what the agent can do:
 
 -   The agent runtime supplies its own tools, `jush agent` and `jush shell`.
--   The product supplies the conversation's device, `jush device` and
-    `jush attachment`.
+-   The product supplies the conversation's device, `jush device`, its history,
+    `jush history`, and the user's provider entries, `jush providers`.
 -   Plugins supply everything else the agent can do.
 
 ### State on a device
@@ -438,6 +438,7 @@ plugin-interface -> command-declarations, shared-types, device-interface, device
 plugin-host -> plugin-interface, command-declarations, shared-types, device-interface, device-paths, web-api-protocol, provider-common
 conversation-list-protocol -> plugin-interface, web-api-protocol
 plugin-file -> plugin-interface, command-declarations, command-package-file-protocol, device-interface
+plugin-attachments -> plugin-interface, device-interface, shared-types
 plugin-browser -> plugin-interface, command-declarations, command-package-browser-protocol, device-interface, web-api-protocol
 plugin-mobile -> plugin-interface, command-declarations, command-package-mobile-protocol, device-interface, live-view-protocol, web-api-protocol
 plugin-skills -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol, conversation-list-protocol
@@ -478,7 +479,7 @@ backend-runners -> shared-artifacts, core-blobs, command-protocol, runner-client
 core-idle-watch -> shared-gates
 backend-cloud -> core-idle-watch, core-providers, backend-database, core-sync, shared-gates, runner-client, machine-manager-protocol, runner-protocol, device-interface, web-api-protocol, provider-registry, core, core-device-access, core-devices, core-store, plugin-host
 core-device-access -> agent-store, agent-tools, core-blobs, command-protocol, command-declarations, shared-types, shared-gates, runner-client, runner-protocol, device-interface, web-api-protocol, plugin-interface, device-paths, core-devices, core-store
-core -> agent-server, agent-session, agent-store, agent-tools, agent-transcript, command-declarations, command-package-subscription-cli-protocol, command-protocol, conversation-lane-protocol, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, device-paths, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-gates, shared-types, web-api-protocol, plugin-audio, plugin-browser, plugin-changes, plugin-file, plugin-file-browser, plugin-image, plugin-mobile, plugin-skills, plugin-video, plugin-web, plugin-widget, provider-anthropic-api, provider-bytedance, provider-codex, provider-elevenlabs, provider-google, provider-grok-build, provider-minimax, provider-openai-api, provider-subscription-cli, provider-antigravity
+core -> agent-server, agent-session, agent-store, agent-tools, agent-transcript, command-declarations, command-package-subscription-cli-protocol, command-protocol, conversation-lane-protocol, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, device-paths, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-gates, shared-types, web-api-protocol, plugin-attachments, plugin-audio, plugin-browser, plugin-changes, plugin-file, plugin-file-browser, plugin-image, plugin-mobile, plugin-skills, plugin-video, plugin-web, plugin-widget, provider-anthropic-api, provider-bytedance, provider-codex, provider-elevenlabs, provider-google, provider-grok-build, provider-minimax, provider-openai-api, provider-subscription-cli, provider-antigravity
 core-api -> agent-session, agent-store, command-protocol, conversation-lane-protocol, core, core-blobs, core-device-access, core-devices, core-providers, core-store, core-sync, device-interface, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-artifacts, shared-cli, shared-lanes, shared-types, web-api-protocol, provider-subscription-cli, provider-antigravity
 backend-user-shard -> agent-server, agent-session, agent-tools, agent-transcript, conversation-lane-protocol, backend-accounts, backend-cloud, core-device-access, core-blobs, plugin-host, core-providers, backend-runners, backend-database, core-sync, shared-artifacts, shared-types, plugin-interface, plugin-conversations, plugin-credentials, plugin-notifications, plugin-schedules, runner-client, machine-manager-protocol, provider-common, runner-protocol, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api, backend-conversation-list, conversation-list-protocol, device-interface, shared-gates
 backend-http -> conversation-lane-protocol, shared-artifacts, backend-accounts, backend-cloud, backend-runners, backend-user-shard, backend-database, core-sync, command-protocol, shared-types, runner-client, provider-common, runner-protocol, shared-lanes, web-api-protocol, plugin-host, plugin-notifications, plugin-schedules, provider-relay, core, core-devices, core-store, core-api, core-providers, machine-manager-protocol, backend-conversation-list

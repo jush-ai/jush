@@ -8,7 +8,9 @@
 //! - File transfers, uploads, remote files, user streams and the file watch.
 //! - The shell environments of the agent's nodes over the access.
 //! - The owner's scripts on a device, which no transcript holds.
-//! - The product's `jush device` and `jush attachment` groups.
+//! - The conversation's attachments: a file copied from a device, and one
+//!   written on a device.
+//! - The product's `jush device` group.
 //!
 //! The operations are methods of `dyn DeviceCore`, what device access needs of its
 //! user's core (`crates/core/src/lib.rs`), which the core
@@ -28,10 +30,12 @@
 //!   or a target switch; `with_unheld_device` lets it go before it calls the
 //!   device, so a device slow to answer a read holds nothing behind it.
 //!
-//! A plugin never writes to a device: the device directories its user needs are
-//! installed by a job's own admission, and its reads of a conversation's files
-//! never wake the device. Any other change to wake or gate behavior is decided
-//! here, not introduced as a bypass.
+//! A plugin writes to a device only as an agent's command does: it asks for an
+//! attachment there ([`attachments`]), and the operation takes the conversation
+//! access. Its reads of a conversation's files never wake the device, and the
+//! device directories its user needs are installed by a job's own admission. Any
+//! other change to wake or gate behavior is decided here, not introduced as a
+//! bypass.
 //!
 //! These are every way to a device; the last three touch no conversation's files:
 //!
@@ -78,8 +82,8 @@
 //! to a conversation's device exists.
 
 pub mod access;
+pub mod attachments;
 pub mod cloud;
-pub mod attachment_commands;
 pub mod device_git;
 pub mod directories;
 pub mod file_watch;
