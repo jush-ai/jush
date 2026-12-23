@@ -88,9 +88,22 @@ fn web_download(download: Download) -> IsolationDownload {
     }
 }
 
+/// What the agents that work on a Cloud read of what it reaches, which the
+/// machine manager's firewall and resolver limit to what the master's network
+/// policy allows (`crates/machine-manager/src/network/mod.rs`): a refused
+/// connection or name is the server's setting, not a fault to work around.
+pub(crate) const NETWORK_POLICY: &str = "The server's network policy, which its master sets in Settings › Cloud, decides what this Cloud reaches: a destination it does not allow fails with \"No route to host\", and a name it does not allow may not resolve.";
+
+/// Whether the network policy decides what a Cloud that never booted will
+/// reach: the chosen isolation enforces it, or the manager has not said.
+pub(crate) async fn network_policy_will_apply(control: &ControlService, cloud: &CloudServices) -> Result<bool, StorageError> {
+    let isolation = machine_isolation(control.isolation().await?);
+    Ok(cloud.machines.enforces(isolation).is_none_or(|enforces| enforces.network_policy))
+}
+
 /// Whether the network policy decides what the Cloud `device` reaches: its
 /// storage's isolation enforces it, or the manager has not said.
-pub fn network_policy_applies(cloud: &CloudServices, device: &str) -> bool {
+pub(crate) fn network_policy_applies(cloud: &CloudServices, device: &str) -> bool {
     let machines = &cloud.machines;
     DeviceId::parse(device)
         .ok()

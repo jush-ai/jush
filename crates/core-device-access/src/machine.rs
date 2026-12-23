@@ -56,7 +56,7 @@ pub(crate) struct MachineUsage {
 impl Machine {
     /// `device`'s machine, with its usage while `link` serves it.
     pub fn of(device: &DeviceRecord, link: Option<&Link>, now: Timestamp) -> Self {
-        let hardware = device.hardware.as_ref();
+        let hardware = device.report.as_ref().and_then(|report| report.hardware.as_ref());
         let usage = link.and_then(|link| {
             let usage = link.usage()?;
             let up = now.as_millisecond().saturating_sub(link.booted_at().0) / 1000;
@@ -68,8 +68,8 @@ impl Machine {
             })
         });
         Self {
-            system: device.os.as_ref().map(|os| os.name.clone()),
-            arch: device.os.as_ref().map(|os| os.arch.clone()),
+            system: device.os().map(|os| os.name.clone()),
+            arch: device.os().map(|os| os.arch.clone()),
             cpu: hardware.and_then(|hardware| hardware.cpu.clone()),
             cores: hardware.map(|hardware| hardware.cores),
             memory_bytes: hardware.map(|hardware| hardware.memory),

@@ -1,19 +1,21 @@
 //! Device records.
 //!
-//! A record holds:
-//!
-//! - how the device came to be;
-//! - what its runner last reported its artifact cache holds.
+//! A device is an id that whoever runs the core chose, with three settings of
+//! its program (its name, what it says about the device and its route) and
+//! what the device's runner last reported. Naming one makes its record
+//! ([`CoreStore::add_device`]). What else a program keeps of a device, such as
+//! when a person paired it, is the program's.
 //!
 //! Whether a device is online is its runner connection's, not a record's.
 
 use jush_runner_protocol::pairs::PairRoute;
 use jush_runner_protocol::wire::{AutostartUnavailable, DeviceArtifact, Elevation, Hardware, OperatingSystem, RunnerPlatform};
 use jush_shared_types::Timestamp;
-use jush_web_api_protocol::devices::{DeviceKind, DeviceLogo, DeviceRoute};
+use jush_web_api_protocol::devices::DeviceRoute;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProxyId};
 use jush_web_api_protocol::storage::DeviceStorageReport;
-use std::collections::{BTreeSet, HashMap};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -21,8 +23,8 @@ use super::StorageError;
 use super::tokens::TokenHash;
 use super::columns::{decode, instant, json, to_json};
 use super::store::CoreStore;
-use super::conversation_index::{TargetColumns, advance_context, raise_devices_revision};
-use super::selection::{CLOUD_HOME, Selection, directory, select_directory};
+use super::conversation_index::{advance_context, raise_devices_revision};
+use super::selection::settle_home;
 
 /// What a device's deletion removed with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +39,7 @@ pub struct DeviceRemoval {
 }
 
 /// A device as a change left it, and the conversations whose execution
-/// context its new name changed.
+/// context the change advanced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedDevice {
     pub device: DeviceRecord,
@@ -48,79 +50,83 @@ pub struct ChangedDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceRecord {
     pub id: DeviceId,
-    pub kind: DeviceKind,
+    /// The name its agents and its user call it by, its id until the program
+    /// names it.
     pub name: String,
-    pub platform: RunnerPlatform,
-    pub claimed_at: Timestamp,
+    /// What the program says about it beside its system, a sentence the
+    /// agents that work there read.
+    pub about: Option<String>,
+    /// How bytes between it and another device, or a page, may go.
+    pub route: DeviceRoute,
+    pub added_at: Timestamp,
     pub last_seen_at: Option<Timestamp>,
+    /// The platform its runner last reported; Linux until its runner first
+    /// connected, unless whoever added it knows another.
+    pub platform: RunnerPlatform,
+    /// The home its runner last reported, or the one whoever added it knows
+    /// it has; none before (`crates/core-store/src/selection.rs`).
+    pub home: Option<String>,
     /// What its runner last reported its artifact cache holds
     /// (`crates/runner-command-packages/src/cache.rs`).
     pub installed: Vec<DeviceArtifact>,
-    /// The operating system its runner last reported; none before its
-    /// runner first connected.
-    pub os: Option<OperatingSystem>,
-    /// The runner release its runner last reported, such as `0.1.16`; none
-    /// before its runner first connected.
-    pub runner_version: Option<String>,
-    /// The instance its runner last named in its hello: a number each start
-    /// of the runner draws (`crates/runner/src/connection/kept.rs`); none before its
-    /// runner first connected.
-    pub runner_instance: Option<u64>,
-    /// When a Cloud's latest boot completed, as its runner connected: its
-    /// lifetime cap counts from it (`crates/backend-cloud/src/lib.rs`).
-    /// None for a paired device and a Cloud that never booted.
-    pub cloud_started_at: Option<Timestamp>,
-    /// How pages reach it (`packages/web/src/direct/index.ts`).
-    pub route: DeviceRoute,
-    /// A paired device's number among the devices of its logo; none
-    /// before its runner first reported its system, and for a Cloud.
-    pub mark_number: Option<u32>,
-    /// Which managed machine a managed device is; none for a paired device.
+    /// What its runner last reported as it connected; none before its runner
+    /// first connected.
+    pub report: Option<RunnerReport>,
+    /// Which machine that runs subscription accounts it is; none for a
+    /// device a conversation may run on.
     pub machine: Option<ManagedMachine>,
-    /// The home its runner last reported; none before its runner first
-    /// reported one, or since the upgrade that began keeping it
-    /// (`crates/core-store/src/selection.rs`).
-    pub home: Option<String>,
-    /// Why it will not start its runner by itself after a restart, as its
-    /// runner last reported (`crates/runner/src/autostart.rs`);
-    /// none when it does, or before its runner first said.
-    pub autostart_unavailable: Option<AutostartUnavailable>,
-    /// The machine its runner last reported; none before its runner first
-    /// reported it.
-    pub hardware: Option<Hardware>,
-    /// Whether its Windows runner runs elevated, as it last reported
-    /// (`crates/runner/src/elevation.rs`); none on another system, or before
-    /// its runner first said.
-    pub elevation: Option<Elevation>,
     /// The proxy an account's machine reaches the network through alone;
     /// none for one that connects from the server, and for every other
     /// device.
     pub proxy: Option<ProxyId>,
-    /// Whether this paired device is revoked automatically after staying
-    /// offline past the ephemeral grace window.
-    pub ephemeral: bool,
+}
+
+/// What a device's runner reports of its machine and of itself as it
+/// connects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+#[garde(allow_unvalidated)]
+pub struct RunnerReport {
+    pub os: OperatingSystem,
+    /// The runner release, such as `0.1.16`.
+    pub version: String,
+    /// The instance the runner named: a number each start of the runner draws
+    /// (`crates/runner/src/connection/kept.rs`). None from a runner that
+    /// connected last before it named one.
+    pub instance: Option<u64>,
+    /// The machine; none from a runner that connected last before it
+    /// reported it.
+    pub hardware: Option<Hardware>,
+    /// Why the device will not start its runner by itself after a restart
+    /// (`crates/runner/src/autostart.rs`); none when it does.
+    pub autostart_unavailable: Option<AutostartUnavailable>,
+    /// Whether its Windows runner runs elevated
+    /// (`crates/runner/src/elevation.rs`); none on another system.
+    pub elevation: Option<Elevation>,
 }
 
 impl DeviceRecord {
-    /// Whether the device is one of the user's devices: neither the
-    /// Subscriptions machine nor an account's, which are in no one's devices
-    /// though their records are a user's (`crates/backend-cloud/src/lib.rs`).
+    /// Whether a conversation may run on the device: neither the
+    /// Subscriptions machine nor an account's, whose records are a user's
+    /// though they are in no one's devices (`crates/backend-cloud/src/lib.rs`).
     pub fn is_device(&self) -> bool {
-        !self.machine.is_some_and(ManagedMachine::runs_accounts)
+        self.machine.is_none()
+    }
+
+    /// The operating system its runner last reported.
+    pub fn os(&self) -> Option<&OperatingSystem> {
+        self.report.as_ref().map(|report| &report.os)
     }
 
     /// How its runner and `other`'s may talk (`crates/runner-direct/src/pairs.rs`):
-    /// through the relay only when either is a Cloud, which runs beside the
-    /// backend, or Relay Only; directly unmeasured when either prefers P2P;
-    /// otherwise directly once a measurement finds it no worse.
+    /// through the relay only when either is Relay Only; directly unmeasured
+    /// when either prefers P2P; otherwise directly once a measurement finds
+    /// it no worse.
     pub fn pair_route(&self, other: &DeviceRecord) -> PairRoute {
-        let both = [self, other];
-        if both
-            .iter()
-            .any(|device| device.kind != DeviceKind::User || device.route == DeviceRoute::Server)
-        {
+        let both = [self.route, other.route];
+        if both.contains(&DeviceRoute::Server) {
             PairRoute::Relay
-        } else if both.iter().any(|device| device.route == DeviceRoute::Direct) {
+        } else if both.contains(&DeviceRoute::Direct) {
             PairRoute::Direct
         } else {
             PairRoute::Automatic
@@ -128,14 +134,13 @@ impl DeviceRecord {
     }
 }
 
-/// A managed device's machine (`crates/backend-cloud/src/lib.rs`): each
-/// user's Cloud; the Subscriptions machine, whose record belongs to the
-/// instance's master; or the machine of one subscription account, whose
-/// record belongs to the user who signed it in. The last two are in no
-/// user's devices.
+/// A machine that runs subscription accounts
+/// (`crates/backend-cloud/src/lib.rs`): the Subscriptions machine, whose
+/// record belongs to the instance's master; or the machine of one account,
+/// whose record belongs to the user who signed it in. Neither is in a user's
+/// devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ManagedMachine {
-    Cloud,
     Subscriptions,
     Account,
 }
@@ -144,7 +149,6 @@ impl ManagedMachine {
     /// Its name in the `devices.machine` column.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Cloud => "cloud",
             Self::Subscriptions => "subscriptions",
             Self::Account => "account",
         }
@@ -152,99 +156,54 @@ impl ManagedMachine {
 
     fn parse(text: &str) -> Result<Self, String> {
         match text {
-            "cloud" => Ok(Self::Cloud),
             "subscriptions" => Ok(Self::Subscriptions),
             "account" => Ok(Self::Account),
-            other => Err(format!("unknown managed machine {other}")),
-        }
-    }
-
-    /// Whether it runs subscription accounts' CLIs rather than a user's
-    /// conversations.
-    pub fn runs_accounts(self) -> bool {
-        matches!(self, Self::Subscriptions | Self::Account)
-    }
-
-    /// The name its device record carries.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Cloud => CLOUD_NAME,
-            Self::Subscriptions => SUBSCRIPTIONS_NAME,
-            Self::Account => ACCOUNT_NAME,
+            other => Err(format!("unknown machine {other}")),
         }
     }
 }
 
-/// What a runner's hello leaves to do.
-///
-/// It is none, or, for a paired device whose home the core never heard, which
-/// an earlier release left directories of, the directories its runner resolves
-/// before [`CoreStore::settle_first_home`] records the home and puts the
-/// conversations where they belong.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FirstHome {
-    pub home: String,
-    /// Each directory once, as the database keeps it.
-    pub directories: Vec<String>,
+/// What a new device's record starts with beside its id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewDevice {
+    /// Its name; none for its id.
+    pub name: Option<String>,
+    pub about: Option<String>,
+    pub route: Option<DeviceRoute>,
+    pub platform: Option<RunnerPlatform>,
+    /// The home it is expected to have until its runner reports one.
+    pub home: Option<String>,
 }
 
 /// What a change of a device sets: each field that is present.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceChange {
     pub name: Option<String>,
+    /// The sentence about it, or none for no sentence.
+    pub about: Option<Option<String>>,
     pub route: Option<DeviceRoute>,
 }
 
-/// Why [`CoreStore::replace_device`] replaced no device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplaceDeviceRefusal {
-    /// The core holds no device of that id.
-    NotFound,
-    /// The device is managed, such as the Cloud, which no runner a person
-    /// installs takes the place of.
-    Managed,
-}
-
-/// A device's record as it was before a replacement, which puts it back when
-/// the new runner goes away before it holds its token.
+/// A text the program told the agents of a conversation about one of its
+/// devices.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceReplaceRollback {
-    id: DeviceId,
-    token_hash: Option<String>,
-    platform: String,
-    claimed_at: i64,
-    last_seen_at: Option<i64>,
-    installed: String,
-    os: Option<String>,
-    runner_version: Option<String>,
-    runner_instance: Option<i64>,
-    mark_number: Option<i64>,
-    autostart_unavailable: Option<String>,
-    hardware: Option<String>,
-    elevation: Option<String>,
-    storage: Option<String>,
-    ephemeral: i64,
-}
-
-impl DeviceReplaceRollback {
-    /// Whether the device was ephemeral before the replacement.
-    pub fn was_ephemeral(&self) -> bool {
-        self.ephemeral != 0
-    }
+pub struct DeviceNotice {
+    pub device: DeviceId,
+    pub text: String,
+    /// The execution-context revision it made: a node that read a block of
+    /// that revision or a later one was told.
+    pub revision: u64,
 }
 
 const DEVICE_COLUMNS: &str =
-    "id, kind, name, platform, claimed_at, last_seen_at, installed, os, runner_version, runner_instance, cloud_started_at, route, mark_number, machine, home, autostart_unavailable, hardware, elevation, proxy_id, ephemeral";
+    "id, name, about, route, added_at, last_seen_at, platform, home, installed, report, machine, proxy_id";
 
-/// The name and platform of the one device a user's Cloud is.
-pub const CLOUD_NAME: &str = "Cloud";
 /// The name of the Subscriptions machine's record, which no page shows.
 const SUBSCRIPTIONS_NAME: &str = "Subscriptions";
 /// The name of an account's machine's record, which no page shows.
 const ACCOUNT_NAME: &str = "Account";
-const CLOUD_PLATFORM: RunnerPlatform = RunnerPlatform::Linux;
 
-/// A new device's id, which the backend assigns.
+/// A new device's id, for a program that has none of its own for it.
 pub fn new_device_id() -> DeviceId {
     DeviceId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty")
 }
@@ -265,8 +224,8 @@ impl CoreStore {
     /// What each device that measured keeps, as its runner last measured.
     pub async fn device_storage(&self) -> Result<Vec<(DeviceId, DeviceStorageReport)>, StorageError> {
         self.call(move |connection, _| {
-            let mut statement = connection
-                .prepare("SELECT id, storage FROM devices WHERE storage IS NOT NULL AND (machine IS NULL OR machine = 'cloud')")?;
+            let mut statement =
+                connection.prepare("SELECT id, storage FROM devices WHERE storage IS NOT NULL AND machine IS NULL")?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -281,197 +240,31 @@ impl CoreStore {
         .await
     }
 
-    /// Stores a device the user paired, as `id`; `token` is its runner's
-    /// token when the core finds its device by it
-    /// ([`CoreStore::device_by_token`]).
-    pub async fn create_device(
-        &self,
-        id: DeviceId,
-        name: String,
-        platform: RunnerPlatform,
-        token: Option<TokenHash>,
-        ephemeral: bool,
-    ) -> Result<DeviceRecord, StorageError> {
-        self.call(move |connection, now| {
-            connection.execute(
-                "INSERT INTO devices (id, kind, name, platform, claimed_at, last_seen_at, token_hash, ephemeral)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
-                params![
-                    id.as_str(),
-                    DeviceKind::User.to_string(),
-                    name,
-                    platform.to_string(),
-                    now.as_millisecond(),
-                    token.as_ref().map(TokenHash::as_str),
-                    i64::from(ephemeral)
-                ],
-            )?;
-            Ok(DeviceRecord {
-                id,
-                kind: DeviceKind::User,
-                name,
-                platform,
-                claimed_at: now,
-                last_seen_at: None,
-                installed: Vec::new(),
-                os: None,
-                runner_version: None,
-                runner_instance: None,
-                cloud_started_at: None,
-                route: DeviceRoute::Automatic,
-                mark_number: None,
-                machine: None,
-                home: None,
-                autostart_unavailable: None,
-                hardware: None,
-                elevation: None,
-                proxy: None,
-                ephemeral,
-            })
-        })
-        .await
+    /// The device `id`, whose record starts as `new` when the core has none
+    /// of it: a program's id is a device from its first use. One the core has
+    /// stays as it is.
+    pub async fn add_device(&self, id: DeviceId, new: NewDevice) -> Result<DeviceRecord, StorageError> {
+        self.call(move |connection, now| add_in(connection, &id, &new, None, now)).await
     }
 
-    /// Gives a new runner the place of the paired device `device`: its token
-    /// becomes `token` (none where the core keeps no token), what the earlier
-    /// runner reported of its machine and caches goes, and its platform and
-    /// whether it is ephemeral are the claim's. Its id, name, route, home,
-    /// projects, conversations and forwards stay. Answers the record now and
-    /// as it was.
-    pub async fn replace_device(
+    /// Forgets what the runner that served `device` before reported of its
+    /// machine and its caches, and which commands it ran, as another runner,
+    /// on `platform`, takes its place. Its id, name, route, home,
+    /// conversations and forwards stay. Answers the conversations whose
+    /// commands ran there, which are lost.
+    pub async fn clear_device_report(
         &self,
         device: DeviceId,
         platform: RunnerPlatform,
-        token: Option<TokenHash>,
-        ephemeral: bool,
-    ) -> Result<Result<(DeviceRecord, DeviceReplaceRollback), ReplaceDeviceRefusal>, StorageError> {
-        self.call(move |connection, now| {
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            let existing = transaction
-                .prepare_cached(&format!("SELECT {DEVICE_COLUMNS}, token_hash, storage FROM devices WHERE id = ?1"))?
-                .query_row([device.as_str()], |row| {
-                    let rollback = DeviceReplaceRollback {
-                        id: device.clone(),
-                        token_hash: row.get("token_hash")?,
-                        platform: row.get("platform")?,
-                        claimed_at: row.get("claimed_at")?,
-                        last_seen_at: row.get("last_seen_at")?,
-                        installed: row.get("installed")?,
-                        os: row.get("os")?,
-                        runner_version: row.get("runner_version")?,
-                        runner_instance: row.get("runner_instance")?,
-                        mark_number: row.get("mark_number")?,
-                        autostart_unavailable: row.get("autostart_unavailable")?,
-                        hardware: row.get("hardware")?,
-                        elevation: row.get("elevation")?,
-                        storage: row.get("storage")?,
-                        ephemeral: row.get("ephemeral")?,
-                    };
-                    Ok((device_row(row), rollback))
-                })
-                .optional()?;
-            let Some((record, rollback)) = existing else {
-                return Ok(Err(ReplaceDeviceRefusal::NotFound));
-            };
-            let record = record?;
-            if record.kind != DeviceKind::User {
-                return Ok(Err(ReplaceDeviceRefusal::Managed));
-            }
-            // The badge number and the storage report go with the machine's
-            // facts: the new runner draws a number its system's logo does
-            // not share, and shows no disk usage of the machine it replaced.
             transaction.execute(
-                "UPDATE devices
-                 SET token_hash = ?1, platform = ?2, claimed_at = ?3, last_seen_at = NULL,
-                     installed = '[]', os = NULL, runner_version = NULL, runner_instance = NULL,
-                     mark_number = NULL, autostart_unavailable = NULL, hardware = NULL,
-                     elevation = NULL, storage = NULL, ephemeral = ?4
-                 WHERE id = ?5",
-                params![
-                    token.as_ref().map(TokenHash::as_str),
-                    platform.to_string(),
-                    now.as_millisecond(),
-                    i64::from(ephemeral),
-                    device.as_str(),
-                ],
+                "UPDATE devices SET platform = ?2, last_seen_at = NULL, installed = '[]', report = NULL, storage = NULL
+                 WHERE id = ?1",
+                params![device.as_str(), platform.to_string()],
             )?;
-            transaction.commit()?;
-            let replaced = DeviceRecord {
-                platform,
-                claimed_at: now,
-                last_seen_at: None,
-                installed: Vec::new(),
-                os: None,
-                runner_version: None,
-                runner_instance: None,
-                mark_number: None,
-                autostart_unavailable: None,
-                hardware: None,
-                elevation: None,
-                ephemeral,
-                ..record
-            };
-            Ok(Ok((replaced, rollback)))
-        })
-        .await
-    }
-
-    /// Puts back the record `rollback` kept, unless a later replacement gave
-    /// the device another token than `token`, the one this replacement gave.
-    /// Answers whether it did.
-    pub async fn restore_replaced_device(
-        &self,
-        rollback: DeviceReplaceRollback,
-        token: Option<TokenHash>,
-    ) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            let changed = connection.execute(
-                "UPDATE devices
-                 SET token_hash = ?1, platform = ?2, claimed_at = ?3, last_seen_at = ?4,
-                     installed = ?5, os = ?6, runner_version = ?7, runner_instance = ?8,
-                     mark_number = ?9, autostart_unavailable = ?10, hardware = ?11,
-                     elevation = ?12, storage = ?13, ephemeral = ?14
-                 WHERE id = ?15 AND token_hash IS ?16",
-                params![
-                    rollback.token_hash,
-                    rollback.platform,
-                    rollback.claimed_at,
-                    rollback.last_seen_at,
-                    rollback.installed,
-                    rollback.os,
-                    rollback.runner_version,
-                    rollback.runner_instance,
-                    rollback.mark_number,
-                    rollback.autostart_unavailable,
-                    rollback.hardware,
-                    rollback.elevation,
-                    rollback.storage,
-                    rollback.ephemeral,
-                    rollback.id.as_str(),
-                    token.as_ref().map(TokenHash::as_str),
-                ],
-            )?;
-            Ok(changed > 0)
-        })
-        .await
-    }
-
-    /// Forgets the running jobs the runner a replacement superseded left on
-    /// `device`. Answers the conversations whose commands ran there, which
-    /// are lost.
-    pub async fn clear_replaced_device_state(&self, device: DeviceId) -> Result<Vec<ConversationId>, StorageError> {
-        self.call(move |connection, _| {
-            let transaction = connection.transaction()?;
-            let running = {
-                let mut statement = transaction
-                    .prepare_cached("SELECT DISTINCT conversation_id FROM running_jobs WHERE device_id = ?1")?;
-                let rows = statement.query_map([device.as_str()], |row| row.get::<_, String>(0))?;
-                let mut running = Vec::new();
-                for id in rows {
-                    running.push(decode("running_jobs", "conversation_id", ConversationId::try_from(id?))?);
-                }
-                running
-            };
+            let running = running_on(&transaction, &device)?;
             transaction.execute("DELETE FROM running_jobs WHERE device_id = ?1", [device.as_str()])?;
             transaction.commit()?;
             Ok(running)
@@ -479,23 +272,20 @@ impl CoreStore {
         .await
     }
 
-    /// The ephemeral paired devices, oldest first.
-    pub async fn ephemeral_devices(&self) -> Result<Vec<DeviceRecord>, StorageError> {
+    /// Has the runner that dials the core with the token of `token` serve
+    /// `device`, and no other: an earlier one reaches nothing.
+    pub async fn set_device_token(&self, device: DeviceId, token: TokenHash) -> Result<(), StorageError> {
         self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT {DEVICE_COLUMNS} FROM devices WHERE kind = 'user' AND ephemeral = 1 ORDER BY claimed_at ASC"
-            ))?;
-            let mut rows = statement.query([])?;
-            let mut devices = Vec::new();
-            while let Some(row) = rows.next()? {
-                devices.push(device_row(row)?);
-            }
-            Ok(devices)
+            connection.execute(
+                "UPDATE devices SET token_hash = ?2 WHERE id = ?1",
+                params![device.as_str(), token.as_str()],
+            )?;
+            Ok(())
         })
         .await
     }
 
-    /// The id of every device of the user's, the managed ones included.
+    /// The id of every device, the machines that run accounts included.
     pub async fn device_ids(&self) -> Result<BTreeSet<DeviceId>, StorageError> {
         self.call(|connection, _| {
             connection
@@ -512,50 +302,44 @@ impl CoreStore {
             .await
     }
 
-    /// The device whose runner's token is `token`, as its creation kept it.
+    /// The device whose runner's token is `token`.
     pub async fn device_by_token(&self, token: TokenHash) -> Result<Option<DeviceRecord>, StorageError> {
         self.call(move |connection, _| one(connection, "token_hash = ?1", token.as_str()))
             .await
     }
 
-    /// The user's Cloud device, when its first use made it.
-    pub async fn managed_device(&self) -> Result<Option<DeviceRecord>, StorageError> {
-        self.managed_machine(ManagedMachine::Cloud).await
-    }
-
-    /// The user's Cloud device, made on its first use.
-    pub async fn managed_device_or_create(
-        &self,
-    ) -> Result<DeviceRecord, StorageError> {
-        self.managed_machine_or_create(ManagedMachine::Cloud).await
-    }
-
-    /// The user's managed device of `machine`, when its first use made it.
-    pub async fn managed_machine(
-        &self,
-        machine: ManagedMachine,
-    ) -> Result<Option<DeviceRecord>, StorageError> {
+    /// The devices a conversation may run on, the first added first.
+    pub async fn devices(&self) -> Result<Vec<DeviceRecord>, StorageError> {
         self.call(move |connection, _| {
-            one_of(
-                connection,
-                "kind = 'managed' AND machine = ?1",
-                [machine.as_str()],
-            )
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT {DEVICE_COLUMNS} FROM devices WHERE machine IS NULL ORDER BY added_at, id"
+            ))?;
+            let mut rows = statement.query([])?;
+            let mut devices = Vec::new();
+            while let Some(row) = rows.next()? {
+                devices.push(device_row(row)?);
+            }
+            Ok(devices)
         })
         .await
     }
 
-    /// The user's managed device of `machine`, made on its first use: the
-    /// Cloud of any user, the Subscriptions machine of the master. The partial
-    /// unique index admits one of each per user, so concurrent first uses
-    /// find the same one. Its token is issued when it boots.
-    pub async fn managed_machine_or_create(
-        &self,
-        machine: ManagedMachine,
-    ) -> Result<DeviceRecord, StorageError> {
+    /// The Subscriptions machine, whose record is made on its first use. Its
+    /// token is issued when it boots.
+    pub async fn subscriptions_machine_or_create(&self) -> Result<DeviceRecord, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
-            let device = machine_in_or_create(&transaction, machine, now)?;
+            let found = one_of(&transaction, "machine = 'subscriptions'", [])?;
+            let device = match found {
+                Some(device) => device,
+                None => {
+                    let new = NewDevice {
+                        name: Some(SUBSCRIPTIONS_NAME.to_owned()),
+                        ..NewDevice::default()
+                    };
+                    add_in(&transaction, &new_device_id(), &new, Some((ManagedMachine::Subscriptions, None)), now)?
+                }
+            };
             transaction.commit()?;
             Ok(device)
         })
@@ -571,22 +355,11 @@ impl CoreStore {
         proxy: Option<ProxyId>,
     ) -> Result<DeviceRecord, StorageError> {
         self.call(move |connection, now| {
-            connection.execute(
-                "INSERT INTO devices (id, kind, name, platform, claimed_at, last_seen_at, machine, proxy_id)
-                 VALUES (?1, 'managed', ?2, ?3, ?4, NULL, 'account', ?5)",
-                params![
-                    id.as_str(),
-                    ACCOUNT_NAME,
-                    CLOUD_PLATFORM.to_string(),
-                    now.as_millisecond(),
-                    proxy.as_ref().map(ProxyId::as_str)
-                ],
-            )?;
-            one(connection, "id = ?1", id.as_str())?.ok_or(StorageError::Corrupt {
-                table: "devices",
-                column: "id",
-                reason: "an account's machine just stored was not found".into(),
-            })
+            let new = NewDevice {
+                name: Some(ACCOUNT_NAME.to_owned()),
+                ..NewDevice::default()
+            };
+            add_in(connection, &id, &new, Some((ManagedMachine::Account, proxy.as_ref())), now)
         })
         .await
     }
@@ -632,22 +405,6 @@ impl CoreStore {
         .await
     }
 
-    /// The devices the user paired, oldest first.
-    pub async fn paired_devices(&self) -> Result<Vec<DeviceRecord>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT {DEVICE_COLUMNS} FROM devices WHERE kind = 'user' ORDER BY claimed_at, id"
-            ))?;
-            let mut rows = statement.query([])?;
-            let mut devices = Vec::new();
-            while let Some(row) = rows.next()? {
-                devices.push(device_row(row)?);
-            }
-            Ok(devices)
-        })
-        .await
-    }
-
     /// Deletes the device with its attachments to conversations and the port
     /// forwards it is an end of, one transaction. The conversations that ran
     /// on it keep their directories there, one in its home the directory the
@@ -657,8 +414,8 @@ impl CoreStore {
             let transaction = connection.transaction()?;
             let mut conversations = {
                 let mut statement = transaction.prepare_cached(
-                    "UPDATE conversations SET target_kind = 'device',
-                       target_path = COALESCE(target_path, (SELECT home FROM devices WHERE id = ?1))
+                    "UPDATE conversations
+                     SET target_path = COALESCE(target_path, (SELECT home FROM devices WHERE id = ?1))
                      WHERE target_device_id = ?1
                      RETURNING id",
                 )?;
@@ -696,20 +453,7 @@ impl CoreStore {
                     conversations.push(conversation);
                 }
             }
-            let running = {
-                let mut statement = transaction
-                    .prepare_cached("SELECT DISTINCT conversation_id FROM running_jobs WHERE device_id = ?1")?;
-                let mut rows = statement.query([device.as_str()])?;
-                let mut running = Vec::new();
-                while let Some(row) = rows.next()? {
-                    running.push(decode(
-                        "running_jobs",
-                        "conversation_id",
-                        ConversationId::try_from(row.get::<_, String>("conversation_id")?),
-                    )?);
-                }
-                running
-            };
+            let running = running_on(&transaction, &device)?;
             // A forward of which the device was an end goes with it. A
             // provider entry that connects through it keeps naming it, and
             // fails until another is chosen.
@@ -743,9 +487,40 @@ impl CoreStore {
         .await
     }
 
-    /// Records the platform, the operating system, the machine, the runner release, the instance
-    /// and the home `device`'s runner reported in its hello, and advances the execution context
-    /// of each conversation whose context the report changes
+    /// Records `home` as the home of `device`, whose runner, on `platform`, is
+    /// the first to report one, before any work starts there: a directory
+    /// that was named from the home before it was known (`~/work`), or that
+    /// lies in the home the program expected ([`NewDevice::home`]), takes its
+    /// place under it. Nothing for a device whose runner reported before.
+    /// Answers the conversations whose directory is now named otherwise.
+    pub async fn settle_first_home(
+        &self,
+        device: DeviceId,
+        platform: RunnerPlatform,
+        home: String,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            let transaction = connection.transaction()?;
+            let Some(record) = device_in(&transaction, &device)?.filter(|record| record.report.is_none()) else {
+                return Ok(Vec::new());
+            };
+            if record.home.as_ref() == Some(&home) {
+                return Ok(Vec::new());
+            }
+            transaction.execute(
+                "UPDATE devices SET platform = ?2, home = ?3 WHERE id = ?1",
+                params![device.as_str(), platform.to_string(), home],
+            )?;
+            let moved = settle_home(&transaction, &device, platform.paths(), record.home.as_deref(), &home)?;
+            transaction.commit()?;
+            Ok(moved)
+        })
+        .await
+    }
+
+    /// Records what `device`'s runner reported in its hello, on `platform`
+    /// with the home `home`, and advances the execution context of each
+    /// conversation whose context the report changes
     /// (`crates/core-store/src/selection.rs`).
     ///
     /// The execution context advances, never for the machine, which no context
@@ -753,180 +528,101 @@ impl CoreStore {
     ///
     /// - When the system changed, for the conversations whose primary device the
     ///   device is.
-    /// - When the home differs from the one its contexts named before, the Cloud's
-    ///   `/home/jush` before its first report, for the conversations whose
-    ///   context names a directory under that home: a Cloud conversation working
-    ///   in its own directory, one in the device's home, and one the device is
-    ///   attached to without a directory of its own.
-    ///
-    /// The first home a paired device reports since the upgrade that began keeping
-    /// it names anew each directory an earlier release left on it: its
-    /// conversations' and `listed`, those its starter's list keeps
-    /// ([`FirstHome`]).
-    ///
-    /// A paired device whose mark has no number yet, or whose logo the report
-    /// changes, takes one more than the highest number among its user's other
-    /// devices of its new logo.
+    /// - When the home changed, for the conversations whose context names it:
+    ///   one that works in the device's home, and one the device is attached
+    ///   to without a directory of its own.
     pub async fn set_device_runner(
         &self,
         device: DeviceId,
         platform: RunnerPlatform,
-        os: OperatingSystem,
-        hardware: Hardware,
-        runner_version: String,
-        runner_instance: u64,
+        report: RunnerReport,
         home: String,
-        autostart_unavailable: Option<AutostartUnavailable>,
-        elevation: Option<Elevation>,
-        listed: Vec<String>,
-    ) -> Result<Option<FirstHome>, StorageError> {
-        self.call(move |connection, _|  {
+    ) -> Result<(), StorageError> {
+        self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            let Some(mut record) = one(&transaction, "id = ?1", device.as_str())? else {
-                return Ok(None);
-            };
-            // A device a program created takes its platform from its runner's
-            // first hello; a paired device's never changes.
-            record.platform = platform;
-            let logo = DeviceLogo::of(record.platform, Some(&os));
-            let mark_number = match record.kind {
-                DeviceKind::Managed => None,
-                DeviceKind::User
-                    if record.mark_number.is_some()
-                        && DeviceLogo::of(record.platform, record.os.as_ref()) == logo =>
-                {
-                    record.mark_number
-                }
-                DeviceKind::User => Some(next_mark_number(&transaction, &record, logo)?),
-            };
-            // A paired device's first home waits for its runner to resolve
-            // the directories an earlier release left on it, unless there
-            // are none.
-            let unsettled = if record.kind == DeviceKind::User && record.home.is_none() {
-                let mut directories = left_directories(&transaction, &record.id)?;
-                directories.extend(listed);
-                Some(directories.into_iter().collect::<Vec<_>>()).filter(|directories| !directories.is_empty())
-            } else {
-                None
-            };
-            let recorded = match unsettled {
-                Some(_) => None,
-                None => Some(home.as_str()),
+            let Some(record) = one(&transaction, "id = ?1", device.as_str())? else {
+                return Ok(());
             };
             transaction.execute(
-                "UPDATE devices SET os = ?1, runner_version = ?2, runner_instance = ?3, mark_number = ?4,
-                   home = ?5, autostart_unavailable = ?6, platform = ?7, hardware = ?8, elevation = ?9
-                 WHERE id = ?10",
-                params![
-                    to_json(&os),
-                    runner_version,
-                    runner_instance.cast_signed(),
-                    mark_number,
-                    recorded,
-                    autostart_unavailable.as_ref().map(to_json),
-                    platform.to_string(),
-                    to_json(&hardware),
-                    elevation.map(elevation_text),
-                    device.as_str()
-                ],
+                "UPDATE devices SET platform = ?2, report = ?3, home = ?4 WHERE id = ?1",
+                params![device.as_str(), platform.to_string(), to_json(&report), home],
             )?;
-            let named = match record.kind {
-                DeviceKind::Managed => Some(record.home.as_deref().unwrap_or(CLOUD_HOME)),
-                DeviceKind::User => record.home.as_deref(),
-            };
-            let home_changed = recorded.is_some() && named != recorded;
-            let system_changed = record.os.as_ref() != Some(&os);
+            let system_changed = record.os() != Some(&report.os);
+            let home_changed = record.home.as_ref() != Some(&home);
             if system_changed || home_changed {
-                // A Cloud conversation in a conversation's directory names
-                // no device: the Cloud is the managed one.
                 transaction.execute(
                     "UPDATE conversations SET context_version = context_version + 1
-                     WHERE id IN (
-                       SELECT conversation.id FROM conversations conversation
-                         JOIN devices device ON device.id = ?1
-                       WHERE (?2 AND (
-                           conversation.target_device_id = device.id
-                           OR (conversation.target_kind = 'cloud' AND device.kind = 'managed'
-                             AND device.machine = 'cloud')))
-                         OR (?3 AND (
-                           (conversation.target_kind = 'cloud' AND conversation.target_path IS NULL
-                             AND device.kind = 'managed' AND device.machine = 'cloud')
-                           OR (conversation.target_kind = 'home' AND conversation.target_device_id = device.id)
-                           OR EXISTS (SELECT 1 FROM conversation_devices attached
-                             WHERE attached.conversation_id = conversation.id
-                               AND attached.device_id = device.id AND attached.cwd IS NULL))))",
+                     WHERE (?2 AND target_device_id = ?1)
+                       OR (?3 AND (
+                         (target_device_id = ?1 AND target_path IS NULL)
+                         OR id IN (SELECT conversation_id FROM conversation_devices
+                                   WHERE device_id = ?1 AND cwd IS NULL)))",
                     params![device.as_str(), system_changed, home_changed],
                 )?;
             }
             transaction.commit()?;
-            Ok(unsettled.map(|directories| FirstHome { home, directories }))
+            Ok(())
         })
         .await
     }
 
-    /// Records `home` as `device`'s first and puts each conversation an earlier
-    /// release left in one of its directories where the directory is, as its
-    /// runner resolved it in `resolved`, or as it is kept when the runner could
-    /// not: in the home, or in the directory as the device names it. Answers
-    /// the conversations it moved; none when the home was recorded meanwhile.
-    pub async fn settle_first_home(
+    /// Tells the agents of each conversation that reaches `device`, as its
+    /// primary device or an attached one, `text` once, before their next
+    /// request: their execution contexts advance. `id` names the notice, and
+    /// telling it again tells nobody. The same text of an earlier notice goes,
+    /// so a device that says one thing many times keeps one row of it in each
+    /// conversation. Answers the conversations.
+    pub async fn announce_device(
         &self,
         device: DeviceId,
-        home: String,
-        resolved: HashMap<String, String>,
+        id: String,
+        text: String,
     ) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            let Some(record) = one(&transaction, "id = ?1", device.as_str())? else {
-                return Ok(Vec::new());
-            };
-            if record.home.is_some() || record.kind != DeviceKind::User {
-                return Ok(Vec::new());
-            }
-            transaction.execute("UPDATE devices SET home = ?1 WHERE id = ?2", params![home, device.as_str()])?;
-            let paths = record.platform.paths();
-            let device = DeviceRecord {
-                home: Some(home),
-                ..record
-            };
-            let left = transaction
-                .prepare(
-                    "SELECT id, target_path FROM conversations
-                     WHERE target_kind = 'device' AND target_device_id = ?1",
+            let told: Vec<String> = transaction
+                .prepare_cached(
+                    "INSERT INTO device_notices (conversation_id, device_id, text, id, revision)
+                     SELECT id, ?1, ?3, ?2, context_version + 1 FROM conversations
+                     WHERE target_device_id = ?1
+                       OR id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
+                     ON CONFLICT (conversation_id, device_id, text)
+                       DO UPDATE SET id = excluded.id, revision = excluded.revision WHERE id <> excluded.id
+                     RETURNING conversation_id",
                 )?
-                .query_map([device.id.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut moved = Vec::new();
-            for (id, path) in left {
-                let id = decode("conversations", "id", ConversationId::try_from(id.as_str()))?;
-                let canonical = resolved.get(&path).cloned().unwrap_or_else(|| directory(paths, &path));
-                let selected = select_directory(&id, &device, &canonical).map_err(|reason| StorageError::Corrupt {
-                    table: "devices",
-                    column: "home",
-                    reason: format!("a directory of a device that reported its home is unselectable: {reason:?}"),
-                })?;
-                if matches!(&selected, Selection::Directory { path: named, .. } if *named == path) {
-                    continue;
-                }
-                set_selection(&transaction, &id, &selected)?;
-                // Its agents read where it runs now.
-                advance_context(&transaction, &id)?;
-                moved.push(id);
+                .query_map(params![device.as_str(), id, text], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let conversations = told
+                .into_iter()
+                .map(|id| decode("device_notices", "conversation_id", ConversationId::try_from(id)))
+                .collect::<Result<Vec<_>, _>>()?;
+            for conversation in &conversations {
+                advance_context(&transaction, conversation)?;
             }
             transaction.commit()?;
-            Ok(moved)
+            Ok(conversations)
         })
         .await
     }
 
-    /// Records that `device`, a Cloud, completed a boot now; answers when.
-    pub async fn record_cloud_boot(&self, device: DeviceId) -> Result<Timestamp, StorageError> {
-        self.call(move |connection, now| {
-            connection.execute(
-                "UPDATE devices SET cloud_started_at = ?1 WHERE id = ?2",
-                params![now.as_millisecond(), device.as_str()],
+    /// What the agents of the conversation were told of its devices, in the
+    /// order it was told.
+    pub async fn device_notices(&self, conversation: ConversationId) -> Result<Vec<DeviceNotice>, StorageError> {
+        const TABLE: &str = "device_notices";
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(
+                "SELECT device_id, text, revision FROM device_notices WHERE conversation_id = ?1 ORDER BY revision",
             )?;
-            Ok(now)
+            let mut rows = statement.query([conversation.as_str()])?;
+            let mut notices = Vec::new();
+            while let Some(row) = rows.next()? {
+                notices.push(DeviceNotice {
+                    device: decode(TABLE, "device_id", DeviceId::try_from(row.get::<_, String>("device_id")?))?,
+                    text: row.get("text")?,
+                    revision: decode(TABLE, "revision", u64::try_from(row.get::<_, i64>("revision")?))?,
+                });
+            }
+            Ok(notices)
         })
         .await
     }
@@ -936,7 +632,8 @@ impl CoreStore {
     /// A conversation that reaches the device, as an attached device or as its
     /// primary one, calls it by its name, which its attached devices' names count, so
     /// a new name advances the execution context and the attached devices' revision
-    /// of each. The answer names those conversations.
+    /// of each. A new sentence about it advances the context of each conversation
+    /// that runs on it. The answer names those conversations.
     pub async fn change_device(
         &self,
         device: DeviceId,
@@ -947,27 +644,28 @@ impl CoreStore {
             let Some(before) = one(&transaction, "id = ?1", device.as_str())? else {
                 return Ok(None);
             };
+            let about = change.about.unwrap_or_else(|| before.about.clone());
             let changed = transaction
                 .prepare_cached(&format!(
-                    "UPDATE devices SET name = coalesce(?1, name), route = coalesce(?2, route)
+                    "UPDATE devices SET name = coalesce(?1, name), route = coalesce(?2, route), about = ?4
                      WHERE id = ?3 RETURNING {DEVICE_COLUMNS}"
                 ))?
                 .query_row(
-                    params![change.name, change.route.map(|route| route.to_string()), device.as_str()],
+                    params![change.name, change.route.map(|route| route.to_string()), device.as_str(), about],
                     |row| Ok(device_row(row)),
                 )??;
-            let conversations = if changed.name == before.name {
+            let conversations = if changed.name == before.name && changed.about == before.about {
                 Vec::new()
             } else {
                 transaction
                     .prepare_cached(
                         "UPDATE conversations SET context_version = context_version + 1,
-                           devices_revision = devices_revision + 1
-                         WHERE id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
-                           OR target_device_id = ?1
+                           devices_revision = devices_revision + ?2
+                         WHERE target_device_id = ?1
+                           OR (?2 AND id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1))
                          RETURNING id",
                     )?
-                    .query_map([device.as_str()], |row| row.get::<_, String>(0))?
+                    .query_map(params![device.as_str(), changed.name != before.name], |row| row.get::<_, String>(0))?
                     .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
                     .collect::<Result<Vec<_>, _>>()?
             };
@@ -1031,101 +729,50 @@ impl CoreStore {
     }
 }
 
-/// One more than the highest mark number among the other paired devices of
-/// `device`'s user whose logo is `logo`; 1 when none has a number.
-fn next_mark_number(
-    connection: &Connection,
-    device: &DeviceRecord,
-    logo: DeviceLogo,
-) -> Result<u32, StorageError> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT {DEVICE_COLUMNS} FROM devices
-         WHERE kind = 'user' AND id != ?1 AND mark_number IS NOT NULL"
-    ))?;
-    let mut rows = statement.query(params![device.id.as_str()])?;
-    let mut highest = 0;
-    while let Some(row) = rows.next()? {
-        let other = device_row(row)?;
-        if DeviceLogo::of(other.platform, other.os.as_ref()) == logo {
-            highest = highest.max(other.mark_number.unwrap_or(0));
-        }
-    }
-    Ok(highest + 1)
-}
-
 /// The device of `id`, in the caller's transaction.
 pub(crate) fn device_in(connection: &Connection, id: &DeviceId) -> Result<Option<DeviceRecord>, StorageError> {
     one(connection, "id = ?1", id.as_str())
 }
 
-/// The user's Cloud device, if it was made, in the caller's transaction.
-pub(crate) fn managed_device_in(connection: &Connection) -> Result<Option<DeviceRecord>, StorageError> {
-    one_of(
-        connection,
-        "kind = 'managed' AND machine = ?1",
-        [ManagedMachine::Cloud.as_str()],
-    )
-}
-
-/// The user's Cloud device, made now when it was never made.
-pub(crate) fn cloud_device_in(connection: &Connection, now: Timestamp) -> Result<DeviceRecord, StorageError> {
-    machine_in_or_create(connection, ManagedMachine::Cloud, now)
-}
-
-/// The user's managed device of `machine`, made now when it was never made, in
-/// the caller's transaction.
-///
-/// The partial unique index admits one of each per user, so concurrent first uses
-/// find the same one. Its token is issued when it boots.
-fn machine_in_or_create(
+/// The device `id`, its record made now as `new` when there is none of it,
+/// `machine` with the proxy it goes through when it runs accounts.
+fn add_in(
     connection: &Connection,
-    machine: ManagedMachine,
+    id: &DeviceId,
+    new: &NewDevice,
+    machine: Option<(ManagedMachine, Option<&ProxyId>)>,
     now: Timestamp,
 ) -> Result<DeviceRecord, StorageError> {
-    let id = new_device_id();
     connection.execute(
-        "INSERT INTO devices (id, kind, name, platform, claimed_at, last_seen_at, machine)
-         VALUES (?1, 'managed', ?2, ?3, ?4, NULL, ?5)
-         ON CONFLICT DO NOTHING",
+        "INSERT INTO devices (id, name, about, route, added_at, platform, home, machine, proxy_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (id) DO NOTHING",
         params![
             id.as_str(),
-            machine.name(),
-            CLOUD_PLATFORM.to_string(),
+            new.name.as_deref().unwrap_or(id.as_str()),
+            new.about,
+            new.route.unwrap_or(DeviceRoute::Automatic).to_string(),
             now.as_millisecond(),
-            machine.as_str()
+            new.platform.unwrap_or(RunnerPlatform::Linux).to_string(),
+            new.home,
+            machine.map(|(machine, _)| machine.as_str()),
+            machine.and_then(|(_, proxy)| proxy).map(ProxyId::as_str),
         ],
     )?;
-    read(
-        connection,
-        DEVICE_COLUMNS,
-        "kind = 'managed' AND machine = ?1",
-        [machine.as_str()],
-    )?
-    .ok_or(StorageError::Corrupt {
+    device_in(connection, id)?.ok_or(StorageError::Corrupt {
         table: "devices",
-        column: "machine",
-        reason: "the user's managed device was neither found nor made".into(),
+        column: "id",
+        reason: "a device was neither found nor added".into(),
     })
 }
 
-/// The directories of the paired device `device` that conversations work in,
-/// each once.
-fn left_directories(connection: &Connection, device: &DeviceId) -> Result<BTreeSet<String>, StorageError> {
-    Ok(connection
-        .prepare("SELECT target_path FROM conversations WHERE target_kind = 'device' AND target_device_id = ?1")?
+/// The conversations that recorded commands running on `device`.
+fn running_on(connection: &Connection, device: &DeviceId) -> Result<Vec<ConversationId>, StorageError> {
+    connection
+        .prepare_cached("SELECT DISTINCT conversation_id FROM running_jobs WHERE device_id = ?1")?
         .query_map([device.as_str()], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Writes `selection` as the conversation's, changing nothing else: a selection of
-/// the directory it works in already.
-pub(crate) fn set_selection(connection: &Connection, id: &ConversationId, selection: &Selection) -> Result<(), StorageError> {
-    let columns = TargetColumns::of(selection);
-    connection.execute(
-        "UPDATE conversations SET target_kind = ?2, target_device_id = ?3, target_path = ?4 WHERE id = ?1",
-        params![id.as_str(), columns.kind, columns.device, columns.path],
-    )?;
-    Ok(())
+        .map(|id| decode("running_jobs", "conversation_id", ConversationId::try_from(id?)))
+        .collect()
 }
 
 /// The one device `condition` selects with `value`.
@@ -1143,18 +790,8 @@ fn one_of(
     condition: &str,
     values: impl rusqlite::Params,
 ) -> Result<Option<DeviceRecord>, StorageError> {
-    read(connection, DEVICE_COLUMNS, condition, values)
-}
-
-/// The device `condition` finds with `values`, its row read as `columns`.
-fn read(
-    connection: &Connection,
-    columns: &str,
-    condition: &str,
-    values: impl rusqlite::Params,
-) -> Result<Option<DeviceRecord>, StorageError> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT {columns} FROM devices WHERE {condition}"
+        "SELECT {DEVICE_COLUMNS} FROM devices WHERE {condition}"
     ))?;
     statement
         .query_row(values, |row| Ok(device_row(row)))
@@ -1164,92 +801,31 @@ fn read(
 
 /// A `devices` row, read from its columns in `DEVICE_COLUMNS`.
 fn device_row(row: &Row<'_>) -> Result<DeviceRecord, StorageError> {
-    let last_seen_at = match row.get::<_, Option<i64>>("last_seen_at")? {
-        Some(millisecond) => Some(decode(
-            "devices",
-            "last_seen_at",
-            Timestamp::from_millisecond(millisecond),
-        )?),
-        None => None,
-    };
+    const TABLE: &str = "devices";
     Ok(DeviceRecord {
-        id: decode(
-            "devices",
-            "id",
-            DeviceId::try_from(row.get::<_, String>("id")?),
-        )?,
-        kind: decode(
-            "devices",
-            "kind",
-            row.get::<_, String>("kind")?.parse::<DeviceKind>(),
-        )?,
+        id: decode(TABLE, "id", DeviceId::try_from(row.get::<_, String>("id")?))?,
         name: row.get("name")?,
-        platform: decode(
-            "devices",
-            "platform",
-            row.get::<_, String>("platform")?.parse::<RunnerPlatform>(),
-        )?,
-        claimed_at: instant(row, "devices", "claimed_at")?,
-        last_seen_at,
-        installed: json("devices", "installed", &row.get::<_, String>("installed")?)?,
-        os: match row.get::<_, Option<String>>("os")? {
-            Some(text) => Some(json("devices", "os", &text)?),
-            None => None,
-        },
-        runner_version: row.get("runner_version")?,
-        runner_instance: row
-            .get::<_, Option<i64>>("runner_instance")?
-            .map(i64::cast_unsigned),
-        cloud_started_at: match row.get::<_, Option<i64>>("cloud_started_at")? {
-            Some(millisecond) => Some(decode(
-                "devices",
-                "cloud_started_at",
-                Timestamp::from_millisecond(millisecond),
-            )?),
-            None => None,
-        },
-        route: decode(
-            "devices",
-            "route",
-            row.get::<_, String>("route")?.parse::<DeviceRoute>(),
-        )?,
-        mark_number: match row.get::<_, Option<i64>>("mark_number")? {
-            Some(number) => Some(decode("devices", "mark_number", u32::try_from(number))?),
-            None => None,
-        },
-        machine: match row.get::<_, Option<String>>("machine")? {
-            Some(text) => Some(decode("devices", "machine", ManagedMachine::parse(&text))?),
-            None => None,
-        },
+        about: row.get("about")?,
+        route: decode(TABLE, "route", row.get::<_, String>("route")?.parse::<DeviceRoute>())?,
+        added_at: instant(row, TABLE, "added_at")?,
+        last_seen_at: row
+            .get::<_, Option<i64>>("last_seen_at")?
+            .map(|millisecond| decode(TABLE, "last_seen_at", Timestamp::from_millisecond(millisecond)))
+            .transpose()?,
+        platform: decode(TABLE, "platform", row.get::<_, String>("platform")?.parse::<RunnerPlatform>())?,
         home: row.get("home")?,
-        autostart_unavailable: match row.get::<_, Option<String>>("autostart_unavailable")? {
-            Some(text) => Some(json("devices", "autostart_unavailable", &text)?),
-            None => None,
-        },
-        hardware: match row.get::<_, Option<String>>("hardware")? {
-            Some(text) => Some(json("devices", "hardware", &text)?),
-            None => None,
-        },
-        elevation: match row.get::<_, Option<String>>("elevation")?.as_deref() {
-            Some("elevated") => Some(Elevation::Elevated),
-            Some("elevatable") => Some(Elevation::Elevatable),
-            Some("unavailable") => Some(Elevation::Unavailable),
-            Some(other) => Some(decode("devices", "elevation", Err::<Elevation, _>(format!("unknown elevation {other}")))?),
-            None => None,
-        },
-        proxy: match row.get::<_, Option<String>>("proxy_id")? {
-            Some(id) => Some(decode("devices", "proxy_id", ProxyId::try_from(id))?),
-            None => None,
-        },
-        ephemeral: row.get::<_, i64>("ephemeral")? != 0,
+        installed: json(TABLE, "installed", &row.get::<_, String>("installed")?)?,
+        report: row
+            .get::<_, Option<String>>("report")?
+            .map(|text| json(TABLE, "report", &text))
+            .transpose()?,
+        machine: row
+            .get::<_, Option<String>>("machine")?
+            .map(|text| decode(TABLE, "machine", ManagedMachine::parse(&text)))
+            .transpose()?,
+        proxy: row
+            .get::<_, Option<String>>("proxy_id")?
+            .map(|id| decode(TABLE, "proxy_id", ProxyId::try_from(id)))
+            .transpose()?,
     })
-}
-
-/// How the `elevation` column writes `elevation`.
-fn elevation_text(elevation: Elevation) -> &'static str {
-    match elevation {
-        Elevation::Elevated => "elevated",
-        Elevation::Elevatable => "elevatable",
-        Elevation::Unavailable => "unavailable",
-    }
 }

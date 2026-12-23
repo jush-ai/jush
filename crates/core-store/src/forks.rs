@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::StorageError;
 use super::columns::{decode, json, to_json};
 use super::store::CoreStore;
-use super::selection::{Selection, select};
+use super::selection::select;
 use super::conversation_index::{
     AttachedDeviceRecord, ConversationRecord, NewConversation, conversation_by_id,
     insert_attached_device, insert_conversation,
@@ -182,10 +182,10 @@ impl CoreStore {
     ///   revocation left the source.
     /// - Its directory is selected as a move's is
     ///   (`crates/core-store/src/selection.rs`).
-    /// - A directory that selects nothing any more, its device revoked since
-    ///   the Fork began, starts it on the Cloud in its own directory.
+    /// - One whose device was removed since the Fork began keeps its directory
+    ///   there, as its source does, and no longer runs.
     pub async fn publish_fork(&self, id: ConversationId) -> Result<ConversationRecord, StorageError> {
-        self.call(move |connection, now| {
+        self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let operation =
                 operation_by_id(&transaction, &id)?.ok_or_else(|| StorageError::Corrupt {
@@ -194,17 +194,12 @@ impl CoreStore {
                     reason: format!("no Fork reserved {id}"),
                 })?;
             let metadata = &operation.metadata;
-            let published = conversation_by_id(&transaction, &operation.id)?.is_some();
-            let selection = if published {
-                Selection::Cloud { path: None }
-            } else {
-                select(&transaction, &operation.id, &metadata.target, now)?.unwrap_or(Selection::Cloud { path: None })
-            };
+            let target = select(&transaction, &metadata.target)?.unwrap_or_else(|_| metadata.target.clone());
             let inserted = insert_conversation(
                 &transaction,
                 &NewConversation {
                     id: &operation.id,
-                    target: &selection,
+                    target: &target,
                     model: metadata.model.as_ref(),
                     browser_profile: metadata.browser_profile.as_ref(),
                     system_prompt: metadata.system_prompt.as_deref(),

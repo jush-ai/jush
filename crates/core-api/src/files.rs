@@ -452,8 +452,8 @@ pub(crate) fn download_answer(
             let mut headers = file.headers(&part);
             // Streamed, the answer has no length, which a HEAD reports.
             headers.remove(CONTENT_LENGTH);
-            // From here a connection nothing moves on is closed; a Cloud that
-            // woke for the admission did not count.
+            // From here a connection nothing moves on is closed; a device that
+            // started for the admission did not count.
             let watch = peer.control.watch(TRANSFER_IDLE, lease.ending());
             let body = paced_body(body, lease, watch);
             Ok(read_answer(&read_at, (part.status(), headers, body)))

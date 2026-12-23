@@ -28,6 +28,9 @@
 //!                                                       serves the calls
 //!                                                       from outside
 //!                         POST /sign-ins                a sign-in's return
+//!                         PUT /devices                  that the program
+//!                                                       starts and stops
+//!                                                       devices
 //! ```
 //!
 //! The process answers no one without its token but runners: the calls
@@ -41,6 +44,7 @@
 mod addresses;
 mod cores;
 mod devices;
+mod keeper;
 mod listener;
 mod packages;
 mod plugins;
@@ -66,7 +70,6 @@ use jush_core::pool::{ShardPlacement, ShardPool};
 use jush_core::services::{CoreServices, CoreServicesError, CoreSettings};
 use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, RunnerTuning};
 use jush_core_blobs::blobs::BlobStores;
-use jush_core_devices::claims::{PendingClaims, RecordedTokens};
 use jush_core_devices::packages::ReleaseError;
 use jush_core_devices::public_url::PublicUrl;
 use jush_core_providers::vault::logins::LoginTiming;
@@ -77,13 +80,14 @@ use jush_provider_common::media_catalog;
 use jush_provider_common::models_dev::ModelsDevClient;
 use jush_shared_types::{Clock, SystemClock};
 use jush_web_api_protocol::connection::CONNECT_ROUTE;
-use jush_web_api_protocol::cores::{OpenCore, OpenedCore};
+use jush_web_api_protocol::cores::{OpenCore, OpenedCore, ProgramDevices};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 use jush_web_api_protocol::settings::InstanceMode;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
@@ -123,6 +127,8 @@ struct Process {
     core_routes: Router,
     /// Where the programs serve the calls from outside.
     addresses: Arc<Addresses>,
+    /// Whether the programs start and stop devices.
+    devices: watch::Sender<ProgramDevices>,
     /// How long a request of a program's plugin waits for a lane of it.
     returning: Duration,
     closing: CancellationToken,
@@ -179,7 +185,7 @@ pub async fn run<IO>(io: IO, release: Vec<PathBuf>) -> Result<(), ProcessError>
 where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let process = Process::start(release, false).await?;
+    let process = Process::start(release).await?;
     // Whatever comes over the connection is the program's.
     let app = routes(process.clone()).layer(Extension(Authorized));
     tracing::info!(event = "process.serving", "the process serves its program");
@@ -197,12 +203,12 @@ where
 
 impl Process {
     /// Starts the process's services, with the release's plugins, which
-    /// each program's declarations add to; `listens` for one on its own,
-    /// which runners dial.
-    async fn start(release: Vec<PathBuf>, listens: bool) -> Result<Arc<Self>, ProcessError> {
+    /// each program's declarations add to.
+    async fn start(release: Vec<PathBuf>) -> Result<Arc<Self>, ProcessError> {
         let release = Arc::new(ReleaseFiles::read(release).await?);
         let cores = Arc::new(OpenCores::new());
         let addresses = Arc::new(Addresses::default());
+        let devices = watch::Sender::new(ProgramDevices::default());
         // The process is reached from outside at its programs' addresses
         // alone: it has no public URL, so its cores show no device a
         // command that dials it, and lend no entry under its name.
@@ -211,7 +217,6 @@ impl Process {
         let subscriptions_machine = MachineSlot::default();
         let runners = RunnerTuning::default();
         let returning = runners.returning;
-        let claims = Arc::new(PendingClaims::new(RecordedTokens, runners.claims_per_minute));
         // The process keeps no directory of its own, and several may run on
         // one machine: each takes a directory of its own for its plugins.
         let own = std::env::temp_dir().join(format!("jush-core-{}", std::process::id()));
@@ -257,7 +262,8 @@ impl Process {
         let opener = ProcessOpener {
             cores: cores.clone(),
             addresses: addresses.clone(),
-            claims: listens.then(|| claims.clone()),
+            devices: devices.subscribe(),
+            returning,
         };
         let pool = match ShardPool::start(
             ShardPlacement::Threads(NonZeroUsize::MIN),
@@ -281,7 +287,6 @@ impl Process {
             sources: Arc::default(),
             uploads: Arc::default(),
             pages: PageTuning::default(),
-            claims,
         };
         let closing = CancellationToken::new();
         let reaping_uploads = tokio::spawn(crate::attachments::reap_uploads(api.uploads.clone(), closing.clone()));
@@ -293,6 +298,7 @@ impl Process {
             release,
             core_routes,
             addresses,
+            devices,
             returning,
             closing,
             pool: Mutex::new(Some(pool)),
@@ -300,11 +306,9 @@ impl Process {
         }))
     }
 
-    /// Closes every core, then the services; the runners waiting to be
-    /// paired go.
+    /// Closes every core, then the services.
     async fn close(&self) {
         self.closing.cancel();
-        self.api.claims.close();
         let reaping_uploads = self.reaping_uploads.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(reaping) = reaping_uploads {
             let _ = reaping.await;
@@ -346,7 +350,6 @@ fn core_routes(api: Api, release: Arc<ReleaseFiles>, closing: CancellationToken)
             any(crate::connection::connect).layer(Extension(Closing(closing))),
         )
         .merge(crate::public_routes())
-        .route("/devices", post(devices::create))
         .route("/devices/{id}/runner", connect(devices::channel))
         .route_layer(middleware::from_fn(crate::page::gate))
         .fallback(no_route)
@@ -365,6 +368,7 @@ fn routes(process: Arc<Process>) -> Router {
         .route("/cores/{id}", delete(close))
         .route("/addresses", put(addresses::declare))
         .route("/sign-ins", post(addresses::complete_sign_in))
+        .route("/devices", put(keeper::declare))
         // A route with parameters would give them to the core's routes too.
         .fallback(core_call)
         .with_state(process)

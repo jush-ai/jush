@@ -53,7 +53,7 @@
 //!   | <-- "Paired as DESKTOP-PLU; attached as DESKTOP-PLU"
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::rc::{Rc, Weak};
 
@@ -73,8 +73,7 @@ use jush_shared_types::{
     StreamKind, Timestamp,
     output::{Cell, Fields, Table, warning},
 };
-use jush_core_devices::claims::ClaimOptions;
-use jush_web_api_protocol::devices::{DeviceKind, DeviceState};
+use jush_web_api_protocol::devices::DeviceState;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
@@ -271,6 +270,33 @@ pub fn device_group(core: Weak<dyn DeviceCore>) -> GroupBuilder {
         )
 }
 
+/// The name of the user's Cloud.
+const CLOUD: &str = "Cloud";
+
+/// What `jush device pair` asks beside its code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairOptions {
+    /// The user's paired device whose place the runner takes, which keeps
+    /// its id, name, projects, conversations and forwards; none to pair a
+    /// new device.
+    pub replace: Option<DeviceId>,
+    /// Whether the device is revoked once it has been offline for the
+    /// ephemeral grace window.
+    pub ephemeral: bool,
+}
+
+/// What whoever runs the core keeps of the user's devices that `jush device`
+/// tells the agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceFacts {
+    /// The user's Cloud, once it is made.
+    pub cloud: Option<DeviceId>,
+    /// The devices revoked by themselves once they are offline.
+    pub ephemeral: BTreeSet<DeviceId>,
+    /// The devices whose runners replace themselves now.
+    pub updating: BTreeSet<DeviceId>,
+}
+
 /// A device a device name or id names: the device, and the name the user
 /// knows it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,8 +313,8 @@ pub struct NamedDevice {
 ///
 /// 1. A device of the conversation, by the name it goes by there or its id.
 /// 2. A device, by its id.
-/// 3. A paired device, by its name.
-/// 4. The user's Cloud, by `Cloud`, which makes its device on its first use.
+/// 3. A device, by its name; the user's Cloud, by `Cloud`, is made on its
+///    first use.
 pub async fn resolve_device(
     core: &dyn DeviceCore,
     conversation: &ConversationId,
@@ -383,39 +409,31 @@ async fn devices_named(
             found.push(named);
         }
     };
-    let cloud = store.managed_device().await.map_err(failed)?;
-    let is_cloud = |device: &DeviceId| cloud.as_ref().is_some_and(|cloud| cloud.id == *device);
+    let mut cloud = core.device_facts().await.map_err(failed)?.cloud;
+    if cloud.is_none() && wanted == CLOUD {
+        cloud = Some(core.cloud_device().await.map_err(RpcError::Failed)?);
+    }
+    let is_cloud = |device: &DeviceId| cloud.as_ref() == Some(device);
     for reached in reachable(core, conversation).await? {
         if reached.name == wanted || reached.device.as_str() == wanted {
             push(NamedDevice {
                 cloud: is_cloud(&reached.device),
-                name: if is_cloud(&reached.device) { "Cloud".to_owned() } else { reached.name },
+                name: reached.name,
                 device: reached.device,
             });
         }
     }
-    let paired = store.paired_devices().await.map_err(failed)?;
-    for device in paired.iter().filter(|device| device.id.as_str() == wanted || device.name == wanted) {
-        push(NamedDevice {
-            device: device.id.clone(),
-            name: device.name.clone(),
-            cloud: false,
-        });
-    }
-    let cloud = match cloud {
-        Some(cloud) if cloud.id.as_str() == wanted => Some(cloud),
-        _ if wanted == "Cloud" => {
-            let cloud_failed = |error: crate::cloud::CloudError| RpcError::Failed(error.to_string());
-            Some(crate::cloud::cloud_of(core).map_err(cloud_failed)?.cloud_device().await.map_err(cloud_failed)?)
+    let mut devices = store.devices().await.map_err(failed)?;
+    // The Cloud comes after a paired device of its name.
+    devices.sort_by_key(|device| is_cloud(&device.id));
+    for device in devices {
+        if device.id.as_str() == wanted || device.name == wanted {
+            push(NamedDevice {
+                cloud: is_cloud(&device.id),
+                device: device.id,
+                name: device.name,
+            });
         }
-        _ => None,
-    };
-    if let Some(cloud) = cloud {
-        push(NamedDevice {
-            device: cloud.id,
-            name: "Cloud".to_owned(),
-            cloud: true,
-        });
     }
     Ok(found)
 }
@@ -445,17 +463,12 @@ where
 pub(crate) struct DeviceNames(Vec<jush_core_store::devices::DeviceRecord>);
 
 impl DeviceNames {
-    /// The name of device `id`: `Cloud` for the Cloud, the id for a device the
-    /// user no longer has.
+    /// The name of device `id`, the id for a device the user no longer has.
     pub(crate) fn name(&self, id: &DeviceId) -> String {
         self.0
             .iter()
             .find(|device| device.id == *id)
-            .map(|device| match device.kind {
-                DeviceKind::Managed => "Cloud".to_owned(),
-                DeviceKind::User => device.name.clone(),
-            })
-            .unwrap_or_else(|| id.to_string())
+            .map_or_else(|| id.to_string(), |device| device.name.clone())
     }
 
     /// How the runners of devices `one` and `other` may talk; through the
@@ -468,12 +481,9 @@ impl DeviceNames {
     }
 }
 
-/// The user's devices, paired devices and the Cloud, for naming them.
+/// The user's devices, for naming them.
 pub(crate) async fn device_names(core: &dyn DeviceCore) -> Result<DeviceNames, RpcError> {
-    let store = core.store();
-    let failed = |error: jush_core_store::StorageError| RpcError::Failed(error.to_string());
-    let mut devices = store.paired_devices().await.map_err(failed)?;
-    devices.extend(store.managed_device().await.map_err(failed)?);
+    let devices = core.store().devices().await.map_err(|error| RpcError::Failed(error.to_string()))?;
     Ok(DeviceNames(devices))
 }
 
@@ -542,14 +552,13 @@ fn role_word(role: DeviceRole) -> &'static str {
     }
 }
 
-/// What a device is to the user as `list` shows it: the Cloud, or a paired
-/// device, with its state.
-fn device_state(kind: DeviceKind, state: DeviceState) -> &'static str {
-    match (kind, state) {
-        (_, DeviceState::Online) => "online",
-        (_, DeviceState::Updating) => "updating",
-        (DeviceKind::Managed, DeviceState::Offline) => "stopped",
-        (DeviceKind::User, DeviceState::Offline) => "offline",
+/// The state of `device` as `list` shows it.
+fn device_state(facts: &DeviceFacts, device: &DeviceId, state: DeviceState) -> &'static str {
+    match state {
+        DeviceState::Online => "online",
+        DeviceState::Offline if facts.cloud.as_ref() == Some(device) => "stopped",
+        DeviceState::Offline if facts.updating.contains(device) => "updating",
+        DeviceState::Offline => "offline",
     }
 }
 
@@ -642,37 +651,28 @@ async fn listed_devices(
     let reached = reachable(core, conversation).await?;
     let store = core.store();
     let failed = |error: jush_core_store::StorageError| RpcError::Failed(error.to_string());
-    let cloud = store
-        .managed_device()
-        .await
-        .map_err(failed)?;
-    let paired = store
-        .paired_devices()
-        .await
-        .map_err(failed)?;
+    let facts = core.device_facts().await.map_err(failed)?;
+    let mut devices = store.devices().await.map_err(failed)?;
+    // The Cloud comes first.
+    devices.sort_by_key(|device| facts.cloud.as_ref() != Some(&device.id));
     let now = core.clock().now();
-    let mut listed: Vec<(Option<DeviceRole>, ListedDevice)> = cloud
+    let mut listed: Vec<(Option<DeviceRole>, ListedDevice)> = devices
         .iter()
-        .chain(&paired)
         .map(|device| {
             let reach = reached.iter().find(|reach| reach.device == device.id);
-            let name = match (reach, device.kind) {
-                (Some(reach), DeviceKind::User) => reach.name.clone(),
-                (None, DeviceKind::User) => device.name.clone(),
-                (_, DeviceKind::Managed) => "Cloud".to_owned(),
-            };
+            let name = reach.map_or_else(|| device.name.clone(), |reach| reach.name.clone());
             (
                 reach.map(|reach| reach.role),
                 ListedDevice {
                     name,
                     id: device.id.to_string(),
-                    status: device_state(device.kind, core.devices().state(&device.id)),
+                    status: device_state(&facts, &device.id, core.devices().state(&device.id)),
                     role: reach.map(|reach| role_word(reach.role)),
                     directory: reach.map(|reach| reach.path.clone()).filter(|path| !path.is_empty()),
                     machine: Machine::of(device, core.devices().link(&device.id).as_ref(), now),
-                    runner: device.runner_version.clone(),
+                    runner: device.report.as_ref().map(|report| report.version.clone()),
                     last_seen: device.last_seen_at,
-                    ephemeral: device.ephemeral,
+                    ephemeral: facts.ephemeral.contains(&device.id),
                 },
             )
         })
@@ -683,7 +683,7 @@ async fn listed_devices(
         Some(DeviceRole::Agent) => 2,
         None => 3,
     });
-    Ok((listed.into_iter().map(|(_, listed)| listed).collect(), cloud.is_some()))
+    Ok((listed.into_iter().map(|(_, listed)| listed).collect(), facts.cloud.is_some()))
 }
 
 /// Prints `value` as one JSON value.
@@ -780,7 +780,7 @@ async fn pair(core: Rc<dyn DeviceCore>, call: Call<PairArgs>, port: RpcPort) -> 
             {
                 return Err(RpcError::Failed("only the main agent can replace a device".into()));
             }
-            if wanted == "Cloud" {
+            if wanted == CLOUD {
                 return Err(RpcError::Failed("the Cloud cannot be replaced by pairing".into()));
             }
             let named = resolve_unique_device(&*core, &conversation, &wanted).await?;
@@ -797,12 +797,13 @@ async fn pair(core: Rc<dyn DeviceCore>, call: Call<PairArgs>, port: RpcPort) -> 
         }
         None => None,
     };
-    let options = ClaimOptions {
+    let ephemeral = ephemeral.unwrap_or(false);
+    let options = PairOptions {
         replace: replace_target.as_ref().map(|named| named.device.clone()),
-        ephemeral: ephemeral.unwrap_or(false),
+        ephemeral,
     };
     let device = core.pair(&code, options).await.map_err(RpcError::Failed)?;
-    let ephemeral_note = if device.ephemeral {
+    let ephemeral_note = if ephemeral {
         " (ephemeral; revoked after 10 min offline)"
     } else {
         ""
@@ -880,7 +881,7 @@ async fn revoke(
             "only the main agent can revoke a device".into(),
         ));
     }
-    if wanted == "Cloud" {
+    if wanted == CLOUD {
         return Err(RpcError::Failed("the Cloud cannot be revoked".into()));
     }
     let named = resolve_unique_device(&*core, &conversation, &wanted).await?;
@@ -966,7 +967,7 @@ async fn move_to(core: Rc<dyn DeviceCore>, call: Call<MoveArgs>, port: RpcPort) 
     } = call;
     let conversation = conversation_of(&invocation)?;
     let subagent = invocation.caller.as_ref().map(|caller| &caller.node).filter(|node| **node != root_of(&conversation));
-    // Refused before the device is looked at, which may wake the Cloud.
+    // Refused before the device is looked at, which may start it.
     if let Some(node) = subagent {
         core.agent_may_move(&conversation, node).map_err(RpcError::Failed)?;
     }
@@ -974,15 +975,9 @@ async fn move_to(core: Rc<dyn DeviceCore>, call: Call<MoveArgs>, port: RpcPort) 
     if let Some(node) = subagent {
         return move_agent(&*core, &conversation, node, &named, &directory, &port).await;
     }
-    let target = if named.cloud {
-        ConversationTarget::Cloud {
-            path: Some(directory),
-        }
-    } else {
-        ConversationTarget::Device {
-            device_id: named.device,
-            path: directory,
-        }
+    let target = ConversationTarget {
+        device: named.device,
+        path: Some(directory),
     };
     let cancel = CancellationToken::new();
     let moving = core.move_conversation(&conversation, target, &cancel);
@@ -996,7 +991,7 @@ async fn move_to(core: Rc<dyn DeviceCore>, call: Call<MoveArgs>, port: RpcPort) 
     match moved.map_err(|refusal| RpcError::Failed(refusal.to_string()))? {
         None => port.stdout("This conversation runs there already.\n").await?,
         Some(switched) => {
-            port.stdout(format!("Moved to {} ({}).\n", named.name, switched.switch.to.path()))
+            port.stdout(format!("Moved to {} ({}).\n", named.name, switched.switch.to.path))
                 .await?;
         }
     }
@@ -1037,21 +1032,16 @@ async fn move_agent(
     let failed = |error: &dyn std::fmt::Display| RpcError::Failed(error.to_string());
     let record = core.owned_conversation(conversation).await.map_err(|error| failed(&error))?;
     let target = core.resolve_target(&record).await.map_err(|error| failed(&error))?;
-    let stays = match target.device() {
-        Some(device) => {
-            let cloud = core.store().managed_device().await.map_err(|error| failed(&error))?;
-            if cloud.is_some_and(|cloud| cloud.id == *device) {
-                "the Cloud".to_owned()
-            } else {
-                core
-                    .store()
-                    .device(device.clone())
-                    .await
-                    .map_err(|error| failed(&error))?
-                    .map_or_else(|| device.to_string(), |device| device.name)
-            }
-        }
-        None => "the Cloud".to_owned(),
+    let cloud = core.device_facts().await.map_err(|error| failed(&error))?.cloud;
+    let stays = if cloud.as_ref() == Some(&target.device) {
+        "the Cloud".to_owned()
+    } else {
+        core
+            .store()
+            .device(target.device.clone())
+            .await
+            .map_err(|error| failed(&error))?
+            .map_or_else(|| target.device.to_string(), |device| device.name)
     };
     let placement = Placement {
         device: Some(named.device.to_string()),
@@ -1061,7 +1051,7 @@ async fn move_agent(
     let moved = if named.cloud { "the Cloud".to_owned() } else { named.name.clone() };
     port.stdout(format!(
         "Moved you to {moved} ({checked}); this conversation stays on {stays} ({}).\n",
-        target.path()
+        target.path
     ))
     .await?;
     Ok(0)
@@ -1082,27 +1072,16 @@ async fn current(
         .resolve_target(&record)
         .await
         .map_err(|error| RpcError::Failed(error.to_string()))?;
-    let directory = Some(target.path().to_owned()).filter(|path| !path.is_empty());
-    let shown = match target.device() {
-        None => CurrentDevice {
-            name: "Cloud".to_owned(),
-            id: None,
-            status: "not allocated",
-            directory,
-        },
-        Some(device) => {
-            let name = store
-                .device(device.clone())
-                .await
-                .map_err(|error| RpcError::Failed(error.to_string()))?
-                .map_or_else(|| device.to_string(), |device| device.name);
-            CurrentDevice {
-                name,
-                id: Some(device.to_string()),
-                status: if core.devices().online(device) { "online" } else { "offline" },
-                directory,
-            }
-        }
+    let name = store
+        .device(target.device.clone())
+        .await
+        .map_err(|error| RpcError::Failed(error.to_string()))?
+        .map_or_else(|| target.device.to_string(), |device| device.name);
+    let shown = CurrentDevice {
+        name,
+        id: target.device.to_string(),
+        status: if core.devices().online(&target.device) { "online" } else { "offline" },
+        directory: target.path,
     };
     if call.invocation.json {
         return print_json(&port, &shown).await;
@@ -1110,9 +1089,9 @@ async fn current(
     let mut fields = Fields::new();
     fields
         .field("Name", shown.name.as_str())
-        .field("ID", shown.id.as_deref())
+        .field("ID", shown.id.as_str())
         .field("Status", shown.status)
-        .field("Directory", shown.directory.as_deref());
+        .field("Directory", shown.directory.as_str());
     port.stdout(fields.render()).await?;
     Ok(0)
 }
@@ -1121,12 +1100,12 @@ async fn current(
 #[derive(Serialize, JsonSchema)]
 struct CurrentDevice {
     name: String,
-    /// Its device's id; null for a Cloud not allocated yet.
-    id: Option<String>,
-    /// `online`, `offline` or `not allocated`.
+    /// Its device's id.
+    id: String,
+    /// `online` or `offline`.
     status: &'static str,
-    /// Where its commands start; null for the home directory.
-    directory: Option<String>,
+    /// Where its commands start.
+    directory: String,
 }
 
 async fn shell(

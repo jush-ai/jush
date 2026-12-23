@@ -2,14 +2,15 @@
 //! right as they open.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
 use jush_core_store::store::CoreStore;
 use jush_core_store::{StorageError, sqlite};
 use jush_shared_types::Timestamp;
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use rusqlite::Connection;
 
-use crate::places::{self, Places};
+use crate::places::{self, Places, session_of};
 use crate::schema::PRODUCT;
 
 /// The name of the database in the data directory of its user's core.
@@ -24,6 +25,8 @@ pub const PRODUCT_DATABASE: &str = "product.sqlite";
 pub struct ProductStore {
     db: tokio_rusqlite::Connection,
     core: CoreStore,
+    /// The user's Cloud, set once: its row stays for as long as the user.
+    pub(crate) cloud: Arc<OnceLock<DeviceId>>,
 }
 
 /// What [`ProductStore::settle`] put right.
@@ -47,15 +50,24 @@ impl ProductStore {
     pub async fn open(core: CoreStore) -> Result<Self, StorageError> {
         let path = core.directory().join(PRODUCT_DATABASE);
         let db = tokio_rusqlite::Connection::open(&path).await?;
-        let store = Self { db, core };
-        store.call(move |connection, now| {
-            PRODUCT.prepare_new(connection)?;
-            sqlite::configure(connection)?;
-            PRODUCT.apply(connection, &path, &())?;
-            places::prepare(connection)?;
-            crate::workspaces::ensure_first(connection, now)
-        })
-        .await?;
+        let store = Self {
+            db,
+            core,
+            cloud: Arc::default(),
+        };
+        let cloud = store
+            .call(move |connection, now| {
+                PRODUCT.prepare_new(connection)?;
+                sqlite::configure(connection)?;
+                PRODUCT.apply(connection, &path, &())?;
+                places::prepare(connection)?;
+                crate::workspaces::ensure_first(connection, now)?;
+                crate::devices::cloud(connection)
+            })
+            .await?;
+        if let Some(cloud) = cloud {
+            store.cloud.get_or_init(|| cloud);
+        }
         Ok(store)
     }
 
@@ -78,7 +90,15 @@ impl ProductStore {
     ///   directory again, and what it saved for later in the project's list
     ///   where the project keeps one.
     /// - An archived conversation is released.
+    /// - A device the core does not have goes, with its projects.
+    /// - A device whose removal took its row goes from the core.
     pub async fn settle(&self) -> Result<Settled, StorageError> {
+        let rows: BTreeSet<DeviceId> = self.devices().await?.into_iter().map(|row| row.id).collect();
+        for device in self.core.devices().await? {
+            if !rows.contains(&device.id) {
+                self.core.delete_device(device.id).await?;
+            }
+        }
         let conversations = self.core.conversation_ids().await?;
         // A Fork or a creation with a history that is under way has its row
         // before its conversation.
@@ -89,6 +109,7 @@ impl ProductStore {
             .placed(None, move |connection, now| {
                 let transaction = connection.transaction()?;
                 let mut settled = crate::conversations::settle(&transaction, &conversations, &coming, now)?;
+                crate::devices::settle(&transaction, &devices)?;
                 crate::projects::settle(&transaction, &devices, now)?;
                 settled.joined = crate::saved::settle(&transaction, now)?;
                 let archived = crate::conversations::archived_ones(&transaction)?;
@@ -117,7 +138,9 @@ impl ProductStore {
         of: Option<&ConversationId>,
         work: impl FnOnce(&mut Connection, Timestamp) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, StorageError> {
-        let places: Places = self.core.conversation_directories(of.cloned()).await?;
+        let mut places: Places = self.core.conversation_directories(of.cloned()).await?;
+        let cloud = self.cloud();
+        places.retain(|_, place| cloud.as_ref() != Some(&place.device) || session_of(&place.path).is_none());
         self.call(move |connection, now| {
             places::enter(connection, &places)?;
             work(connection, now)

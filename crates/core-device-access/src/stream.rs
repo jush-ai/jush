@@ -7,10 +7,10 @@
 //! edge relays them under the stream's lease, as it does a file transfer. A
 //! one-shot call sends no input and reads its JSON answer to its end.
 //!
-//! Neither wakes a stopped Cloud unless the call is work the user starts: a
-//! stopped Cloud holds none of the state a stream shows, so the page learns
+//! Neither starts a stopped device unless the call is work the user starts: a
+//! stopped device holds none of the state a stream shows, so the page learns
 //! that the device is stopped. Work the user starts from the view, such as
-//! opening a new conversation browser tab, is ordinary demand and wakes it.
+//! opening a new conversation browser tab, is ordinary demand and starts it.
 //!
 //! An open stream is the conversation's activity while its page watches it,
 //! and so is a call that operates the device. A stream the page keeps open

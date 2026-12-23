@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use jush_core::Core;
@@ -32,7 +33,6 @@ use jush_core::services::{CoreServices, MigrationBlobs};
 use jush_core::start_passes::take_up;
 use jush_core::starter::Starter;
 use jush_core_blobs::store::Storage;
-use jush_core_devices::claims::PendingClaims;
 use jush_core_providers::vault::entries::VaultStores;
 use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
@@ -41,15 +41,18 @@ use jush_core_store::seal::{CoreSecret, VaultKey};
 use jush_core_store::store::{CORE_DATABASE, CoreStore};
 use jush_core_store::tokens::TokenHash;
 use jush_shared_artifacts::{Mode, Permissions, Publication};
+use jush_web_api_protocol::cores::ProgramDevices;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ProxyId, UserId};
 use jush_web_api_protocol::settings::{InstanceMode, SubscriptionMachines};
 use futures_util::future::BoxFuture;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::addresses::Addresses;
+use super::keeper::ProgramKeeper;
 use super::program::ProgramStarter;
+use crate::device_lanes::DeviceLanes;
 use crate::error::ApiError;
 use crate::plugin_lanes::PluginLanes;
 
@@ -115,6 +118,8 @@ struct Held {
     _closed_when_dropped: DropGuard,
     /// The lanes of the programs' plugins.
     plugin_lanes: Arc<PluginLanes>,
+    /// The lanes on which the programs start and stop its devices.
+    device_lanes: Arc<DeviceLanes>,
 }
 
 /// What a call of a serving core's routes is given of it.
@@ -123,6 +128,7 @@ pub(crate) struct Serving {
     pub(crate) closing: CancellationToken,
     pub(crate) closed: CancellationToken,
     pub(crate) plugin_lanes: Arc<PluginLanes>,
+    pub(crate) device_lanes: Arc<DeviceLanes>,
 }
 
 impl OpenCores {
@@ -167,6 +173,7 @@ impl OpenCores {
                 closing: core.closing.clone(),
                 closed: core.closed.clone(),
                 plugin_lanes: core.plugin_lanes.clone(),
+                device_lanes: core.device_lanes.clone(),
             }),
             _ => None,
         }
@@ -176,6 +183,14 @@ impl OpenCores {
     pub(crate) fn plugin_lanes(&self, id: &UserId) -> Option<Arc<PluginLanes>> {
         match self.slots().get(id) {
             Some(Slot::Held { core, .. }) => Some(core.plugin_lanes.clone()),
+            _ => None,
+        }
+    }
+
+    /// The device lanes of the core `id`, from its take-up to its close.
+    pub(crate) fn device_lanes(&self, id: &UserId) -> Option<Arc<DeviceLanes>> {
+        match self.slots().get(id) {
+            Some(Slot::Held { core, .. }) => Some(core.device_lanes.clone()),
             _ => None,
         }
     }
@@ -316,13 +331,15 @@ impl OpenCores {
                     closed: closed.clone(),
                     _closed_when_dropped: closed.drop_guard(),
                     plugin_lanes: Arc::default(),
+                    device_lanes: Arc::default(),
                 },
                 phase: Phase::TakingUp,
             },
         );
         services.vault.hold_core(id).await?;
-        services.returning.take(std::slice::from_ref(&store)).await?;
-        take_up(&[(id.clone(), store)], shards, services).await?;
+        let opened = [(id.clone(), store)];
+        services.returning.take(&opened).await?;
+        take_up(&opened, shards, services).await?;
         if let Some(Slot::Held { phase, .. }) = self.slots().get_mut(id) {
             *phase = Phase::Serving;
         }
@@ -540,9 +557,10 @@ impl VaultStores for OpenCores {
 pub(crate) struct ProcessOpener {
     pub(crate) cores: Arc<OpenCores>,
     pub(super) addresses: Arc<Addresses>,
-    /// The runners waiting to be paired, which an agent's `jush device pair`
-    /// claims; none for a process over stdio, which no runner dials.
-    pub(crate) claims: Option<Arc<PendingClaims>>,
+    /// Whether the programs start and stop devices.
+    pub(crate) devices: watch::Receiver<ProgramDevices>,
+    /// How long a call of a program waits for a lane of it.
+    pub(crate) returning: Duration,
 }
 
 impl Opener for ProcessOpener {
@@ -556,9 +574,8 @@ impl Opener for ProcessOpener {
     fn starter(&self, user: &UserId, core: Weak<Core>) -> Rc<dyn Starter> {
         Rc::new(ProgramStarter {
             user: user.clone(),
-            core,
             addresses: self.addresses.clone(),
-            claims: self.claims.clone(),
+            keeper: Rc::new(ProgramKeeper::new(user.clone(), core, self.cores.clone(), self.devices.clone(), self.returning)),
         })
     }
 

@@ -180,23 +180,6 @@ async fn open_for_plugins(
     Ok(())
 }
 
-/// Opens the core of each user with an ephemeral device, whose opening arms
-/// the expiry of each one offline. A server runs it once its listener takes
-/// runners again, so a runner that was online before the stop connects
-/// before its device's expiry looks at it.
-pub async fn open_for_ephemeral_devices(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(), StorageError> {
-    for (user, store) in cores {
-        if store.ephemeral_devices().await?.is_empty() {
-            continue;
-        }
-        // A core that cannot be reached arms them at its next call.
-        if let Err(error) = shards.of(user).call(|_, _| async {}).await {
-            tracing::warn!(event = "ephemeral_devices.start_failed", %user, %error, "a core with ephemeral devices did not open");
-        }
-    }
-    Ok(())
-}
-
 /// Starts the core of each user with a running job, whose start follows
 /// them.
 async fn start_media_followers(

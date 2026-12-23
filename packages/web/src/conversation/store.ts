@@ -81,7 +81,7 @@ import { ApiError, REQUEST_ID_HEADER, apiRequest, jsonBody, logReadAnswered, log
 import { readSaved } from '../api/saved'
 import type { z } from 'zod'
 import { loadDraft } from '../api/drafts'
-import { conversationAnswers } from '../api/listed'
+import { conversationAnswers, conversationChanges } from '../api/listed'
 import { programPage } from '../program-page'
 import { reportSuggestedReplyUsed } from '../api/suggested-replies'
 import {
@@ -2603,7 +2603,7 @@ export const useConversations = defineStore('conversations', () => {
       {
         method: 'PATCH',
         signal: lifetime.signal,
-        ...jsonBody(changes),
+        ...jsonBody(conversationChanges(changes)),
       },
     )
     const result = await readResponse(response, conversationAnswers().update)

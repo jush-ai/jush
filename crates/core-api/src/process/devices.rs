@@ -1,5 +1,5 @@
-//! A program's devices: it makes one, then carries its runner's bytes to the
-//! process over a channel of the program's own, such as `docker exec` of a
+//! A program's devices: it carries a device's runner's bytes to the process
+//! over a channel of the program's own, such as `docker exec` of a
 //! `jush-runner run --stdio`.
 //!
 //! ```text
@@ -29,11 +29,10 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Router};
 use jush_core_devices::devices::RunnerSocket;
 use jush_core_devices::packages::ARTIFACT_ROUTE;
 use jush_runner_protocol::wire::{LINK_FRAME_BYTES, Watched, WriteProgress};
-use jush_web_api_protocol::devices::{DeviceAnswer, DeviceKind};
 use hyper::ext::Protocol;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
@@ -47,21 +46,9 @@ use crate::caller::{CallerOf, Principal};
 use crate::error::ApiError;
 use crate::runners::{RunnerDevice, RunnerOf};
 
-/// `POST /devices`: makes a device, 201 with it.
-pub(crate) async fn create(
-    State(state): State<Api>,
-    Principal(user): Principal,
-) -> Result<(StatusCode, Json<DeviceAnswer>), ApiError> {
-    let device = state
-        .shards
-        .of(&user)
-        .call(|core, _| async move { core.create_device().await })
-        .await??;
-    Ok((StatusCode::CREATED, Json(DeviceAnswer { device })))
-}
-
-/// `CONNECT /devices/{id}/runner`, with `:protocol` `h2c`: the device's
-/// channel, on which the process serves its runner's routes once it
+/// `CONNECT /devices/{id}/runner`, with `:protocol` `h2c`: the channel of
+/// the device, which its runner's hello makes when the core has none of the
+/// id, on which the process serves its runner's routes once it
 /// answers 200.
 pub(crate) async fn channel(
     State(state): State<Api>,
@@ -75,9 +62,9 @@ pub(crate) async fn channel(
     if protocol != Some(CHANNEL_PROTOCOL) {
         return Ok(super::no_route(request).await);
     }
-    let record = crate::devices::owned_device(&state, &owner, &device, Some(DeviceKind::User)).await?;
+    let id = crate::devices::device_named(&device)?;
     let upgrade = hyper::upgrade::on(&mut request);
-    let device = RunnerDevice { owner, id: record.id };
+    let device = RunnerDevice { owner, id };
     let span = tracing::info_span!("runner_channel", device_id = %device.id);
     let core_closed = caller.core_closed();
     let deadline = state.services.runners.hello_deadline;

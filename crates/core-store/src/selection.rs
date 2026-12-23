@@ -1,223 +1,147 @@
-//! Where a conversation runs, as the core's store keeps it: the Cloud's
-//! directory of a conversation, a device's home, or another directory of a
-//! device.
+//! Where a conversation runs, as the core's store keeps it: a device and a
+//! directory there, none for the device's home.
 //!
-//! One rule turns a destination, a directory on a device, into one of them.
-//! Every move and a conversation's creation go through [`select`], in the
-//! transaction that writes the selection.
+//! One rule turns a directory a move or a creation names into the one kept:
+//! [`select`], in the transaction that writes it.
 //!
 //! # Directories
 //!
-//! A move names a directory, never a selection kind, so no conversation is
-//! kept as one in a directory while it runs in its device's home.
-//!
-//! A directory is known by its canonical path on its device, as the device resolves it
-//! when the move checks the directory: links followed, no trailing separator, the
-//! spelling the file system keeps (on Windows `C:/Users/alex/` and
-//! `c:\users\alex` are the one directory `C:\Users\alex`). The runner reports its
-//! home the same way, so a home reached through a link is still the home. A
-//! directory is kept as typed until its device names it at its first use
-//! (`CoreStore::name_directory`).
+//! - The device's home is kept as no directory, however it was named, so a
+//!   conversation in it follows the home its runner reports.
+//! - A directory is known by its canonical path on its device, as the device
+//!   resolves it: links followed, no trailing separator, the spelling the file
+//!   system keeps (on Windows `C:/Users/alex/` and `c:\users\alex` are the one
+//!   directory `C:\Users\alex`). It is kept as typed until its device names it
+//!   at its first use (`CoreStore::name_directory`).
+//! - A directory named from the home, such as `~/work`, is kept under it. While
+//!   the device never reported a home, it is kept as typed, and
+//!   [`settle_home`] puts it under the first one its runner reports.
 //!
 //! # Homes
 //!
-//! - A move to a device whose home was never reported is refused: a move needs the
-//!   device online, which reports it.
-//! - The home is kept with the device's record, so which directory is its home is
-//!   known while it is offline. The Cloud's is `/home/jush` until its runner first
-//!   reports.
-//! - When a report changes what an execution context said, the context advances,
-//!   so a node's next inference names the directory its shells really start in and
-//!   never hands on a path that does not exist on its device.
+//! The home is kept with the device's record, so which directory is its home is
+//! known while it is offline. When a report changes what an execution context
+//! said, the context advances, so a node's next inference names the directory
+//! its shells really start in.
 
 use std::collections::BTreeMap;
 
 use jush_device_paths::DevicePaths;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::conversations::ConversationTarget;
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use rusqlite::{Connection, params};
 
 use super::StorageError;
 use super::columns::{decode, instant};
 use super::conversation_index::{ExecutionTarget, advance_context};
-use super::devices::{DeviceRecord, cloud_device_in, device_in, managed_device_in, set_selection};
+use super::devices::device_in;
 use super::store::CoreStore;
 
-/// The Cloud's home directory, before its runner reports one.
-pub const CLOUD_HOME: &str = "/home/jush";
+/// The home of a device that never reported one, as a path names it.
+const HOME: &str = "~";
 
-/// A conversation's selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Selection {
-    /// On the user's Cloud, in a conversation's directory: its own,
-    /// `<home>/sessions/<id>`, without `path`, or after a Fork its
-    /// source's, another directory directly under `<home>/sessions`.
-    Cloud { path: Option<String> },
-    /// A device's home: a paired device's or the Cloud's.
-    Home { device_id: DeviceId },
-    /// Another directory of a device, a paired one or the Cloud. A
-    /// conversation whose device was revoked keeps its directory there, and
-    /// no longer runs.
-    Directory { device_id: DeviceId, path: String },
-}
-
-impl Selection {
-    /// The selection as a conversation's target reads, from `resolved`, what
-    /// it resolves to: the Cloud's directory of a conversation as it was
-    /// asked for, any other as the directory it is.
-    pub fn shown(&self, resolved: &ExecutionTarget) -> ConversationTarget {
-        match (self, resolved) {
-            (Self::Cloud { path }, _) => ConversationTarget::Cloud { path: path.clone() },
-            (_, ExecutionTarget::Cloud { path, .. }) => ConversationTarget::Cloud {
-                path: Some(path.clone()),
-            },
-            (_, ExecutionTarget::Device { device_id, path }) => ConversationTarget::Device {
-                device_id: device_id.clone(),
-                path: path.clone(),
-            },
-        }
-    }
-}
-
-/// Why a destination selects nothing.
+/// Why a destination selects nothing: the core has no device of the id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unselectable {
-    /// The user paired no device of the id.
-    DeviceNotFound,
-    /// The device's runner never reported its home, so whether the
-    /// directory is it is unknown.
-    HomeUnknown,
-}
+pub struct DeviceUnknown;
 
-/// The selection `to` names for the conversation `conversation`, by its
-/// directory: the Cloud's directory of a conversation, the device's home, or
-/// else the directory.
-///
-/// A Cloud directory makes the user's Cloud device when it was never made.
+/// `to` as a conversation keeps it: its directory trimmed, under the device's
+/// home when it is named from it, and none when it is the home.
 pub(crate) fn select(
     connection: &Connection,
-    conversation: &ConversationId,
     to: &ConversationTarget,
-    now: Timestamp,
-) -> Result<Result<Selection, Unselectable>, StorageError> {
-    match to {
-        ConversationTarget::Cloud { path: None } => Ok(Ok(Selection::Cloud { path: None })),
-        ConversationTarget::Cloud { path: Some(path) } => {
-            let cloud = cloud_device_in(connection, now)?;
-            Ok(select_directory(conversation, &cloud, path))
-        }
-        ConversationTarget::Device { device_id, path } => Ok(match device_in(connection, device_id)? {
-            Some(device) => select_directory(conversation, &device, path),
-            None => Err(Unselectable::DeviceNotFound),
-        }),
-    }
-}
-
-/// The selection of `path` on `device` for `conversation`: [`select`]'s
-/// rule for a directory.
-pub(crate) fn select_directory(
-    conversation: &ConversationId,
-    device: &DeviceRecord,
-    path: &str,
-) -> Result<Selection, Unselectable> {
-    let paths = device.platform.paths();
-    let path = directory(paths, path);
-    let home = match device.kind {
-        DeviceKind::Managed => {
-            let home = device.home.as_deref().unwrap_or(CLOUD_HOME);
-            let sessions = paths.join(home, "sessions");
-            if paths.parent(&path).as_deref() == Some(sessions.as_str()) {
-                let own = paths.join(&sessions, conversation.as_str());
-                let path = (path != own).then_some(path);
-                return Ok(Selection::Cloud { path });
-            }
-            home
-        }
-        DeviceKind::User => device.home.as_deref().ok_or(Unselectable::HomeUnknown)?,
+) -> Result<Result<ConversationTarget, DeviceUnknown>, StorageError> {
+    let Some(device) = device_in(connection, &to.device)? else {
+        return Ok(Err(DeviceUnknown));
     };
-    if path == directory(paths, home) {
-        return Ok(Selection::Home {
-            device_id: device.id.clone(),
-        });
+    Ok(Ok(ConversationTarget {
+        device: device.id,
+        path: to
+            .path
+            .as_deref()
+            .and_then(|path| directory(device.platform.paths(), device.home.as_deref(), path)),
+    }))
+}
+
+/// The directory `path` names on a device whose home is `home`, as a
+/// conversation keeps it; none for the home.
+fn directory(paths: DevicePaths, home: Option<&str>, path: &str) -> Option<String> {
+    let path = match home {
+        Some(home) => paths.from_home(home, path),
+        None => path.to_owned(),
+    };
+    let path = paths.trimmed(&path);
+    let home = home.map_or(HOME, |home| paths.trimmed(home));
+    (path != home).then(|| path.to_owned())
+}
+
+/// Puts each directory that conversations keep on `device` where its first
+/// home, `home`, says it is, in place of the home `expected` until then, and
+/// advances the context of each conversation that works there or in the home,
+/// and of each the device is attached to without a directory of its own.
+/// Answers those that work on the device.
+pub(crate) fn settle_home(
+    connection: &Connection,
+    device: &DeviceId,
+    paths: DevicePaths,
+    expected: Option<&str>,
+    home: &str,
+) -> Result<Vec<ConversationId>, StorageError> {
+    let settle = |path: &str| {
+        let typed = expected.map_or_else(|| path.to_owned(), |expected| paths.written_from_home(expected, path));
+        directory(paths, Some(home), &typed)
+    };
+    let kept = connection
+        .prepare("SELECT id, target_path FROM conversations WHERE target_device_id = ?1")?
+        .query_map([device.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut moved = Vec::new();
+    for (id, path) in kept {
+        let settled = path.as_deref().and_then(settle);
+        // One in the home names it from now on.
+        if settled.is_some() && settled == path {
+            continue;
+        }
+        connection.execute("UPDATE conversations SET target_path = ?2 WHERE id = ?1", params![id, settled])?;
+        let id = decode("conversations", "id", ConversationId::try_from(id))?;
+        advance_context(connection, &id)?;
+        moved.push(id);
     }
-    Ok(Selection::Directory {
-        device_id: device.id.clone(),
-        path,
-    })
+    let attached = connection
+        .prepare("SELECT conversation_id, cwd FROM conversation_devices WHERE device_id = ?1")?
+        .query_map([device.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (conversation, cwd) in attached {
+        let settled = cwd.as_deref().and_then(settle);
+        if settled.is_some() && settled == cwd {
+            continue;
+        }
+        connection.execute(
+            "UPDATE conversation_devices SET cwd = ?3 WHERE conversation_id = ?1 AND device_id = ?2",
+            params![conversation, device.as_str(), settled],
+        )?;
+        advance_context(connection, &decode("conversation_devices", "conversation_id", ConversationId::try_from(conversation))?)?;
+    }
+    Ok(moved)
 }
 
-/// `path` as a selection keeps it: without a separator after its last
-/// component, so `/srv/app/` is the directory `/srv/app` is.
-pub(crate) fn directory(paths: DevicePaths, path: &str) -> String {
-    paths.trimmed(path).to_owned()
-}
-
-/// What the conversation `conversation` with `selection` resolves
-/// to: its device and the directory its work starts in. The Cloud's home is
-/// the one its runner last reported, `/home/jush` before it did.
+/// The device and the directory that work of a conversation with the target
+/// `target` starts in: the device's home as its runner last reported it, `~`
+/// before it did.
 pub(crate) fn execution_target(
     connection: &Connection,
-    conversation: &ConversationId,
-    selection: &Selection,
+    target: &ConversationTarget,
 ) -> Result<ExecutionTarget, StorageError> {
-    Ok(match selection {
-        Selection::Cloud { path } => {
-            let cloud = managed_device_in(connection)?;
-            let path = match path {
-                Some(path) => path.clone(),
-                None => {
-                    let home = cloud
-                        .as_ref()
-                        .and_then(|cloud| cloud.home.as_deref())
-                        .unwrap_or(CLOUD_HOME);
-                    DevicePaths::Posix.join(&DevicePaths::Posix.join(home, "sessions"), conversation.as_str())
-                }
-            };
-            ExecutionTarget::Cloud {
-                device_id: cloud.map(|cloud| cloud.id),
-                path,
-            }
-        }
-        Selection::Home { device_id } => {
-            let device = device_in(connection, device_id)?.ok_or_else(|| StorageError::Corrupt {
-                table: "conversations",
-                column: "target_device_id",
-                reason: format!("the home of device {device_id}, which is gone"),
-            })?;
-            match device.kind {
-                DeviceKind::Managed => ExecutionTarget::Cloud {
-                    path: device.home.unwrap_or_else(|| CLOUD_HOME.to_owned()),
-                    device_id: Some(device.id),
-                },
-                DeviceKind::User => ExecutionTarget::Device {
-                    path: device.home.ok_or_else(|| StorageError::Corrupt {
-                        table: "conversations",
-                        column: "target_kind",
-                        reason: format!("the home of device {device_id}, which never reported one"),
-                    })?,
-                    device_id: device.id,
-                },
-            }
-        }
-        Selection::Directory { device_id, path } => ExecutionTarget::Device {
-            device_id: device_id.clone(),
-            path: path.clone(),
-        },
+    let path = match &target.path {
+        Some(path) => path.clone(),
+        None => device_in(connection, &target.device)?
+            .and_then(|device| device.home)
+            .unwrap_or_else(|| HOME.to_owned()),
+    };
+    Ok(ExecutionTarget {
+        device: target.device.clone(),
+        path,
     })
-}
-
-/// The directory a conversation's target stores as typed, which its device
-/// names on its first use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TypedDirectory {
-    /// A directory on a device, which every conversation that works in it
-    /// shares.
-    Device { device: DeviceId, path: String },
-    /// A conversation's directory on the Cloud, the conversation's own
-    /// selection.
-    Cloud(String),
 }
 
 /// Where a conversation works, for one in a directory of a device other than
@@ -231,47 +155,37 @@ pub struct WorkPlace {
 }
 
 impl CoreStore {
-    /// Replaces the directory `typed` with `canonical`, as its device names
-    /// it: for each conversation that works in it, or for `conversation`
-    /// alone when it is its own selection on the Cloud. A directory that is
-    /// the device's home stays as typed. Answers the conversations whose
-    /// directory is now spelled otherwise, which their pages and agents
+    /// Replaces the directory `typed` on `device` with `canonical`, as the
+    /// device names it, for each conversation that works in it. A directory
+    /// that is the device's home stays as typed. Answers the conversations
+    /// whose directory is now spelled otherwise, which their pages and agents
     /// learn.
     pub async fn name_directory(
         &self,
-        conversation: ConversationId,
-        typed: TypedDirectory,
+        device: DeviceId,
+        typed: String,
         canonical: String,
     ) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            let named = match typed {
-                TypedDirectory::Cloud(path) => {
-                    let Some(record) = super::conversation_index::conversation_by_id(&transaction, &conversation)? else {
-                        return Ok(Vec::new());
-                    };
-                    let current = matches!(&record.target, Selection::Cloud { path: Some(current) } if *current == path);
-                    let canonical = DevicePaths::Posix.trimmed(&canonical).to_owned();
-                    if !current || canonical == path {
-                        return Ok(Vec::new());
-                    }
-                    set_selection(&transaction, &conversation, &Selection::Cloud { path: Some(canonical) })?;
-                    advance_context(&transaction, &conversation)?;
-                    vec![conversation]
-                }
-                TypedDirectory::Device { device, path } => {
-                    let Some(device) = device_in(&transaction, &device)? else {
-                        return Ok(Vec::new());
-                    };
-                    let paths = device.platform.paths();
-                    let canonical = paths.trimmed(&canonical).to_owned();
-                    let home = device.home.as_deref().map(|home| paths.trimmed(home));
-                    if canonical == path || home == Some(canonical.as_str()) {
-                        return Ok(Vec::new());
-                    }
-                    rename_directory(&transaction, &device.id, &path, &canonical)?
-                }
+            let Some(device) = device_in(&transaction, &device)? else {
+                return Ok(Vec::new());
             };
+            let paths = device.platform.paths();
+            let canonical = paths.trimmed(&canonical);
+            let home = device.home.as_deref().map(|home| paths.trimmed(home));
+            if canonical == typed || home == Some(canonical) {
+                return Ok(Vec::new());
+            }
+            let named = transaction
+                .prepare_cached(
+                    "UPDATE conversations SET target_path = ?3, context_version = context_version + 1
+                     WHERE target_device_id = ?1 AND target_path = ?2
+                     RETURNING id",
+                )?
+                .query_map(params![device.id.as_str(), typed, canonical], |row| row.get::<_, String>(0))?
+                .map(|id| decode("conversations", "id", ConversationId::try_from(id?)))
+                .collect::<Result<_, _>>()?;
             transaction.commit()?;
             Ok(named)
         })
@@ -280,7 +194,7 @@ impl CoreStore {
 
     /// Where each conversation that works in a directory of a device other
     /// than its home does, by its id, or `of` alone: what groups the
-    /// conversations of one directory. One whose device was revoked has no
+    /// conversations of one directory. One whose device was removed has no
     /// place.
     pub async fn conversation_directories(
         &self,
@@ -289,7 +203,7 @@ impl CoreStore {
         self.call(move |connection, _| {
             let mut statement = connection.prepare_cached(
                 "SELECT id, target_device_id, target_path, updated_at FROM conversations
-                 WHERE target_kind = 'device' AND target_device_id IN (SELECT id FROM devices)
+                 WHERE target_path IS NOT NULL AND target_device_id IN (SELECT id FROM devices)
                    AND (?1 IS NULL OR id = ?1)",
             )?;
             let mut rows = statement.query([of.as_ref().map(ConversationId::as_str)])?;
@@ -315,32 +229,11 @@ impl CoreStore {
             let Some(device) = device_in(connection, &device)? else {
                 return Ok(None);
             };
-            let paths = device.platform.paths();
-            let home = match device.kind {
-                DeviceKind::Managed => Some(device.home.as_deref().unwrap_or(CLOUD_HOME)),
-                DeviceKind::User => device.home.as_deref(),
+            let Some(home) = &device.home else {
+                return Ok(None);
             };
-            Ok(home.map(|home| directory(paths, home) == directory(paths, &path)))
+            Ok(Some(directory(device.platform.paths(), Some(home), &path).is_none()))
         })
         .await
     }
-}
-
-/// Spells the directory `from` on `device` as `to`, for each conversation that
-/// works in it, whose agents read it named anew; answers them.
-pub(crate) fn rename_directory(
-    connection: &Connection,
-    device: &DeviceId,
-    from: &str,
-    to: &str,
-) -> Result<Vec<ConversationId>, StorageError> {
-    connection
-        .prepare_cached(
-            "UPDATE conversations SET target_path = ?3, context_version = context_version + 1
-             WHERE target_kind = 'device' AND target_device_id = ?1 AND target_path = ?2
-             RETURNING id",
-        )?
-        .query_map(params![device.as_str(), from, to], |row| row.get::<_, String>(0))?
-        .map(|id| decode("conversations", "id", ConversationId::try_from(id?)))
-        .collect()
 }

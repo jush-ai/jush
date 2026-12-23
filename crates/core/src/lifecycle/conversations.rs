@@ -154,7 +154,7 @@ impl Core {
     }
 }
 
-/// The idle rule for a conversation on its paired devices.
+/// The idle rule for a conversation on its devices.
 struct ConversationIdle {
     core: Weak<Core>,
     id: ConversationId,

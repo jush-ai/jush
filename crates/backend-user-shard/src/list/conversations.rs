@@ -10,9 +10,8 @@ use jush_core_store::conversation_index::{Creation, RecordChange};
 use jush_core_sync::Part;
 use jush_conversation_lane_protocol::Refusal;
 use jush_web_api_protocol::conversations::{
-    ConversationMetadata, ConversationPatch, ConversationTarget, CreateConversation, FirstMessageAnswer,
+    ConversationMetadata, ConversationPatch, CreateConversation, FirstMessageAnswer,
 };
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, WorkspaceId};
 use jush_web_api_protocol::listed::{
@@ -21,6 +20,7 @@ use jush_web_api_protocol::listed::{
 };
 
 use super::lane::ARCHIVED;
+use super::targets::core_target;
 use super::{ConversationList, ListRefusal, listed_conversation, projects_marked};
 
 /// What a request to make a conversation came to.
@@ -52,11 +52,9 @@ pub async fn create(core: &Core, request: CreateListedConversation) -> Result<Ma
     let list = ConversationList::of(core);
     let _turn = list.creations.acquire(id.as_str().to_ascii_lowercase()).await;
     // A repeated request applies nothing, so what it names may be gone.
-    let target = match target {
-        Some(target) if core.store().conversation(id.clone()).await?.is_none() => {
-            Some(core_target(core, &workspace_id, target).await?)
-        }
-        _ => None,
+    let target = match core.store().conversation(id.clone()).await? {
+        Some(record) => record.target,
+        None => core_target(core, &id, &workspace_id, target).await?,
     };
     // One archived since the request made it starts no work.
     let archived = first_message.is_some() && list.store.archived(id.clone()).await? == Some(true);
@@ -86,7 +84,7 @@ pub async fn create(core: &Core, request: CreateListedConversation) -> Result<Ma
         Creation::Created(_) => Made::New,
         Creation::Existing(_) => Made::There,
         Creation::Unavailable => return Ok(Made::Unavailable),
-        Creation::Unselectable(reason) => return Err(ChangeRefusal::from(reason).into()),
+        Creation::DeviceUnknown => return Err(ChangeRefusal::DeviceNotFound.into()),
     };
     let (conversation, metadata) = shown(core, &id).await?.ok_or(ChangeRefusal::NotFound)?;
     let refused = archived.then(|| FirstMessageAnswer::Refused {
@@ -124,31 +122,6 @@ pub(super) async fn remove_unmade(core: &Core, id: &ConversationId) -> Result<()
         ConversationList::of(core).store.remove_conversation(id.clone()).await?;
     }
     Ok(())
-}
-
-/// Where the core runs a conversation of `workspace` whose list names
-/// `target`: a project is its directory, on its device or the Cloud.
-pub(crate) async fn core_target(
-    core: &Core,
-    workspace: &WorkspaceId,
-    target: ListedTarget,
-) -> Result<ConversationTarget, ListRefusal> {
-    let project_id = match target {
-        ListedTarget::Cloud { path } => return Ok(ConversationTarget::Cloud { path }),
-        ListedTarget::Device { device_id, path } => return Ok(ConversationTarget::Device { device_id, path }),
-        ListedTarget::Project { project_id } => project_id,
-    };
-    let project = ConversationList::of(core)
-        .store
-        .project(project_id)
-        .await?
-        .filter(|project| project.workspace == *workspace && !project.deleted)
-        .ok_or(ListRefusal::ProjectNotFound)?;
-    let device = core.store().device(project.device.clone()).await?.ok_or(ListRefusal::ProjectNotFound)?;
-    Ok(match device.kind {
-        DeviceKind::Managed => ConversationTarget::Cloud { path: Some(project.path) },
-        DeviceKind::User => ConversationTarget::Device { device_id: project.device, path: project.path },
-    })
 }
 
 /// The user's conversation `id` as the list shows it, with its metadata.
@@ -249,7 +222,7 @@ async fn change_in_core(
     }
     let mut refused = None;
     if let Some(target) = target {
-        match core_target(core, workspace, target).await {
+        match core_target(core, id, workspace, Some(target)).await {
             Ok(target) => settings.target = Some(target),
             Err(refusal) => refused = Some(result(ListedField::Target, Err(refusal))),
         }

@@ -18,7 +18,7 @@
 //!
 //! - A device its owner removed refuses the request: the entry fails until
 //!   another is chosen.
-//! - An offline device, or a stopped Cloud, which no request wakes, refuses it
+//! - An offline device, or a stopped one, which no request starts, refuses it
 //!   at once with that headline, not the unreachable endpoint's, since the
 //!   user's next step is to bring the device online. It is retried as an
 //!   unreachable endpoint is.
@@ -27,7 +27,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use jush_core_store::StorageError;
 use jush_core_providers::vault::entries::VaultStores;
 use jush_device_interface::DeviceErrorKind;
 use jush_provider_common::{DeviceAnswer, DeviceRefusal, DeviceRequest, DeviceRoute};
@@ -49,14 +48,15 @@ impl Core {
     /// of the user's devices, through its runner.
     async fn device_request(&self, request: DeviceRequest, cancel: CancellationToken) -> Result<DeviceAnswer, DeviceRefusal> {
         let devices = self
-            .device_records()
+            .store()
+            .devices()
             .await
             .map_err(|error| DeviceRefusal::Failed(error.to_string()))?;
         let device = devices
             .into_iter()
             .find(|device| device.id.as_str() == request.device)
             .ok_or(DeviceRefusal::Removed)?;
-        // A stopped Cloud has no connection either: no request wakes it.
+        // A stopped device has no connection either: no request starts it.
         let Some(link) = self.devices().link(&device.id) else {
             return Err(DeviceRefusal::Offline { device: device.name });
         };
@@ -156,10 +156,7 @@ impl Core {
 pub(crate) async fn through_device(stores: &dyn VaultStores, entry: &ProviderEntry) -> Option<OfflineDevice> {
     let id = entry.through_device.as_ref()?;
     let read = async {
-        let store = stores.store_of(&entry.owner).await?;
-        let mut devices = store.paired_devices().await?;
-        devices.extend(store.managed_device().await?);
-        Ok::<_, StorageError>(devices)
+        stores.store_of(&entry.owner).await?.devices().await
     };
     let devices = match read.await {
         Ok(devices) => devices,

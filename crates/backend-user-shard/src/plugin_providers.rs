@@ -165,8 +165,7 @@ async fn serve(core: &Core, scope: &Scope, entry: &ProviderEntry, current: Optio
     };
     let through_name = match &entry.through_device {
         Some(id) => {
-            let devices = core.device_records().await.map_err(words)?;
-            let device = devices.into_iter().find(|device| device.id == *id);
+            let device = core.store().device(id.clone()).await.map_err(words)?;
             Some(device.map_or_else(|| id.as_str().to_owned(), |device| device.name))
         }
         None => None,

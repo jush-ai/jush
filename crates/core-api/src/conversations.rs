@@ -20,7 +20,9 @@ use axum::response::{IntoResponse, Response};
 use jush_core::conversation::earlier_history::{HistoryBatches, HistoryPart};
 use jush_shared_types::Block;
 use tokio::sync::mpsc;
+use jush_core_device_access::transition::ChangeRefusal;
 use jush_core_store::conversation_index::{ConversationRecord, Creation};
+use jush_core_store::devices::NewDevice;
 use jush_core_store::{conversation_attachments::{self, AttachmentNumber}};
 use jush_runner_client::OpenedRead;
 use jush_device_interface::ByteRange;
@@ -116,7 +118,11 @@ pub(crate) async fn create(
 ) -> Result<(StatusCode, Json<CreatedConversation>), ApiError> {
     let shard = state.shards.of(&user);
     let creating = |request: CreateConversation, history: Option<HistoryBatches>| {
-        shard.call(move |core, _| async move { core.create_conversation_sending(request, history).await })
+        shard.call(move |core, _| async move {
+            // To a program, an id it names is a device.
+            core.ensure_device(request.target.device.clone(), NewDevice::default()).await?;
+            core.create_conversation_sending(request, history).await
+        })
     };
     let (creation, first_message) = if carries_lines(&body) {
         let mut lines = Lines::new(body, HISTORY_LINE_LIMIT);
@@ -158,7 +164,7 @@ pub(crate) async fn create(
         Creation::Created(record) => (StatusCode::CREATED, record),
         Creation::Existing(record) => (StatusCode::OK, record),
         Creation::Unavailable => return Err(id_unavailable()),
-        Creation::Unselectable(reason) => return Err(attached_devices::refused(reason.into())),
+        Creation::DeviceUnknown => return Err(attached_devices::refused(ChangeRefusal::DeviceNotFound)),
     };
     let (conversation, metadata) = state
         .shards
@@ -244,8 +250,8 @@ async fn send_history(
 /// from; no byte of the file is read. It answers 404 `not_found` for an
 /// attachment the conversation does not have or that names no file, for a
 /// file that is not there, and while the conversation runs on another device. It
-/// is a look, admitted as a user stream is (`look_at_device_on`): a stopped Cloud
-/// answers 409 `device_stopped` and is not woken, and an offline device answers
+/// is a look, admitted as a user stream is (`look_at_device_on`): a stopped device
+/// answers 409 `device_stopped` and is not started, and an offline device answers
 /// as it does for any look.
 pub(crate) async fn attachment_file(
     State(state): State<Api>,
@@ -305,10 +311,18 @@ pub(crate) async fn patch(
     }
     let user = caller.principal().clone();
     let id = ConversationId::try_from(id).map_err(|_| not_found())?;
+    // To a program, an id it names is a device; its page chooses among those
+    // the core has.
+    let named = patch.target.as_ref().filter(|_| caller.scope().is_none()).map(|target| target.device.clone());
     let mut update = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.apply_patch(&id, patch).await })
+        .call(move |core, _| async move {
+            if let Some(device) = named {
+                core.ensure_device(device, NewDevice::default()).await?;
+            }
+            core.apply_patch(&id, patch).await
+        })
         .await??
         .ok_or_else(not_found)?;
     if let Some(scope) = caller.scope() {

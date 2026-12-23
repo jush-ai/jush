@@ -17,8 +17,8 @@
 //!      |  Core::start(user, store, services, starter, extensions)
 //!      |  calls on the core's thread       owned data in and out
 //!      v
-//! Core ---- Starter ------> what only its starter does: pairing, shares,
-//!   |                       the Cloud's machine, what its plugins ask
+//! Core ---- Starter ------> what only its starter does: starting and
+//!   |                       stopping devices, shares, what its plugins ask
 //!   |  CoreServices         shared by every core of the process: the
 //!   |                       vault, model catalogs, rotation, plugins
 //!   v
@@ -69,7 +69,7 @@
 //!
 //! A call into a core always runs to completion. When the requester leaves,
 //! its token is cancelled and only waits observe it, such as the wait for the
-//! file gate or for a Cloud to wake, never a step after a commit: a target
+//! file gate or for a device to start, never a step after a commit: a target
 //! switch that has won its storage write still restarts the conversation's idle
 //! watch even if the page disconnected.
 //!
@@ -92,8 +92,8 @@
 //! A component whose operations need another's state, such as device access,
 //! whose operations hold the user's conversations, defines the narrow trait of
 //! what it needs (`DeviceCore`) and writes its operations as methods of `dyn
-//! DeviceCore`. This crate implements each such trait for `Core`; the server's
-//! Cloud implements its own (`CloudCore`) over the core's public methods.
+//! DeviceCore`. This crate implements each such trait for `Core`; whoever starts
+//! the core defines its own over the core's public methods.
 //!
 //! Its own behavior is `impl Core` blocks, one per module. The crate serves no
 //! HTTP.
@@ -131,7 +131,8 @@ pub mod uploads;
 pub mod usage;
 mod worktrees;
 
-pub use self::adoption::KeptJobs;
+pub use self::adoption::{KeptJobs, PairedRunner};
+pub use self::device::ReachedDevice;
 pub use self::plugins::web_client;
 pub use self::lane::{Lane, LaneClose, LaneEnd, LaneGone, LaneMessage, LaneReader};
 
@@ -260,10 +261,8 @@ pub struct Core {
     extensions: Extensions,
     /// The media jobs the user's calls asked for, while they run.
     media_jobs: media_jobs::MediaJobs,
-    /// The expiries of the ephemeral devices that are offline.
-    ephemeral_expiry: adoption::EphemeralExpiry,
     /// One gate per device, which orders its runner's reconnection, its
-    /// replacement, its revocation and its expiry.
+    /// replacement and its removal.
     device_gates: KeyedSerialGate<DeviceId>,
 }
 
@@ -331,11 +330,6 @@ impl Core {
         core
             .tasks
             .spawn_local(core.clone().follow_media_jobs());
-        // And the ephemeral devices left offline, which are revoked once
-        // their grace window runs out.
-        core
-            .tasks
-            .spawn_local(core.clone().reconcile_ephemeral_devices());
         core
     }
 
@@ -372,6 +366,7 @@ impl Core {
             http.clone(),
         );
         let devices = Devices::new(
+            user.clone(),
             services.returning.clone(),
             services.runners.returning,
             services.sync.of(&user),
@@ -415,7 +410,6 @@ impl Core {
             asked_ends: AskedEnds::default(),
             extensions,
             media_jobs: media_jobs::MediaJobs::default(),
-            ephemeral_expiry: adoption::EphemeralExpiry::default(),
             device_gates: KeyedSerialGate::new(),
         }
     }
@@ -563,14 +557,6 @@ impl Core {
         &self.creations
     }
 
-    pub(crate) fn ephemeral_expiry(&self) -> &adoption::EphemeralExpiry {
-        &self.ephemeral_expiry
-    }
-
-    pub(crate) fn device_gates(&self) -> &KeyedSerialGate<DeviceId> {
-        &self.device_gates
-    }
-
     pub(crate) fn lifecycle(&self) -> &SerialGate {
         &self.lifecycle
     }
@@ -584,8 +570,8 @@ impl Core {
     ///    page attached.
     /// 5. Open file transfers and user streams end, and stay closed.
     /// 6. The agent turns are aborted, and the commands they watched run on.
-    /// 7. A reset or transition of the Cloud finishes, and a running Cloud keeps
-    ///    running.
+    /// 7. The start or the stop of a device that is under way finishes, and a
+    ///    running device keeps running.
     /// 8. The runner connections close, and then the pipes fail.
     ///
     /// Nothing on a device stops.
@@ -599,8 +585,8 @@ impl Core {
     ///   tree after its shutdown.
     /// - A root's running turn is marked in `interrupted_turns` before it is
     ///   aborted, so the next start resumes it however far the shutdown got.
-    /// - Transfers and user streams end before the Cloud stops, so the Cloud can
-    ///   still save.
+    /// - Transfers and user streams end before the devices' keeper closes, so
+    ///   it can still save what a device holds.
     pub async fn close(&self) {
         self.closing.cancel();
         self.channels.close();
@@ -610,10 +596,9 @@ impl Core {
         self.stop_idle_watches();
         self.retry_resumes.clear();
         self.idle_compactions.clear();
-        self.ephemeral_expiry.clear();
-        let cloud = self.starter.cloud();
-        if let Some(cloud) = &cloud {
-            cloud.stop();
+        let keeper = self.starter.keeper();
+        if let Some(keeper) = &keeper {
+            keeper.stop();
         }
         self.titles.abort_all();
         self.tree_openers.close();
@@ -621,8 +606,8 @@ impl Core {
         let _transfers_closed = closed("the transfers ended", self.conversations.end_transfers()).await;
         closed("the running roots were marked", self.mark_working_trees()).await;
         closed("the agents were disposed", self.agent.shutdown()).await;
-        if let Some(cloud) = &cloud {
-            closed("the Cloud closed", cloud.close()).await;
+        if let Some(keeper) = &keeper {
+            closed("the starts and stops of devices ended", keeper.close()).await;
         }
         closed("the devices were shut down", self.devices.shut_down(&self.store)).await;
         self.tasks.close();

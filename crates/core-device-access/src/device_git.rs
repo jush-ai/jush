@@ -32,7 +32,6 @@ use jush_core_blobs::blobs::UserBlobs;
 use jush_device_interface::{FileKind, Device as _, ProcessEnd, RmOptions, SpawnEnv, SpawnRequest};
 use jush_runner_client::RemoteDevice;
 use jush_shared_types::{BlobRef, StreamKind};
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::DeviceId;
 
 use crate::DeviceCore;
@@ -176,7 +175,7 @@ impl dyn DeviceCore + '_ {
             .device(device.clone())
             .await
             .map_err(|error| DeviceGitError::Failed(error.to_string()))?
-            .is_some_and(|record| record.kind == DeviceKind::User);
+            .is_some_and(|record| record.is_device());
         if !paired {
             return Err(DeviceGitError::NotFound);
         }

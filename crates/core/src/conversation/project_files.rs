@@ -12,7 +12,6 @@
 use std::rc::{Rc, Weak};
 
 use jush_agent_store::Placement;
-use jush_core_store::Selection;
 use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::conversation_of;
 use jush_core_device_access::kept::{Found, Kept, SearchError, Subscribe};
@@ -122,12 +121,12 @@ impl ProjectFiles {
 
 /// Where a conversation's project files are kept.
 struct KeptAt {
-    /// Its primary device's device; none for a Cloud not made yet.
+    /// Its primary device; none for one the core has no record of yet.
     device: Option<DeviceId>,
     /// The directory it works in there.
     directory: String,
     /// Whether that is a project's: a directory of the device other than its
-    /// home and the Cloud's directories of conversations.
+    /// home and the directories the starter makes for conversations.
     in_project: bool,
     /// Whether its tree is loaded.
     loaded: bool,
@@ -155,9 +154,9 @@ impl Core {
         let record = access.owned_conversation(id).await?;
         let target = access.resolve_target(&record).await?;
         Ok(KeptAt {
-            device: target.device().cloned(),
-            directory: target.path().to_owned(),
-            in_project: matches!(record.target, Selection::Directory { .. }),
+            in_project: record.target.path.is_some(),
+            device: Some(target.device),
+            directory: target.path,
             loaded: self.agent().tree(&jush_core_device_access::root_of(id)).is_some(),
         })
     }

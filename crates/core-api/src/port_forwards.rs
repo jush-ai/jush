@@ -116,6 +116,8 @@ fn refused(error: PortForwardError) -> ApiError {
             ApiError::new(StatusCode::NOT_FOUND, ErrorCode::DeviceNotFound, message)
         }
         PortForwardError::Storage(error) => error.into(),
-        PortForwardError::Cloud(error) => error.into(),
+        PortForwardError::NoDevice(message) => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::CloudUnavailable, message)
+        }
     }
 }

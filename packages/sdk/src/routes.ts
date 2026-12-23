@@ -161,8 +161,8 @@ export class CoreRoutes {
   }
 
   /** Calls the route `path`, and drops its answer. */
-  async send(method: string, path: string, body?: unknown): Promise<void> {
-    const response = await this.request(method, path, body)
+  async send(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<void> {
+    const response = await this.request(method, path, body, signal)
     await response.body?.cancel()
   }
 

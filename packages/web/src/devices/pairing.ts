@@ -1,7 +1,7 @@
 import { computed, type ComputedRef } from 'vue'
 import type { PairingClaimOptions, PairingResult } from '@jush-agent/web-ui/devices/pairing'
 import { ApiError, apiRequest, jsonBody, readResponse } from '../api/client'
-import { deviceAnswerSchema, type Claim, type InstallCommands } from '@jush-agent/protocol'
+import { listedDeviceAnswerSchema, type Claim, type InstallCommands } from '@jush-agent/protocol'
 import { useProduct } from '../state/product'
 
 /** The refusals of a pairing code the dialog words itself. */
@@ -25,7 +25,7 @@ export async function claimDevice(
       ...jsonBody(body),
     })
     // The device list shows it once the channel brings the devices.
-    const { device } = await readResponse(response, deviceAnswerSchema)
+    const { device } = await readResponse(response, listedDeviceAnswerSchema)
     return {
       ok: true,
       device: { id: device.id, name: device.name },

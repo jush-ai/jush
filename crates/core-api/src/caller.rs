@@ -24,6 +24,7 @@ use futures_util::future::{BoxFuture, LocalBoxFuture};
 
 use crate::error::ApiError;
 use crate::page::PageScope;
+use crate::device_lanes::DeviceLanes;
 use crate::plugin_lanes::PluginLanes;
 use crate::state::{StateError, is_core_part};
 
@@ -82,6 +83,19 @@ pub trait Caller: Send + Sync + 'static {
     /// The lanes of the programs' plugins in the caller's core, for a
     /// program; none for any other caller, who may not open one.
     fn plugin_lanes(&self) -> Option<Arc<PluginLanes>>;
+
+    /// The lanes on which programs start and stop the devices of the
+    /// caller's core, for a program; none for any other caller, who may not
+    /// open one.
+    fn device_lanes(&self) -> Option<Arc<DeviceLanes>> {
+        None
+    }
+
+    /// Whether an id the caller names is a device, whose record its first
+    /// use makes: a program's is.
+    fn names_devices(&self) -> bool {
+        false
+    }
 
     /// The conversation and operations of a program's page, which reaches
     /// that conversation alone (`crate::page`); none for a caller that

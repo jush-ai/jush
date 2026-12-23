@@ -63,7 +63,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use jush_core_device_access::cloud::{CloudError, cloud_of};
 use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
 use jush_core_store::port_forwards::{PortForwardChange, PortForwardRecord, PortForwardRefusal};
@@ -113,8 +112,8 @@ pub enum PortForwardError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// The user has no device, and no Cloud runs to listen on.
-    #[error(transparent)]
-    Cloud(#[from] CloudError),
+    #[error("{0}")]
+    NoDevice(String),
 }
 
 /// What a page's or a command's patch changes.
@@ -159,12 +158,12 @@ impl Core {
 
     /// `POST /port-forwards` and `jush device forward add`: a forward from its
     /// defaults with `patch` over them, listening by default on the first
-    /// of the user's devices as the devices list orders them, or on the
-    /// Cloud, which every user has, for one who has no device yet.
+    /// of the user's devices that nobody starts, or else on the Cloud.
     pub async fn create_port_forward(&self, patch: PortForwardPatch) -> Result<PortForwardDto, PortForwardError> {
-        let first = match self.device_records().await?.into_iter().next() {
+        let mut devices = self.store().devices().await?.into_iter();
+        let first = match devices.find(|device| !self.starts(&device.id)) {
             Some(device) => device.id,
-            None => cloud_of(self)?.cloud_device().await?.id,
+            None => self.starter().cloud_device().await.map_err(PortForwardError::NoDevice)?,
         };
         let stored = self
             .store().create_port_forward(first, change_of(patch))
@@ -215,22 +214,13 @@ impl Core {
         Ok(())
     }
 
-    /// The user's devices in the devices list's order: the paired devices
-    /// oldest first, then the Cloud.
-    pub async fn device_records(&self) -> Result<Vec<DeviceRecord>, StorageError> {
-        let store = self.store();
-        let mut devices = store.paired_devices().await?;
-        devices.extend(store.managed_device().await?);
-        Ok(devices)
-    }
-
     /// The user's forwards or devices changed: every page receives the
     /// forwards, and every connected runner the forwards it is an end of.
     pub(crate) async fn forwards_changed(&self) {
         self.mark(Part::PortForwards);
         let (records, devices) = match (
             self.store().port_forwards().await,
-            self.device_records().await,
+            self.store().devices().await,
         ) {
             (Ok(records), Ok(devices)) => (records, devices),
             (Err(error), _) | (_, Err(error)) => {
@@ -355,7 +345,7 @@ impl Core {
         let Some(link) = self.devices().link(&device) else {
             return;
         };
-        let (records, devices) = match (self.store().port_forwards().await, self.device_records().await) {
+        let (records, devices) = match (self.store().port_forwards().await, self.store().devices().await) {
             (Ok(records), Ok(devices)) => (records, devices),
             (Err(error), _) => {
                 link.forward_opened(id, Err(error.to_string()));
@@ -412,7 +402,7 @@ impl Core {
             refuse(DialRefusal::Unavailable, "No such device");
             return;
         };
-        let route = match (self.store().port_forwards().await, self.device_records().await) {
+        let route = match (self.store().port_forwards().await, self.store().devices().await) {
             (Ok(records), Ok(devices)) => {
                 let find = |id: &DeviceId| devices.iter().find(|device| device.id == *id);
                 // Either runner opens the pair's peer, for a forward between

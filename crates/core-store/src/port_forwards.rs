@@ -96,12 +96,11 @@ fn by_id(
         .transpose()
 }
 
-/// Whether `device` is one of the user's devices: a paired device or the
-/// Cloud, never the Subscriptions machine.
+/// Whether `device` is one of the user's devices, never a machine that runs
+/// accounts.
 pub(crate) fn is_device(transaction: &Transaction<'_>, device: &DeviceId) -> Result<bool, StorageError> {
     Ok(transaction.query_row(
-        "SELECT EXISTS (SELECT 1 FROM devices WHERE id = ?1
-           AND (machine IS NULL OR machine = 'cloud'))",
+        "SELECT EXISTS (SELECT 1 FROM devices WHERE id = ?1 AND machine IS NULL)",
         params![device.as_str()],
         |row| row.get(0),
     )?)

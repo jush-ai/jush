@@ -56,8 +56,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use jush_core_device_access::cloud::{MachineAccess, cloud_of};
-use jush_core_device_access::cloud::CloudError;
+use jush_core_device_access::account_machines::{CloudError, MachineAccess, machines_of};
 use jush_core_providers::vault::entries::{Vault, VaultStores};
 use jush_core_store::StorageError;
 use jush_core_store::devices::ManagedMachine;
@@ -550,7 +549,7 @@ impl AccountMachine for SubscriptionsMachine {
             let reading = machines.clone();
             machines
                 .on_machine(&MachineOf::Shared, move |core, _| async move {
-                    let access = cloud_of(&*core)
+                    let access = machines_of(&*core)
                         .map_err(|error| StartError(error.to_string()))?
                         .subscriptions_access()
                         .await
@@ -578,7 +577,7 @@ impl AccountMachine for SubscriptionsMachine {
             let device = device.clone();
             machines
                 .on_machine(&machine, move |core, _| async move {
-                    cloud_of(&*core).is_ok_and(|cloud| cloud.account_machine_runs(&device))
+                    machines_of(&*core).is_ok_and(|cloud| cloud.account_machine_runs(&device))
                 })
                 .await
         })
@@ -1333,7 +1332,7 @@ impl MachinePlacement {
     /// it runs, checked and held in one step, so that no stop between them
     /// lets the work start it again.
     async fn access(core: &Core, machine: &MachineOf, routine: bool) -> Result<MachineAccess, StartError> {
-        let cloud = cloud_of(core).map_err(|error| StartError(error.to_string()))?;
+        let cloud = machines_of(core).map_err(|error| StartError(error.to_string()))?;
         let admitted = match machine {
             MachineOf::Shared => cloud.subscriptions_access().await,
             MachineOf::Own { device, .. } if routine => {
@@ -2563,7 +2562,7 @@ impl Core {
                     continue;
                 }
             }
-            let removed = match cloud_of(self) {
+            let removed = match machines_of(self) {
                 Ok(cloud) => cloud.remove_account_machine(&device).await,
                 Err(error) => Err(error),
             };

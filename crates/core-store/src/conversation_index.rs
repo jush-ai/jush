@@ -27,15 +27,14 @@ use serde::{Deserialize, Serialize};
 use super::StorageError;
 use super::columns::{decode, instant, json, to_json};
 use super::store::CoreStore;
-use super::devices::CLOUD_NAME;
-use super::selection::{Selection, Unselectable, execution_target, select};
+use super::selection::{DeviceUnknown, execution_target, select};
 
 /// A conversation as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationRecord {
     pub id: ConversationId,
     /// Where it runs (`crates/core-store/src/selection.rs`).
-    pub target: Selection,
+    pub target: ConversationTarget,
     /// Advanced by every change of the conversation's execution context,
     /// such as a target switch or a device attached.
     pub context_version: u64,
@@ -108,40 +107,15 @@ pub struct SettingsChange {
     pub service_tier_id: Option<Option<String>>,
 }
 
-/// A conversation's selection resolved: the device its work runs on, and
-/// the directory the work starts in there. A Cloud has no device until its
-/// first use makes it.
+/// Where a conversation's work runs, resolved: its device, and the directory
+/// its work starts in there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[serde(rename_all = "camelCase")]
 #[garde(allow_unvalidated)]
-pub enum ExecutionTarget {
-    Cloud {
-        device_id: Option<DeviceId>,
-        path: String,
-    },
-    Device {
-        device_id: DeviceId,
-        path: String,
-    },
-}
-
-impl ExecutionTarget {
-    pub fn device(&self) -> Option<&DeviceId> {
-        match self {
-            Self::Cloud { device_id, .. } => device_id.as_ref(),
-            Self::Device { device_id, .. } => Some(device_id),
-        }
-    }
-
-    pub fn path(&self) -> &str {
-        match self {
-            Self::Cloud { path, .. } | Self::Device { path, .. } => path,
-        }
-    }
+pub struct ExecutionTarget {
+    pub device: DeviceId,
+    /// `~` for the home of a device that never reported it.
+    pub path: String,
 }
 
 /// The latest target switch, which every node's next context block
@@ -202,7 +176,7 @@ pub enum ChangeOutcome {
     Missing,
 }
 
-/// What a new conversation starts with; by default the Cloud and no model.
+/// What a new conversation starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationStart {
     pub target: ConversationTarget,
@@ -214,10 +188,11 @@ pub struct ConversationStart {
     pub context_limit: Option<u32>,
 }
 
-impl Default for ConversationStart {
-    fn default() -> Self {
+impl ConversationStart {
+    /// One that runs at `target`, with nothing chosen beside it.
+    pub fn at(target: ConversationTarget) -> Self {
         Self {
-            target: ConversationTarget::Cloud { path: None },
+            target,
             model: None,
             browser_profile: None,
             system_prompt: None,
@@ -237,45 +212,17 @@ pub enum Creation {
     Existing(ConversationRecord),
     /// Another user's conversation holds the id, or a Fork reserved it.
     Unavailable,
-    /// What it was to start in selects nothing, and it was not created.
-    Unselectable(Unselectable),
+    /// The core has no device of the one it was to start on, and it was not
+    /// created.
+    DeviceUnknown,
 }
 
-const CONVERSATION_COLUMNS: &str = "id, target_kind, target_device_id, target_path, context_version, model,
+const CONVERSATION_COLUMNS: &str = "id, target_device_id, target_path, context_version, model,
      created_at, updated_at, released, devices_revision, browser_profile, browser_profile_revision,
      system_prompt, commands, plugin_versions, context_limit,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
      (SELECT json_group_array(said_at ORDER BY said_at) FROM waits_for_user
       WHERE conversation_id = conversations.id) AS waits";
-
-/// A selection as its typed columns: the kind and what the kind names.
-pub struct TargetColumns {
-    pub kind: &'static str,
-    pub device: Option<String>,
-    pub path: Option<String>,
-}
-
-impl TargetColumns {
-    pub fn of(selection: &Selection) -> Self {
-        match selection {
-            Selection::Cloud { path } => Self {
-                kind: "cloud",
-                device: None,
-                path: path.clone(),
-            },
-            Selection::Home { device_id } => Self {
-                kind: "home",
-                device: Some(device_id.as_str().to_owned()),
-                path: None,
-            },
-            Selection::Directory { device_id, path } => Self {
-                kind: "device",
-                device: Some(device_id.as_str().to_owned()),
-                path: Some(path.clone()),
-            },
-        }
-    }
-}
 
 impl CoreStore {
     /// The conversation of `id`, which is created as `start` says when no
@@ -383,33 +330,21 @@ impl CoreStore {
     }
 
     /// The conversations a device is to hold residents for: those not
-    /// released whose target resolves to `device`, or that `device` is
-    /// attached to. A target that cannot be resolved holds nothing.
+    /// released that run on `device`, or that `device` is attached to.
     pub async fn conversations_on(
         &self,
         device: DeviceId,
     ) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
-            let mut attached = connection.prepare("SELECT conversation_id FROM conversation_devices WHERE device_id = ?1")?;
-            let attached: std::collections::HashSet<String> = attached
-                .query_map([device.as_str()], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            let mut statement = connection.prepare(&format!(
-                "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE NOT released"
-            ))?;
-            let mut rows = statement.query(params![])?;
-            let mut held = Vec::new();
-            while let Some(row) = rows.next()? {
-                let record = conversation_row(row)?;
-                let primary = super::selection::execution_target(connection, &record.id, &record.target)
-                    .is_ok_and(|target| target.device() == Some(&device));
-                if primary || attached.contains(record.id.as_str()) {
-                    held.push(record.id);
-                }
-            }
-            Ok(held)
+            Ok(uses_of(connection, &device)?.into_iter().map(|used| used.id).collect())
         })
         .await
+    }
+
+    /// The conversations [`CoreStore::conversations_on`] answers for `device`,
+    /// each with whether it runs there.
+    pub async fn device_uses(&self, device: DeviceId) -> Result<Vec<DeviceUse>, StorageError> {
+        self.call(move |connection, _| uses_of(connection, &device)).await
     }
 
     /// The devices whose work tabs or plugin reports the conversation keeps:
@@ -574,31 +509,18 @@ impl CoreStore {
         .await
     }
 
-    /// The selection `to` names for the conversation `id`, as a move there
-    /// would make it, without making anything.
-    pub async fn selection_for(
+    /// `to` as a conversation would keep it (`crates/core-store/src/selection.rs`).
+    pub async fn selected(
         &self,
-        id: ConversationId,
         to: ConversationTarget,
-    ) -> Result<Result<Selection, Unselectable>, StorageError> {
-        self.call(move |connection, now| {
-            // Dropped without a commit: it rolls back.
-            let transaction = connection.transaction()?;
-            select(&transaction, &id, &to, now)
-        })
-        .await
+    ) -> Result<Result<ConversationTarget, DeviceUnknown>, StorageError> {
+        self.call(move |connection, _| select(connection, &to)).await
     }
 
-    /// What `owner`'s conversation `id` with `selection` resolves to: its
-    /// device and the directory its work starts in. Resolving never starts
-    /// a machine.
-    pub async fn execution_target(
-        &self,
-        id: ConversationId,
-        selection: Selection,
-    ) -> Result<ExecutionTarget, StorageError> {
-        self.call(move |connection, _| execution_target(connection, &id, &selection))
-            .await
+    /// What `target` resolves to: its device and the directory work starts in
+    /// there. Resolving never starts a machine.
+    pub async fn execution_target(&self, target: ConversationTarget) -> Result<ExecutionTarget, StorageError> {
+        self.call(move |connection, _| execution_target(connection, &target)).await
     }
 
     /// Records activity in the conversation now.
@@ -614,9 +536,37 @@ impl CoreStore {
     }
 }
 
+/// A conversation that uses a device, as [`CoreStore::device_uses`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceUse {
+    pub id: ConversationId,
+    /// Whether it runs there; else the device is attached to it.
+    pub runs: bool,
+}
+
+/// The conversations that are not released and run on `device`, or that
+/// `device` is attached to.
+fn uses_of(connection: &Connection, device: &DeviceId) -> Result<Vec<DeviceUse>, StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT id, target_device_id = ?1 AS runs FROM conversations
+         WHERE NOT released AND (target_device_id = ?1
+           OR id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1))
+         ORDER BY id",
+    )?;
+    let mut rows = statement.query([device.as_str()])?;
+    let mut uses = Vec::new();
+    while let Some(row) = rows.next()? {
+        uses.push(DeviceUse {
+            id: decode("conversations", "id", ConversationId::try_from(row.get::<_, String>("id")?))?,
+            runs: row.get("runs")?,
+        });
+    }
+    Ok(uses)
+}
+
 /// Creates the conversation `id` with `start` in `transaction`, the
 /// caller's, which commits it: or answers the one of that id that exists, or
-/// why it creates none, an id another keeps or a directory it cannot select.
+/// why it creates none, an id another keeps or a device the core has not.
 pub(crate) fn create_in(
     transaction: &Transaction<'_>,
     id: &ConversationId,
@@ -629,15 +579,15 @@ pub(crate) fn create_in(
     if let Some(record) = conversation_by_id(transaction, id)? {
         return Ok(Creation::Existing(record));
     }
-    let selection = match select(transaction, id, &start.target, now)? {
-        Ok(selection) => selection,
-        Err(reason) => return Ok(Creation::Unselectable(reason)),
+    let target = match select(transaction, &start.target)? {
+        Ok(target) => target,
+        Err(DeviceUnknown) => return Ok(Creation::DeviceUnknown),
     };
     let inserted = insert_conversation(
         transaction,
         &NewConversation {
             id,
-            target: &selection,
+            target: &target,
             model: start.model.as_ref(),
             browser_profile: start.browser_profile.as_ref(),
             system_prompt: start.system_prompt.as_deref(),
@@ -679,7 +629,7 @@ pub(crate) fn reserved(connection: &Connection, id: &ConversationId) -> Result<b
 /// A conversation as it enters the index.
 pub struct NewConversation<'a> {
     pub id: &'a ConversationId,
-    pub target: &'a Selection,
+    pub target: &'a ConversationTarget,
     pub model: Option<&'a ModelSelection>,
     pub browser_profile: Option<&'a BrowserProfileName>,
     pub system_prompt: Option<&'a str>,
@@ -699,17 +649,15 @@ pub fn insert_conversation(
     connection: &Connection,
     new: &NewConversation<'_>,
 ) -> Result<usize, StorageError> {
-    let target = TargetColumns::of(new.target);
     let inserted = connection.execute(
-        "INSERT INTO conversations (id, target_kind, target_device_id, target_path, context_version, model,
+        "INSERT INTO conversations (id, target_device_id, target_path, context_version, model,
            created_at, updated_at, browser_profile, system_prompt, commands, plugin_versions, context_limit)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT (id) DO NOTHING",
         params![
             new.id.as_str(),
-            target.kind,
-            target.device,
-            target.path,
+            new.target.device.as_str(),
+            new.target.path,
             revision_column(new.context_version),
             new.model.map(to_json),
             new.at.as_millisecond(),
@@ -758,7 +706,10 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "id",
             ConversationId::try_from(row.get::<_, String>("id")?),
         )?,
-        target: target_row(row)?,
+        target: ConversationTarget {
+            device: decode(TABLE, "target_device_id", DeviceId::try_from(row.get::<_, String>("target_device_id")?))?,
+            path: row.get("target_path")?,
+        },
         context_version: decode(
             TABLE,
             "context_version",
@@ -805,39 +756,6 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             .get::<_, Option<i64>>("context_limit")?
             .map(|tokens| decode(TABLE, "context_limit", u32::try_from(tokens)))
             .transpose()?,
-    })
-}
-
-/// The selection a row's typed columns hold.
-fn target_row(row: &Row<'_>) -> Result<Selection, StorageError> {
-    const TABLE: &str = "conversations";
-    let kind: String = row.get("target_kind")?;
-    let path: Option<String> = row.get("target_path")?;
-    let device = || -> Result<DeviceId, StorageError> {
-        let device: Option<String> = row.get("target_device_id")?;
-        decode(TABLE, "target_device_id", DeviceId::try_from(device.unwrap_or_default()))
-    };
-    let path_of = |path: Option<String>| -> Result<String, StorageError> {
-        path.filter(|path| !path.is_empty()).ok_or_else(|| StorageError::Corrupt {
-            table: TABLE,
-            column: "target_path",
-            reason: "a directory selection without its directory".into(),
-        })
-    };
-    Ok(match kind.as_str() {
-        "cloud" => Selection::Cloud { path },
-        "home" => Selection::Home { device_id: device()? },
-        "device" => Selection::Directory {
-            device_id: device()?,
-            path: path_of(path)?,
-        },
-        other => {
-            return Err(StorageError::Corrupt {
-                table: TABLE,
-                column: "target_kind",
-                reason: format!("unknown target kind {other}"),
-            });
-        }
     })
 }
 
@@ -906,10 +824,10 @@ impl CoreStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchEnds {
     /// The device the switch leaves, attached afterwards where it was left.
-    pub departed: Option<(DeviceId, String)>,
+    pub departed: (DeviceId, String),
     /// The device the switch reaches, detached if it was attached: a device is
     /// primary or attached, never both.
-    pub arriving: Option<DeviceId>,
+    pub arriving: DeviceId,
 }
 
 /// What a target switch's write did.
@@ -920,17 +838,18 @@ pub enum SwitchWrite {
     Switched { switch: TargetSwitch, revision: u64 },
     /// The destination selects what the conversation has: nothing changed.
     Unchanged,
-    /// The selection is no longer the one the switch started from.
+    /// The target is no longer the one the switch started from.
     Conflict,
-    Unselectable(Unselectable),
+    /// The core has no device of the destination.
+    DeviceUnknown,
 }
 
 impl CoreStore {
-    /// The target switch's write, against `expected`, the selection the switch
+    /// The target switch's write, against `expected`, the target the switch
     /// started from, and `from`, what it resolved to.
     ///
     /// It selects `to`'s directory (`crates/core-store/src/selection.rs`),
-    /// all in one transaction, so of two switches from one selection exactly
+    /// all in one transaction, so of two switches from one target exactly
     /// one wins.
     ///
     /// The winner records the switch for every node's next context block and
@@ -938,43 +857,39 @@ impl CoreStore {
     pub async fn switch_conversation_target(
         &self,
         id: ConversationId,
-        expected: Selection,
+        expected: ConversationTarget,
         from: ExecutionTarget,
         to: ConversationTarget,
         ends: SwitchEnds,
     ) -> Result<SwitchWrite, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
-            let selection = match select(&transaction, &id, &to, now)? {
-                Ok(selection) => selection,
-                Err(reason) => return Ok(SwitchWrite::Unselectable(reason)),
+            let target = match select(&transaction, &to)? {
+                Ok(target) => target,
+                Err(DeviceUnknown) => return Ok(SwitchWrite::DeviceUnknown),
             };
-            if selection == expected {
+            if target == expected {
                 return Ok(SwitchWrite::Unchanged);
             }
             let switch = TargetSwitch {
                 from,
-                to: execution_target(&transaction, &id, &selection)?,
+                to: execution_target(&transaction, &target)?,
             };
-            let before = TargetColumns::of(&expected);
-            let target = TargetColumns::of(&selection);
             // `IS` compares NULL as equal to NULL, which `=` does not.
             let revision: Option<i64> = transaction.query_row(
-                "UPDATE conversations SET target_kind = ?2, target_device_id = ?3, target_path = ?4,
-                   last_switch = ?5, last_switch_revision = context_version + 1,
-                   context_version = context_version + 1, updated_at = ?6
-                 WHERE id = ?1 AND target_kind = ?7 AND target_device_id IS ?8 AND target_path IS ?9
+                "UPDATE conversations SET target_device_id = ?2, target_path = ?3,
+                   last_switch = ?4, last_switch_revision = context_version + 1,
+                   context_version = context_version + 1, updated_at = ?5
+                 WHERE id = ?1 AND target_device_id = ?6 AND target_path IS ?7
                  RETURNING context_version",
                 params![
                     id.as_str(),
-                    target.kind,
-                    target.device,
+                    target.device.as_str(),
                     target.path,
                     to_json(&switch),
                     now.as_millisecond(),
-                    before.kind,
-                    before.device,
-                    before.path
+                    expected.device.as_str(),
+                    expected.path
                 ],
                 |row| row.get(0),
             ).optional()?;
@@ -982,21 +897,18 @@ impl CoreStore {
                 return Ok(SwitchWrite::Conflict);
             };
             let revision = decode("conversations", "context_version", u64::try_from(revision))?;
-            if let Some(arriving) = &ends.arriving {
-                let removed = transaction.execute(
-                    "DELETE FROM conversation_devices WHERE conversation_id = ?1 AND device_id = ?2",
-                    params![id.as_str(), arriving.as_str()],
-                )?;
-                if removed > 0 {
-                    raise_devices_revision(&transaction, &id)?;
-                }
+            let SwitchEnds { departed: (departed, cwd), arriving } = ends;
+            let removed = transaction.execute(
+                "DELETE FROM conversation_devices WHERE conversation_id = ?1 AND device_id = ?2",
+                params![id.as_str(), arriving.as_str()],
+            )?;
+            if removed > 0 {
+                raise_devices_revision(&transaction, &id)?;
             }
-            if let Some((departed, cwd)) = &ends.departed
-                && Some(departed) != ends.arriving.as_ref()
-            {
+            if departed != arriving {
                 let attached = AttachedDeviceRecord {
-                    device: departed.clone(),
-                    cwd: Some(cwd.clone()),
+                    device: departed,
+                    cwd: Some(cwd),
                 };
                 insert_attached_device(&transaction, &id, &attached, now)?;
             }
@@ -1026,8 +938,7 @@ impl CoreStore {
 ///   devices' names do.
 /// - devices attached at one time, as a Fork's are, keep the order they were
 ///   attached in, which their row ids hold.
-/// - The primary device goes by the name the header shows: its device's, Cloud for
-///   the Cloud.
+/// - The primary device goes by its own name.
 fn attached_rows(
     connection: &Connection,
     id: &ConversationId,
@@ -1035,16 +946,12 @@ fn attached_rows(
     const TABLE: &str = "conversation_devices";
     let primary: Option<String> = connection
         .prepare_cached(
-            "SELECT CASE
-               WHEN conversation.target_kind = 'cloud' THEN ?2
-               ELSE (SELECT CASE device.kind WHEN 'managed' THEN ?2 ELSE device.name END
-                     FROM devices device WHERE device.id = conversation.target_device_id)
-             END
-             FROM conversations conversation WHERE conversation.id = ?1",
+            "SELECT device.name FROM conversations conversation
+               JOIN devices device ON device.id = conversation.target_device_id
+             WHERE conversation.id = ?1",
         )?
-        .query_row(params![id.as_str(), CLOUD_NAME], |row| row.get(0))
-        .optional()?
-        .flatten();
+        .query_row([id.as_str()], |row| row.get(0))
+        .optional()?;
     let mut statement = connection.prepare_cached(
         "SELECT attached.device_id, device.name, attached.cwd, attached.attached_at
          FROM conversation_devices attached JOIN devices device ON device.id = attached.device_id
@@ -1104,8 +1011,8 @@ pub fn insert_attached_device(
     Ok(inserted)
 }
 
-/// Whether the conversation reaches `device`: its primary device, the user's
-/// Cloud for a conversation there, or a device attached to it.
+/// Whether the conversation reaches `device`: its primary device, or a device
+/// attached to it.
 fn reaches_device(
     connection: &Connection,
     conversation: &ConversationId,
@@ -1113,11 +1020,7 @@ fn reaches_device(
 ) -> Result<bool, StorageError> {
     Ok(connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM conversation_devices WHERE conversation_id = ?1 AND device_id = ?2)
-             OR EXISTS (
-               SELECT 1 FROM conversations c WHERE c.id = ?1 AND (
-                 c.target_device_id = ?2
-                 OR (c.target_kind = 'cloud' AND EXISTS (
-                   SELECT 1 FROM devices d WHERE d.id = ?2 AND d.kind = 'managed' AND d.machine = 'cloud'))))",
+             OR EXISTS (SELECT 1 FROM conversations WHERE id = ?1 AND target_device_id = ?2)",
         params![conversation.as_str(), device.as_str()],
         |row| row.get(0),
     )?)

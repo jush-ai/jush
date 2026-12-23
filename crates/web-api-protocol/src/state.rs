@@ -11,7 +11,7 @@ use crate::auth::UserDto;
 use crate::cloud::CloudStatus;
 use crate::conversations::ConversationSummary;
 use crate::listed::ListedConversation;
-use crate::devices::{DeviceDto, InstallCommands, StunUrl};
+use crate::devices::{DeviceDto, InstallCommands, ListedDevice, StunUrl};
 use jush_conversation_lane_protocol::{Held, Version};
 
 use crate::ids::ConversationId;
@@ -38,9 +38,8 @@ pub struct ManagedKinds {
 }
 
 /// What a core and Jush's server both answer at `GET /state`: the instance
-/// mode the vault keeps, the principal's preferences, the provider entries
-/// the core infers with and the catalog of their models, its devices, its
-/// sign-ins, and the plugins with whether it has each on and the state of
+/// mode the vault keeps, the provider entries the core infers with and the
+/// catalog of their models, its sign-ins, and the plugins with whether it has each on and the state of
 /// each it has on that gives one, by its id. The lists only a settings pane
 /// shows are read when it opens. It is read without waking a Cloud or
 /// running inference.
@@ -55,7 +54,6 @@ pub struct SharedState {
     /// lists them, so the model a conversation names is known before it
     /// opens.
     pub models: ModelCatalog,
-    pub devices: Vec<DeviceDto>,
     /// The STUN servers the page's peers ask for the address the internet
     /// sees the browser at (`JUSH_STUN_URLS`, `crates/runner-direct/src/lib.rs`); none keeps direct channels to one network.
     pub stun_urls: Vec<StunUrl>,
@@ -86,6 +84,8 @@ pub struct CoreState {
     #[serde(flatten)]
     pub shared: SharedState,
     pub preferences: Preferences,
+    /// Its devices, the first added first.
+    pub devices: Vec<DeviceDto>,
     pub conversations: Vec<ConversationSummary>,
 }
 
@@ -101,6 +101,8 @@ pub struct ProductState {
     pub shared: SharedState,
     /// The core's preferences with the web app's own.
     pub preferences: PagePreferences,
+    /// The paired devices, oldest first, then the Cloud's.
+    pub devices: Vec<ListedDevice>,
     /// The user's workspaces, in their order.
     pub workspaces: Vec<WorkspaceDto>,
     /// The user's projects, in their order.
@@ -267,9 +269,14 @@ pub enum SyncEvent {
     Projects {
         projects: Vec<ProjectDto>,
     },
-    /// The paired devices and the Cloud's.
+    /// A core's devices, which only a core's own channel carries.
     Devices {
         devices: Vec<DeviceDto>,
+    },
+    /// The paired devices and the Cloud's, which only the server's channel
+    /// carries.
+    ListedDevices {
+        devices: Vec<ListedDevice>,
     },
     /// The user turned a plugin on or off.
     Plugins {

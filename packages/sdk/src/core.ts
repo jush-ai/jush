@@ -4,9 +4,6 @@
  * routes; the program's plugins, on their lanes; and its routes and page
  * connection for the program's own server to forward a page's to.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
-import { join } from 'node:path'
-import type { Readable, Writable } from 'node:stream'
 import { PageConnection, reconnectWait, SILENCE_MS, type ConnectionHost, type Lane } from '@jush-agent/conversation-client'
 import {
   accountsSchema,
@@ -18,10 +15,6 @@ import {
   conversationsSchema,
   coreStateSchema,
   createdConversationSchema,
-  deviceAnswerSchema,
-  deviceElevationSchema,
-  deviceExecResultSchema,
-  devicesSchema,
   loginStartedSchema,
   providerAnswerSchema,
   providerCliSchema,
@@ -37,16 +30,12 @@ import {
   withPart,
   type Accounts,
   type Block,
-  type ChangeDevice,
   type ClientContent,
   type ConversationDetail,
   type ConversationSummary,
   type CoreState,
   type CreateConversation,
   type CreateProvider,
-  type DeviceDto,
-  type DeviceExec,
-  type ElevationOutcome,
   type NewestVersion,
   type Preferences,
   type PreferencesPatch,
@@ -60,7 +49,7 @@ import {
 } from '@jush-agent/protocol'
 import { randomUUID } from 'node:crypto'
 import { Conversation } from './conversation'
-import { deviceFiles, type DeviceFiles } from './files'
+import { DeviceCalls, Devices, type DeviceHandlers } from './devices'
 import { models, usage, type Models, type Usage } from './models'
 import { commands, history, type CoreCommands, type CoreHistory } from './commands'
 import { servePlugin, type Plugin } from './plugin'
@@ -95,6 +84,8 @@ export interface CoreOpening {
   plugins: readonly Plugin[]
   /** The version the program's plugins are; none for their current one. */
   pluginVersion: string | undefined
+  /** How the program starts and stops the core's devices; none when it does neither. */
+  devices: DeviceHandlers | undefined
   /** The package's own runner, which `device.spawn()` starts with no command. */
   runner: () => string
 }
@@ -123,6 +114,8 @@ export class Core {
   private readonly stateListeners = new Set<(state: CoreState) => void>()
   private sync: Lane | null = null
   private closed = false
+  /** Aborted as the program's use of the core ends, which ends its waits for a device. */
+  private readonly ending = new AbortController()
 
   constructor(opening: CoreOpening, private readonly closing: () => Promise<void>) {
     this.id = opening.id
@@ -133,7 +126,14 @@ export class Core {
     this.routes = new CoreRoutes(opening.process, opening.id, this.connection)
     this.conversations = new Conversations(this.routes)
     this.providers = new Providers(this.routes)
-    this.devices = new Devices(this.routes, opening.process, opening.runner, opening.dir, (id, ended) => this.online(id, ended))
+    this.devices = new Devices({
+      routes: this.routes,
+      process: opening.process,
+      runner: opening.runner,
+      dir: opening.dir,
+      shown: (id, signal) => this.shown(id, signal),
+      ended: this.ending.signal,
+    })
     this.subagents = subagents(this.routes)
     this.plugins = corePlugins(this.routes)
     this.models = models(this.routes)
@@ -143,6 +143,9 @@ export class Core {
     this.portForwards = portForwards(this.routes)
     for (const plugin of opening.plugins) {
       this.servePlugin(plugin)
+    }
+    if (opening.devices !== undefined) {
+      this.serveDevices(new DeviceCalls(opening.devices, this.devices))
     }
   }
 
@@ -205,6 +208,7 @@ export class Core {
   /** Ends the program's lanes to the core, which stays open. */
   disconnect(): void {
     this.closed = true
+    this.ending.abort(new Error('The core was closed before a runner served the device'))
     this.conversations.closeAll()
     this.connection.end()
   }
@@ -265,28 +269,48 @@ export class Core {
     }
   }
 
-  /**
-   * Resolves once the product state shows the device `id` online, its
-   * runner connected and the core holding it; fails once `ended` comes
-   * first, as a runner that exits before it connects ends its channel.
-   */
-  private online(id: string, ended: Promise<void>): Promise<void> {
+  /** Resolves once the product state shows the device `id` online; fails as `signal` aborts. */
+  private shown(id: string, signal: AbortSignal): Promise<void> {
     const isOnline = (state: CoreState) => state.devices.some((device) => device.id === id && device.state === 'online')
-    if (isOnline(this.stateRead)) {
-      return Promise.resolve()
-    }
     return new Promise<void>((resolve, reject) => {
+      if (isOnline(this.stateRead)) {
+        resolve()
+        return
+      }
+      const over = () => {
+        this.stateListeners.delete(listener)
+        signal.removeEventListener('abort', aborted)
+      }
       const listener = (state: CoreState) => {
         if (isOnline(state)) {
-          this.stateListeners.delete(listener)
+          over()
           resolve()
         }
       }
+      const aborted = () => {
+        over()
+        reject(signal.reason)
+      }
       this.stateListeners.add(listener)
-      void ended.then(() => {
-        this.stateListeners.delete(listener)
-        reject(new Error(`The channel of the device ${id} ended before the device came online`))
-      })
+      signal.addEventListener('abort', aborted)
+      if (signal.aborted) {
+        aborted()
+      }
+    })
+  }
+
+  private serveDevices(calls: DeviceCalls): void {
+    if (this.closed) {
+      return
+    }
+    const lane = this.connection.openLane({ kind: 'devices' }, 'lane of the devices')
+    calls.serve(lane, (error) => process.emitWarning(error))
+    lane.addEventListener('close', () => {
+      if (lane.refusal !== null) {
+        process.emitWarning(`The core refused the lane of the devices: ${lane.refusal.error.message}`)
+      } else if (!this.closed) {
+        this.serveDevices(calls)
+      }
     })
   }
 
@@ -345,7 +369,7 @@ function processConnection(process: Process, path: string): ConnectionHost {
 }
 
 /** What a new conversation is created with: the web API's; without an id, a new one. */
-export type ConversationOptions = Partial<CreateConversation> & {
+export type ConversationOptions = Omit<CreateConversation, 'id'> & Partial<Pick<CreateConversation, 'id'>> & {
   /**
    * The history its main agent starts with, as it had it before: transcript
    * blocks in the form `history.block` answers, oldest first, sent as they
@@ -361,7 +385,7 @@ export class Conversations {
   constructor(private readonly routes: CoreRoutes) {}
 
   /** Creates a conversation, or answers the one that has the id already. */
-  async create(options: ConversationOptions = {}): Promise<Conversation> {
+  async create(options: ConversationOptions): Promise<Conversation> {
     const { history, ...fields } = options
     const body: CreateConversation = { ...fields, id: fields.id ?? randomUUID() }
     const sent = history === undefined ? body : new JsonLines(withHistory(body, history))
@@ -509,194 +533,5 @@ export class Providers {
       submitCode: async (code) => void (await this.routes.json('POST', `${path}/code`, codeTakenSchema, { code })),
       cancel: () => this.routes.send('DELETE', path),
     }
-  }
-}
-
-/** Where and how `device.exec` runs a script. */
-export interface ExecOptions {
-  /** The directory it starts in; the home directory the device's runner reported by default. */
-  cwd?: string
-  /** The variables it starts with, above the device's own environment. */
-  env?: Record<string, string>
-  /** What it reads on its standard input, which then ends. */
-  stdin?: string
-  /** How many milliseconds it may run before it is stopped on the device; 0, the default, or `Infinity` for no limit. */
-  timeout?: number
-  /** Stops it; the run rejects with its reason, as a `fetch` does. */
-  signal?: AbortSignal
-}
-
-/** How a script `device.exec` ran exited, and what it printed, read as UTF-8. */
-export interface ExecResult {
-  /** Its exit status, as the agent's shell reports one. */
-  exitCode: number
-  stdout: string
-  stderr: string
-  /** The bytes missing from `stdout` and `stderr`: a device keeps 16 MiB of a script's output and leaves out the middle of more, and a read of it that failed keeps only its first and newest bytes. */
-  leftOutBytes: number
-}
-
-/** A device of the core, which a runner serves: one that dialed the process, or over a channel the program gives it. */
-export class Device {
-  constructor(
-    private readonly listed: DeviceDto,
-    private readonly routes: CoreRoutes,
-    private readonly process: Process,
-    private readonly runner: () => string,
-    private readonly dir: string,
-    private readonly online: (id: string, ended: Promise<void>) => Promise<void>,
-  ) {}
-
-  get id(): string {
-    return this.listed.id
-  }
-
-  /**
-   * Carries the device's channel on `stream`, a runner's standard output and
-   * input, both ways; resolves once the device is online, so a conversation
-   * can run on it, and `ended` once either end closed. It fails when the
-   * channel ends before the device came online.
-   */
-  async connect(stream: { readable: Readable; writable: Writable }): Promise<{ ended: Promise<void> }> {
-    const channel = await this.process.connect(this.routes.path(`/devices/${segment(this.id)}/runner`), 'h2c')
-    stream.readable.pipe(channel)
-    channel.pipe(stream.writable)
-    const ended = new Promise<void>((resolve) => {
-      channel.once('close', resolve)
-      stream.readable.once('close', () => {
-        channel.close()
-        resolve()
-      })
-    })
-    try {
-      await this.online(this.id, ended)
-    } catch (error) {
-      channel.close()
-      throw error
-    }
-    return { ended }
-  }
-
-  /**
-   * Starts `command`, a `jush-runner run --stdio --home <dir>` and whatever
-   * reaches it, such as `docker exec -i box jush-runner run --stdio --home
-   * /var/lib/jush/<device>`, and connects its standard output and input; the
-   * runner of each device keeps its state in a directory of its own. With no
-   * command, the package's own runner runs on the program's machine, its
-   * state in the core's directory. Resolves once the device is online, as
-   * `connect` does; a command that exits before is stopped and fails it.
-   */
-  async spawn(command?: readonly string[]): Promise<ChildProcess> {
-    const [executable, ...args] = command ?? [this.runner(), 'run', '--stdio', '--home', join(this.dir, 'devices', this.id)]
-    if (executable === undefined) {
-      throw new Error('The command is empty')
-    }
-    const child = spawn(executable, args, { stdio: ['pipe', 'pipe', 'inherit'] })
-    // A command that cannot start, as one that is missing, fails the spawn;
-    // a later error is the program's, as Node's own `spawn` leaves it.
-    await new Promise<void>((resolve, reject) => {
-      child.once('spawn', () => {
-        child.off('error', reject)
-        resolve()
-      })
-      child.once('error', reject)
-    })
-    let connected: { ended: Promise<void> }
-    try {
-      connected = await this.connect({ readable: child.stdout!, writable: child.stdin! })
-    } catch (error) {
-      child.kill()
-      throw error
-    }
-    // The runner ends with its channel.
-    void connected.ended.then(() => child.stdin?.end())
-    return child
-  }
-
-  /**
-   * Runs `script` on the device, outside any conversation, as the agent's
-   * shell runs a command, and resolves once it exited, whatever its status.
-   * Rejects with a `JushError` when it has no status: `device_offline`, when
-   * it never ran; `command_timed_out`, when it ran past `timeout` and was
-   * stopped (`SIGTERM`, then `SIGKILL` 5 seconds later), with what it printed
-   * in `body.output`; `device_lost`, when the device lost it or its input was
-   * cut; `backend_closing`, when the core closed while it ran, whose device
-   * stops it when it connects again.
-   */
-  async exec(script: string, options: ExecOptions = {}): Promise<ExecResult> {
-    const { timeout, signal, ...where } = options
-    // 0 is no limit, as Node's `child_process` reads it, and so is any
-    // number that is not finite. The backend takes whole milliseconds, so a
-    // fraction rounds up.
-    const limited = timeout !== undefined && timeout !== 0 && Number.isFinite(timeout)
-    const body: DeviceExec = { script, ...where, ...(limited ? { timeoutMs: Math.ceil(timeout) } : {}) }
-    const ran = await this.routes.json('POST', `/devices/${segment(this.id)}/exec`, deviceExecResultSchema, body, signal)
-    return { exitCode: ran.exitCode, ...ran.output }
-  }
-
-  /**
-   * Revokes the device, as the app's Revoke does: its token opens nothing
-   * from then on, the commands running on it are lost, and the commands of
-   * a conversation whose target it is fail until `update({ target })` names
-   * another. A runner connected to it exits and removes its `--home`, or
-   * only its own files there when `--home` is the home directory, holds it,
-   * or is a filesystem's root, such as a volume's mount point.
-   */
-  async revoke(): Promise<void> {
-    await this.routes.send('DELETE', `/devices/${segment(this.id)}`)
-  }
-
-  /** Renames the device, or changes how the core reaches it. */
-  async update(patch: ChangeDevice): Promise<DeviceDto> {
-    return (await this.routes.json('PATCH', `/devices/${segment(this.id)}`, deviceAnswerSchema, patch)).device
-  }
-
-  /** Asks the device's runner to run as an administrator, as the user allows on the device. */
-  async elevate(): Promise<ElevationOutcome> {
-    return (await this.routes.json('POST', `/devices/${segment(this.id)}/elevation`, deviceElevationSchema)).outcome
-  }
-
-  /** The device's files, by absolute paths. */
-  get files(): DeviceFiles {
-    return deviceFiles(this.routes, this.id)
-  }
-}
-
-export class Devices {
-  constructor(
-    private readonly routes: CoreRoutes,
-    private readonly process: Process,
-    private readonly runner: () => string,
-    private readonly dir: string,
-    private readonly online: (id: string, ended: Promise<void>) => Promise<void>,
-  ) {}
-
-  /** The core's devices, as the product state lists them; `of` gives the one a listing names. */
-  async list(): Promise<DeviceDto[]> {
-    return (await this.routes.json('GET', '/devices', devicesSchema)).devices
-  }
-
-  /** Creates a device, which serves the core once a runner connects to it. */
-  async create(): Promise<Device> {
-    const { device } = await this.routes.json('POST', '/devices', deviceAnswerSchema)
-    return this.of(device)
-  }
-
-  /**
-   * Pairs the runner that dialed a process on its own and waits under
-   * `code`, the pairing code it printed: the device is made in this core,
-   * or with `replace` the runner takes the place of that paired device,
-   * which keeps its id, name and conversations; the runner keeps its token.
-   * An `ephemeral` device is revoked once it has been offline for 10
-   * minutes.
-   */
-  async claim(code: string, options: { replace?: string; ephemeral?: boolean } = {}): Promise<Device> {
-    const { device } = await this.routes.json('POST', '/devices/claim', deviceAnswerSchema, { code, ...options })
-    return this.of(device)
-  }
-
-  /** The device `listed` is, as the product state lists it. */
-  of(listed: DeviceDto): Device {
-    return new Device(listed, this.routes, this.process, this.runner, this.dir, this.online)
   }
 }

@@ -12,7 +12,7 @@ use jush_shared_types::{MAX_SAFE_INTEGER, Nullable, Timestamp};
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_with::rust::unwrap_or_skip;
+use serde_with::rust::{double_option, unwrap_or_skip};
 
 use crate::ids::DeviceId;
 use crate::text::Trimmed;
@@ -60,6 +60,9 @@ pub enum DeviceLogo {
     Tux,
 }
 
+serde_plain::derive_display_from_serialize!(DeviceLogo);
+serde_plain::derive_fromstr_from_deserialize!(DeviceLogo);
+
 impl DeviceLogo {
     /// The logo of a device on `platform` whose runner last reported `os`:
     /// before its runner first connected, a Linux device's distribution is
@@ -96,11 +99,20 @@ pub struct DeviceMark {
 }
 
 /// Whether a device's runner serves it: `online` while its runner is
-/// connected, `updating` while it replaces itself with the backend's runner
-/// release (`crates/runner/src/update.rs`), `offline` otherwise.
+/// connected, `offline` otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceState {
+    Online,
+    Offline,
+}
+
+/// Whether a listed device's runner serves it: as [`DeviceState`], or
+/// `updating` while it replaces itself with the backend's runner release
+/// (`crates/runner/src/update.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ListedDeviceState {
     Online,
     Updating,
     Offline,
@@ -116,69 +128,106 @@ pub struct DeviceElevation {
     pub outcome: ElevationOutcome,
 }
 
-/// A device as the web app sees it. `platform` is the one its runner
-/// reported; `state` says whether its runner serves it now;
-/// `download_percent` is how much of a runner executable this backend has
-/// served it, while it serves one, as a device downloads its next runner
-/// ahead or updates (`crates/runner/src/update.rs`), null otherwise; `home` is
-/// the home directory it reported when it last connected, null until then
-/// (the backend keeps it in memory only); `installed` is what its runner
-/// last reported its artifact cache holds, kept while it is offline
-/// (`crates/runner-command-packages/src/cache.rs`); `downloading` is what
-/// it downloads into that cache now and how far each came, while its runner
-/// is connected (the backend keeps it in memory only); `os` and `runner_version`
-/// are the operating system and the runner release its runner last
-/// reported, null before its runner first connected; `mark` is its mark,
-/// null for the Cloud; `direct` is whether
-/// `route` is how pages reach it (`packages/web/src/direct/index.ts`); `start_command` is what a person types in a terminal on a
-/// paired device to start its runner again, null for the Cloud;
-/// `autostart_unavailable` is why the device will not start its runner by
-/// itself after a restart, as its runner last reported it, null when it
-/// does or before its runner first said (`crates/runner/src/autostart.rs`);
-/// `elevation` is whether its Windows runner runs elevated, as it last
-/// reported, null on another system or before it first said, and
-/// `elevation_prompt` whether a prompt to elevate shows on its desktop now,
-/// while its runner is connected (`crates/runner/src/elevation.rs`).
+/// A device as a core knows it: an id its program chose, the program's
+/// settings of it, and what its runner last reported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceDto {
     pub id: DeviceId,
+    /// The name the agents call it by; its id until the program names it.
+    pub name: String,
+    /// What the program says about it beside its system, which the agents
+    /// that work there read.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    pub about: Option<String>,
+    /// How bytes between it and another device, or a page
+    /// (`packages/web/src/direct/index.ts`), may go.
+    pub route: DeviceRoute,
+    pub state: DeviceState,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<Timestamp>")]
+    pub last_seen_at: Option<Timestamp>,
+    /// Its system's logo, with which a program's page draws it.
+    pub logo: DeviceLogo,
+    #[serde(flatten)]
+    pub runner: DeviceRunner,
+}
+
+/// What a device's runner reported of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRunner {
+    /// Linux until its runner first connected.
+    pub platform: RunnerPlatform,
+    /// The home directory; null until its runner first connected.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    pub home: Option<String>,
+    /// The operating system; null until its runner first connected.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<OperatingSystem>")]
+    pub os: Option<OperatingSystem>,
+    /// The runner's release; null until its runner first connected.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    pub runner_version: Option<String>,
+    /// What its artifact cache holds, kept while it is offline
+    /// (`crates/runner-command-packages/src/cache.rs`).
+    pub installed: Vec<DeviceArtifact>,
+    /// What it downloads into that cache now and how far each came, while
+    /// its runner is connected.
+    pub downloading: Vec<DeviceDownload>,
+}
+
+/// A device as the web app lists it: the core's, with what the server keeps
+/// of it and what only its page shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedDevice {
+    pub id: DeviceId,
     pub kind: DeviceKind,
     pub name: String,
-    pub platform: RunnerPlatform,
     pub claimed_at: Timestamp,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<Timestamp>")]
     pub last_seen_at: Option<Timestamp>,
-    pub state: DeviceState,
+    pub state: ListedDeviceState,
+    /// How much of a runner executable this backend has served it, while it
+    /// serves one, as a device downloads its next runner ahead or updates
+    /// (`crates/runner/src/update.rs`); null otherwise.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<u8>")]
     pub download_percent: Option<u8>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<String>")]
-    pub home: Option<String>,
-    pub installed: Vec<DeviceArtifact>,
-    pub downloading: Vec<DeviceDownload>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<OperatingSystem>")]
-    pub os: Option<OperatingSystem>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(with = "Nullable<String>")]
-    pub runner_version: Option<String>,
+    #[serde(flatten)]
+    pub runner: DeviceRunner,
+    /// Its mark; null for the Cloud.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<DeviceMark>")]
     pub mark: Option<DeviceMark>,
+    /// How pages reach it (`packages/web/src/direct/index.ts`).
     pub route: DeviceRoute,
+    /// What a person types in a terminal on a paired device to start its
+    /// runner again; null for the Cloud.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<String>")]
     pub start_command: Option<String>,
+    /// Why the device will not start its runner by itself after a restart, as
+    /// its runner last reported it (`crates/runner/src/autostart.rs`); null
+    /// when it does, or before its runner first said.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<AutostartUnavailable>")]
     pub autostart_unavailable: Option<AutostartUnavailable>,
+    /// Whether its Windows runner runs elevated, as it last reported
+    /// (`crates/runner/src/elevation.rs`); null on another system, or before
+    /// it first said.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<Elevation>")]
     pub elevation: Option<Elevation>,
+    /// Whether a prompt to elevate shows on its desktop now, while its runner
+    /// is connected.
     pub elevation_prompt: bool,
+    /// Whether it is revoked after staying offline past its grace window.
     #[serde(default)]
     pub ephemeral: bool,
 }
@@ -193,10 +242,16 @@ pub struct InstallCommands {
     pub windows: String,
 }
 
-/// `GET /devices`: the caller's paired devices, oldest first.
+/// A core's devices, the first added first: its `GET /devices`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Devices {
     pub devices: Vec<DeviceDto>,
+}
+
+/// The server's `GET /devices`: the caller's paired devices, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListedDevices {
+    pub devices: Vec<ListedDevice>,
 }
 
 /// `POST /devices/claim`: the pairing code a waiting runner printed, spelled
@@ -230,10 +285,84 @@ pub struct ChangeDevice {
     pub route: Option<DeviceRoute>,
 }
 
-/// `{ device }`: the answer of a claim and of a change.
+/// `{ device }`: the server's answer of a claim and of a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListedDeviceAnswer {
+    pub device: ListedDevice,
+}
+
+/// A core's `PATCH /devices/:id`: what the program sets of the device, each
+/// that is present. The device's record is made when the core has none of it.
+#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateDevice {
+    #[serde(default)]
+    #[garde(inner(length(chars, min = 1)))]
+    pub name: Option<Trimmed>,
+    /// The sentence about it, or null for none.
+    #[serde(default, with = "double_option")]
+    #[schemars(with = "Option<String>")]
+    #[garde(inner(inner(custom(crate::not_blank))))]
+    pub about: Option<Option<String>>,
+    #[serde(default)]
+    #[garde(skip)]
+    pub route: Option<DeviceRoute>,
+}
+
+/// `{ device }`: a core's answer about one of its devices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeviceAnswer {
     pub device: DeviceDto,
+}
+
+/// A core's `POST /devices/:id/token`: the token a runner that dials the
+/// process brings (`JUSH_DEVICE_TOKEN`), which ends the one before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceTokenAnswer {
+    pub token: String,
+}
+
+/// A core's `POST /devices/:id/announcements`: what the agents whose
+/// conversations reach the device read once, before their next request.
+#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnounceDevice {
+    #[garde(custom(crate::not_blank))]
+    pub text: String,
+}
+
+/// What the core asks the program that starts and stops its devices, on the
+/// lane `LaneTarget::Devices`. A call whose lane closes goes again, under its
+/// number, on the program's next one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DeviceCall {
+    /// Work needs `device`, and no runner serves it.
+    Start {
+        #[garde(range(max = MAX_SAFE_INTEGER))]
+        call: u64,
+        #[garde(skip)]
+        device: DeviceId,
+    },
+    /// Nobody used `device` for the time the program named.
+    Stop {
+        #[garde(range(max = MAX_SAFE_INTEGER))]
+        call: u64,
+        #[garde(skip)]
+        device: DeviceId,
+    },
+}
+
+/// How the program answers a [`DeviceCall`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceCallAnswer {
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub call: u64,
+    /// Why it failed, in the program's words; absent when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub error: Option<String>,
 }
 
 /// `POST /devices/:id/exec`: a script a program runs on the device outside

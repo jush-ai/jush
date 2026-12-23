@@ -53,6 +53,7 @@ agent-client-protocol-schema.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
 bytes.workspace = true
+data-encoding = "2"
 futures-util.workspace = true
 garde.workspace = true
 http.workspace = true

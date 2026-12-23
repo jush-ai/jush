@@ -1,7 +1,8 @@
 //! The Cloud's side of the user's core (`crates/core/src/lib.rs`): what the
 //! Cloud needs of the core (`CloudCore`), with what the server keeps in the
-//! core for it (`CloudSide`), and the Cloud as the core's device access sees it
-//! (`CloudDevice`).
+//! core for it (`CloudSide`), and the machines as the core sees them: devices
+//! the server starts and stops (`DeviceKeeper`), and the machines
+//! subscription accounts run on (`AccountMachines`).
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -9,13 +10,15 @@ use std::time::Duration;
 use jush_backend_database::control::ControlService;
 use jush_core::Core;
 use jush_core::holds::{IdleHold, ResetHold};
-use jush_core_device_access::cloud::{CloudAdmission, CloudError, CloudDevice, MachineAccess};
+use jush_backend_product_store::{ProductStore, session_of};
+use jush_core_device_access::account_machines::{AccountMachines, CloudError, MachineAccess};
+use jush_core_device_access::keeper::{Asks, DeviceHold, DeviceKeeper, StartError};
 use jush_core_idle_watch::Activity;
 use jush_core_providers::vault::entries::Vault;
 use jush_core_devices::devices::Devices;
 use jush_core_devices::public_url::PublicUrl;
 use jush_core_store::StorageError;
-use jush_core_store::devices::DeviceRecord;
+use jush_core_store::devices::{DeviceChange, DeviceRecord, NewDevice};
 use jush_core_store::store::CoreStore;
 use jush_core_sync::UserMarks;
 use jush_plugin_host::Lost;
@@ -60,6 +63,10 @@ impl CloudCore for Core {
         Core::store(self)
     }
 
+    fn product(&self) -> &ProductStore {
+        &side(self).product
+    }
+
     fn cloud_services(&self) -> &CloudServices {
         &side(self).services
     }
@@ -94,6 +101,18 @@ impl CloudCore for Core {
 
     fn this(&self) -> Rc<dyn CloudCore> {
         Core::this(self)
+    }
+
+    fn ensure_device(&self, id: DeviceId, new: NewDevice) -> LocalBoxFuture<'_, Result<DeviceRecord, StorageError>> {
+        Box::pin(Core::ensure_device(self, id, new))
+    }
+
+    fn change_device(&self, device: DeviceId, change: DeviceChange) -> LocalBoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move { Core::change_device(self, device, change).await.map(|_| ()) })
+    }
+
+    fn announce_device(&self, device: DeviceId, id: String, text: &'static str) -> LocalBoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(Core::announce_device(self, device, id, text.to_owned()))
     }
 
     fn activity(&self, conversation: &ConversationId) -> Activity {
@@ -146,26 +165,67 @@ impl CloudOfCore for Core {
     }
 }
 
-/// The user's Cloud as the core's device access sees it.
+/// The machines the server runs for the core's user, as the core sees them.
 pub struct UserCloud(pub Rc<Core>);
 
-impl CloudDevice for UserCloud {
-    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceRecord, CloudError>> {
-        Box::pin(async move { Ok(self.0.cloud_core().cloud_device().await?) })
+impl UserCloud {
+    /// The record of `device`, a machine the server runs.
+    async fn record(&self, device: &DeviceId) -> Result<DeviceRecord, CloudError> {
+        let core = self.0.cloud_core();
+        if let Some(machine) = core.cloud().of(device) {
+            return Ok(machine.device.clone());
+        }
+        let record = core.store().device(device.clone()).await?;
+        record.ok_or_else(|| CloudError::Failed("The machine was removed".into()))
+    }
+}
+
+impl DeviceKeeper for UserCloud {
+    /// A machine that runs subscription accounts is kept too: its commands
+    /// end with its sandbox as the Cloud's do.
+    fn keeps(&self, device: &DeviceId) -> bool {
+        let core = self.0.cloud_core();
+        core.product().cloud().as_ref() == Some(device) || core.cloud().of(device).is_some()
     }
 
-    fn admit_cloud<'a>(&'a self, device: &'a DeviceRecord) -> LocalBoxFuture<'a, Result<CloudAdmission, CloudError>> {
-        Box::pin(self.0.cloud_core().admit_cloud(device))
+    /// Its idle watch counts the holds alone.
+    fn stops_unheld(&self, device: &DeviceId) -> bool {
+        self.keeps(device)
     }
 
-    fn operation_admission<'a>(&'a self, device: &'a DeviceRecord) -> LocalBoxFuture<'a, Result<Admission, StorageError>> {
-        Box::pin(self.0.cloud_core().operation_admission(device))
+    fn hold<'a>(&'a self, device: &'a DeviceId, _: Asks) -> LocalBoxFuture<'a, Result<Option<DeviceHold>, StartError>> {
+        Box::pin(async move {
+            let record = self.record(device).await?;
+            Ok(Some(self.0.cloud_core().admit_cloud(&record).await?))
+        })
     }
 
-    fn machine_access(&self) -> LocalBoxFuture<'_, Result<MachineAccess, CloudError>> {
-        Box::pin(self.0.cloud_core().machine_access())
+    fn operation_admission<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Admission, StorageError>> {
+        Box::pin(async move {
+            let core = self.0.cloud_core();
+            match core.store().device(device.clone()).await? {
+                Some(record) => core.operation_admission(&record).await,
+                None => Ok(Admission::Free),
+            }
+        })
     }
 
+    /// A conversation's own directory on the Cloud, which its first command
+    /// makes.
+    fn makes_directory(&self, device: &DeviceId, path: &str) -> bool {
+        self.0.cloud_core().product().cloud().as_ref() == Some(device) && session_of(path).is_some()
+    }
+
+    fn stop(&self) {
+        side(&self.0).cloud.stop();
+    }
+
+    fn close(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(self.0.cloud_core().close_cloud())
+    }
+}
+
+impl AccountMachines for UserCloud {
     fn subscriptions_access(&self) -> LocalBoxFuture<'_, Result<MachineAccess, CloudError>> {
         Box::pin(self.0.cloud_core().subscriptions_access())
     }
@@ -192,13 +252,5 @@ impl CloudDevice for UserCloud {
 
     fn proxies_unavailable(&self) -> Option<String> {
         self.0.cloud_core().cloud_services().machines.proxies_unavailable()
-    }
-
-    fn stop(&self) {
-        side(&self.0).cloud.stop();
-    }
-
-    fn close(&self) -> LocalBoxFuture<'_, ()> {
-        Box::pin(self.0.cloud_core().close_cloud())
     }
 }

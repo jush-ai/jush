@@ -54,7 +54,6 @@
 
 use jush_core_store::store::CoreStore;
 use jush_web_api_protocol::ids::UserId;
-use jush_core_store::Selection;
 use jush_agent_session::ForkError;
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::{AttachedDevice, ConversationRecord};
@@ -63,7 +62,6 @@ use jush_core_store::tree;
 use jush_core_store::{command_outputs, conversation_attachments, sequences};
 use jush_core_sync::Part;
 use jush_agent_transcript::ForkEnd;
-use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::ids::ConversationId;
 
 use crate::Core;
@@ -172,21 +170,13 @@ impl Core {
         let operation = match reserved {
             Some(operation) => operation,
             None => {
-                // The destination keeps the source's directory: on the
-                // Cloud, the source's own.
-                let resolved = self.device_core().resolve_target(&source).await?;
-                let target = match &source.target {
-                    Selection::Cloud { path: None } => ConversationTarget::Cloud {
-                        path: Some(resolved.path().to_owned()),
-                    },
-                    selection => selection.shown(&resolved),
-                };
                 let operation = ForkOperation {
                     id: destination.clone(),
                     source: source.id.clone(),
                     end: point.clone(),
                     metadata: ForkMetadata {
-                        target,
+                        // The destination works where the source does.
+                        target: source.target.clone(),
                         // The destination inherits the source's model
                         // settings, the selection its record holds.
                         model: source.model.clone(),

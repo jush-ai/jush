@@ -1,10 +1,12 @@
 //! When Jush reclaims what a conversation uses on a device, by one rule: the
 //! conversation's agent has been idle for the idle window.
 //!
-//! - Each device of an idle conversation, a paired device or a running Cloud,
-//!   hears the conversation release ([`conversations`]).
-//! - A Cloud also stops as a whole once no conversation using it is active
-//!   (`jush_backend_cloud`'s maintenance).
+//! - Each connected device of an idle conversation hears the conversation
+//!   release ([`conversations`]).
+//! - A device that whoever runs the core starts and stops also stops as a whole
+//!   once no conversation using it is active: the program's process asks the
+//!   program (`crates/core-api/src/process/keeper.rs`), and the server stops
+//!   its Cloud (`jush_backend_cloud`'s maintenance).
 //! - After a conversation's deletion, its owner's blobs that nothing names any
 //!   more go too ([`collection`]).
 //!
@@ -12,13 +14,13 @@
 //!
 //! ```text
 //!   gates: the agent tree's admission, the conversation's file gate,
-//!          its stream gate, the Cloud's gate
+//!          its stream gate, the kept device's gate
 //!        | read as Activity
 //!        v
 //!   core-idle-watch: one watch per resource, one window
 //!        | reserve, read again, retire
 //!        +--> conversation watch (`conversations`) --> release on each device
-//!        +--> Cloud watch (backend-cloud)          --> stop the machine
+//!        +--> kept device's watch (its keeper)     --> stop the device
 //! ```
 //!
 //! # What counts as activity
@@ -42,13 +44,13 @@
 //! watches it, to show its last picture at once on return
 //! (`crates/runner-protocol/src/direct.rs`, `StreamWatched`): a view whose tab is
 //! hidden, whose windows are all minimized or closed or whose page is hidden is unwatched, so a page
-//! left open keeps its conversation, and its Cloud, active only while someone
+//! left open keeps its conversation, and its device, active only while someone
 //! looks at the view.
 //!
 //! # The window
 //!
 //! The window is one setting (`tuning::LifecycleTuning`) for both consequences:
-//! new activity, however brief, restarts a full window. A Cloud is idle when no
+//! new activity, however brief, restarts a full window. A kept device is idle when no
 //! conversation using it, in any role, has been active within the window and no
 //! job runs on it.
 

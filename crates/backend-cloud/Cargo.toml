@@ -19,9 +19,11 @@ jush-core-idle-watch = { path = "../core-idle-watch" }
 jush-core-providers = { path = "../core-providers" }
 jush-provider-registry = { path = "../provider-registry" }
 jush-backend-database = { path = "../backend-database" }
+jush-backend-product-store = { path = "../backend-product-store" }
 jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
 jush-shared-gates = { path = "../shared-gates" }
+jush-shared-types = { path = "../shared-types" }
 jush-plugin-host = { path = "../plugin-host" }
 jush-runner-client = { path = "../runner-client" }
 jush-machine-manager-protocol = { path = "../machine-manager-protocol" }

@@ -9,7 +9,7 @@
 //! - The command context work carries.
 //! - The file listings and text the product reads from a device.
 //! - The address runners reach the core at.
-//! - Pairing, with its pending claims and codes.
+//! - The tokens of the runners that dial.
 //!
 //! A device handle a conversation owns is given out only against that
 //! conversation's file-gate lease: `Devices::conversation_device` takes a
@@ -20,11 +20,10 @@
 //!
 //! The file gate is a `shared-gates` gate, which is why the crate depends on
 //! `shared-gates`. The crate reaches a conversation's device only through device
-//! access and knows no conversations or Cloud. The installers and the
-//! releases a runner downloads are the server's (`backend-runners`).
+//! access and knows no conversations. Pairing a computer, the installers and
+//! the releases a runner downloads are the server's (`backend-user-shard`,
+//! `backend-runners`).
 
-pub mod claims;
-pub mod codes;
 pub mod command_context;
 pub mod devices;
 pub mod file_gate;
@@ -33,3 +32,4 @@ pub mod device_key;
 pub mod packages;
 pub mod public_url;
 pub mod router;
+pub mod tokens;

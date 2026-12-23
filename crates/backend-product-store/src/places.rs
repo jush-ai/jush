@@ -45,8 +45,24 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::projects::{insert_project, new_project_id, revive};
 
 /// Where each conversation that works in a directory of a device other than
-/// its home does, by its id.
+/// its home and a conversation's own on the Cloud does, by its id.
 pub(crate) type Places = BTreeMap<ConversationId, WorkPlace>;
+
+/// The directory of the conversation `id` on the user's Cloud, for one that
+/// names no other, as it is named from the Cloud's home.
+pub fn session_directory(id: &ConversationId) -> String {
+    format!("~{SESSIONS}{id}")
+}
+
+/// The conversation whose own directory on the Cloud `path` is: a folder of a
+/// conversation's id among the `sessions`, in whichever home the Cloud had.
+pub fn session_of(path: &str) -> Option<ConversationId> {
+    let (_, id) = path.rsplit_once(SESSIONS)?;
+    ConversationId::try_from(id).ok()
+}
+
+/// Where the conversations' own directories are in a Cloud's home.
+const SESSIONS: &str = "/sessions/";
 
 /// The connection's own table and view, made once as it opens.
 const TEMPORARY: &str = "

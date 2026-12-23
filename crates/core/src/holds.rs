@@ -79,7 +79,7 @@ impl Core {
     ) -> Option<ResetHold> {
         let tree = match self.agent.tree(&root_of(conversation)) {
             Some(tree) => Some(
-                tokio::time::timeout(hold, tree.interrupt("the Cloud is being reset"))
+                tokio::time::timeout(hold, tree.interrupt("the device is being reset"))
                     .await
                     .ok()?,
             ),

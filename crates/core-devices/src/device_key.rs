@@ -13,7 +13,7 @@ pub(crate) enum DeviceOwner<'a> {
     Conversation(&'a ConversationId),
     /// Device access, which touches no conversation's files.
     DeviceAccess,
-    /// Machine access: the user's Cloud itself, for work that is no
+    /// Machine access: the device itself, for work that is no
     /// conversation's.
     MachineAccess,
 }

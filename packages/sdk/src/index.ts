@@ -15,11 +15,10 @@
 // const jush = await Jush.start({ plugins: [chat] })
 // const core = await jush.open('/srv/bot/team-a')
 // const provider = await core.providers.create({ source: 'vendor', vendorId: 'anthropic', apiKey })
-// const device = await core.devices.create()
-// await device.spawn()
+// await core.devices.of('here').spawn()
 // const conversation = await core.conversations.create({
 //   model: { providerId: provider.id, modelId: 'claude-sonnet-4-5' },
-//   target: { kind: 'device', deviceId: device.id, path: '/srv/bot/work' },
+//   target: { device: 'here', path: '/srv/bot/work' },
 // })
 // const turn = await conversation.run('Draft the notes for this week')
 // ```
@@ -42,17 +41,14 @@ export {
 export {
   Core,
   Conversations,
-  Device,
-  Devices,
   Providers,
   type AcceptedSocket,
   type ConversationOptions,
-  type ExecOptions,
-  type ExecResult,
   type FileBytes,
   type ProviderAccounts,
   type SignIn,
 } from './core'
+export { Device, Devices, type DeviceHandlers, type ExecOptions, type ExecResult } from './devices'
 export { ConversationPage, type PageOperation, type PageOptions } from './page'
 export {
   Conversation,

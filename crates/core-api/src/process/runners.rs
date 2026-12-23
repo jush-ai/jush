@@ -3,9 +3,9 @@
 //! pipes and the command packages' artifacts.
 //!
 //! - A runner's token finds its device among the open cores, whose records
-//!   keep each device's token (`crates/core-devices/src/claims.rs`).
-//! - A runner without a token waits under the code it prints until a
-//!   program claims it for a core, `POST /cores/{id}/api/devices/claim`.
+//!   keep each device's token (`crates/core-devices/src/tokens.rs`).
+//! - A runner without a token is refused: a program gives it one,
+//!   `POST /cores/{id}/api/devices/{device}/token`.
 //!
 //! The process refuses no token: it cannot tell a removed device from one
 //! whose core is not open yet. A socket whose token no open core holds is
@@ -26,13 +26,14 @@ use axum_extra::headers::Authorization;
 use axum_extra::headers::authorization::Bearer;
 use jush_core_devices::devices::RunnerSocket;
 use jush_core_devices::packages::ARTIFACT_ROUTE;
+use jush_core_devices::tokens::RecordedTokens;
 use jush_core_store::tokens::TokenHash;
-use jush_runner_protocol::wire::LINK_FRAME_BYTES;
+use jush_runner_protocol::wire::{HelloErrorCode, LINK_FRAME_BYTES};
 use tracing::Instrument as _;
 
 use super::Process;
 use super::devices::ConnectionWrites;
-use crate::runner_socket::Presented;
+use crate::runner_socket::{Presented, Unknown, refuse};
 use crate::runners::{RunnerDevice, RunnerOf};
 
 /// The routes a runner reaches the process on.
@@ -65,6 +66,9 @@ async fn socket(
         .on_upgrade(move |socket| accept(process, RunnerSocket::new(socket, writes)).instrument(span))
 }
 
+/// Why a runner that dials the process without a token is refused.
+const NO_TOKEN: &str = "it brings no device token: the program that runs this process gives one, which the runner takes from JUSH_DEVICE_TOKEN";
+
 /// Serves a runner's socket until a core takes it or it closes: its token
 /// finds its device among the open cores.
 async fn accept(process: Arc<Process>, socket: RunnerSocket) {
@@ -78,7 +82,8 @@ async fn accept(process: Arc<Process>, socket: RunnerSocket) {
             }
         })
     };
-    crate::runner_socket::accept(socket, &api.services.runners, &api.claims, &api.shards, find).await;
+    let unknown = |Unknown { socket, runner, .. }| async move { refuse(socket, &runner, HelloErrorCode::UnknownDevice, NO_TOKEN).await };
+    crate::runner_socket::accept(socket, &api.services.runners, Arc::new(RecordedTokens), &api.shards, find, unknown).await;
 }
 
 /// Finds the device whose token a request of a runner's pipes bears among

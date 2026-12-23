@@ -131,6 +131,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jush_backend_database::control::ControlService;
+use jush_backend_product_store::ProductStore;
+use jush_core_store::StorageError;
+use jush_core_store::devices::{DeviceChange, DeviceRecord, NewDevice};
 use jush_core_store::store::CoreStore;
 use jush_core_idle_watch::Activity;
 use jush_core_sync::UserMarks;
@@ -182,14 +185,17 @@ impl CloudServices {
 pub struct CloudSide {
     pub cloud: Cloud,
     pub control: ControlService,
+    /// What the server keeps of the user's devices, which names the Cloud.
+    pub product: ProductStore,
     pub services: Arc<CloudServices>,
 }
 
 impl CloudSide {
-    pub fn new(control: ControlService, services: Arc<CloudServices>) -> Self {
+    pub fn new(control: ControlService, product: ProductStore, services: Arc<CloudServices>) -> Self {
         Self {
             cloud: Cloud::default(),
             control,
+            product,
             services,
         }
     }
@@ -207,6 +213,8 @@ pub trait CloudCore {
     fn control(&self) -> &ControlService;
     /// The user's core store, which holds the records of the devices.
     fn store(&self) -> &CoreStore;
+    /// What the server keeps of the user's devices beside those records.
+    fn product(&self) -> &ProductStore;
     fn cloud_services(&self) -> &CloudServices;
     /// Where a booting Cloud's runner reaches this backend.
     fn public_url(&self) -> &PublicUrl;
@@ -225,6 +233,14 @@ pub trait CloudCore {
     fn closed(&self) -> WaitForCancellationFuture<'_>;
     /// The core, for a task that outlives the call that starts it.
     fn this(&self) -> Rc<dyn CloudCore>;
+
+    /// The core's record of the device `id`, made as `new` when it has none.
+    fn ensure_device(&self, id: DeviceId, new: NewDevice) -> LocalBoxFuture<'_, Result<DeviceRecord, StorageError>>;
+    /// Changes what the agents and the pages read of `device`.
+    fn change_device(&self, device: DeviceId, change: DeviceChange) -> LocalBoxFuture<'_, Result<(), StorageError>>;
+    /// Tells the agents of each conversation that reaches `device` `text`
+    /// before their next request; the notice `id` is told once.
+    fn announce_device(&self, device: DeviceId, id: String, text: &'static str) -> LocalBoxFuture<'_, Result<(), StorageError>>;
 
     /// What the conversation is doing: a turn of its tree, an operation
     /// holding its file gate, or a user stream someone has open.

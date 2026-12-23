@@ -29,6 +29,7 @@ jush-core-devices = { path = "../core-devices" }
 jush-conversation-lane-protocol = { path = "../conversation-lane-protocol" }
 jush-agent-store = { path = "../agent-store" }
 jush-core-device-access = { path = "../core-device-access" }
+jush-core-idle-watch = { path = "../core-idle-watch" }
 jush-core-blobs = { path = "../core-blobs" }
 jush-core-providers = { path = "../core-providers" }
 jush-core = { path = "../core" }
@@ -36,6 +37,7 @@ jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }
 jush-plugin-host = { path = "../plugin-host" }
 jush-plugin-interface = { path = "../plugin-interface" }
+jush-shared-gates = { path = "../shared-gates" }
 jush-shared-types = { path = "../shared-types" }
 jush-runner-client = { path = "../runner-client", features = ["edge"] }
 jush-provider-common = { path = "../provider-common" }

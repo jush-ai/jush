@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::TypedHeader;
 use axum_extra::headers::Range;
 use bytes::Bytes;
-use jush_core_devices::devices::Download;
+use jush_backend_user_shard::devices::updates::{Download, runner_downloading};
 
 use jush_core_api::runners::{RunnerDevice, beyond, download_from, range_start};
 use jush_backend_runners::native::StoredBytes;
@@ -247,7 +247,7 @@ async fn counted(state: &AppState, device: Option<RunnerDevice>, stored: Stored)
     let told = state
         .api.shards
         .of(&device.owner)
-        .call(move |core, _| async move { core.runner_downloading(id, serving) })
+        .call(move |core, _| async move { runner_downloading(&core, id, serving) })
         .await;
     if told.is_err() {
         // A closing backend counts nothing more; the bytes go out all the same.

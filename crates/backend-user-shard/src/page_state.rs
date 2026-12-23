@@ -1,7 +1,7 @@
 //! The server's parts of the product state and of a page's synchronization
 //! channel, beside the core's (`crates/core-api/src/state.rs`): the user's
-//! list of conversations with its projects and workspaces, the page's
-//! preferences, the signed-in user, the passkeys, the sessions, the accounts,
+//! list of conversations with its projects and workspaces, the user's devices,
+//! the page's preferences, the signed-in user, the passkeys, the sessions, the accounts,
 //! the Cloud and its isolation, the server's updates, and the installers'
 //! runner release.
 //!
@@ -27,6 +27,7 @@ use jush_web_api_protocol::state::{ProductState, SyncEvent};
 use jush_web_api_protocol::users::Users;
 use futures_util::future::LocalBoxFuture;
 
+use crate::devices::listed_devices;
 use crate::list::starting::starting_choices_by_place;
 use crate::list::{ConversationList, listed_conversation, listed_conversations};
 use crate::page_notifications::OpenPage;
@@ -47,6 +48,7 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
         Ok::<_, StorageError>((list.workspaces().await?, list.projects().await?))
     })
     .await?;
+    let devices = listed_devices(core).await?;
     let conversations = timed(&mut conversations_ms, listed_conversations(core, None)).await?;
     let cloud = timed(&mut cloud_ms, core.cloud_core().cloud_status()).await?;
     let runner_release = match timed(&mut release_ms, services.runner_releases.current()).await {
@@ -80,6 +82,7 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
         starting_choices: starting_choices_by_place(&preferences.web, &projects),
         shared,
         preferences,
+        devices,
         workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect(),
         projects: projects.into_iter().map(|project| project.dto()).collect(),
         conversations,
@@ -128,9 +131,10 @@ impl CallerPage for SessionPage {
     }
 
     /// The core knows a conversation without its row in the list, which the
-    /// page shows it by, and the preferences without the web app's own.
+    /// page shows it by, a device without the server's row of it, and the
+    /// preferences without the web app's own.
     fn reads(&self, part: &Part) -> bool {
-        matches!(part, Part::Conversation(_) | Part::Preferences) || !is_core_part(part)
+        matches!(part, Part::Conversation(_) | Part::Devices | Part::Preferences) || !is_core_part(part)
     }
 
     fn read<'a>(&'a self, core: &'a Core, part: &'a Part) -> LocalBoxFuture<'a, Result<Option<SyncEvent>, StateError>> {
@@ -175,6 +179,9 @@ async fn read_server_part(
                 conversation: Box::new(conversation),
             },
             None => SyncEvent::ConversationDeleted { id: id.clone() },
+        },
+        Part::Devices => SyncEvent::ListedDevices {
+            devices: listed_devices(core).await?,
         },
         Part::Preferences => SyncEvent::PagePreferences {
             preferences: page_preferences(core.store(), list).await?,

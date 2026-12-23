@@ -147,6 +147,10 @@ use tracing_subscriber::{
     Layer as _, filter::LevelFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _,
 };
 
+/// Names the token of the device this runner serves, which a program gave
+/// whoever starts the runner; no program the runner starts reads it.
+const DEVICE_TOKEN_ENV: &str = "JUSH_DEVICE_TOKEN";
+
 /// The system this runner was built for, as it reports it.
 const PLATFORM: RunnerPlatform = if cfg!(target_os = "macos") {
     RunnerPlatform::Darwin
@@ -524,6 +528,15 @@ async fn runner(cli: Cli) -> io::Result<u8> {
         }
         None => None,
     };
+    // Whoever starts a runner in a container of its own gives it its device's
+    // token there, which the installation then keeps none of.
+    let given_token = match std::env::var(DEVICE_TOKEN_ENV) {
+        Ok(token) if channel.is_none() && !removing => {
+            let read = jush_runner_protocol::values::DeviceToken::try_from(token.trim().to_owned());
+            Some(read.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("{DEVICE_TOKEN_ENV}: {error}")))?)
+        }
+        _ => None,
+    };
     // A runner on a channel belongs to the backend at the channel's URL,
     // whose installation it runs in.
     if channel.is_some() {
@@ -787,7 +800,7 @@ async fn runner(cli: Cli) -> io::Result<u8> {
         cwd: std::env::current_dir()?,
         env,
         runner,
-        token: boot.as_ref().map(|boot| boot.device_token.clone()),
+        token: boot.as_ref().map(|boot| boot.device_token.clone()).or(given_token),
         volumes: if boot.is_some() {
             vec!["/".into(), "/home".into()]
         } else {

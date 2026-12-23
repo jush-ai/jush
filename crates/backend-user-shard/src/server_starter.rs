@@ -7,14 +7,14 @@ use std::sync::Arc;
 use jush_agent_session::AskedTurnEnd;
 use jush_backend_product_store::projects::ProjectsChanged;
 use jush_backend_cloud::CloudSide;
-use jush_backend_cloud::user_core::UserCloud;
+use jush_backend_cloud::user_core::{CloudOfCore, UserCloud};
 use jush_core::extensions::Extensions;
 use jush_core::pool::Opener;
 use jush_core_store::store::CoreStore;
-use jush_core_device_access::cloud::CloudDevice;
-use jush_core_devices::claims::ClaimOptions;
+use jush_core_device_access::account_machines::AccountMachines;
+use jush_core_device_access::device_commands::{DeviceFacts, PairOptions};
+use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
-use jush_core_store::devices::DeviceRecord;
 use jush_backend_runners::install::install_commands;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
@@ -27,6 +27,7 @@ use jush_web_api_protocol::push::PushMessage;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 
 use crate::acp::ShownTurns;
+use crate::devices::{self, DeviceSide};
 use crate::list::{ConversationList, projects_changed};
 use crate::page_notifications::PageNotifications;
 use crate::services::Services;
@@ -55,8 +56,8 @@ impl Opener for ServerOpener {
     fn extensions(&self, user: &UserId) -> Extensions {
         let list = self.0.product_stores.opened(user).expect("a user's list opens with the user's store");
         Extensions::default()
-            .with(ServerSide::new(self.0.clone(), ConversationList::new(list)))
-            .with(CloudSide::new(self.0.control.clone(), self.0.cloud.clone()))
+            .with(ServerSide::new(self.0.clone(), ConversationList::new(list.clone())))
+            .with(CloudSide::new(self.0.control.clone(), list, self.0.cloud.clone()))
     }
 }
 
@@ -206,6 +207,8 @@ pub struct ServerSide {
     pub(crate) services: Arc<Services>,
     /// The user's list of conversations.
     pub(crate) list: ConversationList,
+    /// What the server keeps of the user's devices while the core lives.
+    pub(crate) devices: DeviceSide,
     /// The user's open pages, which decide where a notification goes.
     pub(crate) pages: PageNotifications,
     /// The media jobs of the user's entries lent to other servers.
@@ -222,6 +225,7 @@ impl ServerSide {
         Self {
             services,
             list,
+            devices: DeviceSide::default(),
             pages: PageNotifications::default(),
             lent_jobs: LentJobs::default(),
             shown_turns: ShownTurns::default(),
@@ -248,18 +252,54 @@ impl ServerCore for Core {
 }
 
 impl Starter for ServerStarter {
-    fn cloud(&self) -> Option<Rc<dyn CloudDevice>> {
+    fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
         Some(Rc::new(UserCloud(self.core.upgrade()?)))
     }
 
-    fn cloud_network_limited(&self, device: &DeviceRecord) -> bool {
-        jush_backend_cloud::isolation::network_policy_applies(&self.services.cloud, device.id.as_str())
+    fn account_machines(&self) -> Option<Rc<dyn AccountMachines>> {
+        Some(Rc::new(UserCloud(self.core.upgrade()?)))
     }
 
-    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
+    fn device_connected<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(core) = self.core.upgrade() {
+                devices::connected(&core, device).await;
+            }
+        })
+    }
+
+    fn device_left(&self, device: &DeviceId) {
+        if let Some(core) = self.core.upgrade() {
+            devices::left(&core, device);
+        }
+    }
+
+    fn device_facts(&self) -> LocalBoxFuture<'_, Result<DeviceFacts, StorageError>> {
+        Box::pin(async move {
+            match self.core.upgrade() {
+                Some(core) => devices::facts(&core).await,
+                None => Ok(DeviceFacts::default()),
+            }
+        })
+    }
+
+    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceId, String>> {
         Box::pin(async move {
             let core = self.core.upgrade().ok_or("the core is closing")?;
-            self.services.claims.pair(core.store(), &self.user, code, options).await
+            let device = core.cloud_core().cloud_device().await.map_err(|error| error.to_string())?;
+            Ok(device.id)
+        })
+    }
+
+    fn pair<'a>(&'a self, code: &'a str, options: PairOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
+        Box::pin(async move {
+            let core = self.core.upgrade().ok_or("the core is closing")?;
+            let paired = devices::claims::claim(&self.services, &self.user, code, options)
+                .await
+                .map_err(|refusal| devices::claims::told_agent(code, refusal))?;
+            let record = core.store().device(paired.id).await.map_err(|error| error.to_string())?;
+            let record = record.ok_or("the device was removed again")?;
+            Ok(core.devices().dto(record))
         })
     }
 
@@ -284,34 +324,10 @@ impl Starter for ServerStarter {
     /// it.
     fn device_removed<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
         Box::pin(async move {
-            self.services.control.forget_device_owner(device.clone()).await?;
-            let list = self.services.product_stores.of(&self.user).await?;
-            let projects = list.projects().await?;
-            let changed = list.remove_device(device.clone()).await?;
-            self.told(changed);
-            Ok(projects.into_iter().filter(|project| project.device == *device).map(|project| project.name).collect())
-        })
-    }
-
-    fn device_replaced<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move { self.services.product_stores.of(&self.user).await?.forget_worktrees(device.clone()).await })
-    }
-
-    fn directories_on<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
-        Box::pin(async move { self.services.product_stores.of(&self.user).await?.directories_on(device.clone()).await })
-    }
-
-    fn first_home<'a>(
-        &'a self,
-        device: &'a DeviceId,
-        home: &'a str,
-        resolved: &'a HashMap<String, String>,
-    ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let list = self.services.product_stores.of(&self.user).await?;
-            let changed = list.settle_first_home(device.clone(), home.to_owned(), resolved.clone()).await?;
-            self.told(changed);
-            Ok(())
+            match self.core.upgrade() {
+                Some(core) => devices::removed(&core, device).await,
+                None => Err(StorageError::Closed),
+            }
         })
     }
 
@@ -429,10 +445,12 @@ impl Starter for ServerStarter {
     }
 
     fn closing(&self) -> LocalBoxFuture<'_, ()> {
-        // The requests for titles and suggested replies stop; the server
-        // keeps no other work of its own on the core.
+        // The requests for titles and suggested replies stop, and no device
+        // expires; the server keeps no other work of its own on the core.
         if let Some(core) = self.core.upgrade() {
-            ConversationList::of(&core).close();
+            let side = ServerSide::of(&core);
+            side.list.close();
+            side.devices.close();
         }
         Box::pin(std::future::ready(()))
     }

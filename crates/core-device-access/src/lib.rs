@@ -82,13 +82,14 @@
 //! to a conversation's device exists.
 
 pub mod access;
+pub mod account_machines;
 pub mod attachments;
-pub mod cloud;
 pub mod device_git;
 pub mod directories;
 pub mod file_watch;
 pub mod forward_commands;
 pub mod device_commands;
+pub mod keeper;
 pub mod kept;
 pub mod lease;
 mod machine;
@@ -110,7 +111,6 @@ use jush_core_store::store::CoreStore;
 use jush_core_store::StorageError;
 use jush_core_store::conversations::ConversationDb;
 use jush_runner_client::Pipes;
-use jush_core_devices::claims::ClaimOptions;
 use jush_core_devices::devices::Devices;
 use jush_core_devices::packages::Packages;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
@@ -126,6 +126,7 @@ use tokio_util::task::TaskTracker;
 use futures_util::future::LocalBoxFuture;
 
 use self::access::Conversations;
+use self::device_commands::{DeviceFacts, PairOptions};
 use self::plugin_files::{DirectorySets, PluginInstalls};
 use self::transition::{ChangeRefusal, Switched};
 
@@ -154,7 +155,7 @@ pub trait DeviceCore {
     /// Pairs the runner waiting under the pairing code `code` with the user,
     /// on a new device or in the place of the one `options` names, as `jush
     /// device pair` asks; a refusal says why in the words the agent reads.
-    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
+    fn pair<'a>(&'a self, code: &'a str, options: PairOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
     /// Revokes the paired device `device`, as `jush device revoke` asks: its
     /// runner removes itself. Answers the names of the projects that went
     /// with it.
@@ -167,9 +168,15 @@ pub trait DeviceCore {
     fn tasks(&self) -> &TaskTracker;
     /// Resolves once the core starts closing.
     fn closed(&self) -> tokio_util::sync::WaitForCancellationFuture<'_>;
-    /// The core as the user's Cloud sees it, whose admission an operation
-    /// on the Cloud takes.
-    fn cloud(&self) -> Option<Rc<dyn cloud::CloudDevice>>;
+    /// Whoever starts and stops devices of the core; none when nobody does.
+    fn keeper(&self) -> Option<Rc<dyn keeper::DeviceKeeper>>;
+    /// The machines subscription accounts run on; none where no machine runs.
+    fn account_machines(&self) -> Option<Rc<dyn account_machines::AccountMachines>>;
+    /// What whoever runs the core keeps of the user's devices that `jush
+    /// device` tells the agent.
+    fn device_facts(&self) -> LocalBoxFuture<'_, Result<DeviceFacts, StorageError>>;
+    /// The user's Cloud, made on its first use; a refusal where none runs.
+    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceId, String>>;
     /// The core, for a task that outlives the call that starts it.
     fn this(&self) -> Rc<dyn DeviceCore>;
     /// The placements of the conversation's live subagents, each a device and

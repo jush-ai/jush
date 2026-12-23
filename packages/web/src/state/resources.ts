@@ -12,7 +12,7 @@ import {
   type ChangeProject,
   type ListedTarget,
   type CreateProject,
-  type DeviceDto,
+  type ListedDevice,
   type SavedScopeSwitch,
   type SidebarReorder,
   type SavedScope,
@@ -35,14 +35,14 @@ import { programPage } from '../program-page'
 
 /** Product data and page state. Components own interaction and presentation. */
 /** The file browser's name of each platform a runner reports. */
-const FILE_BROWSER_PLATFORMS: Record<DeviceDto['platform'], Device['platform']> = {
+const FILE_BROWSER_PLATFORMS: Record<ListedDevice['platform'], Device['platform']> = {
   darwin: 'macos',
   win32: 'windows',
   linux: 'linux',
 }
 
 /** A snapshot device as the file browser and the conversation's windows take it. */
-function productDevice(device: DeviceDto, devices: readonly DeviceDto[]): Device {
+function productDevice(device: ListedDevice, devices: readonly ListedDevice[]): Device {
   const platform = FILE_BROWSER_PLATFORMS[device.platform]
   return {
     id: device.id,

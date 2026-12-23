@@ -30,20 +30,18 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument as _;
 
-use jush_core_store::devices::ManagedMachine;
-use jush_web_api_protocol::ids::ConversationId;
+use jush_core_store::conversation_index::DeviceUse;
 
 use crate::CloudCore;
-use crate::machine::Machine;
-use crate::uses::Role;
+use crate::machine::{Machine, MachineKind};
 
 impl dyn CloudCore {
     /// Starts the idle watch and the maintenance loop of a machine that just
     /// started running.
     pub(crate) fn cloud_schedules(&self, machine: &Rc<Machine>) -> Vec<AbortOnDropHandle<()>> {
         let window = match machine.kind() {
-            ManagedMachine::Account => crate::machine::ACCOUNT_IDLE,
-            ManagedMachine::Cloud | ManagedMachine::Subscriptions => self.idle_window(),
+            MachineKind::Account => crate::machine::ACCOUNT_IDLE,
+            MachineKind::Cloud | MachineKind::Subscriptions => self.idle_window(),
         };
         let sweep = self.cloud_services().tuning.sweep;
         let idle = CloudIdle {
@@ -59,14 +57,13 @@ impl dyn CloudCore {
         ]
     }
 
-    /// The conversations using the machine, with their roles: none for the
-    /// machines that run subscription accounts' CLIs, whose work holds their
-    /// gates instead.
-    async fn uses_of(&self, machine: &Machine) -> Result<Vec<(ConversationId, Role)>, String> {
-        match machine.kind() {
-            ManagedMachine::Cloud => self.cloud_uses().await.map_err(|error| error.to_string()),
-            ManagedMachine::Subscriptions | ManagedMachine::Account => Ok(Vec::new()),
+    /// The conversations using the machine: none for the machines that run
+    /// subscription accounts' CLIs, whose work holds their gates instead.
+    async fn uses_of(&self, machine: &Machine) -> Result<Vec<DeviceUse>, String> {
+        if machine.kind().runs_accounts() {
+            return Ok(Vec::new());
         }
+        self.store().device_uses(machine.device.id.clone()).await.map_err(|error| error.to_string())
     }
 
     /// What the conversations using the Cloud, in any role, are doing: a
@@ -74,8 +71,8 @@ impl dyn CloudCore {
     /// stream someone has open keeps the Cloud awake.
     async fn cloud_conversations_activity(&self, machine: &Machine) -> Result<Activity, String> {
         let uses = self.uses_of(machine).await?;
-        Ok(uses.iter().fold(Activity::default(), |activity, (id, _)| {
-            activity.and(self.activity(id))
+        Ok(uses.iter().fold(Activity::default(), |activity, using| {
+            activity.and(self.activity(&using.id))
         }))
     }
 
@@ -184,7 +181,7 @@ impl dyn CloudCore {
         };
         // Work in flight on a machine of subscription accounts holds its gate.
         let working = machine.kind().runs_accounts() && machine.gate.state().demand > 0;
-        if working || uses.iter().any(|(id, _)| self.attended(id)) {
+        if working || uses.iter().any(|using| self.attended(&using.id)) {
             return;
         }
         let device = machine.device.id.clone();

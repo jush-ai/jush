@@ -11,6 +11,8 @@
 //!   (`list`);
 //! - the ACP clients' sessions (`acp`), each a client of a conversation as a
 //!   page's lane is;
+//! - the user's devices beside the core's records of them: pairing, the
+//!   runners' updates, and what a page shows of a device (`devices`);
 //! - the preferences of the user's pages, which are the core's and the
 //!   server's own (`page_preferences`);
 //! - what is the server's alone: the pages' product state and
@@ -53,6 +55,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 pub mod acp;
 pub mod cloud;
 mod conversation_cost;
+pub mod devices;
 pub mod hook_limits;
 pub mod lent_media;
 pub mod list;

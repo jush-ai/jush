@@ -60,13 +60,15 @@ use jush_backend_cloud::client::MachinesClient;
 use jush_backend_cloud::isolation as cloud_isolation;
 use jush_backend_cloud::network::{self as cloud_network, stored_network_rules};
 use jush_backend_cloud::reset::recover_clouds;
+use jush_backend_product_store::devices::DeviceOrigin;
 use jush_core_store::StorageError;
 use jush_web_api_protocol::ids::UserId;
 use jush_backend_database::update::Update;
 use jush_backend_http::{AppState, Edge, Listening, Site, WebBuildError, manage_socket, runner_socket, web_build};
 use jush_backend_cloud::user_core::CloudOfCore;
+use jush_backend_user_shard::devices::expiry::open_for_ephemeral_devices;
 use jush_backend_user_shard::server_starter::ServerOpener;
-use jush_core::start_passes::{open_for_ephemeral_devices, start_step, take_up};
+use jush_core::start_passes::{start_step, take_up};
 use jush_backend_user_shard::services::{
     CloseError, ServiceKeys, ServiceSettings, Services, ServicesError, Storage,
 };
@@ -269,22 +271,13 @@ async fn forget_stopped_clouds(
     running: &[(UserId, jush_core_store::devices::DeviceRecord)],
     services: &jush_backend_user_shard::services::Services,
 ) -> Result<(), jush_core_store::StorageError> {
-    for device in services.returning.devices() {
+    for (owner, device) in services.returning.devices() {
         if running.iter().any(|(_, running)| running.id == device) {
             continue;
         }
-        let Some(owner) = services.control.device_owner(device.clone()).await? else {
-            continue;
-        };
-        let managed = services
-            .stores
-            .of(&owner)
-            .await?
-            .device(device.clone())
-            .await?
-            .is_some_and(|record| record.kind == jush_web_api_protocol::devices::DeviceKind::Managed);
-        if managed {
-            services.returning.forget(&device);
+        let row = services.product_stores.of(&owner).await?.device(device.clone()).await?;
+        if row.is_some_and(|row| row.origin != DeviceOrigin::Paired) {
+            services.returning.forget(&owner, &device);
         }
     }
     Ok(())
@@ -303,17 +296,15 @@ async fn take_up_stopped_clouds(
         .await
         .map_err(|error| error.to_string())?;
     for (owner, store) in cores {
-        let stopped = store
-            .clouds_with_running_jobs()
-            .await
-            .map_err(|error| error.to_string())?;
-        for device in stopped {
-            if taken.contains(&device) {
-                continue;
-            }
+        let product = services.product_stores.of(&owner).await.map_err(|error| error.to_string())?;
+        let Some(cloud) = product.cloud().filter(|cloud| !taken.contains(cloud)) else {
+            continue;
+        };
+        let recorded = store.devices_with_running_jobs().await.map_err(|error| error.to_string())?;
+        if recorded.contains(&cloud) {
             shards
                 .of(&owner)
-                .call(move |core, _| async move { core.take_up_stopped_cloud(device).await })
+                .call(move |core, _| async move { core.take_up_stopped_device(cloud).await })
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -507,6 +498,7 @@ impl Backend {
             mail: config.account_mail,
             native: config.native,
             cloud: CloudServices::new(machines, config.cloud),
+            pairing: config.pairing,
             upgrade_request: config.upgrade_request,
             upgrade_channel: config.upgrade_channel,
             update: update.clone(),
@@ -564,7 +556,6 @@ impl Backend {
                 sources: Arc::default(),
                 uploads: Arc::default(),
                 pages: config.pages,
-                claims: services.claims.clone(),
             },
             services: services.clone(),
             site: Arc::new(Site {
@@ -602,8 +593,7 @@ impl Backend {
         // The cores with ephemeral devices open once runners can connect
         // again, and expire those left offline.
         start_step("ephemeral_devices", async {
-            let cores = services.stores.all(&services.control).await?;
-            open_for_ephemeral_devices(&cores, &shards.shards()).await
+            open_for_ephemeral_devices(&services, &shards.shards()).await
         })
         .await;
         // The machine manager settles what an earlier backend left in the

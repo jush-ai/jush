@@ -178,6 +178,8 @@ pub enum ErrorCode {
     DeviceManaged,
     /// The device's runner is not connected.
     DeviceOffline,
+    /// The program that starts the device could not; the message is why.
+    DeviceStartFailed,
     /// The device lost a script it ran, or its runner was away when the
     /// script was to be stopped (`POST /devices/:id/exec`).
     DeviceLost,

@@ -81,10 +81,9 @@ impl Core {
 
     async fn summarize(&self, record: ConversationRecord, work: Work) -> Result<ConversationSummary, StorageError> {
         let (status, facts) = self.standing(&record.id).await;
-        let resolved = self.device_core().resolve_target(&record).await?;
         Ok(ConversationSummary {
             status,
-            target: record.target.shown(&resolved),
+            target: record.target,
             model: record.model.as_ref().map(settings).transpose()?,
             created_at: record.created_at,
             updated_at: record.updated_at,
@@ -130,7 +129,7 @@ impl Core {
             commands: record.commands,
             plugin_versions: record.plugin_versions,
             context_limit: record.context_limit,
-            cwd: resolved.path().to_owned(),
+            cwd: resolved.path,
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,
             other_cost,

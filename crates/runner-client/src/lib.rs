@@ -43,7 +43,7 @@ mod runner_socket;
 #[cfg(feature = "edge")]
 mod stream_pipe;
 
-pub use device_jobs::{CLOUD_RESTARTED, DeviceJobs, Hello, NEVER_RECEIVED, RUNNER_RESTARTED, UPGRADED};
+pub use device_jobs::{DEVICE_RESTARTED, DeviceJobs, Hello, NEVER_RECEIVED, RUNNER_RESTARTED, UPGRADED};
 pub use file_watch::{DeviceEvent, DeviceSubscriber};
 pub use job_views::{StreamViews, View, push_reason, received_output};
 pub use link::{

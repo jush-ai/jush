@@ -5,24 +5,24 @@
 //! A block holds, in order:
 //!
 //! 1. The primary device with its system and the directory its shells start in.
-//! 2. For a block after a reset of the user's Cloud, a line that says so, before
-//!    what changed.
+//! 2. What the program said since about a device of the conversation
+//!    ([`Core::announce_device`]), such as that its files are new.
 //! 3. After a switch, the departed and current targets, that no files moved, and
 //!    the departed device under the name it stays attached as.
 //! 4. After a change of the attached devices, that change.
 //! 5. The attached devices as they now stand.
 //!
-//! What a node saw is the context blocks of its own transcript: each block names
-//! the revision it describes, and a switch and a reset are each announced to a
-//! node once.
+//! What a node saw is the context blocks of its own transcript since its last
+//! compaction: each block names the revision it describes, and a node is told
+//! of a switch and of a notice until it read a block of the revision they made
+//! or a later one.
 
 use jush_core_store::StorageError;
 use jush_device_interface::CommandList;
 use jush_core_store::conversation_index::{
     AttachedDevice, ExecutionTarget, TargetSwitch,
 };
-use jush_core_store::devices::{CLOUD_NAME, DeviceRecord};
-use jush_web_api_protocol::devices::DeviceKind;
+use jush_core_store::devices::DeviceRecord;
 use jush_agent_store::Placement;
 use jush_conversation_lane_protocol::{AgentEntry, Version};
 use jush_agent_tools::NodeContext;
@@ -64,12 +64,6 @@ const MACOS_UTILITIES: &str = "sh, bash and the standard utilities that write fi
 /// Where the agent keeps the files only it needs (`crates/runner-jobs/src/scratch.rs`), which every block says after where shells start.
 const SCRATCH: &str = "Files only you need (screenshots, probe scripts) go in $JUSH_SCRATCH, which shows as no change; what goes unused for a while, or past its size limit, is removed.";
 
-/// What a block for a Cloud says of what it reaches, which the machine
-/// manager's firewall and resolver limit to what the master's network policy
-/// allows (`crates/machine-manager/src/network/mod.rs`): a refused
-/// connection or name is the server's setting, not a fault to work around.
-const CLOUD_NETWORK_POLICY: &str = "The server's network policy, which its master sets in Settings › Cloud, decides what this Cloud reaches: a destination it does not allow fails with \"No route to host\", and a name it does not allow may not resolve.";
-
 /// What a block for Windows says of its utilities: the others are Git for
 /// Windows' (`crates/runner/src/git.rs`).
 const WINDOWS_UTILITIES: &str = "sh, bash and the standard utilities that write files or start programs (sed, cp, mv, rm, find, xargs, …) are Jush's own, GNU's, and what they write is recorded as your changes; every other utility (grep, ls, cat, …) is Git for Windows' own, and any other program is the system's, and what they write is not recorded";
@@ -86,9 +80,6 @@ const ATTACHED: &str = "Attached devices: ";
 
 /// What follows each attached device's connection in that line.
 const STARTS_IN: &str = ", shells start in ";
-
-/// What a node learns once the user's Cloud was reset.
-const CLOUD_RESET: &str = "Cloud was reset: system packages and configuration were rebuilt from the base image. Files under /home remain. Running processes, temporary files, and previous shell state are gone; check the environment before continuing.";
 
 impl Core {
     /// The context block for a node of the conversation `id` whose
@@ -121,27 +112,25 @@ impl Core {
             device_shell: has(&["jush", "device", "shell"]),
         };
         let mut lines = vec![marker, self.primary_device_line(&primary).await?];
-        // A Cloud reset is announced to a node once
-        // (`crates/backend-cloud/src/reset.rs`).
-        if let Some(reset) = store.announced_cloud_reset(record.id.clone()).await? {
-            let reset = format!("[Cloud reset {reset}]");
-            if !seen.iter().any(|text| text.contains(&reset)) {
-                lines.push(reset);
-                lines.push(CLOUD_RESET.to_owned());
+        // A node was told what made a revision when it read a block of that
+        // revision or a later one, whatever the block called the devices:
+        // their names may have changed since.
+        let read = seen.iter().filter_map(|text| read_revision(text)).max();
+        let untold = |revision: u64| read.is_none_or(|read| read < revision);
+        for notice in store.device_notices(record.id.clone()).await? {
+            if untold(notice.revision) {
+                let name = store.device(notice.device.clone()).await?.map_or_else(|| notice.device.to_string(), |device| device.name);
+                lines.push(format!("[Notice about \"{name}\"]"));
+                lines.push(notice.text);
             }
         }
-        // A node saw the switch when it read a block of the revision the
-        // switch made or a later one, whatever the block called its targets:
-        // their names may have changed since.
         let announced = match store.last_switch(record.id.clone()).await? {
-            Some((switch, revision))
-                if !seen.iter().any(|text| read_revision(text).is_some_and(|read| read >= revision)) =>
-            {
+            Some((switch, revision)) if untold(revision) => {
                 let description = format!(
                     "Previous target: {}. Current target: {}. New shells start in {}.",
                     self.describe(&switch.from).await?,
                     self.describe(&switch.to).await?,
-                    switch.to.path()
+                    switch.to.path
                 );
                 Some(switch_lines(&switch, description, &attached, tells))
             }
@@ -163,21 +152,14 @@ impl Core {
         Ok(Some(lines.join("\n")))
     }
 
-    /// The primary device's record, when it has one, and its name as
-    /// the model reads it: the device's, or Cloud for a Cloud not made yet.
+    /// The primary device's record, none once it was removed, and its name as
+    /// the model reads it.
     pub(crate) async fn primary_device(
         &self,
         target: &ExecutionTarget,
     ) -> Result<(Option<DeviceRecord>, String), StorageError> {
-        let device = match target.device() {
-            Some(device) => self.store().device(device.clone()).await?,
-            None => None,
-        };
-        let name = match (&device, target.device()) {
-            (Some(record), _) => record.name.clone(),
-            (None, Some(device)) => device.to_string(),
-            (None, None) => CLOUD_NAME.to_owned(),
-        };
+        let device = self.store().device(target.device.clone()).await?;
+        let name = device.as_ref().map_or_else(|| target.device.to_string(), |record| record.name.clone());
         Ok((device, name))
     }
 
@@ -190,15 +172,14 @@ impl Core {
         }
     }
 
-    /// Where the conversation `id` works now: its primary device,
-    /// none for a Cloud not made yet, and its directory there, read without
-    /// reaching the device.
+    /// Where the conversation `id` works now: its primary device and its
+    /// directory there, read without reaching the device.
     pub async fn placement(&self, id: &ConversationId) -> Result<Placement, DeviceAccessError> {
         let record = self.device_core().owned_conversation(id).await?;
         let target = self.device_core().resolve_target(&record).await?;
         Ok(Placement {
-            device: target.device().map(ToString::to_string),
-            directory: target.path().to_owned(),
+            device: Some(target.device.to_string()),
+            directory: target.path,
         })
     }
 
@@ -221,8 +202,7 @@ impl Core {
     }
 
     /// How the primary device of the conversation `id` writes its paths: in
-    /// the form of the system its runner reported, which the device keeps;
-    /// a Cloud's is Linux's.
+    /// the form of the system its runner reported, which the device keeps.
     pub(crate) async fn primary_device_paths(&self, id: &ConversationId) -> Result<DevicePaths, StorageError> {
         let Some(record) = self.store().conversation(id.clone()).await? else {
             return Ok(DevicePaths::Posix);
@@ -242,10 +222,10 @@ impl Core {
     /// - the directory its shells start in, and where the files only the agent
     ///   needs go;
     /// - which of its standard utilities are Jush's own, GNU's, and which the
-    ///   system's, and what a Windows device's shell is.
+    ///   system's, and what a Windows device's shell is;
+    /// - what the program says about it.
     ///
-    /// A device whose runner never connected, such as a Cloud not made yet, is named
-    /// without its system.
+    /// A device whose runner never connected is named without its system.
     async fn primary_device_line(&self, target: &ExecutionTarget) -> Result<String, StorageError> {
         let (device, name) = self.primary_device(target).await?;
         let mut utilities = match device.as_ref().map(|record| &record.platform) {
@@ -253,33 +233,26 @@ impl Core {
             Some(RunnerPlatform::Win32) => format!("{WINDOWS_UTILITIES}. {WINDOWS_SHELLS}"),
             _ => format!("{UTILITIES}."),
         };
-        let limited = |record: &DeviceRecord| self.starter().cloud_network_limited(record);
-        if device.as_ref().is_none_or(|record| record.kind == DeviceKind::Managed && limited(record)) {
-            utilities = format!("{utilities} {CLOUD_NETWORK_POLICY}");
+        if let Some(about) = device.as_ref().and_then(|record| record.about.as_deref()) {
+            utilities = format!("{utilities} {about}");
         }
-        let described = match device.and_then(|record| record.os) {
+        let described = match device.as_ref().and_then(DeviceRecord::os) {
             Some(os) => format!("{name}, {} ({})", os.name, os.arch),
             None => name,
         };
         Ok(format!(
             "Primary device: {described}. Shells start in {}. {SCRATCH} {utilities}",
-            target.path()
+            target.path
         ))
     }
 
     /// A target as the model reads it.
     async fn describe(&self, target: &ExecutionTarget) -> Result<String, StorageError> {
-        let Some(device) = target.device() else {
-            return Ok("Cloud (not allocated)".into());
-        };
-        let name = match self.store().device(device.clone()).await? {
+        let name = match self.store().device(target.device.clone()).await? {
             Some(record) => format!("\"{}\"", record.name),
-            None => device.to_string(),
+            None => target.device.to_string(),
         };
-        Ok(match target {
-            ExecutionTarget::Device { path, .. } => format!("directory {path} on device {name}"),
-            ExecutionTarget::Cloud { .. } => format!("the machine {name} (device {device})"),
-        })
+        Ok(format!("directory {} on device {name}", target.path))
     }
 
     /// The attached devices as one line: each one's name, connection and
@@ -368,13 +341,9 @@ fn switch_lines(
         description,
         "No files were moved: everything created earlier lives on the previous target, and file paths from before the switch — including the full outputs of earlier commands — are stale here.".to_owned(),
     ];
-    let departed = switch
-        .from
-        .device()
-        .and_then(|device| attached.iter().find(|each| each.device == *device));
-    if let Some(departed) = departed {
+    if let Some(departed) = attached.iter().find(|each| each.device == switch.from.device) {
         let name = &departed.name;
-        let from = switch.from.path();
+        let from = &switch.from.path;
         lines.push(if tells.device_shell {
             format!(
                 "The previous device stays attached as \"{name}\": a `shell` call with `device: {name}` runs there, starting in {from}, and `jush device shell --device {name}` streams bytes between it and here (e.g. `jush device shell --device {name} \"tar c -C {from} .\" | tar x` pulls its files into the current directory)."
@@ -385,19 +354,10 @@ fn switch_lines(
             )
         });
     }
-    if let (
-        ExecutionTarget::Device {
-            device_id: before, ..
-        },
-        ExecutionTarget::Device {
-            device_id: after, ..
-        },
-    ) = (&switch.from, &switch.to)
-        && before == after
-    {
+    if switch.from.device == switch.to.device {
         lines.push(format!(
             "The previous directory {} is on the same device, so it is also directly accessible from this shell.",
-            switch.from.path()
+            switch.from.path
         ));
     }
     lines

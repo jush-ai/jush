@@ -500,6 +500,7 @@ impl Connection {
             Ok(LaneTarget::UserStream { .. }) => LaneKind::UserStream,
             Ok(LaneTarget::Debug { .. }) => LaneKind::Debug,
             Ok(LaneTarget::Plugin { .. }) => LaneKind::Plugin,
+            Ok(LaneTarget::Devices) => LaneKind::Devices,
         };
         let request = request_id::generate();
         let span = request_id::lane_span(
@@ -777,6 +778,13 @@ async fn check_open(
                 return Err(undeclared(&plugin, version.as_deref()));
             };
             let claim = lanes.claim(PluginVersion { plugin, version });
+            Ok(Opened::new(move |lane, reader| claim.serve(lane, reader)))
+        }
+        LaneTarget::Devices => {
+            let lanes = caller
+                .device_lanes()
+                .ok_or_else(|| ApiError::forbidden("Only a program starts and stops its core's devices"))?;
+            let claim = lanes.claim();
             Ok(Opened::new(move |lane, reader| claim.serve(lane, reader)))
         }
     }

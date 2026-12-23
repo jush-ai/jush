@@ -1,10 +1,10 @@
 //! What whoever runs a core gives it: a server for each of its users' cores,
 //! a program for each core it opens.
 //!
-//! The core decides; the starter delivers what only it can: a Cloud it wakes,
-//! the pairing of a runner, what its own plugins ask of it, and the records of
-//! its own that name what the core holds, such as which core a runner's token
-//! reaches.
+//! The core decides; the starter delivers what only it can: the start and the
+//! stop of a device it runs, what its own plugins ask of it, and the records
+//! of its own that name what the core holds, such as which core a runner's
+//! token reaches.
 //!
 //! A starter may keep a list of the core's conversations, with directories of
 //! its own that it groups them by, as Jush's server keeps projects. What the
@@ -15,10 +15,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use jush_agent_session::AskedTurnEnd;
-use jush_core_device_access::cloud::CloudDevice;
-use jush_core_devices::claims::ClaimOptions;
+use jush_core_device_access::account_machines::AccountMachines;
+use jush_core_device_access::device_commands::{DeviceFacts, PairOptions};
+use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
-use jush_core_store::devices::DeviceRecord;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
 use jush_runner_protocol::wire::LinkedWorktree;
@@ -30,22 +30,50 @@ use url::Url;
 
 /// What the core asks of whoever runs it.
 pub trait Starter {
-    /// The Cloud, a device the starter wakes and stops; none for a starter
-    /// that runs no Cloud.
-    fn cloud(&self) -> Option<Rc<dyn CloudDevice>>;
+    /// Whoever starts and stops devices of the core; none when nobody does,
+    /// and a device without a runner is away.
+    fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
+        None
+    }
 
-    /// Whether the Cloud `device` reaches only the network the server's
-    /// policy allows.
-    fn cloud_network_limited(&self, device: &DeviceRecord) -> bool;
+    /// The machines subscription accounts run on; none for a starter that
+    /// runs none.
+    fn account_machines(&self) -> Option<Rc<dyn AccountMachines>> {
+        None
+    }
+
+    /// `device`'s runner connected and its report is recorded; the core tells
+    /// the runner so once this answered.
+    fn device_connected<'a>(&'a self, _device: &'a DeviceId) -> LocalBoxFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// `device`'s runner's connection ended, and no other took its place yet.
+    fn device_left(&self, _device: &DeviceId) {}
+
+    /// What the starter keeps of the user's devices that `jush device` tells
+    /// the agent.
+    fn device_facts(&self) -> LocalBoxFuture<'_, Result<DeviceFacts, StorageError>> {
+        Box::pin(std::future::ready(Ok(DeviceFacts::default())))
+    }
+
+    /// The user's Cloud, made on its first use; a refusal where none runs.
+    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceId, String>> {
+        Box::pin(std::future::ready(Err("No Cloud runs here".to_owned())))
+    }
 
     /// Pairs the runner waiting under the pairing code `code`, on a new
     /// device or in the place of the one `options` names; a refusal says why
     /// in the words the agent reads.
-    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>>;
+    fn pair<'a>(&'a self, _code: &'a str, _options: PairOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
+        Box::pin(std::future::ready(Err("No computer is paired here".to_owned())))
+    }
 
     /// The commands that install a runner that connects to the core; none
     /// while nothing serves the installers.
-    fn install_commands(&self) -> Option<InstallCommands>;
+    fn install_commands(&self) -> Option<InstallCommands> {
+        None
+    }
 
     /// Where the vendor of the plugin `plugin` sends the browser back to
     /// once the user signed in, the OAuth redirect URI; none while no
@@ -61,30 +89,6 @@ pub trait Starter {
     /// removes itself. The core's records of the device go after this
     /// answered.
     fn device_removed<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>>;
-
-    /// A new runner took the place of `device`'s: what the last one reported
-    /// of the starter's directories there says nothing now.
-    fn device_replaced<'a>(&'a self, _device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    /// The directories on `device` the starter keeps, as it spells them,
-    /// which its runner resolves before the device's first home is recorded.
-    fn directories_on<'a>(&'a self, _device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
-        Box::pin(std::future::ready(Ok(Vec::new())))
-    }
-
-    /// `device`'s first home is `home`, and its runner resolved each of the
-    /// directories left on it as `resolved` says, before the core records
-    /// either.
-    fn first_home<'a>(
-        &'a self,
-        _device: &'a DeviceId,
-        _home: &'a str,
-        _resolved: &'a HashMap<String, String>,
-    ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
 
     /// `device` names the directory `from`, as it was typed, `to`, before the
     /// core's conversations there take the name.

@@ -33,7 +33,6 @@ use super::history::history_group;
 use jush_core_device_access::access::DeviceRole;
 use jush_core_device_access::device_commands::{call_device, resolve_device};
 use jush_core_device_access::{DeviceCore, conversation_of};
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_plugin_host::{ContextAsk, PluginBlock};
 use jush_runner_client::RemoteDevice;
 use jush_agent_store::Placement;
@@ -368,10 +367,10 @@ impl DeviceResolver for CoreDevices {
             .await
             .map_err(|error| DeviceError::failed(None, error.to_string()))?
             .ok_or_else(|| DeviceError::offline(format!("{} is gone", named.name)))?;
-        // A Cloud wakes for the work; a paired device that is away, past the
-        // wait a dropped connection gets, runs nothing now, and is not
-        // brought into the conversation for it.
-        if record.kind == DeviceKind::User && !core.device_core().devices().reached(&named.device).await {
+        // A device that whoever runs the core starts comes for the work; any
+        // other that is away, past the wait a dropped connection gets, runs
+        // nothing now, and is not brought into the conversation for it.
+        if !core.starts(&named.device) && !core.device_core().devices().reached(&named.device).await {
             return Err(core.device_core().offline(&record));
         }
         let reached = call_device(core.device_core(), &conversation, &named)
@@ -380,7 +379,7 @@ impl DeviceResolver for CoreDevices {
         let device = core.device_core().agent_device(&conversation, &reached.device).await?;
         Ok(Named::Other {
             device,
-            directory: reached.path,
+            directory: Some(reached.path).filter(|path| !path.is_empty()),
             name: reached.name,
         })
     }
@@ -410,7 +409,7 @@ impl DeviceResolver for CoreDevices {
             .map_or_else(|| device.to_string(), |record| record.name);
         let remote = core.device_core().adopting_agent_device(&conversation, &device).await?;
         Ok(Named::Other {
-            directory: remote.default_cwd().to_owned(),
+            directory: Some(remote.default_cwd().to_owned()),
             device: remote,
             name,
         })
@@ -437,8 +436,7 @@ impl DeviceResolver for CoreDevices {
 
 /// The device a node works on without naming one: a subagent's own, by its
 /// `placement`, and the conversation's primary device for the root and for a
-/// subagent that works where the conversation does; none for a Cloud never
-/// made.
+/// subagent that works where the conversation does.
 async fn own_device(
     core: &Core,
     conversation: &jush_web_api_protocol::ids::ConversationId,
@@ -459,8 +457,7 @@ async fn own_device(
 }
 
 /// The device of a subagent's own device, by its `placement`; none for the
-/// root, and for a subagent on the user's Cloud not made yet, which works
-/// where the conversation does until it is made.
+/// root.
 fn agent_device(placement: Option<&Placement>) -> Option<DeviceId> {
     let device = placement?.device.clone()?;
     DeviceId::try_from(device).ok()
@@ -512,7 +509,8 @@ impl ContextSource for UserCapabilities {
 }
 
 /// The context source that announces a change of the conversation's
-/// execution context: a target switch, attached devices, a Cloud reset.
+/// execution context: a target switch, attached devices, what the program
+/// says of a device.
 pub(crate) struct ExecutionContext {
     pub(crate) core: Weak<Core>,
 }
@@ -710,7 +708,7 @@ impl jush_agent_server::AgentsSource for CoreAgents {
 
 /// Which paths a complete reply names are files on its conversation's primary
 /// device: one look for them all, admitted as a user's look is, which never
-/// wakes a stopped Cloud (`crates/core-device-access/src/stream.rs`).
+/// starts a stopped device (`crates/core-device-access/src/stream.rs`).
 pub(crate) struct CoreReplyFiles {
     /// Weak: the core owns the agent server that holds the source.
     pub(crate) core: Weak<Core>,
@@ -763,7 +761,7 @@ impl jush_agent_server::ReplyFiles for CoreReplyFiles {
                 .await;
             match looked {
                 Ok(files) => Some(files),
-                // A stopped Cloud or an offline device cannot say; the reply's
+                // A stopped or an offline device cannot say; the reply's
                 // code stays code.
                 Err(error) => {
                     tracing::warn!(event = "conversation_state.read_failed", %conversation, what = "reply_paths", %error, "a reply's code paths could not be looked at");

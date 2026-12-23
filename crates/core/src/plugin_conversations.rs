@@ -36,7 +36,6 @@ use jush_shared_types::{
     AgentMessage, AgentMessageEvent, Attribution, B64Bytes, Block, BlockId, NodeId, QueuedMessage, SentBy, StreamKind, TurnId,
     UserContentBlock,
 };
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -332,8 +331,8 @@ impl Core {
         };
         let target = self.device_core().resolve_target(&record).await.map_err(failed)?;
         Ok(Some(ConversationFacts {
-            device: target.device().cloned(),
-            directory: target.path().to_owned(),
+            device: Some(target.device),
+            directory: target.path,
             id: record.id,
         }))
     }
@@ -353,8 +352,7 @@ impl Core {
             None => {
                 let record = self.store().conversation(conversation.clone()).await.map_err(failed)?;
                 let record = record.ok_or(no_such_conversation())?;
-                let target = self.device_core().resolve_target(&record).await.map_err(failed)?;
-                target.device().cloned()
+                Some(record.target.device)
             }
         };
         let Some(device) = device else {
@@ -374,12 +372,11 @@ impl Core {
         })
     }
 
-    /// The name of `device` when it is a paired device without a live
-    /// runner; none for one that is online and for the Cloud, which a
-    /// message wakes.
+    /// The name of `device` when no runner serves it and nobody starts it;
+    /// none for one that is online or that a message starts.
     async fn offline_device(&self, device: &DeviceId) -> Option<String> {
         let record = self.store().device(device.clone()).await.ok().flatten()?;
-        (record.kind == DeviceKind::User && !self.devices().connected(device)).then_some(record.name)
+        (!self.starts(device) && !self.devices().connected(device)).then_some(record.name)
     }
 
     /// Where `agent` of `conversation` works, the main agent for none.

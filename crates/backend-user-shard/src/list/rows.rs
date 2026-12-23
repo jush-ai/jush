@@ -9,10 +9,11 @@ use jush_core_store::StorageError;
 use jush_core_store::conversation_index::ConversationRecord;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::conversations::ConversationSummary;
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::listed::{ListedConversation, ListedTarget};
 
 use super::ConversationList;
+use super::targets::listed_target;
 
 /// The user's conversations as the sidebar orders them: the archived ones
 /// (`Some(true)`), the others (`Some(false)`), or both, the others first.
@@ -32,11 +33,21 @@ pub async fn listed_conversations(core: &Core, archived: Option<bool>) -> Result
         rows.into_iter().filter_map(|row| records.remove(&row.id).map(|record| (row, record))).unzip();
     let waits: Vec<Vec<Timestamp>> = records.iter().map(|record| record.waits.clone()).collect();
     let summaries = core.summaries_of(records).await?;
+    let homes: HashMap<DeviceId, String> = core
+        .store()
+        .devices()
+        .await?
+        .into_iter()
+        .filter_map(|device| device.home.map(|home| (device.id, home)))
+        .collect();
     Ok(rows
         .into_iter()
         .zip(waits)
         .zip(summaries)
-        .map(|((row, waits), summary)| joined(row, &waits, summary))
+        .map(|((row, waits), summary)| {
+            let home = homes.get(&summary.target.device);
+            joined(core, row, &waits, home, summary)
+        })
         .collect())
 }
 
@@ -50,18 +61,29 @@ pub async fn listed_conversation(core: &Core, id: &ConversationId) -> Result<Opt
         return Ok(None);
     };
     let waits = record.waits.clone();
-    Ok(Some(joined(row, &waits, core.conversation_summary(record).await?)))
+    let device = core.store().device(record.target.device.clone()).await?;
+    let home = device.and_then(|device| device.home);
+    Ok(Some(joined(core, row, &waits, home.as_ref(), core.conversation_summary(record).await?)))
 }
 
 /// `row` beside `summary`, whose calls that wait for the user said so at
-/// `waits`.
-fn joined(row: ListedRecord, waits: &[Timestamp], summary: ConversationSummary) -> ListedConversation {
+/// `waits`, and whose device has the home `home`, none before it reported one.
+fn joined(
+    core: &Core,
+    row: ListedRecord,
+    waits: &[Timestamp],
+    home: Option<&String>,
+    summary: ConversationSummary,
+) -> ListedConversation {
     let unread = row.unread();
     let unread_waits_for_user = row.unread_waits(waits);
     let archived = row.archived();
     let (target, worktree) = match row.project {
         Some(project) => (ListedTarget::Project { project_id: project.id }, project.worktree),
-        None => (summary.target.into(), None),
+        None => {
+            let cloud = ConversationList::of(core).store().cloud();
+            (listed_target(cloud.as_ref(), &summary.id, home, summary.target), None)
+        }
     };
     ListedConversation {
         id: summary.id,

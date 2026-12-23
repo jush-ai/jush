@@ -1,14 +1,15 @@
 //! A project on the user's Cloud: a new project directory there, named
 //! by the project's name.
 //!
-//! It is made through the Cloud's machine access
-//! (`crates/core-device-access/src/lib.rs`), which wakes a stopped Cloud.
+//! It is made on the Cloud as the core reaches any device
+//! (`crates/core/src/device.rs`), which wakes a stopped Cloud.
 
+use jush_backend_cloud::access::CLOUD_HOME;
+use jush_backend_cloud::user_core::CloudOfCore;
 use jush_backend_product_store::projects::{ProjectCreation, ProjectRecord};
 use jush_core::Core;
 use jush_core_device_access::access::DeviceAccessError;
-use jush_core_device_access::cloud::cloud_of;
-use jush_device_interface::{Device as _, DeviceErrorKind, DeviceFs, MkdirOptions};
+use jush_device_interface::{Device as _, DeviceError, DeviceErrorKind, DeviceFs, MkdirOptions};
 use jush_web_api_protocol::ids::WorkspaceId;
 
 use super::ConversationList;
@@ -38,18 +39,18 @@ pub async fn create(core: &Core, workspace: WorkspaceId, name: String) -> Result
     if name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
         return Ok(CloudProject::NameInvalid);
     }
-    let access = cloud_of(core.device_core())?.machine_access().await?;
-    let paths = access.remote.identity().paths;
-    let projects = paths.join(&access.home, "projects");
+    let device = core.cloud_core().cloud_device().await?.id;
+    let cloud = core.reach_device(&device).await?.ok_or_else(|| DeviceError::new(DeviceErrorKind::Offline, "the Cloud is offline"))?;
+    let paths = cloud.remote.identity().paths;
+    let projects = paths.join(cloud.home.as_deref().unwrap_or(CLOUD_HOME), "projects");
     let path = paths.join(&projects, &name);
     let store = ConversationList::of(core).store();
-    let device = access.device.id.clone();
     match store.workspace_project(workspace.clone(), device.clone(), path.clone()).await? {
         Some(kept) if !kept.deleted => return Ok(CloudProject::NameTaken),
         Some(_) => {}
         None => {
-            DeviceFs::mkdir(&access.remote, &projects, MkdirOptions { recursive: true }).await?;
-            if let Err(error) = DeviceFs::mkdir(&access.remote, &path, MkdirOptions { recursive: false }).await {
+            DeviceFs::mkdir(&cloud.remote, &projects, MkdirOptions { recursive: true }).await?;
+            if let Err(error) = DeviceFs::mkdir(&cloud.remote, &path, MkdirOptions { recursive: false }).await {
                 return match error.kind {
                     DeviceErrorKind::Failed { code: Some(code) } if code == "EEXIST" => Ok(CloudProject::NameTaken),
                     _ => Err(error.into()),

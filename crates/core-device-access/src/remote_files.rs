@@ -78,9 +78,9 @@ impl dyn DeviceCore + '_ {
                 reference(device, &file.path)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let primary = self.resolve_target(&record).await?.device().cloned();
+        let primary = record.target.device;
         for device in devices {
-            if Some(&device.id) == primary.as_ref() {
+            if device.id == primary {
                 continue;
             }
             let attached = AttachedDeviceRecord {

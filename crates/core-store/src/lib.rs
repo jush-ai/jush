@@ -82,7 +82,6 @@
 //! above it decide and it stores.
 
 pub mod attachments;
-pub mod cloud;
 pub mod columns;
 pub mod command_history;
 pub mod command_outputs;
@@ -127,7 +126,7 @@ pub mod usage_report;
 pub mod waits;
 pub mod work;
 
-pub use selection::{CLOUD_HOME, Selection, TypedDirectory, Unselectable, WorkPlace};
+pub use selection::{DeviceUnknown, WorkPlace};
 
 /// Why a storage operation failed.
 #[derive(Debug, thiserror::Error)]

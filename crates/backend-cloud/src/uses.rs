@@ -47,54 +47,16 @@
 
 use std::time::Duration;
 
-use jush_core_store::StorageError;
-use jush_web_api_protocol::ids::ConversationId;
+use jush_core_store::conversation_index::DeviceUse;
 
 use crate::machine::CloudError;
 use crate::{CloudCore, ConversationHold};
 
-/// How a conversation uses the Cloud.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
-    Target,
-    Attached,
-}
-
 impl dyn CloudCore {
-    /// Each of the user's conversations that uses the Cloud, with its
-    /// strongest role.
-    pub(crate) async fn cloud_uses(&self) -> Result<Vec<(ConversationId, Role)>, StorageError> {
-        let store = self.store();
-        let cloud = store.managed_device().await?.map(|device| device.id);
-        let conversations = store.cloud_uses(cloud).await?;
-        Ok(conversations
-            .into_iter()
-            .filter_map(|conversation| {
-                let role = if conversation.on_cloud {
-                    Role::Target
-                } else if conversation.attached {
-                    Role::Attached
-                } else {
-                    return None;
-                };
-                Some((conversation.id, role))
-            })
-            .collect())
-    }
-
     /// Holds the conversations an idle stop reaches, if none of them works:
     /// each one's tree and file gate reserved now, or nothing held at all.
-    pub(crate) fn hold_uses_for_idle(
-        &self,
-        uses: &[(ConversationId, Role)],
-    ) -> Option<Vec<Box<dyn ConversationHold>>> {
-        let mut held = Vec::new();
-        for (id, role) in uses {
-            if *role == Role::Target {
-                held.push(self.hold_for_idle(id)?);
-            }
-        }
-        Some(held)
+    pub(crate) fn hold_uses_for_idle(&self, uses: &[DeviceUse]) -> Option<Vec<Box<dyn ConversationHold>>> {
+        uses.iter().filter(|using| using.runs).map(|using| self.hold_for_idle(&using.id)).collect()
     }
 
     /// Holds the conversations a reset reaches.
@@ -108,14 +70,11 @@ impl dyn CloudCore {
     /// fails the reset.
     pub(crate) async fn hold_uses_for_reset(
         &self,
-        uses: &[(ConversationId, Role)],
+        uses: &[DeviceUse],
         hold: Duration,
     ) -> Result<Vec<Box<dyn ConversationHold>>, CloudError> {
         let mut held = Vec::new();
-        for (id, role) in uses {
-            if *role != Role::Target {
-                continue;
-            }
+        for DeviceUse { id, .. } in uses.iter().filter(|using| using.runs) {
             let conversation = self
                 .hold_for_reset(id, true, hold)
                 .await

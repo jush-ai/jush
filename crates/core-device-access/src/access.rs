@@ -15,29 +15,32 @@
 //!   disconnected is waited for. A restart is not a device going away: its
 //!   runners connect again by themselves within seconds.
 //! - After the grace, an agent's job on its own device, the primary one or a
-//!   subagent's, waits for its device's runner however long it takes. An
-//!   attached device without a live runner is refused with its offline error.
-//! - A Cloud's admission is taken.
+//!   subagent's, waits for its device's runner however long it takes, when
+//!   nobody starts the device. An attached device without a live runner is
+//!   refused with its offline error.
+//! - A device that whoever runs the core starts and stops is held, which
+//!   starts it when no runner serves it (`crates/core-device-access/src/keeper.rs`).
 //!
 //! The file gate is let go while any of these waits. Then the operation runs
 //! once.
 //!
 //! Admission is a loop, because the two things it waits for, the conversation's
-//! file gate and a Cloud's admission, are also what a transition takes:
+//! file gate and the hold of a device, are also what a transition takes, a
+//! reset of a kept device among them:
 //!
 //! ```text
 //! 1. Take the conversation's file gate.        Waits while a transition
 //!                                              holds it.
 //! 2. Resolve the target; check the binding     Refused: a device that is
 //!    and the owner.                            not bound.
-//! 3. A Cloud whose admission this attempt does not hold yet: release
-//!    the file gate, take the Cloud's admission (wakes a stopped Cloud,
-//!    joins a boot, waits for a running reset), and go back to 1.
+//! 3. A kept device this attempt does not hold yet: release the file
+//!    gate, ask its keeper for a hold (starts a stopped device, joins
+//!    a start, waits for a reset under way), and go back to 1.
 //! 4. Run the operation, once.
-//! 5. Release the file gate and the Cloud's admission.
+//! 5. Release the file gate and the hold.
 //! ```
 //!
-//! The file gate is released before waiting for a Cloud because a reset takes
+//! The file gate is released before waiting for a device because a reset takes
 //! the file gates of the conversations it holds: a caller that kept its own
 //! while it waited would wait for the reset forever.
 //!
@@ -66,19 +69,17 @@ use std::future::Future;
 use std::rc::Rc;
 
 use jush_core_blobs::ObjectError;
-use crate::cloud::{CloudAdmission, CloudError, cloud_of};
+use crate::keeper::{Asks, DeviceHold, StartError};
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::{ConversationRecord, ExecutionTarget, RecordChange};
 use jush_core_store::devices::DeviceRecord;
 use jush_agent_tools::duration;
-use jush_core_store::{Selection, TypedDirectory};
 use jush_runner_client::{Admission, Link, RemoteDevice, WeakLink, Withdrawal};
 use jush_core_devices::file_gate::{FileGate, FileLease};
 use jush_device_interface::{Device as _, DeviceError, DeviceErrorKind, DeviceFs};
 use jush_runner_protocol::files::FsFailure;
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, SerialGate};
 use jush_shared_types::NodeId;
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::error::ErrorCode;
 use futures_util::future::LocalBoxFuture;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -409,8 +410,9 @@ pub enum DeviceAccessError {
     Missing,
     #[error(transparent)]
     Refused(#[from] Refusal),
+    /// The device could not be started.
     #[error(transparent)]
-    Cloud(#[from] CloudError),
+    Start(#[from] StartError),
     /// The requester left while the admission waited.
     #[error("the request went away")]
     Cancelled,
@@ -437,7 +439,7 @@ impl DeviceAccessError {
             Self::Refused(Refusal::Stopped) => (ErrorCode::DeviceStopped, 409),
             Self::Refused(Refusal::DeviceGone) => (ErrorCode::DeviceNotFound, 404),
             Self::Refused(Refusal::HomeUnknown) => (ErrorCode::DeviceHomeUnknown, 409),
-            Self::Cloud(error) => error.code(),
+            Self::Start(error) => (error.code, error.status),
             Self::Device(error) => device_error_code(error),
             Self::Cancelled | Self::Storage(_) | Self::Objects(_) | Self::Store(_) => {
                 (ErrorCode::InternalError, 500)
@@ -474,8 +476,8 @@ pub enum Refusal {
     /// A transition is ending the conversation's transfers and streams.
     #[error("The conversation is changing; its file transfers and streams are closed")]
     Busy,
-    /// The Cloud is stopped, and the operation does not wake it.
-    #[error("The Cloud is stopped")]
+    /// The device is stopped, and the operation does not start it.
+    #[error("The device is stopped")]
     Stopped,
     /// The conversation's target names a device the user no longer has,
     /// such as a revoked one.
@@ -520,14 +522,14 @@ impl ConversationDevice {
 }
 
 /// An admitted operation's hold. The fields drop in order: the device, the
-/// file lease, then the Cloud's admission.
+/// file lease, then the hold of the device.
 pub struct Admitted {
     pub device: ConversationDevice,
-    /// The Cloud's device and the conversation's directory there, which a
-    /// read makes once it let go of the file gate.
+    /// The device and the conversation's directory there, when a read makes
+    /// it once it let go of the file gate.
     unmade: Option<(DeviceId, String)>,
     _files: FileLease,
-    _cloud: Option<CloudAdmission>,
+    _held: Option<DeviceHold>,
 }
 
 /// What an admission that never wakes the device is to the conversation's
@@ -572,8 +574,8 @@ pub struct Waits<'a> {
     /// Whether the admission may make the conversation's directory on its
     /// device, as its first use does (`first_use`). A turn's work, a transfer
     /// and a `jush device` command do; a request the user makes to read does
-    /// not, and finds a directory that is not there missing, except the
-    /// directory of a conversation on the Cloud, which is Jush's to make.
+    /// not, and finds a directory that is not there missing, except one that
+    /// is its device's keeper's to make.
     pub creates: bool,
     /// Whether it is for a subagent's own device
     /// (`crates/agent-server/src/node/mod.rs`): its shells start where the
@@ -588,8 +590,8 @@ pub struct Waits<'a> {
     pub unreached: bool,
 }
 
-/// How an agent's job waits while the conversation's primary device is a
-/// paired device without a live runner (§ device operations): what shows the
+/// How an agent's job waits while the conversation's primary device, which
+/// nobody starts, has no live runner (§ device operations): what shows the
 /// job waiting for the device it names, or no longer waiting with `None`,
 /// which the wait awaits before it goes on.
 #[derive(Clone, Copy)]
@@ -683,15 +685,15 @@ impl<'a> Waits<'a> {
     }
 }
 
-/// The device an operation reaches, before any Cloud admission.
+/// The device an operation reaches, before it is held.
 struct Selected {
     device: DeviceRecord,
     root: String,
-    /// The directory as the conversation's target stores it, which its device
+    /// The directory as the conversation's target keeps it, which its device
     /// creates and names on its first use over a connection
     /// (`first_use`); none for a device's home, an attached device's directory,
     /// a stream and a read the user asks for, which create nothing.
-    typed: Option<TypedDirectory>,
+    typed: Option<String>,
     /// Whether it is the conversation's primary device. An agent's job waits for
     /// it while its runner is away. Its other operations are admitted, as a
     /// command taken up again is, and the device answers them offline. An
@@ -733,7 +735,7 @@ impl dyn DeviceCore + '_ {
 
     /// Runs `operation` once on the conversation's device: its primary device, or
     /// the bound device `device` names. The operation holds the
-    /// conversation's file gate, and a Cloud's admission, until it returns.
+    /// conversation's file gate, and a kept device, until it returns.
     /// An admission that waits ends when `cancel` does.
     pub async fn with_device<T>(
         &self,
@@ -786,7 +788,7 @@ impl dyn DeviceCore + '_ {
     /// conversation's file gate resolves the device and its directory and is let
     /// go before `operation` calls the device, so what the device is slow to answer
     /// holds nothing a transition, a message or a deletion waits behind. A
-    /// Cloud stays admitted until the operation returns.
+    /// kept device stays held until the operation returns.
     pub async fn with_unheld_device<T>(
         &self,
         id: &ConversationId,
@@ -794,15 +796,15 @@ impl dyn DeviceCore + '_ {
         cancel: &CancellationToken,
         operation: impl AsyncFnOnce(&ConversationDevice) -> T,
     ) -> Result<T, DeviceAccessError> {
-        let Admitted { device: admitted, unmade, _files, _cloud } =
+        let Admitted { device: admitted, unmade, _files, _held } =
             self.admit_device(id, device, Waits::request(cancel).reading()).await?;
         drop(_files);
         if let Some((device, root)) = unmade {
-            self.make_cloud_directory(id, &device, &root, &admitted).await;
+            self.make_directory(id, &device, &root, &admitted).await;
         }
         let output = operation(&admitted).await;
         drop(admitted);
-        drop(_cloud);
+        drop(_held);
         Ok(output)
     }
 
@@ -818,8 +820,10 @@ impl dyn DeviceCore + '_ {
     ) -> Result<Admitted, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
         let slot = self.conversations().slot(&record.id);
-        let mut cloud: Option<CloudAdmission> = None;
+        let mut held: Option<DeviceHold> = None;
         let mut waited_for_return = false;
+        // The device its keeper was asked for and did not start.
+        let mut unstarted: Option<DeviceId> = None;
         // Registered while an agent's job waits for its device, and kept
         // until the admission ends, so that a move decided while the job
         // came back to the file gate still fails it.
@@ -829,29 +833,49 @@ impl dyn DeviceCore + '_ {
             if let Some(reason) = waiting.as_ref().and_then(HeldWait::failed) {
                 return Err(DeviceError::new(DeviceErrorKind::Unavailable, reason).into());
             }
-            let mut selected = self.select_device(&record.id, device, true, waits.agent, waits.unreached).await?;
-            // A read of a Cloud conversation's directory makes it, once the
+            let mut selected = self.select_device(&record.id, device, waits.agent, waits.unreached).await?;
+            let id = selected.device.id.clone();
+            let keeper = self.keeper().filter(|keeper| keeper.keeps(&id));
+            // A read makes a directory that is its keeper's to make, once the
             // gate is let go (`with_unheld_device`).
-            let unmade = (!waits.creates && matches!(selected.typed, Some(TypedDirectory::Cloud(_))))
-                .then(|| (selected.device.id.clone(), selected.root.clone()));
+            let unmade = (!waits.creates && selected.typed.is_some())
+                .then_some(keeper.as_ref())
+                .flatten()
+                .is_some_and(|keeper| keeper.makes_directory(&id, &selected.root))
+                .then(|| (id.clone(), selected.root.clone()));
             if !waits.creates {
                 selected.typed = None;
             }
-            let away = selected.device.kind == DeviceKind::User
-                && !self.devices().connected(&selected.device.id);
-            if !waited_for_return && let Some(rest) = self.returning(&selected.device.id) {
-                // As for the Cloud below, the wait holds no file lease.
+            if !waited_for_return && let Some(rest) = self.returning(&id) {
+                // As for a hold below, the wait holds no file lease.
                 drop(files);
                 waited_for_return = true;
-                waits.wait(self.devices().returned(&selected.device.id, rest)).await?;
+                waits.wait(self.devices().returned(&id, rest)).await?;
                 // A runner not back when the wait ends is away: the operation
-                // that waited for it fails, rather than waiting on for the
-                // device or its Cloud.
-                if !self.devices().connected(&selected.device.id) {
-                    return Err(self.away(&selected.device));
+                // that waited for it fails, rather than waiting on, unless the
+                // device's keeper starts it.
+                if keeper.is_none() && !self.devices().connected(&id) {
+                    return Err(self.offline(&selected.device).into());
                 }
                 continue;
             }
+            let connected = self.devices().connected(&id);
+            match &keeper {
+                None => held = None,
+                Some(_) if held.as_ref().is_some_and(|held| held.device == id) => {}
+                Some(_) if !connected && unstarted.as_ref() == Some(&id) => {}
+                Some(keeper) => {
+                    // Waiting for a hold holds no file lease: a reset takes
+                    // the file gates of the conversations it holds, and would
+                    // wait for this one forever.
+                    drop(files);
+                    drop(held.take());
+                    held = waits.wait(keeper.hold(&id, Asks::Conversation)).await??;
+                    unstarted = held.is_none().then_some(id);
+                    continue;
+                }
+            }
+            let away = held.is_none() && !connected;
             // An agent's job waits for its primary device however long it
             // takes, holding no file lease, so a move can fail it. An attached
             // device without a live runner is refused with its offline error.
@@ -859,12 +883,12 @@ impl dyn DeviceCore + '_ {
             // answers it offline at once (§ device operations).
             if away && selected.primary && let Some(wait) = waits.device {
                 drop(files);
-                let held = waiting.get_or_insert_with(|| slot.wait_for_device(selected.device.id.clone(), wait.follows));
+                let held = waiting.get_or_insert_with(|| slot.wait_for_device(id.clone(), wait.follows));
                 wait.shown.shown(Some(selected.device.name.clone())).await;
                 let woke = waits
                     .wait(async {
                         tokio::select! {
-                            () = self.devices().until_online(&selected.device.id) => None,
+                            () = self.devices().until_online(&id) => None,
                             reason = held.until_failed() => Some(reason),
                         }
                     })
@@ -878,31 +902,13 @@ impl dyn DeviceCore + '_ {
             if away && !selected.primary {
                 return Err(self.offline(&selected.device).into());
             }
-            let admitted = match selected.device.kind {
-                DeviceKind::User => {
-                    cloud = None;
-                    true
-                }
-                DeviceKind::Managed => cloud
-                    .as_ref()
-                    .is_some_and(|cloud| cloud.device == selected.device.id),
-            };
-            if !admitted {
-                // Waiting for the Cloud holds no file lease: a reset takes
-                // the file gates of the conversations it holds, and would
-                // wait for this one forever.
-                drop(files);
-                drop(cloud.take());
-                cloud = Some(waits.wait(self.enter_cloud(&selected.device)).await??);
-                continue;
-            }
-            let admitted = self.open_device(&files, &selected, cloud.as_ref()).await?;
+            let admitted = self.open_device(&files, &selected, held.as_ref()).await?;
             self.track_idle(&record.id);
             return Ok(Admitted {
                 device: admitted,
                 unmade,
                 _files: files,
-                _cloud: cloud,
+                _held: held,
             });
         }
     }
@@ -913,7 +919,7 @@ impl dyn DeviceCore + '_ {
     ///
     /// It works like any operation, with these differences:
     ///
-    /// - A stopped Cloud is refused instead of woken.
+    /// - A stopped device is refused instead of started.
     /// - The admitted stream lets go of the file gate.
     /// - It stays registered with the conversation's transfers, so a transition
     ///   ends it.
@@ -942,7 +948,7 @@ impl dyn DeviceCore + '_ {
         let mut waited_for_return = false;
         let (files, mut selected) = loop {
             let files = waits.wait(slot.files.enter(purpose)).await?;
-            let selected = self.select_device(&record.id, device, false, false, false).await?;
+            let selected = self.select_device(&record.id, device, false, false).await?;
             match self.returning(&selected.device.id) {
                 Some(rest) if !waited_for_return => {
                     drop(files);
@@ -977,14 +983,14 @@ impl dyn DeviceCore + '_ {
         })
     }
 
-    /// The offline error of a paired device whose runner is not connected
+    /// The offline error of a device whose runner is not connected
     /// (§ device operations), worded for the model so it can decide what to
     /// do: the device's name, how long its runner has been disconnected
     /// since its record last saw it, and what becomes of the commands
     /// running there.
     pub fn offline(&self, device: &DeviceRecord) -> DeviceError {
         // A device never seen has been away as long as it has been known.
-        let since = device.last_seen_at.unwrap_or(device.claimed_at).as_millisecond();
+        let since = device.last_seen_at.unwrap_or(device.added_at).as_millisecond();
         let away = u64::try_from(self.clock().now().as_millisecond() - since).unwrap_or(0);
         DeviceError::offline(format!(
             "{} is offline: its runner has been disconnected for {}, so nothing can run there now; commands already running there keep running and report when it is back.",
@@ -993,12 +999,14 @@ impl dyn DeviceCore + '_ {
         ))
     }
 
-    /// The refusal of an operation on `device`, whose runner is not
-    /// connected: a stopped Cloud, or a paired device's offline error.
+    /// The refusal of an operation that starts nothing on `device`, whose
+    /// runner is not connected: stopped for one its keeper starts, offline for
+    /// any other.
     fn away(&self, device: &DeviceRecord) -> DeviceAccessError {
-        match device.kind {
-            DeviceKind::Managed => Refusal::Stopped.into(),
-            DeviceKind::User => self.offline(device).into(),
+        if self.keeper().is_some_and(|keeper| keeper.keeps(&device.id)) {
+            Refusal::Stopped.into()
+        } else {
+            self.offline(device).into()
         }
     }
 
@@ -1007,29 +1015,21 @@ impl dyn DeviceCore + '_ {
     /// dropped or the backend restarted (`crates/core-devices/src/devices.rs`).
     ///
     /// The wait comes once per admission, before anything answers that the
-    /// device is offline or the Cloud stopped. It holds no file lease, so a
+    /// device is offline or stopped. It holds no file lease, so a
     /// transition does not wait for it.
     fn returning(&self, device: &DeviceId) -> Option<std::time::Duration> {
         self.devices().returning(device)
     }
 
-    /// Takes the Cloud's admission: it wakes a stopped Cloud, joins a boot
-    /// under way, or waits for a running reset to finish (`managed`).
-    async fn enter_cloud(&self, device: &DeviceRecord) -> Result<CloudAdmission, CloudError> {
-        cloud_of(self)?.admit_cloud(device).await
-    }
-
     /// The device an operation reaches and where its work starts, found
-    /// without waiting for any device. `allocate` makes the user's Cloud
-    /// device on its first use; without it, a Cloud never made counts as
-    /// stopped. `agent` and `unreached` are as [`Waits`] says. A released
+    /// without waiting for any device. `agent` and `unreached` are as [`Waits`]
+    /// says. A released
     /// conversation holds its devices again from here on, which its caller's
     /// file lease keeps from being released before the operation ends.
     async fn select_device(
         &self,
         id: &ConversationId,
         device: Option<&DeviceId>,
-        allocate: bool,
         agent: bool,
         unreached: bool,
     ) -> Result<Selected, DeviceAccessError> {
@@ -1060,20 +1060,10 @@ impl dyn DeviceCore + '_ {
                 }
             }
         };
-        let found = match (&named, &target) {
-            (Some(reached), _) => store.device(reached.device.clone()).await?,
-            (None, ExecutionTarget::Cloud { .. }) if allocate => {
-                Some(cloud_of(self)?.cloud_device().await?)
-            }
-            (None, ExecutionTarget::Cloud { .. }) => Some(
-                store
-                    .managed_device()
-                    .await?
-                    .ok_or(Refusal::Stopped)?,
-            ),
-            (None, ExecutionTarget::Device { device_id, .. }) => store.device(device_id.clone()).await?,
-        };
-        let device = found
+        let id = named.as_ref().map_or(&target.device, |reached| &reached.device);
+        let device = store
+            .device(id.clone())
+            .await?
             .filter(DeviceRecord::is_device)
             .ok_or(Refusal::DeviceGone)?;
         let (root, typed, primary) = match named {
@@ -1082,18 +1072,8 @@ impl dyn DeviceCore + '_ {
             // wait for the device as the primary device's do.
             Some(_) if agent => (self.devices().home(&device.id).unwrap_or_default(), None, true),
             Some(other) if other.role != DeviceRole::Primary => (other.path, None, false),
-            _ => {
-                let typed = match (&target, &record.target) {
-                    (ExecutionTarget::Cloud { path, .. }, _) => Some(TypedDirectory::Cloud(path.clone())),
-                    // A device's home is as its runner reported it.
-                    (ExecutionTarget::Device { .. }, Selection::Home { .. }) => None,
-                    (ExecutionTarget::Device { device_id, path }, _) => Some(TypedDirectory::Device {
-                        device: device_id.clone(),
-                        path: path.clone(),
-                    }),
-                };
-                (target.path().to_owned(), typed, true)
-            }
+            // A device's home is as its runner reported it.
+            _ => (target.path, record.target.path, true),
         };
         Ok(Selected {
             device,
@@ -1110,10 +1090,10 @@ impl dyn DeviceCore + '_ {
         &self,
         files: &FileLease,
         selected: &Selected,
-        cloud: Option<&CloudAdmission>,
+        held: Option<&DeviceHold>,
     ) -> Result<ConversationDevice, DeviceAccessError> {
         let device = &selected.device.id;
-        let admission = cloud.map_or(Admission::Free, |cloud| cloud.per_operation.clone());
+        let admission = held.map_or(Admission::Free, |held| held.per_operation.clone());
         let mut root = selected.root.clone();
         let mut remote = self
             .devices()
@@ -1133,13 +1113,13 @@ impl dyn DeviceCore + '_ {
         })
     }
 
-    /// Makes a Cloud conversation's directory for a read, without the file
-    /// gate, once per connection: the Cloud is Jush's, so a conversation that
-    /// ran nothing yet shows an empty folder, not a missing one. Its name is
-    /// the work's to settle (`first_use`): one the Cloud names otherwise is
-    /// left for the work's first use to name. A directory the Cloud cannot
+    /// Makes a conversation's directory that is its device's keeper's to make
+    /// for a read, without the file gate, once per connection: a conversation
+    /// that ran nothing yet shows an empty folder, not a missing one. Its name
+    /// is the work's to settle (`first_use`): one the device names otherwise
+    /// is left for the work's first use to name. A directory the device cannot
     /// make is the read's to find missing.
-    async fn make_cloud_directory(&self, id: &ConversationId, device: &DeviceId, root: &str, admitted: &ConversationDevice) {
+    async fn make_directory(&self, id: &ConversationId, device: &DeviceId, root: &str, admitted: &ConversationDevice) {
         let Some(link) = self.devices().link(device) else {
             return;
         };
@@ -1151,9 +1131,9 @@ impl dyn DeviceCore + '_ {
             Ok(canonical) if canonical == root => slot.remember_directory(device, [root, root], &link),
             Ok(_) => {}
             Err(error) => tracing::warn!(
-                event = "cloud_directory.unmade",
+                event = "kept_directory.unmade",
                 error = %error.message,
-                "a Cloud conversation's directory could not be made for a read"
+                "a conversation's directory could not be made for a read"
             ),
         }
     }
@@ -1172,7 +1152,7 @@ impl dyn DeviceCore + '_ {
         &self,
         conversation: &ConversationId,
         selected: &Selected,
-        typed: &TypedDirectory,
+        typed: &str,
         remote: &RemoteDevice,
     ) -> Result<Option<String>, DeviceAccessError> {
         let device = &selected.device.id;
@@ -1188,14 +1168,12 @@ impl dyn DeviceCore + '_ {
         if canonical == selected.root {
             return Ok(None);
         }
-        if let TypedDirectory::Device { device, path } = typed
-            && self.store().is_home(device.clone(), canonical.clone()).await? != Some(true)
-        {
-            self.directory_renamed(device, path, &canonical).await?;
+        if self.store().is_home(device.clone(), canonical.clone()).await? != Some(true) {
+            self.directory_renamed(device, typed, &canonical).await?;
         }
         let named = self
             .store()
-            .name_directory(conversation.clone(), typed.clone(), canonical.clone())
+            .name_directory(device.clone(), typed.to_owned(), canonical.clone())
             .await?;
         let renamed = named.contains(conversation);
         if !named.is_empty() {
@@ -1210,7 +1188,7 @@ impl dyn DeviceCore + '_ {
     pub async fn works_on(&self, id: &ConversationId, device: &DeviceId) -> Result<bool, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
         let target = self.resolve_target(&record).await?;
-        Ok(target.device() == Some(device)
+        Ok(target.device == *device
             || self
                 .agent_placements(id)
                 .iter()
@@ -1241,22 +1219,19 @@ impl dyn DeviceCore + '_ {
         target: &ExecutionTarget,
     ) -> Result<Vec<ReachableDevice>, StorageError> {
         let store = self.store();
-        let primary = target.device();
-        let mut reached = Vec::new();
-        if let Some(device) = primary {
-            let name = store
-                .device(device.clone())
-                .await?
-                .map_or_else(|| device.to_string(), |record| record.name);
-            reached.push(ReachableDevice {
-                name,
-                device: device.clone(),
-                path: target.path().to_owned(),
-                role: DeviceRole::Primary,
-            });
-        }
+        let primary = &target.device;
+        let name = store
+            .device(primary.clone())
+            .await?
+            .map_or_else(|| primary.to_string(), |record| record.name);
+        let mut reached = vec![ReachableDevice {
+            name,
+            device: primary.clone(),
+            path: target.path.clone(),
+            role: DeviceRole::Primary,
+        }];
         for attached in store.attached_devices(record.id.clone()).await? {
-            if Some(&attached.device) == primary {
+            if attached.device == *primary {
                 continue;
             }
             let path = attached
@@ -1334,16 +1309,8 @@ impl dyn DeviceCore + '_ {
         }
     }
 
-    /// Every device of the user, paired and managed.
+    /// Every device a conversation may run on.
     async fn user_devices(&self) -> Result<Vec<DeviceId>, StorageError> {
-        let store = self.store();
-        let mut devices: Vec<DeviceId> = store
-            .paired_devices()
-            .await?
-            .into_iter()
-            .map(|device| device.id)
-            .collect();
-        devices.extend(store.managed_device().await?.map(|device| device.id));
-        Ok(devices)
+        Ok(self.store().devices().await?.into_iter().map(|device| device.id).collect())
     }
 }

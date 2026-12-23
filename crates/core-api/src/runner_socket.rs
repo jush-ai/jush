@@ -4,23 +4,23 @@
 //! device is known moves into the core that holds it.
 //!
 //! - A runner that dials a server, or a process on its own, presents the
-//!   token of its device, which the way in finds, or none, and waits under
-//!   the code it prints until it is claimed ([`accept`]).
+//!   token of its device, which the way in finds; what becomes of one without
+//!   a token is the way in's too ([`accept`]).
 //! - A runner on a channel a program gives is the device the channel names
 //!   ([`accept_device`]).
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use jush_core::pool::Shards;
 use jush_core::tuning::RunnerTuning;
 use jush_core::{Core, KeptJobs};
-use jush_core_devices::claims::{ClaimGrant, PendingClaims, PresentedToken};
-use jush_core_devices::codes::ClaimCode;
 use jush_core_devices::devices::{RunnerSocket, send};
+use jush_core_devices::tokens::{DeviceTokens, PresentedToken};
 use jush_core_store::StorageError;
-use jush_core_store::devices::DeviceRecord;
+use jush_core_store::devices::{DeviceRecord, NewDevice};
 use jush_core_store::tokens::TokenHash;
 use jush_runner_protocol::values::DeviceToken;
 use jush_runner_protocol::wire::{self, HelloErrorCode, Inbound, Outbound, RunnerInfo};
@@ -46,31 +46,35 @@ pub enum Presented {
     Away,
 }
 
+/// A runner whose hello presented no token.
+pub struct Unknown {
+    pub socket: RunnerSocket,
+    pub runner: RunnerInfo,
+    /// The number this start of the runner drew.
+    pub instance: u64,
+}
+
 /// Serves the socket of a runner that dialed until a core takes it or it
-/// closes: a token finds its device by `find`; a runner without one waits
-/// under the code it prints until it is claimed.
-pub async fn accept<Found>(
+/// closes: a token, one of `tokens`, finds its device by `find`; `unknown`
+/// serves a runner without one.
+pub async fn accept<Found, Served>(
     socket: RunnerSocket,
     tuning: &RunnerTuning,
-    claims: &PendingClaims,
+    tokens: Arc<dyn DeviceTokens>,
     shards: &Shards,
     find: impl FnOnce(TokenHash) -> Found,
+    unknown: impl FnOnce(Unknown) -> Served,
 ) where
     Found: Future<Output = Result<Presented, StorageError>>,
+    Served: Future<Output = ()>,
 {
     let Some((mut socket, hello)) = greet(socket, tuning.hello_deadline).await else {
         return;
     };
     let Hello { token, runner, kept, .. } = hello;
     let Some(token) = token else {
-        // A managed device is born with its token; one without it is
-        // misbooted, never a device waiting to be paired.
-        if runner.managed == Some(true) {
-            let reason = "a managed device presents its device token; it is never paired";
-            refuse(socket, &runner, HelloErrorCode::UnknownDevice, reason).await;
-        } else {
-            await_claim(claims, tuning.claim_lifetime, shards, socket, runner, kept.instance).await;
-        }
+        let instance = kept.instance;
+        unknown(Unknown { socket, runner, instance }).await;
         return;
     };
     let hash = TokenHash::of(token.expose());
@@ -98,7 +102,7 @@ pub async fn accept<Found>(
         }
     };
     let presented = PresentedToken {
-        tokens: claims.tokens(),
+        tokens,
         token: hash,
     };
     let adopted = shards
@@ -131,7 +135,7 @@ async fn greet(mut socket: RunnerSocket, deadline: Duration) -> Option<(RunnerSo
 
 /// Logs that a core that closes took no runner: dropping the socket closes
 /// it without a word, and the runner dials again.
-fn closing_refused(kind: &'static str) {
+pub fn closing_refused(kind: &'static str) {
     tracing::info!(event = "socket.refused", kind, reason = "shutting_down", "a runner arrived while its core closes");
 }
 
@@ -197,7 +201,7 @@ async fn closed(socket: &mut WebSocket) {
 }
 
 /// Answers the hello with a refusal and closes the socket.
-async fn refuse(mut socket: RunnerSocket, runner: &RunnerInfo, code: HelloErrorCode, reason: &str) {
+pub async fn refuse(mut socket: RunnerSocket, runner: &RunnerInfo, code: HelloErrorCode, reason: &str) {
     tracing::warn!(
         event = "runner_hello.refused",
         code = %code,
@@ -220,7 +224,7 @@ async fn refuse(mut socket: RunnerSocket, runner: &RunnerInfo, code: HelloErrorC
 /// Serves the socket of the runner a channel carries for the device `device`
 /// of `owner`'s core until the core takes it: the runner's hello must come
 /// within `deadline`, and presents no token, since the channel names the
-/// device.
+/// device, which it makes when the core has none of the id.
 pub async fn accept_device(
     deadline: std::time::Duration,
     shards: Shards,
@@ -235,9 +239,8 @@ pub async fn accept_device(
     let adopted = shards
         .of(&owner)
         .adopt(move |core: Rc<Core>| async move {
-            match core.store().device(device).await {
-                Ok(Some(record)) => core.adopt_runner(record, None, runner, kept, socket).await,
-                Ok(None) => refuse(socket, &runner, HelloErrorCode::UnknownDevice, "unknown device").await,
+            match core.ensure_device(device, NewDevice::default()).await {
+                Ok(record) => core.adopt_runner(record, None, runner, kept, socket).await,
                 Err(error) => {
                     tracing::error!(
                         event = "runner_device.read_failed",
@@ -254,77 +257,3 @@ pub async fn accept_device(
     }
 }
 
-/// Waits for a claim of the runner, printing a new code every `lifetime`,
-/// and hands the socket to the core the claim was for once claimed. Frames
-/// the runner sends meanwhile are ignored; unclaimed runners are not pinged.
-async fn await_claim(
-    claims: &PendingClaims,
-    lifetime: Duration,
-    shards: &Shards,
-    mut socket: RunnerSocket,
-    runner: RunnerInfo,
-    instance: u64,
-) {
-    loop {
-        let code = ClaimCode::generate();
-        let Some(granted) = claims.wait(code, runner.clone()) else {
-            return;
-        };
-        let pending = Inbound::ClaimPending {
-            claim_token: code.printed(),
-        };
-        if send(&mut socket, &pending).await.is_err() {
-            claims.withdraw(&code);
-            return;
-        }
-        let expired = tokio::time::sleep(lifetime);
-        tokio::pin!(expired, granted);
-        let grant = loop {
-            tokio::select! {
-                () = &mut expired => break None,
-                grant = &mut granted => match grant {
-                    Ok(grant) => break Some(grant),
-                    // The server or the process is shutting down and lets
-                    // its waiting runners go.
-                    Err(_) => return,
-                },
-                message = socket.recv() => match message {
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => {
-                        claims.withdraw(&code);
-                        return;
-                    }
-                    Some(Ok(_)) => {}
-                },
-            }
-        };
-        match grant {
-            // The code expired: it is dead, and a new one goes out.
-            None => claims.withdraw(&code),
-            Some(grant) => {
-                hand_over(shards, socket, runner, instance, grant).await;
-                return;
-            }
-        }
-    }
-}
-
-/// Moves the claimed runner's socket into the core it was claimed for,
-/// which makes its device, or gives it the place of the one the claim names,
-/// and gives the runner its token. A core that closes leaves the grant
-/// unanswered, and the claim fails with no device made.
-async fn hand_over(
-    shards: &Shards,
-    socket: RunnerSocket,
-    runner: RunnerInfo,
-    instance: u64,
-    grant: ClaimGrant,
-) {
-    let owner = grant.owner.clone();
-    let adopted = shards
-        .of(&owner)
-        .adopt(move |core| async move { core.adopt_claimed(runner, instance, grant, socket).await })
-        .await;
-    if adopted.is_err() {
-        closing_refused("runner_claimed");
-    }
-}

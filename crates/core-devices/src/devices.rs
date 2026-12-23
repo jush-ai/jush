@@ -26,7 +26,7 @@
 //!
 //! - A conversation's, against a lease of its file gate.
 //! - Device access, while the runner is connected.
-//! - Machine access, under the Cloud's admission.
+//! - Machine access, under the admission of whoever starts and stops it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ use std::time::Duration;
 use axum::extract::ws::{Message, WebSocket};
 use jush_core_store::StorageError;
 use jush_core_store::store::CoreStore;
-use jush_core_store::devices::{DeviceRecord, FirstHome};
+use jush_core_store::devices::{DeviceRecord, RunnerReport};
 use jush_core_sync::{Part, UserMarks};
 use jush_runner_client::{
     Admission, DeviceJobs, DeviceLink, DeviceSession, Link, LinkDriver, LinkEnd, RemoteDevice, close_frame,
@@ -45,11 +45,10 @@ use jush_runner_client::{
 };
 use jush_device_interface::{DeviceIdentity, DeviceKey};
 use jush_runner_protocol::wire::{
-    self, AutostartUnavailable, DeviceArtifact, Elevation, Hardware, Inbound, OperatingSystem, RunnerPlatform,
+    self, DeviceArtifact, Inbound, RunnerPlatform,
 };
-use jush_runner_protocol::values::BackendUrl;
-use jush_web_api_protocol::devices::{DeviceDto, DeviceKind, DeviceLogo, DeviceMark, DeviceState};
-use jush_web_api_protocol::ids::DeviceId;
+use jush_web_api_protocol::devices::{DeviceDto, DeviceLogo, DeviceRunner, DeviceState};
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 use futures_util::future::ready;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::watch;
@@ -59,7 +58,6 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::file_gate::FileLease;
 use crate::device_key::{DeviceOwner, device_key};
-use jush_runner_protocol::installation::start_command;
 
 /// Why a revoked device's connection ended.
 const REVOKED: &str = "device revoked";
@@ -86,28 +84,31 @@ pub const RETURN_GRACE: Duration = Duration::from_secs(30);
 /// is back.
 #[derive(Debug, Default)]
 pub struct Returning {
-    /// A `std` mutex, never held across a wait: a Cloud the machine
-    /// manager does not run is forgotten once the start learns it.
-    devices: std::sync::Mutex<HashMap<DeviceId, Instant>>,
+    /// A `std` mutex, never held across a wait: a device that turns out not
+    /// to run is forgotten once the start learns it.
+    /// By its core's user too: two cores may each have a device of one id.
+    devices: std::sync::Mutex<HashMap<(UserId, DeviceId), Instant>>,
 }
 
 impl Returning {
-    /// Takes what the last close of the cores of `stores` recorded, as they
-    /// start now: their devices are returning for the grace after it.
-    pub async fn take(&self, stores: &[CoreStore]) -> Result<(), StorageError> {
+    /// Takes what the last close of the cores of `stores`, each with its user,
+    /// recorded, as they start now: their devices are returning for the grace
+    /// after it.
+    pub async fn take(&self, stores: &[(UserId, CoreStore)]) -> Result<(), StorageError> {
         let until = Instant::now() + RETURN_GRACE;
-        for store in stores {
+        for (user, store) in stores {
             let ended = store.take_devices_ended_by_shutdown().await?;
             self.devices
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(ended.into_iter().map(|device| (device, until)));
+                .extend(ended.into_iter().map(|device| ((user.clone(), device), until)));
         }
         Ok(())
     }
 
-    /// The devices whose runners the start waits for.
-    pub fn devices(&self) -> Vec<DeviceId> {
+    /// The devices whose runners the start waits for, each with its core's
+    /// user.
+    pub fn devices(&self) -> Vec<(UserId, DeviceId)> {
         self.devices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -116,31 +117,31 @@ impl Returning {
             .collect()
     }
 
-    /// Forgets `device`, whose runner does not come back by itself, as a
-    /// Cloud that does not run after an upgrade stopped it, or is back.
-    pub fn forget(&self, device: &DeviceId) {
+    /// Forgets the `device` of `user`, whose runner does not come back by
+    /// itself, as a kept device that does not run after an upgrade stopped it,
+    /// or is back.
+    pub fn forget(&self, user: &UserId, device: &DeviceId) {
         self.devices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(device);
+            .remove(&(user.clone(), device.clone()));
     }
 
-    /// Until when `device` is returning, when the last shutdown ended its
-    /// connection and its runner is not back yet.
-    fn until(&self, device: &DeviceId) -> Option<Instant> {
+    /// Until when the `device` of `user` is returning, when the last shutdown
+    /// ended its connection and its runner is not back yet.
+    fn until(&self, user: &UserId, device: &DeviceId) -> Option<Instant> {
         self.devices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(device)
+            .get(&(user.clone(), device.clone()))
             .copied()
     }
 }
 
 /// The user's devices, each with its connection slot.
 pub struct Devices {
+    user: UserId,
     slots: RefCell<HashMap<DeviceId, Rc<DeviceSlot>>>,
-    /// The number of the last download of a runner executable served.
-    downloads: Cell<u64>,
     /// The devices the backend's last shutdown disconnected.
     returning: Arc<Returning>,
     /// How long a device whose connection dropped is returning.
@@ -194,12 +195,6 @@ struct DeviceSlot {
     /// The wait for the runner since the connection last failed, which a
     /// new connection ends; a past `until` is a wait that is over.
     returning: RefCell<Option<Return>>,
-    /// The update the device's runner was last sent to, until its next
-    /// hello.
-    updating: RefCell<Option<Updating>>,
-    /// The download of a runner executable this backend serves the device
-    /// now, by the number of its request.
-    download: Cell<Option<(u64, Download)>>,
     /// The installation directory its runner reported when it last
     /// connected; none before it ever did since the backend started, or
     /// when its runner reported none.
@@ -210,83 +205,9 @@ struct DeviceSlot {
     target: RefCell<Option<String>>,
 }
 
-/// A runner's update as the backend shows it: until `until`, which each byte of
-/// its download served moves on, unless the device's next hello comes first.
-///
-/// The backend counts the bytes it serves of a runner executable to the device
-/// whose token the request carries, and the device's state carries the
-/// progress, announced at most once a second.
-///
-/// - A prefetch shows the device online with its percent.
-/// - From the 409 that named the executable until its next hello, the device is
-///   updating, for as long as its download moves, so a slow link that keeps
-///   receiving shows updating, never offline.
-/// - The device shows offline once no byte was served to it for the window and
-///   no hello came.
-pub struct Updating {
-    until: Cell<Instant>,
-    /// Ends the window for the device's pages; dropped, it stops.
-    expiry: RefCell<AbortOnDropHandle<()>>,
-    began: Instant,
-    /// The download that moved the update on, once it ended.
-    downloaded: Cell<Option<Downloaded>>,
-}
-
-/// A finished download of an update's runner executable.
-#[derive(Clone, Copy)]
-struct Downloaded {
-    bytes: u64,
-    ms: u64,
-    at: Instant,
-}
-
-impl Updating {
-    /// An update shown until `until`, whose end `expiry` announces.
-    pub fn new(until: Instant, expiry: AbortOnDropHandle<()>) -> Self {
-        Self {
-            until: Cell::new(until),
-            expiry: RefCell::new(expiry),
-            began: Instant::now(),
-            downloaded: Cell::new(None),
-        }
-    }
-
-    /// How the update went until now, for the line that ends it.
-    fn log_ended(&self, device: &DeviceId, outcome: &'static str) {
-        let downloaded = self.downloaded.get();
-        tracing::info!(
-            event = "runner_update.ended",
-            device_id = %device,
-            outcome,
-            update_ms = millis(self.began.elapsed()),
-            bytes = downloaded.map(|downloaded| downloaded.bytes),
-            download_ms = downloaded.map(|downloaded| downloaded.ms),
-            restart_ms = downloaded.map(|downloaded| millis(downloaded.at.elapsed())),
-            "a runner's update ended"
-        );
-    }
-}
-
 /// A duration as the integer `_ms` fields of the log hold it.
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// How much of a runner executable's compressed copy the backend has
-/// served a device: `served` of its `size` bytes, counting those the
-/// device had when its download resumed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Download {
-    pub served: u64,
-    pub size: u64,
-}
-
-impl Download {
-    /// The share served, in whole percent.
-    pub fn percent(&self) -> u8 {
-        let percent = self.served.saturating_mul(100) / self.size.max(1);
-        u8::try_from(percent.min(100)).expect("at most 100")
-    }
 }
 
 impl DeviceSlot {
@@ -298,8 +219,6 @@ impl DeviceSlot {
             revoked: RefCell::new(Vec::new()),
             ended_by_backend: Cell::new(false),
             returning: RefCell::new(returning),
-            updating: RefCell::new(None),
-            download: Cell::new(None),
             installation: RefCell::new(None),
             target: RefCell::new(None),
         })
@@ -337,21 +256,13 @@ impl DeviceSlot {
         Some(started.elapsed())
     }
 
-    /// The state the device is in as its pages are told of it: `online`,
-    /// `tolerating` (its connection dropped and its runner is awaited),
-    /// `updating` or `offline`.
+    /// The state the device is in: `online`, `tolerating` (its connection
+    /// dropped and its runner is awaited) or `offline`.
     fn state_name(&self) -> &'static str {
         if self.live().is_some() {
             "online"
         } else if self.rest().is_some() {
             "tolerating"
-        } else if self
-            .updating
-            .borrow()
-            .as_ref()
-            .is_some_and(|updating| Instant::now() < updating.until.get())
-        {
-            "updating"
         } else {
             "offline"
         }
@@ -405,10 +316,10 @@ impl Devices {
     /// The devices of a user, whose pages `marks` tells of them: of these,
     /// `returning` names those the backend's last shutdown disconnected, and
     /// one whose connection drops is returning for `wait`.
-    pub fn new(returning: Arc<Returning>, wait: Duration, marks: UserMarks) -> Self {
+    pub fn new(user: UserId, returning: Arc<Returning>, wait: Duration, marks: UserMarks) -> Self {
         Self {
+            user,
             slots: RefCell::default(),
-            downloads: Cell::new(0),
             returning,
             wait,
             marks,
@@ -425,7 +336,7 @@ impl Devices {
             .or_insert_with(|| {
                 let returning = self
                     .returning
-                    .until(device)
+                    .until(&self.user, device)
                     .filter(|until| Instant::now() < *until)
                     .map(|until| Return::new(until, self.marks.clone()));
                 DeviceSlot::new(device, returning)
@@ -469,111 +380,20 @@ impl Devices {
         self.connected(device) || self.returning(device).is_some()
     }
 
-    /// Whether the device's runner serves it now, replaces itself, or
-    /// neither.
+    /// Whether the device's runner serves it now.
     pub fn state(&self, device: &DeviceId) -> DeviceState {
         if self.online(device) {
-            return DeviceState::Online;
-        }
-        let updating = self
-            .update_until(device)
-            .is_some_and(|until| Instant::now() < until);
-        if updating {
-            DeviceState::Updating
+            DeviceState::Online
         } else {
             DeviceState::Offline
         }
     }
 
-    /// Shows the device as updating from now on, as `updating` makes it,
-    /// unless an update shows already or showed since the device's last
-    /// hello: the retries of an update do not extend its window. Whether it
-    /// began.
-    pub fn begin_update(&self, device: &DeviceId, updating: impl FnOnce() -> Updating) -> bool {
-        let slot = self.slot(device);
-        let from = slot.state_name();
-        let mut current = slot.updating.borrow_mut();
-        if current.is_some() {
-            return false;
-        }
-        *current = Some(updating());
-        drop(current);
-        // A runner that is online shows so until its connection ends.
-        let to = slot.state_name();
-        if to != from {
-            tracing::info!(
-                event = "link.state_changed",
-                device_id = %device,
-                from,
-                to,
-                cause = "update_sent",
-                "a device's runner was sent to update"
-            );
-        }
-        true
-    }
-
-    /// The device's runner said hello: an update it was sent to is over.
-    /// Whether one was shown.
-    pub fn hello(&self, device: &DeviceId) -> bool {
-        let ended = self
-            .slots
-            .borrow()
-            .get(device)
-            .and_then(|slot| slot.updating.take());
-        let shown = ended
-            .as_ref()
-            .is_some_and(|updating| Instant::now() < updating.until.get());
-        if let Some(updating) = ended {
-            updating.log_ended(device, if shown { "restarted" } else { "abandoned" });
-        }
-        shown
-    }
-
-    /// Ends `device`'s update line as one nobody came back from: its window
-    /// passed with no hello.
-    pub fn update_abandoned(&self, device: &DeviceId) {
+    /// The installation directory the device's runner reported when it last
+    /// connected; none before it ever did since the backend started.
+    pub fn installation(&self, device: &DeviceId) -> Option<String> {
         let slots = self.slots.borrow();
-        if let Some(slot) = slots.get(device)
-            && let Some(updating) = slot.updating.borrow().as_ref()
-        {
-            updating.log_ended(device, "abandoned");
-        }
-    }
-
-    /// When the update the device's runner was sent to stops showing,
-    /// unless more of its download is served first; none without one since
-    /// its last hello.
-    pub fn update_until(&self, device: &DeviceId) -> Option<Instant> {
-        let slots = self.slots.borrow();
-        let updating = slots.get(device)?.updating.borrow();
-        updating.as_ref().map(|updating| updating.until.get())
-    }
-
-    /// The backend served the device more of a runner executable, as
-    /// request `request`, now `download`: an update it was sent to shows
-    /// until `until`, and one whose window had ended shows again, its end
-    /// announced by the new `expiry`. Whether the device's state changed.
-    pub fn download_moved(
-        &self,
-        device: &DeviceId,
-        request: u64,
-        download: Download,
-        until: Instant,
-        expiry: impl FnOnce() -> AbortOnDropHandle<()>,
-    ) -> bool {
-        let slot = self.slot(device);
-        slot.download.set(Some((request, download)));
-        let updating = slot.updating.borrow();
-        let Some(updating) = updating.as_ref() else {
-            return false;
-        };
-        let shows_again = Instant::now() >= updating.until.get() && !self.online(device);
-        updating.until.set(until);
-        if shows_again {
-            *updating.expiry.borrow_mut() = expiry();
-        }
-        shows_again
+        slots.get(device)?.installation.borrow().clone()
     }
 
     /// The target the device's runner reported when it last connected.
@@ -582,42 +402,8 @@ impl Devices {
         slots.get(device)?.target.borrow().clone()
     }
 
-    /// A number for a new download of a runner executable, which its
-    /// progress names.
-    pub fn download_request(&self) -> u64 {
-        self.downloads.set(self.downloads.get() + 1);
-        self.downloads.get()
-    }
-
-    /// Request `request`'s download ended; the device shows no download
-    /// unless another request serves it one.
-    ///
-    /// `ms` is how long it lasted.
-    pub fn download_ended(&self, device: &DeviceId, request: u64, ms: u64) {
-        if let Some(slot) = self.slots.borrow().get(device)
-            && let Some((current, download)) = slot.download.get()
-            && current == request
-        {
-            slot.download.set(None);
-            if let Some(updating) = slot.updating.borrow().as_ref() {
-                updating.downloaded.set(Some(Downloaded {
-                    bytes: download.served,
-                    ms,
-                    at: Instant::now(),
-                }));
-            }
-        }
-    }
-
-    /// The download of a runner executable the backend serves the device
-    /// now, if any.
-    pub fn download(&self, device: &DeviceId) -> Option<Download> {
-        let slots = self.slots.borrow();
-        slots.get(device)?.download.get().map(|(_, download)| download)
-    }
-
-    /// Resolves once a live connection serves the device, as a Cloud's
-    /// boot waits for its runner.
+    /// Resolves once a live connection serves the device, as the start
+    /// of a device waits for its runner.
     pub async fn until_online(&self, device: &DeviceId) {
         let mut link = self.slot(device).link.subscribe();
         // The slot keeps the sender while the core lives.
@@ -733,9 +519,9 @@ impl Devices {
         self.device(device, key, cwd, admission)
     }
 
-    /// Machine access (`crates/core-device-access/src/lib.rs`): the
-    /// Cloud's device starting in `home`, whose operations take `admission`,
-    /// the Cloud's; it touches no conversation's files.
+    /// Machine access (`crates/core-device-access/src/lib.rs`): a kept
+    /// device starting in `home`, whose operations take `admission`, its
+    /// keeper's; it touches no conversation's files.
     pub fn machine_device(
         &self,
         device: &DeviceId,
@@ -772,7 +558,7 @@ impl Devices {
         let slot = self.slot(device);
         slot.installation.replace(reported.installation);
         slot.target.replace(reported.target);
-        self.returning.forget(device);
+        self.returning.forget(&self.user, device);
         let from = slot.state_name();
         slot.publish(&link);
         tracing::info!(
@@ -796,74 +582,31 @@ impl Devices {
         }
     }
 
-    /// The device as the web app sees it, whose runner connects to
-    /// `backend`, the backend's public URL once it listens.
-    pub fn dto(&self, device: DeviceRecord, backend: Option<&BackendUrl>) -> DeviceDto {
-        let installation = self
-            .slots
-            .borrow()
-            .get(&device.id)
-            .and_then(|slot| slot.installation.borrow().clone());
-        let start_command = match (device.kind, backend) {
-            (DeviceKind::User, Some(backend)) => Some(start_command(
-                backend.url(),
-                installation.as_deref(),
-                self.home(&device.id).as_deref(),
-                device.platform,
-            )),
-            _ => None,
-        };
-        let mark = match device.kind {
-            DeviceKind::User => Some(DeviceMark {
-                logo: DeviceLogo::of(device.platform, device.os.as_ref()),
-                number: device.mark_number,
-            }),
-            DeviceKind::Managed => None,
-        };
+    /// The device of `device`, as whoever drives the core sees it.
+    pub fn dto(&self, device: DeviceRecord) -> DeviceDto {
+        let state = self.state(&device.id);
+        let downloading = self
+            .link(&device.id)
+            .map(|link| link.watch_downloading().borrow().clone())
+            .unwrap_or_default();
+        let (os, runner_version) = device.report.map(|report| (report.os, report.version)).unzip();
         DeviceDto {
-            mark,
-            state: self.state(&device.id),
-            download_percent: self.download(&device.id).map(|download| download.percent()),
-            home: self.home(&device.id),
-            downloading: self
-                .link(&device.id)
-                .map(|link| link.watch_downloading().borrow().clone())
-                .unwrap_or_default(),
-            elevation_prompt: self
-                .link(&device.id)
-                .is_some_and(|link| *link.watch_elevation_prompt().borrow()),
-            installed: device.installed,
             id: device.id,
-            kind: device.kind,
             name: device.name,
-            platform: device.platform,
-            claimed_at: device.claimed_at,
-            last_seen_at: device.last_seen_at,
-            os: device.os,
-            runner_version: device.runner_version,
+            about: device.about,
             route: device.route,
-            start_command,
-            autostart_unavailable: device.autostart_unavailable,
-            elevation: device.elevation,
-            ephemeral: device.ephemeral,
+            state,
+            last_seen_at: device.last_seen_at,
+            logo: DeviceLogo::of(device.platform, os.as_ref()),
+            runner: DeviceRunner {
+                platform: device.platform,
+                home: device.home,
+                os,
+                runner_version,
+                installed: device.installed,
+                downloading,
+            },
         }
-    }
-
-    /// The devices as the web app sees them: the paired ones oldest first, then
-    /// the Cloud once its first use made it.
-    pub async fn device_list(
-        &self,
-        store: &CoreStore,
-        backend: Option<&BackendUrl>,
-    ) -> Result<Vec<DeviceDto>, StorageError> {
-        let mut devices = store.paired_devices().await?;
-        if let Some(cloud) = store.managed_device().await? {
-            devices.push(cloud);
-        }
-        Ok(devices
-            .into_iter()
-            .map(|device| self.dto(device, backend))
-            .collect())
     }
 
     /// Ends the device's connection, whose runner then reconnects, and
@@ -907,7 +650,7 @@ impl Devices {
     /// if a live link exists it receives `Inbound::Revoked` with no removed
     /// projects so the superseded runner removes itself cleanly, its live jobs
     /// are lost without permanently marking the slot gone, its session ends,
-    /// and stale update state is cleared.
+    /// and nothing of it carries on.
     pub fn revoke_for_replacement(&self, device: &DeviceId) {
         let slot = self.slot(device);
         if let DeviceLink::Online(link) = &*slot.link.borrow() {
@@ -918,8 +661,6 @@ impl Devices {
                 revoked.push((link.clone(), Vec::new()));
             }
         }
-        slot.updating.take();
-        slot.download.set(None);
         self.disconnect(device, REPLACED);
         // Lose only the superseded runner's live jobs; unlike `revoke`, the
         // device slot lives on for the replacement runner.
@@ -1184,66 +925,20 @@ impl DeviceRecorder {
         Self { store, marks }
     }
 
-    /// Records what `device`'s runner said in its hello: its platform and
-    /// operating system, its machine, its release, its instance, its home and
-    /// why it will not start by itself after a restart, and that it was
+    /// Records what `device`'s runner said in its hello, its platform, its
+    /// home and what it reported of the machine and of itself, and that it was
     /// connected just now. It advances the execution contexts the report changes
     /// (`crates/core-store/src/selection.rs`).
-    ///
-    /// Answers the directories the runner resolves before a paired device's
-    /// first home is recorded, when an earlier release left any: its
-    /// conversations' and `listed`, those the list of whoever runs the core
-    /// keeps.
-    pub async fn hello(
-        &self,
-        device: DeviceId,
-        platform: RunnerPlatform,
-        os: OperatingSystem,
-        hardware: Hardware,
-        version: String,
-        instance: u64,
-        home: String,
-        autostart_unavailable: Option<AutostartUnavailable>,
-        elevation: Option<Elevation>,
-        listed: Vec<String>,
-    ) -> Option<FirstHome> {
-        let first = match self
-            .store
-            .set_device_runner(device.clone(), platform, os, hardware, version, instance, home, autostart_unavailable, elevation, listed)
-            .await
-        {
-            Ok(first) => first,
-            Err(error) => {
+    pub async fn hello(&self, device: DeviceId, platform: RunnerPlatform, report: RunnerReport, home: String) {
+        if let Err(error) = self.store.set_device_runner(device.clone(), platform, report, home).await {
             // The agent's context block names the device without its system,
             // or with the one recorded before, and Settings shows the device
             // without them, until the next hello records them; a node that
             // read the context before reads no new block until another
             // change advances it.
-            tracing::warn!(event = "device_hello.record_failed", device_id = %device, what = "os_release", error = &error as &dyn std::error::Error, "operating system and runner release not recorded");
-                None
-            }
-        };
-        self.touch(device).await;
-        first
-    }
-
-    /// Records `first`'s home as `device`'s once its runner resolved each
-    /// of `first`'s directories, `resolved`, and shows the pages the
-    /// conversations that moved.
-    pub async fn settle_first_home(&self, device: DeviceId, first: FirstHome, resolved: HashMap<String, String>) {
-        match self.store.settle_first_home(device.clone(), first.home, resolved).await {
-            Ok(moved) => {
-                for conversation in moved {
-                    self.marks.mark(Part::Conversation(conversation));
-                }
-                self.marks.mark(Part::Devices);
-            }
-            // The home stays unrecorded, so the runner's next hello settles
-            // it again.
-            Err(error) => {
-                tracing::warn!(event = "device_hello.record_failed", device_id = %device, what = "first_home", error = &error as &dyn std::error::Error, "first home not recorded");
-            }
+            tracing::warn!(event = "device_hello.record_failed", device_id = %device, what = "report", error = &error as &dyn std::error::Error, "what the runner reported was not recorded");
         }
+        self.touch(device).await;
     }
 
     /// Records that `device`'s runner was connected just now.

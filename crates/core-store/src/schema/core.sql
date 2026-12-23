@@ -34,76 +34,46 @@ CREATE TABLE subagent_profiles (
 
 CREATE TABLE devices (
   id           TEXT PRIMARY KEY,
-  kind         TEXT NOT NULL CHECK (kind IN ('user', 'managed')),
+  -- What its agents and its user call it; its id until its program names it.
   name         TEXT NOT NULL,
-  platform     TEXT NOT NULL,
-  claimed_at   INTEGER NOT NULL,
+  -- What its program says about it beside its system, which the agents that
+  -- work there read; none for nothing.
+  about        TEXT,
+  -- How bytes between it and another device or a page may go.
+  route        TEXT NOT NULL DEFAULT 'automatic' CHECK (route IN ('automatic', 'direct', 'server')),
+  added_at     INTEGER NOT NULL,
   last_seen_at INTEGER,
+  -- The platform and the home its runner last reported, or that whoever added
+  -- it knows it has; Linux and none before.
+  platform     TEXT NOT NULL,
+  home         TEXT,
   installed    TEXT NOT NULL DEFAULT '[]',
-  -- The operating system its runner last reported, JSON, and the runner
-  -- release it reported with it; none before its runner first connected.
-  os           TEXT,
-  runner_version TEXT,
+  -- What its runner last reported as it connected, JSON, `RunnerReport`; none
+  -- before its runner first connected.
+  report       TEXT,
   -- Whether the backend's last shutdown ended its runner's connection; the
   -- next start reads it and clears it.
   ended_by_shutdown INTEGER NOT NULL DEFAULT 0 CHECK (ended_by_shutdown IN (0, 1)),
-  -- How pages reach it: Automatic, Prefer Direct or Server Only, which the
-  -- user picks on the device's page.
-  route        TEXT NOT NULL DEFAULT 'automatic' CHECK (route IN ('automatic', 'direct', 'server')),
-  -- The instance its runner last named, a number each start of the runner
-  -- draws; none before its runner first connected.
-  runner_instance INTEGER,
-  -- When a Cloud's latest boot completed, as its runner connected; the
-  -- lifetime cap counts from it. None for a paired device and a Cloud that
-  -- never booted.
-  cloud_started_at INTEGER,
-  -- A paired device's number among its user's devices of the same logo
-  -- (conversations.md § Conversations and projects), given when its runner first
-  -- reports its system and again when its logo changes; none before, and
-  -- for a Cloud.
-  mark_number INTEGER CHECK (mark_number > 0),
-  -- Which managed machine a managed device is: the user's Cloud, or the
-  -- Subscriptions machine, which only the instance's master holds
-  -- (managed-hosts.md § The Subscriptions machine), or the machine of one
-  -- subscription account of the user's, which its account names; none for a
-  -- paired device.
-  machine      TEXT CHECK (machine IN ('cloud', 'subscriptions', 'account')),
-  -- The home its runner last reported (sessions-and-targets.md § Resolve a
-  -- target); none before its runner first reported one since the release
-  -- that began keeping it.
-  home TEXT,
-  -- Why the device will not start its runner by itself after a restart, as
-  -- its runner last reported it, JSON, autostart reason format 1, the
-  -- runner wire's `AutostartUnavailable` (runner.md § Starting with the
-  -- computer); none when it does, or before its runner first said.
-  autostart_unavailable TEXT,
-  -- The machine its runner last reported, JSON, the runner wire's
-  -- `Hardware`: its processor, memory, home volume's size and GPUs; none
-  -- before its runner first reported it since the release that began
-  -- keeping it.
-  hardware TEXT,
-  -- What Jush keeps on it, as its runner last measured, JSON, the web
-  -- contract's `DeviceStorageReport`; none before its runner first measured.
-  storage TEXT,
-  -- Whether its Windows runner runs elevated, as it last reported; none on
-  -- another system, or before its runner first said.
-  elevation TEXT CHECK (elevation IN ('elevated', 'elevatable', 'unavailable')),
-  -- The proxy an account's machine reaches the network through alone, from
-  -- its next start, one of the server's (`crates/core-store/src/proxies.rs`);
-  -- none for one that connects from the server, and for every other machine.
-  proxy_id TEXT CHECK (proxy_id IS NULL OR machine IS 'account'),
   -- The SHA-256 of its runner's token, in lowercase hexadecimal, when the
   -- core finds the device of a runner that dials it, as a program's process
   -- does; none when a server's control database finds it, or a channel
   -- names it.
-  token_hash TEXT,
-  -- Whether a paired device is revoked automatically after staying offline
-  -- past the ephemeral grace window.
-  ephemeral INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1))
+  token_hash   TEXT,
+  -- What Jush keeps on it, as its runner last measured, JSON, the web
+  -- contract's `DeviceStorageReport`; none before its runner first measured.
+  storage      TEXT,
+  -- Which machine that runs subscription accounts it is: the Subscriptions
+  -- machine, which only the instance's master holds, or the machine of one
+  -- account of the user's, which its account names; none for a device a
+  -- conversation may run on.
+  machine      TEXT CHECK (machine IN ('subscriptions', 'account')),
+  -- The proxy an account's machine reaches the network through alone, from
+  -- its next start, one of the server's (`crates/core-store/src/proxies.rs`);
+  -- none for one that connects from the server, and for every other machine.
+  proxy_id     TEXT CHECK (proxy_id IS NULL OR machine IS 'account')
 ) STRICT;
 
-CREATE UNIQUE INDEX devices_one_machine ON devices (machine)
-  WHERE kind = 'managed' AND machine IS NOT 'account';
+CREATE UNIQUE INDEX devices_one_machine ON devices (machine) WHERE machine = 'subscriptions';
 
 CREATE UNIQUE INDEX devices_token_hash ON devices (token_hash) WHERE token_hash IS NOT NULL;
 
@@ -170,18 +140,15 @@ CREATE TABLE plugin_oauth_clients (
 
 CREATE TABLE conversations (
   id                  TEXT PRIMARY KEY COLLATE NOCASE,
-  -- target: where it runs (`crates/core-store/src/selection.rs`): the
-  -- Cloud's directory of a conversation, its own without a path; a device's
-  -- home, by its device; or another directory of a device, also of one that
-  -- was revoked since.
-  target_kind         TEXT NOT NULL CHECK (target_kind IN ('cloud', 'home', 'device')),
-  target_device_id    TEXT,
-  target_path         TEXT,
+  -- target: where it runs (`crates/core-store/src/selection.rs`): a device,
+  -- also one that was removed since, and a directory there; null for the
+  -- device's home.
+  target_device_id    TEXT NOT NULL,
+  target_path         TEXT CHECK (target_path <> ''),
   -- last_switch: the latest target switch, TargetSwitch as JSON, with the
   -- execution-context revision it made; both null before the first.
   last_switch         TEXT,
   last_switch_revision INTEGER,
-  cloud_reset_id      TEXT,
   context_version     INTEGER NOT NULL,
   model               TEXT,
   created_at          INTEGER NOT NULL,
@@ -209,11 +176,6 @@ CREATE TABLE conversations (
   -- The tokens of the context window its agents use; null for the limit the
   -- user set on their model.
   context_limit       INTEGER CHECK (context_limit >= 1),
-  CHECK (
-    (target_kind = 'cloud' AND target_device_id IS NULL)
-    OR (target_kind = 'home' AND target_device_id IS NOT NULL AND target_path IS NULL)
-    OR (target_kind = 'device' AND target_device_id IS NOT NULL AND target_path IS NOT NULL)
-  ),
   CHECK ((last_switch IS NULL) = (last_switch_revision IS NULL))
 ) STRICT;
 
@@ -241,6 +203,18 @@ CREATE TABLE conversation_devices (
 ) STRICT;
 
 CREATE INDEX conversation_devices_device ON conversation_devices (device_id);
+
+-- What the program told the agents of a conversation about a device it
+-- reaches, each text once: under the id of the notice that told it last, and
+-- the execution-context revision that notice made.
+CREATE TABLE device_notices (
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+  text            TEXT NOT NULL,
+  id              TEXT NOT NULL,
+  revision        INTEGER NOT NULL CHECK (revision >= 1),
+  PRIMARY KEY (conversation_id, device_id, text)
+) STRICT, WITHOUT ROWID;
 
 -- A conversation's work: its tabs, the ids it ever had and its windows' layout, one JSON
 -- document, with the revision that counts its changes. The tabs of a live kind, such as a

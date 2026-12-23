@@ -26,6 +26,11 @@
 //! - The preferences only the web app reads are Jush's server's: they go. The
 //!   locale a browser reported becomes the one commands run in, unless a
 //!   program named that one.
+//! - A device is an id with its program's settings of it and its runner's
+//!   last report, which is one document: how a person paired it, the number
+//!   beside its logo, when a Cloud booted and whether it is ephemeral are its
+//!   program's. A conversation runs on a device and in a directory there, none
+//!   for its home; no program's core had a Cloud.
 
 use super::Migration;
 
@@ -77,10 +82,12 @@ ALTER TABLE conversations ADD COLUMN context_limit INTEGER CHECK (context_limit 
 UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.title');
 UPDATE conversation_fork_operations
 SET metadata = json_set(metadata, '$.target', json(COALESCE(
-  (SELECT json_object('kind', 'device', 'deviceId', device_id, 'path', path)
+  (SELECT json_object('device', device_id, 'path', path)
    FROM projects WHERE id = metadata ->> '$.target.projectId'),
-  json_object('kind', 'cloud'))))
-WHERE metadata ->> '$.target.kind' = 'project';
+  CASE WHEN metadata ->> '$.target.path' IS NULL
+    THEN json_object('device', COALESCE(metadata ->> '$.target.deviceId', 'cloud'))
+    ELSE json_object('device', COALESCE(metadata ->> '$.target.deviceId', 'cloud'), 'path', metadata ->> '$.target.path')
+  END)));
 UPDATE plugin_values SET document = json_remove(document, '$.workspace') WHERE plugin = 'skills';
 ALTER TABLE plugin_directories ADD COLUMN scope TEXT;
 ALTER TABLE plugin_directories DROP COLUMN workspace_id;
@@ -92,12 +99,10 @@ DROP TABLE directory_worktrees;
 DROP TABLE waits_for_user;
 CREATE TABLE conversations_next (
   id                  TEXT PRIMARY KEY COLLATE NOCASE,
-  target_kind         TEXT NOT NULL CHECK (target_kind IN ('cloud', 'home', 'device')),
-  target_device_id    TEXT,
-  target_path         TEXT,
+  target_device_id    TEXT NOT NULL,
+  target_path         TEXT CHECK (target_path <> ''),
   last_switch         TEXT,
   last_switch_revision INTEGER,
-  cloud_reset_id      TEXT,
   context_version     INTEGER NOT NULL,
   model               TEXT,
   created_at          INTEGER NOT NULL,
@@ -110,27 +115,19 @@ CREATE TABLE conversations_next (
   commands            TEXT,
   plugin_versions     TEXT,
   context_limit       INTEGER CHECK (context_limit >= 1),
-  CHECK (
-    (target_kind = 'cloud' AND target_device_id IS NULL)
-    OR (target_kind = 'home' AND target_device_id IS NOT NULL AND target_path IS NULL)
-    OR (target_kind = 'device' AND target_device_id IS NOT NULL AND target_path IS NOT NULL)
-  ),
   CHECK ((last_switch IS NULL) = (last_switch_revision IS NULL))
 ) STRICT;
-INSERT INTO conversations_next (id, target_kind, target_device_id, target_path, last_switch,
-  last_switch_revision, cloud_reset_id, context_version, model, created_at, updated_at, released,
+INSERT INTO conversations_next (id, target_device_id, target_path, last_switch,
+  last_switch_revision, context_version, model, created_at, updated_at, released,
   devices_revision, browser_profile, browser_profile_revision, system_prompt, commands, plugin_versions, context_limit)
-SELECT id, CASE target_kind WHEN 'project' THEN 'device' ELSE target_kind END, target_device_id,
-  COALESCE(target_worktree_path, target_path), last_switch, last_switch_revision, cloud_reset_id,
+SELECT id, COALESCE(target_device_id, 'cloud'), COALESCE(target_worktree_path, target_path),
+  CASE WHEN last_switch IS NOT NULL THEN json_object(
+    'from', json_object('device', COALESCE(last_switch ->> '$.from.deviceId', 'cloud'), 'path', last_switch ->> '$.from.path'),
+    'to', json_object('device', COALESCE(last_switch ->> '$.to.deviceId', 'cloud'), 'path', last_switch ->> '$.to.path')) END,
+  last_switch_revision,
   context_version, model, created_at, updated_at, archived_at IS NOT NULL, devices_revision,
   browser_profile, browser_profile_revision, system_prompt, commands, plugin_versions, context_limit
 FROM conversations;
-UPDATE conversations_next
-SET last_switch = json_set(json_remove(last_switch, '$.from.projectId'), '$.from.kind', 'device')
-WHERE last_switch ->> '$.from.kind' = 'project';
-UPDATE conversations_next
-SET last_switch = json_set(json_remove(last_switch, '$.to.projectId'), '$.to.kind', 'device')
-WHERE last_switch ->> '$.to.kind' = 'project';
 CREATE TABLE running_jobs_kept AS SELECT * FROM running_jobs;
 CREATE TABLE conversation_devices_kept AS SELECT * FROM conversation_devices;
 CREATE TABLE conversation_work_kept AS SELECT * FROM conversation_work;
@@ -159,6 +156,39 @@ INSERT INTO idle_compactions SELECT * FROM idle_compactions_kept;
 DROP TABLE idle_compactions_kept;
 INSERT INTO media_jobs SELECT * FROM media_jobs_kept;
 DROP TABLE media_jobs_kept;
+CREATE TABLE device_notices (
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+  text            TEXT NOT NULL,
+  id              TEXT NOT NULL,
+  revision        INTEGER NOT NULL CHECK (revision >= 1),
+  PRIMARY KEY (conversation_id, device_id, text)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE devices RENAME COLUMN claimed_at TO added_at;
+ALTER TABLE devices ADD COLUMN about TEXT;
+ALTER TABLE devices ADD COLUMN report TEXT;
+UPDATE devices
+SET report = json_object(
+  'os', json(os),
+  'version', runner_version,
+  'instance', CASE WHEN runner_instance IS NOT NULL THEN json(printf('%u', runner_instance)) END,
+  'hardware', json(hardware),
+  'autostartUnavailable', json(autostart_unavailable),
+  'elevation', elevation)
+WHERE os IS NOT NULL AND runner_version IS NOT NULL;
+DROP INDEX devices_one_machine;
+UPDATE devices SET machine = NULL WHERE machine = 'cloud';
+CREATE UNIQUE INDEX devices_one_machine ON devices (machine) WHERE machine = 'subscriptions';
+ALTER TABLE devices DROP COLUMN kind;
+ALTER TABLE devices DROP COLUMN os;
+ALTER TABLE devices DROP COLUMN runner_version;
+ALTER TABLE devices DROP COLUMN runner_instance;
+ALTER TABLE devices DROP COLUMN cloud_started_at;
+ALTER TABLE devices DROP COLUMN mark_number;
+ALTER TABLE devices DROP COLUMN autostart_unavailable;
+ALTER TABLE devices DROP COLUMN hardware;
+ALTER TABLE devices DROP COLUMN elevation;
+ALTER TABLE devices DROP COLUMN ephemeral;
 CREATE TABLE waits_for_user (
   plugin          TEXT NOT NULL,
   call            TEXT NOT NULL,

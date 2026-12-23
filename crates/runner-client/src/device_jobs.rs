@@ -36,9 +36,10 @@ use crate::{
 /// Why a job is lost when Jush was upgraded and the runner that kept it
 /// replaced itself with the new release's (`upgrades.md`).
 pub const UPGRADED: &str = "Jush was upgraded and the device's runner replaced itself";
-/// Why a Cloud's job is lost when its runner started anew.
-pub const CLOUD_RESTARTED: &str = "the Cloud restarted";
-/// Why a paired device's job is lost when its runner started anew.
+/// Why a job is lost when the runner of a device that whoever runs the core
+/// starts and stops started anew.
+pub const DEVICE_RESTARTED: &str = "the device restarted";
+/// Why any other device's job is lost when its runner started anew.
 pub const RUNNER_RESTARTED: &str = "the device's runner started anew after it ended";
 /// Why a job is lost that the runner which kept its connection's jobs never
 /// received, when the backend cannot send it again: it sent it again once
@@ -245,8 +246,8 @@ pub struct Hello {
     /// backend.
     pub last_release: Option<String>,
     pub last_instance: Option<u64>,
-    /// Whether the device is a Cloud.
-    pub managed: bool,
+    /// Whether whoever runs the core starts and stops the device.
+    pub started_here: bool,
     /// The jobs the backend's records name for the device, which a
     /// restarted backend takes up again.
     pub recorded: HashSet<String>,
@@ -541,6 +542,8 @@ impl DeviceJobs {
     /// the agent that takes it up again.
     pub(crate) fn adopt(&self, link: &Link, hello: Hello) -> Adoption {
         let mut table = self.0.borrow_mut();
+        // A device that was removed and named again has a runner again.
+        table.gone = None;
         let previous = table
             .runner
             .replace((hello.instance, hello.release.clone()));
@@ -553,8 +556,8 @@ impl DeviceJobs {
             UPGRADED
         } else if last_instance == Some(hello.instance) {
             NEVER_RECEIVED
-        } else if hello.managed {
-            CLOUD_RESTARTED
+        } else if hello.started_here {
+            DEVICE_RESTARTED
         } else {
             RUNNER_RESTARTED
         };

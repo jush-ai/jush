@@ -36,12 +36,11 @@ const provider = await core.providers.create({
   vendorId: 'anthropic',
   apiKey: process.env.ANTHROPIC_API_KEY,
 })
-const device = await core.devices.create()
-await device.spawn()
+await core.devices.of('here').spawn()
 
 const conversation = await core.conversations.create({
   model: { providerId: provider.id, modelId: 'claude-sonnet-4-5' },
-  target: { kind: 'device', deviceId: device.id, path: '/srv/work' },
+  target: { device: 'here', path: '/srv/work' },
 })
 const turn = await conversation.run('Draft the notes for this week from the git log')
 console.log(turn.outcome, turn.text)
@@ -115,14 +114,9 @@ outside, such as a plugin's sign-in return, reaches your server at an
 address of yours, which hands it on: see
 [Your server's addresses](#your-servers-addresses).
 
-A runner reaches a process of its own as it reaches a Jush server: start it
-anywhere with `jush-runner run --backend http://bot.example.com:4100`. It
-prints a pairing code and waits; pair it to a core with
-`core.devices.claim(code)`. The runner keeps its token, and connects again
-by itself after it or the process restarts. `claim(code, { replace: device.id })`
-gives the runner the place of a paired device, which keeps its id, name and
-conversations while its earlier runner removes itself; `{ ephemeral: true }`
-makes a device that is revoked once it has been offline for 10 minutes.
+A runner reaches a process of its own over the network, with a token your
+program makes for its device: see
+[Runners that dial the process](#runners-that-dial-the-process).
 
 ## Providers
 
@@ -187,38 +181,123 @@ await core.providers.update(entry.id, { rotation: 'smart' })
 ## Devices
 
 A device is a machine the agents run commands on, served by a
-`jush-runner`. `device.spawn()` starts the package's own runner on your
-program's machine. Give it a command to start a runner elsewhere, such as in
-a container; each device's runner keeps its state in a directory of its own,
-`--home`:
+`jush-runner`. You choose its id, such as your container's name, and nothing
+is created first: `core.devices.of('team-a')` is the device of that id, and
+the core knows it once you use it. An id is letters, digits, `.`, `_` and `-`,
+and begins with a letter or a digit.
+
+`device.spawn()` starts the package's own runner on your program's machine.
+Give it a command to start a runner elsewhere, such as in a container; each
+device's runner keeps its state in a directory of its own, `--home`:
 
 ```ts
-const box = await core.devices.create()
-await box.spawn(['docker', 'exec', '-i', 'box-7', 'jush-runner', 'run', '--stdio', '--home', `/var/lib/jush/${box.id}`])
+const box = core.devices.of('box-7')
+await box.spawn(['docker', 'exec', '-i', 'box-7', 'jush-runner', 'run', '--stdio', '--home', '/var/lib/jush'])
 ```
 
-`spawn()` resolves once the core counts the device online, so a conversation
-can be created on it, and answers the runner's child process. It fails when
-the command exits before, or when no runner comes on its channel within 30
-seconds, and then ends the command. The core counts a device online for a
-short while after its runner drops, and after the core opens, if its runner
-was connected when the core closed, waiting for the runner to come back;
-`spawn()` of such a device resolves at once, so watch the child process for a
-runner that exits.
+`spawn()` resolves once the runner serves the device, and answers the
+runner's child process. It fails when the command exits before, or when no
+runner comes on its channel within 30 seconds, and then ends the command.
 
 A runner that reaches the core some other way, such as over SSH or a socket,
 connects with `device.connect({ readable, writable })`, the standard output
 and input of a runner already started. It resolves as `spawn()` does, with
 `ended`, which resolves once either end closed.
 
-A core keeps its devices, but not their runners: when your program starts
-again, start a runner for each device the core lists:
+### Starting a device when work needs it
+
+A core keeps its devices, but not their runners, and a container may be gone
+by the time somebody writes to its agent again. Tell Jush how to bring a
+device, and the core asks for it when a command, a file or a script needs
+one that no runner serves:
 
 ```ts
-for (const listed of core.state.devices) {
-  await core.devices.of(listed).spawn()
-}
+const jush = await Jush.start({
+  plugins: [chat],
+  devices: {
+    async start(device) {
+      const box = await sandboxes.ensure(device.id)
+      await device.spawn(['sandbox', 'exec', box.name, 'jush-runner', 'run', '--stdio', '--home', '/var/lib/jush'])
+      if (box.isNew) {
+        await device.announce('This is a new sandbox. Only the files under /data were kept.')
+      }
+    },
+    stop: (device) => sandboxes.pause(device.id),
+    stopAfter: 600_000,
+  },
+})
 ```
+
+- `start(device)` is one call for all the work that waits for the device.
+  Once it resolved, the work goes on. When it throws, the work fails with the
+  error's message, which the agent reads.
+- `start` may set the machine up after `spawn()`: your own `device.exec` and
+  `device.files` run once a runner serves the device, while the agents wait
+  for the end of `start`. Do not wait in it for a turn of a conversation on
+  the device, which waits for `start` itself.
+- When it resolves and no runner serves the device, the device is away, as
+  every device without a runner is when you give no `start`: an agent's
+  command waits until a runner comes, and `device.exec` and the file methods
+  fail with `device_offline`.
+- `stop(device)` is called once no command ran on the device and no
+  conversation there worked for `stopAfter` milliseconds. Work that comes
+  meanwhile waits for it, and then `start` is called. Leave out both to stop
+  devices yourself.
+- After a restart of your program or its connection the core asks again for
+  what was not answered, so `start` may be called for a machine that is
+  starting already.
+- A runner that drops, as when the network breaks, has 10 seconds to come
+  back before the core asks for the device, and one that was connected when
+  the core closed has 30 seconds after the core opens.
+
+With `Jush.connect`, give every program of the process the same `devices`: the
+last one that connected says whether devices are started and stopped, and the
+last one that opened a core starts and stops that core's.
+
+### What agents read about a device
+
+An agent reads its device's name and system. `device.update({ name, about })`
+sets the name, which is the id until then, and a sentence of your own beside
+the system:
+
+```ts
+await device.update({ name: 'Team A', about: 'It has no access to the internet.' })
+```
+
+`device.announce(text)` tells the agents of each conversation that reaches the
+device something that happened to it, before their next request. They read it
+once, and again only after their conversation was compacted. Announce what an
+agent cannot see by itself, such as that its files are new.
+
+`route` in `device.update` is `automatic`, `direct` or `server`: whether bytes
+between this device and another may go from one to the other without passing
+through the core.
+
+### Runners that dial the process
+
+A runner that your program cannot reach, such as one in a container on
+another host, dials a [process of its own](#a-process-of-its-own) instead. Give
+it the address and the token of its device:
+
+```ts
+const device = core.devices.of('team-a')
+await docker.run('team-image', {
+  command: ['jush-runner', 'run', '--backend', 'http://bot.example.com:4100'],
+  env: { JUSH_DEVICE_TOKEN: await device.token() },
+})
+await device.online({ signal: AbortSignal.timeout(60_000) })
+```
+
+- The runner connects again by itself after it or the process restarts.
+- A token opens the core that made it, while that core is open. Until then the
+  runner keeps trying.
+- `token()` makes a new token each time, and the one before opens nothing from
+  then on: a new container takes the place of the last one.
+- `device.online()` resolves once a runner serves the device. In `start`, wait
+  with it for a runner that dials, since the work goes on once `start`
+  resolved. It rejects once you close the core.
+
+### Updating a runner
 
 A runner that gets `SIGTERM`, or whose channel ends, leaves the commands it
 runs to the next runner of its device, as when your program or a service
@@ -228,7 +307,7 @@ their output and exit; a command's own `jush` calls wait up to 30 seconds
 for it. Signal the runner's process alone: a service manager that signals
 every process of the service, as systemd does unless the unit says
 `KillMode=process`, stops the commands too. `SIGINT`, as Ctrl-C sends, stops
-the commands with the runner, and so does revoking the device.
+the commands with the runner, and so does removing the device.
 
 ### The language and time zone of the agents' work
 
@@ -252,8 +331,8 @@ last tab closed.
 
 ### Scripts outside a conversation
 
-`device.exec(script, options)` runs a script on a paired device as the agent's
-shell runs a command, for work that is no conversation's, such as a filter a
+`device.exec(script, options)` runs a script on a device as the agent's shell
+runs a command, for work that is no conversation's, such as a filter a
 chat message goes through before the agent hears of it. No transcript holds
 it, and no model reads it:
 
@@ -290,7 +369,8 @@ const { exitCode, stdout } = await device.exec('bun filter.js', {
 
 It rejects with a `JushError` only when the script has no exit status:
 
-- `device_offline`: the runner was not connected, and the script never ran.
+- `device_offline`: no runner served the device, and the script never ran.
+- `device_start_failed`: your `start` threw, and the script never ran.
 - `command_timed_out`: it ran past `timeout` and was stopped; what it printed
   is in `error.body.output`.
 - `device_lost`: the device lost it; its runner was away when it was to be
@@ -299,47 +379,35 @@ It rejects with a `JushError` only when the script has no exit status:
 - `backend_closing`: the core closed while it ran. The device stops the
   script when it connects to the core again.
 
-`device.revoke()` revokes a device, as the app's Revoke does: its token opens
-nothing from then on, the commands running on it are lost, and the commands of
-a conversation whose target it is fail until `update({ target })` names
-another. A runner connected to it exits and removes its `--home`, or only its
-own files there when `--home` is the home directory, holds it, or is a
-filesystem's root, such as a volume's mount point.
+### Removing a device
+
+`device.remove()` forgets a device: its token opens nothing from then on, the
+commands running on it are lost, and the commands of a conversation whose
+target it is fail until `update({ target })` names another. A runner connected
+to it exits and removes its `--home`, or only its own files there when
+`--home` is the home directory, holds it, or is a filesystem's root, such as a
+volume's mount point.
 
 ### Sandboxes that expire
 
-A sandbox that lives for a while and then goes, such as a container your
-platform keeps for 24 hours, is one device for each sandbox. Make a device
-when the sandbox starts, and revoke it when the sandbox ends; a device is
-never reused for the next sandbox, since its runner's state went with the
-sandbox. One sandbox can serve one conversation, or every conversation of its
-day.
+A sandbox that your platform keeps for a while, such as a container that lives
+for 24 hours, needs no device of its own. The device stays, and each sandbox
+is the machine behind it for its time: when the next command finds no runner,
+`start` makes a new sandbox, starts a runner in it for the same device, and
+announces that the files are new. The conversations stay where they are.
 
-When a sandbox ends before a conversation does, start a new sandbox, move the
-conversation onto its device, and revoke the old device:
-
-```ts
-const next = await core.devices.create()
-await next.spawn(['sandbox', 'exec', 'sbx-0412', 'jush-runner', 'run', '--stdio', '--home', `/var/lib/jush/${next.id}`])
-for (const conversation of onOldSandbox) {
-  await conversation.update({ target: { kind: 'device', deviceId: next.id, path: '/workspace' } })
-}
-await old.revoke()
-```
-
-The conversation keeps its transcript, and its agent is told on its next turn
-that no file moved: what the old sandbox held, its files and the browser
-profiles on it among them, went with it. What has to outlive a sandbox lives
-on a volume your platform keeps across sandboxes.
+What has to outlive a sandbox lives on a volume your platform keeps across
+sandboxes. What the old one held besides, its files, the agents' scratch files
+and the browser profiles on it among them, went with it.
 
 ## Conversations
 
 `core.conversations.create()` takes the conversation's `model` and `target`,
-the device and directory its commands run in. A conversation without a
-target runs on the Cloud, which only Jush's server runs, so in a program it
-is refused with `cloud_unavailable`, as one on a device that does not exist
-is with `device_not_found`. `core.conversations.open(id)` takes a
-conversation created earlier, and `conversation.update(patch)` changes the
+the device its commands run on and the directory they start in, such as
+`{ device: 'team-a', path: '/data/work' }`. The directory is made at its first
+use. Without a `path`, or with one from `~`, work starts in the home of the
+device's runner. `core.conversations.open(id)` takes a conversation created
+earlier, and `conversation.update(patch)` changes the
 same fields later.
 
 A core keeps what an agent needs of a conversation, and your program the
@@ -512,7 +580,7 @@ devices:
 ```ts
 await conversation.run([
   { type: 'text', text: 'Summarize this report' },
-  { type: 'remote_file', deviceId: device.id, path: '/srv/work/report.md' },
+  { type: 'remote_file', deviceId: 'team-a', path: '/srv/work/report.md' },
 ])
 ```
 
@@ -1460,8 +1528,8 @@ await core.subagents.update({ enabled: false })
 | `core.providers` | `list`, `create`, `update`, `remove`, `catalog`, `order`, `status`, `quota`, `test`, `cli`, `installCli`, `accounts(id)`, `signIn` |
 | `core.subagents` | `get()`, `update(patch)`, `profiles.create`, `profiles.update`, `profiles.remove` |
 | `core.plugins` | `enable(plugin, on)`, `enableFeature(plugin, feature, on)`, `call(plugin, method, input)` |
-| `core.devices` | `list`, `create`, `claim`, `of(listed)` |
-| `device` | `connect`, `spawn`, `exec`, `revoke`, `update`, `elevate` |
+| `core.devices` | `list`, `of(id)` |
+| `device` | `connect`, `spawn`, `online`, `token`, `exec`, `update`, `announce`, `remove` |
 | `device.files` | `list(path)`, `drives()`, `makeDirectory(path)` |
 | `core.portForwards` | `list`, `create`, `update`, `remove`, `retry` |
 

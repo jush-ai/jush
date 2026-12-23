@@ -643,7 +643,9 @@ impl Owner<'_> {
                 // A device revoked while its runner was away, or a backend
                 // that lost its data: the runner cannot tell them apart, so
                 // it stops and leaves its removal to the person.
-                if code == wire::HelloErrorCode::UnknownDevice
+                if registered.token.borrow().is_none() {
+                    crate::console::line(format_args!("jush-runner: {} refused this runner: {reason}", registered.backend.url()));
+                } else if code == wire::HelloErrorCode::UnknownDevice
                     && let Some(removal) = &registered.removal
                 {
                     crate::console::line(format_args!(

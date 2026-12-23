@@ -1,21 +1,18 @@
 //! The programs that drive a core, as the core's routes see their caller
 //! and as the core sees its starter.
 
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use jush_agent_session::AskedTurnEnd;
 use jush_core::Core;
 use jush_core::starter::Starter;
-use jush_core_device_access::cloud::CloudDevice;
-use jush_core_devices::claims::{ClaimOptions, PendingClaims};
+use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
-use jush_core_store::devices::DeviceRecord;
 use jush_core_sync::Part;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
 use jush_web_api_protocol::connection::LaneTarget;
-use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use jush_web_api_protocol::state::SyncEvent;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
@@ -23,9 +20,11 @@ use url::Url;
 
 use super::addresses::Addresses;
 use super::cores::{OpenCores, Serving, not_open};
+use super::keeper::ProgramKeeper;
 use crate::caller::{Caller, CallerPage, Gone};
 use crate::error::ApiError;
 use crate::page::PageScope;
+use crate::device_lanes::DeviceLanes;
 use crate::plugin_lanes::PluginLanes;
 use crate::state::StateError;
 
@@ -101,6 +100,14 @@ impl Caller for ProgramCaller {
 
     fn plugin_lanes(&self) -> Option<Arc<PluginLanes>> {
         Some(self.core.plugin_lanes.clone())
+    }
+
+    fn device_lanes(&self) -> Option<Arc<DeviceLanes>> {
+        Some(self.core.device_lanes.clone())
+    }
+
+    fn names_devices(&self) -> bool {
+        true
     }
 }
 
@@ -193,39 +200,28 @@ impl CallerPage for ProgramPage {
     fn used(&self) {}
 }
 
-/// What the programs give one of their cores: an agent pairs the runner
-/// waiting under a code, in a process runners dial; a program's core runs no
-/// Cloud and keeps no record of its own of what the core holds.
+/// What the programs give one of their cores: they start and stop its
+/// devices when they declared that they do, and keep no record in the process
+/// of what the core holds.
 pub(crate) struct ProgramStarter {
     pub(crate) user: UserId,
-    pub(crate) core: Weak<Core>,
     /// Where the programs serve the calls from outside.
     pub(super) addresses: Arc<Addresses>,
-    /// None for a process over stdio, which no runner dials.
-    pub(crate) claims: Option<Arc<PendingClaims>>,
+    pub(super) keeper: Rc<ProgramKeeper>,
 }
 
 impl Starter for ProgramStarter {
-    fn cloud(&self) -> Option<Rc<dyn CloudDevice>> {
-        None
+    fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
+        Some(self.keeper.clone())
     }
 
-    fn cloud_network_limited(&self, _: &DeviceRecord) -> bool {
-        false
+    fn device_connected<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, ()> {
+        self.keeper.connected(device);
+        Box::pin(std::future::ready(()))
     }
 
-    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
-        Box::pin(async move {
-            let Some(claims) = &self.claims else {
-                return Err("This core pairs no runner: its devices reach it over channels the program gives.".to_owned());
-            };
-            let core = self.core.upgrade().ok_or("the core is closing")?;
-            claims.pair(core.store(), &self.user, code, options).await
-        })
-    }
-
-    fn install_commands(&self) -> Option<InstallCommands> {
-        None
+    fn device_left(&self, device: &DeviceId) {
+        self.keeper.left(device);
     }
 
     fn sign_in_return(&self, plugin: &str) -> Option<Url> {

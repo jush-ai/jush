@@ -112,17 +112,19 @@ A shared mechanism goes where its use decides:
     takes what is held, without waiting on or waking a device
     (`crates/core-device-access/src/kept.rs`). Files and Changes, which show
     a device's own files and changes, read the device when shown.
--   The Cloud and a paired device are the same thing: a device behind a runner.
-    Code never distinguishes them except where the design says they differ
-    (pairing, revocation, lifecycle). Anything that reaches a conversation's
+-   To a core every device is the same thing, an id behind a runner. Whether it
+    is paired or the user's Cloud, and how it starts and stops, is known to
+    whoever runs the core (`crates/core-device-access/src/keeper.rs`), and the
+    server tells the two apart only where the design says they differ (pairing,
+    revocation, lifecycle). Anything that reaches a conversation's
     device goes through the conversation's device access (`with_device` in
     `core-device-access`, see `crates/core-device-access/src/lib.rs`), which
     resolves the target and takes the file gate. What the agent and the user
-    start there (a turn's tool, an upload, a download) wakes a stopped Cloud
+    start there (a turn's tool, an upload, a download) starts a stopped device
     and holds the gate for the operation; what the user only reads (the Files
     window's files) lets the gate go before it calls the device, so a slow device
     holds no transition, message or deletion; and restoring a conversation
-    admits no device and wakes no Cloud. Nothing a page asks for and no step of a
+    admits no device and starts none. Nothing a page asks for and no step of a
     conversation waits for a device. There is no other way to a conversation's
     device, and every other way to a device is named in that comment; if the device
     access does not fit, change it first.
@@ -478,13 +480,13 @@ backend-accounts -> backend-database, command-protocol, shared-types, web-api-pr
 core-providers -> core-sync, shared-types, provider-common, provider-registry, web-api-protocol, core-store, machine-manager-protocol
 backend-runners -> shared-artifacts, core-blobs, command-protocol, runner-client, runner-protocol, device-interface, web-api-protocol, core-devices, core-store
 core-idle-watch -> shared-gates
-backend-cloud -> core-idle-watch, core-providers, backend-database, core-sync, shared-gates, runner-client, machine-manager-protocol, runner-protocol, device-interface, web-api-protocol, provider-registry, core, core-device-access, core-devices, core-store, plugin-host
+backend-cloud -> core-idle-watch, core-providers, backend-database, backend-product-store, core-sync, shared-gates, shared-types, runner-client, machine-manager-protocol, runner-protocol, device-interface, web-api-protocol, provider-registry, core, core-device-access, core-devices, core-store, plugin-host
 core-device-access -> agent-store, agent-tools, core-blobs, command-protocol, command-declarations, shared-types, shared-gates, runner-client, runner-protocol, device-interface, web-api-protocol, plugin-interface, device-paths, core-devices, core-store
 core -> agent-server, agent-session, agent-store, agent-tools, agent-transcript, command-declarations, command-package-subscription-cli-protocol, command-protocol, conversation-lane-protocol, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, device-paths, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-gates, shared-types, web-api-protocol, plugin-attachments, plugin-audio, plugin-browser, plugin-changes, plugin-file, plugin-file-browser, plugin-image, plugin-mobile, plugin-skills, plugin-video, plugin-web, plugin-widget, provider-anthropic-api, provider-bytedance, provider-codex, provider-elevenlabs, provider-google, provider-grok-build, provider-minimax, provider-openai-api, provider-subscription-cli, provider-antigravity
-core-api -> agent-session, agent-store, command-protocol, conversation-lane-protocol, core, core-blobs, core-device-access, core-devices, core-providers, core-store, core-sync, device-interface, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-artifacts, shared-cli, shared-lanes, shared-types, web-api-protocol, provider-subscription-cli, provider-antigravity
+core-api -> agent-session, agent-store, command-protocol, conversation-lane-protocol, core, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-lanes, shared-types, web-api-protocol, provider-subscription-cli, provider-antigravity
 backend-user-shard -> agent-server, agent-session, agent-tools, agent-transcript, conversation-lane-protocol, backend-accounts, backend-cloud, core-device-access, core-blobs, plugin-host, core-providers, backend-runners, backend-database, core-sync, shared-artifacts, shared-types, plugin-interface, plugin-conversations, plugin-credentials, plugin-notifications, plugin-providers, plugin-schedules, runner-client, machine-manager-protocol, provider-common, runner-protocol, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api, backend-product-store, conversation-list-protocol, device-interface, shared-gates
 backend-http -> conversation-lane-protocol, shared-artifacts, backend-accounts, backend-cloud, backend-runners, backend-user-shard, backend-database, core-sync, command-protocol, shared-types, runner-client, provider-common, runner-protocol, shared-lanes, web-api-protocol, plugin-host, plugin-notifications, plugin-schedules, provider-relay, core, core-devices, core-store, core-api, core-providers, machine-manager-protocol, backend-product-store
-backend -> backend-accounts, core-blobs, backend-cloud, backend-database, core-device-access, backend-http, core-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, plugin-interface, plugin-conversations, plugin-credentials, plugin-instructions, plugin-notifications, plugin-persistent-mode, plugin-pins, plugin-providers, plugin-schedules, plugin-workflows, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-minimax, provider-google, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api
+backend -> backend-accounts, core-blobs, backend-cloud, backend-database, backend-product-store, core-device-access, backend-http, core-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, plugin-interface, plugin-conversations, plugin-credentials, plugin-instructions, plugin-notifications, plugin-persistent-mode, plugin-pins, plugin-providers, plugin-schedules, plugin-workflows, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-minimax, provider-google, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api
 machine-manager -> shared-artifacts, shared-cli, shared-processes, shared-types, machine-manager-protocol, runner-protocol, supervisor-protocol
 server -> backend-database, machine-manager-protocol, runner-protocol, shared-artifacts, shared-cli, shared-processes, shared-types, supervisor-protocol, web-api-protocol, core-store
 runner -> command-protocol, command-sdk, runner-direct, runner-device, runner-jobs, runner-process, runner-protocol, runner-command-packages, runner-shell, shared-artifacts, shared-cli, shared-recording-protocol

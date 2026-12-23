@@ -27,34 +27,21 @@ use crate::saved::SavedListing;
 use crate::shares::ConversationShare;
 
 /// Where a conversation's work runs (`crates/core-store/src/selection.rs`):
-/// the user's Cloud, or a directory on a paired device. A new conversation
-/// runs on the Cloud, in its session directory.
+/// a device, and the directory there its work starts in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum ConversationTarget {
-    Cloud {
-        /// An absolute directory on the Cloud; the conversation's session
-        /// directory without it.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "unwrap_or_skip"
-        )]
-        #[schemars(with = "String")]
-        #[garde(length(min = 1), pattern(r"^/"))]
-        path: Option<String>,
-    },
-    Device {
-        #[garde(skip)]
-        device_id: DeviceId,
-        #[garde(length(min = 1))]
-        path: String,
-    },
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationTarget {
+    #[garde(skip)]
+    pub device: DeviceId,
+    /// The device's home directory when absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "String")]
+    #[garde(length(min = 1))]
+    pub path: Option<String>,
 }
 
 /// `POST /conversations`: the id whoever makes it chose for a new
@@ -95,15 +82,9 @@ pub struct CreateConversation {
     #[schemars(with = "Option<String>")]
     #[garde(length(chars, min = 1))]
     pub service_tier_id: Option<Option<String>>,
-    /// Where its work runs; the Cloud when absent.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "unwrap_or_skip"
-    )]
-    #[schemars(with = "ConversationTarget")]
+    /// Where its work runs.
     #[garde(dive)]
-    pub target: Option<ConversationTarget>,
+    pub target: ConversationTarget,
     /// What it starts with of each plugin, by the plugin's id, such as
     /// `{ "workflows": { "choice": { "type": "none" } } }`: the plugin reads
     /// it before the first message, and refuses what it does not know, which

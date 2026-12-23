@@ -1,8 +1,8 @@
 // The product state as a client holds it, and how a part replaces its own
 // in it: what the synchronization channel's messages and a write's answers
 // change, alike in the web app and a program's SDK. The web app holds the
-// conversations as Jush's server lists them and the preferences with its own
-// among them, a program both as its core does.
+// conversations and the devices as Jush's server lists them and the
+// preferences with its own among them, a program each as its core does.
 import { z } from 'zod'
 import {
   cloudIsolationSchema,
@@ -14,7 +14,9 @@ import {
   subagentSettingsSchema,
   usersSchema,
   type ConversationSummary,
+  type DeviceDto,
   type ListedConversation,
+  type ListedDevice,
   type PagePreferences,
   type Preferences,
   type SyncEvent,
@@ -53,8 +55,9 @@ export const coreReadStateSchema = coreStateSchema.extend(heldListsShape)
 export type PageState = Partial<ReadState>
 
 /** What a client holds: a page's state, or a program's of its core. */
-export type ClientState = Omit<PageState, 'conversations' | 'preferences'> & {
+export type ClientState = Omit<PageState, 'conversations' | 'devices' | 'preferences'> & {
   conversations?: ListedConversation[] | ConversationSummary[]
+  devices?: ListedDevice[] | DeviceDto[]
   preferences?: PagePreferences | Preferences
 }
 
@@ -68,7 +71,7 @@ export type PartEvent = Untagged<Exclude<SyncEvent, { type: 'synced' | 'stale' |
 export type Part =
   | `conversation:${string}`
   | `plugin:${string}`
-  | Exclude<PartEvent['type'], 'conversation' | 'listed_conversation' | 'conversation_deleted' | 'page_preferences' | 'plugin'>
+  | Exclude<PartEvent['type'], 'conversation' | 'listed_conversation' | 'conversation_deleted' | 'listed_devices' | 'page_preferences' | 'plugin'>
 
 /** The part `event` carries. */
 export function partOf(event: PartEvent): Part {
@@ -78,6 +81,8 @@ export function partOf(event: PartEvent): Part {
       return `conversation:${event.conversation.id}`
     case 'conversation_deleted':
       return `conversation:${event.id}`
+    case 'listed_devices':
+      return 'devices'
     case 'page_preferences':
       return 'preferences'
     case 'plugin':
@@ -168,7 +173,7 @@ export function partEvent(state: PageState, part: Part): PartEvent {
     case 'starting_choices':
       return { type: 'starting_choices', startingChoices: known(state.startingChoices, part) }
     case 'devices':
-      return { type: 'devices', devices: known(state.devices, part) }
+      return { type: 'listed_devices', devices: known(state.devices, part) }
     case 'plugins':
       return { type: 'plugins', plugins: known(state.plugins, part) }
     case 'providers':
@@ -246,6 +251,7 @@ export function withPart<State extends ClientState>(
     case 'starting_choices':
       return { ...state, startingChoices: event.startingChoices }
     case 'devices':
+    case 'listed_devices':
       return { ...state, devices: event.devices }
     case 'plugins':
       return { ...state, plugins: event.plugins, pluginStates: withoutOff(state.pluginStates, event.plugins) }

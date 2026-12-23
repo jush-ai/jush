@@ -6,11 +6,11 @@
 use std::time::Duration;
 
 /// When Jush reclaims what a conversation uses on a device, one idle window
-/// for the conversation's release and for a Cloud's stop (`crates/core/src/lifecycle/mod.rs`).
+/// for the conversation's release and for a kept device's stop (`crates/core/src/lifecycle/mod.rs`).
 /// Tests shorten the times.
 #[derive(Debug, Clone, Copy)]
 pub struct LifecycleTuning {
-    /// How long a conversation, or every conversation using the Cloud, stays
+    /// How long a conversation, or every conversation using a kept device, stays
     /// inactive before its device's resources are reclaimed.
     pub idle_window: Duration,
     /// How often a conversation's idle watch reads its activity.
@@ -91,20 +91,12 @@ impl Default for MediaTuning {
 pub struct RunnerTuning {
     /// A connection that sends no hello within this is closed.
     pub hello_deadline: Duration,
-    /// How long a pairing code lives before its waiting runner gets a new one.
-    pub claim_lifetime: Duration,
-    /// How many pairing codes one user may try within a minute.
-    pub claims_per_minute: usize,
     /// How often a connected runner is asked whether it is there; none turns
     /// liveness off.
     pub ping: Option<Duration>,
     /// How long the connection that holds a device has to answer a ping
     /// when a new hello for the device arrives, before it gives way.
     pub probe: Duration,
-    /// How long a device shows as updating after the 409 that sent its
-    /// runner to an update, or after the last byte of its download served,
-    /// unless a hello comes first.
-    pub updating: Duration,
     /// How long a device whose connection dropped counts as online while
     /// its runner reconnects (`crates/core-devices/src/devices.rs`).
     pub returning: Duration,
@@ -114,11 +106,8 @@ impl Default for RunnerTuning {
     fn default() -> Self {
         Self {
             hello_deadline: Duration::from_secs(30),
-            claim_lifetime: Duration::from_secs(10 * 60),
-            claims_per_minute: 10,
             ping: Some(jush_runner_client::PING_INTERVAL),
             probe: Duration::from_secs(5),
-            updating: Duration::from_secs(2 * 60),
             returning: Duration::from_secs(10),
         }
     }

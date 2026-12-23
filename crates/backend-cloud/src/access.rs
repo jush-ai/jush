@@ -1,48 +1,58 @@
-//! Machine access (`crates/core-device-access/src/lib.rs`): the user's Cloud
-//! itself, for work that needs it rather than a conversation's files on it,
-//! such as making a Cloud project's directory.
+//! The machines themselves, for work that is no conversation's.
 //!
-//! It takes the Cloud's admission, which wakes a stopped Cloud or waits for a
-//! running reset, and no conversation's file gate.
+//! The user's Cloud is the device `cloud_device` names, which the core reaches
+//! as any other (`crates/core/src/device.rs`). A machine that runs
+//! subscription accounts is reached here alone: its admission wakes it when it
+//! is stopped, and is held while the work runs.
 
+use jush_core_device_access::account_machines::MachineAccess;
 use jush_core_store::StorageError;
-use jush_core_store::devices::{DeviceRecord, ManagedMachine};
+use jush_core_store::devices::{DeviceRecord, ManagedMachine, NewDevice};
 use jush_core_sync::Part;
+use jush_runner_protocol::wire::RunnerPlatform;
+use jush_web_api_protocol::devices::DeviceRoute;
 use jush_web_api_protocol::ids::DeviceId;
 
 use crate::CloudCore;
+use crate::isolation::{NETWORK_POLICY, network_policy_will_apply};
 use crate::machine::CloudError;
-use jush_core_device_access::cloud::MachineAccess;
+
+/// The name every user's Cloud has, which the pages and the agents call it by.
+const NAME: &str = "Cloud";
+
+/// The home of a Cloud, which its image sets (`crates/machine-manager/src/lib.rs`).
+pub const CLOUD_HOME: &str = "/home/jush";
 
 impl dyn CloudCore {
-    /// The user's Cloud device, made on its first use, which the user's
-    /// pages then show among the devices and as the Cloud.
+    /// The user's Cloud, made on its first use, which the user's pages then
+    /// show among the devices and as the Cloud.
+    ///
+    /// Its row names it before the core knows it, so a server that stopped in
+    /// between finds the same one.
     pub async fn cloud_device(&self) -> Result<DeviceRecord, StorageError> {
-        let store = self.store();
-        if let Some(device) = store.managed_device().await? {
+        let cloud = self.product().cloud_or_new().await?;
+        if let Some(device) = self.store().device(cloud.clone()).await? {
             return Ok(device);
         }
-        let device = store.managed_device_or_create().await?;
-        let marks = self.marks();
-        marks.mark(Part::Devices);
-        marks.mark(Part::Cloud);
+        let limited = network_policy_will_apply(self.control(), self.cloud_services()).await?;
+        let new = NewDevice {
+            name: Some(NAME.to_owned()),
+            about: limited.then(|| NETWORK_POLICY.to_owned()),
+            // Its bytes always go through the server, beside which it runs.
+            route: Some(DeviceRoute::Server),
+            platform: Some(RunnerPlatform::Linux),
+            home: Some(CLOUD_HOME.to_owned()),
+        };
+        let device = self.ensure_device(cloud, new).await?;
+        self.marks().mark(Part::Cloud);
         Ok(device)
-    }
-
-    /// The user's Cloud, made on its first use and woken when it is stopped.
-    pub async fn machine_access(&self) -> Result<MachineAccess, CloudError> {
-        let device = self.cloud_device().await?;
-        self.access(device).await
     }
 
     /// The Subscriptions machine, made on its first use and woken when it is
     /// stopped, for the core of the instance's master, whose record it
     /// is.
     pub async fn subscriptions_access(&self) -> Result<MachineAccess, CloudError> {
-        let device = self
-            .store()
-            .managed_machine_or_create(ManagedMachine::Subscriptions)
-            .await?;
+        let device = self.store().subscriptions_machine_or_create().await?;
         self.access(device).await
     }
 

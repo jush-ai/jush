@@ -15,6 +15,13 @@
 //! reads leave for the same database, and the locale the user's browser
 //! reported is also the one commands run in.
 //!
+//! A device becomes, to the core, an id with a name and what its runner last
+//! reported; how the user came to have it, its mark and when a Cloud booted
+//! leave for the same database too. The user's Cloud is such a device, drawn
+//! here for a user whose conversations are on a Cloud that never booted, and a
+//! conversation on it works in a directory there: its own, below the Cloud's
+//! `sessions`, for one that named none.
+//!
 //! The user's credentials become the values and secrets of the server's
 //! credentials plugin, each one's values sealed again for the plugin's
 //! secret; their requests, whose commands ended with the server, go.
@@ -41,6 +48,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine as _;
+use jush_core_store::devices::new_device_id;
 use jush_shared_types::Timestamp;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params, params_from_iter};
@@ -81,7 +89,7 @@ const TABLES: &[(&str, Keeper, &str)] = &[
     ("user_preferences", Keeper::Core, OF_USER),
     ("user_subagents", Keeper::Core, OF_USER),
     ("subagent_profiles", Keeper::Core, OF_USER),
-    ("devices", Keeper::Core, OF_USER),
+    ("devices", Keeper::Both, OF_USER),
     ("workspaces", Keeper::Product, OF_USER),
     ("projects", Keeper::Product, OF_USER),
     ("port_forwards", Keeper::Core, OF_USER),
@@ -125,23 +133,100 @@ const TABLES: &[(&str, Keeper, &str)] = &[
     ("attachments", Keeper::Core, OF_USER),
 ];
 
+/// The device of the Cloud of the user `$user` names.
+macro_rules! cloud_of {
+    ($user:literal) => {
+        concat!("(SELECT cloud.id FROM devices cloud WHERE cloud.user_id = ", $user, " AND cloud.machine = 'cloud')")
+    };
+}
+
+/// One end of a conversation's last move, `$end`, as a core keeps it.
+macro_rules! switch_end {
+    ($end:literal) => {
+        concat!(
+            "json_object('device', COALESCE(last_switch ->> '$.", $end, ".deviceId', ",
+            cloud_of!("conversations.user_id"),
+            "), 'path', last_switch ->> '$.", $end, ".path')"
+        )
+    };
+}
+
 /// The columns a user's databases have in other words than the control
 /// database, by their table, with what each holds. A conversation of a
-/// project works in the project's directory, or in its worktree's.
+/// project works in the project's directory, or in its worktree's; one on the
+/// Cloud in the directory it names there, or in its own.
 const COMPUTED: &[(&str, &str, &str)] = &[
-    ("conversations", "target_kind", "CASE target_kind WHEN 'project' THEN 'device' ELSE target_kind END"),
-    ("conversations", "target_path", "COALESCE(target_worktree_path, target_path)"),
+    ("devices", "name", "CASE WHEN machine = 'cloud' THEN 'Cloud' ELSE name END"),
+    // What the server says of a Cloud until it boots, whose network policy
+    // only gVisor enforces (`crates/backend-cloud/src/isolation.rs`).
+    (
+        "devices",
+        "about",
+        "CASE WHEN machine = 'cloud' AND (SELECT isolation FROM server_settings) = 'gvisor' THEN 'The server''s network policy, which its master sets in Settings › Cloud, decides what this Cloud reaches: a destination it does not allow fails with \"No route to host\", and a name it does not allow may not resolve.' END",
+    ),
+    ("devices", "route", "CASE WHEN machine = 'cloud' THEN 'server' ELSE route END"),
+    ("devices", "added_at", "claimed_at"),
+    ("devices", "home", "CASE WHEN machine = 'cloud' THEN COALESCE(home, '/home/jush') ELSE home END"),
+    (
+        "devices",
+        "report",
+        "CASE WHEN os IS NOT NULL AND runner_version IS NOT NULL THEN json_object(
+           'os', json(os),
+           'version', runner_version,
+           'instance', CASE WHEN runner_instance IS NOT NULL THEN json(printf('%u', runner_instance)) END,
+           'hardware', json(hardware),
+           'autostartUnavailable', json(autostart_unavailable),
+           'elevation', elevation) END",
+    ),
+    ("devices", "machine", "NULLIF(machine, 'cloud')"),
+    ("devices", "origin", "CASE kind WHEN 'user' THEN 'paired' ELSE COALESCE(machine, 'cloud') END"),
+    (
+        "devices",
+        "logo",
+        "CASE WHEN mark_number IS NOT NULL THEN CASE platform
+           WHEN 'darwin' THEN 'apple'
+           WHEN 'win32' THEN 'windows'
+           ELSE CASE os ->> '$.distribution'
+             WHEN 'ubuntu' THEN 'ubuntu' WHEN 'debian' THEN 'debian' WHEN 'fedora' THEN 'fedora'
+             WHEN 'arch' THEN 'arch' WHEN 'centos' THEN 'centos' WHEN 'rhel' THEN 'redhat'
+             WHEN 'linuxmint' THEN 'mint' ELSE 'tux' END END END",
+    ),
+    ("devices", "booted_at", "cloud_started_at"),
+    (
+        "conversations",
+        "target_device_id",
+        concat!("CASE target_kind WHEN 'cloud' THEN ", cloud_of!("conversations.user_id"), " ELSE target_device_id END"),
+    ),
+    (
+        "conversations",
+        "target_path",
+        "CASE target_kind
+           WHEN 'cloud' THEN CASE WHEN target_path IS NULL THEN '/home/jush/sessions/' || id ELSE NULLIF(target_path, '/home/jush') END
+           ELSE COALESCE(target_worktree_path, target_path) END",
+    ),
+    (
+        "conversations",
+        "last_switch",
+        concat!(
+            "CASE WHEN last_switch IS NOT NULL THEN json_object('from', ", switch_end!("from"),
+            ", 'to', ", switch_end!("to"), ") END"
+        ),
+    ),
     ("conversations", "released", "archived_at IS NOT NULL"),
     ("plugin_directories", "scope", "workspace_id"),
     (
         "conversation_fork_operations",
         "metadata",
-        "CASE metadata ->> '$.target.kind' WHEN 'project' THEN
-           json_set(metadata, '$.target', json(COALESCE(
-             (SELECT json_object('kind', 'device', 'deviceId', device_id, 'path', path)
-                FROM projects WHERE projects.id = metadata ->> '$.target.projectId'),
-             json_object('kind', 'cloud'))))
-         ELSE metadata END",
+        concat!(
+            "json_set(metadata, '$.target', json(COALESCE(
+               (SELECT json_object('device', device_id, 'path', path) FROM projects
+                 WHERE projects.id = metadata ->> '$.target.projectId'),
+               CASE WHEN metadata ->> '$.target.deviceId' IS NOT NULL THEN
+                 json_patch('{}', json_object('device', metadata ->> '$.target.deviceId', 'path', metadata ->> '$.target.path'))
+               ELSE json_object('device', ",
+            cloud_of!("conversation_fork_operations.user_id"),
+            ", 'path', COALESCE(metadata ->> '$.target.path', '/home/jush/sessions/' || conversation_fork_operations.id)) END)))"
+        ),
     ),
 ];
 
@@ -154,6 +239,7 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
     for user in &users {
         let directory = data.join("users").join(user);
         std::fs::create_dir_all(&directory).map_err(corrupt)?;
+        draw_cloud(transaction, user)?;
         write_core(transaction, user, &directory, steps)?;
         write_product(transaction, user, &directory)?;
         move_conversations(transaction, user, data, &directory)?;
@@ -267,11 +353,65 @@ ALTER TABLE provider_share_keys_new RENAME TO provider_share_keys;
 CREATE INDEX provider_share_keys_provider ON provider_share_keys (owner_id, provider_id, created_at);
 ";
 
+/// Gives `user`, whose conversations are or were on a Cloud that never booted,
+/// or whose Fork under way starts on it since its project is gone, the device
+/// of that Cloud, which its records then name.
+fn draw_cloud(transaction: &Transaction<'_>, user: &str) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT INTO devices (id, user_id, kind, machine, name, platform, claimed_at)
+         SELECT ?2, ?1, 'managed', 'cloud', 'Cloud', 'linux', MIN(used_at) FROM (
+           SELECT created_at AS used_at FROM conversations
+            WHERE user_id = ?1 AND (target_kind = 'cloud'
+              OR last_switch ->> '$.from.kind' = 'cloud' OR last_switch ->> '$.to.kind' = 'cloud')
+           UNION ALL
+           SELECT COALESCE(source.created_at, users.created_at) FROM conversation_fork_operations fork
+             JOIN users ON users.id = fork.user_id LEFT JOIN conversations source ON source.id = fork.source_id
+            WHERE fork.user_id = ?1 AND fork.metadata ->> '$.target.deviceId' IS NULL
+              AND NOT EXISTS (SELECT 1 FROM projects WHERE projects.id = fork.metadata ->> '$.target.projectId'))
+         HAVING MIN(used_at) IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM devices WHERE user_id = ?1 AND machine = 'cloud')",
+        params![user, new_device_id().as_str()],
+    )?;
+    Ok(())
+}
+
+/// Writes what the agents of a conversation that reaches the user's Cloud were
+/// told as it was last reset. Those that read the conversation's current
+/// context were told it.
+fn copy_cloud_resets(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let mut rows = from.prepare(
+        "SELECT c.id, cloud.id AS cloud, c.cloud_reset_id, c.context_version
+           FROM conversations c JOIN devices cloud ON cloud.user_id = c.user_id AND cloud.machine = 'cloud'
+          WHERE c.user_id = ?1 AND c.cloud_reset_id IS NOT NULL AND c.context_version >= 1
+            AND (c.target_kind = 'cloud' OR c.target_device_id = cloud.id
+              OR cloud.id IN (SELECT device_id FROM conversation_devices WHERE conversation_id = c.id))",
+    )?;
+    let mut rows = rows.query([user])?;
+    while let Some(row) = rows.next()? {
+        to.execute(
+            "INSERT INTO device_notices (conversation_id, device_id, text, id, revision) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                row.get::<_, String>("id")?,
+                row.get::<_, String>("cloud")?,
+                CLOUD_RESET,
+                row.get::<_, String>("cloud_reset_id")?,
+                row.get::<_, i64>("context_version")?,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// What the agents of a conversation read once the user's Cloud was reset, as
+/// the server says it (`crates/backend-cloud/src/reset.rs`).
+const CLOUD_RESET: &str = "Cloud was reset: system packages and configuration were rebuilt from the base image. Files under /home remain. Running processes, temporary files, and previous shell state are gone; check the environment before continuing.";
+
 /// Writes the core database of `user` in `directory` from the rows of the
 /// control database.
 fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
     write_database(&directory.join("core.sqlite"), CORE_SCHEMA, |written| {
         copy_tables(transaction, written, user, Keeper::Core)?;
+        copy_cloud_resets(transaction, written, user)?;
         copy_credentials(transaction, written, user, steps)?;
         copy_schedules(transaction, written, user, steps)?;
         copy_notifications_cards(transaction, written, user)?;
@@ -279,8 +419,7 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
         copy_pins(transaction, written, user)?;
         copy_workflows(transaction, written, user)?;
         copy_wakes(transaction, written, user)?;
-        // A usage row a media job keeps for its end named its user, a
-        // conversation's last move the projects it went between, and a Fork
+        // A usage row a media job keeps for its end named its user, and a Fork
         // under way its title, which the list has, and its source's pins and
         // workflow, which their plugins copy as it is retried; one whose root
         // had committed goes without them.
@@ -294,13 +433,7 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
                '$.lastProjectDevice', '$.language', '$.locale', '$.sendWhileRunning', '$.enterOnPhone',
                '$.showUnexpectedErrors', '$.multiAccountWarned', '$.suggestedReplies', '$.outputSpeed', '$.taskbarPins',
                '$.fileTree');
-             UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.title', '$.pins', '$.workflow');
-             UPDATE conversations
-             SET last_switch = json_set(json_remove(last_switch, '$.from.projectId'), '$.from.kind', 'device')
-             WHERE last_switch ->> '$.from.kind' = 'project';
-             UPDATE conversations
-             SET last_switch = json_set(json_remove(last_switch, '$.to.projectId'), '$.to.kind', 'device')
-             WHERE last_switch ->> '$.to.kind' = 'project';",
+             UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.title', '$.pins', '$.workflow');",
         )
     })
 }

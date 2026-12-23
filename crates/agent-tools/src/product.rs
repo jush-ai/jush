@@ -368,8 +368,9 @@ pub enum Named<D> {
     /// The node's own device, as if the call named none.
     Own,
     /// Another device, whose shell starts in `directory`, the one
-    /// `jush device list` shows for it, and which the user calls `name`.
-    Other { device: Rc<D>, directory: String, name: String },
+    /// `jush device list` shows for it, or in its home where that is not known
+    /// before its runner first connects, and which the user calls `name`.
+    Other { device: Rc<D>, directory: Option<String>, name: String },
 }
 
 /// The node a question is about.

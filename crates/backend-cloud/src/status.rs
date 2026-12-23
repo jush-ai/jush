@@ -16,7 +16,11 @@ use crate::CloudCore;
 
 impl dyn CloudCore {
     pub async fn cloud_status(&self) -> Result<CloudStatus, StorageError> {
-        let Some(device) = self.store().managed_device().await? else {
+        let device = match self.product().cloud() {
+            Some(cloud) => self.store().device(cloud).await?,
+            None => None,
+        };
+        let Some(device) = device else {
             return Ok(CloudStatus {
                 device: None,
                 state: CloudState::Unallocated,

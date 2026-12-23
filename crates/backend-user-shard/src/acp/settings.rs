@@ -10,12 +10,11 @@ use agent_client_protocol_schema::v1::{
     Error, NewSessionRequest, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectGroup, SessionConfigSelectOption,
 };
-use jush_core_store::conversation_index::{ConversationRecord, ExecutionTarget};
+use jush_core_store::conversation_index::ConversationRecord;
 use jush_shared_types::{ModelSelection, THINKING_OFF};
 use jush_web_api_protocol::conversations::{ConversationTarget, FirstMessageAnswer, ModelChoice, ModelSettings};
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
-use jush_web_api_protocol::listed::{CreateListedConversation, ListedFieldResult, ListedPatch};
+use jush_web_api_protocol::listed::{CreateListedConversation, ListedFieldResult, ListedPatch, ListedTarget};
 use jush_web_api_protocol::providers::{Availability, CatalogModel, CatalogProvider};
 use jush_web_api_protocol::settings::Language;
 
@@ -36,7 +35,9 @@ const EFFORT: &str = "effort";
 /// A conversation that `session/new` named and its first prompt makes.
 pub(super) struct Draft {
     workspace: WorkspaceId,
-    target: ConversationTarget,
+    /// The directory of the paired device the editor names; none for the
+    /// conversation's own on the Cloud.
+    target: Option<ConversationTarget>,
     place: Place,
     settings: ModelSettings,
 }
@@ -55,7 +56,6 @@ enum Place {
 /// the request names, else on the Cloud, with the model a new conversation
 /// there starts with. Nothing is made.
 pub(super) async fn draft_of(core: &Core, request: NewSessionRequest) -> Result<(ConversationId, Draft), Error> {
-    let store = core.store();
     let list = ConversationList::of(core).store();
     let target = match request.meta.as_ref().and_then(|meta| meta.get(DEVICE)) {
         Some(device) => {
@@ -68,31 +68,31 @@ pub(super) async fn draft_of(core: &Core, request: NewSessionRequest) -> Result<
                 .to_str()
                 .ok_or_else(|| invalid("cwd is not a path in UTF-8"))?
                 .to_owned();
-            ConversationTarget::Device { device_id: device, path }
+            Some(ConversationTarget {
+                device,
+                path: Some(path),
+            })
         }
-        None => ConversationTarget::Cloud { path: None },
+        None => None,
     };
-    // The directory as its device names it, by which its project is found.
-    let target = core
-        .device_core()
-        .resolved_destination(target)
-        .await
-        .map_err(|refusal| invalid(refusal.to_string()))?;
+    // The directory as the conversation will keep it, by which its project is
+    // found.
+    let target = match target {
+        Some(target) => Some(kept(core, target).await?),
+        None => None,
+    };
     let mut project = None;
     let mut place = Place::Outside;
-    if let ConversationTarget::Device { device_id, path } = &target {
-        // The home is no project's.
-        let home = store.is_home(device_id.clone(), path.clone()).await.map_err(failed)?;
-        if home != Some(true) {
-            project = list
-                .directory_project(device_id.clone(), path.clone())
-                .await
-                .map_err(failed)?;
-            place = match &project {
-                Some(project) => Place::Project(project.id.clone()),
-                None => Place::NewProject,
-            };
-        }
+    // The home, which is kept as no path, is no project's.
+    if let Some(ConversationTarget { device, path: Some(path) }) = &target {
+        project = list
+            .directory_project(device.clone(), path.clone())
+            .await
+            .map_err(failed)?;
+        place = match &project {
+            Some(project) => Place::Project(project.id.clone()),
+            None => Place::NewProject,
+        };
     }
     let workspace = match &project {
         Some(project) => project.workspace.clone(),
@@ -169,7 +169,10 @@ pub(super) async fn make_draft(
         }),
         thinking_effort: settings.thinking_effort,
         service_tier_id: settings.service_tier_id.map(Some),
-        target: Some(draft.target.clone().into()),
+        target: draft.target.clone().map(|target| ListedTarget::Device {
+            device_id: target.device,
+            path: target.path.unwrap_or_else(|| "~".to_owned()),
+        }),
         plugin_options: BTreeMap::new(),
         first_message: Some(message),
     };
@@ -183,7 +186,7 @@ pub(super) async fn make_draft(
 /// it will work in. The Cloud's directory is not made yet, so any loads it.
 pub(super) async fn check_draft_directory(core: &Core, draft: &Draft, cwd: &Path) -> Result<(), Error> {
     match &draft.target {
-        ConversationTarget::Device { device_id, path } => check_device_directory(core, device_id, path, cwd).await,
+        Some(ConversationTarget { device, path: Some(path) }) => check_device_directory(core, device, path, cwd).await,
         _ => Ok(()),
     }
 }
@@ -194,10 +197,25 @@ pub(super) async fn check_draft_directory(core: &Core, draft: &Draft, cwd: &Path
 /// name, so its `cwd` is not compared.
 pub(super) async fn check_directory(core: &Core, record: &ConversationRecord, cwd: &Path) -> Result<(), Error> {
     let target = core.device_core().resolve_target(record).await.map_err(failed)?;
-    match &target {
-        ExecutionTarget::Cloud { .. } => Ok(()),
-        ExecutionTarget::Device { device_id, path } => check_device_directory(core, device_id, path, cwd).await,
+    let cloud = ConversationList::of(core).store().cloud();
+    if cloud.as_ref() == Some(&target.device) && in_no_project(core, record).await? {
+        return Ok(());
     }
+    check_device_directory(core, &target.device, &target.path, cwd).await
+}
+
+/// `target` as a conversation that goes there keeps it, whose directory the
+/// editor must have named as one on its device.
+async fn kept(core: &Core, target: ConversationTarget) -> Result<ConversationTarget, Error> {
+    let target = core.device_core().destination(target).await.map_err(|refusal| invalid(refusal.to_string()))?;
+    let kept = core.store().selected(target).await.map_err(failed)?;
+    kept.map_err(|_| failed("the conversation's device is gone"))
+}
+
+/// Whether the list has the conversation in no project.
+async fn in_no_project(core: &Core, record: &ConversationRecord) -> Result<bool, Error> {
+    let row = ConversationList::of(core).store().conversation(record.id.clone()).await.map_err(failed)?;
+    Ok(row.is_none_or(|row| row.project.is_none()))
 }
 
 /// Refuses `cwd` unless it names the directory `path` on the device
@@ -209,24 +227,21 @@ async fn check_device_directory(core: &Core, device_id: &DeviceId, path: &str, c
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("the conversation's device is gone"))?;
+    let cloud = ConversationList::of(core).store().cloud().as_ref() == Some(device_id);
     if let Some(cwd) = cwd.to_str() {
-        // A managed device's directory is the backend's own, spelled one
-        // way.
-        let cwd = if device.kind == DeviceKind::User {
-            core.device_core()
-                .device_directory(device_id, cwd)
-                .await
-                .map_err(|refusal| invalid(refusal.to_string()))?
-        } else {
-            cwd.to_owned()
+        let named = ConversationTarget {
+            device: device_id.clone(),
+            path: Some(cwd.to_owned()),
         };
+        let named = kept(core, named).await?;
+        let cwd = core.store().execution_target(named).await.map_err(failed)?.path;
         if cwd.trim_end_matches('/') == path.trim_end_matches('/') {
             return Ok(());
         }
     }
     let language = language(core).await;
     // A Cloud project is on the Cloud, which the page names no device.
-    let why = if device.kind == DeviceKind::User {
+    let why = if !cloud {
         rust_i18n::t!("acp.other_directory", locale = language.tag(), directory = path, device = device.name)
     } else {
         rust_i18n::t!("acp.other_directory_cloud", locale = language.tag(), directory = path)

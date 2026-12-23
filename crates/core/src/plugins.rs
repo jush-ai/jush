@@ -17,7 +17,6 @@ use bytes::Bytes;
 use jush_core_device_access::{DeviceCore, attachments};
 use jush_core_device_access::device_git::DeviceGitError;
 use jush_plugin_interface::{DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::plugin_files::{ReadFilesError, look_files};
 use jush_core_device_access::root_of;
@@ -289,12 +288,11 @@ impl ProductPort for CorePort {
         Box::pin(async move {
             let core = self.core()?;
             let records = core
-                .store().paired_devices()
+                .store().devices()
                 .await
                 .map_err(|error| failed(format!("the devices cannot be read: {error}")))?;
             Ok(records
                 .into_iter()
-                .filter(|record| record.kind == DeviceKind::User)
                 .map(|record| DeviceName {
                     online: core.device_core().devices().link(&record.id).is_some(),
                     id: record.id,
@@ -778,11 +776,9 @@ fn git_refusal(error: DeviceGitError) -> PortFailure {
 }
 
 impl Core {
-    /// A device's name, or Cloud for the user's Cloud, as Jush's commands
-    /// name it.
+    /// A device's name, as Jush's commands name it.
     pub async fn device_name(&self, device: &DeviceId) -> String {
         match self.store().device(device.clone()).await {
-            Ok(Some(record)) if record.kind == DeviceKind::Managed => "Cloud".to_owned(),
             Ok(Some(record)) => record.name,
             _ => device.to_string(),
         }

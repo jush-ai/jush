@@ -1,4 +1,4 @@
-import type { DeviceDto, DeviceKind } from '@jush-agent/protocol'
+import type { DeviceKind, ListedDevice } from '@jush-agent/protocol'
 import { shownMark, type DeviceMark } from '@jush-agent/web-ui/devices/mark'
 import type { TargetKind } from '@jush-agent/web-ui/targets/types'
 import { t as shared } from '@jush-agent/web-ui/locales/text'
@@ -24,8 +24,8 @@ export function cloudDeviceIn<T extends { kind: DeviceKind }>(devices: readonly 
  * while another has its logo; null for the Cloud and a device the snapshot does not list.
  */
 export function deviceMarkOf(
-  device: Pick<DeviceDto, 'mark'> | null | undefined,
-  devices: readonly Pick<DeviceDto, 'mark'>[],
+  device: Pick<ListedDevice, 'mark'> | null | undefined,
+  devices: readonly Pick<ListedDevice, 'mark'>[],
 ): DeviceMark | null {
   return device?.mark ? shownMark(device.mark, devices.map((other) => other.mark)) : null
 }

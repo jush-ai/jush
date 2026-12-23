@@ -56,7 +56,6 @@ use jush_command_protocol::ResidentSequence;
 use jush_device_interface::{RpcError, RpcInvocation, RpcPort};
 use jush_shared_gates::{GateLease, Purpose};
 use jush_shared_types::{BlobRef, Sequence};
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::LocalBoxFuture;
 use serde_json::{Map, Value};
@@ -245,23 +244,18 @@ impl LinkPolicy for CorePolicy {
         })
     }
 
-    /// Revokes the device at its runner's request, as the user's
-    /// revocation does: only a paired device.
+    /// Removes the device at its runner's request, as the program's removal
+    /// does: not one that whoever runs the core starts and stops.
     fn revoke_device(&self) -> LocalBoxFuture<'static, Result<(), String>> {
         let core = self.core();
         let device = self.device.clone();
         Box::pin(async move {
             let core = core?;
-            let record = core
-                .store().device(device.clone())
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "the device is gone".to_owned())?;
-            if record.kind != DeviceKind::User {
-                return Err("only a paired device is revoked".into());
+            if core.starts(&device) {
+                return Err("what starts and stops this device removes it".into());
             }
             core
-                .revoke_device(device)
+                .remove_device(device)
                 .await
                 .map(drop)
                 .map_err(|error| error.to_string())

@@ -10,9 +10,11 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use jush_backend_product_store::devices::DeviceOrigin;
 use jush_backend_product_store::saved::ScopeSwitch;
 use jush_backend_product_store::projects::ProjectCreation;
 use jush_core_sync::Part;
+use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::ProjectId;
 use jush_web_api_protocol::projects::{
@@ -23,6 +25,7 @@ use super::AppState;
 use jush_core_api::body::JsonBody;
 use jush_core_api::error::ApiError;
 use jush_core_api::caller::Principal;
+use jush_core_api::devices::device_not_found;
 use jush_backend_user_shard::list::cloud_project::{CloudProject, create as create_on_cloud};
 use jush_backend_user_shard::list::projects::delete as delete_project;
 use jush_backend_user_shard::list::projects_marked;
@@ -53,28 +56,30 @@ pub(crate) async fn create(
             // The directory as it is stored for a conversation there, so two
             // spellings of one directory are one project
             // (`crates/core-device-access/src/directories.rs`).
-            let resolving = device_id.clone();
-            let path = state
+            let row = state.services.product_stores.of(&user).await?.device(device_id.clone()).await?;
+            if !row.is_some_and(|row| row.origin == DeviceOrigin::Paired) {
+                return Err(device_not_found());
+            }
+            let named = ConversationTarget {
+                device: device_id.clone(),
+                path: Some(path.as_str().to_owned()),
+            };
+            let named = state
                 .api
                 .shards
                 .of(&user)
-                .call(move |core, _| async move {
-                    core.device_core().device_directory(&resolving, path.as_str()).await
-                })
+                .call(move |core, _| async move { core.device_core().destination(named).await })
                 .await?
                 .map_err(jush_core_api::attached_devices::refused)?;
-            let home = state.services.stores.of(&user).await?.is_home(device_id.clone(), path.clone()).await?;
-            // A device removed while it resolved the directory.
-            if home.is_none() {
-                return Err(ApiError::new(StatusCode::NOT_FOUND, ErrorCode::DeviceNotFound, "No such device"));
-            }
-            if home == Some(true) {
+            // A device removed meanwhile is none of the user's.
+            let kept = state.services.stores.of(&user).await?.selected(named).await?.map_err(|_| device_not_found())?;
+            let Some(path) = kept.path else {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     ErrorCode::ProjectIsHome,
                     "Your home folder holds the conversations outside projects. Choose a folder in it.",
                 ));
-            }
+            };
             match state.services.product_stores.of(&user).await?.create_project(workspace_id, device_id, path).await? {
                 ProjectCreation::Created(project) => project,
                 ProjectCreation::Exists(project) => {

@@ -1,15 +1,16 @@
-//! `/api/devices`: the caller's devices.
+//! `/api/devices`: the devices of the caller's core.
 //!
 //! The routes:
 //!
-//! - pairing the runner waiting under the code it printed;
-//! - renaming and routes, and revocation;
-//! - browsing a paired device's directories to choose a target;
+//! - what a program says of a device, its runner's token and its coming, what
+//!   it tells the agents that work there, and its removal;
+//! - browsing a device's directories to choose a target;
 //! - a program's script on a device, outside any conversation.
 //!
-//! Browsing and a script reach the device through device access, which wakes
-//! nothing: a device whose runner is not connected answers 409
-//! `device_offline`.
+//! To a program, an id it names is a device, whose record its first use
+//! makes. Browsing and a script reach the device through device access: whoever
+//! runs the core starts it when it does that, and any other device without a
+//! runner answers 409 `device_offline`.
 
 use std::time::{Duration, Instant};
 
@@ -21,63 +22,25 @@ use jush_core_device_access::scripts::{self, Script, ScriptEnd};
 use jush_core_devices::command_context::device_context;
 use jush_device_interface::{JobCaller, OutputRecord, WholeOutput};
 use jush_shared_types::{Labels, NodeId, StreamKind};
-use jush_core_store::devices::{DeviceChange, DeviceRecord};
+use jush_core::{Core, ReachedDevice};
+use jush_core_store::devices::{DeviceChange, DeviceRecord, NewDevice};
 use jush_web_api_protocol::text::Trimmed;
 use jush_core_devices::files::browse_directory;
 use jush_device_interface::{DeviceError, DeviceErrorKind, MkdirOptions};
-use jush_core_devices::claims::{ClaimOptions, ClaimRefusal};
 use jush_web_api_protocol::devices::{
-    ChangeDevice, Claim, DeviceAnswer, DeviceElevation, DeviceExec, DeviceExecResult, DeviceKind,
-    Devices, ExecOutput,
+    AnnounceDevice, DeviceAnswer, DeviceExec, DeviceExecResult, DeviceTokenAnswer, Devices, ExecOutput, UpdateDevice,
 };
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::files::{
     CreateDeviceDirectory, CreatedDirectory, DeviceDirectoryQuery, DeviceDrives, Directory,
 };
-use jush_web_api_protocol::ids::DeviceId;
+use jush_web_api_protocol::ids::{DeviceId, UserId};
 
 use crate::api::Api;
 use crate::body::JsonBody;
 use crate::error::ApiError;
-use crate::caller::Principal;
+use crate::caller::{Caller, CallerOf, Principal};
 use crate::query::QueryParams;
-
-/// `POST /devices/claim`: pairs the runner waiting under the code with the
-/// caller: the device is made, or the runner takes the place of the paired
-/// device `replace` names, its token goes to that runner alone, and the
-/// runner's socket moves into the caller's core.
-pub(crate) async fn claim(
-    State(state): State<Api>,
-    Principal(user): Principal,
-    JsonBody(Claim {
-        code,
-        replace,
-        ephemeral,
-    }): JsonBody<Claim>,
-) -> Result<(StatusCode, Json<DeviceAnswer>), ApiError> {
-    let status = if replace.is_some() { StatusCode::OK } else { StatusCode::CREATED };
-    let options = ClaimOptions { replace, ephemeral };
-    match state.claims.claim(&state.store(&user).await?, &user, &code, options).await {
-        Ok(device) => Ok((status, Json(DeviceAnswer { device }))),
-        Err(ClaimRefusal::TooManyAttempts) => Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            ErrorCode::RateLimited,
-            "Too many claim attempts",
-        )),
-        Err(ClaimRefusal::UnknownCode) => Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            ErrorCode::InvalidCode,
-            "Unknown or expired pairing code",
-        )),
-        Err(ClaimRefusal::DeviceNotFound) => Err(device_not_found()),
-        Err(ClaimRefusal::DeviceManaged) => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::DeviceManaged,
-            "The Cloud cannot be replaced by pairing",
-        )),
-        Err(ClaimRefusal::Storage(error)) => Err(error.into()),
-    }
-}
 
 pub(crate) async fn list(
     State(state): State<Api>,
@@ -88,105 +51,139 @@ pub(crate) async fn list(
         .of(&user)
         .call(|core, _| async move { core.device_list().await })
         .await??;
-    let devices = devices
-        .into_iter()
-        .filter(|device| device.kind == DeviceKind::User)
-        .collect();
     Ok(Json(Devices { devices }))
 }
 
-/// Renames a paired device, or sets its route; the Cloud keeps its name and
-/// is always reached through the server.
-pub(crate) async fn change(
+/// Sets what the program says of a device: its name, the sentence about it
+/// and its route, each that is present.
+pub(crate) async fn update(
     State(state): State<Api>,
     Principal(user): Principal,
     Path(id): Path<String>,
-    JsonBody(ChangeDevice { name, route }): JsonBody<ChangeDevice>,
+    JsonBody(UpdateDevice { name, about, route }): JsonBody<UpdateDevice>,
 ) -> Result<Json<DeviceAnswer>, ApiError> {
-    let device = owned_device(&state, &user, &id, None).await?;
-    if device.kind == DeviceKind::Managed {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::DeviceManaged,
-            "The Cloud keeps its name and is always reached through the server",
-        ));
-    }
+    let id = device_named(&id)?;
     let change = DeviceChange {
         name: name.map(Trimmed::into_string),
+        about,
         route,
     };
     let changed = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.change_device(device.id, change).await })
+        .call(move |core, _| async move {
+            core.ensure_device(id.clone(), NewDevice::default()).await?;
+            core.change_device(id, change).await
+        })
         .await??;
-    // A revocation between the lookup and the change took the device.
+    // A removal between the two took the device.
     let device = changed.ok_or_else(device_not_found)?;
     Ok(Json(DeviceAnswer { device }))
 }
 
-/// Revokes a paired device, 204, which nothing refuses.
-pub(crate) async fn revoke(
+/// Removes a device, 204, which nothing refuses.
+pub(crate) async fn remove(
     State(state): State<Api>,
     Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let device = owned_device(&state, &user, &id, Some(DeviceKind::User)).await?;
+    let device = owned_device(&state, &user, &id).await?;
     state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.revoke_device(device.id).await })
+        .call(move |core, _| async move { core.remove_device(device.id).await })
         .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Asks a paired device's Windows runner to run elevated, and answers once
-/// the User Account Control prompt shows on its desktop, or could not; the
-/// device's elevation says later what came of it. A device whose runner is
-/// not connected answers 409 `device_offline`.
-pub(crate) async fn elevate(
+/// Answers 204 once a runner serves a device, at once while one does. The
+/// product state tells less: it counts a device online for a while after its
+/// runner dropped.
+pub(crate) async fn online(
     State(state): State<Api>,
     Principal(user): Principal,
     Path(id): Path<String>,
-) -> Result<Json<DeviceElevation>, ApiError> {
-    let device = owned_device(&state, &user, &id, Some(DeviceKind::User)).await?;
-    let answered = state
+) -> Result<StatusCode, ApiError> {
+    let id = device_named(&id)?;
+    let online = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.elevate_device(&device.id).await })
+        .call(move |core, gone| async move {
+            tokio::select! {
+                () = core.devices().until_online(&id) => true,
+                () = core.closed() => false,
+                () = gone.cancelled() => false,
+            }
+        })
         .await?;
-    match answered {
-        Some(Ok(outcome)) => Ok(Json(DeviceElevation { outcome })),
-        Some(Err(error)) => Err(ApiError::device_operation(error)),
-        None => Err(ApiError::device_offline()),
-    }
+    if online { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::backend_closing()) }
 }
 
-/// A directory of a paired device, its home when the query names none,
+/// Makes the token of a device's runner, which dials the process with it; the
+/// one before opens nothing from then on.
+pub(crate) async fn token(
+    State(state): State<Api>,
+    Principal(user): Principal,
+    Path(id): Path<String>,
+) -> Result<Json<DeviceTokenAnswer>, ApiError> {
+    let id = device_named(&id)?;
+    let token = state
+        .shards
+        .of(&user)
+        .call(move |core, _| async move { core.device_token(id).await })
+        .await??;
+    Ok(Json(DeviceTokenAnswer {
+        token: token.expose().to_owned(),
+    }))
+}
+
+/// Tells the agents of each conversation that reaches a device something
+/// about it, once, before their next request, 204.
+pub(crate) async fn announce(
+    State(state): State<Api>,
+    Principal(user): Principal,
+    Path(id): Path<String>,
+    JsonBody(AnnounceDevice { text }): JsonBody<AnnounceDevice>,
+) -> Result<StatusCode, ApiError> {
+    let id = device_named(&id)?;
+    state
+        .shards
+        .of(&user)
+        .call(move |core, _| async move {
+            core.ensure_device(id.clone(), NewDevice::default()).await?;
+            core.announce_device(id, uuid::Uuid::new_v4().to_string(), text).await
+        })
+        .await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The device `id` for a request that does not belong to a conversation, held
+/// until the answer is dropped.
+async fn reached(core: &Core, id: &DeviceId) -> Result<ReachedDevice, ApiError> {
+    core.reach_device(id).await?.ok_or_else(ApiError::device_offline)
+}
+
+/// A directory of a device, its home when the query names none,
 /// with the device's number before it listed, as the folder dialog's watch
 /// compares it.
 pub(crate) async fn browse(
     State(state): State<Api>,
-    Principal(user): Principal,
+    CallerOf(caller): CallerOf,
     Path(id): Path<String>,
     QueryParams(query): QueryParams<DeviceDirectoryQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    let device = owned_device(&state, &user, &id, Some(DeviceKind::User)).await?;
+    let device = device_of(&state, &*caller, &id).await?;
     let requested = query.path.map(|path| path.as_str().to_owned());
     let listed = state
         .shards
-        .of(&user)
+        .of(caller.principal())
         .call(move |core, _| async move {
-            let remote = core
-                .devices()
-                .device_access(&device.id)
-                .await
-                .ok_or_else(ApiError::device_offline)?;
-            let home = core.devices().home(&device.id);
+            let ReachedDevice { remote, home, .. } = &reached(&core, &device.id).await?;
+            let home = home.clone();
             let path = requested
                 .or_else(|| home.clone())
                 .ok_or_else(|| ApiError::invalid_query("Missing path query parameter"))?;
-            let (entries, read_at) = browse_directory(&remote, &path)
+            let (entries, read_at) = browse_directory(remote, &path)
                 .await
                 .map_err(device_fs_error)?;
             let directory = Directory {
@@ -201,30 +198,26 @@ pub(crate) async fn browse(
     Ok(crate::files::read_answer(&read_at, Json(directory)))
 }
 
-/// `POST /devices/:id/exec`: runs a script on a paired device, outside any
+/// `POST /devices/:id/exec`: runs a script on a device, outside any
 /// conversation, as the agent's shell runs a command, and answers once it
 /// ended. A caller that goes away first, as a program whose connection ends,
 /// has it stopped. The core's close answers at once; the device stops the
 /// script when it connects again (`crates/runner-client/src/device_jobs.rs`).
 pub(crate) async fn exec(
     State(state): State<Api>,
-    Principal(user): Principal,
+    CallerOf(caller): CallerOf,
     Path(id): Path<String>,
     JsonBody(exec): JsonBody<DeviceExec>,
 ) -> Result<Json<DeviceExecResult>, ApiError> {
-    let device = owned_device(&state, &user, &id, Some(DeviceKind::User)).await?;
+    let device = device_of(&state, &*caller, &id).await?;
     state
         .shards
-        .of(&user)
+        .of(caller.principal())
         .call(move |core, gone| async move {
-            let remote = core
-                .devices()
-                .device_access(&device.id)
-                .await
-                .ok_or_else(ApiError::device_offline)?;
+            let reached = reached(&core, &device.id).await?;
             let script = Script {
                 script: exec.script,
-                cwd: exec.cwd.or_else(|| core.devices().home(&device.id)),
+                cwd: exec.cwd.or_else(|| reached.home.clone()),
                 env: exec.env,
                 stdin: Some(Bytes::from(exec.stdin)),
                 context: device_context(core.store()).await?,
@@ -240,7 +233,7 @@ pub(crate) async fn exec(
             let time = exec.timeout_ms.map(Duration::from_millis);
             let began = Instant::now();
             let stop = gone.child_token();
-            let run = scripts::run(&remote, script, time, &stop);
+            let run = scripts::run(&reached.remote, script, time, &stop);
             tokio::pin!(run);
             let ran = tokio::select! {
                 ran = &mut run => ran,
@@ -315,49 +308,41 @@ fn exec_output(output: &WholeOutput) -> ExecOutput {
     }
 }
 
-/// A paired Windows device's logical drives, empty on Unix, read at the
+/// A Windows device's logical drives, empty on Unix, read at the
 /// device's number it answers.
 pub(crate) async fn drives(
     State(state): State<Api>,
-    Principal(user): Principal,
+    CallerOf(caller): CallerOf,
     Path(id): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
-    let device = owned_device(&state, &user, &id, Some(DeviceKind::User)).await?;
+    let device = device_of(&state, &*caller, &id).await?;
     let (drives, read_at) = state
         .shards
-        .of(&user)
+        .of(caller.principal())
         .call(move |core, _| async move {
-            let remote = core
-                .devices()
-                .device_access(&device.id)
-                .await
-                .ok_or_else(ApiError::device_offline)?;
-            remote.list_drives().await.map_err(device_fs_error)
+            let reached = reached(&core, &device.id).await?;
+            reached.remote.list_drives().await.map_err(device_fs_error)
         })
         .await??;
     Ok(crate::files::read_answer(&read_at, Json(DeviceDrives { drives })))
 }
 
-/// Makes a directory, with its parents, on a paired device.
+/// Makes a directory, with its parents, on a device.
 pub(crate) async fn make_directory(
     State(state): State<Api>,
-    Principal(user): Principal,
+    CallerOf(caller): CallerOf,
     Path(id): Path<String>,
     JsonBody(CreateDeviceDirectory { path }): JsonBody<CreateDeviceDirectory>,
 ) -> Result<(StatusCode, Json<CreatedDirectory>), ApiError> {
-    let device = owned_device(&state, &user, &id, Some(DeviceKind::User)).await?;
+    let device = device_of(&state, &*caller, &id).await?;
     let path = path.as_str().to_owned();
     let made = state
         .shards
-        .of(&user)
+        .of(caller.principal())
         .call(move |core, _| async move {
-            let device = core
-                .devices()
-                .device_access(&device.id)
-                .await
-                .ok_or_else(ApiError::device_offline)?;
+            let reached = reached(&core, &device.id).await?;
             let recursive = MkdirOptions { recursive: true };
-            jush_device_interface::DeviceFs::mkdir(&device, &path, recursive)
+            jush_device_interface::DeviceFs::mkdir(&reached.remote, &path, recursive)
                 .await
                 .map_err(device_fs_error)?;
             Ok::<_, ApiError>(CreatedDirectory { path })
@@ -366,28 +351,42 @@ pub(crate) async fn make_directory(
     Ok((StatusCode::CREATED, Json(made)))
 }
 
-/// The caller's device `id`, of `kind` when one is named; 404 otherwise.
-pub(crate) async fn owned_device(
-    state: &Api,
-    user: &jush_web_api_protocol::ids::UserId,
-    id: &str,
-    kind: Option<DeviceKind>,
-) -> Result<DeviceRecord, ApiError> {
-    let id = DeviceId::try_from(id).map_err(|_| device_not_found())?;
+/// The device a route names, which need not be known yet; a text that no
+/// device can have as its id names none, and the error says why.
+pub(crate) fn device_named(id: &str) -> Result<DeviceId, ApiError> {
+    DeviceId::try_from(id)
+        .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, ErrorCode::DeviceNotFound, format!("There is no device \"{id}\": {error}")))
+}
+
+/// The device `id` of the caller's core, whose record its first use by a
+/// program makes; 404 for one the caller does not have.
+async fn device_of(state: &Api, caller: &dyn Caller, id: &str) -> Result<DeviceRecord, ApiError> {
+    if caller.names_devices() {
+        let id = device_named(id)?;
+        state
+            .shards
+            .of(caller.principal())
+            .call(move |core, _| async move { core.ensure_device(id, NewDevice::default()).await })
+            .await??;
+    }
+    owned_device(state, caller.principal(), id).await
+}
+
+/// The device `id` of the caller's core; 404 otherwise.
+pub async fn owned_device(state: &Api, user: &UserId, id: &str) -> Result<DeviceRecord, ApiError> {
+    let id = device_named(id)?;
     let device = state
         .store(user)
         .await?
         .device(id)
         .await?
+        .filter(DeviceRecord::is_device)
         .ok_or_else(device_not_found)?;
-    if !device.is_device() || kind.is_some_and(|kind| kind != device.kind) {
-        return Err(device_not_found());
-    }
     tracing::Span::current().record("device_id", tracing::field::display(&device.id));
     Ok(device)
 }
 
-fn device_not_found() -> ApiError {
+pub fn device_not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         ErrorCode::DeviceNotFound,

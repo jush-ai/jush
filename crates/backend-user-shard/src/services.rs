@@ -19,9 +19,7 @@ use jush_backend_database::core_stores::CoreStores;
 use jush_backend_database::server_log::ServerLog;
 use jush_web_api_protocol::ids::{DeviceId, ProxyId, UserId};
 use jush_backend_database::schema::ControlSteps;
-use jush_core_store::devices::{DeviceRecord, ReplaceDeviceRefusal};
 use jush_core_store::tokens::TokenHash;
-use jush_runner_protocol::wire::RunnerInfo;
 use jush_core_providers::vault::entries::{SeededAccount, VaultReseal, VaultStores};
 use jush_core_store::proxies::{ProxyRefusal, ProxyRow};
 use jush_core_store::store::CoreStore;
@@ -29,7 +27,7 @@ use jush_web_api_protocol::ids::ProviderId;
 use jush_web_api_protocol::settings::{InstanceMode, SubscriptionMachines};
 use futures_util::future::BoxFuture;
 use jush_core_store::seal::VaultKey;
-use jush_core_devices::claims::{DeviceTokens, PendingClaims, Replaced};
+use jush_core_devices::tokens::DeviceTokens;
 use jush_backend_runners::native::NativeCatalog;
 use jush_backend_runners::install::RunnerReleases;
 use jush_backend_runners::prefetch::Prefetches;
@@ -38,6 +36,8 @@ use object_store::ObjectStore;
 
 use jush_core::services::{CoreServices, CoreServicesError, CoreSettings, MigrationBlobs};
 
+use crate::devices::PairingTuning;
+use crate::devices::claims::PendingClaims;
 use crate::product_stores::ProductStores;
 
 const CONTROL_DATABASE: &str = "control.sqlite";
@@ -61,9 +61,9 @@ pub struct Services {
     /// The account the master account's entry of its family holds from each
     /// start and from setup, a development backend's only (`crates/xtask/src/dev/mod.rs`).
     pub master_account: Option<SeededAccount>,
-    /// Runners waiting to be paired, which have no user yet; the routes'
-    /// (`Api::claims`) as well.
-    pub claims: Arc<PendingClaims>,
+    /// Runners waiting to be paired, which have no user yet.
+    pub claims: PendingClaims,
+    pub pairing: PairingTuning,
     /// The log, which the runners' and the pages' lines are stored in
     /// (`crates/backend-database/src/server_log/mod.rs`).
     pub log: ServerLog,
@@ -126,6 +126,7 @@ pub struct ServiceSettings {
     /// The command packages the server's release published.
     pub native: NativeCatalog,
     pub cloud: CloudServices,
+    pub pairing: PairingTuning,
     /// The file an administrator's update is requested in; none on a
     /// server that offers no updates.
     pub upgrade_request: Option<std::path::PathBuf>,
@@ -367,8 +368,7 @@ impl Services {
             blobs,
         )
         .await?;
-        let cores: Vec<CoreStore> = stores.all(&control).await?.into_iter().map(|(_, store)| store).collect();
-        core.returning.take(&cores).await?;
+        core.returning.take(&stores.all(&control).await?).await?;
         // A data directory that predates the development sign-in, or holds
         // an earlier one, is brought to the current one before anything
         // infers with it.
@@ -389,7 +389,6 @@ impl Services {
         let push_transport: Arc<dyn PushTransport> =
             Arc::new(PublicPushTransport::new().map_err(ServicesError::Http)?);
         let push = Pusher::new(control.clone(), keys.push, push_transport);
-        let claims_per_minute = core.runners.claims_per_minute;
         Ok(Self {
             core: Arc::new(core),
             sessions: WebSessions::new(control.clone()),
@@ -397,7 +396,8 @@ impl Services {
             email: EmailChanges::new(control.clone(), hasher.clone(), settings.mail, keys.email_codes),
             push,
             hasher,
-            claims: Arc::new(PendingClaims::new(ControlTokens(control.clone()), claims_per_minute)),
+            claims: PendingClaims::new(settings.pairing.claims_per_minute),
+            pairing: settings.pairing,
             control,
             stores,
             product_stores,
@@ -435,84 +435,9 @@ impl Services {
 /// The tokens a server keeps: in its control database, whose
 /// `device_owners` finds the device and the core of a runner's token among
 /// every user's (`crates/backend-http/src/runner_socket.rs`).
-struct ControlTokens(ControlService);
+pub struct ControlTokens(pub ControlService);
 
 impl DeviceTokens for ControlTokens {
-    fn create<'a>(
-        &'a self,
-        store: &'a CoreStore,
-        owner: &'a UserId,
-        id: DeviceId,
-        runner: &'a RunnerInfo,
-        token: TokenHash,
-        ephemeral: bool,
-    ) -> BoxFuture<'a, Result<DeviceRecord, StorageError>> {
-        Box::pin(async move {
-            // The routing row comes first: a device is never one no request
-            // reaches.
-            self.0.record_device_owner(id.clone(), owner.clone(), Some(token)).await?;
-            match store.create_device(id.clone(), runner.name.clone(), runner.platform, None, ephemeral).await {
-                Ok(device) => Ok(device),
-                Err(error) => {
-                    self.0.forget_device_owner(id).await?;
-                    Err(error)
-                }
-            }
-        })
-    }
-
-    fn replace<'a>(
-        &'a self,
-        store: &'a CoreStore,
-        owner: &'a UserId,
-        id: DeviceId,
-        runner: &'a RunnerInfo,
-        token: TokenHash,
-        ephemeral: bool,
-    ) -> BoxFuture<'a, Result<Result<Replaced, ReplaceDeviceRefusal>, StorageError>> {
-        Box::pin(async move {
-            let earlier_token = self.0.device_token(id.clone()).await?;
-            let (device, rollback) = match store.replace_device(id.clone(), runner.platform, None, ephemeral).await? {
-                Ok(replaced) => replaced,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            // The earlier runner's token opens nothing once the new one's
-            // routes; a failure puts the record back.
-            if let Err(error) = self.0.rotate_device_token(id, owner.clone(), token.clone()).await {
-                store.restore_replaced_device(rollback, None).await?;
-                return Err(error);
-            }
-            Ok(Ok(Replaced {
-                device,
-                rollback,
-                earlier_token,
-                token,
-            }))
-        })
-    }
-
-    fn restore<'a>(
-        &'a self,
-        store: &'a CoreStore,
-        owner: &'a UserId,
-        replaced: Replaced,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let id = replaced.device.id.clone();
-            if let Some(earlier) = replaced.earlier_token {
-                self.0.rotate_device_token(id, owner.clone(), earlier).await?;
-            }
-            store.restore_replaced_device(replaced.rollback, None).await.map(|_| ())
-        })
-    }
-
-    fn delete<'a>(&'a self, store: &'a CoreStore, id: DeviceId) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            store.delete_device(id.clone()).await?;
-            self.0.forget_device_owner(id).await
-        })
-    }
-
     fn finds<'a>(&'a self, _: &'a CoreStore, id: &'a DeviceId, token: TokenHash) -> BoxFuture<'a, Result<bool, StorageError>> {
         Box::pin(async move { Ok(self.0.device_by_token(token).await?.is_some_and(|(found, _)| found == *id)) })
     }

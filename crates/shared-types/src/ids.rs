@@ -159,10 +159,30 @@ crate::id!(
     NodeId
 );
 crate::id!(
-    /// A device's id, which the backend assigns when the device is paired or
-    /// its Cloud is first used.
-    DeviceId
+    /// A device's id, which whoever runs the core chooses, such as its
+    /// container's name. It is one word of a device's key and a directory's
+    /// name, so it holds neither a space nor a slash.
+    DeviceId,
+    check = device_id,
+    error = NotDeviceId,
+    schema = { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
 );
+
+/// Why a string is not a device's id.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a device's id is letters, digits, '.', '_' and '-', and begins with a letter or a digit")]
+pub struct NotDeviceId;
+
+fn device_id(text: &str) -> Result<(), NotDeviceId> {
+    let mut letters = text.bytes();
+    let begins = letters.next().is_some_and(|first| first.is_ascii_alphanumeric());
+    if begins && letters.all(|letter| letter.is_ascii_alphanumeric() || b"._-".contains(&letter)) {
+        Ok(())
+    } else {
+        Err(NotDeviceId)
+    }
+}
+
 crate::id!(
     /// A command a `shell` call started; its handle for the `jush shell`
     /// commands.

@@ -1399,8 +1399,8 @@ fn to_text(frame: &ServerFrame) -> String {
 /// upload cannot be read grants no remote file.
 ///
 /// A send writes nothing to the device: most files are only for the model to read,
-/// which it does from the blob, so a device that is slow to reach, offline or a
-/// stopped Cloud never holds a message. A command that needs the file fetches it
+/// which it does from the blob, so a device that is slow to reach, offline or
+/// stopped never holds a message. A command that needs the file fetches it
 /// with `jush attachment download`.
 pub struct ConversationFiles {
     /// Weak: the core owns the agent server that holds this resolver.

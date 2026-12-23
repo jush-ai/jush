@@ -103,7 +103,8 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         .execute_batch(
             "INSERT INTO users (id, email, nickname, password_hash, role, created_at) VALUES
                ('alex', 'alex@example.com', 'Alex', 'x', 'master', 1),
-               ('sam', 'sam@example.com', 'Sam', 'x', 'user', 1);
+               ('sam', 'sam@example.com', 'Sam', 'x', 'user', 1),
+               ('kim', 'kim@example.com', 'Kim', 'x', 'user', 1);
              INSERT INTO user_preferences (user_id, preferences) VALUES
                ('alex', '{\"appearance\":{\"theme\":\"dark\"},\"shortcuts\":{\"mac\":{},\"pc\":{}},
                  \"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"},\"resumeAtRetry\":true}');
@@ -113,6 +114,12 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
              INSERT INTO devices (id, user_id, kind, name, platform, token_hash, claimed_at) VALUES
                ('laptop', 'alex', 'user', 'Alex''s MacBook', 'macos', 'hash-a', 1),
                ('desktop', 'sam', 'user', 'Sam''s PC', 'windows', 'hash-s', 1);
+             INSERT INTO devices (id, user_id, kind, machine, name, platform, token_hash, claimed_at, cloud_started_at,
+               os, runner_version, runner_instance) VALUES
+               ('cloud', 'alex', 'managed', 'cloud', 'Cloud', 'linux', 'hash-c', 1, 5,
+                '{\"name\":\"Debian 13\",\"arch\":\"x86_64\"}', '0.1.65', -1);
+             UPDATE devices SET mark_number = 2, os = '{\"name\":\"macOS 27\",\"arch\":\"aarch64\"}', platform = 'darwin'
+              WHERE id = 'laptop';
              INSERT INTO projects (id, user_id, device_id, path, sort_order, created_at, workspace_id) VALUES
                ('site', 'alex', 'laptop', '/Users/alex/site', 0, 1, 'home-a');
              INSERT INTO conversations (id, user_id, title, title_origin, pinned, sort_order, read_revision,
@@ -127,7 +134,9 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
                 'project', 'laptop', '/Users/alex/site', 'site', 'site-2', '/Users/alex/site-2', 1, 1, 1, 'home-a');
              INSERT INTO conversation_fork_operations (id, user_id, source_id, block_id, metadata) VALUES
                ('menu-fork', 'alex', 'menu', 'b1',
-                '{\"title\":\"Fix the menu (Fork)\",\"target\":{\"kind\":\"project\",\"projectId\":\"site\"}}');
+                '{\"title\":\"Fix the menu (Fork)\",\"target\":{\"kind\":\"project\",\"projectId\":\"site\"}}'),
+               ('lost-fork', 'kim', 'lost', 'b1',
+                '{\"title\":\"Plan (Fork)\",\"target\":{\"kind\":\"project\",\"projectId\":\"removed\"}}');
              INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES ('gone', 'alex', 2);
              INSERT INTO providers (id, owner_user_id, provider_type, credential_kind, label, config, created_at) VALUES
                ('codex', 'alex', 'codex', 'subscription', 'Codex', NULL, 1),
@@ -145,7 +154,10 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
                ('call-a', 'alex', 'gone', 'codex', 'gpt', 1),
                ('call-s', 'sam', 'budget', 'claude', 'opus', 1);
              INSERT INTO usage_costs (conversation_id, input_tokens, cache_write_tokens, cache_read_tokens,
-               output_tokens, calls) VALUES ('gone', 1, 0, 0, 1, 1), ('budget', 1, 0, 0, 1, 1);",
+               output_tokens, calls) VALUES ('gone', 1, 0, 0, 1, 1), ('budget', 1, 0, 0, 1, 1);
+             UPDATE conversations SET cloud_reset_id = 'reset-1', context_version = 4, last_switch_revision = 2, last_switch =
+               '{\"from\":{\"kind\":\"device\",\"deviceId\":\"laptop\",\"path\":\"/Users/alex\"},\"to\":{\"kind\":\"cloud\",\"path\":\"/home/jush/sessions/draft\"}}'
+              WHERE id = 'draft';",
         )
         .unwrap();
     drop(connection);
@@ -166,7 +178,10 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         std::fs::write(path, file).unwrap();
     }
     let wanted: Vec<String> = [
+        "control device_owners cloud alex hash-c",
         "control device_owners desktop sam hash-s",
+        "control device_owners drawn kim none",
+        "control device_owners drawn sam none",
         "control device_owners laptop alex hash-a",
         "control provider_share_keys key alex codex",
         "control schedule_owners daily alex",
@@ -179,16 +194,20 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "file users/alex/core.sqlite",
         "file users/alex/product.sqlite",
         "file users/alex/search.sqlite = search/alex.sqlite",
+        "file users/kim/core.sqlite",
+        "file users/kim/product.sqlite",
         "file users/sam/conversations/budget.sqlite = conversations/budget.sqlite",
         "file users/sam/core.sqlite",
         "file users/sam/product.sqlite",
         "file users/sam/search.sqlite = search/sam.sqlite",
         "users/alex/core conversation_deletions gone",
-        "users/alex/core conversation_fork_operations menu-fork {\"target\":{\"kind\":\"device\",\"deviceId\":\"laptop\",\"path\":\"/Users/alex/site\"}}",
-        "users/alex/core conversations Plan cloud",
-        "users/alex/core conversations draft cloud",
-        "users/alex/core conversations menu device /Users/alex/site-2 released",
-        "users/alex/core devices laptop",
+        "users/alex/core conversation_fork_operations menu-fork {\"target\":{\"device\":\"laptop\",\"path\":\"/Users/alex/site\"}}",
+        "users/alex/core conversations Plan cloud /home/jush/sessions/Plan",
+        "users/alex/core conversations draft cloud /home/jush/sessions/draft {\"from\":{\"device\":\"laptop\",\"path\":\"/Users/alex\"},\"to\":{\"device\":\"cloud\",\"path\":\"/home/jush/sessions/draft\"}}",
+        "users/alex/core conversations menu laptop /Users/alex/site-2 released",
+        "users/alex/core device_notices draft cloud reset-1 4",
+        "users/alex/core devices cloud Cloud linux server /home/jush 18446744073709551615",
+        "users/alex/core devices laptop Alex's MacBook darwin automatic",
         "users/alex/core plugin_values schedule.daily",
         "users/alex/core providers codex",
         "users/alex/core usage_costs gone",
@@ -198,19 +217,27 @@ fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_th
         "users/alex/product conversations draft Draft the release notes",
         "users/alex/product conversations menu Fix the menu archived",
         "users/alex/product conversations menu-fork Fix the menu (Fork)",
+        "users/alex/product devices cloud cloud 1 0 5",
+        "users/alex/product devices laptop paired 1 apple 2 0",
         "users/alex/product directory_worktrees /Users/alex/site site-2",
         "users/alex/product projects site",
         "users/alex/product saved_messages note",
         "users/alex/product saved_messages pinned",
         "users/alex/product web_preferences {\"appearance\":{\"theme\":\"dark\"},\"shortcuts\":{\"mac\":{},\"pc\":{}},\"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"}}",
         "users/alex/product workspaces home-a",
-        "users/sam/core conversations budget cloud",
-        "users/sam/core devices desktop",
+        "users/kim/core conversation_fork_operations lost-fork {\"target\":{\"device\":\"drawn\",\"path\":\"/home/jush/sessions/lost-fork\"}}",
+        "users/kim/core devices drawn Cloud linux server /home/jush",
+        "users/kim/product devices drawn cloud 1 0",
+        "users/sam/core conversations budget drawn /home/jush/sessions/budget",
+        "users/sam/core devices desktop Sam's PC windows automatic",
+        "users/sam/core devices drawn Cloud linux server /home/jush",
         "users/sam/core plugin_values schedule.weekly",
         "users/sam/core providers claude",
         "users/sam/core usage_costs budget",
         "users/sam/core usage_ledger call-s",
         "users/sam/product conversations budget Check the budget",
+        "users/sam/product devices desktop paired 1 0",
+        "users/sam/product devices drawn cloud 1 0",
         "users/sam/product workspaces home-s",
     ]
     .map(str::to_owned)
@@ -485,7 +512,9 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
         ("provider_share_keys", "id, owner_id, provider_id"),
     ] {
         let rows = query(control, &format!("SELECT {columns} FROM {table}"), |row| {
-            (0..columns.split(", ").count()).map(|index| row.get::<_, String>(index)).collect::<rusqlite::Result<Vec<_>>>()
+            (0..columns.split(", ").count())
+                .map(|index| Ok(row.get::<_, Option<String>>(index)?.unwrap_or_else(|| "none".to_owned())))
+                .collect::<rusqlite::Result<Vec<_>>>()
         });
         facts.extend(rows.into_iter().map(|row| format!("control {table} {}", row.join(" "))));
     }
@@ -497,15 +526,18 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
     facts.extend(left.into_iter().map(|table| format!("control still holds {table}")));
     let mut files = Vec::new();
     below(data, data, &mut files);
+    // A Cloud the split drew has an id of its own.
+    let mut drawn = Vec::new();
     for file in files {
         let name = file.strip_prefix(data).unwrap().display().to_string();
         let tables: &[(&str, &str)] = if name.ends_with("core.sqlite") {
             &[
-                ("devices", "id"),
+                ("devices", "concat_ws(' ', id, name, platform, route, home, report -> '$.instance')"),
                 (
                     "conversations",
-                    "concat_ws(' ', id, target_kind, target_path, CASE released WHEN 1 THEN 'released' END)",
+                    "concat_ws(' ', id, target_device_id, target_path, last_switch, CASE released WHEN 1 THEN 'released' END)",
                 ),
+                ("device_notices", "concat_ws(' ', conversation_id, device_id, id, revision)"),
                 ("conversation_deletions", "id"),
                 ("conversation_fork_operations", "id || ' ' || metadata"),
                 ("providers", "id"),
@@ -516,6 +548,7 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
             ]
         } else if name.ends_with("product.sqlite") {
             &[
+                ("devices", "concat_ws(' ', id, origin, added_at, logo, mark_number, ephemeral, booted_at)"),
                 ("workspaces", "id"),
                 ("projects", "id"),
                 ("directory_worktrees", "path || ' ' || name"),
@@ -529,6 +562,9 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
         if !tables.is_empty() {
             let database = Connection::open(&file).unwrap();
             let owner = name.trim_end_matches(".sqlite");
+            if owner.ends_with("core") {
+                drawn.extend(query(&database, "SELECT id FROM devices WHERE length(id) = 36", |row| row.get::<_, String>(0)));
+            }
             for (table, facts_of) in tables {
                 let rows = query(&database, &format!("SELECT {facts_of} FROM {table}"), |row| row.get::<_, String>(0));
                 facts.extend(rows.into_iter().map(|row| format!("{owner} {table} {row}")));
@@ -536,6 +572,11 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
             facts.push(format!("file {name}"));
         } else {
             facts.push(format!("file {name} = {}", std::fs::read_to_string(&file).unwrap()));
+        }
+    }
+    for fact in &mut facts {
+        for id in &drawn {
+            *fact = fact.replace(id, "drawn");
         }
     }
     facts.sort();

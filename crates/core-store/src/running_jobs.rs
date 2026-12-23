@@ -51,20 +51,18 @@ impl CoreStore {
         .await
     }
 
-    /// The Clouds whose jobs are recorded running.
-    pub async fn clouds_with_running_jobs(&self) -> Result<Vec<DeviceId>, StorageError> {
+    /// The devices whose jobs are recorded running.
+    pub async fn devices_with_running_jobs(&self) -> Result<Vec<DeviceId>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare_cached(
-                "SELECT DISTINCT devices.id FROM running_jobs
-                 JOIN devices ON devices.id = running_jobs.device_id
-                 WHERE devices.kind = 'managed'",
+                "SELECT DISTINCT device_id FROM running_jobs",
             )?;
             let mut rows = statement.query([])?;
-            let mut clouds = Vec::new();
+            let mut devices = Vec::new();
             while let Some(row) = rows.next()? {
-                clouds.push(decode("devices", "id", DeviceId::try_from(row.get::<_, String>(0)?))?);
+                devices.push(decode("running_jobs", "device_id", DeviceId::try_from(row.get::<_, String>(0)?))?);
             }
-            Ok(clouds)
+            Ok(devices)
         })
         .await
     }

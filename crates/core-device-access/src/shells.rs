@@ -54,7 +54,7 @@ use crate::{DeviceCore, conversation_of};
 impl dyn DeviceCore + '_ {
     /// The root's device: the conversation's current primary device. The device
     /// access admits it and lets it go at once; its later operations take
-    /// only a Cloud's per-operation admission.
+    /// only a kept device's per-operation admission.
     pub async fn conversation_device(
         &self,
         id: &ConversationId,
@@ -85,19 +85,13 @@ impl dyn DeviceCore + '_ {
     /// A node's device for taking up the commands its agents ran there, which
     /// admits nothing: the conversation's primary device as its record says, with
     /// no lease of its file gate, no wait for its device to return and no
-    /// wake of its Cloud. The commands taken up wait for the runner's hello
+    /// start of it. The commands taken up wait for the runner's hello
     /// to say whether they went on, ended or were lost
     /// (`crates/runner-client/src/device_jobs.rs`).
     pub async fn adopting_device(&self, id: &ConversationId) -> Result<Rc<RemoteDevice>, DeviceError> {
         let record = self.owned_conversation(id).await?;
         let target = self.resolve_target(&record).await.map_err(|error| DeviceError::failed(None, error.to_string()))?;
-        let Some(device) = target.device() else {
-            return Err(DeviceError::new(
-                DeviceErrorKind::Unavailable,
-                "the conversation's Cloud was never made",
-            ));
-        };
-        self.adopting_on(id, device.clone(), target.path().to_owned()).await
+        self.adopting_on(id, target.device, target.path).await
     }
 
     /// A subagent's own device on `device` for taking up the commands it ran
@@ -117,15 +111,15 @@ impl dyn DeviceCore + '_ {
             .device(device.clone())
             .await
             .map_err(|error| DeviceError::failed(None, error.to_string()))?;
-        let admission = match device_record {
-            Some(record) if record.kind == jush_web_api_protocol::devices::DeviceKind::Managed => crate::cloud::cloud_of(self)
-                .map_err(|error| DeviceError::failed(None, error.to_string()))?
-                .operation_admission(&record)
+        let keeper = self.keeper().filter(|keeper| keeper.keeps(&device));
+        let admission = match (device_record, keeper) {
+            (Some(_), Some(keeper)) => keeper
+                .operation_admission(&device)
                 .await
                 .map_err(|error| DeviceError::failed(None, error.to_string()))?,
-            Some(_) => jush_runner_client::Admission::Free,
+            (Some(_), None) => jush_runner_client::Admission::Free,
             // A revoked device: the commands taken up on it are lost.
-            None => {
+            (None, _) => {
                 self.devices().removed(&device);
                 jush_runner_client::Admission::Free
             }
@@ -138,8 +132,8 @@ impl dyn DeviceCore + '_ {
     ///
     /// The job holds what the device needs until it ended, and starts in the
     /// conversation's directory there. It is refused once that is another than
-    /// `key` names, as after a target switch. While the conversation's primary device is a
-    /// paired device without a live runner, the job waits for it as `wait` says
+    /// `key` names, as after a target switch. While the conversation's primary device has no
+    /// live runner and nobody starts it, the job waits for it as `wait` says
     /// (`crates/core-device-access/src/access.rs`).
     pub async fn run_job(
         &self,
@@ -265,7 +259,7 @@ impl From<DeviceAccessError> for DeviceError {
             | DeviceAccessError::Objects(_)
             | DeviceAccessError::Store(_) => DeviceError::failed(None, error.to_string()),
             DeviceAccessError::Missing
-            | DeviceAccessError::Cloud(_)
+            | DeviceAccessError::Start(_)
             | DeviceAccessError::Refused(
                 Refusal::NotAttached
                 | Refusal::Busy

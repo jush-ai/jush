@@ -4,9 +4,12 @@
 //!   it.
 //! - `PUT /addresses` declares where the program serves the calls from
 //!   outside; `POST /sign-ins` hands on the calls it received there.
+//! - `PUT /devices` declares that the program starts and stops devices.
 
+use jush_shared_types::MAX_SAFE_INTEGER;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_with::rust::unwrap_or_skip;
 
 use crate::ids::UserId;
 
@@ -39,6 +42,23 @@ pub struct ProgramAddresses {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub sign_in_return: Option<String>,
+}
+
+/// `PUT /devices`: whether the program starts and stops the devices of its
+/// cores. The calls travel on the lane `LaneTarget::Devices` that it opens in
+/// each core (`crate::devices::DeviceCall`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProgramDevices {
+    /// It starts a device that work needs and no runner serves.
+    #[garde(skip)]
+    pub start: bool,
+    /// It stops a device that nobody used for this long, in milliseconds;
+    /// absent for a program that stops none.
+    #[serde(default, with = "unwrap_or_skip", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub stop_after: Option<u64>,
 }
 
 /// `POST /sign-ins`: the return of a plugin's sign-in, which the vendor

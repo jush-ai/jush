@@ -1,13 +1,35 @@
 -- What Jush's server keeps of a user for the web app, `product.sqlite` beside
 -- the user's core (`crates/backend-product-store/src/lib.rs`): the list of
--- conversations and the preferences. A device and a conversation are the
--- core's, whose database no key here can name.
+-- conversations, the preferences and what only the server knows of a device.
+-- A device and a conversation are the core's, whose database no key here can
+-- name.
 
 -- The web app's preferences, one row of JSON; none until the first is saved.
 CREATE TABLE web_preferences (
   id          INTEGER PRIMARY KEY CHECK (id = 1),
   preferences TEXT NOT NULL
 ) STRICT;
+
+-- Each of the user's devices beside the core's record of it: how it came to
+-- be, and what only the server keeps of it (`devices.rs`).
+CREATE TABLE devices (
+  id          TEXT PRIMARY KEY,
+  origin      TEXT NOT NULL CHECK (origin IN ('paired', 'cloud', 'subscriptions', 'account')),
+  -- When it was paired; when it was first used, for one nobody paired.
+  added_at    INTEGER NOT NULL,
+  -- The logo of a paired device's system, and its number among the user's
+  -- devices of that logo; null before its runner first connected.
+  logo        TEXT,
+  mark_number INTEGER CHECK (mark_number >= 1),
+  -- Whether it is revoked once it has been offline for a while.
+  ephemeral   INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1)),
+  -- When a machine the server runs last completed a boot; null before the
+  -- first, and for a paired device.
+  booted_at   INTEGER,
+  CHECK ((logo IS NULL) = (mark_number IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX devices_of_one ON devices (origin) WHERE origin IN ('cloud', 'subscriptions');
 
 CREATE TABLE workspaces (
   id         TEXT PRIMARY KEY,

@@ -28,7 +28,7 @@ use jush_core_device_access::transition::ChangeRefusal;
 use jush_core_sync::Part;
 use jush_plugin_interface::PluginError;
 use jush_web_api_protocol::conversations::{
-    ConversationTarget, CreateConversation, FirstMessageAnswer, ModelSettings,
+    CreateConversation, FirstMessageAnswer, ModelSettings,
 };
 use jush_web_api_protocol::ids::ConversationId;
 use serde_json::Value;
@@ -105,20 +105,19 @@ impl Core {
         mut start: ConversationStart,
         told: ToldPlugins,
     ) -> Result<Creation, ChangeRefusal> {
-        // Its directory is the one its device names (§ Resolve a target).
-        start.target = self.device_core().resolved_destination(start.target).await?;
+        start.target = self.device_core().destination(start.target).await?;
         let created = self.store().create_conversation(id, start).await?;
         self.announce_creation(created, told).await
     }
 
     /// What the request `request` starts a conversation with, checked, its
-    /// target resolved, and what the plugins hear of it.
+    /// target too, and what the plugins hear of it.
     pub(super) async fn resolved_start(
         &self,
         request: CreateConversation,
     ) -> Result<(ConversationStart, ToldPlugins), ChangeRefusal> {
         let (mut start, told) = self.conversation_start(request).await?;
-        start.target = self.device_core().resolved_destination(start.target).await?;
+        start.target = self.device_core().destination(start.target).await?;
         Ok((start, told))
     }
 
@@ -142,7 +141,7 @@ impl Core {
                 self.mark(Part::Conversation(record.id.clone()));
                 Ok(Creation::Created(record))
             }
-            Creation::Unselectable(reason) => Err(reason.into()),
+            Creation::DeviceUnknown => Err(ChangeRefusal::DeviceNotFound),
             created => Ok(created),
         }
     }
@@ -160,9 +159,6 @@ impl Core {
             ChangeRefusal::PluginOptions(format!("No plugin \"{plugin}\" keeps something of a conversation, so it takes no options"))
         })?;
         let told = ToldPlugins { options: request.plugin_options, started_by: request.started_by };
-        let target = request
-            .target
-            .unwrap_or(ConversationTarget::Cloud { path: None });
         let model = match request.model {
             Some(choice) => Some(
                 self.chosen_selection(&ModelSettings {
@@ -179,7 +175,7 @@ impl Core {
             None => None,
         };
         let start = ConversationStart {
-            target,
+            target: request.target,
             model,
             browser_profile: request.browser_profile,
             system_prompt: request.system_prompt,

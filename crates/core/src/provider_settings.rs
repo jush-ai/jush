@@ -782,7 +782,7 @@ impl CoreServices {
     /// carries it (`crates/provider-registry/src/catalog.rs`): each model
     /// with the selection the backend builds from it, each entry with its
     /// health and its media models, and what the small model's Automatic
-    /// resolves to. It wakes no Cloud and runs no model; `refresh` waits for
+    /// resolves to. It starts no device and runs no model; `refresh` waits for
     /// a shared forced refresh of each source.
     pub async fn model_catalog(
         &self,
@@ -894,9 +894,7 @@ impl CoreServices {
             return Err(ProviderRefusal::ConnectsDirectly(label.to_owned()));
         }
         let store = self.vault.stores().store_of(owner).await?;
-        let mut devices = store.paired_devices().await?;
-        devices.extend(store.managed_device().await?);
-        if !devices.iter().any(|owned| owned.id == device) {
+        if !store.devices().await?.iter().any(|owned| owned.id == device) {
             return Err(ProviderRefusal::UnknownDevice);
         }
         Ok(Some(device))

@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use jush_backend_database::accounts::TokenHash;
-use jush_backend_user_shard::services::Services;
+use jush_backend_user_shard::devices::pairing::await_claim;
+use jush_backend_user_shard::services::{ControlTokens, Services};
 use jush_core::pool::Shards;
 use jush_core_api::runner_socket::{Presented, accept as serve};
 use jush_core_devices::devices::RunnerSocket;
@@ -31,5 +32,7 @@ pub(crate) async fn accept(services: Arc<Services>, shards: Shards, socket: Runn
         }
         Ok::<_, StorageError>(Presented::Device(owner, device))
     };
-    serve(socket, &services.runners, &services.claims, &shards, find).await;
+    let tokens = Arc::new(ControlTokens(services.control.clone()));
+    let unknown = |unknown| await_claim(services.clone(), shards.clone(), unknown);
+    serve(socket, &services.runners, tokens, &shards, find, unknown).await;
 }

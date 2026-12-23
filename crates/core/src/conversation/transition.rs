@@ -28,7 +28,7 @@
 
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::{
-    ConversationChange, ConversationRecord, RecordChange, SettingsChange,
+    ConversationChange, ConversationRecord, RecordChange, SettingsChange, TargetSwitch,
 };
 use jush_core_device_access::access::Leaving;
 use jush_core_device_access::root_of;
@@ -38,7 +38,6 @@ use jush_shared_gates::{Purpose, Reservation};
 use jush_web_api_protocol::conversations::{
     ConversationPatch, ConversationTarget, ConversationUpdate, FieldResult, PatchField,
 };
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -199,8 +198,7 @@ impl Core {
                         .enter(Purpose::Demand)
                         .await;
                     if let RecordChange::Attach(attached) = &change {
-                        let target = access.resolve_target(&record).await?;
-                        if target.device() == Some(&attached.device) {
+                        if record.target.device == attached.device {
                             return Err(ChangeRefusal::DeviceIsPrimary);
                         }
                     }
@@ -256,19 +254,9 @@ impl Core {
     ) -> Result<Option<Switched>, ChangeRefusal> {
         let started = Instant::now();
         let id = uuid::Uuid::new_v4();
-        // A device by its device's id; the Cloud before its first use has none.
-        let named = |device: Option<&DeviceId>| device.map_or_else(|| "cloud".to_owned(), ToString::to_string);
-        let from_device = named(self.device_core().resolve_target(record).await.ok().as_ref().and_then(|from| from.device()));
-        let asked = match &to {
-            ConversationTarget::Device { device_id, .. } => device_id.to_string(),
-            ConversationTarget::Cloud { .. } => "cloud".to_owned(),
-        };
+        let to_device = to.device.clone();
         let mut steps = MoveSteps::default();
         let moved = self.move_steps(record, to, cancel, &mut steps).await;
-        let to_device = match &moved {
-            Ok(Some(switched)) => named(switched.switch.to.device()),
-            _ => asked,
-        };
         let outcome = match &moved {
             Ok(Some(_)) => "moved",
             Ok(None) => "unchanged",
@@ -279,7 +267,7 @@ impl Core {
             event = "conversation_move.ended",
             move_id = %id,
             conversation = %record.id,
-            from_device_id = %from_device,
+            from_device_id = %record.target.device,
             device_id = %to_device,
             check_ms = steps.check,
             transfers_ms = steps.transfers,
@@ -312,7 +300,7 @@ impl Core {
         // the first use.
         let step = Instant::now();
         let to = tokio::select! {
-            to = access.move_destination(to) => to,
+            to = access.destination(to) => to,
             () = cancel.cancelled() => Err(ChangeRefusal::Cancelled),
         };
         steps.check = step.elapsed().as_millis() as u64;
@@ -322,7 +310,7 @@ impl Core {
         }
         // A destination that selects the conversation's own target is no
         // change.
-        if access.selection_for(record, &to).await? == record.target {
+        if self.store().selected(to.clone()).await?.is_ok_and(|to| to == record.target) {
             return Ok(None);
         }
         // Commands still running on an offline device it leaves let go of
@@ -344,7 +332,7 @@ impl Core {
         // The plugins know where the conversation works before its pages do,
         // so what they keep by its directory is there when a page reads it.
         let to = &switched.switch.to;
-        self.plugins().conversation_moved(&record.id, to.device().cloned(), to.path()).await;
+        self.plugins().conversation_moved(&record.id, Some(to.device.clone()), &to.path).await;
         if let Some(device) = &leaving {
             self.fail_waiting_for(record, device).await?;
         }
@@ -361,10 +349,9 @@ impl Core {
                 "the open conversation could not refresh its commands after a target move"
             );
         }
-        if let Some(left) = switched.switch.from.device()
-            && Some(left) != switched.switch.to.device()
-        {
-            self.release_departed(&record.id, left.clone());
+        let TargetSwitch { from, to } = &switched.switch;
+        if from.device != to.device {
+            self.release_departed(&record.id, from.device.clone());
         }
         Ok(Some(switched))
     }
@@ -411,18 +398,14 @@ impl Core {
         self.agent().placement_changed(&root_of(id)).await;
     }
 
-    /// The paired device a move of `record` leaves while its runner is not
-    /// connected, if it does.
+    /// The device a move of `record` leaves while its runner is not connected,
+    /// if it does and its commands need no hold to go on there.
     async fn leaving_offline(&self, record: &ConversationRecord) -> Result<Option<DeviceId>, ChangeRefusal> {
-        let target = self.device_core().resolve_target(record).await?;
-        let Some(device) = target.device() else {
-            return Ok(None);
-        };
-        let paired = self
-            .store().device(device.clone())
-            .await?
-            .is_some_and(|device| device.kind == DeviceKind::User);
-        Ok((paired && !self.devices().connected(device)).then(|| device.clone()))
+        let device = &record.target.device;
+        let away = !self.devices().connected(device)
+            && !self.starter().keeper().is_some_and(|keeper| keeper.stops_unheld(device))
+            && self.store().device(device.clone()).await?.is_some();
+        Ok(away.then(|| device.clone()))
     }
 
     /// Reserves the conversation's live tree while it does nothing by itself: no

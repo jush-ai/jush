@@ -510,7 +510,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             ),
             Named::Other { device, directory, name } => (
                 self.environment_of(Handle::None, device, Some(&name)).await?.1,
-                Some(directory),
+                directory,
             ),
         };
         let request = ExecRequest {

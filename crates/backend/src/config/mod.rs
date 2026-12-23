@@ -85,6 +85,7 @@ use jush_provider_common::models_dev::ModelsDevClient;
 use jush_core::builtins::Skills;
 use jush_core::pool::ShardPlacement;
 use jush_core_api::connection::PageTuning;
+use jush_backend_user_shard::devices::PairingTuning;
 use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, RunnerTuning};
 
 use self::secret::InstanceSecret;
@@ -567,8 +568,10 @@ pub struct BackendConfig {
     /// How long a device login waits for its user, and how long its result
     /// is kept.
     pub logins: LoginTiming,
-    /// How runner connections are timed and pairing is limited.
+    /// How runner connections are timed.
     pub runners: RunnerTuning,
+    /// How runners are paired and their updates shown.
+    pub pairing: PairingTuning,
     /// How conversations are served and their inference limited.
     pub conversations: ConversationTuning,
     /// How the sockets to a page are timed.
@@ -653,6 +656,7 @@ impl BackendConfig {
                 .expect("the Antigravity distribution's address parses"),
             logins: LoginTiming::default(),
             runners: RunnerTuning::default(),
+            pairing: PairingTuning::default(),
             conversations: ConversationTuning::default(),
             pages: PageTuning::default(),
             media: MediaTuning::default(),

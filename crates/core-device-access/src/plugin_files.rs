@@ -28,7 +28,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
-use jush_core_store::devices::ManagedMachine;
 use futures_util::FutureExt as _;
 use tokio::sync::Notify;
 
@@ -334,7 +333,7 @@ async fn pass(core: &dyn DeviceCore, device: &DeviceId) -> Result<(), String> {
         .device(device.clone())
         .await
         .map_err(|error| error.to_string())?;
-    if record.is_none_or(|record| record.machine.is_some_and(ManagedMachine::runs_accounts)) {
+    if record.is_none_or(|record| !record.is_device()) {
         return Ok(());
     }
     let sets = core.directory_sets().await?;

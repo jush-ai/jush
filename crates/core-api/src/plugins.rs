@@ -147,7 +147,7 @@ pub(crate) async fn user_call(
     JsonValueBody(params): JsonValueBody,
 ) -> Result<Json<Value>, ApiError> {
     let device = match query.device {
-        Some(device) => Some(owned_device(&state, caller.principal(), device.as_str(), None).await?.id),
+        Some(device) => Some(owned_device(&state, caller.principal(), device.as_str()).await?.id),
         None => None,
     };
     let proved = caller.proved_lately();

@@ -244,7 +244,7 @@ impl From<DeviceAccessError> for CopyError {
         match error {
             DeviceAccessError::Device(error) => error.into(),
             DeviceAccessError::Refused(_)
-            | DeviceAccessError::Cloud(_)
+            | DeviceAccessError::Start(_)
             | DeviceAccessError::Cancelled
             | DeviceAccessError::Missing => Self::DeviceUnavailable(error.to_string()),
             DeviceAccessError::Storage(_) | DeviceAccessError::Objects(_) | DeviceAccessError::Store(_) => {

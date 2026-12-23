@@ -15,7 +15,8 @@ use jush_web_api_protocol::passkeys::PasskeyId;
 use crate::request_id;
 
 use jush_core_blobs::ObjectError;
-use jush_core_device_access::cloud::CloudError;
+use jush_core_device_access::account_machines::CloudError;
+use jush_core_device_access::keeper::StartError;
 use jush_core_store::StorageError;
 use jush_provider_registry::registry::RegistryError;
 use jush_core_providers::vault::accounts::AccountRefusal;
@@ -488,6 +489,12 @@ impl From<CloudError> for ApiError {
     fn from(error: CloudError) -> Self {
         let (code, status) = error.code();
         Self::new(status_of(status), code, error.to_string())
+    }
+}
+
+impl From<StartError> for ApiError {
+    fn from(error: StartError) -> Self {
+        Self::new(status_of(error.status), error.code, error.message)
     }
 }
 

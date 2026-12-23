@@ -38,6 +38,7 @@ pub mod search;
 pub mod starting;
 mod suggested_replies;
 mod suggestion_request;
+pub(crate) mod targets;
 mod titles;
 pub mod workspaces;
 

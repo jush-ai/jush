@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use jush_agent_store::Placement;
 use jush_core_blobs::blobs::UserBlobs;
-use jush_core_device_access::cloud::CloudDevice;
+use jush_core_device_access::account_machines::AccountMachines;
+use jush_core_device_access::device_commands::{DeviceFacts, PairOptions};
+use jush_core_device_access::keeper::{Asks, DeviceHold, DeviceKeeper, StartError};
 use jush_core_store::store::CoreStore;
 use jush_core_store::conversation_index::ConversationChange;
 use jush_core_store::StorageError;
@@ -21,8 +23,7 @@ use jush_shared_types::NodeId;
 use jush_core_device_access::DeviceCore;
 use jush_core_device_access::access::Conversations;
 use jush_core_device_access::plugin_files::{DirectorySets, PluginInstalls};
-use jush_runner_client::Pipes;
-use jush_core_devices::claims::ClaimOptions;
+use jush_runner_client::{Pipes, RemoteDevice};
 use jush_core_devices::devices::Devices;
 use jush_core_devices::packages::Packages;
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
@@ -76,13 +77,13 @@ impl DeviceCore for Core {
         self.services.packages.as_ref()
     }
 
-    fn pair<'a>(&'a self, code: &'a str, options: ClaimOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
+    fn pair<'a>(&'a self, code: &'a str, options: PairOptions) -> LocalBoxFuture<'a, Result<DeviceDto, String>> {
         self.starter().pair(code, options)
     }
 
     fn revoke_device(&self, device: DeviceId) -> LocalBoxFuture<'_, Result<Vec<String>, String>> {
         let core = Core::this(self);
-        Box::pin(async move { core.revoke_device(device).await.map_err(|error| error.to_string()) })
+        Box::pin(async move { core.remove_device(device).await.map_err(|error| error.to_string()) })
     }
 
     fn install_commands(&self) -> Option<InstallCommands> {
@@ -97,8 +98,20 @@ impl DeviceCore for Core {
         Core::closed(self)
     }
 
-    fn cloud(&self) -> Option<Rc<dyn CloudDevice>> {
-        self.starter().cloud()
+    fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
+        self.starter().keeper()
+    }
+
+    fn account_machines(&self) -> Option<Rc<dyn AccountMachines>> {
+        self.starter().account_machines()
+    }
+
+    fn device_facts(&self) -> LocalBoxFuture<'_, Result<DeviceFacts, StorageError>> {
+        self.starter().device_facts()
+    }
+
+    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceId, String>> {
+        self.starter().cloud_device()
     }
 
     fn this(&self) -> Rc<dyn DeviceCore> {
@@ -170,6 +183,9 @@ impl DeviceCore for Core {
     }
 
     fn directory_named(&self, conversations: Vec<ConversationId>) {
+        if conversations.is_empty() {
+            return;
+        }
         let core = Core::this(self);
         self.tasks().spawn_local(async move {
             for conversation in &conversations {
@@ -229,11 +245,50 @@ impl Core {
     }
 }
 
+/// A device reached for work that is no conversation's, held while this lives.
+pub struct ReachedDevice {
+    /// Starts in the device's home.
+    pub remote: RemoteDevice,
+    pub home: Option<String>,
+    _held: Option<DeviceHold>,
+}
+
 impl Core {
+    /// `device` for work that is no conversation's, such as a program's
+    /// script: past the wait for a runner that dropped, whoever runs the core
+    /// starts it when it does that. None while no runner serves it.
+    pub async fn reach_device(&self, device: &DeviceId) -> Result<Option<ReachedDevice>, StartError> {
+        let keeper = self.starter().keeper().filter(|keeper| keeper.keeps(device));
+        let Some(keeper) = keeper else {
+            let remote = self.devices.device_access(device).await;
+            return Ok(remote.map(|remote| ReachedDevice {
+                remote,
+                home: self.devices.home(device),
+                _held: None,
+            }));
+        };
+        if let Some(rest) = self.devices.returning(device) {
+            self.devices.returned(device, rest).await;
+        }
+        let Some(held) = keeper.hold(device, Asks::Owner).await? else {
+            return Ok(None);
+        };
+        let home = self.devices.home(device);
+        let remote = self
+            .devices
+            .machine_device(device, home.clone().unwrap_or_default(), held.per_operation.clone());
+        Ok(Some(ReachedDevice {
+            remote,
+            home,
+            _held: Some(held),
+        }))
+    }
+
     /// The conversations with a live subagent that works on `device`
     /// (`crates/agent-server/src/node/mod.rs`): a runner's welcome names them
-    /// among those the device holds, though their records may name another.
-    pub(crate) fn conversations_with_agents_on(&self, device: &DeviceId) -> Vec<ConversationId> {
+    /// among those the device holds, though their records may name another,
+    /// and whoever stops the device counts them among those that use it.
+    pub fn conversations_with_agents_on(&self, device: &DeviceId) -> Vec<ConversationId> {
         self.agent
             .live_roots()
             .into_iter()

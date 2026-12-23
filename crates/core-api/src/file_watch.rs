@@ -42,12 +42,11 @@ pub(crate) async fn open(state: &Api, user: &UserId, id: &str) -> Result<Opened,
 
 /// A device's folder dialog's watch, through device access
 /// (`crates/core-device-access/src/lib.rs`). A device that is not the
-/// caller's paired device is refused; one whose runner is not connected is
+/// caller's is refused; one whose runner is not connected is
 /// answered on the lane, with `offline`.
 pub(crate) async fn open_device(state: &Api, user: &UserId, id: &str) -> Result<Opened, ApiError> {
-    // The Cloud's too, for a project on the Cloud; a stopped Cloud is
-    // answered `offline`, never woken.
-    let device = owned_device(state, user, id, None).await?.id;
+    // A stopped device is answered `offline`, never started.
+    let device = owned_device(state, user, id).await?.id;
     let opened = {
         let device = device.clone();
         state

@@ -13,7 +13,7 @@ use serde_json::Value;
 use serde_with::rust::{double_option, unwrap_or_skip};
 
 use crate::conversations::{
-    ConversationMetadata, ConversationPatch, ConversationStatus, ConversationTarget, FieldResult, FirstMessageAnswer,
+    ConversationMetadata, ConversationPatch, ConversationStatus, FieldResult, FirstMessageAnswer,
     ModelChoice, PatchField,
 };
 use crate::error::ErrorCode;
@@ -54,15 +54,6 @@ pub enum ListedTarget {
         #[garde(skip)]
         project_id: ProjectId,
     },
-}
-
-impl From<ConversationTarget> for ListedTarget {
-    fn from(target: ConversationTarget) -> Self {
-        match target {
-            ConversationTarget::Cloud { path } => Self::Cloud { path },
-            ConversationTarget::Device { device_id, path } => Self::Device { device_id, path },
-        }
-    }
 }
 
 /// `POST /conversations`: the id the web app chose for a new conversation,

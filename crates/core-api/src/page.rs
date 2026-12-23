@@ -38,7 +38,7 @@ use jush_core::conversation::LaneSide;
 use jush_core::services::CoreServices;
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::connection::{CONNECT_ROUTE, LaneTarget};
-use jush_web_api_protocol::conversations::{ConversationMetadata, ConversationPatch, ConversationSummary, ConversationTarget};
+use jush_web_api_protocol::conversations::{ConversationMetadata, ConversationPatch, ConversationSummary};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
 use jush_web_api_protocol::page::{PageAnswer, PageOperation};
@@ -331,7 +331,8 @@ pub(crate) fn lane(scope: &PageScope, target: &LaneTarget, services: &CoreServic
         LaneTarget::DeviceWatch { .. } => scope.needs(Some(PageOperation::ChooseDevice)),
         LaneTarget::Signaling { .. }
         | LaneTarget::Debug { .. }
-        | LaneTarget::Plugin { .. } => Err(ApiError::forbidden(
+        | LaneTarget::Plugin { .. }
+        | LaneTarget::Devices => Err(ApiError::forbidden(
             "A program's page opens only its conversation's lanes",
         )),
     }
@@ -474,16 +475,14 @@ impl Beside {
         let Some(record) = core.store().conversation(scope.conversation.clone()).await? else {
             return Ok(Self::default());
         };
-        let summary = core.conversation_summary(record.clone()).await?;
+        let target = record.target.device.clone();
         let metadata = core.conversation_metadata(record).await?;
         let mut beside = Self {
             devices: metadata.devices.devices.iter().map(|attached| attached.device_id.clone()).collect(),
             provider: metadata.model.as_ref().map(|model| model.provider_id.clone()),
             model: metadata.model.as_ref().map(|model| model.model_id.clone()),
         };
-        if let ConversationTarget::Device { device_id, .. } = &summary.target {
-            beside.devices.insert(device_id.clone());
-        }
+        beside.devices.insert(target);
         Ok(beside)
     }
 }
@@ -501,12 +500,12 @@ pub async fn state(scope: &PageScope, core: &Core, state: CoreState) -> Result<C
     Ok(CoreState {
         preferences: state.preferences,
         conversations,
+        devices: if scope.allows(PageOperation::ChooseDevice) {
+            state.devices
+        } else {
+            state.devices.into_iter().filter(|device| beside.devices.contains(&device.id)).collect()
+        },
         shared: SharedState {
-            devices: if scope.allows(PageOperation::ChooseDevice) {
-                shared.devices
-            } else {
-                shared.devices.into_iter().filter(|device| beside.devices.contains(&device.id)).collect()
-            },
             providers: providers(scope, &beside, shared.providers),
             models: models(scope, &beside, shared.models),
             plugin_states: plugin_states(scope, shared.plugin_states),
@@ -549,6 +548,7 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
             models: models(scope, &beside, catalog),
         }),
         SyncEvent::ListedConversation { .. }
+        | SyncEvent::ListedDevices { .. }
         | SyncEvent::PagePreferences { .. }
         | SyncEvent::ConversationOrder { .. }
         | SyncEvent::Workspaces { .. }

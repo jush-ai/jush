@@ -28,7 +28,7 @@ use crate::error::ApiError;
 use crate::caller::Principal;
 use crate::request_id;
 use crate::providers::{managed, reserve, scoped};
-use jush_core_device_access::cloud::cloud_of;
+use jush_core_device_access::account_machines::machines_of;
 use jush_web_api_protocol::proxies::Through;
 use jush_core_providers::vault::entries::Vault;
 use jush_core::services::CoreServices;
@@ -97,15 +97,15 @@ pub(crate) async fn remove(
 }
 
 /// Refuses a sign-in through a proxy where no machine runs behind one: a
-/// core with no Cloud runs no machines, and a server's machine manager may
+/// program's core runs no machines, and a server's machine manager may
 /// not support proxies.
 async fn proxies_available(state: &Api, user: &UserId) -> Result<(), ApiError> {
     let unavailable = state
         .shards
         .of(user)
         .call(|core, _| async move {
-            match cloud_of(&*core) {
-                Ok(cloud) => cloud.proxies_unavailable(),
+            match machines_of(&*core) {
+                Ok(machines) => machines.proxies_unavailable(),
                 Err(_) => Some("it runs no machines".to_owned()),
             }
         })

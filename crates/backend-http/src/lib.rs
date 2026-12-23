@@ -32,6 +32,7 @@ mod auth;
 mod cloud;
 mod conversations;
 mod cookies;
+mod devices;
 mod diagnostics;
 mod drafts;
 mod gate;
@@ -469,6 +470,10 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/storage", get(storage::read))
         .route("/storage/rules", put(storage::set_rules))
         .route("/storage/log", put(storage::set_log))
+        .route("/devices", get(devices::list))
+        .route("/devices/claim", post(devices::claim))
+        .route("/devices/{id}", delete(devices::revoke).patch(devices::change))
+        .route("/devices/{id}/elevation", post(devices::elevate))
         .route("/devices/{id}/storage", post(storage::device))
         .route("/users", get(users::list).post(users::create))
         .route("/users/{id}", patch(users::change))

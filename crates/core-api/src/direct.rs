@@ -1,7 +1,7 @@
 //! The signaling lane of a direct channel
 //! (`crates/runner-direct/src/lib.rs`).
 //!
-//! The backend introduces the page to its paired device's runner, through
+//! The backend introduces the page to a device's runner, through
 //! device access, and is the only check. It relays:
 //!
 //! - each offer to the runner and its answer to the page;
@@ -26,7 +26,7 @@ use jush_runner_client::{DirectAnswer, PeerEvent};
 use jush_core_devices::command_context::{Reported, reported};
 use jush_core::lane::{Lane, LaneClose, LaneEnd, LaneMessage, LaneReader};
 use jush_runner_protocol::direct::{CONNECT_TIMEOUT, Introduced, Introduction, OfferRefusal};
-use jush_web_api_protocol::devices::{DeviceKind, DirectMessage, DirectPeer, DirectRequest, Unanswered};
+use jush_web_api_protocol::devices::{DeviceRoute, DirectMessage, DirectPeer, DirectRequest, Unanswered};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{DeviceId, UserId};
 use futures_util::future::BoxFuture;
@@ -44,15 +44,15 @@ use crate::error::ApiError;
 const ANSWER_TIMEOUT: Duration = CONNECT_TIMEOUT;
 
 /// The signaling of the caller's device `id`: a device that is not the
-/// caller's is refused 404, the Cloud 409 `not_a_paired_device`, and a paired
-/// device without a connected runner 409 `device_offline`.
+/// caller's is refused 404, one reached through the server alone 409
+/// `not_a_paired_device`, and a device without a connected runner 409 `device_offline`.
 pub(crate) async fn open(state: &Api, user: &UserId, id: &str) -> Result<Opened, ApiError> {
-    let device = owned_device(state, user, id, None).await?;
-    if device.kind == DeviceKind::Managed {
+    let device = owned_device(state, user, id).await?;
+    if device.route == DeviceRoute::Server {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::NotAPairedDevice,
-            "A direct channel reaches a paired device, not the Cloud",
+            "This device is reached through the server alone",
         ));
     }
     let device = device.id;

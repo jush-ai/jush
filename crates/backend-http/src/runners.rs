@@ -13,6 +13,8 @@ use axum_extra::TypedHeader;
 use axum_extra::headers::Authorization;
 use axum_extra::headers::authorization::Bearer;
 use jush_backend_database::accounts::TokenHash;
+use jush_backend_product_store::devices::DeviceOrigin;
+use jush_backend_user_shard::devices::updates::runner_updating;
 use jush_core_api::error::ApiError;
 use jush_core_api::peer::Peer;
 use jush_core_api::runners::{RunnerDevice, RunnerOf};
@@ -22,7 +24,6 @@ use jush_runner_protocol::release::{RELEASE_HEADER, RunnerUpdate, TARGET_HEADER,
 use jush_runner_protocol::renamed;
 use jush_runner_protocol::values::DeviceToken;
 use jush_runner_protocol::wire::LINK_FRAME_BYTES;
-use jush_web_api_protocol::devices::DeviceKind;
 use tracing::Instrument as _;
 
 use super::AppState;
@@ -111,11 +112,11 @@ pub(super) async fn paired_device(state: &AppState, headers: &HeaderMap) -> Opti
         let Some((id, owner)) = services.control.device_by_token(TokenHash::of(token.expose())).await? else {
             return Ok(None);
         };
-        let device = services.stores.of(&owner).await?.device(id).await?;
+        let device = services.product_stores.of(&owner).await?.device(id).await?;
         Ok::<_, StorageError>(device.map(|device| (owner, device)))
     };
     match read.await {
-        Ok(Some((owner, device))) if device.kind == DeviceKind::User => Some(RunnerDevice { owner, id: device.id }),
+        Ok(Some((owner, device))) if device.origin == DeviceOrigin::Paired => Some(RunnerDevice { owner, id: device.id }),
         Ok(_) => None,
         Err(error) => {
             // What the device's runner asked for goes ahead; its device shows
@@ -141,7 +142,7 @@ async fn updating(state: &AppState, headers: &HeaderMap) {
     let shown = state
         .api.shards
         .of(&device.owner)
-        .call(move |core, _| async move { core.runner_updating(&id) })
+        .call(move |core, _| async move { runner_updating(&core, &id) })
         .await;
     // A closing backend shows nothing more.
     let _ = shown;

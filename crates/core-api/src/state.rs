@@ -73,7 +73,6 @@ pub async fn read(State(state): State<Api>, CallerOf(caller): CallerOf) -> Resul
 struct PartTimes {
     providers: u64,
     models: u64,
-    devices: u64,
     plugins: u64,
     plugin_states: u64,
     manages: u64,
@@ -97,6 +96,7 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
     let shared = shared_state(core).await?;
     let preferences = core.store().preferences().await?;
     let started = Instant::now();
+    let devices = core.device_list().await?;
     let conversations = core.conversation_summaries().await?;
     tracing::info!(
         event = "state.conversations_read",
@@ -107,12 +107,13 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
     Ok(CoreState {
         shared,
         preferences,
+        devices,
         conversations,
     })
 }
 
-/// The core's part of the product state without its preferences and its
-/// conversations, which a server joins with its own, read on `core`.
+/// The core's part of the product state without its preferences, its devices
+/// and its conversations, which a server joins with its own, read on `core`.
 ///
 /// It logs how long each part took, which a page with no offline copy waits
 /// for before it shows anything.
@@ -129,7 +130,6 @@ pub async fn shared_state(core: &Core) -> Result<SharedState, StateError> {
     let logins = services.logins.listed(core.user());
     let providers = timed(&mut ms.providers, provider_states(core)).await?;
     let models = timed(&mut ms.models, services.known_model_catalog(core.user())).await?;
-    let devices = timed(&mut ms.devices, core.device_list()).await?;
     let plugins = timed(&mut ms.plugins, core.plugins().entries()).await.map_err(StorageError::from)?;
     let plugin_states = timed(&mut ms.plugin_states, core.plugins().page_states()).await?;
     let manages = timed(&mut ms.manages, services.vault.managed_kinds(core.user())).await?;
@@ -139,7 +139,6 @@ pub async fn shared_state(core: &Core) -> Result<SharedState, StateError> {
         providers_ms = ms.providers,
         providers = providers.len(),
         models_ms = ms.models,
-        devices_ms = ms.devices,
         plugins_ms = ms.plugins,
         plugins = plugins.len(),
         plugin_states_ms = ms.plugin_states,
@@ -153,7 +152,6 @@ pub async fn shared_state(core: &Core) -> Result<SharedState, StateError> {
         manages,
         providers,
         models,
-        devices,
         stun_urls: services.stun.clone(),
         logins,
         plugins,

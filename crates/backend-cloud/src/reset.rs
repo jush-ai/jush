@@ -54,6 +54,10 @@ use crate::{CloudServices, CloudCore};
 /// for: the operation failed, and a retry boots the Cloud.
 const RECOVERED: &str = "Reset disks recovered. Retry to start Cloud.";
 
+/// What the agents of the conversations that reach a Cloud learn once it was
+/// reset.
+const RESET: &str = "Cloud was reset: system packages and configuration were rebuilt from the base image. Files under /home remain. Running processes, temporary files, and previous shell state are gone; check the environment before continuing.";
+
 impl dyn CloudCore {
     /// Admits the reset `id` of the user's Cloud, or answers the one of that
     /// id: the same operation while it runs or once it is ready, and a failed
@@ -200,7 +204,7 @@ impl dyn CloudCore {
             let _ = transition.await;
         }
         let hold = self.cloud_services().tuning.reset_hold;
-        let uses = self.cloud_uses().await?;
+        let uses = self.store().device_uses(device.clone()).await?;
         let _held = self.hold_uses_for_reset(&uses, hold).await?;
         // The runner flushes, best effort, and goes: every command still
         // running on the Cloud ends with it.
@@ -222,7 +226,7 @@ impl dyn CloudCore {
             .machines
             .call(reset_params(machine, &operation, capacity))
             .await.map_err(machines_failed)?;
-        self.store().announce_cloud_reset(operation.id.clone()).await?;
+        self.announce_device(device.clone(), operation.id.to_string(), RESET).await?;
         machine.clear_deaths();
         self.record_phase(machine, &operation, ResetPhase::Booting, None)
             .await?;
@@ -301,7 +305,7 @@ pub async fn recover_clouds(
         };
         // The reset stops a sandbox that still runs before its disk step.
         cloud.machines.call(params).await?;
-        store.announce_cloud_reset(operation.id.clone()).await?;
+        store.announce_device(device.clone(), operation.id.to_string(), RESET.to_owned()).await?;
         let failed = ManagedOperation {
             phase: ResetPhase::Failed,
             error: Some(RECOVERED.to_owned()),

@@ -84,7 +84,7 @@
 use jush_core_store::conversation_index::{
     ChangeOutcome, ConversationRecord, RecordChange, SwitchEnds, SwitchWrite, TargetSwitch, WorkRelease,
 };
-use jush_core_store::{Selection, Unselectable};
+use jush_core_store::DeviceUnknown;
 use jush_core_store::StorageError;
 use jush_shared_gates::Reservation;
 use jush_web_api_protocol::conversations::ConversationTarget;
@@ -111,23 +111,15 @@ pub enum ChangeRefusal {
     ModelNotFound,
     #[error(transparent)]
     SettingUnavailable(#[from] jush_shared_types::UnavailableSetting),
-    /// The Cloud, the destination, did not answer.
-    #[error(transparent)]
-    Cloud(#[from] crate::cloud::CloudError),
     /// An effort or a tier for a conversation without a model.
     #[error("Choose a model for the conversation first")]
     ModelNotSelected,
     /// The live tree could not get a runtime for the new model.
     #[error("The model cannot run: {0}")]
     Runtime(String),
-    /// The destination names a device the user did not pair.
+    /// The destination names a device the core does not have.
     #[error("No such device")]
     DeviceNotFound,
-    /// The destination is on a device whose runner never reported its
-    /// home, so whether it is the home is unknown
-    /// (`crates/core-store/src/selection.rs`).
-    #[error("The device has not connected yet; connect it, then move the conversation there")]
-    DeviceHomeUnknown,
     /// The destination's device is not connected, so its directory cannot
     /// be resolved (`crates/core-store/src/selection.rs`).
     #[error("{0}")]
@@ -176,10 +168,8 @@ impl ChangeRefusal {
             Self::ProviderNotFound => (ErrorCode::ProviderNotFound, 404),
             Self::ModelNotFound => (ErrorCode::ModelNotFound, 404),
             Self::SettingUnavailable(_) => (ErrorCode::SettingUnavailable, 409),
-            Self::Cloud(error) => error.code(),
             Self::ModelNotSelected => (ErrorCode::ModelNotSelected, 409),
             Self::DeviceNotFound => (ErrorCode::DeviceNotFound, 404),
-            Self::DeviceHomeUnknown => (ErrorCode::DeviceHomeUnknown, 409),
             Self::DeviceOffline(_) => (ErrorCode::DeviceOffline, 409),
             Self::NotADirectory(_) => (ErrorCode::FsNotFound, 404),
             Self::DeviceFailed(_) => (ErrorCode::DeviceOperationFailed, 502),
@@ -191,12 +181,9 @@ impl ChangeRefusal {
     }
 }
 
-impl From<Unselectable> for ChangeRefusal {
-    fn from(reason: Unselectable) -> Self {
-        match reason {
-            Unselectable::DeviceNotFound => Self::DeviceNotFound,
-            Unselectable::HomeUnknown => Self::DeviceHomeUnknown,
-        }
+impl From<DeviceUnknown> for ChangeRefusal {
+    fn from(DeviceUnknown: DeviceUnknown) -> Self {
+        Self::DeviceNotFound
     }
 }
 
@@ -276,36 +263,6 @@ impl dyn DeviceCore + '_ {
         }
     }
 
-    /// The selection `to` names for the conversation `record`, as its
-    /// switch would make it, without making anything: the conversation's
-    /// own selection when the switch would change nothing.
-    pub async fn selection_for(
-        &self,
-        record: &ConversationRecord,
-        to: &ConversationTarget,
-    ) -> Result<Selection, ChangeRefusal> {
-        Ok(self
-            .store()
-            .selection_for(record.id.clone(), to.clone())
-            .await??)
-    }
-
-    /// The device a move to `to` reaches; none for the Cloud before its first
-    /// use made its device.
-    async fn destination_device(
-        &self,
-        to: &ConversationTarget,
-    ) -> Result<Option<DeviceId>, ChangeRefusal> {
-        let store = self.store();
-        Ok(match to {
-            ConversationTarget::Cloud { .. } => store
-                .managed_device()
-                .await?
-                .map(|device| device.id),
-            ConversationTarget::Device { device_id, .. } => Some(device_id.clone()),
-        })
-    }
-
     /// A move's commit (§ steps 3 and 4), its destination `to` checked:
     ///
     /// - The device it leaves stays attached where it was left.
@@ -327,10 +284,9 @@ impl dyn DeviceCore + '_ {
             return Err(ChangeRefusal::NotFound);
         }
         let from = self.resolve_target(expected).await?;
-        let arriving = self.destination_device(&to).await?;
         let ends = SwitchEnds {
-            departed: from.device().cloned().map(|device| (device, from.path().to_owned())),
-            arriving,
+            departed: (from.device.clone(), from.path.clone()),
+            arriving: to.device.clone(),
         };
         match store
             .switch_conversation_target(expected.id.clone(), expected.target.clone(), from, to, ends)
@@ -339,7 +295,7 @@ impl dyn DeviceCore + '_ {
             SwitchWrite::Switched { switch, revision } => Ok(Some(Switched { switch, revision })),
             SwitchWrite::Unchanged => Ok(None),
             SwitchWrite::Conflict => Err(ChangeRefusal::Conflict),
-            SwitchWrite::Unselectable(reason) => Err(reason.into()),
+            SwitchWrite::DeviceUnknown => Err(DeviceUnknown.into()),
         }
     }
 
@@ -351,15 +307,7 @@ impl dyn DeviceCore + '_ {
     pub async fn release_departed(&self, id: &ConversationId, device: &DeviceId) {
         self.conversations().slot(id).jobs_ended_on(device).await;
         let primary = match self.store().conversation(id.clone()).await {
-            Ok(Some(record)) => match self.resolve_target(&record).await {
-                Ok(target) => target.device().cloned(),
-                // As for a record that cannot be read: where the conversation
-                // runs now is not known.
-                Err(error) => {
-                    tracing::warn!(event = "conversation_move.target_unresolved", conversation = %id, %error, "a moved conversation's target cannot be resolved");
-                    return;
-                }
-            },
+            Ok(Some(record)) => record.target.device,
             // A conversation deleted meanwhile was released by its deletion.
             Ok(None) => return,
             // Releasing a device the conversation runs on again would only end
@@ -373,7 +321,7 @@ impl dyn DeviceCore + '_ {
             .agent_placements(id)
             .iter()
             .any(|placement| placement.device.as_deref() == Some(device.as_str()));
-        if primary.as_ref() != Some(device) && !subagent_there {
+        if primary != *device && !subagent_there {
             self.tell_release(id, std::slice::from_ref(device), false);
         }
     }

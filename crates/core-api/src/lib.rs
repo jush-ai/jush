@@ -34,6 +34,7 @@ pub mod content;
 pub mod conversations;
 mod cost;
 pub mod debug;
+pub mod device_lanes;
 pub mod devices;
 mod direct;
 pub mod error;
@@ -77,10 +78,11 @@ use axum::routing::{delete, get, patch, post, put};
 
 use crate::api::Api;
 
-/// What a program asks its core of its preferences, and of its conversations
-/// as a whole: their list, their creation, changes and deletion, and what it
-/// has the core do beside one. A product that keeps a list and preferences of
-/// its own answers these itself, as Jush's server does.
+/// What a program asks its core of its preferences, of its conversations as
+/// a whole (their list, their creation, changes and deletion, and what it has
+/// the core do beside one), and of its devices as records. A product that
+/// keeps lists and preferences of its own answers these itself, as Jush's
+/// server does.
 pub fn program_routes() -> Router<Api> {
     Router::new()
         .route(
@@ -97,6 +99,11 @@ pub fn program_routes() -> Router<Api> {
         .route("/conversations/{id}/fork", post(conversations::fork))
         .route("/conversations/{id}/release", post(conversations::release))
         .route("/conversations/{id}/small-requests", post(models::ask))
+        .route("/devices", get(devices::list))
+        .route("/devices/{id}", patch(devices::update).delete(devices::remove))
+        .route("/devices/{id}/online", get(devices::online))
+        .route("/devices/{id}/token", post(devices::token))
+        .route("/devices/{id}/announcements", post(devices::announce))
         // The reads' caching (`revalidate.rs`): the routes' answers only.
         .layer(middleware::from_fn(revalidate::reads))
 }
@@ -190,10 +197,6 @@ pub fn routes() -> Router<Api> {
         .route("/subagents", put(subagents::switch))
         .route("/subagents/profiles", post(subagents::create))
         .route("/subagents/profiles/{id}", patch(subagents::patch).delete(subagents::delete))
-        .route("/devices", get(devices::list))
-        .route("/devices/claim", post(devices::claim))
-        .route("/devices/{id}", delete(devices::revoke).patch(devices::change))
-        .route("/devices/{id}/elevation", post(devices::elevate))
         .route("/devices/{id}/exec", post(devices::exec))
         .route("/devices/{id}/fs", get(devices::browse).post(devices::make_directory))
         .route("/devices/{id}/fs/drives", get(devices::drives))

@@ -72,6 +72,7 @@ impl Caller for SessionCaller {
             | LaneTarget::DeviceWatch { .. }
             | LaneTarget::Signaling { .. }
             | LaneTarget::Debug { .. }
+            | LaneTarget::Devices
             | LaneTarget::Plugin { .. } => None,
         };
         Box::pin(async move {

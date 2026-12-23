@@ -59,6 +59,9 @@ pub enum LaneTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
     },
+    /// The core's calls of the program that starts and stops its devices
+    /// (`crate::devices::DeviceCall`); only a program opens it.
+    Devices,
 }
 
 /// Why the backend refused a lane's open: the status and the error answer a

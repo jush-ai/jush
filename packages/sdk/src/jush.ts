@@ -13,6 +13,7 @@ import {
 } from '@jush-agent/protocol'
 import { binaries } from './binaries'
 import { Core } from './core'
+import { declaredDevices, type DeviceHandlers } from './devices'
 import type { Plugin } from './plugin'
 import { Process } from './process'
 import { PROCESS_ORIGIN, refusal, segment } from './routes'
@@ -34,6 +35,12 @@ export interface JushOptions {
    * Without it, a plugin's sign-in is refused.
    */
   addresses?: ProgramAddresses
+  /**
+   * How the program starts the devices of its cores as work needs them, and
+   * stops them once nobody uses them. Without it, work on a device that no
+   * runner serves waits for one.
+   */
+  devices?: DeviceHandlers
 }
 
 /** How Jush connects to a process that runs on its own, `jush-core serve`. */
@@ -61,6 +68,12 @@ export interface JushConnection {
    * connection declared stay.
    */
   addresses?: ProgramAddresses
+  /**
+   * How the program starts and stops the devices of the process's cores, in
+   * place of what was declared before; without it, what another connection
+   * declared stays.
+   */
+  devices?: DeviceHandlers
 }
 
 /** The return of a plugin's sign-in, which the vendor sends the browser to. */
@@ -95,6 +108,7 @@ export class Jush {
     /** The version the program's plugins are; none for their current one. */
     private readonly pluginVersion: string | undefined,
     private readonly addresses: ProgramAddresses | undefined,
+    private readonly devices: DeviceHandlers | undefined,
     /** The package's own runner, which a device spawns with no command. */
     private readonly runner: () => string,
     /** Whether the process is the program's own, which ends with it. */
@@ -107,12 +121,20 @@ export class Jush {
   static async start(options: JushOptions = {}): Promise<Jush> {
     const found = binaries()
     const process = Process.start({ executable: found.core, release: found.release })
-    return Jush.greeted(new Jush(process, options.plugins ?? [], options.pluginVersion, options.addresses, () => found.runner, true))
+    return Jush.greeted(new Jush(
+      process,
+      options.plugins ?? [],
+      options.pluginVersion,
+      options.addresses,
+      options.devices,
+      () => found.runner,
+      true,
+    ))
   }
 
   /**
    * Connects to a process that runs on its own, and declares the program's
-   * addresses and plugins: the cores it holds, their conversations and
+   * addresses, plugins and devices: the cores it holds, their conversations and
    * their turns went on while the program was away. A connection made
    * again, as after the process restarted, declares them again and opens
    * the program's cores again before anything else.
@@ -125,6 +147,7 @@ export class Jush {
       connection.plugins ?? [],
       connection.pluginVersion,
       connection.addresses,
+      connection.devices,
       () => binaries().runner,
       false,
     ))
@@ -160,7 +183,7 @@ export class Jush {
       return opened
     }
     const core = new Core(
-      { process: this.process, id, dir: path, plugins: this.declared, pluginVersion: this.pluginVersion, runner: this.runner },
+      { process: this.process, id, dir: path, plugins: this.declared, pluginVersion: this.pluginVersion, devices: this.devices, runner: this.runner },
       async () => {
         this.cores.delete(id)
         await (await this.call('DELETE', `/cores/${segment(id)}`)).body?.cancel()
@@ -197,12 +220,16 @@ export class Jush {
 
   /**
    * What each connection to the process begins with: the program's
-   * addresses and plugins, then its cores, which a process that
+   * addresses, plugins and whether it starts and stops devices, then its cores, which a process that
    * restarted holds no longer.
    */
   private async greet(fetch: (request: Request) => Promise<Response>): Promise<void> {
     if (this.addresses !== undefined) {
       const response = await this.call('PUT', '/addresses', this.addresses, fetch)
+      await response.body?.cancel()
+    }
+    if (this.devices !== undefined) {
+      const response = await this.call('PUT', '/devices', declaredDevices(this.devices), fetch)
       await response.body?.cancel()
     }
     // A process of a release before versions has no route of a version,

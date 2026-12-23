@@ -182,10 +182,10 @@ impl PluginStore for CoreStore {
                 return Ok(None);
             };
             let target = self
-                .execution_target(record.id, record.target)
+                .execution_target(record.target)
                 .await
                 .map_err(StoreError::new)?;
-            Ok(target.device().cloned())
+            Ok(Some(target.device))
         }
         .boxed_local()
     }

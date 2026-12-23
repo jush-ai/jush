@@ -10,7 +10,7 @@ import { pageLog } from '@jush-agent/web-ui/infra/log'
 import {
   known,
   cloudResetAnswerSchema,
-  deviceAnswerSchema,
+  listedDeviceAnswerSchema,
   deviceElevationSchema,
   type CloudReset,
   type ChangeDevice,
@@ -116,9 +116,9 @@ export const useDeviceSettings = defineStore('device-settings', () => {
           signal: current.signal,
           ...jsonBody(body satisfies ChangeDevice),
         })
-        const { device } = await readResponse(response, deviceAnswerSchema)
+        const { device } = await readResponse(response, listedDeviceAnswerSchema)
         shown.land((read) => ({
-          type: 'devices',
+          type: 'listed_devices',
           devices: known(read.devices, 'devices').map((candidate) => candidate.id === device.id ? device : candidate),
         }))
       })

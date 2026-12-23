@@ -15,20 +15,19 @@ use jush_conversation_list_protocol::{ListAsk, ListedFacts, ListedProject, UserW
 use jush_core::Core;
 use jush_core::conversation::creation::ToldPlugins;
 use jush_core_device_access::root_of;
-use jush_core_store::Selection;
 use jush_core_store::StorageError;
-use jush_core_store::conversation_index::{ConversationRecord, ConversationStart, Creation};
+use jush_core_store::conversation_index::{ConversationStart, Creation};
 use jush_core_sync::Part;
 use jush_plugin_conversations::protocol::{ConversationRow, Created, ListedPage, ProjectRow, ToServer};
 use jush_plugin_interface::EndedTurn;
-use jush_web_api_protocol::conversations::{ConversationTarget, TurnOutcome};
-use jush_web_api_protocol::devices::DeviceKind;
+use jush_web_api_protocol::conversations::TurnOutcome;
 use jush_web_api_protocol::ids::{ConversationId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::listed::ListedTarget;
 use jush_web_api_protocol::search::{RESULTS_MAX, SearchText};
 use serde_json::Value;
 
-use super::conversations::{core_target, rename, with_row};
+use super::conversations::{rename, with_row};
+use super::targets::core_target;
 use super::lane::ARCHIVED;
 use super::search::{ListScope, entries, found_entries};
 use super::starting::remember_model_of;
@@ -277,10 +276,13 @@ async fn new(
                 .map_err(words)?
                 .filter(|project| !project.deleted)
                 .ok_or_else(|| format!("no project {id} (see `jush conversation projects`)"))?;
-            let target = core_target(core, &project.workspace, ListedTarget::Project { project_id: id }).await.map_err(words)?;
+            let place = ListedTarget::Project { project_id: project.id };
+            let target = core_target(core, &from, &project.workspace, Some(place)).await.map_err(words)?;
             (project.workspace, target)
         }
-        None => (row.workspace, place_of(core, &starting).await?),
+        // On the Cloud it shares the directory of the conversation that starts
+        // it, as a Fork does.
+        None => (row.workspace, starting.target.clone()),
     };
     let start = ConversationStart {
         target,
@@ -309,30 +311,4 @@ async fn new(
     }
     let title = list.store().conversation(id.clone()).await.ok().flatten().and_then(|row| row.title);
     Ok(Created { conversation: id, title })
-}
-
-/// Where `starting` works, as a new conversation is to start there: its
-/// device and directory, and on the Cloud its own directory, as a Fork keeps
-/// it.
-async fn place_of(core: &Core, starting: &ConversationRecord) -> Result<ConversationTarget, String> {
-    let resolved = core.device_core().resolve_target(starting).await.map_err(words)?;
-    Ok(match &starting.target {
-        Selection::Cloud { path: None } => ConversationTarget::Cloud {
-            path: Some(resolved.path().to_owned()),
-        },
-        selection => match selection.shown(&resolved) {
-            // A project on the Cloud is a directory of the Cloud's.
-            ConversationTarget::Device { device_id, path }
-                if core
-                    .store()
-                    .device(device_id.clone())
-                    .await
-                    .map_err(words)?
-                    .is_some_and(|device| device.kind == DeviceKind::Managed) =>
-            {
-                ConversationTarget::Cloud { path: Some(path) }
-            }
-            target => target,
-        },
-    })
 }

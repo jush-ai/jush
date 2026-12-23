@@ -1,32 +1,17 @@
-//! The Cloud as device access sees it: a device that whoever runs the core wakes
-//! and stops, whose admission an operation on it holds.
+//! The machines subscription accounts run on, as the core asks for them of
+//! whoever runs it.
 
 use jush_core_store::StorageError;
 use jush_core_store::devices::DeviceRecord;
-use jush_runner_client::{Admission, RemoteDevice};
-use jush_shared_gates::GateLease;
+use jush_runner_client::RemoteDevice;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::DeviceId;
 use futures_util::future::LocalBoxFuture;
 
-/// What device access asks of the Cloud.
-pub trait CloudDevice {
-    /// The Cloud's device, made on its first use.
-    fn cloud_device(&self) -> LocalBoxFuture<'_, Result<DeviceRecord, CloudError>>;
+use crate::keeper::{DeviceHold, StartError};
 
-    /// Takes the Cloud's admission: it wakes a stopped Cloud, joins a boot
-    /// under way, or waits for a running reset to finish.
-    fn admit_cloud<'a>(&'a self, device: &'a DeviceRecord) -> LocalBoxFuture<'a, Result<CloudAdmission, CloudError>>;
-
-    /// What each operation on the Cloud `device` takes, for one that holds no
-    /// admission of its own, as a command its runner took up.
-    fn operation_admission<'a>(&'a self, device: &'a DeviceRecord) -> LocalBoxFuture<'a, Result<Admission, StorageError>>;
-
-    /// The user's Cloud itself, made on its first use and woken when it is
-    /// stopped, for work that needs it rather than a conversation's files on
-    /// it.
-    fn machine_access(&self) -> LocalBoxFuture<'_, Result<MachineAccess, CloudError>>;
-
+/// The machines that run the accounts of the core's principal.
+pub trait AccountMachines {
     /// The Subscriptions machine, made on its first use and woken when it is
     /// stopped, for the core of the instance's master, whose record it is.
     fn subscriptions_access(&self) -> LocalBoxFuture<'_, Result<MachineAccess, CloudError>>;
@@ -56,15 +41,6 @@ pub trait CloudDevice {
     /// Why no machine can run behind a proxy, which a new use of one needs;
     /// none when machines can.
     fn proxies_unavailable(&self) -> Option<String>;
-
-    /// Admits nothing more and ends the Cloud's schedules, as the core
-    /// starts to close.
-    fn stop(&self);
-
-    /// Closes the Cloud once the core's agents are gone: a transition under
-    /// way finishes, and a running machine keeps running for whoever starts
-    /// the core next.
-    fn close(&self) -> LocalBoxFuture<'_, ()>;
 }
 
 /// A managed machine, running, and a device on it that starts in its home;
@@ -74,26 +50,27 @@ pub struct MachineAccess {
     pub remote: RemoteDevice,
     /// The home directory the machine's runner reported.
     pub home: String,
-    _admission: CloudAdmission,
+    _hold: DeviceHold,
 }
 
 impl MachineAccess {
-    pub fn new(device: DeviceRecord, remote: RemoteDevice, home: String, admission: CloudAdmission) -> Self {
+    pub fn new(device: DeviceRecord, remote: RemoteDevice, home: String, hold: DeviceHold) -> Self {
         Self {
             device,
             remote,
             home,
-            _admission: admission,
+            _hold: hold,
         }
     }
 }
 
-/// The Cloud of `core`'s starter.
-pub fn cloud_of(core: &(impl crate::DeviceCore + ?Sized)) -> Result<std::rc::Rc<dyn CloudDevice>, CloudError> {
-    core.cloud().ok_or(CloudError::Absent)
+/// The account machines of `core`'s starter.
+pub fn machines_of(core: &(impl crate::DeviceCore + ?Sized)) -> Result<std::rc::Rc<dyn AccountMachines>, CloudError> {
+    core.account_machines().ok_or(CloudError::Absent)
 }
 
-/// Why the Cloud admits no operation, or why one of its transitions failed.
+/// Why a managed machine, a Cloud among them, admits no operation, or why one
+/// of its transitions failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CloudError {
     /// Whoever runs the core runs no Cloud.
@@ -141,20 +118,13 @@ impl From<StorageError> for CloudError {
     }
 }
 
-/// A hold of the Cloud's admission: the Cloud keeps running while it is
-/// held, and each operation of a device made under it takes `per_operation`.
-pub struct CloudAdmission {
-    pub device: DeviceId,
-    pub per_operation: Admission,
-    _held: GateLease,
-}
-
-impl CloudAdmission {
-    pub fn new(device: DeviceId, per_operation: Admission, held: GateLease) -> Self {
+impl From<CloudError> for StartError {
+    fn from(error: CloudError) -> Self {
+        let (code, status) = error.code();
         Self {
-            device,
-            per_operation,
-            _held: held,
+            code,
+            status,
+            message: error.to_string(),
         }
     }
 }

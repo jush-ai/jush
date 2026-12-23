@@ -117,7 +117,7 @@ pub enum CoreServicesError {
 /// The services every core of this process shares: one set for all of a
 /// server's users' cores, one set for the cores a program's process opens.
 pub struct CoreServices {
-    /// Where runners and Cloud guests reach this backend, and where a
+    /// Where runners reach this backend, and where a
     /// borrowing server reaches an entry this one lends.
     pub public_url: PublicUrl,
     /// The wall clock the backend reads times from.

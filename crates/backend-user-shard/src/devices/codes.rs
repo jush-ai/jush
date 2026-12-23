@@ -1,14 +1,10 @@
-//! Pairing codes and device tokens (`crates/core-api/src/runner_socket.rs`). A
-//! pairing code is 128 random bits a waiting runner prints for its user, so
-//! guessing one is infeasible by its entropy alone; it is single use and
-//! short-lived by the pending claims' rules. A device token is 256 random
-//! bits in hexadecimal, which only the runner receives; storage keeps its
-//! SHA-256.
+//! Pairing codes: 128 random bits a waiting runner prints for its user, so
+//! guessing one is infeasible by its entropy alone; a code is single use and
+//! short-lived by the pending claims' rules (`claims.rs`).
 
 use std::sync::LazyLock;
 
 use data_encoding::{BitOrder, Encoding, Specification};
-use jush_runner_protocol::values::DeviceToken;
 
 /// Crockford's base32: no `I`, `L`, `O` or `U`, so a code reads aloud and
 /// types without confusion. Decoding takes either case, reads `O` as `0` and
@@ -63,10 +59,4 @@ impl ClaimCode {
             .collect();
         groups.join("-")
     }
-}
-
-/// A new device's credential.
-pub fn new_device_token() -> DeviceToken {
-    let bits: [u8; 32] = rand::random();
-    DeviceToken::try_from(hex::encode(bits)).expect("64 hexadecimal digits are a device token")
 }

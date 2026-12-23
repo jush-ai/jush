@@ -6,10 +6,11 @@
 //! | Who       | Routes                              | Credential           |
 //! | --------- | ----------------------------------- | -------------------- |
 //! | A program | `/plugins`, `/cores`, `/addresses`, | the process's token  |
-//! |           | `/sign-ins`, `/cores/{id}/api/...`  |                      |
-//! | A runner  | `/api/runner`, its pipes and the    | its device's token,  |
-//! |           | command packages' artifacts         | or none while it     |
-//! |           | (`runners.rs`)                      | waits to be paired   |
+//! |           | `/devices`, `/sign-ins`,            |                      |
+//! |           | `/cores/{id}/api/...`               |                      |
+//! | A runner  | `/api/runner`, its pipes and the    | its device's token   |
+//! |           | command packages' artifacts         |                      |
+//! |           | (`runners.rs`)                      |                      |
 //!
 //! No one else reaches it: the calls from outside reach the programs'
 //! own addresses.
@@ -51,7 +52,7 @@ pub async fn serve(
     release: Vec<PathBuf>,
     stop: impl Future<Output = ()>,
 ) -> Result<(), ProcessError> {
-    let process = Process::start(release, true).await?;
+    let process = Process::start(release).await?;
     let app = super::routes(process.clone())
         .merge(super::runners::routes(process.clone()))
         .layer(middleware::from_fn_with_state(Arc::new(Token(token)), authorize));

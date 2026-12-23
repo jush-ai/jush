@@ -7,6 +7,9 @@ use std::sync::Arc;
 use jush_backend_runners::prefetch::NextRelease;
 use jush_core::Core;
 use jush_runner_protocol::release::PrefetchState;
+use jush_web_api_protocol::devices::DeviceKind;
+
+use crate::devices::listed_devices;
 
 /// The download of the next runner release, on the user's core.
 #[expect(
@@ -22,7 +25,7 @@ pub trait RunnerPrefetch {
 
 impl RunnerPrefetch for Core {
     async fn prefetch(self: &Rc<Self>, next: Arc<NextRelease>) {
-        let devices = match self.store().paired_devices().await {
+        let devices = match listed_devices(self).await {
             Ok(devices) => devices,
             Err(error) => {
                 // Their runners download after the switch.
@@ -30,7 +33,7 @@ impl RunnerPrefetch for Core {
                 return;
             }
         };
-        for device in devices {
+        for device in devices.into_iter().filter(|device| device.kind == DeviceKind::User) {
             let Some(link) = self.devices().link(&device.id) else {
                 continue;
             };

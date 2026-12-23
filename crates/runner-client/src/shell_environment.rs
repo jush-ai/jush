@@ -69,8 +69,8 @@ use crate::{
 pub type DeviceJob<'a> = Box<dyn FnOnce(String) -> LocalBoxFuture<'a, ()> + 'a>;
 
 /// The product's device access around one job: it holds what the device needs,
-/// such as the conversation's file gate and a Cloud's admission, through the
-/// job's start, output and edit publication, and refuses when the
+/// such as the conversation's file gate and a kept device's admission, through
+/// the job's start, output and edit publication, and refuses when the
 /// conversation's device is no longer `device`. It gives the job the directory
 /// it starts in, which is `device`'s own under the name the device has for it by
 /// then. `cancel` ends its waits before
