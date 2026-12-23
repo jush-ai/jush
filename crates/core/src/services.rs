@@ -203,6 +203,13 @@ impl CoreServices {
             lifecycle,
             stun,
         } = settings;
+        jush_core_store::shares::register_block_tags(
+            plugins
+                .iter()
+                .chain(&offered_plugins)
+                .flat_map(|factory| factory.manifest().page.iter().flat_map(|page| &page.blocks))
+                .map(|block| block.tag.clone()),
+        );
         let served = packages.clone();
         let plugins = Arc::new(Plugins::new(plugins, offered_plugins, move |operation| {
             served.serves(&operation.package, &[operation.operation.as_str()])

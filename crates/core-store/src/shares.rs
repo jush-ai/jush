@@ -387,7 +387,7 @@ pub fn block_attachments(text: &TextBlock) -> BTreeSet<AttachmentNumber> {
 static BLOCK_TAGS: OnceLock<BTreeSet<String>> = OnceLock::new();
 
 /// Registers the tags of the plugins' reply blocks. The plugins are built
-/// into the backend, so every start in a process registers the same tags;
+/// into the program, so every start in a process registers the same tags;
 /// the first one's stay.
 pub fn register_block_tags(tags: impl IntoIterator<Item = String>) {
     let _ = BLOCK_TAGS.set(tags.into_iter().collect());

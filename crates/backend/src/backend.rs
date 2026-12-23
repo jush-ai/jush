@@ -459,13 +459,6 @@ impl Backend {
             .as_deref()
             .map(web_build)
             .transpose()?;
-        jush_core_store::shares::register_block_tags(
-            config
-                .plugins
-                .iter()
-                .flat_map(|factory| factory.manifest().page.iter().flat_map(|page| &page.blocks))
-                .map(|block| block.tag.clone()),
-        );
         let core = CoreSettings {
             families: config
                 .families
