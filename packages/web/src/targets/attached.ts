@@ -1,11 +1,12 @@
 import { PLUGIN, devicesStateSchema } from '@jush-agent/plugin-devices'
 import { usePluginStates } from '../plugins/states'
+import { deviceLabel, targetKindOf } from '../state/devices'
 import { useProduct } from '../state/product'
 
 /** A device a conversation has beside its own. */
 export interface AttachedDevice {
   deviceId: string
-  /** What the user calls it now. */
+  /** What pages call it now. */
   name: string
   /** The directory its commands start in; null for its home. */
   directory: string | null
@@ -22,6 +23,6 @@ export function attachedDevices(conversation: string): AttachedDevice[] {
   const devices = useProduct().snapshot?.devices ?? []
   return (state?.attached ?? []).flatMap(({ deviceId, directory }) => {
     const device = devices.find((candidate) => candidate.id === deviceId)
-    return device ? [{ deviceId, name: device.name, directory: directory ?? null }] : []
+    return device ? [{ deviceId, name: deviceLabel(targetKindOf(device), device), directory: directory ?? null }] : []
   })
 }

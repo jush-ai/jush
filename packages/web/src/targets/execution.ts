@@ -73,7 +73,8 @@ export function sessionDevices(
     }
     const device = devices.find((each) => each.id === agent.device)
     const offline = agent.device !== cloud && (device?.state ?? 'offline') === 'offline'
-    listed.push({ id: agent.device, name: device?.name ?? agent.device, primary: false, offline })
+    const name = device ? deviceLabel(targetKindOf(device), device) : agent.device
+    listed.push({ id: agent.device, name, primary: false, offline })
   }
   return listed
 }
