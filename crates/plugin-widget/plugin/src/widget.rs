@@ -3,7 +3,7 @@
 use jush_command_package_browser_protocol::browser::DrawResult;
 use jush_command_protocol::{MAX_MEDIUM_BYTES, MediumFacts};
 use jush_device_interface::{DeviceFile, DeviceRead, RpcInvocation, RpcPort};
-use jush_plugin_interface::{CallKind, PluginError, PluginPort, Scope, SourceBlock};
+use jush_plugin_interface::{CallKind, PluginError, PluginPort, Scope, SourceBlock, decode_args};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -33,7 +33,7 @@ const GUIDE: &str = include_str!("../guide/guide.md");
 /// Runs `create`: keeps the page, prints the widget's ID and frame, and
 /// shows the agent the widget light and dark.
 pub(crate) async fn create(invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
-    let args: CreateArgs = decode(invocation)?;
+    let args: CreateArgs = decode_args(invocation)?;
     let rpc = port.rpc();
     if !args.page.trim_start().starts_with('<') {
         rpc.stderr(format!("{CREATE}: the page is not HTML: it starts with no tag\n"))
@@ -156,7 +156,7 @@ async fn screenshots(
 
 /// Runs `guide`: the guide, or the page of the kind it names.
 pub(crate) async fn guide(invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
-    let args: GuideArgs = decode(invocation)?;
+    let args: GuideArgs = decode_args(invocation)?;
     let text = match args.kind {
         None => GUIDE,
         Some(Kind::Line) => include_str!("../guide/kinds/line.html"),
@@ -216,11 +216,6 @@ pub(crate) fn source_block(page: &str) -> Result<Option<SourceBlock>, PluginErro
         facts: serde_json::to_value(facts).map_err(PluginError::failed)?,
         document: page::bootstrapped(page, "", Tailwind::Served),
     }))
-}
-
-fn decode<T: serde::de::DeserializeOwned>(invocation: &RpcInvocation) -> Result<T, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
 }
 
 /// The guide's pages the gallery's replies and documents show, as the reply

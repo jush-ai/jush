@@ -14,9 +14,9 @@
 
 use jush_device_interface::RpcInvocation;
 use jush_plugin_interface::{
-    AudioAsk, AudioFileFormat, AudioOption, MadeAudio, PluginError, PluginPort, VoiceInfo,
+    AudioAsk, AudioFileFormat, AudioOption, MadeAudio, PluginError, PluginPort, VoiceInfo, decode_args,
 };
-use jush_plugin_media::{decode_args, models, prompt, refused, required_model};
+use jush_plugin_media::{models, prompt, refused, required_model};
 use jush_shared_types::audio::{self, AudioFacts, AudioFormat, Pcm};
 use jush_shared_types::output::{Cell, Table, note};
 use jush_shared_types::{AudioKind, MediaKind};

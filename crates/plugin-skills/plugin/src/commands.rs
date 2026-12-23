@@ -7,13 +7,11 @@ use std::rc::Rc;
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
 use jush_shared_types::output::{Cell, Table, warning};
 use jush_plugin_interface::{
-    CommandPlugin, Placement, PluginError, PluginPort, PortHandled,
+    CommandPlugin, Placement, PluginError, PluginPort, PortHandled, decode_args,
 };
 use jush_web_api_protocol::ids::ConversationId;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::origin::Origin;
 use crate::sources::{self, Source, SourceState};
@@ -148,11 +146,11 @@ pub(crate) async fn run(
         .map_err(|_| PluginError::failed("the command runs for no conversation"))?;
     let printed = match leaf.as_str() {
         "list" => list(state, &invocation, port, here).await?,
-        "add" => refusal(add(state, args(&invocation)?, port, here).await)?,
-        "update" => refusal(update(state, args(&invocation)?, port, here).await)?,
-        "remove" => refusal(remove(state, args(&invocation)?, port, here).await)?,
-        "enable" => refusal(switch(state, args(&invocation)?, port, here, true).await)?,
-        "disable" => refusal(switch(state, args(&invocation)?, port, here, false).await)?,
+        "add" => refusal(add(state, decode_args(&invocation)?, port, here).await)?,
+        "update" => refusal(update(state, decode_args(&invocation)?, port, here).await)?,
+        "remove" => refusal(remove(state, decode_args(&invocation)?, port, here).await)?,
+        "enable" => refusal(switch(state, decode_args(&invocation)?, port, here, true).await)?,
+        "disable" => refusal(switch(state, decode_args(&invocation)?, port, here, false).await)?,
         _ => return Err(PluginError::failed("no such skills command")),
     };
     let rpc = port.rpc();
@@ -174,12 +172,6 @@ fn refusal(result: Result<Printed, PluginError>) -> Result<Printed, PluginError>
         Err(PluginError::Port { refusal }) => Ok(Err(refusal.to_string())),
         result => result,
     }
-}
-
-fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone())).map_err(|error| {
-        PluginError::failed(format!("the arguments do not decode as declared: {error}"))
-    })
 }
 
 /// The id of the source `repository` names, which must be in Global or in

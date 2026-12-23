@@ -70,7 +70,7 @@ pub use conversations::{
     TurnError, TurnStanding,
     conversation_name, first_bytes, turn_end_words,
 };
-pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled};
+pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled, decode_args};
 pub use port::{
     CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
     DeviceFacts, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,

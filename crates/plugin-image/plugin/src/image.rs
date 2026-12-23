@@ -14,10 +14,10 @@ use std::io::Cursor;
 
 use jush_device_interface::RpcInvocation;
 use jush_plugin_interface::{
-    ImageAsk, ImageFormat as AskFormat, ImageGifAsk, ImageInput, ImageKind, PluginError, PluginPort,
+    ImageAsk, ImageFormat as AskFormat, ImageGifAsk, ImageInput, ImageKind, PluginError, PluginPort, decode_args,
 };
 use jush_plugin_media::{
-    decode_args, fits, fits_resolution, models, parse_aspect, parse_size, prompt, read_images,
+    fits, fits_resolution, models, parse_aspect, parse_size, prompt, read_images,
     read_mask, refused, required_model,
 };
 use jush_shared_types::MediaKind;

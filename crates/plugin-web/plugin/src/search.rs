@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use jush_device_interface::RpcInvocation;
 use jush_plugin_interface::{
-    PluginError, PluginPort, PortFailure, PortRefusal, Scope, WebFailure, WebResponse,
+    PluginError, PluginPort, PortFailure, PortRefusal, Scope, WebFailure, WebResponse, decode_args,
 };
 use futures_util::future::join_all;
 use schemars::JsonSchema;
@@ -240,10 +240,7 @@ pub(crate) async fn run(
     invocation: RpcInvocation,
     port: &PluginPort,
 ) -> Result<u8, PluginError> {
-    let args: SearchArgs = serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| {
-            PluginError::failed(format!("the arguments do not decode as declared: {error}"))
-        })?;
+    let args: SearchArgs = decode_args(&invocation)?;
     let found = match account::way(port).await? {
         Ok(way) => search(mcp, &way, &args, port).await,
         Err(failure) => Err(SearchError::Failed(failure)),

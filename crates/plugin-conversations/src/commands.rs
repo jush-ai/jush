@@ -16,7 +16,7 @@
 use jush_conversation_list_protocol::listed;
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
 use jush_plugin_interface::{
-    AgentFacts, CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name,
+    AgentFacts, CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name, decode_args,
 };
 use jush_shared_types::output::{self, Cell, Table, shell_word};
 use jush_shared_types::{Attribution, NodeId};
@@ -25,7 +25,6 @@ use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use jush_web_api_protocol::search::SearchText;
 use jush_web_api_protocol::text::Trimmed;
 use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -168,25 +167,20 @@ pub(crate) async fn run(state: &State, invocation: RpcInvocation, port: &PluginP
         .map_err(|_| PluginError::failed("the call names no conversation"))?;
     let leaf = invocation.path.last().map(String::as_str).unwrap_or_default();
     match leaf {
-        "rename" => rename(here, args(&invocation)?, port).await,
+        "rename" => rename(here, decode_args(&invocation)?, port).await,
         "projects" => {
-            let NoArgs {} = args(&invocation)?;
+            let NoArgs {} = decode_args(&invocation)?;
             projects(&invocation, port).await
         }
-        "list" => list(&invocation, args(&invocation)?, port).await,
-        "send" => send(state, &invocation, here, args(&invocation)?, port).await,
-        "new" => new(state, &invocation, here, args(&invocation)?, port).await,
-        "cost" => print_cost(&invocation, here, args(&invocation)?, port).await,
+        "list" => list(&invocation, decode_args(&invocation)?, port).await,
+        "send" => send(state, &invocation, here, decode_args(&invocation)?, port).await,
+        "new" => new(state, &invocation, here, decode_args(&invocation)?, port).await,
+        "cost" => print_cost(&invocation, here, decode_args(&invocation)?, port).await,
         leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
     }
 }
 
 /// The arguments of `invocation`, as its leaf declares them.
-fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
-}
-
 /// Arguments a command refuses, such as a blank title.
 fn refused(message: impl ToString) -> PluginError {
     PluginError::Usage { message: message.to_string() }

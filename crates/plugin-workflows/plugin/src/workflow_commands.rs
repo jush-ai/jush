@@ -7,7 +7,7 @@
 //! written.
 
 use jush_device_interface::{DeviceRead, GroupBuilder, LeafBuilder, RpcInvocation};
-use jush_plugin_interface::{PluginError, PluginPort, PortHandled};
+use jush_plugin_interface::{PluginError, PluginPort, PortHandled, decode_args};
 use jush_shared_types::output::{Cell, Fields, Table, warning};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use schemars::JsonSchema;
@@ -17,7 +17,7 @@ use crate::format::{WORKFLOW_FILE_MAX_BYTES, WORKFLOWS_HELP, parse_workflow};
 use crate::protocol::WorkflowChoice;
 use crate::search::{Workflows, workflow_text};
 use crate::store::Store;
-use crate::{args, offer, page, refused};
+use crate::{offer, page, refused};
 
 /// The `use` values of the menu's two items that are no project workflow.
 const GLOBAL: &str = "global";
@@ -138,11 +138,11 @@ pub(crate) async fn run(
 ) -> Result<u8, PluginError> {
     match invocation.path.last().map(String::as_str).unwrap_or_default() {
         "list" => {
-            let ListArgs {} = args(invocation)?;
+            let ListArgs {} = decode_args(invocation)?;
             list(store, invocation, conversation, port).await
         }
-        "check" => check(invocation, args(invocation)?, port).await,
-        "use" => use_workflow(store, invocation, conversation, args(invocation)?, port).await,
+        "check" => check(invocation, decode_args(invocation)?, port).await,
+        "use" => use_workflow(store, invocation, conversation, decode_args(invocation)?, port).await,
         leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
     }
 }

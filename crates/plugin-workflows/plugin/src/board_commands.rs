@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
-use jush_plugin_interface::{PluginError, PluginPort, PortHandled, Scope};
+use jush_plugin_interface::{PluginError, PluginPort, PortHandled, Scope, decode_args};
 use jush_shared_types::output::{Cell, Table};
 use jush_shared_types::{MAX_SAFE_INTEGER, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
@@ -19,7 +19,7 @@ use crate::board::{BoardAutoStamp, BoardCellValue, BoardColumn, BoardColumnType,
 use crate::page::{Lists, board, now};
 use crate::protocol::WorkflowChoice;
 use crate::store::{KeptBoard, KeptConversation, Store};
-use crate::{args, offer, refused};
+use crate::{offer, refused};
 
 const SUMMARY: &str = "Read and update this conversation's workflow-defined task board. Available to both the main agent and every subagent while the active workflow enables a board. Row updates are atomic per column so parallel agents do not overwrite each other. Place `<board />` on its own line in a reply to embed the live board directly in chat.";
 
@@ -114,14 +114,14 @@ pub(crate) async fn run(
 ) -> Result<u8, PluginError> {
     let call = Call { store, lists, invocation, conversation, port };
     match invocation.path.last().map(String::as_str).unwrap_or_default() {
-        "set" => set(&call, args(invocation)?).await,
-        "remove" => remove(&call, args(invocation)?).await,
+        "set" => set(&call, decode_args(invocation)?).await,
+        "remove" => remove(&call, decode_args(invocation)?).await,
         "clear" => {
-            let NoArgs {} = args(invocation)?;
+            let NoArgs {} = decode_args(invocation)?;
             clear(&call).await
         }
         "list" => {
-            let NoArgs {} = args(invocation)?;
+            let NoArgs {} = decode_args(invocation)?;
             list(&call).await
         }
         leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),

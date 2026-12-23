@@ -38,15 +38,13 @@ use std::collections::BTreeMap;
 
 use garde::Validate;
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
-use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, Scope};
+use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, Scope, decode_args};
 use jush_shared_types::output::{Cell, Fields, Table};
 use jush_shared_types::{Nullable, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, CredentialRequestId};
 use jush_web_api_protocol::text::Trimmed;
 use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::protocol::{CredentialField, FieldKind, Keep, distinct};
 use crate::requests::{Answer, Ask};
@@ -232,21 +230,16 @@ pub(crate) async fn run(state: &State, invocation: RpcInvocation, port: &PluginP
     let leaf = invocation.path.last().cloned().unwrap_or_default();
     match leaf.as_str() {
         "list" => {
-            let NoArgs {} = args(&invocation)?;
+            let NoArgs {} = decode_args(&invocation)?;
             list(&invocation, port).await
         }
-        "show" => show(args(&invocation)?, &invocation, port).await,
-        "request" => request(state, args(&invocation)?, &invocation, port).await,
-        "save" => save(state, args(&invocation)?, &invocation, port).await,
-        "read" => read(state, args(&invocation)?, port).await,
-        "remove" => remove(state, args(&invocation)?, port).await,
+        "show" => show(decode_args(&invocation)?, &invocation, port).await,
+        "request" => request(state, decode_args(&invocation)?, &invocation, port).await,
+        "save" => save(state, decode_args(&invocation)?, &invocation, port).await,
+        "read" => read(state, decode_args(&invocation)?, port).await,
+        "remove" => remove(state, decode_args(&invocation)?, port).await,
         leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
     }
-}
-
-fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
 }
 
 fn failed(message: impl ToString) -> PluginError {

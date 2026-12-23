@@ -8,6 +8,8 @@ use jush_device_interface::{
     CommandSet, GroupBuilder, RegisterError, RpcError, RpcHandler, RpcInvocation, RpcPort,
 };
 use futures_util::future::LocalBoxFuture;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::{
     Commands, JUSH_ROOT, JUSH_SUMMARY, Manifest, Placement, PluginError, PluginPort, Reply, Request, UserId,
@@ -145,6 +147,14 @@ impl CommandPlugin {
         self.commands.check(&invocation)?;
         Ok(())
     }
+}
+
+/// The arguments of `invocation` as the type its leaf declared as its input.
+/// Arguments that passed [`CommandPlugin::check`] always decode, unless the
+/// type has a rule its schema does not state.
+pub fn decode_args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
+    serde_json::from_value(Value::Object(invocation.args.clone()))
+        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
 }
 
 /// The handler of an `rpc` leaf its plugin answers itself, with the

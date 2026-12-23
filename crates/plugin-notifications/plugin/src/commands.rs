@@ -9,14 +9,12 @@
 //! dismissed it there.
 
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
-use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled};
+use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, decode_args};
 use jush_shared_types::output::{Fields, warning};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::push::PushMessage;
 use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::cards::Cards;
 use crate::{Notified, notify, reach};
@@ -95,18 +93,13 @@ fn notify_group() -> GroupBuilder {
 pub(crate) async fn run(cards: &Cards, invocation: RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
     let leaf = invocation.path.last().cloned().unwrap_or_default();
     match leaf.as_str() {
-        "send" => send(cards, args(&invocation)?, &invocation, port).await,
+        "send" => send(cards, decode_args(&invocation)?, &invocation, port).await,
         "status" => {
-            let NoArgs {} = args(&invocation)?;
+            let NoArgs {} = decode_args(&invocation)?;
             status(cards, &invocation, port).await
         }
         leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
     }
-}
-
-fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
 }
 
 fn conversation_of(invocation: &RpcInvocation) -> Result<ConversationId, PluginError> {

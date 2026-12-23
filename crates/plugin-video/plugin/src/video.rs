@@ -15,10 +15,10 @@
 use jush_device_interface::RpcInvocation;
 use jush_plugin_interface::{
     AskedVideo, ImageAspect, MadeVideo, PluginError, PluginPort, SentSource, VideoAsk, VideoChange, VideoResolution,
-    VideoSourceAsk, VideoStep,
+    VideoSourceAsk, VideoStep, decode_args,
 };
 use jush_plugin_media::{
-    decode_args, fits, models, parse_aspect, prompt, read_images, read_video, refused, required_model,
+    fits, models, parse_aspect, prompt, read_images, read_video, refused, required_model,
 };
 use jush_shared_types::{MediaKind, mp4};
 

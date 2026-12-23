@@ -124,11 +124,6 @@ fn params<P: DeserializeOwned>(params: Map<String, Value>) -> Result<P, PluginEr
 }
 
 /// The arguments of `invocation`, as its leaf declares them.
-fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
-}
-
 fn refused(message: impl Into<String>) -> PluginError {
     PluginError::Usage { message: message.into() }
 }

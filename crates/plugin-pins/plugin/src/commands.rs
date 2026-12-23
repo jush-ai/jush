@@ -3,13 +3,11 @@
 //! over the composer and controls only what the user sees.
 
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
-use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled};
+use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, decode_args};
 use jush_shared_types::{output::Table, text_tokens};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::context::{Document, PINNED_TOKENS_MAX, Unread, read_document};
 use crate::store::{Pinned, Store};
@@ -60,16 +58,11 @@ pub(crate) async fn run(store: &Store, invocation: RpcInvocation, port: &PluginP
         "add" => add(store, &invocation, &conversation, port).await,
         "remove" => remove(store, &invocation, &conversation, port).await,
         "list" => {
-            let NoArgs {} = args(&invocation)?;
+            let NoArgs {} = decode_args(&invocation)?;
             list(store, &conversation, port).await
         }
         leaf => Err(PluginError::failed(format!("the plugin has no command \"{leaf}\""))),
     }
-}
-
-fn args<A: DeserializeOwned>(invocation: &RpcInvocation) -> Result<A, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
 }
 
 fn refused(message: impl Into<String>) -> PluginError {
@@ -79,7 +72,7 @@ fn refused(message: impl Into<String>) -> PluginError {
 /// The device of a call the main agent made, and the absolute path its `path`
 /// names there.
 async fn place(invocation: &RpcInvocation, conversation: &ConversationId, port: &PluginPort) -> Result<(DeviceId, String), PluginError> {
-    let PathArgs { path } = args(invocation)?;
+    let PathArgs { path } = decode_args(invocation)?;
     // The main agent's id is its conversation's.
     if invocation.caller.as_ref().is_none_or(|caller| caller.node.as_str() != conversation.as_str()) {
         return Err(refused("only the main agent pins documents, which the user sees over the composer"));

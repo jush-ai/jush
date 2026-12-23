@@ -1,15 +1,12 @@
 //! A media call's input: its arguments, its model, its prompt, its images
 //! and its shape.
 
-use jush_device_interface::RpcInvocation;
 use jush_plugin_interface::{
     ImageAspect, ImageInput, ImageKind, ImageSizeAsk, PluginError, PluginPort, PortFailure, PortRefusal,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
 use jush_shared_types::{B64Bytes, MediaKind, mp4};
 use image::ImageFormat;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 /// The largest image a call sends: it is held whole in memory and sent to a
 /// vendor, whose APIs refuse an image over a few tens of megabytes.
@@ -22,12 +19,6 @@ pub const MAX_VIDEO_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The largest prompt read from stdin, which is held whole in memory.
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
-
-/// The invocation's arguments, as the leaf declared them.
-pub fn decode_args<T: DeserializeOwned>(invocation: &RpcInvocation) -> Result<T, PluginError> {
-    serde_json::from_value(Value::Object(invocation.args.clone()))
-        .map_err(|error| PluginError::failed(format!("the arguments do not decode as declared: {error}")))
-}
 
 /// The model the agent named: it always names one, so no media come from
 /// a model nobody chose.
