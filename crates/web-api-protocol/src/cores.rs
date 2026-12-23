@@ -13,6 +13,19 @@ use serde_with::rust::unwrap_or_skip;
 
 use crate::ids::UserId;
 
+/// `PUT /plugins/{id}` with `{ "builtIn": true }` in place of a manifest:
+/// adds the plugin `id` that the process's release builds in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddBuiltInPlugin {
+    #[garde(custom(is_true))]
+    pub built_in: bool,
+}
+
+fn is_true(value: &bool, (): &()) -> garde::Result {
+    if *value { Ok(()) } else { Err(garde::Error::new("must be true")) }
+}
+
 /// `POST /cores`: the directory of the core to open, made when it is absent
 /// or empty; a relative one is taken from the process's working directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]

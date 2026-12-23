@@ -49,7 +49,7 @@ import {
 } from '@jush-agent/protocol'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { conversationChanges, conversationFiles, type ConversationChanges, type ConversationFiles } from './files'
+import { conversationFiles, type ConversationFiles } from './files'
 import { conversationHistory, type ConversationHistory } from './history'
 import { content, type Input, type MessageOptions } from './input'
 import { ConversationPage, type PageOptions } from './page'
@@ -90,7 +90,18 @@ export type ForkOptions =
   | { through: string; before?: undefined; id?: string }
   | { before: string; through?: undefined; id?: string }
 
+let readRoutes: (conversation: Conversation) => CoreRoutes
+
+/** The routes `conversation` calls, which a built-in plugin's methods on one call too (`plugins.ts`). */
+export function routesOf(conversation: Conversation): CoreRoutes {
+  return readRoutes(conversation)
+}
+
 export class Conversation {
+  static {
+    readRoutes = (conversation) => conversation.routes
+  }
+
   private client: ConversationClient | null = null
   private opening: Promise<ConversationClient> | null = null
   /** The root's transcript, as the lane keeps it. */
@@ -109,8 +120,6 @@ export class Conversation {
   readonly sideQuestions: SideQuestions
   /** The files of the conversation's devices. */
   readonly files: ConversationFiles
-  /** The working tree's changes. */
-  readonly changes: ConversationChanges
   readonly plugins: ConversationPlugins
 
   constructor(
@@ -122,7 +131,6 @@ export class Conversation {
     this.history = conversationHistory(routes, id)
     this.sideQuestions = sideQuestions(routes, id)
     this.files = conversationFiles(routes, id)
-    this.changes = conversationChanges(routes, id)
     const plugin = (name: string) => `/conversations/${segment(id)}/plugins/${segment(name)}`
     this.plugins = {
       state: (name) => routes.json('GET', `${plugin(name)}/state`, pluginStateAnswerSchema),

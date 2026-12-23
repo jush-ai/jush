@@ -2,8 +2,9 @@
 
 Jush's agents in your program. The SDK starts `jush-core`, the process your
 program's cores run in, and gives your program the cores, their
-conversations, providers and devices, and plugins of your own whose commands
-the agents run, under `jush` or by names of their own.
+conversations, providers and devices, and plugins whose commands the agents
+run: Jush's, such as the browser, and your own, under `jush` or by names of
+their own.
 
 A core is one Jush: its conversations, provider entries, devices and
 settings, kept in a directory you choose. A team bot, for example, opens one
@@ -22,13 +23,15 @@ Deno. `zod` defines your plugins' command arguments.
 
 ## Quick start
 
-The following program opens a core, gives it an Anthropic API key and a
-device on your machine, and runs one turn:
+The following program opens a core whose agents edit files and read web
+pages, gives it an Anthropic API key and a device on your machine, and runs
+one turn:
 
 ```ts
 import { Jush } from '@jush-agent/sdk'
+import { file, web } from '@jush-agent/sdk/plugins'
 
-const jush = await Jush.start()
+const jush = await Jush.start({ plugins: [file, web] })
 const core = await jush.open('./data/team-a')
 
 const provider = await core.providers.create({
@@ -105,6 +108,8 @@ const core = await jush.open('/srv/bot/data/team-a')
   plugin's id stands: a new version of your program changes the commands
   of every conversation at once. A connection that passes `addresses`
   declares them in place of those before; one without them keeps them.
+- [Jush's plugins](#jushs-plugins) are shared: every core has each one that
+  any of your services adds, until the process ends.
 - `SIGTERM` or Ctrl-C stops the process, which closes every core. Your
   program connects again by itself once the process is back, declares its
   addresses and plugins and opens its cores again, and goes on.
@@ -485,16 +490,17 @@ from its next request, and `systemPrompt: null` gives Jush's back.
 
 `commands` lists the commands the conversation's agents have, Jush's and
 your plugins' alike, each by its path without `jush`: a group, such as
-`browser`, names every command under it, and a leaf, such as
-`conversation list`, names that one. Your plugin's commands are named by
-their group's name, not by the plugin's id. A command the list does not name
-is not in the agent's prompt, and running it answers as for a command that
-does not exist; a plugin the list names no command of gives no context
-either. `jush shell`, which reads what the shell tool cut short, stays
-whatever the list says. Without a list the agents have every command; with
-one, a command Jush adds later reaches the conversation only once its list
-names it. A command still follows the core's own switches. A change of the
-list reaches each agent from its next command.
+`browser`, names every command under it, and a leaf, such as `file view`,
+names that one. Your plugin's commands are named by their group's name, not by
+the plugin's id. A command the list does not name is not in the agent's
+prompt, and running it answers as for a command that does not exist; a plugin
+the list names no command of gives no context either. `jush shell`, which
+reads what the shell tool cut short, stays whatever the list says. Without a
+list the agents have every command, those of [the plugins you
+added](#plugins) included; with one, a command added later reaches the
+conversation only once its list names it, and a name that no command has yet
+gives nothing. A command still follows the core's own switches. A change of
+the list reaches each agent from its next command.
 
 ```ts
 const desk = await core.conversations.create({
@@ -624,8 +630,9 @@ await conversation.run([{ type: 'text', text: 'What does this receipt total?' },
   absent.
 - The agent sees the file as an attachment of the conversation, such as
   `<attachment id="a1" name="receipt.png" … />`. Nothing is written to the
-  device: the agent's commands fetch the file with `jush attachment
-  download`.
+  device: the agent fetches the file with `jush attachment download`, which
+  the plugin [`attachments`](#jushs-plugins) gives, or with a command of yours
+  that [saves an attachment](#sending-files-to-your-chat).
 - The core keeps an upload while a message holds it, so the same block can
   go in more messages. An upload no message holds may be removed once a day
   has passed since it was made, and a message that sends it after that
@@ -760,7 +767,62 @@ naming its place in the history and why:
 
 ## Plugins
 
-A plugin gives the agents commands that your program runs. The following
+A core has no plugin until your program adds it. Without any, its agents
+have `jush agent`, `jush history` and `jush shell`. Add Jush's plugins and
+your own in one list:
+
+```ts
+import { Jush } from '@jush-agent/sdk'
+import { browser, file, web } from '@jush-agent/sdk/plugins'
+
+const jush = await Jush.start({ plugins: [browser, file, web, chat] })
+```
+
+Every core of the process has them. `core.plugins.enable(plugin, false)` turns
+one off in one core, by its id, except `attachments`, which has no switch, and
+a conversation's [`commands`](#conversations) narrow what its agents have.
+
+### Jush's plugins
+
+`@jush-agent/sdk/plugins` exports the following:
+
+| Import | What it gives |
+| --- | --- |
+| `file` | `jush file edit` and `jush file view`: changes files, and shows the agent media |
+| `web` | `jush web`: fetches pages, and searches the web once you turn that on |
+| `browser` | `jush browser`: a browser on the device, and its window |
+| `mobile` | `jush mobile`: iOS simulators and Android emulators, and their window |
+| `image`, `video`, `audio` | `jush image`, `jush video`, `jush audio`: media, made with the core's providers |
+| `skills` | `jush skills`, and the skills an agent reads of |
+| `attachments` | `jush attachment`: copies files between the device and the conversation |
+| `widget` | `jush widget`: charts and small pages in a reply |
+| `changes` | The Changes window, and [`changes.of(conversation)`](#everything-else-a-core-does) |
+| `fileBrowser` | The Files window; its id is `file-browser` |
+
+- Add `file` beside `browser` and `mobile`: an agent looks at its screenshots
+  with `jush file view`.
+- The search of `web` is off in a new core. Turn it on with
+  `core.plugins.enableFeature('web', 'search', true)`.
+- `widget`, `changes`, `fileBrowser` and the windows show on [your
+  pages](#showing-conversations-on-your-pages).
+
+A core that an earlier version made had every one of them. To keep what its
+agents had, add the ten plugins with commands:
+
+```ts
+import { attachments, audio, browser, file, image, mobile, skills, video, web, widget } from '@jush-agent/sdk/plugins'
+
+const jush = await Jush.start({
+  plugins: [attachments, audio, browser, file, image, mobile, skills, video, web, widget],
+})
+```
+
+A core keeps what a plugin stored while your program does not add it, such as
+the skills a user added, and has it again once you do.
+
+### Your own plugins
+
+Your own plugin gives the agents commands that your program runs. The following
 plugin adds `jush chat send`, which posts to the chat a conversation answers
 in:
 
@@ -795,10 +857,10 @@ const chat = definePlugin({
 const jush = await Jush.start({ plugins: [chat] })
 ```
 
-Every core of the process gives its agents the plugin's commands. The agent
-learns them as it learns Jush's own: `index` is the group's entry in the
-index of capabilities the agent reads, which says what the group is for, and
-each command's `summary`, input and `output` are its `--help`.
+The agent learns the commands as it learns those of Jush's plugins: `index`
+is the group's entry in the index of capabilities the agent reads, which says
+what the group is for, and each command's `summary`, input and `output` are
+its `--help`.
 
 - Each field of `input` is an option of the same name, such as `--text`, and
   its `describe` text is the option's help; `positionals` lists the fields
@@ -819,7 +881,9 @@ root, the agent and every process its commands start run `chat send`, and
 the core refuses `jush`, a name another plugin takes, and the names of shell
 words and common tools, such as `ls`, `git` or `node`; a device leaves out a
 command whose name its own shell answers, such as `history`, and keeps the
-rest.
+rest. A group of yours may be `jush browser` while you do not add Jush's, but
+your plugin's `id` is never one of Jush's plugins', since what the core stores
+of a plugin is kept by its id.
 
 ```ts
 commands: {
@@ -1182,11 +1246,11 @@ const answer = await call.ask({ type: 'save_attachment', id: 'a1', directory: '.
   device that is away. A request outside a command, in a conversation that has
   no device yet, answers `{ type: 'refused', refusal: { type: 'not_running' } }`.
 
-The agents have `jush attachment upload` and `download` for the same. A reply
-shows an uploaded file with a line such as `<attachment id="a3" />`, which
-[your pages](#showing-conversations-on-your-pages) draw. In a chat that draws
-no such line, leave the group out of the conversation's `commands` and give the
-agents commands of your own.
+With the plugin [`attachments`](#jushs-plugins), the agents have `jush
+attachment upload` and `download` for the same. A reply shows an uploaded
+file with a line such as `<attachment id="a3" />`, which [your
+pages](#showing-conversations-on-your-pages) draw. For a chat that draws no
+such line, do not add the plugin, and give the agents commands of your own.
 
 ### Deciding whether a command runs
 
@@ -1320,8 +1384,8 @@ latest `page`, as `history.transcript` does, `agent` names another agent, and
 Several builds of your program can serve its plugins at once, such as a
 production node and a canary node connected to one process, each
 conversation running on one of them. A connection with `pluginVersion`
-declares its plugins as that version; one without it, as their current
-versions:
+declares its own plugins as that version; one without it, as their current
+versions. Jush's plugins have no versions: each is the process's:
 
 ```ts
 // The canary node.
@@ -1340,8 +1404,8 @@ else of a plugin is its current version's: what it keeps of a conversation
 as it is forked or deleted, a project's search, and its sign-ins. A change
 of `pluginVersions` gives its agents their commands at once; a command
 already running goes on where it is. The core refuses versions whose
-commands take a name another plugin's take, and a version of a plugin of
-its own. A version no connection declares leaves the conversation without
+commands take a name another plugin's take, and a version of one of Jush's
+plugins. A version no connection declares leaves the conversation without
 that plugin's commands, and while no connection of a version is open, its
 commands wait 10 seconds and fail, as above. A plugin's store, secrets and
 sign-ins, and the user's switches of it, are the plugin's, whichever
@@ -1593,9 +1657,11 @@ Every capability of a core has a method, on the object it acts on, and its
 input and answer types are exported from `@jush-agent/sdk`:
 
 ```ts
+import { changes } from '@jush-agent/sdk/plugins'
+
 // The root agent's transcript, whose id is the conversation's.
 const page = await conversation.history.transcript(conversation.id, { latest: true })
-const changed = await conversation.changes.status()
+const changed = await changes.of(conversation).status()
 await core.subagents.update({ enabled: false })
 ```
 
@@ -1606,7 +1672,7 @@ await core.subagents.update({ enabled: false })
 | `conversation.history` | `transcript(node, page)`, `block(node, id)`, `turn(id)`, `commandOrigin(id)`, `commandOutput(id)` |
 | `conversation.sideQuestions` | `ask`, `followUp`, `retry`, `stop`, `fold`, `remove` |
 | `conversation.files` | `list`, `drives`, `lists`, `read`, `readBytes`, `write`, `makeDirectory`, `remove`, `search` |
-| `conversation.changes` | `status`, `file`, `committed`, `branches`, `repositories`, `log`, `show(commit)` |
+| `changes.of(conversation)` | `status`, `file`, `committed`, `branches`, `repositories`, `log`, `show(commit)` |
 | `conversation.plugins` | `state(plugin)`, `call(plugin, method, input)` |
 | `core` | `blob(sha256)`, `upload` |
 | `core.usage` | `totals()`, `report(options)`, `calls({ conversation, after })` |
@@ -1620,6 +1686,10 @@ await core.subagents.update({ enabled: false })
 | `device` | `connect`, `spawn`, `online`, `token`, `exec`, `update`, `announce`, `remove` |
 | `device.files` | `list(path)`, `drives()`, `makeDirectory(path)` |
 | `core.portForwards` | `list`, `create`, `update`, `remove`, `retry` |
+
+`changes` is one of [Jush's plugins](#jushs-plugins): until you add it, and in
+a core that has it off, its methods fail with a `JushError` whose `code` is
+`plugin_disabled`. Only `branches` answers either way.
 
 ## Showing conversations on your pages
 
@@ -1655,6 +1725,9 @@ async function answer(request: Request): Promise<Response> {
   `writeFiles`, `changes`, `browser`, `simulators`, `plugins`. The page shows
   no control of the rest, and the core refuses it. An operation a later
   version adds is on no page until you name it.
+- A window shows only with its plugin, which you [add](#jushs-plugins):
+  `files` needs `fileBrowser`, `changes` needs `changes`, `browser` needs
+  `browser` and `simulators` needs `mobile`.
 - `page.accept` takes a WebSocket of the standard interface, as Deno's
   `upgradeWebSocket` and the `ws` package give. Make a page for each
   request: it holds nothing, so each viewer's can name other operations. A
@@ -1674,7 +1747,7 @@ as a URI template whose `{name}`s Jush fills:
 
 ```ts
 const jush = await Jush.start({
-  plugins: [chat],
+  plugins: [web, chat],
   addresses: {
     signInReturn: 'https://bot.example.com/sign-in/{core}/{plugin}',
   },

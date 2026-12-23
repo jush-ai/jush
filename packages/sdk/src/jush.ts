@@ -8,25 +8,35 @@ import { resolve } from 'node:path'
 import {
   openedCoreSchema,
   signInAnswerSchema,
+  type AddBuiltInPlugin,
   type ProgramAddresses,
   type SignInAnswer,
 } from '@jush-agent/protocol'
 import { binaries } from './binaries'
 import { Core } from './core'
 import { declaredDevices, type DeviceHandlers } from './devices'
-import type { Plugin } from './plugin'
+import type { BuiltInPlugin, Plugin } from './plugin'
 import { Process } from './process'
 import { PROCESS_ORIGIN, refusal, segment } from './routes'
 
+/** Whether `plugin` is one of Jush's, whose code the process runs. */
+function isBuiltIn(plugin: BuiltInPlugin | Plugin): plugin is BuiltInPlugin {
+  return 'builtIn' in plugin
+}
+
 /** What Jush starts with. */
 export interface JushOptions {
-  /** The program's plugins, which its cores' agents use besides Jush's own. */
-  plugins?: readonly Plugin[]
   /**
-   * The version the program's plugins are, such as `canary-1126`, which the
-   * conversations that name it in `pluginVersions` run on; without it, the
-   * plugins are their current versions, which every other conversation runs
-   * on. 1 to 64 letters, digits, `.`, `_` and `-`.
+   * The plugins the program's cores have: Jush's, from
+   * `@jush-agent/sdk/plugins`, and the program's own. Without any, agents
+   * have `jush agent`, `jush history` and `jush shell`.
+   */
+  plugins?: readonly (BuiltInPlugin | Plugin)[]
+  /**
+   * The version the program's own plugins are, such as `canary-1126`, which
+   * the conversations that name it in `pluginVersions` run on; without it,
+   * they are their current versions, which every other conversation runs on.
+   * 1 to 64 letters, digits, `.`, `_` and `-`.
    */
   pluginVersion?: string
   /**
@@ -50,16 +60,17 @@ export interface JushConnection {
   /** The token the process was started with, `JUSH_CORE_TOKEN`. */
   token: string
   /**
-   * The program's plugins, which the process's cores' agents use besides
-   * Jush's own; each replaces the one of its id declared before, as the
-   * program's earlier run declared it.
+   * The plugins the process's cores have besides those another program
+   * added: Jush's, from `@jush-agent/sdk/plugins`, which stay until the
+   * process ends, and the program's own, each of which replaces the one of
+   * its id declared before, as the program's earlier run declared it.
    */
-  plugins?: readonly Plugin[]
+  plugins?: readonly (BuiltInPlugin | Plugin)[]
   /**
-   * The version the program's plugins are, such as `canary-1126`, which the
-   * conversations that name it in `pluginVersions` run on; without it, the
-   * plugins are their current versions, which every other conversation runs
-   * on. 1 to 64 letters, digits, `.`, `_` and `-`.
+   * The version the program's own plugins are, such as `canary-1126`, which
+   * the conversations that name it in `pluginVersions` run on; without it,
+   * they are their current versions, which every other conversation runs on.
+   * 1 to 64 letters, digits, `.`, `_` and `-`.
    */
   pluginVersion?: string
   /**
@@ -104,8 +115,9 @@ export class Jush {
 
   private constructor(
     private readonly process: Process,
-    private readonly declared: readonly Plugin[],
-    /** The version the program's plugins are; none for their current one. */
+    /** Jush's plugins and the program's own, as the program listed them. */
+    private readonly added: readonly (BuiltInPlugin | Plugin)[],
+    /** The version the program's own plugins are; none for their current one. */
     private readonly pluginVersion: string | undefined,
     private readonly addresses: ProgramAddresses | undefined,
     private readonly devices: DeviceHandlers | undefined,
@@ -182,8 +194,9 @@ export class Jush {
     if (opened !== undefined) {
       return opened
     }
+    const own = this.added.filter((plugin): plugin is Plugin => !isBuiltIn(plugin))
     const core = new Core(
-      { process: this.process, id, dir: path, plugins: this.declared, pluginVersion: this.pluginVersion, devices: this.devices, runner: this.runner },
+      { process: this.process, id, dir: path, plugins: own, pluginVersion: this.pluginVersion, devices: this.devices, runner: this.runner },
       async () => {
         this.cores.delete(id)
         await (await this.call('DELETE', `/cores/${segment(id)}`)).body?.cancel()
@@ -235,8 +248,10 @@ export class Jush {
     // A process of a release before versions has no route of a version,
     // and refuses the declaration.
     const version = this.pluginVersion === undefined ? '' : `/versions/${segment(this.pluginVersion)}`
-    for (const plugin of this.declared) {
-      const response = await this.call('PUT', `/plugins/${segment(plugin.manifest.id)}${version}`, plugin.manifest, fetch)
+    for (const plugin of this.added) {
+      const response = isBuiltIn(plugin)
+        ? await this.call('PUT', `/plugins/${segment(plugin.builtIn)}`, { builtIn: true } satisfies AddBuiltInPlugin, fetch)
+        : await this.call('PUT', `/plugins/${segment(plugin.manifest.id)}${version}`, plugin.manifest, fetch)
       await response.body?.cancel()
     }
     for (const core of this.cores.values()) {

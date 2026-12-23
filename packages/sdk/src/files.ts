@@ -1,6 +1,7 @@
 /**
- * The files of a conversation's devices and the working tree's changes, as
- * the conversation's Files and Changes show them.
+ * The files of a conversation's devices, and the working tree's changes that
+ * the `changes` plugin gives a program (`plugins.ts`), as the conversation's
+ * Files and Changes show them.
  */
 import {
   changeSidesSchema,

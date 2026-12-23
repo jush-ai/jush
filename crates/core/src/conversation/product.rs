@@ -54,8 +54,10 @@ const INSTRUCTIONS: &str = "You are Jush, an agent that works for the user on th
 
 /// The harness guide Jush's system prompt carries after its identity, a
 /// profile's node too. A sentence that tells of a command is left out where
-/// no plugin has it or the conversation's list does not name it.
-const GUIDE_START: &str = "Guidelines:\n- Commands run on the conversation's primary device, in its working directory; a context block names both. The directory stays between turns, and Files shows it";
+/// no plugin has it or the conversation's list does not name it, and one
+/// that tells of the Files window where no plugin has the window.
+const GUIDE_START: &str = "Guidelines:\n- Commands run on the conversation's primary device, in its working directory; a context block names both. The directory stays between turns";
+const GUIDE_FILES: &str = ", and Files shows it";
 const GUIDE_MOVE: &str = "; to work in another directory, move there with `jush device move` first";
 const GUIDE_WAIT: &str = ".\n- To wait for a command or a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop.\n- The user reads only your replies, rendered as Markdown. Be concise.";
 const GUIDE_LINKS: &str = "\n- Link what the user can open: a device file `[runner.md](docs/runner.md#L438)`, or `device:<id>/abs/path` on another device, a subagent `[File icons](agent:4)`, a commit `[Fix the cart total](commit:3f2a9c1)`, or `commit:src/v8@86229da` in another repository, a conversation `[Login test](conversation:<id>)`.";
@@ -68,6 +70,9 @@ fn guide(plugins: &Registry, commands: Option<&CommandList>) -> String {
             && commands.is_none_or(|list| list.names(&path.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))
     };
     let mut guide = GUIDE_START.to_owned();
+    if plugins.has("file-browser") {
+        guide.push_str(GUIDE_FILES);
+    }
     if has(&["device", "move"]) {
         guide.push_str(GUIDE_MOVE);
     }

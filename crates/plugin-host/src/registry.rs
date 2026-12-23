@@ -4,11 +4,16 @@
 //! catalog does not serve is left out: a command tree, a user stream or a
 //! page method bound to an operation the catalog lacks.
 //!
-//! A registry never changes: a program's declaration or removal of one of
-//! its plugins makes the next ([`Plugins`]). A plugin keeps its index in
-//! every later registry, so a command set or a request that names a plugin
-//! by its index names it whatever was declared since. A removed plugin
-//! keeps its index, and no answer of the registry includes it.
+//! The composition root also offers plugins, which no answer of the registry
+//! includes until a program adds each by its id ([`Plugins::add`]). A
+//! program cannot declare one of its own with such an id.
+//!
+//! A registry never changes: a program's addition of an offered plugin, and
+//! its declaration or removal of one of its own, makes the next
+//! ([`Plugins`]). A plugin keeps its index in every later registry, so a
+//! command set or a request that names a plugin by its index names it
+//! whatever was declared since. A removed plugin keeps its index, and no
+//! answer of the registry includes it.
 //!
 //! A program's plugin may be declared in versions beside its current
 //! declaration. A version gives a conversation that names it its commands
@@ -57,6 +62,10 @@ pub enum RegistryError {
     Features { plugin: PluginId, error: FeatureError },
     #[error("plugin \"{0}\" is the release's own, which has no versions")]
     Unversioned(PluginId),
+    #[error("the id \"{0}\" is the release's own plugin's")]
+    TakenId(PluginId),
+    #[error("the release has no plugin \"{0}\"")]
+    NotOffered(String),
 }
 
 /// One registered plugin, and what of its manifest the catalog serves.
@@ -74,7 +83,8 @@ pub(crate) struct Registered {
     pub(crate) declaration: Option<u64>,
     /// Whether its current declaration stands: a program's plugin that its
     /// program removed, or declared only in versions, has none, and its
-    /// factory is then a version's, which names its id.
+    /// factory is then a version's, which names its id. An offered plugin
+    /// has none until a program adds it.
     pub(crate) current: bool,
     /// The versions of it a program declared beside its current one, by
     /// name: each served as the current one is, for the conversations that
@@ -94,6 +104,14 @@ impl Registered {
             Some(version) => self.versions.get(version),
             None => self.current.then_some(self),
         }
+    }
+
+    /// Whether it hears of the conversations it keeps something of: a
+    /// plugin the user has off does, and an offered one no program added,
+    /// whose data stays for the program that adds it; one its program
+    /// removed does not.
+    pub(crate) fn hears_of_conversations(&self) -> bool {
+        self.current || self.declaration.is_none()
     }
 
     /// Whether the plugin is declared in some version, the current one or
@@ -122,7 +140,7 @@ impl Registered {
 }
 
 /// The program's plugins as they are now: the registry it started with,
-/// which each declaration and removal of one of its plugins replaces. A
+/// which each addition, declaration and removal of a plugin replaces. A
 /// core reads the newest, and adopts each next one
 /// ([`crate::UserPlugins::adopt`]).
 pub struct Plugins {
@@ -131,13 +149,15 @@ pub struct Plugins {
 }
 
 impl Plugins {
-    /// The registry of `factories` ([`Registry::new`]), whose later
-    /// declarations `serves` checks as it checked these.
+    /// The registry of `factories` and the plugins `offered`
+    /// ([`Registry::new`]), whose later declarations `serves` checks as it
+    /// checked these.
     pub fn new(
         factories: Vec<Box<dyn PluginFactory>>,
+        offered: Vec<Box<dyn PluginFactory>>,
         serves: impl Fn(&NativeOperation) -> bool + Send + Sync + 'static,
     ) -> Result<Self, RegistryError> {
-        let registry = Registry::new(factories, &serves)?;
+        let registry = Registry::new(factories, offered, &serves)?;
         Ok(Self {
             current: RwLock::new(Arc::new(registry)),
             serves: Box::new(serves),
@@ -147,6 +167,17 @@ impl Plugins {
     /// The registry now.
     pub fn current(&self) -> Arc<Registry> {
         self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Adds the offered plugin `id`, which stays from then on; one there
+    /// already leaves the registry as it is. An id the release offers no
+    /// plugin of, and a plugin with a name another one takes, is refused.
+    pub fn add(&self, id: &str) -> Result<(), RegistryError> {
+        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(next) = current.with_added(id)? {
+            *current = Arc::new(next);
+        }
+        Ok(())
     }
 
     /// Declares `factory`, a plugin of the program's, as its `version`, or
@@ -210,6 +241,11 @@ impl Registry {
             .collect()
     }
 
+    /// Whether the plugin `id` is a current one.
+    pub fn has(&self, id: &str) -> bool {
+        self.plugin(id).is_some()
+    }
+
     /// Whether a current plugin has the command `path` under `jush`.
     pub fn has_command(&self, path: &[&str]) -> bool {
         self.plugins
@@ -219,17 +255,39 @@ impl Registry {
             .any(|commands| commands.placement == Placement::Jush && is_command(&commands.tree, path))
     }
 
-    /// The registry of `factories`, in their order. What binds an operation
-    /// `serves` refuses is left out, and logged; a manifest that breaks a
-    /// rule stops the start.
-    fn new(factories: Vec<Box<dyn PluginFactory>>, serves: &impl Fn(&NativeOperation) -> bool) -> Result<Self, RegistryError> {
+    /// The registry of `factories` and then of `offered`, each in its
+    /// order. What binds an operation `serves` refuses is left out, and
+    /// logged; a manifest that breaks a rule stops the start.
+    fn new(
+        factories: Vec<Box<dyn PluginFactory>>,
+        offered: Vec<Box<dyn PluginFactory>>,
+        serves: &impl Fn(&NativeOperation) -> bool,
+    ) -> Result<Self, RegistryError> {
+        let there = factories.into_iter().map(|factory| (factory, true));
+        let waiting = offered.into_iter().map(|factory| (factory, false));
         let mut plugins = Vec::new();
-        for factory in factories {
+        for (factory, current) in there.chain(waiting) {
             let factory: Arc<dyn PluginFactory> = Arc::from(factory);
             check_manifest(factory.manifest())?;
-            plugins.push(served(factory, serves, None));
+            plugins.push(Registered { current, ..served(factory, serves, None) });
         }
         Self::checked(plugins, 0)
+    }
+
+    /// This registry with the offered plugin `id`; none when it is there
+    /// already.
+    fn with_added(&self, id: &str) -> Result<Option<Self>, RegistryError> {
+        let index = self
+            .plugins
+            .iter()
+            .position(|registered| registered.id().as_str() == id && registered.declaration.is_none())
+            .ok_or_else(|| RegistryError::NotOffered(id.to_owned()))?;
+        if self.plugins[index].current {
+            return Ok(None);
+        }
+        let mut plugins = self.plugins.clone();
+        plugins[index].current = true;
+        Self::checked(plugins, self.declarations).map(Some)
     }
 
     /// The id of `id`, a plugin a program declared, as its `version` or as
@@ -257,7 +315,7 @@ impl Registry {
         if let Some(index) = held
             && plugins[index].declaration.is_none()
         {
-            return Err(RegistryError::DuplicateId(manifest.id.clone()));
+            return Err(RegistryError::TakenId(manifest.id.clone()));
         }
         match (held, version) {
             (Some(index), None) => {
@@ -438,9 +496,13 @@ impl Registry {
         self.stream_owner(name).map(|index| self.plugins[index].id())
     }
 
-    /// The plugin that declares the tab kind `kind`.
+    /// The plugin that declares the tab kind `kind`, or that a tab kept
+    /// from before is of: an offered plugin no program added, or a removed
+    /// one.
     pub fn kind_plugin(&self, kind: &str) -> Option<&PluginId> {
-        self.kind_owner(kind).map(|index| self.plugins[index].id())
+        self.kind_owner(kind)
+            .or_else(|| self.plugins.iter().position(|registered| registered.owns_kind(kind)))
+            .map(|index| self.plugins[index].id())
     }
 
     /// Every user stream the catalog serves, of every plugin.

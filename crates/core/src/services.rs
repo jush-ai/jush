@@ -50,8 +50,12 @@ pub struct CoreSettings {
     pub public_url: PublicUrl,
     pub clock: Arc<dyn Clock>,
     pub families: FamilyRegistry,
-    /// The plugins, in their order of registration.
+    /// The plugins every core has from the start, in their order of
+    /// registration.
     pub plugins: Vec<Box<dyn PluginFactory>>,
+    /// The plugins every core has once a program adds each (`Plugins::add`),
+    /// in their order of registration, after `plugins`.
+    pub offered_plugins: Vec<Box<dyn PluginFactory>>,
     /// The command packages the cores' runners run.
     pub packages: Arc<dyn Packages>,
     pub models_dev_url: Url,
@@ -145,7 +149,8 @@ pub struct CoreServices {
     /// The same packages as the cores run them, at this backend's address.
     pub packages: Arc<dyn Packages>,
     /// The program's plugins (`crates/plugin-host/src/lib.rs`): those linked
-    /// into it, checked at startup, and those it declares while it runs.
+    /// into it, checked at startup, and those it adds and declares while it
+    /// runs.
     pub plugins: Arc<Plugins>,
     /// The STUN servers pages and runners ask for their public address
     /// (`crates/runner-direct/src/lib.rs`).
@@ -182,6 +187,7 @@ impl CoreServices {
             clock,
             families,
             plugins,
+            offered_plugins,
             packages,
             models_dev_url,
             model_shutdowns_url,
@@ -198,7 +204,7 @@ impl CoreServices {
             stun,
         } = settings;
         let served = packages.clone();
-        let plugins = Arc::new(Plugins::new(plugins, move |operation| {
+        let plugins = Arc::new(Plugins::new(plugins, offered_plugins, move |operation| {
             served.serves(&operation.package, &[operation.operation.as_str()])
         })?);
         let edge = tokio::runtime::Handle::current();

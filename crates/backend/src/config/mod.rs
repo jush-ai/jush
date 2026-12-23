@@ -82,7 +82,7 @@ use jush_plugin_interface::PluginFactory;
 use jush_provider_common::media_catalog;
 use jush_provider_common::models_dev::ModelsDevClient;
 
-use jush_core::builtins::Skills;
+use jush_built_in_plugins::Skills;
 use jush_core::pool::ShardPlacement;
 use jush_core_api::connection::PageTuning;
 use jush_backend_user_shard::devices::PairingTuning;
@@ -90,15 +90,15 @@ use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, Runner
 
 use self::secret::InstanceSecret;
 
-/// The plugins the server registers, whose data is under `data_dir`: the
-/// built-in ones, then the server's own, which a program's process leaves to
+/// The plugins the server registers, whose data is under `data_dir`: every
+/// built-in one, then the server's own, which a program's process leaves to
 /// its program, such as the user's instructions, credentials and schedules.
 /// The context sources among them are asked in this order, the devices first,
 /// so their block follows the core's about the agent's device.
 pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
     let skills = Skills::new(data_dir.join("tmp/skill-fetches")).with_workspaces();
     let mut plugins: Vec<Box<dyn PluginFactory>> = vec![Box::new(jush_plugin_devices::Devices::new())];
-    plugins.extend(jush_core::builtins::plugins(skills));
+    plugins.extend(jush_built_in_plugins::plugins(skills));
     plugins.push(Box::new(jush_plugin_conversations::Conversations::new()));
     plugins.push(Box::new(jush_plugin_providers::Providers::new()));
     plugins.push(Box::new(jush_plugin_instructions::Instructions::new()));

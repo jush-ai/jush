@@ -1,0 +1,60 @@
+/**
+ * `@jush-agent/sdk/plugins`: the plugins Jush builds in, each of which a
+ * program's cores have once the program adds it, in the list that holds the
+ * program's own.
+ *
+ * ```ts
+ * import { browser, file, web } from '@jush-agent/sdk/plugins'
+ *
+ * const jush = await Jush.start({ plugins: [browser, file, web, chat] })
+ * ```
+ *
+ * Each is its id alone: the process runs its code
+ * (`crates/built-in-plugins/src/lib.rs`), and the SDK's package holds its
+ * programs for devices.
+ */
+import { routesOf, type Conversation } from './conversation'
+import { conversationChanges, type ConversationChanges } from './files'
+import type { BuiltInPlugin } from './plugin'
+
+/** `jush file edit` and `jush file view`: agents change files and look at media. */
+export const file: BuiltInPlugin = { builtIn: 'file' }
+
+/** `jush web`: agents search the web and fetch pages. */
+export const web: BuiltInPlugin = { builtIn: 'web' }
+
+/** `jush browser`: agents drive a browser on their device, which the Browser window shows. */
+export const browser: BuiltInPlugin = { builtIn: 'browser' }
+
+/** `jush mobile`: agents drive iOS simulators and Android emulators, which the Simulators window shows. */
+export const mobile: BuiltInPlugin = { builtIn: 'mobile' }
+
+/** `jush image`: agents make images with the core's providers. */
+export const image: BuiltInPlugin = { builtIn: 'image' }
+
+/** `jush video`: agents make videos with the core's providers. */
+export const video: BuiltInPlugin = { builtIn: 'video' }
+
+/** `jush audio`: agents make speech, music and sound effects with the core's providers. */
+export const audio: BuiltInPlugin = { builtIn: 'audio' }
+
+/** `jush skills`, and the skills agents read of. */
+export const skills: BuiltInPlugin = { builtIn: 'skills' }
+
+/** `jush attachment`: agents copy files between their device and the conversation. */
+export const attachments: BuiltInPlugin = { builtIn: 'attachments' }
+
+/** `jush widget`: agents put charts and small pages in their replies. */
+export const widget: BuiltInPlugin = { builtIn: 'widget' }
+
+/** The Changes window, and the changes of a conversation's working tree for the program. */
+export const changes: BuiltInPlugin & {
+  /** The changes of the working tree `conversation` works in, and its repository's history. */
+  of(conversation: Conversation): ConversationChanges
+} = {
+  builtIn: 'changes',
+  of: (conversation) => conversationChanges(routesOf(conversation), conversation.id),
+}
+
+/** The Files window. */
+export const fileBrowser: BuiltInPlugin = { builtIn: 'file-browser' }

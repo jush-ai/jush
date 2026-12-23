@@ -41,6 +41,7 @@ use jush_core_device_access::access::{ConversationDevice, DeviceAccessError, Ref
 use jush_core_device_access::transfer::{
     Download, DownloadPath, DownloadRequest, OpenSearch, RangeAnswer,
 };
+use jush_core_store::StorageError;
 
 pub(crate) async fn list(
     State(state): State<Api>,
@@ -546,6 +547,31 @@ pub(crate) async fn upload(
     }
 }
 
+/// Runs `operation` for the `changes` plugin's window
+/// (`crates/plugin-changes/plugin/src/lib.rs`), as [`on_device`] does on the
+/// primary device: 409 `plugin_disabled` while no program added the plugin or
+/// the user has it off.
+async fn for_changes<T, F>(state: &Api, user: &UserId, id: &str, operation: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: AsyncFnOnce(&ConversationDevice) -> Result<T, ApiError> + Send + 'static,
+{
+    let on = state
+        .shards
+        .of(user)
+        .call(|core, _| async move { core.plugins().is_on("changes").await })
+        .await?
+        .map_err(StorageError::from)?;
+    if !on {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::PluginDisabled,
+            "The plugin \"changes\" is not added, or is off",
+        ));
+    }
+    on_device(state, user, id, None, operation).await
+}
+
 /// The working tree's root a request names, or the conversation's execution
 /// directory.
 fn tree_root(device: &ConversationDevice, directory: Option<AbsolutePath>) -> String {
@@ -560,7 +586,7 @@ pub(crate) async fn changes(
     Path(id): Path<String>,
     QueryParams(ChangesQuery { directory }): QueryParams<ChangesQuery>,
 ) -> Result<Response, ApiError> {
-    let (changes, read_at) = on_device(&state, &user, &id, None, async move |device| {
+    let (changes, read_at) = for_changes(&state, &user, &id, async move |device| {
         let root = tree_root(device, directory);
         let (changes, read_at) = device
             .device
@@ -575,7 +601,8 @@ pub(crate) async fn changes(
 }
 
 /// The local branches of the working tree's repository and the one checked
-/// out.
+/// out, whether or not the `changes` plugin is on: a subagent's status bar
+/// names the branch of its folder.
 pub(crate) async fn branches(
     State(state): State<Api>,
     Principal(user): Principal,
@@ -600,7 +627,7 @@ pub(crate) async fn repositories(
     Path(id): Path<String>,
     JsonBody(RepositoriesRequest { paths }): JsonBody<RepositoriesRequest>,
 ) -> Result<Response, ApiError> {
-    let (repositories, read_at) = on_device(&state, &user, &id, None, async move |device| {
+    let (repositories, read_at) = for_changes(&state, &user, &id, async move |device| {
         device.device
             .git_repositories(&device.root, paths)
             .await
@@ -617,7 +644,7 @@ pub(crate) async fn log(
     Path(id): Path<String>,
     QueryParams(LogQuery { directory, branch, after }): QueryParams<LogQuery>,
 ) -> Result<Response, ApiError> {
-    let (log, read_at) = on_device(&state, &user, &id, None, async move |device| {
+    let (log, read_at) = for_changes(&state, &user, &id, async move |device| {
         device.device
             .git_log(
                 &tree_root(device, directory),
@@ -638,7 +665,7 @@ pub(crate) async fn commit(
     Path(id): Path<String>,
     QueryParams(CommitQuery { directory, commit }): QueryParams<CommitQuery>,
 ) -> Result<Response, ApiError> {
-    let (commit, read_at) = on_device(&state, &user, &id, None, async move |device| {
+    let (commit, read_at) = for_changes(&state, &user, &id, async move |device| {
         device.device
             .git_commit(&tree_root(device, directory), commit.as_str())
             .await
@@ -705,7 +732,7 @@ pub(crate) async fn changed_file(
     Path(id): Path<String>,
     QueryParams(TreeFileQuery { path, from, directory, commit }): QueryParams<TreeFileQuery>,
 ) -> Result<Response, ApiError> {
-    let (sides, read_at) = on_device(&state, &user, &id, None, async move |device| {
+    let (sides, read_at) = for_changes(&state, &user, &id, async move |device| {
         // A renamed file's old side is its content at its earlier path.
         let before = from.as_ref().unwrap_or(&path).as_str();
         if let Some(commit) = commit {
@@ -778,7 +805,7 @@ pub(crate) async fn committed(
     QueryParams(CommittedFileQuery { path, directory, commit, download }): QueryParams<CommittedFileQuery>,
 ) -> Result<Response, ApiError> {
     let tree_path = path.as_str().to_owned();
-    let (bytes, read_at) = on_device(&state, &user, &id, None, async move |device| {
+    let (bytes, read_at) = for_changes(&state, &user, &id, async move |device| {
         device.device
             .git_show(&tree_root(device, directory), &tree_path, commit.as_ref().map(CommitName::as_str))
             .await

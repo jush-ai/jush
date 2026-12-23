@@ -2,7 +2,8 @@
 // process a program's cores run in, and speaks HTTP/2 to it on its standard
 // input and output, or connects to one that runs on its own; it gives the
 // program its cores, their conversations, providers, devices and product
-// state, and the program's own plugins, with the clients the web app uses.
+// state, and the plugins the program adds, Jush's (`plugins.ts`) and its own,
+// with the clients the web app uses.
 //
 // ```text
 // public API    Jush, Core, Conversation, definePlugin        this package
@@ -12,7 +13,7 @@
 // ```
 //
 // ```ts
-// const jush = await Jush.start({ plugins: [chat] })
+// const jush = await Jush.start({ plugins: [browser, file, chat] })
 // const core = await jush.open('/srv/bot/team-a')
 // const provider = await core.providers.create({ source: 'vendor', vendorId: 'anthropic', apiKey })
 // await core.devices.of('here').spawn()
@@ -76,6 +77,7 @@ export {
   definePlugin,
   leaf,
   PortFailure,
+  type BuiltInPlugin,
   type CommandCall,
   type CommandRefusal,
   type ContextText,

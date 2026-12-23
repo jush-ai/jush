@@ -31,7 +31,9 @@ return page.fetch(request)
 ```
 
 - The element shows the controls of what `allow` names alone: without
-  `send` there is no composer, without `files` no Files window.
+  `send` there is no composer, without `files` no Files window. A window also
+  needs its plugin among those the program added, such as `fileBrowser` for
+  Files.
 - The element shows no title: a program's conversation has none in Jush, and
   your page says around it what it is. What a user typed and did not send
   stays in their browser.

@@ -81,8 +81,9 @@ export interface CoreOpening {
   process: Process
   id: string
   dir: string
+  /** The program's own plugins, which it serves on lanes. */
   plugins: readonly Plugin[]
-  /** The version the program's plugins are; none for their current one. */
+  /** The version they are; none for their current one. */
   pluginVersion: string | undefined
   /** How the program starts and stops the core's devices; none when it does neither. */
   devices: DeviceHandlers | undefined
@@ -107,7 +108,7 @@ export class Core {
   readonly portForwards: CorePortForwards
   private readonly routes: CoreRoutes
   private readonly connection: PageConnection
-  /** The version the program's plugins are; none for their current one. */
+  /** The version the program's own plugins are; none for their current one. */
   private readonly pluginVersion: string | undefined
   // Read by `follow`, which opening the core awaits before it hands the core over.
   private stateRead!: CoreState

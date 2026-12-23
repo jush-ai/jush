@@ -365,6 +365,7 @@ pub fn web() -> Vec<Root> {
         receives::<direct::DrivesListed>(),
         // A program's process
         // (`crates/core-api/src/process/mod.rs`).
+        sends::<api::cores::AddBuiltInPlugin>(),
         sends::<api::cores::OpenCore>(),
         receives::<api::cores::OpenedCore>(),
         sends::<api::cores::ProgramAddresses>(),

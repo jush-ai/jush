@@ -19,6 +19,7 @@ test = false
 
 [dependencies]
 jush-agent-session = { path = "../agent-session" }
+jush-built-in-plugins = { path = "../built-in-plugins" }
 jush-command-protocol = { path = "../command-protocol" }
 jush-provider-antigravity = { path = "../provider-antigravity" }
 jush-provider-claude-code = { path = "../provider-claude-code" }

@@ -474,6 +474,7 @@ impl Backend {
             public_url,
             clock: config.clock,
             plugins: config.plugins,
+            offered_plugins: Vec::new(),
             models_dev_url: config.models_dev_url,
             model_shutdowns_url: config.model_shutdowns_url,
             media_catalog_url: config.media_catalog_url,

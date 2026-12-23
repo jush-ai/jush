@@ -1,8 +1,14 @@
 //! The built-in plugins, one per plugin crate, in their order of registration.
 //!
-//! This is the list a program's process registers, and the server with its
-//! own after it (`jush_backend::server_plugins`). A plugin leaves a release
-//! by leaving this list.
+//! ```text
+//! built-in-plugins --> jush-server   on in every core, with the server's own
+//!                 \--> jush-core     each once a program adds it
+//! ```
+//!
+//! The list is a crate of its own so that the core links no plugin: whoever
+//! runs cores hands them theirs (`crates/core/src/services.rs`). The SDK
+//! names each for a program (`packages/sdk/src/plugins.ts`). A plugin leaves a
+//! release by leaving this list.
 
 use jush_plugin_attachments::Attachments;
 use jush_plugin_audio::Audio;
@@ -11,10 +17,10 @@ use jush_plugin_changes::Changes;
 use jush_plugin_file::File;
 use jush_plugin_file_browser::FileBrowser;
 use jush_plugin_image::Image;
-use jush_plugin_video::Video;
 use jush_plugin_interface::PluginFactory;
 use jush_plugin_mobile::Mobile;
-use jush_plugin_skills::Skills;
+pub use jush_plugin_skills::Skills;
+use jush_plugin_video::Video;
 use jush_plugin_web::Web;
 use jush_plugin_widget::Widgets;
 

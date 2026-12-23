@@ -4982,6 +4982,7 @@ dependencies = [
  "jush-backend-product-store",
  "jush-backend-runners",
  "jush-backend-user-shard",
+ "jush-built-in-plugins",
  "jush-command-declarations",
  "jush-command-package-browser-protocol",
  "jush-command-protocol",
@@ -5341,6 +5342,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-built-in-plugins"
+version = "0.1.65"
+dependencies = [
+ "jush-plugin-attachments",
+ "jush-plugin-audio",
+ "jush-plugin-browser",
+ "jush-plugin-changes",
+ "jush-plugin-file",
+ "jush-plugin-file-browser",
+ "jush-plugin-image",
+ "jush-plugin-interface",
+ "jush-plugin-mobile",
+ "jush-plugin-skills",
+ "jush-plugin-video",
+ "jush-plugin-web",
+ "jush-plugin-widget",
+]
+
+[[package]]
 name = "jush-command-declarations"
 version = "0.1.65"
 dependencies = [
@@ -5565,20 +5585,8 @@ dependencies = [
  "jush-core-sync",
  "jush-device-interface",
  "jush-device-paths",
- "jush-plugin-attachments",
- "jush-plugin-audio",
- "jush-plugin-browser",
- "jush-plugin-changes",
- "jush-plugin-file",
- "jush-plugin-file-browser",
  "jush-plugin-host",
- "jush-plugin-image",
  "jush-plugin-interface",
- "jush-plugin-mobile",
- "jush-plugin-skills",
- "jush-plugin-video",
- "jush-plugin-web",
- "jush-plugin-widget",
  "jush-provider-anthropic-api",
  "jush-provider-antigravity",
  "jush-provider-bytedance",
@@ -5629,6 +5637,7 @@ dependencies = [
  "jiff",
  "jush-agent-session",
  "jush-agent-store",
+ "jush-built-in-plugins",
  "jush-command-protocol",
  "jush-conversation-lane-protocol",
  "jush-core",

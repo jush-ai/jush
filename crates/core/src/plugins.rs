@@ -834,11 +834,12 @@ impl Core {
         Ok(())
     }
 
-    /// Takes the program's plugins as they are now, after it declared or
-    /// removed one of its own (`UserPlugins::adopt`): every live tree takes
-    /// the commands of the plugins now on, and its next request appends a
-    /// `<capability_update>` delta, as [`Self::switch_plugin`] does; a
-    /// removed plugin's packages stop as a plugin turned off does.
+    /// Takes the program's plugins as they are now, after it added one of
+    /// the release's, or declared or removed one of its own
+    /// (`UserPlugins::adopt`): every live tree takes the commands of the
+    /// plugins now on, and its next request appends a `<capability_update>`
+    /// delta, as [`Self::switch_plugin`] does; a removed plugin's packages
+    /// stop as a plugin turned off does.
     pub async fn adopt_plugins(&self) {
         let adopted = match self.plugins().adopt().await {
             Ok(Some(adopted)) => adopted,

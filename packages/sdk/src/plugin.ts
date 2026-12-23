@@ -247,6 +247,11 @@ export interface Plugin {
   readonly definition: PluginDefinition
 }
 
+/** A plugin Jush builds in, by its id: `@jush-agent/sdk/plugins` has each. */
+export interface BuiltInPlugin {
+  readonly builtIn: string
+}
+
 /** The plugin `definition` defines. */
 export function definePlugin(definition: PluginDefinition): Plugin {
   const commands: Commands[] = Object.entries(definition.commands ?? {}).map(([name, group]) => ({

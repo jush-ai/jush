@@ -9,6 +9,11 @@
       "development": "./src/index.ts",
       "types": "./dist/index.d.mts",
       "import": "./dist/index.mjs"
+    },
+    "./plugins": {
+      "development": "./src/plugins.ts",
+      "types": "./dist/plugins.d.mts",
+      "import": "./dist/plugins.mjs"
     }
   },
   "dependencies": {

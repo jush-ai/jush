@@ -4,7 +4,7 @@ import { defineConfig } from 'tsdown'
 // none is published. Their declarations are emitted together (`eager`):
 // emitted one file at a time, the bundled ones lost their exports.
 export default defineConfig({
-  entry: ['src/index.ts'],
+  entry: ['src/index.ts', 'src/plugins.ts'],
   format: ['esm'],
   dts: { eager: true },
   clean: true,

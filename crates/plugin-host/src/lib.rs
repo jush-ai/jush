@@ -8,12 +8,12 @@
 //! - The instances that serve the user's requests.
 //! - The port operations the host answers.
 //!
-//! The program registers the plugins linked into it, and a user turns each on
-//! or off while it runs. What the host keeps, and the changes it tells the
-//! user's pages of, go through the traits of `store` ([`store::PluginStore`],
-//! [`store::PluginChanges`]), which the program implements; the rest of what
-//! a plugin's port asks, such as a device's files or a generated image, through
-//! [`ProductPort`].
+//! The program registers the plugins linked into it, or offers them for its
+//! callers to add, and a user turns each on or off while it runs. What the
+//! host keeps, and the changes it tells the user's pages of, go through the
+//! traits of `store` ([`store::PluginStore`], [`store::PluginChanges`]), which
+//! the program implements; the rest of what a plugin's port asks, such as a
+//! device's files or a generated image, through [`ProductPort`].
 //!
 //! A plugin lives while the user has it on:
 //!

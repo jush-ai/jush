@@ -770,7 +770,8 @@ impl Shared {
         // a plugin that is off too, through an instance made for it alone, so
         // what it keeps of the conversation follows the conversation
         // whatever the switch says; so does a read of its reply blocks'
-        // facts, as a block keeps its room while its plugin is off.
+        // facts, as a block keeps its room while its plugin is off. An
+        // offered plugin no program added is told the same way.
         let lifecycle = matches!(
             request,
             Request::ConversationCreated { .. }
@@ -782,8 +783,8 @@ impl Shared {
         let live = match self.live(&registry, plugin, version.as_deref(), &enabled) {
             Some(live) => live,
             // A removed plugin keeps nothing of a conversation any more.
-            None if lifecycle && let Some(chosen) = registry.plugins[plugin].chosen(version.as_deref()) => Live {
-                instance: chosen.factory.instance(&self.user),
+            None if lifecycle && registry.plugins[plugin].hears_of_conversations() => Live {
+                instance: registry.plugins[plugin].factory.instance(&self.user),
                 ended: CancellationToken::new(),
             },
             None => {
@@ -1260,11 +1261,21 @@ impl UserPlugins {
             .collect())
     }
 
-    /// Takes the program's plugins as they are now, after a declaration
-    /// or a removal of one of its plugins: a removed plugin loses its
+    /// Whether the program has `plugin` and the user has it on.
+    pub async fn is_on(&self, plugin: &str) -> Result<bool, StoreError> {
+        let registry = self.0.registry();
+        let Some((index, _)) = registry.plugin(plugin) else {
+            return Ok(false);
+        };
+        Ok(self.enabled(&registry).await?[index])
+    }
+
+    /// Takes the program's plugins as they are now, after an addition, a
+    /// declaration or a removal of a plugin: a removed plugin loses its
     /// instance, its tabs and its packages, as one the user turns off does,
-    /// and the plugin list is marked as changed. Answers what the product
-    /// does next, or none when nothing changed since the last adoption.
+    /// and the plugin list and the changed plugins' states are marked as
+    /// changed. Answers what the product does next, or none when nothing
+    /// changed since the last adoption.
     ///
     /// A plugin declared again keeps its instance, and the requests it has
     /// under way go on.
@@ -1305,7 +1316,11 @@ impl UserPlugins {
         self.0.adopted.replace(registry);
         let switched = std::mem::take(&mut *self.0.switched.borrow_mut());
         switched.cancel();
+        self.0.product.directories_changed();
         self.0.changes.plugins_changed();
+        for plugin in &changed {
+            self.0.changes.plugin_changed(plugin.to_string());
+        }
         Ok(Some(Adopted { changed, released }))
     }
 
@@ -2332,8 +2347,9 @@ impl UserPlugins {
     /// that keep something of a conversation; the first that does not
     /// otherwise.
     pub fn check_options(&self, options: &BTreeMap<String, Value>) -> Result<(), String> {
-        let keepers: Vec<String> = self.keepers().into_iter().map(|plugin| self.0.plugin_id(plugin)).collect();
-        match options.keys().find(|plugin| !keepers.contains(plugin)) {
+        let registry = self.0.registry();
+        let keeps = |plugin: &str| registry.plugin(plugin).is_some_and(|(_, registered)| registered.factory.manifest().conversations);
+        match options.keys().find(|plugin| !keeps(plugin)) {
             Some(plugin) => Err(plugin.clone()),
             None => Ok(()),
         }
@@ -2523,8 +2539,10 @@ impl UserPlugins {
     fn keepers(&self) -> Vec<usize> {
         self.0
             .registry()
-            .present()
-            .filter(|(_, registered)| registered.factory.manifest().conversations)
+            .plugins
+            .iter()
+            .enumerate()
+            .filter(|(_, registered)| registered.hears_of_conversations() && registered.factory.manifest().conversations)
             .map(|(index, _)| index)
             .collect()
     }

@@ -14,6 +14,10 @@
 //! ```text
 //! program --- HTTP/2 ---> PUT /plugins/{id} {manifest}  declares a plugin
 //!                         DELETE /plugins/{id}          removes it
+//!                         PUT /plugins/{id} {builtIn}   adds a built-in
+//!                                                       one, which stays
+//!                                                       until the process
+//!                                                       ends
 //!                         PUT, DELETE /plugins/{id}/versions/{version}
 //!                                                       the same of one
 //!                                                       version of it
@@ -57,7 +61,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use axum::extract::{FromRequestParts, OriginalUri, Path, Request, State};
+use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, Uri};
 use axum::middleware;
@@ -80,7 +84,7 @@ use jush_provider_common::media_catalog;
 use jush_provider_common::models_dev::ModelsDevClient;
 use jush_shared_types::{Clock, SystemClock};
 use jush_web_api_protocol::connection::CONNECT_ROUTE;
-use jush_web_api_protocol::cores::{OpenCore, OpenedCore, ProgramDevices};
+use jush_web_api_protocol::cores::{AddBuiltInPlugin, OpenCore, OpenedCore, ProgramDevices};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 use jush_web_api_protocol::settings::InstanceMode;
@@ -159,7 +163,29 @@ fn unauthorized() -> ApiError {
     )
 }
 
-/// `PUT /plugins/{id}`: a plugin of a program's, its manifest.
+/// What `PUT /plugins/{id}` puts there: a plugin of the program's, its
+/// manifest, or a built-in one.
+enum PutPlugin {
+    Declared(Manifest),
+    BuiltIn,
+}
+
+impl<S: Send + Sync> FromRequest<S> for PutPlugin {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        let bytes = crate::body::read(request, state).await?;
+        // A body that names neither reads as a manifest, whose refusal
+        // names the field.
+        if crate::body::decode::<AddBuiltInPlugin>(&bytes).is_ok() {
+            return Ok(Self::BuiltIn);
+        }
+        let DeclaredPlugin(manifest) = crate::body::decode(&bytes)?;
+        Ok(Self::Declared(manifest))
+    }
+}
+
+/// A plugin of a program's, its manifest.
 #[derive(Debug, serde::Deserialize, garde::Validate)]
 #[serde(transparent)]
 struct DeclaredPlugin(#[garde(skip)] Manifest);
@@ -202,8 +228,8 @@ where
 }
 
 impl Process {
-    /// Starts the process's services, with the release's plugins, which
-    /// each program's declarations add to.
+    /// Starts the process's services, with no plugin: each program adds the
+    /// built-in ones it wants and declares its own.
     async fn start(release: Vec<PathBuf>) -> Result<Arc<Self>, ProcessError> {
         let release = Arc::new(ReleaseFiles::read(release).await?);
         let cores = Arc::new(OpenCores::new());
@@ -220,13 +246,14 @@ impl Process {
         // The process keeps no directory of its own, and several may run on
         // one machine: each takes a directory of its own for its plugins.
         let own = std::env::temp_dir().join(format!("jush-core-{}", std::process::id()));
-        let plugins = builtins::plugins(builtins::Skills::new(own.join("tmp/skill-fetches")));
+        let skills = jush_built_in_plugins::Skills::new(own.join("tmp/skill-fetches"));
         let settings = CoreSettings {
             families: builtins::families(subscriptions_machine.clone())
                 .with(jush_provider_relay::borrow::FAMILY, RelayFamily(public.clone())),
             public_url: public,
             clock: clock.clone(),
-            plugins,
+            plugins: Vec::new(),
+            offered_plugins: jush_built_in_plugins::plugins(skills),
             packages: Arc::new(ServedPackages(release.clone())),
             models_dev_url: ModelsDevClient::DEFAULT_URL
                 .parse()
@@ -362,7 +389,7 @@ fn core_routes(api: Api, release: Arc<ReleaseFiles>, closing: CancellationToken)
 /// The process's routes.
 fn routes(process: Arc<Process>) -> Router {
     Router::new()
-        .route("/plugins/{id}", put(declare_current).delete(remove_current))
+        .route("/plugins/{id}", put(put_plugin).delete(remove_current))
         .route("/plugins/{id}/versions/{version}", put(declare_version).delete(remove_version))
         .route("/cores", post(open))
         .route("/cores/{id}", delete(close))
@@ -397,14 +424,33 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = T> + Send + 's
 }
 
 /// `PUT /plugins/{id}`: declares the program's plugin `id` as its current
-/// one, in place of the one declared so before ([`declare`]).
-async fn declare_current(
+/// one, in place of the one declared so before ([`declare`]), or adds the
+/// built-in plugin `id` ([`add`]).
+async fn put_plugin(
     State(process): State<Arc<Process>>,
     _: Authorized,
     Path(id): Path<String>,
-    JsonBody(DeclaredPlugin(manifest)): JsonBody<DeclaredPlugin>,
+    plugin: PutPlugin,
 ) -> Result<StatusCode, ApiError> {
-    declare(process, id, None, manifest).await
+    match plugin {
+        PutPlugin::Declared(manifest) => declare(process, id, None, manifest).await,
+        PutPlugin::BuiltIn => add(process, id).await,
+    }
+}
+
+/// Adds the built-in plugin `id`, 204, for every program and until the
+/// process ends; every open core has it before the answer. An id no
+/// built-in plugin has, and a plugin with a command of a name that another
+/// plugin takes, is refused, 400.
+async fn add(process: Arc<Process>, id: String) -> Result<StatusCode, ApiError> {
+    process
+        .api
+        .services
+        .plugins
+        .add(&id)
+        .map_err(|error| ApiError::invalid_body(error.to_string()))?;
+    to_the_end(async move { process.adopt_plugins().await }).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PUT /plugins/{id}/versions/{version}`: declares the program's plugin
