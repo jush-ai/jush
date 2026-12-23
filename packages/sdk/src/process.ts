@@ -112,7 +112,9 @@ export class Process {
       return { session, settled: settled(session, new Promise(() => {})) }
     }
     return new Process(dial, { authorization: `Bearer ${address.token}` }, true, async (session) => {
-      if (session !== null && !session.closed) {
+      // A session that failed, as one to a process that does not run, is
+      // destroyed, and its `close` never calls back.
+      if (session !== null && !session.closed && !session.destroyed) {
         await new Promise<void>((resolve) => session.close(resolve))
       }
     })
