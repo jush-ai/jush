@@ -19,6 +19,7 @@ use jush_backend_runners::install::install_commands;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
 use jush_runner_protocol::wire::LinkedWorktree;
+use jush_shared_gates::SerialGate;
 use jush_shared_types::{BlobRef, SentBy};
 use jush_web_api_protocol::devices::{DeviceDto, InstallCommands};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -211,6 +212,9 @@ pub struct ServerSide {
     pub(crate) lent_jobs: LentJobs,
     /// The turns ACP clients show.
     pub(crate) shown_turns: ShownTurns,
+    /// Held by the command that changes the provider entries
+    /// (`plugin_providers.rs`).
+    pub(crate) provider_changes: SerialGate,
 }
 
 impl ServerSide {
@@ -221,6 +225,7 @@ impl ServerSide {
             pages: PageNotifications::default(),
             lent_jobs: LentJobs::default(),
             shown_turns: ShownTurns::default(),
+            provider_changes: SerialGate::new(),
         }
     }
 

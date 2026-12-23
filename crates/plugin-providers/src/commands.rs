@@ -57,7 +57,7 @@ const REMOVE_SUMMARY: &str = "Remove an entry with its accounts, as Settings doe
 
 const MODELS_SUMMARY: &str = "The models of an entry's own list: search models.dev, and add, edit and remove models. A subscription entry lists its own models.";
 
-const SEARCH_SUMMARY: &str = "Search models.dev for models whose name or id holds each word, newest first, at most 20: each match's <vendor>/<model id>, name, context window, output limit, efforts and the files it reads. `jush providers models add` takes the <vendor>/<model id>. A read.";
+const SEARCH_SUMMARY: &str = "Search models.dev for models whose name or id holds each word, newest first: each match's <vendor>/<model id>, name, context window, output limit, efforts and the files it reads. `jush providers models add` takes the <vendor>/<model id>. A read.";
 
 const MODEL_ADD_SUMMARY: &str = "Add a model to an entry's list, filled from a search match; the options set or override fields, and without a match they are the whole model. An entry that follows its vendor's list starts a list of its own from the vendor's models and this one, and no longer follows models.dev.";
 
@@ -70,7 +70,7 @@ const VENDOR: &str = "A models.dev vendor's id, such as google, as Settings > Pr
 const FAMILY: &str = "The family whose protocol the entry speaks: openai, anthropic or google. With --base-url the entry is a compatible API; without, the family's own vendor's.";
 const WIRE: &str = "The wire of an openai endpoint, responses or chat-completions; responses without it.";
 const ENTRY_ARG: &str = "The entry's name or id, as `jush providers list` shows them.";
-const LABEL: &str = "The entry's name, 1 to 80 characters, as Settings shows it.";
+const LABEL: &str = "The entry's name, as Settings shows it.";
 const BASE_URL: &str = "The API's address, an http or https URL such as https://api.example.com/v1.";
 const API_KEY_STDIN: &str = "Read the entry's key from stdin, one line; pipe it in, never type it into a command.";
 const API_KEY: &str = "The key, read from stdin with --api-key-stdin.";

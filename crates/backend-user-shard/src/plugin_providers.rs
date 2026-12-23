@@ -30,9 +30,18 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use crate::server_starter::ServerSide;
+
 /// Answers `message` of the plugin; a refusal says why in the words the agent
 /// reads.
 pub(crate) async fn answer(core: &Core, message: ToServer) -> Result<Value, String> {
+    // Agents run commands side by side. A change of a model list reads the
+    // whole list and writes it back, so of two at once the later would undo the
+    // other: the changes go one after another.
+    let _turn = match &message {
+        ToServer::List { .. } | ToServer::Entry { .. } | ToServer::Accounts { .. } | ToServer::SearchModels { .. } => None,
+        _ => Some(ServerSide::of(core).provider_changes.acquire().await),
+    };
     Ok(match message {
         ToServer::List { all, caller } => encode(&list(core, all, caller).await?),
         ToServer::Entry { entry, caller } => encode(&one(core, &entry, caller).await?),
@@ -439,7 +448,9 @@ async fn add_model(
         model.id = Trimmed::from(id);
     }
     models.push(model.clone());
-    let started = starts.then(|| StartedList { entry: entry.label.clone(), models: models.len() });
+    // A compatible entry followed no vendor's list before its first model.
+    let started =
+        (starts && !compatible(entry)).then(|| StartedList { entry: entry.label.clone(), models: models.len() });
     write_list(core, entry, models).await?;
     Ok(AddedModel { model, started })
 }
@@ -526,12 +537,17 @@ fn list_of(entry: &ProviderEntry) -> Result<Option<Vec<ConfiguredModel>>, String
     }
 }
 
+/// Whether `entry` is a compatible API, whose models are the ones the user
+/// adds.
+fn compatible(entry: &ProviderEntry) -> bool {
+    matches!(&entry.credential, EntryCredential::ApiKey(config) if config.is_compatible())
+}
+
 /// Refuses `--thinking` and `--interleaved-thinking` but on a compatible
 /// entry: a vendor's model takes both from models.dev, as Edit Model shows
 /// neither for it.
 fn wire_fields_for(entry: &ProviderEntry, fields: &ModelFields) -> Result<(), String> {
-    let compatible = matches!(&entry.credential, EntryCredential::ApiKey(config) if config.is_compatible());
-    if compatible || fields.thinking.is_none() && fields.interleaved_thinking.is_none() {
+    if compatible(entry) || fields.thinking.is_none() && fields.interleaved_thinking.is_none() {
         return Ok(());
     }
     Err(format!(
