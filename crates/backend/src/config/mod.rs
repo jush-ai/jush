@@ -97,6 +97,7 @@ pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
     let skills = Skills::new(data_dir.join("tmp/skill-fetches")).with_workspaces();
     let mut plugins = jush_core::builtins::plugins(skills);
     plugins.push(Box::new(jush_plugin_conversations::Conversations::new()));
+    plugins.push(Box::new(jush_plugin_providers::Providers::new()));
     plugins.push(Box::new(jush_plugin_instructions::Instructions::new()));
     plugins.push(Box::new(jush_plugin_pins::Pins::new()));
     plugins.push(Box::new(jush_plugin_workflows::Workflows::new()));

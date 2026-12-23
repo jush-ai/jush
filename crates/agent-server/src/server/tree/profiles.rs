@@ -47,12 +47,12 @@
 use std::{num::NonZeroU32, rc::Rc};
 
 use jush_agent_tools::{
-    OfferedSubagents, ConversationProfiles, EFFORT_OFF, DeviceResolver, NewProfileDraft, Profile,
+    OfferedSubagents, ConversationProfiles, DeviceResolver, NewProfileDraft, Profile,
     ProfileEdit, SubagentSettings, Unavailable, OfferedChild,
 };
 use jush_agent_store::NodeSetup;
 use jush_shared_types::{
-    ModelSelection, THINKING_OFF, context_word, offers_context,
+    EFFORT_OFF, ModelSelection, THINKING_OFF, context_word, offers_context,
     output::{Cell, Fields, Table},
 };
 use futures_util::future::join_all;

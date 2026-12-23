@@ -8,10 +8,10 @@
 
 use std::str::FromStr;
 
-use jush_agent_tools::{ConversationProfiles, EFFORT_OFF, OfferedChild, OfferedSubagents};
+use jush_agent_tools::{ConversationProfiles, OfferedChild, OfferedSubagents};
 use jush_core_device_access::transition::ChangeRefusal;
 use jush_plugin_interface::{OfferedModel, SubagentOffer};
-use jush_shared_types::{ContextChoice, ModelSelection, PERSISTENT_EFFORT, THINKING_OFF, UnavailableSetting};
+use jush_shared_types::{ContextChoice, EFFORT_OFF, ModelSelection, PERSISTENT_EFFORT, THINKING_OFF, UnavailableSetting};
 use jush_web_api_protocol::conversations::ModelSettings;
 use jush_web_api_protocol::ids::ConversationId;
 

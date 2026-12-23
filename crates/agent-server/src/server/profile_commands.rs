@@ -35,11 +35,11 @@ const DELETE_SUMMARY: &str = "Delete a subagent profile; a child already running
 
 const NAME: &str = "The profile's name, the --profile value of spawn: 1 to 40 lowercase letters, digits and hyphens, starting with a letter; not default.";
 const DESCRIPTION: &str = "When an agent should use the profile: one line of 1 to 500 characters, which `jush agent profiles list` shows.";
-const MODEL: &str = "A model id of an entry `jush providers show` shows.";
+const MODEL: &str = "The id of a model one of the user's provider entries offers.";
 const PROVIDER: &str = "The provider entry offering --model, by its name or id; needed only when more than one entry offers that id.";
 const EFFORT: &str = "An effort the model lists, or off to turn thinking off; without it the model's default effort.";
 const TIER: &str = "A service tier the model offers, such as fast, or default for the vendor's default tier.";
-const CONTEXT: &str = "The context window the profile's children use: full, a size up to the model's window such as 350K, 1M or 272000 (`jush providers show` gives each model's window), or default for the user's context limit on the model. Needs a model of the profile's own.";
+const CONTEXT: &str = "The context window the profile's children use: full, a size up to the model's window such as 350K, 1M or 272000, or default for the user's context limit on the model. Needs a model of the profile's own.";
 const INSTRUCTIONS: &str = "Text added to a child's system prompt after Jush's, which it never replaces: what this kind of subagent is for and how it works.";
 
 /// The input of `jush agent profiles list`, which takes none.

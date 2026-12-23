@@ -15,7 +15,7 @@ use jush_conversation_lane_protocol::JobModel;
 use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
-    CapabilityRecord, ContextBlockKind, ContextChoice, ModelSelection, NodeId, ProviderModel, THINKING_OFF, TurnId,
+    CapabilityRecord, ContextBlockKind, ContextChoice, EFFORT_OFF, ModelSelection, NodeId, ProviderModel, THINKING_OFF, TurnId,
 };
 use futures_util::future::LocalBoxFuture;
 
@@ -226,9 +226,6 @@ pub struct ModelChoice {
     /// A tier the model offers, or `default` for the vendor's default.
     pub tier: Option<String>,
 }
-
-/// The effort option that turns thinking off.
-pub const EFFORT_OFF: &str = "off";
 
 /// What a job says a round on `selection` runs on.
 ///

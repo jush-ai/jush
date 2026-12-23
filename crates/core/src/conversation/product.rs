@@ -3,8 +3,8 @@
 //! - The product's instructions and guide, or the system prompt a
 //!   conversation names.
 //! - The toolset of the plugins the user has on, with the product's
-//!   `jush device`, `jush history` and `jush providers` groups, narrowed to the
-//!   commands the conversation names.
+//!   `jush device` and `jush history` groups, narrowed to the commands the
+//!   conversation names.
 //! - The user's subagent settings, which each spawn reads.
 //! - The device each node reaches, and the conversation's current primary device.
 //! - The execution context source, which tells a node that the conversation's
@@ -30,7 +30,6 @@ use super::runs_on::runs_on;
 use jush_core_device_access::device_commands::device_group;
 
 use super::history::history_group;
-use crate::provider_commands::providers_group;
 use jush_core_device_access::access::DeviceRole;
 use jush_core_device_access::device_commands::{call_device, resolve_device};
 use jush_core_device_access::{DeviceCore, conversation_of};
@@ -139,8 +138,7 @@ pub(crate) fn toolset_revision(plugins: String, histories: bool, commands: Optio
 }
 
 /// What a conversation's tree opens with: the commands of the plugins the
-/// user has on, with the product's `jush device`, `jush history` and `jush
-/// providers` groups.
+/// user has on, with the product's `jush device` and `jush history` groups.
 pub(crate) struct CoreToolsets {
     /// Weak: the core owns the agent server that holds the source.
     pub(crate) core: Weak<Core>,
@@ -178,7 +176,6 @@ impl ToolsetSource for CoreToolsets {
                 .toolset(vec![
                     device_group(devices),
                     history_group(self.core.clone(), histories),
-                    providers_group(self.core.clone()),
                 ], named.as_ref(), &versions)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -219,7 +216,7 @@ impl SubagentSource for CoreSubagents {
                 .store().subagent_settings()
                 .await
                 .map_err(|error| error.to_string())?;
-            let entries = entries(&core).await.map_err(|error| error.to_string())?;
+            let entries = core.provider_entries().await.map_err(|error| error.to_string())?;
             let profiles = settings
                 .profiles
                 .into_iter()
@@ -287,16 +284,11 @@ impl SubagentSource for CoreSubagents {
     }
 }
 
-/// The provider entries in the user's scope.
-pub(crate) async fn entries(core: &Core) -> Result<Vec<ProviderEntry>, StorageError> {
-    core.services().vault.entries_for(core.user()).await
-}
-
 /// The profile a change wrote, as the agent reads it.
 async fn answered(core: &Core, profile: SubagentProfile) -> Profile {
     // The write is done: entries that cannot be read only leave the entry's
     // name out of the answer.
-    let entries = entries(core).await.unwrap_or_default();
+    let entries = core.provider_entries().await.unwrap_or_default();
     profile_of(profile, &entries)
 }
 

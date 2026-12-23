@@ -3,16 +3,16 @@
 //!
 //! - A command's change is resolved into the body the settings page sends,
 //!   written by the same path with the same checks and the same words.
-//! - The user's entries come with their catalogs, which `jush providers` lists
-//!   too.
+//! - The user's entries come with their catalogs, which Jush's server lists for
+//!   its `jush providers` too.
 
 use jush_agent_tools::{
-    EFFORT_OFF, ModelChoice, ModelEdit, NewProfileDraft, ProfileEdit, TIER_DEFAULT,
+    ModelChoice, ModelEdit, NewProfileDraft, ProfileEdit, TIER_DEFAULT,
 };
 use crate::subagents::ContextRefusal;
 use jush_core_store::StorageError;
 use jush_provider_registry::entry::ProviderEntry;
-use jush_shared_types::{ContextChoice, THINKING_OFF};
+use jush_shared_types::{ContextChoice, EFFORT_OFF, THINKING_OFF};
 use jush_web_api_protocol::conversations::ModelSettings;
 use jush_web_api_protocol::ids::ProviderId;
 use jush_web_api_protocol::providers::{Availability, CatalogProvider};
@@ -23,10 +23,10 @@ use super::Core;
 
 /// The user's provider entries with their catalogs, and the preferences
 /// that hide some of them, read together.
-pub(crate) struct Scope {
-    pub(crate) entries: Vec<ProviderEntry>,
-    pub(crate) catalog: Vec<CatalogProvider>,
-    pub(crate) preferences: Preferences,
+pub struct Scope {
+    pub entries: Vec<ProviderEntry>,
+    pub catalog: Vec<CatalogProvider>,
+    pub preferences: Preferences,
 }
 
 impl Scope {
@@ -38,10 +38,34 @@ impl Scope {
     }
 
     /// The catalog of `entry`, read with the entries.
-    pub(crate) fn catalog_of(&self, entry: &ProviderEntry) -> Option<&CatalogProvider> {
+    pub fn catalog_of(&self, entry: &ProviderEntry) -> Option<&CatalogProvider> {
         self.catalog
             .iter()
             .find(|catalog| catalog.provider_id == entry.id)
+    }
+
+    /// The models the menu offers, by their ids after the entry that offers
+    /// them, for an agent that named none of them.
+    fn offered(&self) -> String {
+        let entries: Vec<String> = self
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let catalog = self.catalog_of(entry).filter(|catalog| self.offers(catalog))?;
+                let models: Vec<&str> = catalog
+                    .models
+                    .iter()
+                    .map(|listed| listed.model.id.as_str())
+                    .filter(|model| !self.preferences.hides_model(&entry.id, model))
+                    .collect();
+                (!models.is_empty()).then(|| format!("{} offers {}", entry.label, models.join(", ")))
+            })
+            .collect();
+        if entries.is_empty() {
+            "no entry offers a model now".to_owned()
+        } else {
+            entries.join("; ")
+        }
     }
 
     fn entry(&self, catalog: &CatalogProvider) -> Option<&ProviderEntry> {
@@ -204,9 +228,9 @@ impl Core {
     }
 
     /// The user's provider entries, their catalogs and preferences now.
-    pub(crate) async fn scope(&self) -> Result<Scope, StorageError> {
+    pub async fn scope(&self) -> Result<Scope, StorageError> {
         let services = self.services();
-        let entries = services.vault.entries_for(self.user()).await?;
+        let entries = self.provider_entries().await?;
         let catalog = services.provider_registry.model_catalog(&entries, false).await;
         let preferences = self.store().preferences().await?;
         Ok(Scope {
@@ -214,6 +238,11 @@ impl Core {
             catalog,
             preferences,
         })
+    }
+
+    /// The provider entries in the user's scope, in the user's order.
+    pub async fn provider_entries(&self) -> Result<Vec<ProviderEntry>, StorageError> {
+        self.services().vault.entries_for(self.user()).await
     }
 }
 
@@ -224,7 +253,7 @@ pub(crate) fn named_entry(
     named: &str,
     model: &str,
 ) -> Result<ProviderId, String> {
-    let entry = super::provider_commands::named(&scope.entries, named)?;
+    let entry = crate::provider_settings::named(&scope.entries, named)?;
     if scope.preferences.hides_provider(&entry.id) {
         return Err(hidden_entry(&entry.label));
     }
@@ -287,13 +316,12 @@ fn offering_entry(
             if !listing.is_empty() {
                 let entries: Vec<String> = listing.iter().map(|catalog| label(catalog)).collect();
                 return Err(format!(
-                    "model \"{model}\" is offered only by provider entries that cannot run now: {}; `jush providers show` shows the models of each entry the user can use",
-                    entries.join(", ")
+                    "model \"{model}\" is offered only by provider entries that cannot run now: {}; {}",
+                    entries.join(", "),
+                    scope.offered()
                 ));
             }
-            Err(format!(
-                "no provider entry offers the model \"{model}\"; `jush providers show` shows the models of each entry the user can use"
-            ))
+            Err(format!("no provider entry offers the model \"{model}\"; {}", scope.offered()))
         }
         several => {
             let entries: Vec<String> = several
@@ -314,13 +342,13 @@ fn offering_entry(
 /// Why a profile cannot take a model of an entry the user turned off.
 fn hidden_entry(entry: &str) -> String {
     format!(
-        "the provider entry \"{entry}\" is turned off in Settings > Providers; choose a model `jush providers show` shows, or ask the user to turn the entry on"
+        "the provider entry \"{entry}\" is turned off; choose a model of another, or ask the user to turn the entry on"
     )
 }
 
 /// Why a profile cannot take a model the user turned off.
 fn hidden_model(model: &str, entry: &str) -> String {
     format!(
-        "the model \"{model}\" of \"{entry}\" is turned off in Settings > Providers; choose a model `jush providers show` shows, or ask the user to turn it on"
+        "the model \"{model}\" of \"{entry}\" is turned off; choose another, or ask the user to turn it on"
     )
 }

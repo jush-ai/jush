@@ -116,7 +116,7 @@ pub use result::{
     Look, Moved, VIEW_CHARS, interrupted_look, look_text, report_media, report_output, whole_look_text, whole_status,
 };
 pub use product::{
-    ContextAnswer, ContextSource, ContextSources, SeenBlock, ConversationProfiles, EFFORT_OFF,
+    ContextAnswer, ContextSource, ContextSources, SeenBlock, ConversationProfiles,
     DeviceResolver, Named, OfferedChild, OfferedSubagents,
     ModelChoice, ModelEdit, NewProfileDraft, NodeContext, Profile, ProfileEdit, ProfileModel,
     SubagentSettings, SubagentSource, TIER_DEFAULT, Toolset, ToolsetSource, Unavailable, runs_on,

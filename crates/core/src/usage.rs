@@ -16,7 +16,6 @@ use jush_web_api_protocol::ids::{CredentialId, ProviderId};
 use jush_web_api_protocol::usage::{CallSum, CallTokens};
 
 use crate::Core;
-use crate::conversation::product::entries;
 
 /// A sum as it grows, call by call.
 #[derive(Default)]
@@ -68,7 +67,7 @@ impl EntryNames {
     pub async fn of(core: &Core, named: &BTreeMap<ProviderId, bool>) -> Self {
         let mut names = Self::default();
         // An entry that cannot be read leaves only its id to show.
-        let entries = entries(core).await.unwrap_or_default();
+        let entries = core.provider_entries().await.unwrap_or_default();
         for entry in entries {
             let Some(&accounts) = named.get(&entry.id) else {
                 continue;
@@ -144,6 +143,6 @@ impl EntryNames {
 /// The entries the user infers with that another user shares: whose accounts
 /// answer for them is the owner's to know.
 pub async fn shared_entries(core: &Core) -> BTreeSet<ProviderId> {
-    let entries = entries(core).await.unwrap_or_default();
+    let entries = core.provider_entries().await.unwrap_or_default();
     entries.into_iter().filter(|entry| !Vault::manages(core.user(), entry)).map(|entry| entry.id).collect()
 }

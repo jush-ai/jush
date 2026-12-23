@@ -80,7 +80,7 @@ use tracing::Instrument as _;
 
 use super::Core;
 use super::media_jobs::Reader;
-use super::provider_commands::named;
+use super::provider_settings::named;
 use crate::services::CoreServices;
 
 /// An entry that makes media of a kind, with what makes them for its
@@ -1050,13 +1050,11 @@ impl Call<'_> {
                 let entries: Vec<ProviderEntry> = routes.iter().map(|route| route.entry.clone()).collect();
                 let entry = match named(&entries, name) {
                     Ok(entry) => entry.clone(),
-                    Err(message) => {
+                    Err(_) => {
                         // An entry that makes none of the kind is named as
                         // one that does not offer the model.
-                        let all = services.vault.entries_for(core.user()).await.map_err(failed)?;
-                        let Ok(other) = named(&all, name) else {
-                            return Err(failed(message));
-                        };
+                        let all = core.provider_entries().await.map_err(failed)?;
+                        let other = named(&all, name).map_err(failed)?;
                         return Err(refused(MediaRefusal::Cannot {
                             provider: other.label.clone(),
                             model,

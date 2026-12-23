@@ -5001,6 +5001,7 @@ dependencies = [
  "jush-plugin-notifications",
  "jush-plugin-persistent-mode",
  "jush-plugin-pins",
+ "jush-plugin-providers",
  "jush-plugin-schedules",
  "jush-plugin-workflows",
  "jush-provider-antigravity",
@@ -5254,6 +5255,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "garde",
  "http",
  "jush-agent-server",
  "jush-agent-session",
@@ -5281,6 +5283,7 @@ dependencies = [
  "jush-plugin-host",
  "jush-plugin-interface",
  "jush-plugin-notifications",
+ "jush-plugin-providers",
  "jush-plugin-schedules",
  "jush-provider-common",
  "jush-provider-registry",
@@ -6321,6 +6324,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "jush-plugin-providers"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_with",
 ]
 
 [[package]]

@@ -390,9 +390,9 @@ impl Starter for ServerStarter {
     /// The server answers its own plugins alone: the notifications plugin's
     /// messages and the credentials plugin's requests reach the user's
     /// browsers, the schedules plugin names the owners of its URLs and asks
-    /// their addresses, and the conversations plugin reads and changes the
-    /// conversation list. Any of them may ask how the list shows a
-    /// conversation.
+    /// their addresses, the conversations plugin reads and changes the
+    /// conversation list, and the providers plugin the provider entries. Any of
+    /// them may ask how the list shows a conversation.
     fn plugin_message<'a>(&'a self, plugin: &'a str, message: serde_json::Value) -> LocalBoxFuture<'a, Result<serde_json::Value, String>> {
         use jush_conversation_list_protocol::ListAsk;
         use serde::Deserialize as _;
@@ -411,6 +411,12 @@ impl Starter for ServerStarter {
                     let message =
                         serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
                     crate::list::plugin::answer(&core, message).await
+                }
+                jush_plugin_providers::PLUGIN => {
+                    let core = self.core.upgrade().ok_or("the core is closing")?;
+                    let message =
+                        serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
+                    crate::plugin_providers::answer(&core, message).await
                 }
                 plugin => Err(format!("the server takes no message from the plugin \"{plugin}\"")),
             }

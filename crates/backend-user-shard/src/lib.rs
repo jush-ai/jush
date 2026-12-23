@@ -55,6 +55,7 @@ pub mod hook_limits;
 pub mod lent_media;
 pub mod list;
 mod page_notifications;
+mod plugin_providers;
 pub mod prefetch;
 pub mod provider_sharing;
 pub mod server_storage;

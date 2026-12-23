@@ -2,8 +2,9 @@
 //! that fills a configured model
 //! (`crates/provider-registry/src/vendors.rs`).
 //!
-//! There is one path, with its checks and its words, for the settings page and
-//! for `jush providers` (`crates/core/src/provider_commands.rs`).
+//! There is one path, with its checks and its words, for a settings page, for
+//! `core.providers` of a program, and for the commands of Jush's server
+//! (`crates/backend-user-shard/src/plugin_providers.rs`).
 //!
 //! An entry may be added with nothing but its kind; it is incomplete until it has
 //! what it needs.
@@ -48,8 +49,36 @@ use std::sync::Arc;
 use crate::services::CoreServices;
 use crate::starter::Starter;
 
+/// The entry `named` names among `entries`: by its id, else by its name,
+/// which must name one alone. Otherwise, why it names none, in the words an
+/// agent reads.
+pub fn named<'a>(entries: &'a [ProviderEntry], named: &str) -> Result<&'a ProviderEntry, String> {
+    if let Some(entry) = entries.iter().find(|entry| entry.id.as_str() == named) {
+        return Ok(entry);
+    }
+    let matching: Vec<&ProviderEntry> = entries.iter().filter(|entry| entry.label == named).collect();
+    match matching.as_slice() {
+        [entry] => Ok(entry),
+        [] => {
+            let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+            Err(if labels.is_empty() {
+                format!("no provider entry is named or has the id \"{named}\": there is none")
+            } else {
+                format!("no provider entry is named or has the id \"{named}\"; the entries are {}", labels.join(", "))
+            })
+        }
+        several => {
+            let ids: Vec<&str> = several.iter().map(|entry| entry.id.as_str()).collect();
+            Err(format!(
+                "several provider entries are named \"{named}\"; name one by its id: {}",
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
 /// Why a change of an entry, or a search, was refused, in the words both
-/// the settings page and `jush providers` show.
+/// a settings page and an agent's command show.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderRefusal {
     /// The user only infers with the scope's entries.

@@ -50,6 +50,7 @@ members = [
   "crates/plugin-attachments/plugin",
   "crates/plugin-skills/plugin",
   "crates/plugin-conversations",
+  "crates/plugin-providers",
   "crates/plugin-credentials/plugin",
   "crates/plugin-instructions/plugin",
   "crates/plugin-notifications/plugin",

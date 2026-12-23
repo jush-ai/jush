@@ -99,7 +99,7 @@
 //! HTTP.
 
 mod adoption;
-pub(crate) mod agent_profiles;
+pub mod agent_profiles;
 pub mod builtins;
 pub mod conversation;
 pub mod cores;
@@ -119,7 +119,6 @@ mod plugins;
 mod policy;
 pub mod pool;
 pub mod port_forwards;
-pub(crate) mod provider_commands;
 pub mod provider_settings;
 pub mod services;
 pub mod settings;

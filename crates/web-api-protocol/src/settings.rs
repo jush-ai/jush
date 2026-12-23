@@ -937,8 +937,8 @@ pub struct Preferences {
     #[garde(custom(stored_limits))]
     pub context_limits: ContextLimits,
     /// The provider entries the user turned off in Settings › Providers,
-    /// which every model menu and `jush agent models` leave out without the
-    /// entry being deleted.
+    /// which every model menu leaves out, and an agent chooses no model of
+    /// for a subagent profile, without the entry being deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(skip)]
     pub hidden_providers: Vec<ProviderId>,

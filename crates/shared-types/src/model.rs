@@ -192,6 +192,9 @@ pub struct ModelSelection {
 /// off (`crates/shared-types/src/catalog.rs`).
 pub const THINKING_OFF: &str = "disabled";
 
+/// The word an agent's commands say and take for [`THINKING_OFF`].
+pub const EFFORT_OFF: &str = "off";
+
 /// The catalog effort name for persistent reasoning, which is root-only and
 /// never inherited or configured on subagents or small models.
 pub const PERSISTENT_EFFORT: &str = "persistent";

@@ -217,7 +217,7 @@ impl Core {
 
     /// The user's devices in the devices list's order: the paired devices
     /// oldest first, then the Cloud.
-    pub(crate) async fn device_records(&self) -> Result<Vec<DeviceRecord>, StorageError> {
+    pub async fn device_records(&self) -> Result<Vec<DeviceRecord>, StorageError> {
         let store = self.store();
         let mut devices = store.paired_devices().await?;
         devices.extend(store.managed_device().await?);

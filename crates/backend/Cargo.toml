@@ -37,6 +37,7 @@ jush-plugin-conversations = { path = "../plugin-conversations" }
 jush-plugin-credentials = { path = "../plugin-credentials/plugin" }
 jush-plugin-instructions = { path = "../plugin-instructions/plugin" }
 jush-plugin-notifications = { path = "../plugin-notifications/plugin" }
+jush-plugin-providers = { path = "../plugin-providers" }
 jush-plugin-persistent-mode = { path = "../plugin-persistent-mode" }
 jush-plugin-pins = { path = "../plugin-pins/plugin" }
 jush-plugin-schedules = { path = "../plugin-schedules/plugin" }
