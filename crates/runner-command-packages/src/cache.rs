@@ -81,8 +81,8 @@ use serde::{Deserialize, Serialize};
 use jush_runner_process::backend::{Backend, BackendHttp};
 use jush_runner_protocol::wire::{DeviceArtifact, DeviceDownload};
 use tokio::io::AsyncWrite;
-use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared, WeakShared};
+use futures_util::{FutureExt, TryFutureExt};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -507,18 +507,13 @@ impl ArtifactCache {
         progress: Progress<'_>,
         cancel: &CancellationToken,
     ) -> Result<PathBuf, RuntimeError> {
-        let path = match wanted.form {
-            ArtifactForm::File => {
-                self.install_file(wanted, resolver, progress, cancel)
-                    .await?
-            }
+        match wanted.form {
+            ArtifactForm::File => self.install_file(wanted, resolver, progress, cancel).await,
             ArtifactForm::Archive { entry } => {
                 self.install_archive(wanted, entry, resolver, progress, cancel)
-                    .await?
+                    .await
             }
-        };
-        self.record(wanted, &path).await?;
-        Ok(path)
+        }
     }
 
     /// Publishes what the cache's records name, when it changed. A cache
@@ -587,8 +582,7 @@ impl ArtifactCache {
         let artifact = wanted.digest.clone();
         let line = wanted.line();
         let version = wanted.version.to_owned();
-        let key = &wanted.key();
-        self.shared(key, resolver, progress, cancel, move |report, resolver, cancel| {
+        self.shared(wanted, resolver, progress, cancel, move |report, resolver, cancel| {
             Box::pin(async move {
                 let destination = cache.root.join(artifact.hash.name());
                 if let Some(cached) = cached(&destination, &artifact).await? {
@@ -629,8 +623,7 @@ impl ArtifactCache {
             digest: wanted.digest.clone(),
             entry: entry.to_owned(),
         };
-        let key = &wanted.key();
-        self.shared(key, resolver, progress, cancel, move |report, resolver, cancel| {
+        self.shared(wanted, resolver, progress, cancel, move |report, resolver, cancel| {
             Box::pin(async move {
                 let directory = cache.root.join(artifact.hash.name());
                 if let Some(entry) = jush_shared_artifacts::recorded(&directory, &archive).await? {
@@ -665,8 +658,10 @@ impl ArtifactCache {
         .await
     }
 
-    /// Waits for the install of `key` in progress, or starts it with `start`
-    /// when none is, so concurrent callers share one download per digest.
+    /// Waits for the install of `wanted` in progress, or starts it with
+    /// `start` when none is, so concurrent callers share one download per
+    /// digest, and the record of it: Windows refuses to replace a file that
+    /// another writer has open.
     ///
     /// The install lives while any caller waits for it: one caller's
     /// cancellation only leaves it, and the last one's drops it, which cancels
@@ -678,13 +673,14 @@ impl ArtifactCache {
     /// - The caller joins before its first await, so a caller polled once
     ///   shares the install.
     async fn shared(
-        &self,
-        key: &str,
+        self: &Arc<Self>,
+        wanted: &Wanted<'_>,
         resolver: Arc<dyn ArtifactResolver>,
         progress: Progress<'_>,
         cancel: &CancellationToken,
         start: impl FnOnce(Report, Arc<dyn ArtifactResolver>, CancellationToken) -> Install,
     ) -> Result<PathBuf, RuntimeError> {
+        let key = &wanted.key();
         let (mut joined, mut events, last) = {
             let mut installs = self.installs();
             let running = installs
@@ -710,10 +706,17 @@ impl ArtifactCache {
                     let token = CancellationToken::new();
                     let guard = token.clone().drop_guard();
                     let started = start(report, Arc::new(callers.clone()), token);
+                    let cache = self.clone();
+                    let recorded = key.clone();
+                    let line = wanted.line();
+                    let version = wanted.version.to_owned();
                     let install = async move {
                         let _cancel_when_dropped = guard;
-                        started.await.map_err(Arc::new)
+                        let path = started.await?;
+                        cache.record(&recorded, line, version, &path).await?;
+                        Ok::<_, RuntimeError>(path)
                     }
+                    .map_err(Arc::new)
                     .boxed()
                     .shared();
                     let weak = install
@@ -766,10 +769,16 @@ impl ArtifactCache {
         self.installs.lock().expect("the installs in flight are intact")
     }
 
-    /// Records `wanted`, installed at `path`, in its line, unless the cache
-    /// records it already.
-    async fn record(&self, wanted: &Wanted<'_>, path: &Path) -> Result<(), RuntimeError> {
-        let file = self.line_record(&wanted.key());
+    /// Records the artifact `key`, installed at `path`, in its `line`, unless
+    /// the cache records it already.
+    async fn record(
+        &self,
+        key: &str,
+        line: Line,
+        version: String,
+        path: &Path,
+    ) -> Result<(), RuntimeError> {
+        let file = self.line_record(key);
         if tokio::fs::try_exists(&file).await? {
             return Ok(());
         }
@@ -779,9 +788,9 @@ impl ArtifactCache {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             });
         let record = LineRecord {
-            package: wanted.package.to_owned(),
-            name: wanted.name.to_owned(),
-            version: wanted.version.to_owned(),
+            package: line.package,
+            name: line.name,
+            version,
             path: path.to_owned(),
             installed_at,
         };
