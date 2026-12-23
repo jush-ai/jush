@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use jush_backend_conversation_list::conversations::ListedRecord;
+use jush_backend_product_store::conversations::ListedRecord;
 use jush_core::Core;
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::ConversationRecord;

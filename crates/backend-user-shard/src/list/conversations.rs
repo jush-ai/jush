@@ -1,7 +1,7 @@
 //! What the pages, the editors and an agent change of a conversation in the
 //! list: its making and its forks, its fields one by one, its archive.
 
-use jush_backend_conversation_list::conversations::{NewRow, RowMade, RowOutcome};
+use jush_backend_product_store::conversations::{NewRow, RowMade, RowOutcome};
 use jush_core::Core;
 use jush_core::conversation::{ForkPoint, ForkRefusal};
 use jush_core_device_access::transition::ChangeRefusal;

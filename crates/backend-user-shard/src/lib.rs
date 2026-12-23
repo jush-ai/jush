@@ -11,6 +11,8 @@
 //!   (`list`);
 //! - the ACP clients' sessions (`acp`), each a client of a conversation as a
 //!   page's lane is;
+//! - the preferences of the user's pages, which are the core's and the
+//!   server's own (`page_preferences`);
 //! - what is the server's alone: the pages' product state and
 //!   synchronization channels, push notifications, conversation shares,
 //!   provider entries lent to other servers, runner downloads ahead, the
@@ -20,7 +22,7 @@
 //! ```text
 //! edge: multi-threaded runtime (axum). HTTP routes, session gate, byte paths
 //!   (pipes, transfers, user streams) and the shared services: control records,
-//!   core stores, lists of conversations, blobs, vault, provider registry, Cloud
+//!   core stores, product stores, blobs, vault, provider registry, Cloud
 //!   capacity, pending runner claims, login limiter, the registry of sync
 //!   channels
 //!      |  shards.of(user).call(|core, cancel| ..)   owned data in and out
@@ -55,9 +57,11 @@ pub mod hook_limits;
 pub mod lent_media;
 pub mod list;
 mod page_notifications;
+pub mod page_preferences;
 mod plugin_providers;
 pub mod prefetch;
 pub mod provider_sharing;
+pub mod product_stores;
 pub mod server_storage;
 pub mod server_starter;
 pub mod services;

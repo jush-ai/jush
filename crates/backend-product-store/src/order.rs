@@ -7,7 +7,7 @@ use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use jush_core_store::StorageError;
-use crate::store::ListStore;
+use crate::store::ProductStore;
 
 /// What a move of a row in the sidebar's order did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum Reorder {
     OutOfPartition,
 }
 
-impl ListStore {
+impl ProductStore {
     /// Moves the user's conversation `moved` before `before`, or to the end, within
     /// its partition: the conversations that are not archived, pinned as it is, and
     /// in the same project or in none.

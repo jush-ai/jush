@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use jush_backend_conversation_list::order::Reorder;
+use jush_backend_product_store::order::Reorder;
 use jush_core_sync::Part;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::sidebar::SidebarReorder;
@@ -20,7 +20,7 @@ pub(crate) async fn reorder(
     Principal(user): Principal,
     JsonBody(request): JsonBody<SidebarReorder>,
 ) -> Result<StatusCode, ApiError> {
-    let store = services.lists.of(&user).await?;
+    let store = services.product_stores.of(&user).await?;
     let (reorder, changed, missing) = match request {
         SidebarReorder::Conversation { id, before_id } => (
             store

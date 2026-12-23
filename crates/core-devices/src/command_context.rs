@@ -7,13 +7,11 @@ use jush_command_protocol::{
     DEVICE_SCOPE, PROVIDER_SCOPE_PREFIX,
 };
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
-use jush_web_api_protocol::settings::{BrowserLocale, Preferences};
 
 use jush_core_store::StorageError;
 use jush_core_store::store::CoreStore;
 
-/// The locale commands receive until a program sets one or the user's
-/// browser reports one.
+/// The locale commands receive while the preferences hold none.
 pub fn default_locale() -> CommandLocale {
     CommandLocale {
         time_zone: "UTC".into(),
@@ -80,29 +78,18 @@ async fn context(
 /// The color scheme commands receive until the user's page reports one.
 pub const DEFAULT_COLOR_SCHEME: ColorScheme = ColorScheme::Light;
 
-/// What commands receive of what their page reported: the locale, the one a
-/// program set or else the page's browser's, and the color scheme the page
-/// shows.
+/// What commands receive of the user's preferences: the locale, and the color
+/// scheme the user's page shows.
 pub struct Reported {
     pub locale: CommandLocale,
     pub color_scheme: ColorScheme,
 }
 
-/// What the page last reported, each part the default before one; the
-/// locale a program set comes before the browser's.
+/// What the preferences say now, each part the default before one is saved.
 pub async fn reported(store: &CoreStore) -> Result<Reported, StorageError> {
     let preferences = store.preferences().await?;
     Ok(Reported {
-        locale: known_locale(&preferences).unwrap_or_else(default_locale),
+        locale: preferences.command_locale.unwrap_or_else(default_locale),
         color_scheme: preferences.color_scheme.unwrap_or(DEFAULT_COLOR_SCHEME),
     })
-}
-
-/// The locale commands run in, when one is known: the one a program set,
-/// else the one the user's browser last reported.
-pub fn known_locale(preferences: &Preferences) -> Option<CommandLocale> {
-    preferences
-        .command_locale
-        .clone()
-        .or_else(|| preferences.locale.clone().map(BrowserLocale::command_locale))
 }

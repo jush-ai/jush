@@ -36,7 +36,7 @@ pub(super) async fn read(State(state): State<AppState>, AuthUser(user): AuthUser
         .call(move |core, _| async move { core.storage().await })
         .await??;
     let services = &state.services;
-    let list = services.lists.of(&user.id).await?;
+    let list = services.product_stores.of(&user.id).await?;
     let mut conversations = Vec::with_capacity(core.conversations.len());
     for ReportedConversation { name, id, running } in core.conversations {
         // One deleted meanwhile has files without a row to show them by.

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_backend_conversation_list::drafts::{DraftRefusal, Staged, StagedFile};
+use jush_backend_product_store::drafts::{DraftRefusal, Staged, StagedFile};
 use jush_core_sync::Part;
 use jush_conversation_lane_protocol::ClientContent;
 use jush_web_api_protocol::drafts::{
@@ -29,7 +29,7 @@ pub(crate) async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<DraftAnswer>, ApiError> {
     let record = owned(&services, &user, &id).await?;
-    let draft = services.lists.of(&user).await?.draft(record.id).await?;
+    let draft = services.product_stores.of(&user).await?.draft(record.id).await?;
     Ok(Json(DraftAnswer { draft }))
 }
 
@@ -55,7 +55,7 @@ pub(crate) async fn save(
             Ok(comment.with_content::<Staged>(DraftMessage { text, files }))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    let saved = services.lists.of(&user).await?.save_draft(
+    let saved = services.product_stores.of(&user).await?.save_draft(
             record.id.clone(),
             save.text,
             files,

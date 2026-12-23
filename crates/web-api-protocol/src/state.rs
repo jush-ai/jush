@@ -17,13 +17,14 @@ use jush_conversation_lane_protocol::{Held, Version};
 use crate::ids::ConversationId;
 use crate::passkeys::PasskeyDto;
 use crate::plugins::PluginEntry;
+use crate::projects::ProjectDto;
 use crate::providers::{ListedLogin, ModelCatalog, ProviderState};
 use crate::sessions::SessionDto;
 use crate::settings::{InstanceMode, Preferences};
 use crate::starting::StartingChoicesByPlace;
 use crate::subagents::SubagentSettings;
 use crate::users::ListedUser;
-use crate::projects::ProjectDto;
+use crate::web_preferences::PagePreferences;
 use crate::workspaces::WorkspaceDto;
 
 /// Which kinds of the entries the user infers with are their own, which
@@ -49,7 +50,6 @@ pub struct SharedState {
     pub mode: InstanceMode,
     pub shared_subscriptions: bool,
     pub manages: ManagedKinds,
-    pub preferences: Preferences,
     pub providers: Vec<ProviderState>,
     /// The models of the entries the user infers with, as the model menu
     /// lists them, so the model a conversation names is known before it
@@ -85,6 +85,7 @@ pub struct SharedState {
 pub struct CoreState {
     #[serde(flatten)]
     pub shared: SharedState,
+    pub preferences: Preferences,
     pub conversations: Vec<ConversationSummary>,
 }
 
@@ -98,6 +99,8 @@ pub struct CoreState {
 pub struct ProductState {
     #[serde(flatten)]
     pub shared: SharedState,
+    /// The core's preferences with the web app's own.
+    pub preferences: PagePreferences,
     /// The user's workspaces, in their order.
     pub workspaces: Vec<WorkspaceDto>,
     /// The user's projects, in their order.
@@ -228,8 +231,14 @@ pub enum SyncEvent {
     ConversationOrder {
         ids: Vec<ConversationId>,
     },
+    /// A core's preferences, which only a core's own channel carries.
     Preferences {
         preferences: Preferences,
+    },
+    /// The preferences as a page of the server has them, which only the
+    /// server's channel carries.
+    PagePreferences {
+        preferences: PagePreferences,
     },
     /// What a new conversation starts with changed, with the preferences or
     /// the projects that keep the choices.

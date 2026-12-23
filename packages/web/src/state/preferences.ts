@@ -2,11 +2,11 @@ import { computed } from 'vue'
 import { defineStore } from 'pinia'
 import {
   IDLE_COMPACTION_CONTEXT,
-  userPreferencesSchema,
+  userPagePreferencesSchema,
   type BrowserLocale,
   type ContextLimitChange,
-  type Preferences,
-  type PreferencesPatch,
+  type PagePreferences,
+  type PagePreferencesPatch,
   type ShortcutsPatch,
 } from '@jush-agent/protocol'
 import { SerialQueue } from '@jush-agent/utils'
@@ -27,12 +27,11 @@ import { DEFAULT_ACCENT, DEFAULT_TRANSCRIPT_TEXT_SIZE } from '@jush-agent/web-ui
  * `preferences` with what `patch` changes, as the backend applies it: appearance
  * keys merge, a shortcut set to null goes back to its default, a context limit of
  * null leaves the model's full window, a small model of null goes back to
- * Automatic, a command locale of null follows the browser's again, and every
- * other field replaces the stored one.
+ * Automatic, and every other field replaces the stored one.
  */
-function withPatch(preferences: Preferences, patch: PreferencesPatch): Preferences {
-  const { appearance, shortcuts, contextLimit, smallModel, commandLocale, ...fields } = patch
-  const next: Preferences = {
+function withPatch(preferences: PagePreferences, patch: PagePreferencesPatch): PagePreferences {
+  const { appearance, shortcuts, contextLimit, smallModel, ...fields } = patch
+  const next: PagePreferences = {
     ...preferences,
     ...fields,
     appearance: { ...preferences.appearance, ...appearance },
@@ -54,11 +53,6 @@ function withPatch(preferences: Preferences, patch: PreferencesPatch): Preferenc
   } else if (smallModel !== undefined) {
     next.smallModel = smallModel
   }
-  if (commandLocale === null) {
-    delete next.commandLocale
-  } else if (commandLocale !== undefined) {
-    next.commandLocale = commandLocale
-  }
   if (contextLimit) {
     const { providerId, modelId, tokens } = contextLimit
     const models = { ...preferences.contextLimits?.[providerId] }
@@ -73,8 +67,8 @@ function withPatch(preferences: Preferences, patch: PreferencesPatch): Preferenc
 }
 
 /** `patch` with `later` over it, as one write that makes both changes. */
-function mergePatch(patch: PreferencesPatch, later: PreferencesPatch): PreferencesPatch {
-  const merged: PreferencesPatch = { ...patch, ...later }
+function mergePatch(patch: PagePreferencesPatch, later: PagePreferencesPatch): PagePreferencesPatch {
+  const merged: PagePreferencesPatch = { ...patch, ...later }
   if (patch.appearance || later.appearance) {
     merged.appearance = { ...patch.appearance, ...later.appearance }
   }
@@ -102,7 +96,7 @@ export const usePreferences = defineStore('preferences', () => {
    * flight or for the pause after a bursty control, which shows them
    * meanwhile, and the one patch that makes them all.
    */
-  let queued: { patch: PreferencesPatch; changes: ProductChange[] } = { patch: {}, changes: [] }
+  let queued: { patch: PagePreferencesPatch; changes: ProductChange[] } = { patch: {}, changes: [] }
 
   const lastProjectDevice = computed(() => product.snapshot?.preferences?.lastProjectDevice)
   /** The language the user chose; absent means System. */
@@ -197,19 +191,19 @@ export const usePreferences = defineStore('preferences', () => {
   }
 
   /** Saves `patch`; answers what the backend stored. */
-  async function save(patch: PreferencesPatch, signal: AbortSignal, keepalive = false): Promise<Answer> {
+  async function save(patch: PagePreferencesPatch, signal: AbortSignal, keepalive = false): Promise<Answer> {
     const response = await apiRequest('/settings/preferences', {
       method: 'PATCH',
       keepalive,
       ...jsonBody(patch),
       signal,
     })
-    const { preferences } = await readResponse(response, userPreferencesSchema)
-    return { type: 'preferences', preferences }
+    const { preferences } = await readResponse(response, userPagePreferencesSchema)
+    return { type: 'page_preferences', preferences }
   }
 
   /** Shows `patch` of the preferences at once, until its write lands. */
-  function show(patch: PreferencesPatch): ProductChange {
+  function show(patch: PagePreferencesPatch): ProductChange {
     const shown = product.change('preferences', (state) => ({
       ...state,
       preferences: state.preferences && withPatch(state.preferences, patch),
@@ -242,7 +236,7 @@ export const usePreferences = defineStore('preferences', () => {
    * after the writes before it: at once, as for a switch, or once the user pauses
    * when the control is `bursty`, as a slider is.
    */
-  function update(patch: PreferencesPatch, { bursty = false } = {}): void {
+  function update(patch: PagePreferencesPatch, { bursty = false } = {}): void {
     // A program's page keeps what its views change, as the file tree's width,
     // on the page alone: the core's preferences are the program's.
     if (programPage()) {
@@ -342,7 +336,7 @@ export const usePreferences = defineStore('preferences', () => {
     const sameLocale = sentLocale === storedLocale
       || (reported !== null && reported.sent === sentLocale && reported.stored === storedLocale)
     const colorScheme = appThemeStore.state.mode
-    const patch: PreferencesPatch = {
+    const patch: PagePreferencesPatch = {
       ...(locale && !sameLocale ? { locale } : {}),
       ...(colorScheme !== stored.colorScheme ? { colorScheme } : {}),
     }

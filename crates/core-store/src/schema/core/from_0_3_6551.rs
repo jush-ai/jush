@@ -23,6 +23,9 @@
 //!   workspace, of which a program's core had one, is every conversation's.
 //! - What a request beside a conversation is for is the name its program
 //!   gives.
+//! - The preferences only the web app reads are Jush's server's: they go. The
+//!   locale a browser reported becomes the one commands run in, unless a
+//!   program named that one.
 
 use super::Migration;
 
@@ -40,7 +43,14 @@ ALTER TABLE conversations DROP COLUMN workflow_id;
 ALTER TABLE conversations DROP COLUMN workflow_kind;
 ALTER TABLE projects DROP COLUMN last_workflow_id;
 ALTER TABLE projects DROP COLUMN last_workflow_kind;
-UPDATE user_preferences SET preferences = json_remove(preferences, '$.lastWorkflow');
+UPDATE user_preferences
+SET preferences = json_set(preferences, '$.commandLocale', json_remove(preferences -> '$.locale', '$.language'))
+WHERE preferences ->> '$.locale' IS NOT NULL AND preferences ->> '$.commandLocale' IS NULL;
+UPDATE user_preferences
+SET preferences = json_remove(preferences, '$.lastWorkflow', '$.appearance', '$.shortcuts', '$.lastModel',
+  '$.lastProjectDevice', '$.language', '$.locale', '$.sendWhileRunning', '$.enterOnPhone',
+  '$.showUnexpectedErrors', '$.multiAccountWarned', '$.suggestedReplies', '$.outputSpeed', '$.taskbarPins',
+  '$.fileTree');
 UPDATE conversation_fork_operations
 SET metadata = json_remove(metadata, '$.pins', '$.projectInstructions', '$.workflow');
 UPDATE conversations

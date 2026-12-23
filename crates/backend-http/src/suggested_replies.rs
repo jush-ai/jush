@@ -21,6 +21,6 @@ pub(crate) async fn used(
 ) -> Result<StatusCode, ApiError> {
     let record = owned(&services, &user, &id).await?;
     let JsonBody(used) = body?;
-    services.lists.of(&user).await?.suggested_reply_used(record.id, used).await?;
+    services.product_stores.of(&user).await?.suggested_reply_used(record.id, used).await?;
     Ok(StatusCode::NO_CONTENT)
 }

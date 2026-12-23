@@ -5,7 +5,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use jush_agent_session::AskedTurnEnd;
-use jush_backend_conversation_list::projects::ProjectsChanged;
+use jush_backend_product_store::projects::ProjectsChanged;
 use jush_backend_cloud::CloudSide;
 use jush_backend_cloud::user_core::UserCloud;
 use jush_core::extensions::Extensions;
@@ -43,7 +43,7 @@ pub struct ServerOpener(pub Arc<Services>);
 impl Opener for ServerOpener {
     fn store<'a>(&'a self, user: &'a UserId) -> BoxFuture<'a, Result<Option<CoreStore>, StorageError>> {
         Box::pin(async move {
-            self.0.lists.of(user).await?;
+            self.0.product_stores.of(user).await?;
             self.0.stores.of(user).await.map(Some)
         })
     }
@@ -53,7 +53,7 @@ impl Opener for ServerOpener {
     }
 
     fn extensions(&self, user: &UserId) -> Extensions {
-        let list = self.0.lists.opened(user).expect("a user's list opens with the user's store");
+        let list = self.0.product_stores.opened(user).expect("a user's list opens with the user's store");
         Extensions::default()
             .with(ServerSide::new(self.0.clone(), ConversationList::new(list)))
             .with(CloudSide::new(self.0.control.clone(), self.0.cloud.clone()))
@@ -285,7 +285,7 @@ impl Starter for ServerStarter {
     fn device_removed<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
         Box::pin(async move {
             self.services.control.forget_device_owner(device.clone()).await?;
-            let list = self.services.lists.of(&self.user).await?;
+            let list = self.services.product_stores.of(&self.user).await?;
             let projects = list.projects().await?;
             let changed = list.remove_device(device.clone()).await?;
             self.told(changed);
@@ -294,11 +294,11 @@ impl Starter for ServerStarter {
     }
 
     fn device_replaced<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move { self.services.lists.of(&self.user).await?.forget_worktrees(device.clone()).await })
+        Box::pin(async move { self.services.product_stores.of(&self.user).await?.forget_worktrees(device.clone()).await })
     }
 
     fn directories_on<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
-        Box::pin(async move { self.services.lists.of(&self.user).await?.directories_on(device.clone()).await })
+        Box::pin(async move { self.services.product_stores.of(&self.user).await?.directories_on(device.clone()).await })
     }
 
     fn first_home<'a>(
@@ -308,7 +308,7 @@ impl Starter for ServerStarter {
         resolved: &'a HashMap<String, String>,
     ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            let list = self.services.lists.of(&self.user).await?;
+            let list = self.services.product_stores.of(&self.user).await?;
             let changed = list.settle_first_home(device.clone(), home.to_owned(), resolved.clone()).await?;
             self.told(changed);
             Ok(())
@@ -322,7 +322,7 @@ impl Starter for ServerStarter {
         to: &'a str,
     ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            let list = self.services.lists.of(&self.user).await?;
+            let list = self.services.product_stores.of(&self.user).await?;
             let changed = list.rename_directory(device.clone(), from.to_owned(), to.to_owned()).await?;
             self.told(changed);
             Ok(())
@@ -332,7 +332,7 @@ impl Starter for ServerStarter {
     /// The projects' directories.
     fn followed_directories(&self) -> LocalBoxFuture<'_, Result<HashMap<DeviceId, BTreeSet<String>>, StorageError>> {
         Box::pin(async move {
-            Ok(self.services.lists.of(&self.user).await?.project_directories().await?.into_iter().collect())
+            Ok(self.services.product_stores.of(&self.user).await?.project_directories().await?.into_iter().collect())
         })
     }
 
@@ -343,7 +343,7 @@ impl Starter for ServerStarter {
         worktrees: Vec<LinkedWorktree>,
     ) -> LocalBoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            let list = self.services.lists.of(&self.user).await?;
+            let list = self.services.product_stores.of(&self.user).await?;
             let worktrees = worktrees.into_iter().map(|worktree| (worktree.name, worktree.path)).collect();
             let changed = list.store_worktrees(device.clone(), directory, worktrees).await?;
             self.told(changed);
@@ -355,13 +355,13 @@ impl Starter for ServerStarter {
     fn device_scopes<'a>(&'a self, device: &'a DeviceId) -> LocalBoxFuture<'a, Result<Vec<String>, StorageError>> {
         Box::pin(async move {
             let conversations = self.services.stores.of(&self.user).await?.conversations_on(device.clone()).await?;
-            let workspaces = self.services.lists.of(&self.user).await?.workspaces_of(conversations).await?;
+            let workspaces = self.services.product_stores.of(&self.user).await?.workspaces_of(conversations).await?;
             Ok(workspaces.into_iter().map(|workspace| workspace.to_string()).collect())
         })
     }
 
     fn named_blobs(&self) -> LocalBoxFuture<'_, Result<Vec<BlobRef>, StorageError>> {
-        Box::pin(async move { self.services.lists.of(&self.user).await?.named_blobs().await })
+        Box::pin(async move { self.services.product_stores.of(&self.user).await?.named_blobs().await })
     }
 
     fn conversation_deleted<'a>(&'a self, id: &'a ConversationId) -> LocalBoxFuture<'a, Result<(), StorageError>> {
@@ -370,7 +370,7 @@ impl Starter for ServerStarter {
                 ConversationList::of(&core).stop(id);
             }
             self.services.control.remove_shares_of(self.user.clone(), id.clone()).await?;
-            self.services.lists.of(&self.user).await?.remove_conversation(id.clone()).await
+            self.services.product_stores.of(&self.user).await?.remove_conversation(id.clone()).await
         })
     }
 

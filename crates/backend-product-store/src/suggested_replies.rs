@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use jush_core_store::StorageError;
 use jush_core_store::columns::{decode, json, to_json};
-use crate::store::ListStore;
+use crate::store::ProductStore;
 
 const TABLE: &str = "conversation_suggested_replies";
 
@@ -36,7 +36,7 @@ pub struct AnsweredReplies {
     pub replies: Vec<String>,
 }
 
-impl ListStore {
+impl ProductStore {
     /// What the newest answer of `conversation` offers, none before the
     /// first request answered.
     pub async fn suggested_replies(&self, conversation: ConversationId) -> Result<Option<SuggestedReplies>, StorageError> {

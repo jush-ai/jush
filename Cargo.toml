@@ -28,7 +28,7 @@ members = [
   "crates/backend-user-shard",
   "crates/core",
   "crates/core-api",
-  "crates/backend-conversation-list",
+  "crates/backend-product-store",
   "crates/backend-database",
   "crates/core-store",
   "crates/core-devices",

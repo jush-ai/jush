@@ -163,7 +163,7 @@ pub struct ListedConversation {
     pub target: ListedTarget,
     /// The name git gave the linked worktree of its project it works in,
     /// which the sidebar's row and the header show; null outside one
-    /// (`crates/backend-conversation-list/src/places.rs`).
+    /// (`crates/backend-product-store/src/places.rs`).
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<String>")]
     pub worktree: Option<String>,

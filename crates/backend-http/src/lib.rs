@@ -41,6 +41,7 @@ mod lending;
 mod listener;
 mod manage;
 mod passkeys;
+mod preferences;
 mod projects;
 mod proxies;
 mod push;
@@ -432,6 +433,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         )
         .route("/state", get(state::read))
         .route("/settings", get(settings::settings))
+        .route("/settings/preferences", get(preferences::read).patch(preferences::change))
         .route("/settings/instance-mode", put(settings::set_instance_mode))
         .route(
             "/settings/cloud-network",

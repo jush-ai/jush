@@ -9,9 +9,11 @@
 //!
 //! What the web app's list shows of the conversations, with the workspaces,
 //! the projects and what the user wrote and did not send, leaves for
-//! `users/<id>/list.sqlite`, which the server keeps beside the core. The core
+//! `users/<id>/product.sqlite`, which the server keeps beside the core. The core
 //! keeps the directory a conversation works in, in place of its project, and
-//! that one that was archived is released.
+//! that one that was archived is released. The preferences only the web app
+//! reads leave for the same database, and the locale the user's browser
+//! reported is also the one commands run in.
 //!
 //! The user's credentials become the values and secrets of the server's
 //! credentials plugin, each one's values sealed again for the plugin's
@@ -51,8 +53,9 @@ pub(super) const MIGRATION: Migration = Migration::Code(control_from_0_1_65_one_
 /// The schema of a core's database as this step writes it.
 const CORE_SCHEMA: &str = include_str!("core_at_one_core_per_user.sql");
 
-/// The schema of a list's database as this step writes it.
-const LIST_SCHEMA: &str = include_str!("list_at_one_core_per_user.sql");
+/// The schema of the database of what the server keeps for the web app, as
+/// this step writes it.
+const PRODUCT_SCHEMA: &str = include_str!("product_at_one_core_per_user.sql");
 
 /// A conversation of the user, in a condition on a table's `conversation_id`.
 const OF_CONVERSATIONS: &str = "conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)";
@@ -67,7 +70,7 @@ const OF_USER: &str = "user_id = ?1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Keeper {
     Core,
-    List,
+    Product,
     /// Each takes the columns its own table has.
     Both,
 }
@@ -79,8 +82,8 @@ const TABLES: &[(&str, Keeper, &str)] = &[
     ("user_subagents", Keeper::Core, OF_USER),
     ("subagent_profiles", Keeper::Core, OF_USER),
     ("devices", Keeper::Core, OF_USER),
-    ("workspaces", Keeper::List, OF_USER),
-    ("projects", Keeper::List, OF_USER),
+    ("workspaces", Keeper::Product, OF_USER),
+    ("projects", Keeper::Product, OF_USER),
     ("port_forwards", Keeper::Core, OF_USER),
     ("user_plugins", Keeper::Core, OF_USER),
     ("user_plugin_features", Keeper::Core, OF_USER),
@@ -94,15 +97,15 @@ const TABLES: &[(&str, Keeper, &str)] = &[
     ("conversation_devices", Keeper::Core, OF_CONVERSATIONS),
     ("conversation_work", Keeper::Core, OF_CONVERSATIONS),
     ("plugin_reports", Keeper::Core, OF_CONVERSATIONS),
-    ("conversation_drafts", Keeper::List, OF_CONVERSATIONS),
-    ("conversation_suggested_replies", Keeper::List, OF_CONVERSATIONS),
+    ("conversation_drafts", Keeper::Product, OF_CONVERSATIONS),
+    ("conversation_suggested_replies", Keeper::Product, OF_CONVERSATIONS),
     (
         "saved_messages",
-        Keeper::List,
+        Keeper::Product,
         "conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)
          OR project_id IN (SELECT id FROM projects WHERE user_id = ?1)",
     ),
-    ("saved_sends", Keeper::List, OF_CONVERSATIONS),
+    ("saved_sends", Keeper::Product, OF_CONVERSATIONS),
     ("interrupted_turns", Keeper::Core, OF_CONVERSATIONS),
     ("idle_compactions", Keeper::Core, OF_CONVERSATIONS),
     ("conversation_deletions", Keeper::Core, OF_USER),
@@ -152,7 +155,7 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
         let directory = data.join("users").join(user);
         std::fs::create_dir_all(&directory).map_err(corrupt)?;
         write_core(transaction, user, &directory, steps)?;
-        write_list(transaction, user, &directory)?;
+        write_product(transaction, user, &directory)?;
         move_conversations(transaction, user, data, &directory)?;
         move_database(&data.join("search").join(format!("{user}.sqlite")), &directory.join("search.sqlite"))?;
     }
@@ -283,7 +286,14 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
         // had committed goes without them.
         written.execute_batch(
             "UPDATE media_jobs SET usage = json_remove(usage, '$.user');
-             UPDATE user_preferences SET preferences = json_remove(preferences, '$.lastWorkflow');
+             UPDATE user_preferences
+             SET preferences = json_set(preferences, '$.commandLocale', json_remove(preferences -> '$.locale', '$.language'))
+             WHERE preferences ->> '$.locale' IS NOT NULL;
+             UPDATE user_preferences
+             SET preferences = json_remove(preferences, '$.lastWorkflow', '$.appearance', '$.shortcuts', '$.lastModel',
+               '$.lastProjectDevice', '$.language', '$.locale', '$.sendWhileRunning', '$.enterOnPhone',
+               '$.showUnexpectedErrors', '$.multiAccountWarned', '$.suggestedReplies', '$.outputSpeed', '$.taskbarPins',
+               '$.fileTree');
              UPDATE conversation_fork_operations SET metadata = json_remove(metadata, '$.title', '$.pins', '$.workflow');
              UPDATE conversations
              SET last_switch = json_set(json_remove(last_switch, '$.from.projectId'), '$.from.kind', 'device')
@@ -295,14 +305,34 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
     })
 }
 
-/// Writes the list's database of `user` in `directory` from the rows of the
-/// control database.
-fn write_list(transaction: &Transaction<'_>, user: &str, directory: &Path) -> rusqlite::Result<()> {
-    write_database(&directory.join("list.sqlite"), LIST_SCHEMA, |written| {
-        copy_tables(transaction, written, user, Keeper::List)?;
+/// Writes the database of what the server keeps of `user` for the web app in
+/// `directory` from the rows of the control database.
+fn write_product(transaction: &Transaction<'_>, user: &str, directory: &Path) -> rusqlite::Result<()> {
+    write_database(&directory.join("product.sqlite"), PRODUCT_SCHEMA, |written| {
+        copy_tables(transaction, written, user, Keeper::Product)?;
         copy_worktrees(transaction, written, user)?;
-        copy_forks(transaction, written, user)
+        copy_forks(transaction, written, user)?;
+        copy_web_preferences(transaction, written, user)
     })
+}
+
+/// Copies the preferences no core acts on.
+fn copy_web_preferences(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    let kept: Option<String> = from
+        .query_row(
+            "SELECT json_remove(preferences, '$.lastWorkflow', '$.commandLocale', '$.colorScheme', '$.resumeAtRetry',
+               '$.resumeAfterRestart', '$.compactIdle', '$.idleCompactionLifetime', '$.idleCompactionContext',
+               '$.contextLimits', '$.smallModel', '$.smallModelSameProvider', '$.hiddenProviders', '$.hiddenModels',
+               '$.storage')
+             FROM user_preferences WHERE user_id = ?1",
+            [user],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(kept) = kept {
+        to.execute("INSERT INTO web_preferences (id, preferences) VALUES (1, ?1)", [kept])?;
+    }
+    Ok(())
 }
 
 /// Writes the database `path` of `schema` with `write`, in place of one a

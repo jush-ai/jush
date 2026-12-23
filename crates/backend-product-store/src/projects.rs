@@ -15,7 +15,7 @@
 //!
 //! A directory is known by its canonical path on its device, as the device
 //! names it. One a conversation was created with is kept as typed until its
-//! device names it at its first use ([`ListStore::rename_directory`]).
+//! device names it at its first use ([`ProductStore::rename_directory`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -30,7 +30,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::conversations::archive;
 use crate::places::members;
-use crate::store::ListStore;
+use crate::store::ProductStore;
 
 const PROJECT_COLUMNS: &str = "id, workspace_id, device_id, path, created_at, last_model, saved_scope, deleted_at,
     (SELECT count(*) FROM saved_messages WHERE saved_messages.project_id = projects.id) AS saved_count";
@@ -133,7 +133,7 @@ pub struct ProjectsChanged {
     pub conversations: BTreeSet<ConversationId>,
 }
 
-impl ListStore {
+impl ProductStore {
     /// The project `id`, deleted or not.
     pub async fn project(&self, id: ProjectId) -> Result<Option<ProjectRecord>, StorageError> {
         self.call(move |connection, _| project_by_id(connection, &id)).await

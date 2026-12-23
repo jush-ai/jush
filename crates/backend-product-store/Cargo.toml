@@ -1,5 +1,5 @@
 [package]
-name = "jush-backend-conversation-list"
+name = "jush-backend-product-store"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true

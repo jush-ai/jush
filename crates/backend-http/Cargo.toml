@@ -23,7 +23,7 @@ jush-backend-runners = { path = "../backend-runners" }
 jush-backend-user-shard = { path = "../backend-user-shard" }
 jush-core = { path = "../core" }
 jush-core-api = { path = "../core-api" }
-jush-backend-conversation-list = { path = "../backend-conversation-list" }
+jush-backend-product-store = { path = "../backend-product-store" }
 jush-backend-database = { path = "../backend-database" }
 jush-core-store = { path = "../core-store" }
 jush-core-sync = { path = "../core-sync" }

@@ -22,7 +22,7 @@ jush-core-api = { path = "../core-api" }
 jush-core-devices = { path = "../core-devices" }
 jush-backend-accounts = { path = "../backend-accounts" }
 jush-backend-cloud = { path = "../backend-cloud" }
-jush-backend-conversation-list = { path = "../backend-conversation-list" }
+jush-backend-product-store = { path = "../backend-product-store" }
 jush-conversation-list-protocol = { path = "../conversation-list-protocol" }
 jush-device-interface = { path = "../device-interface" }
 jush-shared-gates = { path = "../shared-gates" }

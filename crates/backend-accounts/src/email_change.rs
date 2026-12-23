@@ -9,11 +9,10 @@ use jush_backend_database::accounts::{
     ChallengeIssue, ChallengeOutcome, ChallengePolicy, CodeHash,
 };
 use jush_backend_database::control::ControlService;
-use jush_backend_database::core_stores::CoreStores;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::auth::{EmailChallengeDto, Password};
 use jush_web_api_protocol::ids::UserId;
-use jush_web_api_protocol::settings::{Language, LanguageChoice};
+use jush_web_api_protocol::settings::Language;
 use jush_web_api_protocol::text::EmailAddress;
 use futures_util::future::BoxFuture;
 use jiff::SignedDuration;
@@ -118,7 +117,6 @@ pub enum EmailChangeError {
 
 pub struct EmailChanges {
     control: ControlService,
-    stores: CoreStores,
     hasher: PasswordHasher,
     mail: Option<Arc<dyn AccountMail>>,
     key: CodeKey,
@@ -127,14 +125,12 @@ pub struct EmailChanges {
 impl EmailChanges {
     pub fn new(
         control: ControlService,
-        stores: CoreStores,
         hasher: PasswordHasher,
         mail: Option<Arc<dyn AccountMail>>,
         key: CodeKey,
     ) -> Self {
         Self {
             control,
-            stores,
             hasher,
             mail,
             key,
@@ -147,12 +143,14 @@ impl EmailChanges {
         self.mail.is_some()
     }
 
-    /// Checks the current password and sends a code to `email`.
+    /// Checks the current password and sends a code to `email`, in a mail in
+    /// `language`.
     pub async fn start(
         &self,
         user: UserId,
         email: EmailAddress,
         password: Password,
+        language: Language,
     ) -> Result<StartOutcome, EmailChangeError> {
         let Some(mail) = &self.mail else {
             return Ok(StartOutcome::Refused(StartRefusal::MailUnavailable));
@@ -187,13 +185,6 @@ impl EmailChanges {
         else {
             return Ok(StartOutcome::Refused(StartRefusal::CoolingDown));
         };
-        // The recipient's chosen language, or with System the one their
-        // page last resolved.
-        let preferences = self.stores.of(&user).await?.preferences().await?;
-        let language = preferences
-            .language
-            .unwrap_or(LanguageChoice::System)
-            .resolve(preferences.locale.and_then(|locale| locale.language));
         let verification = VerificationMail::new(email.clone(), code, expires_at, language);
         if let Err(error) = mail.send_verification(verification).await {
             tracing::warn!(

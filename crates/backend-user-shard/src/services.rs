@@ -38,7 +38,7 @@ use object_store::ObjectStore;
 
 use jush_core::services::{CoreServices, CoreServicesError, CoreSettings, MigrationBlobs};
 
-use crate::list::ListStores;
+use crate::product_stores::ProductStores;
 
 const CONTROL_DATABASE: &str = "control.sqlite";
 
@@ -50,8 +50,8 @@ pub struct Services {
     pub control: ControlService,
     /// Each user's core store.
     pub stores: CoreStores,
-    /// Each user's list of conversations, beside the core store.
-    pub lists: ListStores,
+    /// What the server keeps of each user for the web app, beside the core store.
+    pub product_stores: ProductStores,
     pub hasher: PasswordHasher,
     pub sessions: WebSessions,
     pub limiter: LoginLimiter,
@@ -154,7 +154,7 @@ pub enum ServicesError {
 pub struct Storage {
     pub control: ControlService,
     pub stores: CoreStores,
-    pub lists: ListStores,
+    pub product_stores: ProductStores,
     pub blobs: BlobStores,
 }
 
@@ -274,8 +274,8 @@ impl VaultStores for ServerVaultStores {
 /// A database that did not close.
 #[derive(Debug, thiserror::Error)]
 pub enum CloseError {
-    #[error("a user's list of conversations did not close: {0}")]
-    List(StorageError),
+    #[error("a user's product store did not close: {0}")]
+    Product(StorageError),
     #[error("a user's database did not close: {0}")]
     Conversation(StorageError),
     #[error("the control database did not close: {0}")]
@@ -319,14 +319,14 @@ impl Storage {
             clock.clone(),
             Arc::new(move |user: &UserId| MigrationBlobs::new(read.for_user(user), runtime.clone())),
         );
-        let lists = ListStores::new(stores.clone());
-        Ok(Self { control, stores, lists, blobs })
+        let product_stores = ProductStores::new(stores.clone());
+        Ok(Self { control, stores, product_stores, blobs })
     }
 
-    /// Closes the users' lists, then their core stores, then the control
-    /// database, and answers every step that failed.
+    /// Closes the users' product stores, then their core stores, then the
+    /// control database, and answers every step that failed.
     pub async fn close(&self) -> Vec<CloseError> {
-        let mut failures: Vec<CloseError> = self.lists.close().await.into_iter().map(CloseError::List).collect();
+        let mut failures: Vec<CloseError> = self.product_stores.close().await.into_iter().map(CloseError::Product).collect();
         failures.extend(self.stores.close().await.into_iter().map(CloseError::Conversation));
         if let Err(error) = self.control.close().await {
             failures.push(CloseError::Control(error));
@@ -348,7 +348,7 @@ impl Services {
         let Storage {
             control,
             stores,
-            lists,
+            product_stores,
             blobs,
         } = storage;
         let hasher = PasswordHasher::new().await?;
@@ -394,19 +394,13 @@ impl Services {
             core: Arc::new(core),
             sessions: WebSessions::new(control.clone()),
             limiter: LoginLimiter::new(),
-            email: EmailChanges::new(
-                control.clone(),
-                stores.clone(),
-                hasher.clone(),
-                settings.mail,
-                keys.email_codes,
-            ),
+            email: EmailChanges::new(control.clone(), hasher.clone(), settings.mail, keys.email_codes),
             push,
             hasher,
             claims: Arc::new(PendingClaims::new(ControlTokens(control.clone()), claims_per_minute)),
             control,
             stores,
-            lists,
+            product_stores,
             master_account: settings.master_account,
             log: settings.log,
             data_dir: settings.data_dir,

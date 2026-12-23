@@ -232,16 +232,17 @@ the commands with the runner, and so does revoking the device.
 
 ### The language and time zone of the agents' work
 
-Commands run in the time zone and languages of the browser that last
-showed the core's pages, and in `en-US` and UTC before one did. A
-conversation's browser starts in them: a site shows its text in that
-language, and a page its times in that zone. Each turn tells the model the
-time in that zone. Set them for the core's work with `commandLocale`, which
-no page changes:
+`commandLocale` names the time zone and languages of the agents' work, which
+are UTC and `en-US` until you set it. Each turn tells the model the time in
+that zone, and a day that an agent names, as in
+`jush history search --after 2026-10-14 README`, is a day there. A
+conversation's browser starts in both: a site shows its text in that language,
+and a page its times in that zone. A script itself keeps the device's own time
+zone and language:
 
 ```ts
 await core.updatePreferences({ commandLocale: { timeZone: 'Asia/Shanghai', languages: ['zh-CN'] } })
-// Back to what the pages' browser reports:
+// Back to UTC and en-US:
 await core.updatePreferences({ commandLocale: null })
 ```
 

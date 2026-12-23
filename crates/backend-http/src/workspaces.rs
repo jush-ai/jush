@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_backend_conversation_list::workspaces::{MoveRefusal, WorkspaceChange};
+use jush_backend_product_store::workspaces::{MoveRefusal, WorkspaceChange};
 use jush_core_sync::Part;
 use jush_backend_user_shard::services::Services;
 use jush_backend_user_shard::list::workspaces::{WorkspaceRefusal, delete as delete_workspace, move_into};
@@ -27,7 +27,7 @@ pub(crate) async fn list(
     State(services): State<Arc<Services>>,
     Principal(user): Principal,
 ) -> Result<Json<Workspaces>, ApiError> {
-    let workspaces = services.lists.of(&user).await?.workspaces().await?;
+    let workspaces = services.product_stores.of(&user).await?.workspaces().await?;
     Ok(Json(Workspaces { workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect() }))
 }
 
@@ -36,7 +36,7 @@ pub(crate) async fn create(
     Principal(user): Principal,
     JsonBody(request): JsonBody<CreateWorkspace>,
 ) -> Result<(StatusCode, Json<WorkspaceAnswer>), ApiError> {
-    let workspace = services.lists.of(&user).await?.create_workspace(request.name.into_string()).await?;
+    let workspace = services.product_stores.of(&user).await?.create_workspace(request.name.into_string()).await?;
     services.sync.mark(&user, Part::Workspaces);
     Ok((StatusCode::CREATED, Json(WorkspaceAnswer { workspace: workspace.dto() })))
 }
@@ -53,7 +53,7 @@ pub(crate) async fn change(
         icon: change.icon,
         color: change.color,
     };
-    let workspace = services.lists.of(&user).await?.change_workspace(id, change)
+    let workspace = services.product_stores.of(&user).await?.change_workspace(id, change)
         .await?
         .ok_or_else(workspace_not_found)?;
     services.sync.mark(&user, Part::Workspaces);
@@ -65,7 +65,7 @@ pub(crate) async fn order(
     Principal(user): Principal,
     JsonBody(order): JsonBody<WorkspaceOrder>,
 ) -> Result<StatusCode, ApiError> {
-    if !services.lists.of(&user).await?.order_workspaces(order.ids).await? {
+    if !services.product_stores.of(&user).await?.order_workspaces(order.ids).await? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::InvalidOrder,

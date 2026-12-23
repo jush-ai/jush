@@ -499,6 +499,7 @@ pub async fn state(scope: &PageScope, core: &Core, state: CoreState) -> Result<C
     }
     let shared = state.shared;
     Ok(CoreState {
+        preferences: state.preferences,
         conversations,
         shared: SharedState {
             devices: if scope.allows(PageOperation::ChooseDevice) {
@@ -548,6 +549,7 @@ pub async fn event(scope: &PageScope, core: &Core, event: SyncEvent) -> Result<O
             models: models(scope, &beside, catalog),
         }),
         SyncEvent::ListedConversation { .. }
+        | SyncEvent::PagePreferences { .. }
         | SyncEvent::ConversationOrder { .. }
         | SyncEvent::Workspaces { .. }
         | SyncEvent::Projects { .. }

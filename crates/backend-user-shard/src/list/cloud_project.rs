@@ -4,7 +4,7 @@
 //! It is made through the Cloud's machine access
 //! (`crates/core-device-access/src/lib.rs`), which wakes a stopped Cloud.
 
-use jush_backend_conversation_list::projects::{ProjectCreation, ProjectRecord};
+use jush_backend_product_store::projects::{ProjectCreation, ProjectRecord};
 use jush_core::Core;
 use jush_core_device_access::access::DeviceAccessError;
 use jush_core_device_access::cloud::cloud_of;

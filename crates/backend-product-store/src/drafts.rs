@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use jush_core_store::StorageError;
 use crate::conversations::archived;
 use jush_core_store::columns::{decode, json, to_json};
-use crate::store::ListStore;
+use crate::store::ProductStore;
 
 const TABLE: &str = "conversation_drafts";
 
@@ -125,7 +125,7 @@ impl Stored {
     }
 }
 
-impl ListStore {
+impl ProductStore {
     /// The conversation's draft: the empty one at revision 0 before its first
     /// save.
     pub async fn draft(

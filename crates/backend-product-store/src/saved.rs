@@ -32,7 +32,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use jush_core_store::StorageError;
 use jush_core_store::columns::{count, decode, instant, json, to_json};
-use crate::store::ListStore;
+use crate::store::ProductStore;
 use crate::conversations::archived;
 use crate::drafts::{StagedFile, Stored, Version, stored, write};
 use crate::places::members;
@@ -126,7 +126,7 @@ pub enum ScopeSwitch {
     DestinationInvalid,
 }
 
-impl ListStore {
+impl ProductStore {
     /// The conversation's messages saved for later as the composer lists
     /// them, newest first, with the list's revision: each with its text's
     /// opening and length, which the database cuts, so a long text never

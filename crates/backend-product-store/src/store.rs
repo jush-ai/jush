@@ -1,5 +1,5 @@
-//! The list's database, opened beside the user's core store, and what puts
-//! the two right as they open.
+//! The database, opened beside the user's core store, and what puts the two
+//! right as they open.
 
 use std::collections::BTreeSet;
 
@@ -10,23 +10,23 @@ use jush_web_api_protocol::ids::ConversationId;
 use rusqlite::Connection;
 
 use crate::places::{self, Places};
-use crate::schema::LIST;
+use crate::schema::PRODUCT;
 
-/// The name of the list's database in the data directory of its user's core.
-pub const LIST_DATABASE: &str = "list.sqlite";
+/// The name of the database in the data directory of its user's core.
+pub const PRODUCT_DATABASE: &str = "product.sqlite";
 
-/// A user's list of conversations. Cloning it is cheap.
+/// What the server keeps of a user for the web app. Cloning it is cheap.
 ///
 /// Each operation is one closure and one transaction on the database's own
 /// thread. One that asks which project a conversation is in reads the core's
 /// store for where it works first (`places.rs`).
 #[derive(Clone)]
-pub struct ListStore {
+pub struct ProductStore {
     db: tokio_rusqlite::Connection,
     core: CoreStore,
 }
 
-/// What [`ListStore::settle`] put right.
+/// What [`ProductStore::settle`] put right.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Settled {
     /// The rows whose conversation the core does not have, which went.
@@ -41,22 +41,22 @@ pub struct Settled {
     pub released: usize,
 }
 
-impl ListStore {
-    /// Opens the list beside `core`, making its database when there is none,
+impl ProductStore {
+    /// Opens the store beside `core`, making its database when there is none,
     /// with the workspace an account starts with.
     pub async fn open(core: CoreStore) -> Result<Self, StorageError> {
-        let path = core.directory().join(LIST_DATABASE);
+        let path = core.directory().join(PRODUCT_DATABASE);
         let db = tokio_rusqlite::Connection::open(&path).await?;
-        let list = Self { db, core };
-        list.call(move |connection, now| {
-            LIST.prepare_new(connection)?;
+        let store = Self { db, core };
+        store.call(move |connection, now| {
+            PRODUCT.prepare_new(connection)?;
             sqlite::configure(connection)?;
-            LIST.apply(connection, &path, &())?;
+            PRODUCT.apply(connection, &path, &())?;
             places::prepare(connection)?;
             crate::workspaces::ensure_first(connection, now)
         })
         .await?;
-        Ok(list)
+        Ok(store)
     }
 
     /// The store of the core whose conversations it lists.
@@ -110,7 +110,7 @@ impl ListStore {
         self.db.call(move |connection| work(connection, core.now())).await.map_err(sqlite::flatten)
     }
 
-    /// [`ListStore::call`] for work that asks which project a conversation is
+    /// [`ProductStore::call`] for work that asks which project a conversation is
     /// in: `of` alone, or any without it.
     pub(crate) async fn placed<T: Send + 'static>(
         &self,

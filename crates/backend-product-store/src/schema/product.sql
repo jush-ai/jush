@@ -1,6 +1,13 @@
--- The list of a user's conversations, `list.sqlite` beside the user's core
--- (`crates/backend-conversation-list/src/lib.rs`). A device and a
--- conversation are the core's, whose database no key here can name.
+-- What Jush's server keeps of a user for the web app, `product.sqlite` beside
+-- the user's core (`crates/backend-product-store/src/lib.rs`): the list of
+-- conversations and the preferences. A device and a conversation are the
+-- core's, whose database no key here can name.
+
+-- The web app's preferences, one row of JSON; none until the first is saved.
+CREATE TABLE web_preferences (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  preferences TEXT NOT NULL
+) STRICT;
 
 CREATE TABLE workspaces (
   id         TEXT PRIMARY KEY,

@@ -77,12 +77,16 @@ use axum::routing::{delete, get, patch, post, put};
 
 use crate::api::Api;
 
-/// What a program asks its core of its conversations as a whole: their list,
-/// their creation, changes and deletion, and what it has the core do beside
-/// one. A product that keeps a list of its own answers these itself, as Jush's
-/// server does.
+/// What a program asks its core of its preferences, and of its conversations
+/// as a whole: their list, their creation, changes and deletion, and what it
+/// has the core do beside one. A product that keeps a list and preferences of
+/// its own answers these itself, as Jush's server does.
 pub fn program_routes() -> Router<Api> {
     Router::new()
+        .route(
+            "/settings/preferences",
+            get(preferences::preferences).patch(preferences::patch_preferences),
+        )
         .route("/conversations", get(conversations::list).post(conversations::create))
         .route(
             "/conversations/{id}",
@@ -104,10 +108,6 @@ pub fn program_routes() -> Router<Api> {
 pub fn routes() -> Router<Api> {
     Router::new()
         .route("/settings/subagents", get(subagents::read))
-        .route(
-            "/settings/preferences",
-            get(preferences::preferences).patch(preferences::patch_preferences),
-        )
         .route(
             "/attachments",
             post(attachments::upload).layer(DefaultBodyLimit::max(attachments::BODY_LIMIT)),

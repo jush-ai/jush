@@ -32,7 +32,7 @@ import type { RememberedChoices } from '@jush-agent/web-ui/agent/starting-choice
 import { reloadFailedMedia } from '@jush-agent/web-ui/files/media-reload'
 import { t } from './locales/text'
 import { ApiError, apiRequest, logReadAnswered, logReadFailed, notifySessionEnded, readResponse, unreachable as backendNotReached, waitForBackendWith } from '../api/client'
-import { conversationAnswers, listedOf } from '../api/listed'
+import { conversationAnswers, pagePartOf } from '../api/listed'
 import { programPage } from '../program-page'
 import { noteUpdating } from './update'
 import { LIST_ROUTES, isListPart, type ListPart } from './lists'
@@ -642,11 +642,7 @@ export const useProduct = defineStore('product', () => {
       receiveList(event.type, event)
       return
     }
-    // A program's core lists its conversations bare.
-    const part: PartEvent = event.type === 'conversation'
-      ? { type: 'listed_conversation', conversation: listedOf(event.conversation) }
-      : event
-    slot.receive(partOf(part), (state) => withPart(state, part))
+    slot.receive(partOf(event), (state) => withPart(state, pagePartOf(event, state)))
   }
 
   /**

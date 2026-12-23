@@ -252,7 +252,7 @@ pub(super) async fn read(
         ));
     }
     let waits = record.waits.last().copied();
-    if services.lists.of(&user).await?.mark_conversation_read(record.id.clone(), revision, waits).await? {
+    if services.product_stores.of(&user).await?.mark_conversation_read(record.id.clone(), revision, waits).await? {
         services.sync.mark(&user, Part::Conversation(record.id));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -322,7 +322,7 @@ pub(super) async fn check_active(services: &Services, user: &UserId, id: &str, r
     let Ok(id) = ConversationId::try_from(id) else {
         return Ok(());
     };
-    if services.lists.of(user).await?.archived(id).await? == Some(true) {
+    if services.product_stores.of(user).await?.archived(id).await? == Some(true) {
         return Err(ApiError::new(StatusCode::CONFLICT, ErrorCode::ConversationArchived, reason));
     }
     Ok(())

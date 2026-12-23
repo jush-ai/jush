@@ -8,9 +8,9 @@
 
 use std::collections::HashMap;
 
-use jush_backend_conversation_list::conversations::{AskedEnd, NewRow};
-use jush_backend_conversation_list::projects::ProjectsChanged;
-use jush_backend_conversation_list::workspaces::WorkspaceRecord;
+use jush_backend_product_store::conversations::{AskedEnd, NewRow};
+use jush_backend_product_store::projects::ProjectsChanged;
+use jush_backend_product_store::workspaces::WorkspaceRecord;
 use jush_conversation_list_protocol::{ListAsk, ListedFacts, ListedProject, UserWorkspaces, WorkspaceName, encode};
 use jush_core::Core;
 use jush_core::conversation::creation::ToldPlugins;

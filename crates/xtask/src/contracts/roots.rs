@@ -126,7 +126,7 @@ pub fn web() -> Vec<Root> {
         attachments, auth, cloud, command_history, conversations, devices, diagnostics, drafts, error, files, listed, port_forwards,
         work,
         passkeys,
-        plugins, providers, push, saved, search, server_upgrade, sessions, storage, settings, shares, side_questions, sidebar, small_requests, state, subagents, usage, users, projects, workspaces,
+        plugins, providers, push, saved, search, server_upgrade, sessions, storage, settings, shares, side_questions, sidebar, small_requests, state, subagents, usage, users, projects, web_preferences, workspaces,
     };
     vec![
         receives::<error::ErrorBody>(),
@@ -170,6 +170,8 @@ pub fn web() -> Vec<Root> {
         receives::<settings::Settings>(),
         receives::<settings::UserPreferences>(),
         sends::<settings::PreferencesPatch>(),
+        receives::<web_preferences::UserPagePreferences>(),
+        sends::<web_preferences::PagePreferencesPatch>(),
         receives::<settings::CloudNetwork>(),
         sends::<settings::SetCloudNetwork>(),
         receives::<settings::CloudIsolation>(),

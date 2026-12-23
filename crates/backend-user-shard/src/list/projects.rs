@@ -1,6 +1,6 @@
 //! A project's deletion, which archives its conversations.
 
-use jush_backend_conversation_list::projects::ProjectDeletion;
+use jush_backend_product_store::projects::ProjectDeletion;
 use jush_core::Core;
 use jush_core_sync::Part;
 use jush_web_api_protocol::ids::ProjectId;

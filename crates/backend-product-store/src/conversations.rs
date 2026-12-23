@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::places::join;
 use crate::projects::ProjectsChanged;
-use crate::store::{ListStore, Settled};
+use crate::store::{ProductStore, Settled};
 
 const TABLE: &str = "conversations";
 
@@ -144,7 +144,7 @@ const COLUMNS: &str = "conversation.id AS id, conversation.workspace_id AS works
 
 const FROM: &str = "conversations conversation LEFT JOIN members member ON member.conversation_id = conversation.id";
 
-impl ListStore {
+impl ProductStore {
     /// The conversations: archived (`Some(true)`), active (`Some(false)`), or
     /// both in one snapshot (`None`), the active ones first, in their order:
     /// the sidebar's, or last archived first.

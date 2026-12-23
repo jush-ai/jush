@@ -31,7 +31,7 @@
 //!   `git worktree remove` takes no conversation out of its project.
 //! - A report that lists a worktree whose directory is a project of its own,
 //!   made before the report, deletes that project, which puts its
-//!   conversations into the repository's (`ListStore::store_worktrees`).
+//!   conversations into the repository's (`ProductStore::store_worktrees`).
 
 use std::collections::BTreeMap;
 

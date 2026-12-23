@@ -17,7 +17,7 @@ use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::listed::{CreateListedConversation, ListedFieldResult, ListedPatch};
 use jush_web_api_protocol::providers::{Availability, CatalogModel, CatalogProvider};
-use jush_web_api_protocol::settings::{Language, LanguageChoice};
+use jush_web_api_protocol::settings::Language;
 
 use super::{failed, invalid};
 use crate::list::ConversationList;
@@ -105,9 +105,9 @@ pub(super) async fn draft_of(core: &Core, request: NewSessionRequest) -> Result<
             .map(|workspace| workspace.id)
             .ok_or_else(|| failed("the account has no workspace"))?,
     };
-    let preferences = store.preferences().await.map_err(failed)?;
+    let preferences = list.preferences().await.map_err(failed)?;
     let choices = starting_choices(&preferences, project.as_ref());
-    let language = language(core).await;
+    let language = preferences.resolved_language();
     let in_project = project.as_ref().map(|project| project.name.as_str());
     // No other model takes the place of one the menu no longer offers.
     let Some(settings) = choices.model else {
@@ -237,11 +237,8 @@ async fn check_device_directory(core: &Core, device_id: &DeviceId, path: &str, c
 /// The language of the user's pages: the one chosen, or with System the
 /// one their page last resolved.
 pub(super) async fn language(core: &Core) -> Language {
-    let preferences = core.store().preferences().await;
-    let preferences = preferences.ok();
-    let chosen = preferences.as_ref().and_then(|preferences| preferences.language);
-    let page = preferences.and_then(|preferences| preferences.locale.and_then(|locale| locale.language));
-    chosen.unwrap_or(LanguageChoice::System).resolve(page)
+    let preferences = ConversationList::of(core).store().preferences().await;
+    preferences.unwrap_or_default().resolved_language()
 }
 
 /// The entries and models the model menu offers: the usable entries the

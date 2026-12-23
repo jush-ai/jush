@@ -1,7 +1,7 @@
 //! What the plugins of Jush's server ask of the user's list of
 //! conversations, and what it tells them.
 //!
-//! The server keeps the list (`crates/backend-conversation-list`); a core
+//! The server keeps the list (`crates/backend-product-store`); a core
 //! knows none. A plugin that names a conversation by its title, or follows
 //! its archive, asks for it as a message to whoever runs its core
 //! ([`PortMessage::Starter`](jush_plugin_interface::PortMessage::Starter)),

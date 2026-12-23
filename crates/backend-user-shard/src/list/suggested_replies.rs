@@ -4,7 +4,7 @@
 //!
 //! Work that ended no turn asks for none, such as a compaction, and neither
 //! does a turn that ended without text. What a request answered is stored
-//! with the answer it follows (`jush_backend_conversation_list`), and stays;
+//! with the answer it follows (`jush_backend_product_store`), and stays;
 //! the conversation's lane sends the newest, so a page the backend's restart
 //! reconnects shows what it showed; the page shows it only under that
 //! answer. Work that starts while a request runs cancels it, as do an archive
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use jush_agent_server::small_request::SmallRequest;
-use jush_backend_conversation_list::suggested_replies::AnsweredReplies;
+use jush_backend_product_store::suggested_replies::AnsweredReplies;
 use jush_core::Core;
 use jush_core::conversation::small_requests::SmallRequestFailure;
 use jush_core_device_access::root_of;
@@ -124,7 +124,7 @@ fn start(core: &Core, id: ConversationId, answer: BlockId, request: SmallRequest
             // The small model, once resolved, which the end's log line names.
             let mut small = None;
             let ended = async {
-                if !held.store().preferences().await?.suggests_replies() {
+                if !ConversationList::of(&held).store().preferences().await?.suggests_replies() {
                     return Ok::<_, Failure>("off");
                 }
                 let instruction_hash = instruction_hash(&request.instruction);

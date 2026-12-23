@@ -1,7 +1,8 @@
 // The product state as a client holds it, and how a part replaces its own
 // in it: what the synchronization channel's messages and a write's answers
 // change, alike in the web app and a program's SDK. The web app holds the
-// conversations as Jush's server lists them, a program as its core does.
+// conversations as Jush's server lists them and the preferences with its own
+// among them, a program both as its core does.
 import { z } from 'zod'
 import {
   cloudIsolationSchema,
@@ -14,6 +15,8 @@ import {
   usersSchema,
   type ConversationSummary,
   type ListedConversation,
+  type PagePreferences,
+  type Preferences,
   type SyncEvent,
 } from './generated/web-api'
 
@@ -50,7 +53,10 @@ export const coreReadStateSchema = coreStateSchema.extend(heldListsShape)
 export type PageState = Partial<ReadState>
 
 /** What a client holds: a page's state, or a program's of its core. */
-export type ClientState = Omit<PageState, 'conversations'> & { conversations?: ListedConversation[] | ConversationSummary[] }
+export type ClientState = Omit<PageState, 'conversations' | 'preferences'> & {
+  conversations?: ListedConversation[] | ConversationSummary[]
+  preferences?: PagePreferences | Preferences
+}
 
 /** `event` without the entity tag a list's message carries, which an answer of a write has none of. */
 export type Untagged<Event> = Event extends { etag: string } ? Omit<Event, 'etag'> & { etag?: string } : Event
@@ -62,7 +68,7 @@ export type PartEvent = Untagged<Exclude<SyncEvent, { type: 'synced' | 'stale' |
 export type Part =
   | `conversation:${string}`
   | `plugin:${string}`
-  | Exclude<PartEvent['type'], 'conversation' | 'listed_conversation' | 'conversation_deleted' | 'plugin'>
+  | Exclude<PartEvent['type'], 'conversation' | 'listed_conversation' | 'conversation_deleted' | 'page_preferences' | 'plugin'>
 
 /** The part `event` carries. */
 export function partOf(event: PartEvent): Part {
@@ -72,6 +78,8 @@ export function partOf(event: PartEvent): Part {
       return `conversation:${event.conversation.id}`
     case 'conversation_deleted':
       return `conversation:${event.id}`
+    case 'page_preferences':
+      return 'preferences'
     case 'plugin':
       return `plugin:${event.plugin}`
     default:
@@ -148,7 +156,7 @@ export function partEvent(state: PageState, part: Part): PartEvent {
     case 'conversation_order':
       return { type: 'conversation_order', ids: known(state.conversations, part).map((conversation) => conversation.id) }
     case 'preferences':
-      return { type: 'preferences', preferences: known(state.preferences, part) }
+      return { type: 'page_preferences', preferences: known(state.preferences, part) }
     case 'instance':
       return { type: 'instance', mode: known(state.mode, part), manages: known(state.manages, part) }
     case 'user':
@@ -223,6 +231,7 @@ export function withPart<State extends ClientState>(
       return { ...state, conversations: inOrder(held, event.ids) }
     }
     case 'preferences':
+    case 'page_preferences':
       return { ...state, preferences: event.preferences }
     case 'instance':
       return { ...state, mode: event.mode, manages: event.manages }

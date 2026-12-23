@@ -10,8 +10,8 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_backend_conversation_list::saved::ScopeSwitch;
-use jush_backend_conversation_list::projects::ProjectCreation;
+use jush_backend_product_store::saved::ScopeSwitch;
+use jush_backend_product_store::projects::ProjectCreation;
 use jush_core_sync::Part;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::ProjectId;
@@ -32,7 +32,7 @@ pub(crate) async fn list(
     State(services): State<Arc<Services>>,
     Principal(user): Principal,
 ) -> Result<Json<Projects>, ApiError> {
-    let projects = services.lists.of(&user).await?.projects().await?;
+    let projects = services.product_stores.of(&user).await?.projects().await?;
     Ok(Json(Projects {
         projects: projects
             .into_iter()
@@ -75,7 +75,7 @@ pub(crate) async fn create(
                     "Your home folder holds the conversations outside projects. Choose a folder in it.",
                 ));
             }
-            match state.services.lists.of(&user).await?.create_project(workspace_id, device_id, path).await? {
+            match state.services.product_stores.of(&user).await?.create_project(workspace_id, device_id, path).await? {
                 ProjectCreation::Created(project) => project,
                 ProjectCreation::Exists(project) => {
                     return Err(ApiError::new(
@@ -142,7 +142,7 @@ pub(crate) async fn change(
     JsonBody(change): JsonBody<ChangeProject>,
 ) -> Result<Json<ProjectAnswer>, ApiError> {
     let id = project_id(id)?;
-    let list = services.lists.of(&user).await?;
+    let list = services.product_stores.of(&user).await?;
     let project = match change.last_model {
         Some(model) => list.remember_project_model(id, model).await?,
         None => list.project(id).await?.filter(|project| !project.deleted),
@@ -164,7 +164,7 @@ pub(crate) async fn switch_saved_scope(
     JsonBody(switch): JsonBody<SavedScopeSwitch>,
 ) -> Result<Json<ProjectAnswer>, ApiError> {
     let id = project_id(id)?;
-    let switched = services.lists.of(&user).await?.switch_saved_scope(id.clone(), switch.scope, switch.to)
+    let switched = services.product_stores.of(&user).await?.switch_saved_scope(id.clone(), switch.scope, switch.to)
         .await?;
     let changed = match switched {
         ScopeSwitch::Switched(changed) => changed,
@@ -188,7 +188,7 @@ pub(crate) async fn switch_saved_scope(
         services.sync.mark(&user, Part::Metadata(conversation));
     }
     services.sync.mark(&user, Part::Projects);
-    let project = services.lists.of(&user).await?.project(id).await?.ok_or_else(not_found)?;
+    let project = services.product_stores.of(&user).await?.project(id).await?.ok_or_else(not_found)?;
     Ok(Json(ProjectAnswer {
         project: project.dto(),
     }))

@@ -202,9 +202,10 @@ pub(super) async fn start_email_change(
     AuthUser(user): AuthUser,
     JsonBody(start): JsonBody<EmailChangeStart>,
 ) -> Result<(StatusCode, Json<EmailChangeStarted>), ApiError> {
+    let language = services.product_stores.of(&user.id).await?.preferences().await?.resolved_language();
     match services
         .email
-        .start(user.id, start.email, start.password)
+        .start(user.id, start.email, start.password, language)
         .await.map_err(crate::internal)?
     {
         StartOutcome::Issued(challenge) => {

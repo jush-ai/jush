@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use jush_backend_conversation_list::schema::LIST;
+use jush_backend_product_store::schema::PRODUCT;
 use jush_backend_database::DatabaseKind;
 use jush_backend_database::schema::ControlSteps;
 use jush_backend_database::testing::{current, history, migrate, migrate_control, migrate_control_to, version_of};
@@ -19,8 +19,8 @@ const SHARED: &str = include_str!("../../src/schema/control/from_0_1_65_one_core
 /// The schema of the core's database the split of `SHARED` writes.
 const CORE_AT_SPLIT: &str = include_str!("../../src/schema/control/core_at_one_core_per_user.sql");
 
-/// The schema of the list's database the split of `SHARED` writes.
-const LIST_AT_SPLIT: &str = include_str!("../../src/schema/control/list_at_one_core_per_user.sql");
+/// The schema of the server's product store the split of `SHARED` writes.
+const PRODUCT_AT_SPLIT: &str = include_str!("../../src/schema/control/product_at_one_core_per_user.sql");
 
 #[test]
 fn every_step_of_the_control_history_leads_to_the_current_schema() {
@@ -41,7 +41,7 @@ fn every_step_of_the_core_history_leads_to_the_current_schema() {
 fn the_histories_hold_the_schemas_the_split_writes() {
     for (name, split, current, history) in [
         ("core", CORE_AT_SPLIT, current(DatabaseKind::Core), history(DatabaseKind::Core)),
-        ("list", LIST_AT_SPLIT, LIST.sql, LIST.history_sql().collect()),
+        ("product", PRODUCT_AT_SPLIT, PRODUCT.sql, PRODUCT.history_sql().collect()),
     ] {
         let written = version_of(split);
         let known = version_of(current) == written || history.into_iter().any(|sql| version_of(sql) == written);
@@ -50,7 +50,7 @@ fn the_histories_hold_the_schemas_the_split_writes() {
 }
 
 #[test]
-fn the_split_gives_each_user_a_core_and_a_list_and_moves_their_files_there() {
+fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_there() {
     /// The data directory, and no vault: the split seals nothing again.
     struct Directory(PathBuf);
 
@@ -104,6 +104,9 @@ fn the_split_gives_each_user_a_core_and_a_list_and_moves_their_files_there() {
             "INSERT INTO users (id, email, nickname, password_hash, role, created_at) VALUES
                ('alex', 'alex@example.com', 'Alex', 'x', 'master', 1),
                ('sam', 'sam@example.com', 'Sam', 'x', 'user', 1);
+             INSERT INTO user_preferences (user_id, preferences) VALUES
+               ('alex', '{\"appearance\":{\"theme\":\"dark\"},\"shortcuts\":{\"mac\":{},\"pc\":{}},
+                 \"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"},\"resumeAtRetry\":true}');
              INSERT INTO workspaces (id, user_id, name, icon, color, sort_order, created_at) VALUES
                ('home-a', 'alex', NULL, 'house', 'blue', 0, 1),
                ('home-s', 'sam', NULL, 'house', 'blue', 0, 1);
@@ -174,11 +177,11 @@ fn the_split_gives_each_user_a_core_and_a_list_and_moves_their_files_there() {
         "file users/alex/conversations/gone.sqlite = conversations/gone.sqlite",
         "file users/alex/conversations/plan.sqlite = conversations/plan.sqlite",
         "file users/alex/core.sqlite",
-        "file users/alex/list.sqlite",
+        "file users/alex/product.sqlite",
         "file users/alex/search.sqlite = search/alex.sqlite",
         "file users/sam/conversations/budget.sqlite = conversations/budget.sqlite",
         "file users/sam/core.sqlite",
-        "file users/sam/list.sqlite",
+        "file users/sam/product.sqlite",
         "file users/sam/search.sqlite = search/sam.sqlite",
         "users/alex/core conversation_deletions gone",
         "users/alex/core conversation_fork_operations menu-fork {\"target\":{\"kind\":\"device\",\"deviceId\":\"laptop\",\"path\":\"/Users/alex/site\"}}",
@@ -190,23 +193,25 @@ fn the_split_gives_each_user_a_core_and_a_list_and_moves_their_files_there() {
         "users/alex/core providers codex",
         "users/alex/core usage_costs gone",
         "users/alex/core usage_ledger call-a",
-        "users/alex/list conversations Plan Plan the launch",
-        "users/alex/list conversations draft Draft the release notes",
-        "users/alex/list conversations menu Fix the menu archived",
-        "users/alex/list conversations menu-fork Fix the menu (Fork)",
-        "users/alex/list directory_worktrees /Users/alex/site site-2",
-        "users/alex/list projects site",
-        "users/alex/list saved_messages note",
-        "users/alex/list saved_messages pinned",
-        "users/alex/list workspaces home-a",
+        "users/alex/core user_preferences {\"resumeAtRetry\":true,\"commandLocale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"]}}",
+        "users/alex/product conversations Plan Plan the launch",
+        "users/alex/product conversations draft Draft the release notes",
+        "users/alex/product conversations menu Fix the menu archived",
+        "users/alex/product conversations menu-fork Fix the menu (Fork)",
+        "users/alex/product directory_worktrees /Users/alex/site site-2",
+        "users/alex/product projects site",
+        "users/alex/product saved_messages note",
+        "users/alex/product saved_messages pinned",
+        "users/alex/product web_preferences {\"appearance\":{\"theme\":\"dark\"},\"shortcuts\":{\"mac\":{},\"pc\":{}},\"locale\":{\"timeZone\":\"Asia/Tokyo\",\"languages\":[\"ja-JP\"],\"language\":\"ja\"}}",
+        "users/alex/product workspaces home-a",
         "users/sam/core conversations budget cloud",
         "users/sam/core devices desktop",
         "users/sam/core plugin_values schedule.weekly",
         "users/sam/core providers claude",
         "users/sam/core usage_costs budget",
         "users/sam/core usage_ledger call-s",
-        "users/sam/list conversations budget Check the budget",
-        "users/sam/list workspaces home-s",
+        "users/sam/product conversations budget Check the budget",
+        "users/sam/product workspaces home-s",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -507,14 +512,16 @@ fn split(control: &Connection, data: &Path) -> Vec<String> {
                 ("plugin_values", "key"),
                 ("usage_ledger", "id"),
                 ("usage_costs", "conversation_id"),
+                ("user_preferences", "preferences"),
             ]
-        } else if name.ends_with("list.sqlite") {
+        } else if name.ends_with("product.sqlite") {
             &[
                 ("workspaces", "id"),
                 ("projects", "id"),
                 ("directory_worktrees", "path || ' ' || name"),
                 ("conversations", "concat_ws(' ', id, title, CASE WHEN archived_at IS NOT NULL THEN 'archived' END)"),
                 ("saved_messages", "id"),
+                ("web_preferences", "preferences"),
             ]
         } else {
             &[]

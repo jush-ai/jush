@@ -5096,24 +5096,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jush-backend-conversation-list"
-version = "0.1.65"
-dependencies = [
- "garde",
- "jiff",
- "jush-core-store",
- "jush-device-paths",
- "jush-shared-types",
- "jush-web-api-protocol",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rusqlite",
- "uuid",
-]
-
-[[package]]
 name = "jush-backend-database"
 version = "0.1.65"
 dependencies = [
@@ -5127,8 +5109,8 @@ dependencies = [
  "hmac 0.12.1",
  "jiff",
  "jush-agent-store",
- "jush-backend-conversation-list",
  "jush-backend-database",
+ "jush-backend-product-store",
  "jush-conversation-lane-protocol",
  "jush-core-store",
  "jush-device-interface",
@@ -5175,8 +5157,8 @@ dependencies = [
  "hyper-util",
  "jush-backend-accounts",
  "jush-backend-cloud",
- "jush-backend-conversation-list",
  "jush-backend-database",
+ "jush-backend-product-store",
  "jush-backend-runners",
  "jush-backend-user-shard",
  "jush-command-protocol",
@@ -5213,6 +5195,24 @@ dependencies = [
  "tower-http",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "jush-backend-product-store"
+version = "0.1.65"
+dependencies = [
+ "garde",
+ "jiff",
+ "jush-core-store",
+ "jush-device-paths",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rusqlite",
+ "uuid",
 ]
 
 [[package]]
@@ -5263,8 +5263,8 @@ dependencies = [
  "jush-agent-transcript",
  "jush-backend-accounts",
  "jush-backend-cloud",
- "jush-backend-conversation-list",
  "jush-backend-database",
+ "jush-backend-product-store",
  "jush-backend-runners",
  "jush-conversation-lane-protocol",
  "jush-conversation-list-protocol",

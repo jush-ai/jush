@@ -1,7 +1,9 @@
-// The routes that answer a conversation as the page lists it. Jush's server
-// answers with its list's entry. A program's core keeps no list, so what it
-// answers takes an entry's form here: a conversation without a title, in no
-// project, with nothing unread and no suggested replies.
+// The routes that answer a conversation as the page lists it, or the
+// preferences as the page has them. Jush's server answers with its list's
+// entry and the web app's own preferences. A program's core keeps neither, so
+// what it answers takes the page's form here: a conversation without a title,
+// in no project, with nothing unread and no suggested replies, and
+// preferences without a choice about the page.
 import type { z } from 'zod'
 import {
   conversationDetailSchema,
@@ -11,6 +13,7 @@ import {
   listedDetailSchema,
   listedForkSchema,
   listedUpdateSchema,
+  preferencesSchema,
   readStateSchema,
   type ConversationSummary,
   type FieldResult,
@@ -19,7 +22,10 @@ import {
   type ListedFieldResult,
   type ListedFork,
   type ListedUpdate,
+  type PagePreferences,
   type PageState,
+  type PartEvent,
+  type Preferences,
 } from '@jush-agent/protocol'
 import { programPage } from '../program-page'
 
@@ -45,6 +51,7 @@ const SERVER: ConversationAnswers = {
 const PROGRAM: ConversationAnswers = {
   state: coreReadStateSchema.transform((state) => ({
     ...state,
+    preferences: pagePreferencesOf(state.preferences),
     conversations: state.conversations.map(listedOf),
     workspaces: [],
     projects: [],
@@ -64,8 +71,31 @@ export function conversationAnswers(): ConversationAnswers {
   return programPage() ? PROGRAM : SERVER
 }
 
+/**
+ * `event` as the page's state `state` takes it: a program's core sends its
+ * conversations and preferences bare, and the page keeps the choices about
+ * itself that its views made.
+ */
+export function pagePartOf(event: PartEvent, state: PageState): PartEvent {
+  switch (event.type) {
+    case 'conversation':
+      return { type: 'listed_conversation', conversation: listedOf(event.conversation) }
+    case 'preferences': {
+      const own = Object.entries(state.preferences ?? {}).filter(([key]) => !(key in preferencesSchema.shape))
+      return { type: 'page_preferences', preferences: { ...pagePreferencesOf(event.preferences), ...Object.fromEntries(own) } }
+    }
+    default:
+      return event
+  }
+}
+
+/** The preferences of a program's core as the page's views take them. */
+function pagePreferencesOf(preferences: Preferences): PagePreferences {
+  return { ...preferences, appearance: {}, shortcuts: { mac: {}, pc: {} } }
+}
+
 /** A conversation of a program's core as the page's views take one. */
-export function listedOf({ model: _model, ...facts }: ConversationSummary): ListedConversation {
+function listedOf({ model: _model, ...facts }: ConversationSummary): ListedConversation {
   return {
     ...facts,
     workspaceId: 'program',

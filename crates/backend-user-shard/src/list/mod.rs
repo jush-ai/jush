@@ -1,5 +1,5 @@
 //! The user's list of conversations beside the user's core: what Jush's
-//! server does with the list it keeps (`crates/backend-conversation-list`)
+//! server does with the list it keeps (`crates/backend-product-store`)
 //! and the core, which knows no list.
 //!
 //! ```text
@@ -10,7 +10,7 @@
 //!   workspaces, search, lane              of a conversation, and what
 //!        |            |                   an agent asks of the list
 //!        v            v                         |
-//!    list.sqlite    the core  <-----------------+
+//!  product.sqlite   the core  <-----------------+
 //! ```
 //!
 //! - A conversation is on the pages while both have it: the list its row,
@@ -22,7 +22,7 @@
 //!   yet to see. An archive and a project's deletion write it while the core
 //!   holds each conversation (`Core::release_with`), so a refusal of either
 //!   changes nothing. What a crash leaves between the two is put right as the
-//!   list opens (`ListStore::settle`).
+//!   list opens (`ProductStore::settle`).
 //! - An archived conversation starts no work and changes in nothing but its
 //!   restore and its deletion. The core knows no archive: the lane, the
 //!   routes, and the plugin, which the core asks before it starts work,
@@ -36,7 +36,6 @@ pub mod projects;
 mod rows;
 pub mod search;
 pub mod starting;
-mod stores;
 mod suggested_replies;
 mod suggestion_request;
 mod titles;
@@ -45,8 +44,8 @@ pub mod workspaces;
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use jush_backend_conversation_list::ListStore;
-use jush_backend_conversation_list::projects::ProjectsChanged;
+use jush_backend_product_store::ProductStore;
+use jush_backend_product_store::projects::ProjectsChanged;
 use jush_core::Core;
 use jush_core_device_access::transition::ChangeRefusal;
 use jush_core_store::StorageError;
@@ -57,7 +56,6 @@ use jush_web_api_protocol::ids::ConversationId;
 
 pub use lane::ListLane;
 pub use rows::{listed_conversation, listed_conversations};
-pub use stores::ListStores;
 
 use crate::server_starter::ServerSide;
 use suggested_replies::SuggestedReplies;
@@ -66,7 +64,7 @@ use titles::Titles;
 /// The list beside one user's core, with the work on it that lives as long
 /// as the core.
 pub struct ConversationList {
-    store: ListStore,
+    store: ProductStore,
     titles: Titles,
     suggested_replies: SuggestedReplies,
     /// One creation or fork of an id at a time: a repeated one finds the row
@@ -87,7 +85,7 @@ pub struct ConversationList {
 }
 
 impl ConversationList {
-    pub(crate) fn new(store: ListStore) -> Self {
+    pub(crate) fn new(store: ProductStore) -> Self {
         Self {
             store,
             titles: Titles::default(),
@@ -105,7 +103,7 @@ impl ConversationList {
         &ServerSide::of(core).list
     }
 
-    pub fn store(&self) -> &ListStore {
+    pub fn store(&self) -> &ProductStore {
         &self.store
     }
 

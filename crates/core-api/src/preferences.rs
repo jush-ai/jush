@@ -1,4 +1,4 @@
-//! The caller's preferences, which belong to the core's principal alone.
+//! The core's preferences, which belong to its principal alone.
 
 use std::sync::Arc;
 
@@ -21,8 +21,8 @@ pub(crate) async fn preferences(
     Ok(Json(UserPreferences { preferences }))
 }
 
-/// Merges the patch into the caller's preferences; a reported locale must
-/// name a known time zone and well-formed language tags.
+/// Merges the patch into the caller's preferences; a locale must name a known
+/// time zone and well-formed language tags.
 pub(crate) async fn patch_preferences(
     State(services): State<Arc<CoreServices>>,
     Principal(user): Principal,

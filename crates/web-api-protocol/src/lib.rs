@@ -60,6 +60,7 @@ pub mod users;
 pub mod listed;
 pub mod small_requests;
 pub mod projects;
+pub mod web_preferences;
 pub mod workspaces;
 
 /// The largest message a page sends on a lane other than a program's

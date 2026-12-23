@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use jush_core_store::StorageError;
 use jush_core_store::columns::decode;
-use crate::store::ListStore;
+use crate::store::ProductStore;
 use crate::conversations::conversation_by_id;
 use crate::places::members;
 use crate::projects::{
@@ -89,7 +89,7 @@ pub enum MoveRefusal {
     ProjectNotFound,
 }
 
-impl ListStore {
+impl ProductStore {
     /// The user's workspaces, in their order.
     pub async fn workspaces(&self) -> Result<Vec<WorkspaceRecord>, StorageError> {
         self.call(move |connection, _| workspaces_of(connection)).await

@@ -1,8 +1,9 @@
 //! The server's parts of the product state and of a page's synchronization
 //! channel, beside the core's (`crates/core-api/src/state.rs`): the user's
-//! list of conversations with its projects and workspaces, the signed-in
-//! user, the passkeys, the sessions, the accounts, the Cloud and its
-//! isolation, the server's updates, and the installers' runner release.
+//! list of conversations with its projects and workspaces, the page's
+//! preferences, the signed-in user, the passkeys, the sessions, the accounts,
+//! the Cloud and its isolation, the server's updates, and the installers'
+//! runner release.
 //!
 //! An account still to choose its password sees its account alone, until it
 //! is chosen; an account made an administrator starts to see the accounts
@@ -29,17 +30,19 @@ use futures_util::future::LocalBoxFuture;
 use crate::list::starting::starting_choices_by_place;
 use crate::list::{ConversationList, listed_conversation, listed_conversations};
 use crate::page_notifications::OpenPage;
+use crate::page_preferences::page_preferences;
 use crate::server_starter::{ServerCore, ServerSide};
 
 /// The product state `user`'s page reads, on the user's core: the core's,
 /// with the server's parts.
 pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, StateError> {
     let services = core.server_services();
-    // It names its version before the list is read.
+    // It names its version before the rest is read.
     let shared = shared_state(core).await?;
     let started = Instant::now();
-    let (mut list_ms, mut conversations_ms, mut cloud_ms, mut release_ms) = (0, 0, 0, 0);
+    let (mut preferences_ms, mut list_ms, mut conversations_ms, mut cloud_ms, mut release_ms) = (0, 0, 0, 0, 0);
     let list = ConversationList::of(core).store();
+    let preferences = timed(&mut preferences_ms, page_preferences(core.store(), list)).await?;
     let (workspaces, projects) = timed(&mut list_ms, async {
         Ok::<_, StorageError>((list.workspaces().await?, list.projects().await?))
     })
@@ -59,6 +62,7 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
     tracing::info!(
         event = "state.server_parts_read",
         ms = millis(started),
+        preferences_ms,
         list_ms,
         conversations_ms,
         conversations = conversations.len(),
@@ -73,8 +77,9 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
         .url();
     let server_upgrade = if user.role == Role::User { None } else { services.upgrades.snapshot() };
     Ok(ProductState {
-        starting_choices: starting_choices_by_place(&shared.preferences, &projects),
+        starting_choices: starting_choices_by_place(&preferences.web, &projects),
         shared,
+        preferences,
         workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect(),
         projects: projects.into_iter().map(|project| project.dto()).collect(),
         conversations,
@@ -123,9 +128,9 @@ impl CallerPage for SessionPage {
     }
 
     /// The core knows a conversation without its row in the list, which the
-    /// page shows it by.
+    /// page shows it by, and the preferences without the web app's own.
     fn reads(&self, part: &Part) -> bool {
-        matches!(part, Part::Conversation(_)) || !is_core_part(part)
+        matches!(part, Part::Conversation(_) | Part::Preferences) || !is_core_part(part)
     }
 
     fn read<'a>(&'a self, core: &'a Core, part: &'a Part) -> LocalBoxFuture<'a, Result<Option<SyncEvent>, StateError>> {
@@ -171,6 +176,9 @@ async fn read_server_part(
             },
             None => SyncEvent::ConversationDeleted { id: id.clone() },
         },
+        Part::Preferences => SyncEvent::PagePreferences {
+            preferences: page_preferences(core.store(), list).await?,
+        },
         Part::ConversationOrder => SyncEvent::ConversationOrder {
             ids: list.conversation_order().await?,
         },
@@ -181,7 +189,7 @@ async fn read_server_part(
             projects: list.projects().await?.into_iter().map(|project| project.dto()).collect(),
         },
         Part::StartingChoices => SyncEvent::StartingChoices {
-            starting_choices: starting_choices_by_place(&core.store().preferences().await?, &list.projects().await?),
+            starting_choices: starting_choices_by_place(&list.preferences().await?, &list.projects().await?),
         },
         Part::User => {
             let Some(account) = control.account(core.user().clone()).await? else {

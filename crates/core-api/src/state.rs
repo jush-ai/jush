@@ -7,8 +7,9 @@
 //! follows on the channel. The server answers its own `GET /api/state`, this
 //! one with its own parts beside it.
 //!
-//! A server that lists its core's conversations itself answers the state
-//! from [`shared_state`], with its list in the place of the core's.
+//! A server that lists its core's conversations itself, and keeps preferences
+//! of its own, answers the state from [`shared_state`], with both in the
+//! place of the core's.
 //!
 //! The core reads each part from its store and its own state when the channel
 //! sends it. The state is not one atomic read across databases, and need not
@@ -70,7 +71,6 @@ pub async fn read(State(state): State<Api>, CallerOf(caller): CallerOf) -> Resul
 /// The milliseconds each part of the core's state's read took.
 #[derive(Default)]
 struct PartTimes {
-    preferences: u64,
     providers: u64,
     models: u64,
     devices: u64,
@@ -93,8 +93,9 @@ pub fn millis(started: Instant) -> u64 {
 
 /// The state a program's core answers, read on `core`.
 pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
-    // It names its version before the conversations are read.
+    // It names its version before the rest is read.
     let shared = shared_state(core).await?;
+    let preferences = core.store().preferences().await?;
     let started = Instant::now();
     let conversations = core.conversation_summaries().await?;
     tracing::info!(
@@ -103,11 +104,15 @@ pub async fn core_state(core: &Core) -> Result<CoreState, StateError> {
         conversations = conversations.len(),
         "the core's conversations were read"
     );
-    Ok(CoreState { shared, conversations })
+    Ok(CoreState {
+        shared,
+        preferences,
+        conversations,
+    })
 }
 
-/// The core's part of the product state without its conversations, read on
-/// `core`.
+/// The core's part of the product state without its preferences and its
+/// conversations, which a server joins with its own, read on `core`.
 ///
 /// It logs how long each part took, which a page with no offline copy waits
 /// for before it shows anything.
@@ -122,7 +127,6 @@ pub async fn shared_state(core: &Core) -> Result<SharedState, StateError> {
     // read is learned from the logins part, and its account is then read
     // below or with that part.
     let logins = services.logins.listed(core.user());
-    let preferences = timed(&mut ms.preferences, core.store().preferences()).await?;
     let providers = timed(&mut ms.providers, provider_states(core)).await?;
     let models = timed(&mut ms.models, services.known_model_catalog(core.user())).await?;
     let devices = timed(&mut ms.devices, core.device_list()).await?;
@@ -132,7 +136,6 @@ pub async fn shared_state(core: &Core) -> Result<SharedState, StateError> {
     tracing::info!(
         event = "state.read",
         ms = millis(started),
-        preferences_ms = ms.preferences,
         providers_ms = ms.providers,
         providers = providers.len(),
         models_ms = ms.models,
@@ -148,7 +151,6 @@ pub async fn shared_state(core: &Core) -> Result<SharedState, StateError> {
         mode: services.vault.mode(),
         shared_subscriptions: services.vault.shared_subscriptions(),
         manages,
-        preferences,
         providers,
         models,
         devices,

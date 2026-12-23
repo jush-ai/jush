@@ -2,7 +2,7 @@
 //! deletion, which deletes the workspace's conversations first, and moves
 //! into a workspace, which change what the pages show of each conversation.
 
-use jush_backend_conversation_list::workspaces::{MoveRefusal, WorkspaceDeletion};
+use jush_backend_product_store::workspaces::{MoveRefusal, WorkspaceDeletion};
 use jush_core::Core;
 use jush_core_store::StorageError;
 use jush_core_sync::Part;
@@ -67,7 +67,7 @@ pub async fn delete(core: &Core, id: &WorkspaceId) -> Result<(), WorkspaceRefusa
 }
 
 /// Moves the user's `conversations` and `projects` into the user's
-/// workspace `id` (`ListStore::move_to_workspace`). One that a deletion of
+/// workspace `id` (`ProductStore::move_to_workspace`). One that a deletion of
 /// its workspace is about to delete is gone by its turn, never moved and
 /// deleted all the same.
 pub async fn move_into(

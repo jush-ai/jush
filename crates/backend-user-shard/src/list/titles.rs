@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use jush_agent_server::title::{title_from_message, title_from_response, title_request};
-use jush_backend_conversation_list::ListStore;
+use jush_backend_product_store::ProductStore;
 use jush_core::Core;
 use jush_core::conversation::small_requests::SmallRequestFailure;
 use jush_core_store::StorageError;
@@ -110,7 +110,7 @@ enum TitleFailure {
 /// holds the small model once resolved.
 async fn generate(
     core: &Core,
-    store: &ListStore,
+    store: &ProductStore,
     id: &ConversationId,
     message: &str,
     from: String,
