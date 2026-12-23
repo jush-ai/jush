@@ -111,8 +111,8 @@ impl Plugin for Instance {
                 Request::ReplyBlocks { ids, .. } => Ok(Reply::ReplyBlocks {
                     facts: widget::facts(ids, &port).await?,
                 }),
-                Request::ReplyBlockDocument { id, .. } => Ok(Reply::ReplyBlockDocument {
-                    document: widget::document(&id, &port).await?,
+                Request::ReplyBlockDocument { id, conversation, .. } => Ok(Reply::ReplyBlockDocument {
+                    document: widget::document(&id, conversation.as_ref().map(|conversation| conversation.as_str()), &port).await?,
                 }),
                 Request::SourceBlock { source, .. } => Ok(Reply::SourceBlock {
                     block: widget::source_block(&source)?,

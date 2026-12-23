@@ -1155,8 +1155,7 @@ export function useBoundKinds(
   const windows = new Map<string, WindowKind>()
   let boundFor: string | null = null
   watch(
-    // A page's kinds change with what a program's page may open.
-    [() => pages().map((page) => `${page.plugin}:${(page.kinds ?? []).map((kind) => kind.kind).join('+')}`).join(), conversation, () => devices().join()],
+    [() => pages().map((page) => page.plugin).join(), conversation, () => devices().join()],
     () => {
       const now = conversation()
       const at = now === null ? null : `${now}\n${devices()[0] ?? ''}`

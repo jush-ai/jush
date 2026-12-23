@@ -23,7 +23,7 @@ use jush_agent_store::CheckpointState;
 use jush_agent_store::media::{comment_references, content_references};
 use jush_shared_types::{BlobRef, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use super::StorageError;
 use super::columns::{decode, json};
@@ -113,18 +113,6 @@ impl CoreStore {
     }
 }
 
-impl CoreStore {
-    /// Whether `conversation`'s database names `blob`, as a page that shows
-    /// the conversation alone reads it.
-    pub async fn conversation_names_blob(&self, conversation: ConversationId, blob: BlobRef) -> Result<bool, StorageError> {
-        Ok(self
-            .databases()
-            .read(&conversation, move |connection| names_blob(connection, &blob))
-            .await?
-            .unwrap_or(false))
-    }
-}
-
 /// The columns of a conversation's database that name a blob as they are:
 ///
 /// - each block's media and edit copies, as `block_blobs` lists them for every
@@ -174,16 +162,3 @@ pub fn conversation_blobs(connection: &Connection) -> Result<BTreeSet<BlobRef>, 
     Ok(blobs)
 }
 
-/// Whether a conversation's database names `blob`, as [`conversation_blobs`]
-/// would list it, each column asked for it alone.
-pub fn names_blob(connection: &Connection, blob: &BlobRef) -> Result<bool, StorageError> {
-    for table in BLOB_COLUMNS {
-        let found: Option<i64> = connection
-            .query_row(&format!("SELECT 1 FROM {table} WHERE blob = ?1 LIMIT 1"), [blob.as_str()], |row| row.get(0))
-            .optional()?;
-        if found.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(queued_blobs(connection)?.contains(blob))
-}

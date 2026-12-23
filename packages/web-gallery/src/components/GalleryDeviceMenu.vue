@@ -28,8 +28,6 @@ const props = defineProps<{
   inProject?: boolean
   /** The conversation has messages, so a move asks first. */
   hasMessages?: boolean
-  /** On a program's page, whose devices are the program's own. */
-  ofProgram?: boolean
 }>()
 
 const homes: Record<string, string> = { mac: '/Users/alex', studio: '/home/alex', build: '/home/ci' }
@@ -99,7 +97,6 @@ async function detach(id: string) {
     :devices="devices"
     :attached-devices="attachedDevices"
     :choose-directory="inProject"
-    :of-program="ofProgram"
     @choose="choose"
     @detach="detach"
     @connect="productWould('Add Device')"

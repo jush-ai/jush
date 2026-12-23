@@ -71,7 +71,6 @@ import MenuDivider from '../ui/MenuDivider.vue'
 import MenuItem from '../ui/MenuItem.vue'
 import MenuEntries from '../ui/MenuEntries.vue'
 import { selectionEntries } from '../sidebar/selection-menu'
-import { may } from './page-operations'
 import ConversationDeleteDialog from '../sidebar/ConversationDeleteDialog.vue'
 import { copyId } from '../infra/copy-id'
 import StatusDot from '../ui/StatusDot.vue'
@@ -106,11 +105,6 @@ import type { CredentialRequestAnswer, CredentialRequestView } from '../requests
 
 const props = withDefaults(defineProps<{
   conversation: ChatSessionState
-  /**
-   * Whether the conversation has a title, which its header shows and renames.
-   * On a program's page it has none: the program says around it what it is.
-   */
-  titled?: boolean
   /** The documents the main agent pinned, which the chips row shows first. */
   pins?: readonly PinnedDocumentView[]
   hasProvider: boolean
@@ -157,12 +151,10 @@ const props = withDefaults(defineProps<{
   work?: SessionWork
   /**
    * The conversation as the sidebar lists it. On a phone, its title sheet
-   * offers the sidebar row's menu for it; `pinned` is null where no sidebar
-   * lists it, as on a program's page, whose menu has no Pin and Archive.
-   * Absent, as for a conversation not saved yet or archived, the sheet offers
-   * only where it runs.
+   * offers the sidebar row's menu for it. Absent, as for a conversation not
+   * saved yet or archived, the sheet offers only where it runs.
    */
-  listed?: { pinned: boolean | null }
+  listed?: { pinned: boolean }
   /**
    * The schedules that wake the conversation, which the taskbar's Schedules
    * button lists.
@@ -280,7 +272,6 @@ const props = withDefaults(defineProps<{
    */
   filePills?: boolean
 }>(), {
-  titled: true,
   resumeAtRetry: undefined,
   filePills: true,
   outputSpeed: true,
@@ -566,21 +557,16 @@ const deleteAsked = ref(false)
 
 /**
  * The conversation's commands in the title sheet: the sidebar row's, but Open,
- * since it is the one shown, Rename only for one with a title, Pin and Archive
- * only for one the sidebar lists, and Delete while the page may do it.
+ * since it is the one shown.
  */
-function titleSheetEntries(listed: { pinned: boolean | null }) {
-  return selectionEntries([{ id: props.conversation.id, pinned: listed.pinned ?? false }], {
+function titleSheetEntries(listed: { pinned: boolean }) {
+  return selectionEntries([{ id: props.conversation.id, pinned: listed.pinned }], {
     open: () => undefined,
-    ...(props.titled ? { rename: () => fromTitleSheet(() => (renaming.value = true)) } : {}),
+    rename: () => fromTitleSheet(() => (renaming.value = true)),
     copyId: () => fromTitleSheet(() => void copyId(props.conversation.id)),
-    ...(listed.pinned !== null
-      ? {
-          pin: (_ids: string[], pinned: boolean) => fromTitleSheet(() => emit('pin', pinned)),
-          archive: () => fromTitleSheet(() => emit('archive')),
-        }
-      : {}),
-    ...(may('delete') ? { delete: () => fromTitleSheet(() => (deleteAsked.value = true)) } : {}),
+    pin: (_ids, pinned) => fromTitleSheet(() => emit('pin', pinned)),
+    archive: () => fromTitleSheet(() => emit('archive')),
+    delete: () => fromTitleSheet(() => (deleteAsked.value = true)),
   }, true)
 }
 
@@ -611,8 +597,8 @@ const title = ref<HTMLElement | null>(null)
  * the cell would hide the labels beside it and bring them back within its first
  * measurement, resizing itself inside its own ResizeObserver callback.
  */
-/** The title the session shows, the placeholder's in the reader's language; one that has none is called a conversation where a name is needed. */
-const shownTitle = computed(() => (props.titled ? conversationTitle(props.conversation.title) : shared('conversation.one')))
+/** The title the session shows, the placeholder's in the reader's language. */
+const shownTitle = computed(() => conversationTitle(props.conversation.title))
 const titleCellWidth = ref<number>()
 useResizeObserver(titleCell, ([entry]) => {
   titleCellWidth.value = entry?.contentRect.width
@@ -673,7 +659,7 @@ const failureNotice = computed(() => {
 // One control in the dock: Resume after an error, Continue after the user's
 // Stop. None while Jush resumes the turn by itself.
 const recovery = computed(() =>
-  canRecover.value && !props.conversation.resuming && may('retry')
+  canRecover.value && !props.conversation.resuming
     ? turnRecovery(props.conversation.phase, latestVisible.value)
     : null,
 )
@@ -686,7 +672,7 @@ function recover(): void {
  * facts name it. None for any other failure.
  */
 const continueWith = computed(() =>
-  canRecover.value && may('chooseModel')
+  canRecover.value
     ? continueWithOffer(props.conversation.phase, latestVisible.value, props.conversation.failures)
     : null,
 )
@@ -694,7 +680,7 @@ const continueWith = computed(() =>
 const opensProviders = computed(() =>
   canRecover.value && openProvidersOffer(props.conversation.phase, latestVisible.value, props.conversation.failures),
 )
-const canEdit = computed(() => may('edit') && !!props.editVersion && !props.messageEdit
+const canEdit = computed(() => !!props.editVersion && !props.messageEdit
   && !props.pendingSubmissions?.length
   && !props.conversation.archived
   && !props.conversation.subagents.some((agent) => agent.phase === 'running'))
@@ -744,7 +730,7 @@ const suggested = computed<SuggestedReplies | null>(() => {
   const kept = props.suggestedReplies
   const last = getVisibleBlocks(latest.value).findLast((block) => !isCompactionDivider(block))
   const resting = props.conversation.phase === 'idle' || props.conversation.phase === 'compacting_idle'
-  if (kept === undefined || !resting || props.conversation.archived || !may('send')
+  if (kept === undefined || !resting || props.conversation.archived
     || (props.pendingSubmissions?.length ?? 0) > 0 || last?.type !== 'text') {
     return null
   }
@@ -777,9 +763,6 @@ defineExpose({ savePlace: () => list.value?.savePlace() })
 provideSendNextWaiting(() => {
   const next = nextWaitingSend(list.value?.waiting ?? [])
   if (next === undefined) {
-    return undefined
-  }
-  if (!may(next.as === 'steer' ? 'steer' : 'send')) {
     return undefined
   }
   return next.as === 'steer'
@@ -1114,10 +1097,7 @@ watch(
       -->
       <div class="hidden">
         <Teleport :to="placeTarget ?? 'body'" :disabled="placeTarget === null">
-          <!-- A program's page that may not choose where it runs shows it. -->
-          <div class="contents" :inert="!may('chooseDevice')">
-            <slot name="place" />
-          </div>
+          <slot name="place" />
         </Teleport>
       </div>
       <RenameDialog
@@ -1150,7 +1130,7 @@ watch(
           @submit="renaming = false; emit('rename', $event)"
           @cancel="renaming = false"
         />
-        <template v-else-if="titled">
+        <template v-else>
           <h1
             ref="title"
             class="min-w-0 select-none truncate text-chrome font-normal leading-5 text-fg"
@@ -1170,12 +1150,11 @@ watch(
             />
           </Tooltip>
         </template>
-        <h1 v-else class="sr-only">{{ shownTitle }}</h1>
       </div>
       <div
         class="col-span-2 row-start-2 flex min-w-0 items-center gap-1 sm:col-span-1 sm:col-start-2 sm:row-start-1"
       >
-        <div class="min-w-0 flex-1" :inert="!may('chooseDevice')">
+        <div class="min-w-0 flex-1">
           <slot name="place" />
         </div>
         <Dropdown v-if="share || searchable" :overlay-store="appOverlayStore">
@@ -1333,11 +1312,8 @@ watch(
                   {{ t('dock.openProviders') }}
                 </SessionDockChip>
               </template>
-              <!--
-                A message sent while the session opens goes once it has. A
-                program's page that may not send has none.
-              -->
-              <slot v-if="dockShown && may('send')" name="composer" />
+              <!-- A message sent while the session opens goes once it has. -->
+              <slot v-if="dockShown" name="composer" />
             </SessionDock>
           </template>
         </SessionSurface>

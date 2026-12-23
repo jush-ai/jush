@@ -336,15 +336,6 @@ export class Core {
   }
 }
 
-/** A socket a program's server accepted, as a WebSocket of the platform's. */
-export interface AcceptedSocket {
-  binaryType: string
-  send(data: string | ArrayBuffer | Uint8Array): void
-  close(code?: number, reason?: string): void
-  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void
-  addEventListener(type: 'close', listener: () => void): void
-}
-
 /** The page connection's host for a core of the process. */
 function processConnection(process: Process, path: string): ConnectionHost {
   return {

@@ -754,9 +754,6 @@ async fn check_open(
 ) -> Result<Opened, ApiError> {
     let caller = caller.opens(&target).await?;
     let user = caller.principal().clone();
-    if let Some(scope) = caller.scope() {
-        crate::page::lane(scope, &target, &state.services)?;
-    }
     match target {
         LaneTarget::Sync => Ok(sync::open(state, caller)),
         LaneTarget::Conversation { conversation } => conversations::open_lane(state, caller, &conversation).await,

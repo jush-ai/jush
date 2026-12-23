@@ -22,7 +22,6 @@ import CommentItem from './CommentItem.vue'
 import AskCard from './AskCard.vue'
 import { cardContent, pageToRead, readKey, unanswered, type ReplyAsking } from './asks'
 import { useComposerFocus } from '../composer-focus'
-import { may } from '../page-operations'
 
 /**
  * The comments and side questions on rendered text: a transcript's replies
@@ -284,14 +283,14 @@ function heldRange(item: Placed): Range | null {
 
 const keepPicture = useKeepPicture()
 
-/** Whether the text `on` names takes side questions: a reply's, where the host takes them and the page may ask. */
+/** Whether the text `on` names takes side questions: a reply's, where the host takes them. */
 function asks(on: CommentOn): boolean {
-  return !!props.asking && on.kind === 'reply' && may('ask')
+  return !!props.asking && on.kind === 'reply'
 }
 
-/** What a remark on the text `on` names can be: a comment while the page may send, a side question where it asks. */
+/** What a remark on the text `on` names can be: a comment, and a side question where it takes them. */
 function ways(on: CommentOn): ('comment' | 'ask')[] {
-  return [...(may('send') ? ['comment' as const] : []), ...(asks(on) ? ['ask' as const] : [])]
+  return asks(on) ? ['comment', 'ask'] : ['comment']
 }
 
 /**
@@ -410,7 +409,7 @@ function fieldActions(
       props.commenting.add(comment(written, kept))
     }),
     commented: () => composer.focus(),
-    ask: on.kind === 'reply' && asks(on)
+    ask: on.kind === 'reply' && props.asking
       ? (written) => withPicture('ask', (kept) => {
         holdLine()
         props.asking?.ask({ id: crypto.randomUUID(), blockId: on.blockId, start: placed.start, end: placed.end, quote, ...kept, question: written })

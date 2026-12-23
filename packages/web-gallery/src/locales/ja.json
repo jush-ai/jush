@@ -79,10 +79,6 @@
   },
   "chrome": {
     "mode": "モード",
-    "font": "フォント",
-    "page": "ページ",
-    "webApp": "Web アプリ",
-    "programNone": "プログラムのページ（操作なし）",
-    "programSome": "プログラムのページ：送信、停止、ファイル"
+    "font": "フォント"
   }
 }

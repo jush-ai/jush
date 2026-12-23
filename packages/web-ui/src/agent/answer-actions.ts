@@ -6,14 +6,13 @@ import type { MessageForkState } from './message-fork'
 import type { AnswerShare } from './sharing'
 import { t } from './locales/text'
 import { t as shared } from '../locales/text'
-import { may } from './page-operations'
 
 /** What an answer offers its actions from: what its footer is given. */
 export interface AnswerActionsSource {
   fork?: () => Promise<void>
   forkState?: MessageForkState
-  /** No Fork at all, as on a share's page, which acts on no conversation. */
-  hideFork?: boolean
+  /** No Fork at all, on a page that acts on no conversation, as a share's. */
+  viewOnly?: boolean
   share?: AnswerShare
   /** Share waits until the message completes, as Fork does. */
   shareWait?: boolean
@@ -54,7 +53,7 @@ export function answerActions(source: AnswerActionsSource, copy: () => unknown):
   const actions: AnswerAction[] = [
     { key: 'copy', icon: Copy, label: shared('common.copy'), menuLabel: t('transcript.copyMessage'), disabled: false, loading: false, run: copy },
   ]
-  if (!source.hideFork && may('fork')) {
+  if (!source.viewOnly) {
     const fork = source.fork
     actions.push({
       key: 'fork',

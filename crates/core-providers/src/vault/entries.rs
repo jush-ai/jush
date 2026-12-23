@@ -225,17 +225,16 @@ impl Vault {
             .retain(|_, holder| holder != user);
     }
 
-    /// The core store that holds the entry `id`. An id no entry ever had is
-    /// looked up in the master's, which answers that it has none.
+    /// The core store that holds the entry `id`. An id no entry has, such as
+    /// one deleted before this start that a conversation still names, is
+    /// looked up in the first core, which answers that it has none, as any
+    /// would: a program's process has no master to ask.
     pub async fn store_of(&self, id: &ProviderId) -> Result<CoreStore, StorageError> {
-        let holder = self.holder_of(id);
-        match holder {
-            Some(holder) => self.0.stores.store_of(&holder).await,
-            None => {
-                let master = self.master().await?.clone();
-                self.0.stores.store_of(&master).await
-            }
-        }
+        let holder = match self.holder_of(id) {
+            Some(holder) => holder,
+            None => self.0.stores.users().await?.into_iter().next().ok_or(StorageError::Closed)?,
+        };
+        self.0.stores.store_of(&holder).await
     }
 
     fn holder_of(&self, id: &ProviderId) -> Option<UserId> {

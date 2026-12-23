@@ -103,15 +103,18 @@ function sourceSize(source: MediaSource): PixelSize | null {
 }
 
 function toolPictures(media: readonly ToolMedium[], context: TranscriptPicturesContext): ShownMedium[] {
-  return media.flatMap((medium): ShownMedium[] =>
-    medium.kind === 'gone'
+  return media.flatMap((medium): ShownMedium[] => {
+    const src = medium.kind === 'gone' ? '' : context.address(medium.source)
+    return medium.kind === 'gone' || !src
       ? []
-      : [{ kind: medium.kind, src: context.address(medium.source), name: medium.name, size: sourceSize(medium.source), reference: medium.source }])
+      : [{ kind: medium.kind, src, name: medium.name, size: sourceSize(medium.source), reference: medium.source }]
+  })
 }
 
 /**
  * The picture or the video a user's attached file shows, as the transcript's
- * series holds it and its capsule opens it; null for a file of another kind.
+ * series holds it and its capsule opens it; null for a file of another kind,
+ * and for one the page has no address for.
  *
  * - A file the message holds, such as one sent from the computer, loads from
  *   where `address` says its media source does, with the size in bytes the
@@ -143,9 +146,9 @@ export function capsuleMedium(
       if (original)
         return { kind: 'image', src: original, name, size: null, bytes }
     }
-    return { kind: 'image', src: typeof image === 'string' ? image : address(image), name, size: typeof image === 'string' ? null : sourceSize(image), bytes }
+    const src = typeof image === 'string' ? image : address(image)
+    return src ? { kind: 'image', src, name, size: typeof image === 'string' ? null : sourceSize(image), bytes } : null
   }
-  if (video !== undefined)
-    return { kind: 'video', src: address(video), name, size: sourceSize(video), bytes }
-  return null
+  const src = video === undefined ? '' : address(video)
+  return video !== undefined && src ? { kind: 'video', src, name, size: sourceSize(video), bytes } : null
 }

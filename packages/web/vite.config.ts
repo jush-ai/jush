@@ -142,8 +142,7 @@ function sharedPage(): Plugin {
   }
 }
 
-/** What the app's build and the elements' share: the same sources, read the same way. */
-const shared = {
+export default defineConfig({
   // The repository's `.env` carries the local development account
   // (`JUSH_DEV_EMAIL`, `JUSH_DEV_PASSWORD`); the sign-in page fills it in
   // during development only.
@@ -156,35 +155,6 @@ const shared = {
       '@jush-agent/web-ui': resolve(import.meta.dirname, '../web-ui/src'),
     },
   },
-}
-
-/**
- * The elements' build (`vite build --mode elements`): the second entry of
- * the web app, its views as custom elements (`src/elements/main.ts`), one
- * module and one stylesheet with what they load later beside them, in the
- * `@jush-agent/web-components` package.
- */
-const elements = defineConfig({
-  ...shared,
-  // A library build leaves `process.env.NODE_ENV` to the bundler that takes
-  // it; the elements' module runs in the browser as it is.
-  define: { ...shared.define, 'process.env.NODE_ENV': JSON.stringify('production') },
-  plugins: [vue(), tailwindcss()],
-  build: {
-    outDir: resolve(import.meta.dirname, '../web-components/dist'),
-    emptyOutDir: true,
-    license: { fileName: '.vite/license.json' },
-    lib: {
-      entry: resolve(import.meta.dirname, 'src/elements/main.ts'),
-      formats: ['es'],
-      fileName: 'jush-web-components',
-      cssFileName: 'jush-web-components',
-    },
-  },
-})
-
-export default defineConfig(({ mode }) => mode === 'elements' ? elements : {
-  ...shared,
   plugins: [vue(), tailwindcss(), webBuild(), serviceWorker(), appleTouchIcon(), directHotUpdates(), sharedPage()],
   build: {
     // The npm packages the bundle holds, each with its license and the

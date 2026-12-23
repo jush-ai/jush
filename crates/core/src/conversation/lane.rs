@@ -90,7 +90,7 @@ use jush_plugin_host::RunAsk;
 use jush_plugin_interface::{RunAction, RunMessage};
 use jush_shared_gates::{GateLease, Purpose};
 use jush_shared_types::{Attribution, Block, BlockId, Labels, TurnId, UserContentBlock};
-use jush_web_api_protocol::conversations::{ConversationFrame, ConversationMetadata, FirstMessageAnswer};
+use jush_web_api_protocol::conversations::{ConversationFrame, FirstMessageAnswer};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
 use futures_util::future::LocalBoxFuture;
@@ -255,11 +255,10 @@ fn refusal(code: ErrorCode, message: impl Into<String>) -> ServerFrame {
 /// What whoever serves a conversation's lane adds to it and withholds from
 /// it, for one page.
 ///
-/// A program's page of one conversation may not do everything
-/// (`crates/core-api/src/page.rs`), and Jush's server keeps values of its own
-/// beside a conversation, such as its draft, which its pages follow on the
-/// same lane (`crates/backend-user-shard/src/list/lane.rs`). A lane whose
-/// side does neither is served whole, and holds nothing beside the
+/// Jush's server keeps values of its own beside a conversation, such as its
+/// draft, which its pages follow on the same lane, and takes no message for
+/// an archived one (`crates/backend-user-shard/src/list/lane.rs`). A lane
+/// whose side does neither is served whole, and holds nothing beside the
 /// conversation ([`PlainLane`]).
 pub trait LaneSide {
     /// Why the page may not send `frame`, asked before anything of it is
@@ -267,9 +266,6 @@ pub trait LaneSide {
     fn refuses<'a>(&'a self, _frame: &'a ClientFrame) -> LocalBoxFuture<'a, Option<(ErrorCode, String)>> {
         Box::pin(std::future::ready(None))
     }
-
-    /// What the page reads of the conversation's settings.
-    fn shown(&self, _metadata: &mut ConversationMetadata) {}
 
     /// The page opened the lane, and holds the revision `draft` of the
     /// conversation's draft, 0 for none.
@@ -1063,8 +1059,7 @@ impl Core {
             else {
                 return Ok(None);
             };
-            let mut metadata = self.conversation_metadata(record).await?;
-            side.shown(&mut metadata);
+            let metadata = self.conversation_metadata(record).await?;
             let uploaded = match shown.attached_through {
                 Some(held) if !opening && metadata.last_attachment > held => self.store().databases()
                     .read(conversation, move |connection| uploaded_after(connection, held))

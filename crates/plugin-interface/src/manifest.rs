@@ -502,7 +502,6 @@ pub struct Method {
     /// Whether only a caller who proved itself lately calls it, as a
     /// server's session verified in the last five minutes, so that a
     /// browser left signed in cannot: for a method that answers a secret.
-    /// A program's page never calls it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proved_lately: bool,
 }

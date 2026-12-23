@@ -19,7 +19,7 @@
 //!
 //! Neither route answers for a plugin the user has turned off: the preview
 //! shows the block's code then, as it does for a block the plugin cannot
-//! draw. A program's page reads only the documents it asked for itself.
+//! draw.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
-use jush_web_api_protocol::ids::{ConversationId, UserId};
+use jush_web_api_protocol::ids::UserId;
 use jush_web_api_protocol::plugins::{SourceBlockAnswer, SourceBlockFacts, SourceBlockRead};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -37,7 +37,7 @@ use sha2::{Digest as _, Sha256};
 use crate::api::Api;
 use crate::blocks::{served, unavailable};
 use crate::body::JsonBody;
-use crate::caller::CallerOf;
+use crate::caller::Principal;
 use crate::error::ApiError;
 
 /// How long a document is held after the last request that named it: a
@@ -57,12 +57,10 @@ pub struct SourceDocuments {
     held: Mutex<HashMap<SourceKey, Held>>,
 }
 
-/// Whose block a document is: the user's, or the conversation's of a
-/// program's page of the user's, of the plugin's tag, by its ID.
+/// Whose block a document is: the user's, of the plugin's tag, by its ID.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SourceKey {
     user: UserId,
-    page: Option<ConversationId>,
     plugin: String,
     tag: String,
     id: String,
@@ -124,13 +122,11 @@ async fn draws(state: &Api, user: &UserId, plugin: &str, tag: &str) -> Result<bo
 /// as, its plugin asked once while the backend holds its document.
 pub(crate) async fn read(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     JsonBody(read): JsonBody<SourceBlockRead>,
 ) -> Result<Json<SourceBlockAnswer>, ApiError> {
-    let user = caller.principal().clone();
     let id = format!("{:x}", Sha256::digest(read.source.as_bytes()));
-    let page = caller.scope().map(|scope| scope.conversation().clone());
-    let key = SourceKey { user: user.clone(), page, plugin: read.plugin, tag: read.tag, id };
+    let key = SourceKey { user: user.clone(), plugin: read.plugin, tag: read.tag, id };
     if !draws(&state, &user, &key.plugin, &key.tag).await? {
         return Ok(Json(SourceBlockAnswer { source_block: None }));
     }
@@ -156,17 +152,15 @@ pub(crate) async fn read(
 /// from a source while the backend holds it.
 pub(crate) async fn document(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path((plugin, tag, id)): Path<(String, String, String)>,
 ) -> Response {
-    let user = caller.principal().clone();
-    let page = caller.scope().map(|scope| scope.conversation().clone());
     match draws(&state, &user, &plugin, &tag).await {
         Ok(true) => {}
         Ok(false) => return unavailable(StatusCode::NOT_FOUND).await,
         Err(error) => return unavailable(error.into_response().status()).await,
     }
-    match state.sources.named(&SourceKey { user, page, plugin, tag, id }) {
+    match state.sources.named(&SourceKey { user, plugin, tag, id }) {
         Some((document, _)) => served(Some(document.to_string())).await,
         None => unavailable(StatusCode::NOT_FOUND).await,
     }

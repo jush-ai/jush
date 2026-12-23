@@ -24,7 +24,6 @@ use super::cores::{OpenCores, Serving, not_open};
 use super::keeper::ProgramKeeper;
 use crate::caller::{Caller, CallerPage, Gone};
 use crate::error::ApiError;
-use crate::page::PageScope;
 use crate::device_lanes::DeviceLanes;
 use crate::plugin_lanes::PluginLanes;
 use crate::state::StateError;
@@ -112,75 +111,8 @@ impl Caller for ProgramCaller {
     }
 }
 
-/// A program's page of one conversation, which the program's server answers
-/// with the SDK: the program's caller, bound to the conversation with the
-/// operations the program gave it (`crate::page`).
-pub(crate) struct PageCaller {
-    program: ProgramCaller,
-    /// The program's key and the conversation: the File view's grants of the
-    /// page are its own.
-    key: String,
-    scope: PageScope,
-}
-
-impl PageCaller {
-    pub(crate) fn new(program: ProgramCaller, scope: PageScope) -> Self {
-        Self {
-            key: format!("{}/pages/{}", program.key, scope.conversation()),
-            program,
-            scope,
-        }
-    }
-}
-
-impl Caller for PageCaller {
-    fn principal(&self) -> &UserId {
-        self.program.principal()
-    }
-
-    fn key(&self) -> &str {
-        &self.key
-    }
-
-    fn present(&self) -> BoxFuture<'_, Result<bool, ApiError>> {
-        self.program.present()
-    }
-
-    /// A page reveals none of the core's secrets.
-    fn proved_lately(&self) -> Result<(), ApiError> {
-        Err(ApiError::forbidden("A program's page reveals no secret of its core"))
-    }
-
-    fn opens(&self, _: &LaneTarget) -> BoxFuture<'_, Result<Arc<dyn Caller>, ApiError>> {
-        Box::pin(async move {
-            let now: Arc<dyn Caller> = Arc::new(Self::new(self.program.now()?, self.scope.clone()));
-            Ok(now)
-        })
-    }
-
-    fn gone(&self) -> BoxFuture<'static, Gone> {
-        self.program.gone()
-    }
-
-    fn core_closed(&self) -> BoxFuture<'static, ()> {
-        self.program.core_closed()
-    }
-
-    fn page(&self, core: &Core) -> Box<dyn CallerPage> {
-        self.program.page(core)
-    }
-
-    fn plugin_lanes(&self) -> Option<Arc<PluginLanes>> {
-        None
-    }
-
-    fn scope(&self) -> Option<&PageScope> {
-        Some(&self.scope)
-    }
-}
-
-/// The program's page: it follows the core's parts alone, and what it shows
-/// decides nothing.
+/// The program as it follows the core's state: the core's parts alone, and
+/// what it shows decides nothing.
 struct ProgramPage;
 
 impl CallerPage for ProgramPage {

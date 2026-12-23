@@ -542,7 +542,6 @@ impl Backend {
                 services: services.core.clone(),
                 shards: shards.shards(),
                 html: Arc::default(),
-                page_uploads: Arc::default(),
                 debug: Arc::default(),
                 sources: Arc::default(),
                 uploads: Arc::default(),

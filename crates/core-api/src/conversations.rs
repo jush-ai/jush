@@ -37,7 +37,7 @@ use crate::api::Api;
 use crate::body::{JSON_BODY_LIMIT, JsonBody, Lines, too_large};
 use crate::connection::Opened;
 use crate::error::ApiError;
-use crate::caller::{Caller, CallerOf, Principal};
+use crate::caller::{Caller, Principal};
 use jush_core::conversation::{AgentsError, ForkPoint, ForkRefusal};
 use jush_core::conversation::subagent_messages::SubagentMessageRefusal;
 use jush_shared_types::NodeId;
@@ -300,19 +300,14 @@ pub(crate) async fn attachment_file(
 /// refusal among several fields answers 207.
 pub(crate) async fn patch(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path(id): Path<String>,
     JsonBody(patch): JsonBody<ConversationPatch>,
 ) -> Result<(StatusCode, Json<ConversationUpdate>), ApiError> {
-    if let Some(scope) = caller.scope() {
-        crate::page::patch(scope, &patch)?;
-    }
-    let user = caller.principal().clone();
     let id = ConversationId::try_from(id).map_err(|_| not_found())?;
-    // To a program, an id it names is a device; its page chooses among those
-    // the core has.
-    let named = patch.target.as_ref().filter(|_| caller.scope().is_none()).map(|target| target.device.clone());
-    let mut update = state
+    // To a program, an id it names is a device.
+    let named = patch.target.as_ref().map(|target| target.device.clone());
+    let update = state
         .shards
         .of(&user)
         .call(move |core, _| async move {
@@ -323,10 +318,6 @@ pub(crate) async fn patch(
         })
         .await??
         .ok_or_else(not_found)?;
-    if let Some(scope) = caller.scope() {
-        scope.hide(&mut update.metadata);
-        scope.hide_tabs(&mut update.conversation, &state.services);
-    }
     let failures: Vec<&FieldResult> = update
         .results
         .iter()
@@ -400,23 +391,17 @@ pub(crate) async fn delete(
 /// from the live tree or, with none, from the store, and wakes no device.
 pub(crate) async fn detail(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<Json<ConversationDetail>, ApiError> {
-    let user = caller.principal().clone();
     let record = owned(&state.services, &user, &id).await?;
-    let scope = caller.scope().cloned();
     let detail = state
         .shards
         .of(&user)
         .call(move |core, _| async move {
             let id = record.id.clone();
-            let mut conversation = core.conversation_summary(record.clone()).await?;
-            let mut metadata = core.conversation_metadata(record).await?;
-            if let Some(scope) = &scope {
-                scope.hide(&mut metadata);
-                scope.hide_tabs(&mut conversation, core.services());
-            }
+            let conversation = core.conversation_summary(record.clone()).await?;
+            let metadata = core.conversation_metadata(record).await?;
             let (agents, entries) = core.conversation_agents(&id).await.map_err(agents_unread)?;
             Ok::<_, ApiError>(ConversationDetail {
                 conversation,
@@ -487,15 +472,14 @@ pub(crate) async fn message_subagent(
 /// again, 200.
 pub(crate) async fn fork(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path(source): Path<String>,
     JsonBody(request): JsonBody<ForkRequest>,
 ) -> Result<(StatusCode, Json<ForkAnswer>), ApiError> {
-    let user = caller.principal().clone();
     let source = ConversationId::try_from(source).map_err(|_| not_found())?;
     let id = request.id.clone();
     let point = fork_point(request);
-    let (forked, mut conversation, mut metadata) = state
+    let (forked, conversation, metadata) = state
         .shards
         .of(&user)
         .call(move |core, _| async move {
@@ -506,12 +490,6 @@ pub(crate) async fn fork(
         })
         .await?
         .map_err(fork_refused)?;
-    // The fork carries the source's settings, which a program's page reads
-    // none of.
-    if let Some(scope) = caller.scope() {
-        scope.hide(&mut metadata);
-        scope.hide_tabs(&mut conversation, &state.services);
-    }
     let status = if forked.created {
         StatusCode::CREATED
     } else {

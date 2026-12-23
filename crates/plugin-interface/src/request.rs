@@ -376,6 +376,12 @@ pub enum Request {
         user: UserId,
         tag: String,
         id: String,
+        /// The conversation a program shows on a page of its own: the plugin
+        /// answers none for a block that is not the conversation's, and the
+        /// document holds what it loads, as the program's server serves
+        /// none of the plugin's files. Absent on Jush's own pages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<ConversationId>,
     },
     /// The block a Markdown document's fenced block `jush-<tag>` draws as,
     /// from `source`, what the fence holds, for a tag its manifest says takes

@@ -7,11 +7,13 @@ import type {
   ProviderFailureFacts,
   QueuedMessage,
   ReplyBlockFacts,
+  RequestOutput,
   ServerFrame,
   TranscriptPage,
   TranscriptPatch,
   Version,
 } from '@jush-agent/protocol'
+import type { TranscriptRead } from './transcript'
 
 export type ServerFrameOf<Type extends ServerFrame['type']> = Extract<ServerFrame, { type: Type }>
 
@@ -135,3 +137,48 @@ export type ClientSessionEvent =
     }
 
 export type ConversationClientListener = (event: ClientSessionEvent) => void
+
+/** The output of the request `node`'s agent runs, as it arrives now. */
+export function requestOutputEvent(node: string, output: RequestOutput | null): ClientSessionEvent {
+  const arrived = Date.now()
+  return {
+    type: 'request_output',
+    node,
+    output: output === null
+      ? null
+      : {
+          requestId: output.requestId,
+          tokens: output.tokens,
+          firstTokenAt: output.streamedMs === null ? null : arrived - output.streamedMs,
+          endedAt: output.ended ? arrived : null,
+        },
+  }
+}
+
+/**
+ * What `read`, `node`'s latest page as it arrives now, tells: the page, its
+ * live commands, its request's output and its cache chart. `vouched` says
+ * that what the listener holds before the page stands as it was.
+ */
+export function transcriptEvents(node: string, read: TranscriptRead, vouched = false): ClientSessionEvent[] {
+  return [
+    {
+      type: 'transcript_reset',
+      node,
+      start: read.start,
+      length: read.length,
+      blocks: read.blocks,
+      version: { ...read.version },
+      versions: read.versions ?? [],
+      failures: read.failures ?? {},
+      attachments: read.attachments ?? [],
+      replyBlocks: read.replyBlocks ?? [],
+      contextFacts: read.contextFacts ?? {},
+      summaries: read.summaries ?? [],
+      asked: vouched ? read.start : undefined,
+    },
+    ...(read.commands ?? []).map((status): ClientSessionEvent => ({ type: 'shell_output', node, status })),
+    requestOutputEvent(node, read.requestOutput ?? null),
+    ...(read.cacheChart ? [{ type: 'cache_chart' as const, node, chart: read.cacheChart }] : []),
+  ]
+}

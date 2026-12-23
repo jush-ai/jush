@@ -1,22 +1,37 @@
 {
   "name": "@jush-agent/web-components",
-  "description": "Jush's conversation view as a custom element, for a program's page that runs Jush's agents with @jush-agent/sdk.",
+  "description": "The transcript of a Jush agent as a custom element, for the pages of a program that runs Jush's agents with @jush-agent/sdk.",
   "version": "0.24.0",
   "private": false,
   "type": "module",
   "exports": {
-    ".": "./dist/jush-web-components.js",
+    ".": {
+      "types": "./dist/jush-web-components.d.ts",
+      "import": "./dist/jush-web-components.js"
+    },
     "./style.css": "./dist/jush-web-components.css"
   },
   "devDependencies": {
-    "@jush-agent/web": "workspace:^"
+    "@jush-agent/conversation-client": "workspace:^",
+    "@jush-agent/plugin-widget": "workspace:^",
+    "@jush-agent/protocol": "workspace:^",
+    "@jush-agent/sdk": "workspace:^",
+    "@jush-agent/web-ui": "workspace:^",
+    "@tailwindcss/vite": "^4.3.1",
+    "@vitejs/plugin-vue": "^6.0.7",
+    "@vue/tsconfig": "^0.9.1",
+    "tailwindcss": "^4.3.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.0.16",
+    "vue": "^3.5.21"
   },
   "license": "SEE LICENSE IN LICENSE",
   "files": [
     "dist"
   ],
   "scripts": {
-    "build": "bun run --cwd ../web vite build --mode elements"
+    "build": "vite build",
+    "typecheck": "bun ../../scripts/typecheck-vue.ts tsconfig.json"
   },
   "publishConfig": {
     "access": "public"

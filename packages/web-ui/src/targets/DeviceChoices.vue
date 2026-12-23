@@ -20,8 +20,6 @@ import type { DeviceChoice, DeviceOption, MenuDevice } from './types'
  *   directory picker first, which an ellipsis marks.
  * - The header's device menu lists every device, an offline one unavailable. An
  *   offline primary device's card lists the online ones only.
- * - On a program's page the devices are the program's own, and there is no
- *   Cloud.
  */
 const props = defineProps<{
   primaryDevice: MenuDevice
@@ -30,8 +28,6 @@ const props = defineProps<{
   chooseDirectory?: boolean
   /** Only the devices that can be chosen now: the Cloud and the online devices but the primary. */
   onlineOnly?: boolean
-  /** On a program's page, which has no Cloud. */
-  ofProgram?: boolean
   /** Why nothing can be chosen, when nothing can. */
   locked?: SentenceText
 }>()
@@ -73,7 +69,7 @@ function lastPathShown(device: DeviceOption): boolean {
 
 <template>
   <MenuItem
-    v-if="!ofProgram && (!onlineOnly || primaryDevice.kind !== 'cloud')"
+    v-if="!onlineOnly || primaryDevice.kind !== 'cloud'"
     :icon="deviceIcon({ kind: 'cloud' })"
     :label="uiText('common.cloud')"
     choice

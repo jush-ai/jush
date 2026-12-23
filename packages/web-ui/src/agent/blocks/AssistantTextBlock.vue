@@ -29,7 +29,7 @@ const props = withDefaults(defineProps<{
   forkState?: MessageForkState
   share?: AnswerShare
   shareWait?: boolean
-  hideFork?: boolean
+  viewOnly?: boolean
   /** Regenerate in the footer; absent where it is not offered. */
   regenerate?: () => void
   /** The answer's versions in the footer; absent with none. */
@@ -117,7 +117,7 @@ const menu: ContextMenuDeclaration = {
       :fork-state="forkState"
       :share="share"
       :share-wait="shareWait"
-      :hide-fork="hideFork"
+      :view-only="viewOnly"
       :regenerate="regenerate"
       :versions="versions"
     />

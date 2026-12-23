@@ -6,8 +6,8 @@
 //! - the page's encoding, UTF-8, which the page's text is;
 //! - a `<base>` that opens every link in a new tab;
 //! - Tailwind's browser build, which the plugin ships and serves
-//!   ([`LIBRARIES`]), or holds in itself for a document a device's browser
-//!   draws, which reaches no backend;
+//!   ([`LIBRARIES`]), or holds in itself for a document that reaches no
+//!   backend, one a device's browser draws or a program's page shows;
 //! - a `@theme` with the color and font names of the product's own Tailwind
 //!   theme (`packages/web-ui/src/styles/base.css`), so `bg-surface` is the
 //!   product's surface, and the same names as the root's properties, which a
@@ -29,6 +29,8 @@
 //! The page's own head comes after, so its `@theme` and CSS override any of
 //! it name by name.
 
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use jush_plugin_interface::PluginFile;
 
 use crate::markup;
@@ -89,13 +91,13 @@ const PICTURE: Library = Library {
 /// The libraries the plugin serves.
 pub(crate) const LIBRARIES: [Library; 2] = [TAILWIND, PICTURE];
 
-/// How a document loads Tailwind.
+/// Where a document loads the libraries from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tailwind {
-    /// From the backend that serves the document.
+pub(crate) enum Libraries {
+    /// The backend that serves the document.
     Served,
-    /// From the document itself, which a device's browser draws away from
-    /// any backend.
+    /// The document itself, which a device's browser draws, or a program's
+    /// page shows, away from any backend.
     Held,
 }
 
@@ -122,11 +124,14 @@ fn default_look() -> String {
 
 /// `page` with the bootstrap in front of its head, and `prelude`, markup
 /// that runs before the bootstrap, in front of that.
-pub(crate) fn bootstrapped(page: &str, prelude: &str, tailwind: Tailwind) -> String {
-    let tailwind = match tailwind {
-        Tailwind::Served => format!("<script src=\"{}\"></script>", TAILWIND.address()),
-        // A script element ends at the first `</script` in its text.
-        Tailwind::Held => format!("<script>{}</script>", TAILWIND.code.replace("</script", "<\\/script")),
+pub(crate) fn bootstrapped(page: &str, prelude: &str, libraries: Libraries) -> String {
+    let (tailwind, picture) = match libraries {
+        Libraries::Served => (format!("<script src=\"{}\"></script>", TAILWIND.address()), PICTURE.address()),
+        Libraries::Held => (
+            // A script element ends at the first `</script` in its text.
+            format!("<script>{}</script>", TAILWIND.code.replace("</script", "<\\/script")),
+            format!("data:text/javascript;base64,{}", BASE64_STANDARD.encode(PICTURE.code)),
+        ),
     };
     let bootstrap = format!(
         "<meta charset=\"utf-8\">{prelude}<base target=\"_blank\">{tailwind}\
@@ -136,7 +141,7 @@ pub(crate) fn bootstrapped(page: &str, prelude: &str, tailwind: Tailwind) -> Str
         names = theme_names(),
         values = theme_values(),
         look = default_look(),
-        picture = serde_json::Value::from(PICTURE.address()),
+        picture = serde_json::Value::from(picture),
     );
     let scanned = markup::scan(page);
     if let Some((_, at)) = markup::find_tag(&scanned, "head") {

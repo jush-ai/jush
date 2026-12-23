@@ -148,7 +148,7 @@ pub struct DeviceDto {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<Timestamp>")]
     pub last_seen_at: Option<Timestamp>,
-    /// Its system's logo, with which a program's page draws it.
+    /// Its system's logo, with which a page draws it.
     pub logo: DeviceLogo,
     #[serde(flatten)]
     pub runner: DeviceRunner,

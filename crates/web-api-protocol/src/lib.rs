@@ -33,7 +33,6 @@ pub mod error;
 pub mod files;
 pub mod ids;
 pub mod work;
-pub mod page;
 pub mod passkeys;
 pub mod plugins;
 pub mod port_forwards;

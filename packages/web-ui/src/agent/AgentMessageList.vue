@@ -114,9 +114,10 @@ const props = withDefaults(defineProps<{
    */
   share?: (blockId: string) => void
   /**
-   * No answer offers Fork, as on a share's page, which acts on no conversation.
+   * The page acts on no conversation, as a share's or a program's: no answer
+   * offers Fork, and a waiting message has no Send, Recall and Delete.
    */
-  hideFork?: boolean
+  viewOnly?: boolean
   editTargetId?: string
   /** History restore. `loading` never reads as an empty conversation. */
   load?: SessionLoad
@@ -1021,7 +1022,7 @@ defineExpose({
                   :fork="fork ? rowActionsOf(renderBlocks[item.index]!).fork : undefined"
                   :fork-state="forkStates.get(renderBlocks[item.index]!.id)"
                   :share="share ? rowActionsOf(renderBlocks[item.index]!).share : undefined"
-                  :hide-fork="hideFork"
+                  :view-only="viewOnly"
                   :failure="failures?.[renderBlocks[item.index]!.id]"
                   :summary-tokens="summaryTokens.get(renderBlocks[item.index]!.id)"
                   :entering="isEntering(String(item.key))"

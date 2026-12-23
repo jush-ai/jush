@@ -93,16 +93,6 @@ const CHUNK_CHARS = 1 << 20
  */
 const FLUSH_MS = 200
 
-/**
- * `path` below `base`, such as `/conversations` of `/jush/api/conversations`
- * below `/jush/api`; `path` itself when it is not below it, as
- * `/jush/apiary` is not.
- */
-export function below(path: string, base: string): string {
-  const root = base.endsWith('/') ? base.slice(0, -1) : base
-  return path === root || path.startsWith(`${root}/`) ? path.slice(root.length) : path
-}
-
 /** The refusal `response`, an answer other than 2xx to `what`, carries. */
 export async function refusal(response: Response, what: string): Promise<JushError> {
   const text = await response.text()

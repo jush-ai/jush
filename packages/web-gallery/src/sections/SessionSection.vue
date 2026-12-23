@@ -89,7 +89,6 @@ import { credentialMarkdown, galleryCredentials } from '../fixtures/credentials'
 import GalleryAgentLinks from '../components/GalleryAgentLinks.vue'
 import { attachmentMarkdown, audioAttachmentMarkdown, sentAttachment, frameMediaMarkdown, edgedImagesMarkdown, fiveMediaMarkdown, devicePicturesKept, devicePicturesMarkdown, listAttachmentMarkdown, loneImageMarkdown, twoMediaMarkdown, unloadedImageMarkdown, unloadedImageReached } from '../fixtures/attachments'
 import { reloadFailedMedia } from '@jush-agent/web-ui/files/media-reload'
-import { onProgramPage } from '../gallery-page'
 import { productWould } from '../product-would'
 import { useGalleryShares } from '../fixtures/sharing'
 import { useAgentContext } from '../agent-context'
@@ -4126,7 +4125,6 @@ onBeforeUnmount(() => {
               </template>
               <ChatSession @show-subagent="() => {}"
                 :conversation="session"
-                :titled="!onProgramPage"
                 has-provider
                 :reveal="frameReveal"
                 @revealed="frameReveal = null"
@@ -4546,7 +4544,6 @@ onBeforeUnmount(() => {
     <template v-if="view === 'session'">
       <ChatSession @show-subagent="() => {}"
         :conversation="session"
-        :titled="!onProgramPage"
         :pins="sessionPins"
         @unpin="(id) => (sessionPins = sessionPins.filter((pin) => pin.id !== id))"
         has-provider

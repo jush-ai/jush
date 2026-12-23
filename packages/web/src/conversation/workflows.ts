@@ -102,14 +102,7 @@ function useWorkflowsState(shown: () => string | null): ComputedRef<WorkflowsSta
  */
 export function useConversationBoard(shown: () => Conversation | null | undefined): ComputedRef<ConversationBoard | null | undefined> {
   const state = useWorkflowsState(() => shown()?.id ?? null)
-  return computed(() => {
-    if (state.value) {
-      return state.value.board
-    }
-    // A program's core has no workflows plugin, and so no board.
-    const metadata = shown()?.metadata.shown.value
-    return metadata?.pluginRevisions.some((entry) => entry.plugin === PLUGIN) === false ? null : undefined
-  })
+  return computed(() => state.value?.board)
 }
 
 /**

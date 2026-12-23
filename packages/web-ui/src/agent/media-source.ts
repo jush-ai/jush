@@ -10,7 +10,8 @@ export type MediaSource = ContentMediaSource | DocumentSource | ToolMediaSource
 
 /**
  * Where the page loads a blob of the user's own, seen as `mediaType`: the
- * product's blob route, or a gallery's fixture.
+ * product's blob route, or a gallery's fixture. Empty where the page has no
+ * address for it, as a program's page may, which then opens nothing.
  */
 export type BlobUrl = (ref: string, mediaType: string) => string
 

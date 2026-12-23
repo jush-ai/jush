@@ -57,12 +57,10 @@ export type ShownConversation = ReturnType<typeof shownConversation>
 
 /**
  * What the views take from the page around the conversation it shows,
- * `activeId`, alike in the web app's window and in a program's elements
- * (`elements/main.ts`): the plugins' pages, the media viewer, Send to
- * Conversation, its work's tabs read and its read mark, through `router`.
- * Answers them, for `provideShownConversation` to give each view, with a
- * link's Open in Browser Window and what the search window lists before the
- * user types.
+ * `activeId`: the plugins' pages, the media viewer, Send to Conversation, its
+ * work's tabs read and its read mark, through `router`. Answers them, for
+ * `provideShownConversation` to give each view, with a link's Open in Browser
+ * Window and what the search window lists before the user types.
  */
 export function shownConversation(activeId: Ref<string | null>, router: Router) {
   const product = useProduct()

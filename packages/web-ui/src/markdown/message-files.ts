@@ -196,7 +196,7 @@ export function messageLinkMenu(
     const number = Number(link.getAttribute('data-agent-link'))
     return () => agentMenu(
       { number, running: agents.find(number)?.run?.phase === 'running' },
-      { open, stop: () => agents.stop(number) },
+      { open, stop: agents.stop && (() => agents.stop?.(number)) },
     )
   }
   if (link.matches('a[data-commit-link]')) {

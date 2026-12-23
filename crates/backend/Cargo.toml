@@ -37,6 +37,7 @@ jush-built-in-plugins = { path = "../built-in-plugins" }
 jush-plugin-interface = { path = "../plugin-interface" }
 jush-plugin-conversations = { path = "../plugin-conversations" }
 jush-plugin-credentials = { path = "../plugin-credentials/plugin" }
+jush-plugin-file-browser = { path = "../plugin-file-browser/plugin" }
 jush-plugin-instructions = { path = "../plugin-instructions/plugin" }
 jush-plugin-notifications = { path = "../plugin-notifications/plugin" }
 jush-plugin-providers = { path = "../plugin-providers" }

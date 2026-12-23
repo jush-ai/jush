@@ -108,7 +108,7 @@ struct Held {
     store: CoreStore,
     /// Locked while the core is open; dropping it unlocks the directory.
     _lock: File,
-    /// Cancelled as the core's close begins, which ends the program's page
+    /// Cancelled as the core's close begins, which ends the program's
     /// connections to it.
     closing: CancellationToken,
     /// Cancelled once the core's close finished, as the process lets go of

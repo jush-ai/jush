@@ -79,10 +79,6 @@
   },
   "chrome": {
     "mode": "Mode",
-    "font": "Font",
-    "page": "Page",
-    "webApp": "Web App",
-    "programNone": "Program’s Page, No Operations",
-    "programSome": "Program’s Page: Send, Stop, Files"
+    "font": "Font"
   }
 }

@@ -22,7 +22,7 @@
 //! attachment is, for the tags the plugins' pages draw, and its facts are
 //! what its plugin answers for it, on or off
 //! (`jush_plugin_host::UserPlugins::reply_block_facts`). They never change,
-//! so a socket sends each block's once.
+//! so a socket sends each block's once for each agent that names it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -105,44 +105,30 @@ pub fn replies(blocks: &[Block]) -> impl Iterator<Item = &TextBlock> {
     })
 }
 
-/// What one socket knows of the replies it streams to its page: the text of
-/// each node's latest text blocks it saw, so a tag that arrives in pieces is named
-/// by the frame that completes it, and the attachments it described already,
-/// so a later frame brings only what is new; an attachment belongs to the
-/// conversation, so the page holds each once, whichever node names it.
+/// What one socket knows of the replies it streams to its page, by node: a
+/// node's frames describe all that its replies name, whatever another's
+/// described, since a program may show each agent in a view of its own.
 #[derive(Default)]
 pub struct StreamedText {
-    texts: HashMap<NodeId, BTreeMap<u32, String>>,
+    nodes: HashMap<NodeId, StreamedNode>,
+}
+
+/// What a socket knows of one node's replies: the text of the latest text
+/// blocks it saw, so a tag that arrives in pieces is named by the frame that
+/// completes it, and what it described already, so a later frame brings only
+/// what is new.
+#[derive(Default)]
+struct StreamedNode {
+    texts: BTreeMap<u32, String>,
     described: HashSet<AttachmentNumber>,
     /// The reply blocks whose facts it sent, by tag and ID.
     told: HashSet<(String, String)>,
 }
 
 impl StreamedText {
-    /// Takes `described` as sent to the page, whichever frame carries it.
-    pub fn sent(&mut self, described: &[ConversationAttachment]) {
-        for attachment in described {
-            if let Ok(number) = attachment.id.parse() {
-                self.described.insert(number);
-            }
-        }
-    }
-
-    /// Takes the facts of `blocks` as sent to the page. A block with none is
-    /// asked again when a reply names it again: a widget may be created after
-    /// a reply named it, and its facts then come, which never change after.
-    pub fn told(&mut self, blocks: &[ReplyBlockFacts]) {
-        self.told.extend(
-            blocks
-                .iter()
-                .filter(|block| !block.facts.is_null())
-                .map(|block| (block.tag.clone(), block.id.clone())),
-        );
-    }
-
     /// The attachments and the reply blocks the replies of `node` name after
-    /// `patches` apply that the page was not sent, read from `conversations`
-    /// and from `plugins`, and now taken as sent.
+    /// `patches` apply that the node's frames did not describe, read from
+    /// `conversations` and from `plugins`, and now taken as sent.
     ///
     /// A block's text is read as it stands after the patch, whole, so a tag
     /// completed by the last of its pieces names its attachment or block then.
@@ -155,27 +141,47 @@ impl StreamedText {
         node: &NodeId,
         patches: &[TranscriptPatch],
     ) -> (Result<Vec<ConversationAttachment>, StorageError>, Vec<ReplyBlockFacts>) {
-        let (mut named, mut blocks) = self.apply(node, patches);
-        named.retain(|number| !self.described.contains(number));
-        blocks.retain(|block| !self.told.contains(block));
+        let node = self.nodes.entry(node.clone()).or_default();
+        let (mut named, mut blocks) = node.apply(patches);
+        named.retain(|number| !node.described.contains(number));
+        blocks.retain(|block| !node.told.contains(block));
         let found = described(conversations, conversation, named).await;
         if let Ok(found) = &found {
-            self.sent(found);
+            node.sent(found);
         }
         let facts = reply_block_facts(plugins, blocks).await;
-        self.told(&facts);
+        node.told(&facts);
         (found, facts)
     }
+}
 
-    /// Applies `patches` to the text kept of `node`, and answers the
-    /// attachments and the reply blocks named by the block texts they leave
-    /// that may name one not named before.
-    fn apply(
-        &mut self,
-        node: &NodeId,
-        patches: &[TranscriptPatch],
-    ) -> (BTreeSet<AttachmentNumber>, BTreeSet<(String, String)>) {
-        let texts = self.texts.entry(node.clone()).or_default();
+impl StreamedNode {
+    /// Takes `described` as sent to the page.
+    fn sent(&mut self, described: &[ConversationAttachment]) {
+        for attachment in described {
+            if let Ok(number) = attachment.id.parse() {
+                self.described.insert(number);
+            }
+        }
+    }
+
+    /// Takes the facts of `blocks` as sent to the page. A block with none is
+    /// asked again when a reply names it again: a widget may be created after
+    /// a reply named it, and its facts then come, which never change after.
+    fn told(&mut self, blocks: &[ReplyBlockFacts]) {
+        self.told.extend(
+            blocks
+                .iter()
+                .filter(|block| !block.facts.is_null())
+                .map(|block| (block.tag.clone(), block.id.clone())),
+        );
+    }
+
+    /// Applies `patches` to the text kept, and answers the attachments and
+    /// the reply blocks named by the block texts they leave that may name one
+    /// not named before.
+    fn apply(&mut self, patches: &[TranscriptPatch]) -> (BTreeSet<AttachmentNumber>, BTreeSet<(String, String)>) {
+        let texts = &mut self.texts;
         let mut named = BTreeSet::new();
         let mut blocks = BTreeSet::new();
         for patch in patches {

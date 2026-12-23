@@ -15,8 +15,7 @@ export interface AttachedDevice {
 /**
  * The devices attached to the conversation `conversation`, first attached
  * first: the devices plugin's state of it, which comes with its metadata. A
- * device the user removed since is none of them, and a program's page has
- * none.
+ * device the user removed since is none of them.
  */
 export function attachedDevices(conversation: string): AttachedDevice[] {
   const state = devicesStateSchema.safeParse(usePluginStates().held(PLUGIN, conversation)).data

@@ -1,6 +1,7 @@
 import { shallowReactive } from 'vue'
-import { conversationAttachmentSchema, type ConversationAttachment } from '@jush-agent/protocol'
-import type { AttachmentLookup, MessageAttachment } from '@jush-agent/web-ui/markdown/types'
+import { conversationAttachmentSchema } from '@jush-agent/protocol'
+import type { AttachmentLookup } from '@jush-agent/web-ui/markdown/types'
+import { describedAttachment } from '@jush-agent/web-ui/markdown/described-attachment'
 import type { BlobUrl } from '@jush-agent/web-ui/agent/media-source'
 import { ApiError, apiRequest, readResponse } from './client'
 
@@ -13,20 +14,6 @@ import { ApiError, apiRequest, readResponse } from './client'
 export interface AttachmentSource {
   path: string
   blobUrl: BlobUrl
-}
-
-/** `attachment` as a message shows it, its bytes from `blobUrl`. */
-export function describedAttachment(attachment: ConversationAttachment, blobUrl: BlobUrl): MessageAttachment {
-  return {
-    name: attachment.name,
-    mediaType: attachment.mediaType,
-    url: blobUrl(attachment.blob, attachment.mediaType),
-    size: attachment.size,
-    sha256: attachment.blob,
-    width: attachment.width,
-    height: attachment.height,
-    ...(attachment.source ? { source: attachment.source } : {}),
-  }
 }
 
 /**

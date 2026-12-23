@@ -8,10 +8,9 @@ import type { usePreferences } from './preferences'
 import type { useResources } from './resources'
 
 /**
- * Puts the user's appearance on the document, the web app's or a program's
- * page that shows Jush's elements: the product's axes, then the tone, the
- * accent, the transcript's size and the theme as they change. Answers what
- * stops it.
+ * Puts the user's appearance on the document: the product's axes, then the
+ * tone, the accent, the transcript's size and the theme as they change.
+ * Answers what stops it.
  */
 export function followAppearance(resources: ReturnType<typeof useResources>): () => void {
   for (const [axis, value] of Object.entries(productAppearance)) {

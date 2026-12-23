@@ -18,7 +18,6 @@ jush-plugin-audio = { path = "../plugin-audio/plugin" }
 jush-plugin-browser = { path = "../plugin-browser/plugin" }
 jush-plugin-changes = { path = "../plugin-changes/plugin" }
 jush-plugin-file = { path = "../plugin-file/plugin" }
-jush-plugin-file-browser = { path = "../plugin-file-browser/plugin" }
 jush-plugin-image = { path = "../plugin-image/plugin" }
 jush-plugin-mobile = { path = "../plugin-mobile/plugin" }
 jush-plugin-skills = { path = "../plugin-skills/plugin" }

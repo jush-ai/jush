@@ -1044,7 +1044,24 @@ export function useBlockVirtualizer<Block extends VirtualizedBlock>(
         endDistance.value = distanceFromBottom(scrollContainer.value)
       return
     }
+    takeShorterEnd()
     glideToEnd(!shownCaughtUp)
+  }
+  /**
+   * The list got shorter than where it had the view, as when a turn's steps
+   * fold into one row, and the browser brought the view up to the new end. That
+   * is no scroll of the reader's, also when the list grows again before the
+   * scroll's event comes and the view no longer stands at its end.
+   */
+  function takeShorterEnd(): void {
+    const el = scrollContainer.value
+    if (!el)
+      return
+    const end = el.scrollHeight - el.clientHeight
+    if (scrolledTo > end && end - el.scrollTop < 1) {
+      scrolledTo = el.scrollTop
+      followedFrom = el.scrollTop
+    }
   }
 
   /**

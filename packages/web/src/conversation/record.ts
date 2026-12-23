@@ -17,7 +17,6 @@ import { ATTACHMENT_MARK } from '@jush-agent/web-ui/markdown/user-markdown'
 import type { MessageEditContent } from '@jush-agent/web-ui/agent/message-editing'
 import { splitMessageContent } from '@jush-agent/web-ui/agent/message-input/message-content'
 import { ApiError } from '../api/client'
-import { programPage } from '../program-page'
 import { OVER_ANY } from './drafts'
 import { saveDraft } from '../api/drafts'
 import { deleteSaved, postSaved, putSaved, saveFromDraft } from '../api/saved'
@@ -443,12 +442,11 @@ export function createRecordSync(options: {
   /**
    * Sends the change its user typed, from inside the conversation's order.
    * A send not yet accepted holds it back: the page saves the emptied draft
-   * once the backend has the message. A program's core keeps no draft, which
-   * stays in this web browser then.
+   * once the backend has the message.
    */
   async function sendTyping(conversation: Conversation, keepalive = false): Promise<void> {
     const change = typing.get(conversation.id)
-    if (programPage() || !change || !conversation.record.pending().includes(change) || conversation.persistence !== 'synced' ||
+    if (!change || !conversation.record.pending().includes(change) || conversation.persistence !== 'synced' ||
       conversation.archived || conversation.pendingSends.length > 0) {
       return
     }

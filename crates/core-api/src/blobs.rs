@@ -7,6 +7,8 @@
 //! - A byte range is answered as `fs/raw` answers one: Safari plays a video
 //!   only from a server that does.
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
@@ -16,37 +18,27 @@ use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt as _;
 use jush_core_blobs::blobs::UserBlobs;
 use jush_core_device_access::transfer::RangeAnswer;
+use jush_core::services::CoreServices;
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::error::ErrorCode;
 
+use crate::caller::Principal;
 use crate::content::content_headers;
 use crate::error::ApiError;
-use crate::api::Api;
-use crate::caller::CallerOf;
 
 pub(crate) async fn blob(
-    State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    State(services): State<Arc<CoreServices>>,
+    Principal(user): Principal,
     name: Result<Path<String>, PathRejection>,
     RawQuery(query): RawQuery,
     request: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let user = caller.principal();
     // A name that is not a lowercase SHA-256 names no blob.
     let blob = name
         .ok()
         .and_then(|Path(name)| BlobRef::try_from(name).ok())
         .ok_or_else(no_such_blob)?;
-    // A program's page reads the blobs its conversation names and those it
-    // uploaded.
-    if let Some(scope) = caller.scope() {
-        let conversation = scope.conversation();
-        let uploaded = state.page_uploads.holds(user, conversation, &blob);
-        if !uploaded && !state.store(user).await?.conversation_names_blob(conversation.clone(), blob.clone()).await? {
-            return Err(no_such_blob());
-        }
-    }
-    let blobs = state.services.blobs.for_user(&user);
+    let blobs = services.blobs.for_user(&user);
     let mut answer = stream_blob_answer(&blobs, &blob, query.as_deref(), &request)
         .await?
         .ok_or_else(no_such_blob)?;

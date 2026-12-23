@@ -1,0 +1,11 @@
+@import 'tailwindcss';
+@import '@jush-agent/web-ui/styles/base.css';
+@import '@jush-agent/web-ui/styles/product-appearance.css';
+
+@source '../../web-ui/src';
+@source '../../../crates/plugin-widget/page/src/**/*';
+@source '.';
+
+jush-transcript {
+  display: block;
+}

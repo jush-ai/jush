@@ -375,6 +375,5 @@ pub fn web() -> Vec<Root> {
         sends::<api::cores::ProgramDevices>(),
         sends::<api::cores::CompleteSignIn>(),
         receives::<api::cores::SignInAnswer>(),
-        receives::<api::page::PageAnswer>(),
     ]
 }

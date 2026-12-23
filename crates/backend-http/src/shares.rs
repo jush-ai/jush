@@ -175,7 +175,7 @@ pub(super) async fn block_document(
             if !core.shows_block(&share, tag.clone(), id.clone()).await.map_err(BlockError::Storage)? {
                 return Ok(None);
             }
-            core.plugins().reply_block_document(&plugin, &tag, id, cancel).await.map_err(BlockError::Call)
+            core.plugins().reply_block_document(&plugin, &tag, id, None, cancel).await.map_err(BlockError::Call)
         })
         .await?;
     match answer {

@@ -26,7 +26,7 @@ export {
   type ConversationReader,
   type MessageOptions,
 } from './client'
-export type { ConversationClientListener, ClientSessionEvent, Failures, RequestOutputReading, ServerFrameOf } from './events'
+export { transcriptEvents, type ConversationClientListener, type ClientSessionEvent, type Failures, type RequestOutputReading, type ServerFrameOf } from './events'
 export {
   EMPTY_TRANSCRIPT,
   heldTranscript,

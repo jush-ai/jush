@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::commands::{CreateArgs, GuideArgs, Kind, draw};
 use crate::frame::{self, FrameSize};
-use crate::page::{self, DEFAULT_LOOK, Tailwind};
+use crate::page::{self, DEFAULT_LOOK, Libraries};
 use crate::store;
 
 const CREATE: &str = "jush widget create";
@@ -90,7 +90,7 @@ async fn screenshots(
             args.insert("height".into(), json!(height));
         }
         args.insert("timeout".into(), json!(DRAW_TIMEOUT_MS));
-        let document = page::bootstrapped(page, &prelude, Tailwind::Held);
+        let document = page::bootstrapped(page, &prelude, Libraries::Held);
         let drawn = match port.package_call_reading(draw(), args, document, CallKind::Starts).await {
             Ok(drawn) => drawn,
             Err(error) => {
@@ -195,9 +195,19 @@ pub(crate) async fn facts(ids: Vec<String>, port: &PluginPort) -> Result<Map<Str
 }
 
 /// The widget `id`'s page with its bootstrap, which the backend serves for
-/// the block's frame; none for a widget the user does not have.
-pub(crate) async fn document(id: &str, port: &PluginPort) -> Result<Option<String>, PluginError> {
-    Ok(store::read(port, id).await?.map(|(_, page)| page::bootstrapped(&page, "", Tailwind::Served)))
+/// the block's frame; none for a widget the user does not have. For a
+/// program's page of `conversation`, none for another conversation's widget,
+/// whose number anyone can guess, and its libraries in itself.
+pub(crate) async fn document(id: &str, conversation: Option<&str>, port: &PluginPort) -> Result<Option<String>, PluginError> {
+    let Some((widget, page)) = store::read(port, id).await? else {
+        return Ok(None);
+    };
+    let libraries = match conversation {
+        None => Libraries::Served,
+        Some(conversation) if widget.conversations.iter().any(|owner| owner == conversation) => Libraries::Held,
+        Some(_) => return Ok(None),
+    };
+    Ok(Some(page::bootstrapped(&page, "", libraries)))
 }
 
 /// The widget a Markdown document's `jush-widget` block holds, `page`, the
@@ -214,7 +224,7 @@ pub(crate) fn source_block(page: &str) -> Result<Option<SourceBlock>, PluginErro
     let facts = WidgetFacts { frame, title: page::title(page) };
     Ok(Some(SourceBlock {
         facts: serde_json::to_value(facts).map_err(PluginError::failed)?,
-        document: page::bootstrapped(page, "", Tailwind::Served),
+        document: page::bootstrapped(page, "", Libraries::Served),
     }))
 }
 
@@ -235,7 +245,7 @@ pub fn specimens() -> Vec<(String, Value)> {
         let specimen = serde_json::json!({
             "frame": frame::declared(kind).expect("a guide's page declares a frame that reads"),
             "title": page::title(kind),
-            "document": page::bootstrapped(kind, "", Tailwind::Served),
+            "document": page::bootstrapped(kind, "", Libraries::Served),
             "page": kind,
         });
         (format!("w{number}"), specimen)

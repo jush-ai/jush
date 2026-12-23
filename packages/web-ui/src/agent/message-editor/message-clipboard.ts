@@ -28,10 +28,8 @@ export function useMessageClipboard() {
    */
   function pictureAddress(capsule: MessageCapsule): string | null {
     const image = capsule.image
-    if (!image) {
-      return null
-    }
-    return new URL(typeof image === 'string' ? image : mediaAddress(image), document.baseURI).href
+    const address = typeof image === 'object' ? mediaAddress(image) : image
+    return address ? new URL(address, document.baseURI).href : null
   }
 
   /**

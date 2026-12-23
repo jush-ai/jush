@@ -34,9 +34,6 @@ import type { DeviceChoice, DeviceOption, MenuDevice } from './types'
  * `chooseDirectory` marks with an ellipsis on each device but the checked one.
  * The Cloud lists no directories to a page, so it moves the conversation to its
  * own directory there and never opens a picker.
- *
- * On a program's page, Run On lists the program's devices alone: there is no
- * Cloud, and the program adds its devices, not the page's reader.
  */
 const props = defineProps<{
   primaryDevice: MenuDevice
@@ -45,8 +42,6 @@ const props = defineProps<{
   attachedDevices: MenuDevice[]
   /** In a project: choosing a device opens its directory picker. */
   chooseDirectory?: boolean
-  /** On a program's page, whose devices are the program's own. */
-  ofProgram?: boolean
   /** The conversation is archived or being changed: nothing here can move it. Work that runs does not lock it. */
   locked?: MoveLock
   pending?: boolean
@@ -153,11 +148,10 @@ function connect() {
             :primary-device="primaryDevice"
             :devices="devices"
             :choose-directory="chooseDirectory"
-            :of-program="ofProgram"
             :locked="locked ? MOVE_LOCK_REASON[locked] : undefined"
             @choose="choose"
           />
-          <MenuItem v-if="!ofProgram" :label="t('menu.addDevice')" :icon="Plus" @select="connect" />
+          <MenuItem :label="t('menu.addDevice')" :icon="Plus" @select="connect" />
         </MenuGroup>
         <MenuGroup v-if="attachedDevices.length" :label="t('menu.attached')">
           <MenuItem

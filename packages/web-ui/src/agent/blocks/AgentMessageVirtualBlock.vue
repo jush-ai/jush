@@ -61,8 +61,8 @@ const props = defineProps<{
   fork?: () => Promise<void>
   forkState?: MessageForkState
   share?: AnswerShare
-  /** No answer offers Fork, as on a share's page. */
-  hideFork?: boolean
+  /** The page acts on no conversation, as a share's: no Fork, and no controls of a waiting message. */
+  viewOnly?: boolean
   /** What the provider read out of this error block's failure record. */
   failure?: ProviderFailureFacts
   /**
@@ -230,6 +230,7 @@ function shownComments(comments: readonly MessageComment[] | undefined): ShownCo
       :comments="shownComments(block.comments)"
       :pending="waitingAs(block)"
       :waiting-id="block.pendingSteerId"
+      :view-only="viewOnly"
       @recall="emit('recallSteer', block.pendingSteerId)"
       @send-now="sendNow(block)"
       @delete="emit('deleteUnsent', block.pendingSteerId)"
@@ -242,6 +243,7 @@ function shownComments(comments: readonly MessageComment[] | undefined): ShownCo
       :origin="originOf(block.sentBy)"
       :pending="waitingAs(block)"
       :waiting-id="block.queueId"
+      :view-only="viewOnly"
       @recall="emit('recallQueued', block.queueId)"
       @send-now="sendNow(block)"
       @delete="emit('deleteUnsent', block.queueId)"
@@ -302,7 +304,7 @@ function shownComments(comments: readonly MessageComment[] | undefined): ShownCo
         :fork-state="forkState"
         :share="share"
         :share-wait="!block.forkable"
-        :hide-fork="hideFork"
+        :view-only="viewOnly"
         :regenerate="regenerate"
         :versions="versions"
       />

@@ -5,8 +5,8 @@
  * sends what the program asks.
  *
  * `run(input)` sends a message and waits for the turn it starts to end, as
- * the Codex SDK's `thread.run`; `events()` is everything the conversation's
- * lane tells, as an async iterator.
+ * the Codex SDK's `thread.run`; `events()` is what an agent of the
+ * conversation holds and then does, as an async iterator.
  */
 import {
   addPage,
@@ -17,9 +17,12 @@ import {
   heldBlocks,
   reconnectWait,
   resetTranscript,
+  SessionError,
+  transcriptEvents,
   windowOf,
   type ClientSessionEvent,
   type HeldTranscript,
+  type TranscriptRead,
   type TranscriptWindow,
 } from '@jush-agent/conversation-client'
 import {
@@ -49,10 +52,10 @@ import {
 } from '@jush-agent/protocol'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { isAbout, joined, plainEvent, type ConversationEvent } from './events'
 import { conversationFiles, type ConversationFiles } from './files'
 import { conversationHistory, type ConversationHistory } from './history'
 import { content, type Input, type MessageOptions } from './input'
-import { ConversationPage, type PageOptions } from './page'
 import { JushError, query, segment, type CoreRoutes } from './routes'
 import { sideQuestions, type SideQuestions } from './side-questions'
 
@@ -78,9 +81,6 @@ export interface Turn {
   text: string
 }
 
-/** What `events()` yields: the lane's events. */
-export type ConversationEvent = ClientSessionEvent
-
 /**
  * Where a fork's history ends, one of the two: `through` a completed text of
  * the main agent, by its block's id, or `before` a turn of it, by the id of
@@ -89,6 +89,15 @@ export type ConversationEvent = ClientSessionEvent
 export type ForkOptions =
   | { through: string; before?: undefined; id?: string }
   | { before: string; through?: undefined; id?: string }
+
+/**
+ * Whether the core refused to open a conversation that cannot run now: no
+ * model is chosen for it, or its provider was removed. What it holds is read
+ * all the same.
+ */
+function cannotRun(error: unknown): boolean {
+  return error instanceof SessionError && (error.code === 'model_not_selected' || error.code === 'provider_not_found')
+}
 
 let readRoutes: (conversation: Conversation) => CoreRoutes
 
@@ -107,7 +116,9 @@ export class Conversation {
   /** The root's transcript, as the lane keeps it. */
   private transcript: HeldTranscript = EMPTY_TRANSCRIPT
   private metadata: ConversationMetadata | null = null
-  private readonly listeners = new Set<(event: ConversationEvent) => void>()
+  private readonly listeners = new Set<(event: ClientSessionEvent) => void>()
+  /** How many loops of `events()` read each subagent, whose transcript the lane follows while one does. */
+  private readonly followed = new Map<string, number>()
   /** What waits for a change of the transcript or the metadata, and fails once the conversation closes. */
   private readonly waiters = new Set<{ changed: () => void; closed: () => void }>()
   /** Whether the lane is being opened again after it dropped. */
@@ -162,13 +173,7 @@ export class Conversation {
           this.takeMetadata(detail.metadata)
           return { agents: detail.agents, entries: detail.entries, tags: { metadata: detail.metadataTag } }
         },
-        transcript: async (node, signal) => {
-          const page = await this.routes.json('GET', `${path}/agents/${segment(node)}/transcript${query({ latest: true })}`, transcriptPageSchema, undefined, signal)
-          if (!page.version) {
-            throw new Error('The latest page names no version of its transcript')
-          }
-          return { ...page, version: page.version }
-        },
+        transcript: (node, signal) => this.latestPage(node, signal),
       },
       // The program follows the root and its agents as a page that shows
       // the conversation does: a read again after a stale version starts
@@ -186,18 +191,36 @@ export class Conversation {
         return { apply: () => {} }
       },
     })
-    client.subscribe((event) => this.receive(event))
+    const leave = client.subscribe((event) => this.receive(event))
     this.client = client
     try {
       await client.open({ root: this.id })
     } catch (error) {
+      // Its end is no lane that dropped, which opens again.
+      leave()
       client.dispose()
       if (this.client === client) {
         this.client = null
       }
       throw error
     }
+    // The subagents of loops that began while the conversation could not run.
+    for (const { id } of client.agentEntries()) {
+      if (this.followed.has(id)) {
+        void client.followNode(id)
+      }
+    }
     return client
+  }
+
+  /** The latest page of the transcript of the agent whose node is `node`. */
+  private async latestPage(node: string, signal?: AbortSignal): Promise<TranscriptRead> {
+    const path = `/conversations/${segment(this.id)}/agents/${segment(node)}/transcript${query({ latest: true })}`
+    const page = await this.routes.json('GET', path, transcriptPageSchema, undefined, signal)
+    if (!page.version) {
+      throw new Error('The latest page names no version of its transcript')
+    }
+    return { ...page, version: page.version }
   }
 
   private receive(event: ClientSessionEvent): void {
@@ -206,6 +229,13 @@ export class Conversation {
       // was made again, or another client closed the tree: it opens again,
       // as a page's view does, and the agents ran on meanwhile.
       case 'closed':
+        // The tree took what the lane held of its agents with it: each one a
+        // loop reads is read again.
+        for (const node of this.followed.keys()) {
+          this.client?.unfollowNode(node)
+        }
+        this.reopen()
+        break
       case 'disconnected':
         this.reopen()
         break
@@ -243,6 +273,9 @@ export class Conversation {
           try {
             this.droppedAgain = false
             await client.open({ root: this.id })
+            for (const node of this.followed.keys()) {
+              void client.followNode(node)
+            }
             // What the core restored since is read before the next action.
             await client.reopened()
             if (!this.droppedAgain) {
@@ -276,7 +309,7 @@ export class Conversation {
     }
   }
 
-  private emit(event: ConversationEvent): void {
+  private emit(event: ClientSessionEvent): void {
     for (const listener of [...this.listeners]) {
       listener(event)
     }
@@ -336,15 +369,6 @@ export class Conversation {
     await this.routes.send('DELETE', `/conversations/${segment(this.id)}`)
     this.close()
     this.registry.removed(this.id)
-  }
-
-  /**
-   * The conversation's page for `<jush-conversation src>`, which the
-   * program's server answers below `options.base` with `fetch` and `accept`,
-   * doing what `options.allow` names; make one for each request.
-   */
-  page(options: PageOptions): ConversationPage {
-    return new ConversationPage(this.routes, this.id, options)
   }
 
   /**
@@ -547,7 +571,7 @@ export class Conversation {
   private unaccounted(messageId: string): string | null {
     const client = this.client
     const agents = client?.heldAgents()
-    if (this.reopening || !client || !agents || !client.holdsCurrent(this.id)) {
+    if (this.reopening || !client || !agents || !client.heldVersion(this.id)) {
       return null
     }
     const root = this.agents.find((agent) => agent.role.kind === 'root')
@@ -607,35 +631,88 @@ export class Conversation {
   }
 
   /**
-   * Everything the conversation's lane tells from now on, until the loop
-   * that reads it stops or the conversation closes.
+   * What an agent holds now, the conversation's agents (`agents`) and its
+   * transcript's latest page (`transcript_reset`), then each change, until
+   * the loop that reads it stops or the conversation closes: the main agent,
+   * or the subagent whose id in `agents` is `node`. Each loop starts anew, so
+   * a page that joins late sees what an earlier one saw. A conversation that
+   * cannot run now, since its provider was removed or no model is chosen,
+   * tells what it holds, and its changes from the action that opens it.
    */
-  async *events(): AsyncGenerator<ConversationEvent, void, undefined> {
-    const waiting: ConversationEvent[] = []
+  events(node: string = this.id): AsyncGenerator<ConversationEvent, void, undefined> {
+    const left = new AbortController()
+    const events = this.follow(node, left.signal)
+    // A generator's `return` waits for the step it is in, which an idle
+    // agent never ends.
+    const leave = events.return.bind(events)
+    events.return = (value) => {
+      left.abort()
+      return leave(value)
+    }
+    return events
+  }
+
+  /** The loop of `events(node)`, until `left` aborts. */
+  private async *follow(node: string, left: AbortSignal): AsyncGenerator<ConversationEvent, void, undefined> {
+    let waiting = this.client?.agentsNow().filter((event) => isAbout(event, node, this.id)) ?? []
+    let held: (event: ClientSessionEvent) => boolean = () => false
     let wake: (() => void) | null = null
     let closed = false
-    const listener = (event: ConversationEvent) => {
-      waiting.push(event)
-      wake?.()
+    const listener = (event: ClientSessionEvent) => {
+      if (isAbout(event, node, this.id) && !held(event)) {
+        waiting.push(event)
+        wake?.()
+      }
     }
     const waiter = {
       changed: () => {},
       closed: () => {
+        // What the conversation hears once it is opened again is a later loop's.
+        this.listeners.delete(listener)
         closed = true
         wake?.()
       },
     }
+    left.addEventListener('abort', () => wake?.())
     this.listeners.add(listener)
     this.waiters.add(waiter)
+    if (node !== this.id) {
+      this.followed.set(node, (this.followed.get(node) ?? 0) + 1)
+    }
     try {
-      await this.open()
+      const client = await this.open().catch((error: unknown) => {
+        if (cannotRun(error)) {
+          return null
+        }
+        throw error
+      })
+      // Without a lane, the agents the client read before it was refused.
+      const agents = client?.agentEntries()
+        ?? waiting.flatMap((event) => event.type === 'agents' ? event.agents : [])
+      if (!agents.some((agent) => agent.id === node)) {
+        throw new Error(`The conversation has no agent ${node}`)
+      }
+      if (!waiting.some((event) => event.type === 'transcript_reset')) {
+        const from = client?.heldVersion(node)
+        if (from === undefined) {
+          waiting.push(...transcriptEvents(node, await this.latestPage(node)))
+        } else if (from === null) {
+          void client?.followNode(node)
+        } else {
+          // The lane follows the agent already, and told its page before
+          // this loop began.
+          const start = joined(node, await this.latestPage(node), from, waiting)
+          waiting = start.start
+          held = start.holds
+        }
+      }
       for (;;) {
         const event = waiting.shift()
         if (event !== undefined) {
-          yield event
+          yield plainEvent(event)
           continue
         }
-        if (closed) {
+        if (closed || left.aborted) {
           return
         }
         await new Promise<void>((resolve) => (wake = resolve))
@@ -644,6 +721,12 @@ export class Conversation {
     } finally {
       this.listeners.delete(listener)
       this.waiters.delete(waiter)
+      const others = (this.followed.get(node) ?? 1) - 1
+      if (others > 0) {
+        this.followed.set(node, others)
+      } else if (this.followed.delete(node)) {
+        this.client?.unfollowNode(node)
+      }
     }
   }
 

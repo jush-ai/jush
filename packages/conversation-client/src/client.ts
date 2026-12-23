@@ -25,7 +25,7 @@ import {
 } from '@jush-agent/protocol'
 import { MAX_PAGE_MESSAGE_BYTES } from '@jush-agent/protocol'
 import { asError, createId } from '@jush-agent/utils'
-import type { ConversationClientListener, ClientSessionEvent, ServerFrameOf } from './events'
+import { requestOutputEvent, transcriptEvents, type ConversationClientListener, type ClientSessionEvent, type ServerFrameOf } from './events'
 import type { HeldEdge, TranscriptRead } from './transcript'
 import { FrameTooLargeError, type ConversationClientTransport } from './transport'
 
@@ -350,6 +350,8 @@ export class ConversationClient {
   private held: (node: string) => HeldEdge | undefined = () => undefined
   /** The conversation's agents by id, as the last frames left them. */
   private readonly agents = new Map<string, AgentEntry>()
+  /** When each agent's entry arrived, as `Date.now()`, which its `waitedMs` counts to. */
+  private readonly arrivals = new Map<string, number>()
   /** The version of the agents the client holds; null before the first read. */
   private agentsVersion: Version | null = null
   /** The tags of the conversation's own values the client follows, as the last read or frame carried them. */
@@ -878,12 +880,14 @@ export class ConversationClient {
   }
 
   /**
-   * Whether the client holds the node `node`'s transcript current with the
-   * backend's: read or brought current by the lane, and not being read
-   * again.
+   * The version of the node `node`'s transcript the client holds, connected
+   * or not: read, or brought current by the lane. Null while it reads the
+   * transcript, again or for the first time, and for a node it does not
+   * follow.
    */
-  holdsCurrent(node: string): boolean {
-    return this.subscriptions.get(node)?.state.status === 'current'
+  heldVersion(node: string): Version | null {
+    const state = this.subscriptions.get(node)?.state
+    return state?.status === 'current' ? { ...state.version } : null
   }
 
   /** Stops following the node `node`'s messages; a frame of it still on its way is dropped. */
@@ -976,6 +980,27 @@ export class ConversationClient {
   /** The agents' entries the client holds, the root's and every subagent's and side question's, as copies. */
   agentEntries(): AgentEntry[] {
     return structuredClone([...this.agents.values()])
+  }
+
+  /**
+   * What a listener that joins now has missed of the agents: every agent as
+   * the client holds it, each wait counted to now, and the root's waiting
+   * inputs. None before the client holds them, whose read tells them.
+   */
+  agentsNow(): ClientSessionEvent[] {
+    if (this.agentsVersion === null) {
+      return []
+    }
+    const now = Date.now()
+    const agents = this.agentEntries().map((agent) => agent.waitedMs === null
+      ? agent
+      : { ...agent, waitedMs: agent.waitedMs + now - (this.arrivals.get(agent.id) ?? now) })
+    return [
+      { type: 'agents', agents, version: { ...this.agentsVersion }, receivedAt: now },
+      { type: 'queue', queue: structuredClone(this.queue) },
+      { type: 'pending_steers', pendingSteers: this.pendingSteers() },
+      { type: 'starting', starting: structuredClone(this.starting) },
+    ]
   }
 
   /** The accepted steers not yet in the transcript, as copies. */
@@ -1277,6 +1302,7 @@ export class ConversationClient {
         this.writtenTurns.clear()
         this.writtenSteers.clear()
         this.agents.clear()
+        this.arrivals.clear()
         this.agentsVersion = null
         this.queue = []
         this.pending = []
@@ -1500,6 +1526,7 @@ export class ConversationClient {
   private adoptAgents(read: ConversationRead): void {
     this.agentsReading = false
     this.agents.clear()
+    this.arrivals.clear()
     this.queue = []
     this.pending = []
     this.starting = null
@@ -1525,25 +1552,9 @@ export class ConversationClient {
   }
 
   private emitRequestOutput(node: string, output: RequestOutput | null): void {
-    const arrived = Date.now()
-    this.emit({
-      type: 'request_output',
-      node,
-      output: output === null
-        ? null
-        : {
-            requestId: output.requestId,
-            tokens: output.tokens,
-            firstTokenAt: output.streamedMs === null ? null : arrived - output.streamedMs,
-            endedAt: output.ended ? arrived : null,
-          },
-    })
+    this.emit(requestOutputEvent(node, output))
   }
 
-  /**
-   * Takes `agent` as its entry: its phase moves the waits of its actions on,
-   * and a closed child's end every wait for it.
-   */
   /**
    * Takes `agent` as its node's entry; answers which of the root's waiting
    * inputs changed with it.
@@ -1554,9 +1565,11 @@ export class ConversationClient {
     // A deleted agent is gone from the collection, as the whole frame has it.
     if (agent.deleted) {
       this.agents.delete(agent.id)
+      this.arrivals.delete(agent.id)
       return changed
     }
     this.agents.set(agent.id, agent)
+    this.arrivals.set(agent.id, Date.now())
     if (agent.role.kind === 'root') {
       changed.queue = JSON.stringify(this.queue) !== JSON.stringify(agent.queue)
       changed.pending = JSON.stringify(this.pending) !== JSON.stringify(agent.pendingSteers)
@@ -1767,27 +1780,8 @@ export class ConversationClient {
       buffered_frames: buffered.length,
       revision: read.version.revision,
     })
-    this.emit({
-      type: 'transcript_reset',
-      node,
-      start: read.start,
-      length: read.length,
-      blocks: read.blocks,
-      version: { ...read.version },
-      versions: read.versions ?? [],
-      failures: read.failures ?? {},
-      attachments: read.attachments ?? [],
-      replyBlocks: read.replyBlocks ?? [],
-      contextFacts: read.contextFacts ?? {},
-      summaries: read.summaries ?? [],
-      asked: vouched ? read.start : undefined,
-    })
-    for (const status of read.commands ?? []) {
-      this.emit({ type: 'shell_output', node, status })
-    }
-    this.emitRequestOutput(node, read.requestOutput ?? null)
-    if (read.cacheChart) {
-      this.emit({ type: 'cache_chart', node, chart: read.cacheChart })
+    for (const event of transcriptEvents(node, read, vouched)) {
+      this.emit(event)
     }
     for (const frame of buffered) {
       if (frame.type === 'shell_output') {

@@ -24,32 +24,26 @@ use crate::api::Api;
 use crate::body::JsonBody;
 use crate::conversations::owned;
 use crate::error::ApiError;
-use crate::caller::CallerOf;
+use crate::caller::Principal;
 
 /// `POST /conversations/:id/work/changes { changes }`: applied in order,
 /// all or none, as one change of the work.
 pub(crate) async fn change(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path(id): Path<String>,
     body: Result<JsonBody<WorkChanges>, ApiError>,
 ) -> Result<Json<WorkAnswer>, ApiError> {
-    let user = caller.principal().clone();
-    let record = owned(&state.services, &user, &id).await?;
+    let conversation = owned(&state.services, &user, &id).await?.id;
     let JsonBody(WorkChanges { changes }) = body?;
-    let scope = caller.scope().cloned();
     let (revision, changed) = state
         .shards
         .of(&user)
         .call(move |core, _| async move {
-            // A page changes the tabs of the windows it may open alone.
-            if let Some(scope) = scope {
-                let work = core.conversation_summary(record.clone()).await?.work;
-                crate::page::work(&scope, &work, &changes, core.services())?;
-            }
-            core.plugins().change_work(record.id, changes).await.map_err(refused)
+            core.plugins().change_work(conversation, changes).await
         })
-        .await??;
+        .await?
+        .map_err(refused)?;
     Ok(Json(WorkAnswer { revision, changed }))
 }
 

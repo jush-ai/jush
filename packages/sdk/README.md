@@ -706,19 +706,30 @@ const gateway = await core.providers.create({
 told only that a file came; `[]` means the model reads none.
 
 `conversation.blocks` is what the conversation holds, oldest first.
-`conversation.events()` yields everything that happens in it, as the app
-shows it live; a `transcript_patch` event says the blocks changed, such as
-while the agent writes:
+`conversation.events()` yields what the conversation holds now, its agents
+(`agents`) and the latest page of its transcript (`transcript_reset`), then
+everything that happens in it; a `transcript_patch` event says the blocks
+changed, such as while the agent writes:
 
 ```ts
 for await (const event of conversation.events()) {
-  if (event.type === 'transcript_patch') {
+  if (event.type === 'transcript_reset' || event.type === 'transcript_patch') {
     render(conversation.blocks)
   }
 }
 ```
 
-The loop ends when you leave it or the conversation closes.
+The loop ends when you leave it or the conversation closes. Each loop starts
+with what the conversation holds, however late it joins, and every event is
+plain JSON, which your server can [send to a page](#your-own-pages) as it is.
+
+A conversation whose provider was removed, or that has no model yet, cannot
+run: its loop tells what it holds and, as an `error` event, why, and goes on
+once you chose a model with `update` and sent a message.
+
+`conversation.events(node)` follows a subagent, named by its id in
+`conversation.agents`, in the same way: its transcript and what its commands
+write, and the conversation's agents, whose entries say how each one stands.
 `conversation.close()` stops following the conversation; its agents go on in
 the core, and the next action follows it again.
 
@@ -829,21 +840,18 @@ a conversation's [`commands`](#conversations) narrow what its agents have.
 | --- | --- |
 | `file` | `jush file edit` and `jush file view`: changes files, and shows the agent media |
 | `web` | `jush web`: fetches pages, and searches the web once you turn that on |
-| `browser` | `jush browser`: a browser on the device, and its window |
-| `mobile` | `jush mobile`: iOS simulators and Android emulators, and their window |
+| `browser` | `jush browser`: a browser on the device |
+| `mobile` | `jush mobile`: iOS simulators and Android emulators |
 | `image`, `video`, `audio` | `jush image`, `jush video`, `jush audio`: media, made with the core's providers |
 | `skills` | `jush skills`, and the skills an agent reads of |
 | `attachments` | `jush attachment`: copies files between the device and the conversation |
-| `widget` | `jush widget`: charts and small pages in a reply |
-| `changes` | The Changes window, and [`changes.of(conversation)`](#everything-else-a-core-does) |
-| `fileBrowser` | The Files window; its id is `file-browser` |
+| `widget` | `jush widget`: charts and small pages in a reply, and [`widget.of(conversation)`](#your-own-pages) |
+| `changes` | [`changes.of(conversation)`](#everything-else-a-core-does): what the agents changed in their working tree |
 
 - Add `file` beside `browser` and `mobile`: an agent looks at its screenshots
   with `jush file view`.
 - The search of `web` is off in a new core. Turn it on with
   `core.plugins.enableFeature('web', 'search', true)`.
-- `widget`, `changes`, `fileBrowser` and the windows show on [your
-  pages](#showing-conversations-on-your-pages).
 
 A core that an earlier version made had every one of them. To keep what its
 agents had, add the ten plugins with commands:
@@ -1287,9 +1295,9 @@ const answer = await call.ask({ type: 'save_attachment', id: 'a1', directory: '.
 
 With the plugin [`attachments`](#jushs-plugins), the agents have `jush
 attachment upload` and `download` for the same. A reply shows an uploaded
-file with a line such as `<attachment id="a3" />`, which [your
-pages](#showing-conversations-on-your-pages) draw. For a chat that draws no
-such line, do not add the plugin, and give the agents commands of your own.
+file with a line such as `<attachment id="a3" />`, which `<jush-transcript>`
+draws on [your own pages](#your-own-pages). For a chat that draws no such line,
+do not add the plugin, and give the agents commands of your own.
 
 ### Deciding whether a command runs
 
@@ -1712,6 +1720,7 @@ await core.subagents.update({ enabled: false })
 | `conversation.sideQuestions` | `ask`, `followUp`, `retry`, `stop`, `fold`, `remove` |
 | `conversation.files` | `list`, `drives`, `lists`, `read`, `readBytes`, `write`, `makeDirectory`, `remove`, `search` |
 | `changes.of(conversation)` | `status`, `file`, `committed`, `branches`, `repositories`, `log`, `show(commit)` |
+| `widget.of(conversation)` | `document(id)` |
 | `conversation.plugins` | `state(plugin)`, `call(plugin, method, input)` |
 | `core` | `blob(sha256)`, `upload` |
 | `core.usage` | `totals()`, `report(options)`, `calls({ conversation, after })` |
@@ -1728,54 +1737,53 @@ await core.subagents.update({ enabled: false })
 
 `changes` is one of [Jush's plugins](#jushs-plugins): until you add it, and in
 a core that has it off, its methods fail with a `JushError` whose `code` is
-`plugin_disabled`. Only `branches` answers either way.
+`plugin_disabled`. Only `branches` answers either way. `widget` answers a page
+that says the widget is not there.
 
-## Showing conversations on your pages
+## Your own pages
 
-[`@jush-agent/web-components`](../web-components/README.md) shows a
-conversation on your own pages with the app's own views: its transcript,
-its composer, and its work in windows with a taskbar. The element names an
-address of your server, `<jush-conversation src="/chats/42/jush">`, and your
-server answers it below that address after its own sign-in:
+A page in a browser is yours: your server signs its reader in, chooses what
+of a conversation the page has, and gives it that from the core.
+[`<jush-transcript>`](../web-components/README.md) of
+`@jush-agent/web-components` draws an agent's transcript, as it streams, from
+the events your server passes on:
 
 ```ts
+import { widget } from '@jush-agent/sdk/plugins'
+
 async function answer(request: Request): Promise<Response> {
   const chat = await signedInChat(request) // your sign-in, your chat
-  const page = core.conversations.open(chat.conversation).page({
-    base: `/chats/${chat.id}/jush`,
-    allow: ['send', 'steer', 'stop', 'files', 'browser'],
-  })
-  if (request.headers.get('upgrade') === 'websocket') {
-    const { socket, response } = Deno.upgradeWebSocket(request)
-    page.accept(socket, request.url)
-    return response
+  const conversation = core.conversations.open(chat.conversation)
+  const [, what, id] = chat.path.split('/') // what follows /chats/42
+  switch (what) {
+    case 'events':
+      return stream(conversation.events()) // each as JSON, over your stream
+    case 'widgets':
+      return widget.of(conversation).document(id)
+    default:
+      return new Response(null, { status: 404 })
   }
-  return page.fetch(request)
 }
 ```
 
-- The page reaches that conversation alone: its transcript, its agents,
-  the media its messages name, and the windows `allow` names. It never
-  reaches another conversation, the providers or settings.
-- `allow` lists what the page may do beyond reading, each a
-  `PageOperation`: `send`, `attach`, `steer`, `edit`, `stop`, `retry`,
-  `compact`, `clear`, `ask`, `messageAgents`, `fork`, `delete`,
-  `chooseModel`, `chooseDevice`, and the windows `files`,
-  `writeFiles`, `changes`, `browser`, `simulators`, `plugins`. The page shows
-  no control of the rest, and the core refuses it. An operation a later
-  version adds is on no page until you name it.
-- A window shows only with its plugin, which you [add](#jushs-plugins):
-  `files` needs `fileBrowser`, `changes` needs `changes`, `browser` needs
-  `browser` and `simulators` needs `mobile`.
-- `page.accept` takes a WebSocket of the standard interface, as Deno's
-  `upgradeWebSocket` and the `ws` package give. Make a page for each
-  request: it holds nothing, so each viewer's can name other operations. A
-  connection keeps the operations it opened with.
-- The paths below `base` are the element's and the core's own; pass them on
-  as they come.
-- A file the Files window previews loads in a frame that sends no cookie,
-  below `{base}/html/`, with its own token in the path: hand those requests
-  to the chat's page before your sign-in.
+| To show or do | Use |
+| --- | --- |
+| The transcript, as it streams | `events()`, with `<jush-transcript>` or your own view |
+| Older parts, and a long block whole | `conversation.history.transcript` and `conversation.history.block` |
+| What a running command writes | the `shell_output` events |
+| A subagent's transcript | `events(node)` |
+| An image or another file of a message | `core.blob(sha256)` |
+| A chart or a small page in a reply | `widget.of(conversation).document(id)` |
+| A composer, a Stop button, a choice of model | your own controls, with `send`, `steer`, `abort` and `update` |
+| Files and changes | your own views, with `conversation.files` and `changes.of(conversation)` |
+
+- `core.blob` answers any file of the core by its SHA-256, whichever
+  conversation it is of: when a core serves several of your users, look the
+  file up among those your page showed before you answer it.
+- `widget.of(conversation).document(id)` answers a whole `Response`. Pass its
+  headers on: they keep the widget's scripts away from your page and your
+  cookies. A widget of another conversation is a page with the status 404. A
+  reply that names one all the same has its title and size in its events.
 
 ## Your server's addresses
 

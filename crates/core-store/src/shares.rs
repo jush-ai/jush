@@ -557,35 +557,17 @@ pub fn shows_block(connection: &Connection, token: &ShareToken, tag: &str, id: &
 /// Whether a text of the conversation names the reply block
 /// `<tag id="id" />` ([`named_blocks`]), whichever agent wrote it.
 pub fn names_block(connection: &Connection, tag: &str, id: &str) -> Result<bool, StorageError> {
-    let wanted = BTreeSet::from([(tag.to_owned(), id.to_owned())]);
-    Ok(!names_blocks(connection, &wanted)?.is_empty())
-}
-
-/// Which of the reply blocks `wanted`, each a `<tag id="id" />`, a text of
-/// the conversation names, read in one pass over its texts.
-pub fn names_blocks(
-    connection: &Connection,
-    wanted: &BTreeSet<(String, String)>,
-) -> Result<BTreeSet<(String, String)>, StorageError> {
-    let tags: BTreeSet<&str> = wanted.iter().map(|(tag, _)| tag.as_str()).collect();
-    let mut named = BTreeSet::new();
     let codec = Codec::new(connection);
     let mut statement = connection.prepare(&format!("SELECT {} FROM blocks WHERE type = 'text'", record_of("blocks")))?;
     let mut rows = statement.query([])?;
-    while named.len() < wanted.len()
-        && let Some(row) = rows.next()?
-    {
-        let Block::Text(text) = codec.block("blocks", &Stored::of(row, 0)?)? else { continue };
-        for tag in &tags {
-            for id in named_blocks(&text.text, tag) {
-                let block = ((*tag).to_owned(), id);
-                if wanted.contains(&block) {
-                    named.insert(block);
-                }
-            }
+    while let Some(row) = rows.next()? {
+        if let Block::Text(text) = codec.block("blocks", &Stored::of(row, 0)?)?
+            && named_blocks(&text.text, tag).contains(id)
+        {
+            return Ok(true);
         }
     }
-    Ok(named)
+    Ok(false)
 }
 
 /// The attachment `number` as the share `token` keeps it.

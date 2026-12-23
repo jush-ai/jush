@@ -81,12 +81,12 @@ import { ApiError, REQUEST_ID_HEADER, apiRequest, jsonBody, logReadAnswered, log
 import { readSaved } from '../api/saved'
 import type { z } from 'zod'
 import { loadDraft } from '../api/drafts'
-import { conversationAnswers, conversationChanges } from '../api/listed'
-import { programPage } from '../program-page'
 import { reportSuggestedReplyUsed } from '../api/suggested-replies'
 import {
   listedBatchAnswerSchema,
   createdListedConversationSchema,
+  listedDetailSchema,
+  listedUpdateSchema,
   conversationFrameSchema,
   conversationMetadataSchema,
   savedListingSchema,
@@ -212,13 +212,6 @@ interface ConversationFetch {
     draft: ConversationDraft
   } | null
 }
-
-/** What a program's core keeps of a page's writing: nothing, so its draft stays in this web browser. */
-const NOT_KEPT = {
-  saved: { messages: [], revision: 0 },
-  savedTag: '',
-  draft: { revision: 0, text: '', files: [], comments: [] },
-} satisfies ConversationFetch['whole']
 
 /** The reads a first load by address started before the page knew the conversation; each is taken once. */
 interface EarlyReads {
@@ -1584,7 +1577,7 @@ export const useConversations = defineStore('conversations', () => {
           { site: node === null ? 'failures.readAgents' : 'failures.readMessages', conversation: id },
         )
       },
-      follows: programPage() ? ['metadata'] : ['metadata', 'saved', 'suggested_replies'],
+      follows: ['metadata', 'saved', 'suggested_replies'],
       understands: ['metadata_changed'],
       conversationFrame: (frame: unknown) => {
         const parsed = conversationFrameSchema.safeParse(frame)
@@ -1734,7 +1727,7 @@ export const useConversations = defineStore('conversations', () => {
     const began = performance.now()
     const detail = apiRequest(path, { signal })
       .then(async (response) => {
-        const read = await readResponse(response, conversationAnswers().detail)
+        const read = await readResponse(response, listedDetailSchema)
         logReadAnswered(response, began, {
           read: 'conversation',
           agents: read.entries.length,
@@ -1749,9 +1742,6 @@ export const useConversations = defineStore('conversations', () => {
       })
     if (!whole) {
       return { detail: await detail, whole: null }
-    }
-    if (programPage()) {
-      return { detail: await detail, whole: NOT_KEPT }
     }
     const tagged = async <T>(route: string, schema: z.ZodType<T>): Promise<{ value: T; tag: string }> => {
       const response = await apiRequest(route, { signal })
@@ -2599,10 +2589,10 @@ export const useConversations = defineStore('conversations', () => {
       {
         method: 'PATCH',
         signal: lifetime.signal,
-        ...jsonBody(conversationChanges(changes)),
+        ...jsonBody(changes),
       },
     )
-    const result = await readResponse(response, conversationAnswers().update)
+    const result = await readResponse(response, listedUpdateSchema)
     signal.throwIfAborted()
     const failed = result.results.flatMap((field) => field.status === 'failed' ? [field] : [])
     // The answer is the record as the patch left it, which shows at once.
@@ -4729,17 +4719,10 @@ export const useConversations = defineStore('conversations', () => {
   /**
    * Moves the conversation to run on `target`, at once whatever its agent does,
    * and answers whether it moved once the backend made the move: the sidebar
-   * shows it in its new place with the answer. A program's core changes one
-   * conversation at a time.
+   * shows it in its new place with the answer.
    */
   function switchTarget(id: string, target: ListedConversation['target']): Promise<boolean> {
-    const move = programPage()
-      ? () => writes.run(id, () => patch(id, { target })).catch((error) => {
-          report('failures.updateConversations', t('failures.updateConversations'), error)
-          return false
-        })
-      : async () => (await applyBatch([id], { target }, false, 'move')).success
-    return changeConversations([id], move, false)
+    return changeConversations([id], async () => (await applyBatch([id], { target }, false, 'move')).success, false)
   }
 
   function stopAll(): void {

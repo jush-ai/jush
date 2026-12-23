@@ -2459,13 +2459,15 @@ impl UserPlugins {
     }
 
     /// The HTML document of `plugin`'s reply block `id` of `tag`, while the
-    /// plugin is on (`Request::ReplyBlockDocument`); none for a block the
-    /// user does not have.
+    /// plugin is on (`Request::ReplyBlockDocument`), for a program's page of
+    /// `conversation` when named; none for a block the user, or that
+    /// conversation, does not have.
     pub async fn reply_block_document(
         &self,
         plugin: &str,
         tag: &str,
         id: String,
+        conversation: Option<ConversationId>,
         cancel: CancellationToken,
     ) -> Result<Option<String>, PageCallError> {
         let Some((index, block)) = self.reply_block(tag) else {
@@ -2478,7 +2480,7 @@ impl UserPlugins {
         if !enabled[index] {
             return Err(PageCallError::Disabled(plugin.to_owned()));
         }
-        let request = Request::ReplyBlockDocument { user: self.0.user.clone(), tag: tag.to_owned(), id };
+        let request = Request::ReplyBlockDocument { user: self.0.user.clone(), tag: tag.to_owned(), id, conversation };
         match self.0.request(index, request, None, None, cancel).await? {
             Reply::ReplyBlockDocument { document } => Ok(document),
             reply => Err(PluginError::failed(format!("the plugin answered a block's document with {reply:?}")).into()),

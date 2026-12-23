@@ -82,7 +82,7 @@ const surface = ref<InstanceType<typeof SessionSurface>>()
           :bottom-offset="surface?.dockHeight ?? 0"
           :persisted-scroll-state="undefined"
           read-only
-          hide-fork
+          view-only
           @read-before="emit('readBefore')"
           @read-after="emit('readAfter')"
           @retry-load="emit('retryLoad')"

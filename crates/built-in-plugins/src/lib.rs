@@ -15,7 +15,6 @@ use jush_plugin_audio::Audio;
 use jush_plugin_browser::Browser;
 use jush_plugin_changes::Changes;
 use jush_plugin_file::File;
-use jush_plugin_file_browser::FileBrowser;
 use jush_plugin_image::Image;
 use jush_plugin_interface::PluginFactory;
 use jush_plugin_mobile::Mobile;
@@ -39,6 +38,5 @@ pub fn plugins(skills: Skills) -> Vec<Box<dyn PluginFactory>> {
         Box::new(Audio::new()),
         Box::new(Widgets::new()),
         Box::new(Changes::new()),
-        Box::new(FileBrowser::new()),
     ]
 }

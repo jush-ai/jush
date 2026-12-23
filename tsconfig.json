@@ -23,6 +23,7 @@
     "packages/browse",
     "packages/web-ui",
     "packages/plugin-sdk",
+    "packages/web-components",
     "packages/web-gallery",
     "packages/web",
     "packages/site"

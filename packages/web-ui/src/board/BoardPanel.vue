@@ -221,7 +221,7 @@ function cellMenu(row: BoardRow, column: BoardColumn, cell: BoardCellValue | und
             { number: agent.number, running: agent.run?.phase === 'running' },
             {
               open: () => api.open(agent.number),
-              stop: () => api.stop(agent.number),
+              stop: api.stop && (() => api.stop?.(agent.number)),
             },
           ),
         )

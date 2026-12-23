@@ -36,14 +36,13 @@ use jush_web_api_protocol::attachments::{
     UPLOAD_OFFSET, UploadQuery,
 };
 use jush_web_api_protocol::error::ErrorCode;
-use jush_web_api_protocol::ids::{ConversationId, UserId};
+use jush_web_api_protocol::ids::UserId;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::Api;
 use crate::body::{read_within, stall_bounded};
 use crate::error::ApiError;
-use crate::caller::{Caller, CallerOf};
+use crate::caller::Principal;
 use crate::query::QueryParams;
 
 /// How long an in-flight chunked upload stays open with no chunk arriving
@@ -78,22 +77,11 @@ pub struct AttachmentUploads {
 
 struct PendingUpload {
     owner: UserId,
-    /// The conversation of the program's page that started it; none for
-    /// any other caller.
-    page: Option<ConversationId>,
     name: String,
     sent_media_type: String,
     sha256: BlobRef,
     last_activity: Instant,
     upload: BlobUpload,
-}
-
-impl PendingUpload {
-    /// Whether `caller` started it: the same user, and the same program's
-    /// page or none.
-    fn started_by(&self, caller: &dyn Caller) -> bool {
-        self.owner == *caller.principal() && self.page.as_ref() == caller.scope().map(|scope| scope.conversation())
-    }
 }
 
 impl AttachmentUploads {
@@ -263,8 +251,8 @@ fn sent_media_type(headers: &HeaderMap) -> Result<String, ApiError> {
 }
 
 pub(crate) async fn upload(
-    State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    State(services): State<Arc<CoreServices>>,
+    Principal(user): Principal,
     QueryParams(query): QueryParams<UploadQuery>,
     request: Request,
 ) -> Result<Response, ApiError> {
@@ -272,30 +260,16 @@ pub(crate) async fn upload(
         .validate()
         .map_err(|report| ApiError::invalid_query(format!("name: {report}")))?;
     let sent = sent_media_type(request.headers())?;
-    let services = &state.services;
-    let user = caller.principal();
-    // A program's page reads what it uploaded before a message names it.
-    let page = caller.scope().map(|scope| scope.conversation().clone());
     // The body is read only after the checks above, so a refusal of the
     // query or the media type, or of a declared length over the limit,
     // comes before a byte of it.
-    let bytes = read_within(request, services, BODY_LIMIT, too_large).await?;
-    let blobs = services.blobs.for_user(user);
-    let uploaded = async |opening: Bytes, size_bytes: u64, sha256: BlobRef, deduplicated: bool| {
-        let attachment = record(services, user, &query.name, &sent, &opening, size_bytes, sha256.clone(), deduplicated).await?;
-        if let Some(conversation) = &page {
-            state.page_uploads.uploaded(user, conversation, sha256);
-        }
-        Ok::<_, ApiError>(attachment)
+    let bytes = read_within(request, &services, BODY_LIMIT, too_large).await?;
+    let blobs = services.blobs.for_user(&user);
+    let uploaded = async |opening: Bytes, size_bytes: u64, sha256, deduplicated: bool| {
+        record(&services, &user, &query.name, &sent, &opening, size_bytes, sha256, deduplicated).await
     };
     match (bytes.is_empty(), query.sha256.clone()) {
         (true, None) => Err(ApiError::invalid_body("An upload holds at least one byte")),
-        // A program's page sends the bytes of every file: knowing a blob's
-        // SHA-256 is not holding it.
-        (true, Some(_)) if page.is_some() => {
-            let answer = AttachmentCheckAnswer { attachment: None };
-            Ok((StatusCode::OK, Json(answer)).into_response())
-        }
         // No bytes travel for a blob the caller holds already; only the
         // caller's own namespace is asked, and only its opening is read.
         // A blob it does not hold is an answer too, with no upload.
@@ -333,8 +307,9 @@ pub(crate) async fn upload(
 /// upload targeting `blobs/<user>/<sha256>`, or records it at once if the
 /// user's blobs already hold `sha256`.
 pub(crate) async fn start_upload(
-    State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    State(services): State<Arc<CoreServices>>,
+    State(uploads): State<Arc<AttachmentUploads>>,
+    Principal(user): Principal,
     QueryParams(query): QueryParams<AttachmentUploadQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -342,20 +317,11 @@ pub(crate) async fn start_upload(
         .validate()
         .map_err(|report| ApiError::invalid_query(format!("{report}")))?;
     let sent = sent_media_type(&headers)?;
-    let (services, uploads) = (&state.services, &state.uploads);
-    let user = caller.principal();
-    let page = caller.scope().map(|scope| scope.conversation().clone());
-    let blobs = services.blobs.for_user(user);
-    // A program's page sends the bytes of every file: knowing a blob's
-    // SHA-256 is not holding it.
-    let held = match page {
-        Some(_) => None,
-        None => blobs.claim_opening(&query.sha256).await?,
-    };
-    if let Some(held) = held {
+    let blobs = services.blobs.for_user(&user);
+    if let Some(held) = blobs.claim_opening(&query.sha256).await? {
         let attachment = record(
-            services,
-            user,
+            &services,
+            &user,
             &query.name,
             &sent,
             &held.bytes,
@@ -379,8 +345,7 @@ pub(crate) async fn start_upload(
     if let Err(pending) = uploads.insert(
         id.clone(),
         PendingUpload {
-            owner: user.clone(),
-            page,
+            owner: user,
             name: query.name,
             sent_media_type: sent,
             sha256: query.sha256,
@@ -405,8 +370,9 @@ pub(crate) async fn start_upload(
 /// `PUT /api/attachments/uploads/{id}`: streams one chunk into the in-flight
 /// multipart upload and finalizes it when `Upload-Complete: ?1`.
 pub(crate) async fn upload_chunk(
-    State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    State(services): State<Arc<CoreServices>>,
+    State(uploads): State<Arc<AttachmentUploads>>,
+    Principal(user): Principal,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Body,
@@ -429,13 +395,12 @@ pub(crate) async fn upload_chunk(
         return Err(chunk_too_large());
     }
 
-    let uploads = &state.uploads;
     let slot = uploads.get(&id).ok_or_else(no_such_upload)?;
     let mut guard = slot.lock().await;
     let Some(pending) = guard.as_mut() else {
         return Err(no_such_upload());
     };
-    if !pending.started_by(caller.as_ref()) {
+    if pending.owner != user {
         return Err(no_such_upload());
     }
     let taken = pending.upload.written();
@@ -505,21 +470,16 @@ pub(crate) async fn upload_chunk(
         )),
         BlobUploadOutcome::Stored { size, opening } => {
             let attachment = record(
-                &state.services,
+                &services,
                 &pending.owner,
                 &pending.name,
                 &pending.sent_media_type,
                 &opening,
                 size,
-                pending.sha256.clone(),
+                pending.sha256,
                 false,
             )
             .await?;
-            // A program's page reads what it uploaded before a message
-            // names it.
-            if let Some(conversation) = &pending.page {
-                state.page_uploads.uploaded(&pending.owner, conversation, pending.sha256);
-            }
             Ok((StatusCode::CREATED, Json(AttachmentAnswer { attachment })).into_response())
         }
     }
@@ -529,7 +489,7 @@ pub(crate) async fn upload_chunk(
 /// so a browser resumes after a dropped connection.
 pub(crate) async fn upload_status(
     State(uploads): State<Arc<AttachmentUploads>>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let slot = uploads.get(&id).ok_or_else(no_such_upload)?;
@@ -537,7 +497,7 @@ pub(crate) async fn upload_status(
     let Some(pending) = guard.as_mut() else {
         return Err(no_such_upload());
     };
-    if !pending.started_by(caller.as_ref()) {
+    if pending.owner != user {
         return Err(no_such_upload());
     }
     pending.last_activity = Instant::now();
@@ -549,7 +509,7 @@ pub(crate) async fn upload_status(
 /// and cleans up staged parts.
 pub(crate) async fn cancel_upload(
     State(uploads): State<Arc<AttachmentUploads>>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let Some(slot) = uploads.get(&id) else {
@@ -559,7 +519,7 @@ pub(crate) async fn cancel_upload(
     let Some(pending) = guard.as_ref() else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    if !pending.started_by(caller.as_ref()) {
+    if pending.owner != user {
         return Err(no_such_upload());
     }
     let taken = guard.take();

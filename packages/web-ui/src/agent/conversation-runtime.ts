@@ -256,7 +256,7 @@ export class ConversationRuntime {
    * Each event the client brings notifies watchers when a read ends.
    */
   caughtUp(node = this.options.state.id): boolean {
-    return this.client.value?.holdsCurrent(node) ?? false
+    return (this.client.value?.heldVersion(node) ?? null) !== null
   }
 
   /**

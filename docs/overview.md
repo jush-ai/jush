@@ -119,11 +119,10 @@ restarts, and runners dial it as they dial a server.
    |    | run --stdio        |
    |    +--------------------+
    |
-   | its page's requests and page connection, which it forwards
+   | its own routes: what it chooses to show of a conversation
    |
 +--------------------+
-| A page with Jush's |
-| elements           |
+| The program's page |
 +--------------------+
 ```
 
@@ -133,8 +132,9 @@ restarts, and runners dial it as they dial a server.
   connection (`crates/core-api/src/plugin_lanes.rs`).
 - A runner reaches the core over a channel the program gives it, such as a
   container's standard input and output (`crates/runner-process/src/backend.rs`).
-- A program's page shows a conversation with the web app's own views
-  (`packages/web/src/elements/main.ts`).
+- A program's page is the program's own: its server gives it the events and the
+  data it chooses, and `<jush-transcript>` draws an agent's transcript from them
+  (`packages/web-components/src/index.ts`).
 
 ## A conversation using a device
 

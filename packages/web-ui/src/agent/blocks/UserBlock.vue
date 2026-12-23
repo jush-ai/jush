@@ -33,7 +33,6 @@ import StreamedMarkdown from '../../ui/StreamedMarkdown.vue'
 import type { ComposerAttachment } from '../message-input/attachments'
 import type { MediaSource } from '@jush-agent/protocol'
 import { useMediaAddress } from '../media-source'
-import { may } from '../page-operations'
 
 const props = defineProps<{
   content: readonly MessageEditContent[]
@@ -53,6 +52,8 @@ const props = defineProps<{
    * when that is empty.
    */
   pending?: 'steer' | 'queued'
+  /** A waiting message has no controls, on a page that acts on no conversation. */
+  viewOnly?: boolean
   /**
    * The waiting message's id, for a `pending` one the session holds: its Send
    * shows the spinner from the press until the session takes it
@@ -204,16 +205,10 @@ const message = computed(() => {
   return props.attachments ? { ...held, capsules: props.attachments.map(composerCapsule) } : held
 })
 
-/**
- * Whether the page may act on the message while it waits or after it was not
- * delivered: a waiting steer's controls are Steer's, any other's Send's.
- */
-const handles = computed(() => may(props.pending === 'steer' ? 'steer' : 'send'))
-
 // A sent message gets Copy and, where it can be edited, Edit on hover; one
 // not delivered, Delete too.
 const actions = computed<BubbleAction[]>(() => {
-  if (!props.editable || typeof props.brief === 'string' || (props.notDelivered && !handles.value)) {
+  if (!props.editable || typeof props.brief === 'string') {
     return []
   }
   return [
@@ -250,10 +245,7 @@ const own = computed(() => typeof props.brief !== 'string')
 const menu: ContextMenuDeclaration = {
   entries: () => {
     if (props.pending) {
-      if (!handles.value) {
-        return []
-      }
-      return [[
+      return props.viewOnly ? [] : [[
         { label: t('composer.send'), run: () => emit('sendNow') },
         { label: t('transcript.user.recall'), run: () => emit('recall') },
         { label: shared('common.delete'), run: () => emit('delete') },
@@ -455,7 +447,7 @@ watch(() => props.pending, measure, { flush: 'post' })
           </Tooltip>
         </span>
         <!-- Always in view, nearest the bubble, as Messages marks a message it could not send. -->
-        <Tooltip v-if="notDelivered?.retryable && handles" :content="shared('common.retry')" class="inline-flex">
+        <Tooltip v-if="notDelivered?.retryable" :content="shared('common.retry')" class="inline-flex">
           <IconButton
             :icon="CircleAlert"
             size="sm"
@@ -535,9 +527,9 @@ watch(() => props.pending, measure, { flush: 'post' })
           @click.stop="expanded = !expanded"
         >{{ expanded ? t('transcript.user.showLess') : t('transcript.user.showMore') }}</Button>
         <template v-if="pending">
-          <span v-if="clip" class="mx-0.5 h-4 w-px bg-line" aria-hidden="true" />
+          <span v-if="clip && !viewOnly" class="mx-0.5 h-4 w-px bg-line" aria-hidden="true" />
           <!-- The three stay on one line, wrapping together, each a finger's height on a phone. -->
-          <span v-if="handles" class="flex items-center gap-x-1">
+          <span v-if="!viewOnly" class="flex items-center gap-x-1">
             <Button
               :size="phone ? 'lg' : 'sm'"
               variant="ghost"

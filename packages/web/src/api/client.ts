@@ -4,7 +4,6 @@ import { httpStatusLine, isAbortError } from '@jush-agent/utils'
 import { coded, environmental, errorFields } from '@jush-agent/web-ui/infra/errors'
 import { pageLog } from '@jush-agent/web-ui/infra/log'
 import { noteUpdating } from '../state/update'
-import { programPage } from '../program-page'
 
 // Every control operation is an ordinary HTTP request: one answer, a status and an
 // error the caller can show, visible in the network and the backend's log, and
@@ -258,11 +257,10 @@ function reachedOrNot(error: unknown): unknown {
 
 /**
  * The URL of an API path, for a request and for what the web browser loads
- * itself: an image, a player, a download. On a program's page it is below
- * the address where the program's server answers the page.
+ * itself: an image, a player, a download.
  */
 export function apiUrl(path: string): string {
-  return `${programPage()?.src ?? '/api'}${path}`
+  return `/api${path}`
 }
 
 /** How long a request may take unless it says otherwise. */

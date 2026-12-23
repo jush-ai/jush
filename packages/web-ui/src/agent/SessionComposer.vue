@@ -50,12 +50,10 @@ import MenuItem from '../ui/MenuItem.vue'
 import Tooltip from '../ui/Tooltip.vue'
 import type { Action } from '../ui/operations'
 import type { PlaceholderText } from '../ui/ui-text'
-import { may } from './page-operations'
 import {
   DEFAULT_SEND_WHILE_RUNNING,
   sendWayLabel,
   chooseSendWay,
-  wayOnPage,
   clickAsksOtherWay,
   otherWay,
   otherWayKeys,
@@ -198,13 +196,10 @@ const props = withDefaults(
      * under the composer counts them and opens their list.
      */
     saved?: SavedRow[]
-    /** Whether the composer offers Save for Later, which a program's page, whose core keeps no such list, does not. */
-    savesForLater?: boolean
   }>(),
   {
     attachments: () => [],
     saved: () => [],
-    savesForLater: true,
     canConfigure: true,
     sendWhileRunning: DEFAULT_SEND_WHILE_RUNNING,
   },
@@ -394,7 +389,7 @@ const hasDraft = computed(
  * Save for Later keeps a message that holds something; not an edit of a sent
  * one.
  */
-const canSaveForLater = computed(() => props.savesForLater && hasDraft.value && !shownEdit.value && !props.disabled)
+const canSaveForLater = computed(() => hasDraft.value && !shownEdit.value && !props.disabled)
 /**
  * Save writes a saved message's edit back once it holds something and its
  * files are all in.
@@ -524,13 +519,13 @@ const clearUnavailable = computed(() => compactUnavailable.value ?? (props.nothi
 const working = computed(() => props.running || props.compacting)
 const submitLabel = computed(() => shownEdit.value && !savedEdit.value
   ? shownEdit.value.phase === 'uncertain' ? shared('common.retry') : t('composer.saveAndResend')
-  : working.value ? sendWayLabel(wayOnPage(props.sendWhileRunning)) : t('composer.send'),
+  : working.value ? sendWayLabel(props.sendWhileRunning) : t('composer.send'),
 )
 /**
  * The send button's tip: while the agent works, also the key that sends the
- * other way, where the page may send both.
+ * other way.
  */
-const submitTip = computed(() => (!shownEdit.value || savedEdit.value) && working.value && may('steer')
+const submitTip = computed(() => (!shownEdit.value || savedEdit.value) && working.value
   ? t('composer.sendOtherWay', {
       way: submitLabel.value,
       keys: otherWayKeys(),
@@ -619,10 +614,6 @@ function attachRemote() {
 }
 
 function addFiles(files: File[]): void {
-  // A program's page that may not attach takes no file, dropped or pasted.
-  if (!may('attach')) {
-    return
-  }
   if (!shownEdit.value) {
     emit('addFiles', files)
     return
@@ -832,7 +823,7 @@ function changeDraft(markdown: string, attachments: MessageCapsule[]): void {
             opens below.
           -->
           <Dropdown
-            v-if="(!shownEdit || edit.editable.value) && may('attach')"
+            v-if="!shownEdit || edit.editable.value"
             :overlay-store="appOverlayStore"
             :side="attachOpen ? 'bottom' : 'top'"
             v-bind="attachOpen ? { open: true } : {}"
@@ -898,8 +889,7 @@ function changeDraft(markdown: string, attachments: MessageCapsule[]): void {
           />
         </template>
         <template #below>
-          <!-- A program's page that may not choose the model shows it. -->
-          <div class="min-w-0" :inert="(!!shownEdit && !edit.editable.value) || !may('chooseModel')">
+          <div class="min-w-0" :inert="!!shownEdit && !edit.editable.value">
             <ModelSelector
               :load="modelLoad"
               :providers="providers"
@@ -965,7 +955,7 @@ function changeDraft(markdown: string, attachments: MessageCapsule[]): void {
             Stop stays for the whole turn, beside the send button while the
             message holds text.
           -->
-          <Tooltip v-if="(running || compacting) && !shownEdit && may('stop')" :content="t('composer.stop')">
+          <Tooltip v-if="(running || compacting) && !shownEdit" :content="t('composer.stop')">
             <IconButton
               :icon="Square"
               variant="ghost"

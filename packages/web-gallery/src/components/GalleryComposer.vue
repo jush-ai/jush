@@ -49,7 +49,6 @@ import { applyModelChange, type ModelSettings, type ModelSettingsChange } from '
 import type { ModelInfo, ProviderInfo } from '@jush-agent/web-ui/transport/protocol'
 import { demoProviders, usageAt } from '../fixtures/catalog'
 import { composerModels, setGalleryContextLimit, withContextLimits } from '../fixtures/context-limits'
-import { onProgramPage } from '../gallery-page'
 import { productWould } from '../product-would'
 import type { SendWay, SendWhileRunning } from '@jush-agent/web-ui/agent/send-way'
 import { galleryMessages } from '../fixtures/send-while-running'
@@ -808,8 +807,7 @@ onBeforeUnmount(() => {
     :cost="cardCost.cost.value"
     :cost-profiles="costProfiles"
     :draft-shown="shown"
-    :saved="onProgramPage ? [] : savedRows"
-    :saves-for-later="!onProgramPage"
+    :saved="savedRows"
     :workflow="workflow"
     @change-workflow="chooseWorkflow"
     v-model:saved-open="savedOpen"

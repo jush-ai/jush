@@ -7,6 +7,7 @@ import {
   partEvent,
   partOf,
   productStateSchema,
+  readStateSchema,
   syncEventSchema,
   vendorCatalogSchema,
   withPart as withPartOf,
@@ -32,8 +33,6 @@ import type { RememberedChoices } from '@jush-agent/web-ui/agent/starting-choice
 import { reloadFailedMedia } from '@jush-agent/web-ui/files/media-reload'
 import { t } from './locales/text'
 import { ApiError, apiRequest, logReadAnswered, logReadFailed, notifySessionEnded, readResponse, unreachable as backendNotReached, waitForBackendWith } from '../api/client'
-import { conversationAnswers, pagePartOf } from '../api/listed'
-import { programPage } from '../program-page'
 import { noteUpdating } from './update'
 import { LIST_ROUTES, isListPart, type ListPart } from './lists'
 
@@ -642,7 +641,7 @@ export const useProduct = defineStore('product', () => {
       receiveList(event.type, event)
       return
     }
-    slot.receive(partOf(event), (state) => withPart(state, pagePartOf(event, state)))
+    slot.receive(partOf(event), (state) => withPart(state, event))
   }
 
   /**
@@ -747,7 +746,7 @@ export const useProduct = defineStore('product', () => {
     if (named.success) {
       servedBuild.value = named.data.webBuild ?? null
     }
-    const parsed = conversationAnswers().state.safeParse(body)
+    const parsed = readStateSchema.safeParse(body)
     if (!parsed.success) {
       // A state of another build, whose contract may say what this page
       // cannot read, only names the build to load.
@@ -1099,11 +1098,8 @@ export const useProduct = defineStore('product', () => {
     // The state is read first, and the channel opens after it, to follow
     // what it read, whether the offline copy shows meanwhile or not.
     readState(false)
-    // Its failure is the Add Provider dialog's region state, with its own
-    // Retry; a program's page has no such dialog.
-    if (!programPage()) {
-      void loadVendors().catch(() => {})
-    }
+    // Its failure is the Add Provider dialog's region state, with its own Retry.
+    void loadVendors().catch(() => {})
   }
 
   /**

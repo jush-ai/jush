@@ -43,7 +43,6 @@ pub mod history;
 pub mod html_view;
 mod models;
 pub mod oauth;
-pub mod page;
 pub mod page_client;
 pub mod peer;
 mod pipe_connection;
@@ -185,6 +184,7 @@ pub fn routes() -> Router<Api> {
             post(plugins::conversation_call),
         )
         .route("/conversations/{id}/plugins/{plugin}/state", get(plugins::conversation_state))
+        .route("/conversations/{id}/plugins/{plugin}/blocks/{tag}/{block}", get(blocks::conversation_document))
         .route("/plugins/{plugin}/calls/{method}", post(plugins::user_call))
         .route("/plugins/{plugin}/blocks/{tag}/{id}", get(blocks::document))
         .route("/reply-blocks", post(blocks::facts))

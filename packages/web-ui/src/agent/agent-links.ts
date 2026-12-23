@@ -27,9 +27,9 @@ export interface MessageAgents {
   open(number: number): void
   /**
    * Stop Agent in the link's menu: agent `number` and its subtree, while it
-   * runs.
+   * runs; absent on a page that acts on no conversation.
    */
-  stop(number: number): void
+  stop?(number: number): void
 }
 
 /**

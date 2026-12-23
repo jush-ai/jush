@@ -387,8 +387,7 @@ export function pageMediaViewer(options: MediaViewerOptions = {}): MediaViewerSt
  * Gives the components below `viewer`, the page's own by default. A page
  * provides it at its root, or a conversation's page where it has the
  * conversation's windows, so the viewer stays open while the transcript
- * beneath it changes, even when the row that opened it goes; the elements of
- * a program's page each provide the page's one.
+ * beneath it changes, even when the row that opened it goes.
  */
 export function provideMediaViewer(viewer: MediaViewerState = pageMediaViewer()): MediaViewerState {
   provide(mediaViewerKey, viewer)

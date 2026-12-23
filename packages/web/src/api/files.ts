@@ -31,7 +31,6 @@ import { uploadBytes } from './uploads'
 import { t } from './locales/text'
 import type { Device } from '../state/types'
 import type { SentenceText } from '@jush-agent/web-ui/ui/ui-text'
-import { may } from '@jush-agent/web-ui/agent/page-operations'
 
 /**
  * A raw file answer's headers as a file description: its size, its modification
@@ -231,8 +230,7 @@ export interface FileRoutes {
 
 /**
  * A conversation's device file routes: its directory listing, drives, file text
- * and raw bytes, and, where the page may write files, its new folders, uploads
- * and deletes.
+ * and raw bytes, its new folders, uploads and deletes.
  */
 export function conversationFileRoutes(conversationId: string): FileRoutes {
   const base = `/conversations/${encodeURIComponent(conversationId)}/fs`
@@ -242,7 +240,9 @@ export function conversationFileRoutes(conversationId: string): FileRoutes {
     lists: `${base}/lists`,
     text: `${base}/file`,
     raw: `${base}/raw`,
-    ...(may('writeFiles') ? { makeDirectory: base, upload: `${base}/raw`, remove: base } : {}),
+    makeDirectory: base,
+    upload: `${base}/raw`,
+    remove: base,
     search: `${base}/search`,
     html: `${base}/html`,
   }

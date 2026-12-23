@@ -4,6 +4,9 @@
 //! frames.
 //!
 //! - `GET /api/plugins/:plugin/blocks/:tag/:id`, for the caller.
+//! - `GET /api/conversations/:id/plugins/:plugin/blocks/:tag/:block`, for a
+//!   program's page of that conversation: only a block of the conversation's,
+//!   in a document that loads nothing from Jush.
 //! - `POST /api/reply-blocks`, the facts of blocks a page holds replies naming
 //!   but no facts of, which a transcript's pages and frames bring otherwise.
 //!
@@ -24,36 +27,47 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use jush_core::conversation::reply_block_facts;
+use jush_web_api_protocol::ids::{ConversationId, UserId};
 use jush_web_api_protocol::plugins::{ReplyBlocksAnswer, ReplyBlocksRead};
 
 use crate::api::Api;
 use crate::body::JsonBody;
 use crate::error::ApiError;
-use crate::caller::CallerOf;
+use crate::caller::Principal;
 use crate::html_view;
-use crate::page::PageScope;
-use jush_core_store::shares;
-use jush_web_api_protocol::ids::UserId;
 
 /// `GET /plugins/:plugin/blocks/:tag/:id`.
 pub(crate) async fn document(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     Path((plugin, tag, id)): Path<(String, String, String)>,
 ) -> Response {
-    let user = caller.principal().clone();
-    // A program's page shows the blocks its conversation names.
-    if let Some(scope) = caller.scope() {
-        match names(&state, &user, scope, tag.clone(), id.clone()).await {
-            Ok(true) => {}
-            Ok(false) => return unavailable(StatusCode::NOT_FOUND).await,
-            Err(error) => return unavailable(error.into_response().status()).await,
-        }
-    }
+    answered(state, user, plugin, tag, id, None).await
+}
+
+/// `GET /conversations/:id/plugins/:plugin/blocks/:tag/:block`.
+pub(crate) async fn conversation_document(
+    State(state): State<Api>,
+    Principal(user): Principal,
+    Path((conversation, plugin, tag, id)): Path<(ConversationId, String, String, String)>,
+) -> Response {
+    answered(state, user, plugin, tag, id, Some(conversation)).await
+}
+
+async fn answered(
+    state: Api,
+    user: UserId,
+    plugin: String,
+    tag: String,
+    id: String,
+    conversation: Option<ConversationId>,
+) -> Response {
     let answer = state
         .shards
         .of(&user)
-        .call(move |core, cancel| async move { core.plugins().reply_block_document(&plugin, &tag, id, cancel).await })
+        .call(move |core, cancel| async move {
+            core.plugins().reply_block_document(&plugin, &tag, id, conversation, cancel).await
+        })
         .await;
     let answer = match answer {
         Ok(Ok(answer)) => answer,
@@ -82,39 +96,16 @@ pub async fn served(document: Option<String>) -> Response {
 /// `blocks` names, as their plugins answer them.
 pub(crate) async fn facts(
     State(state): State<Api>,
-    CallerOf(caller): CallerOf,
+    Principal(user): Principal,
     JsonBody(read): JsonBody<ReplyBlocksRead>,
 ) -> Result<Json<ReplyBlocksAnswer>, ApiError> {
-    let user = caller.principal().clone();
-    let mut named: BTreeSet<(String, String)> = read.blocks.into_iter().map(|block| (block.tag, block.id)).collect();
-    // A program's page learns of the blocks its conversation names.
-    if let Some(scope) = caller.scope() {
-        named = state
-            .store(&user)
-            .await?
-            .databases()
-            .read(scope.conversation(), move |connection| shares::names_blocks(connection, &named))
-            .await?
-            .unwrap_or_default();
-    }
+    let named: BTreeSet<(String, String)> = read.blocks.into_iter().map(|block| (block.tag, block.id)).collect();
     let reply_blocks = state
         .shards
         .of(&user)
         .call(move |core, _| async move { reply_block_facts(core.plugins(), named).await })
         .await?;
     Ok(Json(ReplyBlocksAnswer { reply_blocks }))
-}
-
-/// Whether the page's conversation names the reply block `<tag id="id" />`
-/// in a text of its transcript.
-async fn names(state: &Api, user: &UserId, scope: &PageScope, tag: String, id: String) -> Result<bool, ApiError> {
-    Ok(state
-        .store(user)
-        .await?
-        .databases()
-        .read(scope.conversation(), move |connection| shares::names_block(connection, &tag, &id))
-        .await?
-        .unwrap_or(false))
 }
 
 /// What a block's frame loads when its document cannot be served, with the

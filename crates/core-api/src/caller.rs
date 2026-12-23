@@ -23,7 +23,6 @@ use jush_web_api_protocol::state::SyncEvent;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 
 use crate::error::ApiError;
-use crate::page::PageScope;
 use crate::device_lanes::DeviceLanes;
 use crate::plugin_lanes::PluginLanes;
 use crate::state::{StateError, is_core_part};
@@ -74,10 +73,7 @@ pub trait Caller: Send + Sync + 'static {
     /// What the caller adds to a lane of `conversation` on `core` and
     /// withholds from it.
     fn lane_side(&self, _core: &Rc<Core>, _conversation: &ConversationId) -> Rc<dyn LaneSide> {
-        match self.scope() {
-            Some(scope) => Rc::new(scope.clone()),
-            None => Rc::new(PlainLane),
-        }
+        Rc::new(PlainLane)
     }
 
     /// The lanes of the programs' plugins in the caller's core, for a
@@ -95,13 +91,6 @@ pub trait Caller: Send + Sync + 'static {
     /// use makes: a program's is.
     fn names_devices(&self) -> bool {
         false
-    }
-
-    /// The conversation and operations of a program's page, which reaches
-    /// that conversation alone (`crate::page`); none for a caller that
-    /// reaches the whole core.
-    fn scope(&self) -> Option<&PageScope> {
-        None
     }
 }
 

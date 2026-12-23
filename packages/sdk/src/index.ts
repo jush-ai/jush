@@ -43,21 +43,19 @@ export {
   Core,
   Conversations,
   Providers,
-  type AcceptedSocket,
   type ConversationOptions,
   type FileBytes,
   type ProviderAccounts,
   type SignIn,
 } from './core'
 export { Device, Devices, type DeviceHandlers, type ExecOptions, type ExecResult } from './devices'
-export { ConversationPage, type PageOperation, type PageOptions } from './page'
 export {
   Conversation,
-  type ConversationEvent,
   type ConversationPlugins,
   type ForkOptions,
   type Turn,
 } from './conversation'
+export type { ConversationEvent } from './events'
 export type { ConversationChanges, ConversationFiles, DeviceFiles } from './files'
 export type { ConversationHistory, TranscriptPageOptions } from './history'
 export type { Input, MessageOptions } from './input'
@@ -66,6 +64,7 @@ export type { CommandHistoryOptions, CoreCommands, CoreHistory, HistorySearchOpt
 export type { CorePortForwards } from './port-forwards'
 export type { CorePlugins, Subagents } from './settings'
 export type { SideQuestionAsk, SideQuestions } from './side-questions'
+export type { ConversationWidgets } from './widgets'
 // The types the methods take and answer, which `@jush-agent/protocol`
 // defines from the core's own; a name the SDK gives a class of its own,
 // such as `Conversations`, is the SDK's.
