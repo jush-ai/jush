@@ -42,7 +42,8 @@ function openFoundMessage(row: MessageRow): void {
 </script>
 
 <template>
-  <div class="jush-conversation flex h-full min-h-0 flex-col">
+  <!-- The windows stack within the view, below the menus and dialogs, as in the web app's main area. -->
+  <div class="jush-conversation isolate flex h-full min-h-0 flex-col">
     <ChatPage v-if="page.conversation.value !== null" :id="page.conversation.value" @find="searchOpen = true" />
     <SessionStatus v-else-if="page.failed.value" kind="missing" />
   </div>
