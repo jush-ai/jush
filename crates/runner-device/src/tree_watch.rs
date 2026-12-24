@@ -16,7 +16,9 @@
 //!   - Elsewhere it is notify's recommended backend.
 //! - **A node**: one file or folder alone. On macOS it is a kqueue of its own,
 //!   watched again under its name when a rename replaces it. Elsewhere it is
-//!   notify on its folder, or on the folder of a file.
+//!   notify on its folder, or on the folder of a file. On Linux, while that
+//!   folder is missing too, the nearest folder above it is watched, so its
+//!   coming is seen.
 //! - **Entries**: a folder and its entries' contents. On macOS it is an
 //!   FSEvents stream over the folder, never over its parent's tree. Elsewhere
 //!   it is notify on the folder.
@@ -607,14 +609,31 @@ mod platform {
             let listener = Arc::new(Mutex::new(listener));
             let tree_by_folder = cfg!(target_os = "linux") && reach == Reach::Tree;
             let recursive = reach == Reach::Tree && !tree_by_folder;
+            // A node whose folder is missing too, such as the file
+            // `.jush/instructions.md` of a project without `.jush`. Not on
+            // Windows, whose watcher must not be asked again for a folder it
+            // watches.
+            let far = match (reach, trees) {
+                (Reach::Node, [node])
+                    if cfg!(target_os = "linux")
+                        && nearest_folder(node).is_some_and(|folder| folder != node && Some(folder) != node.parent()) =>
+                {
+                    Some(node.clone())
+                }
+                _ => None,
+            };
             let (added, adding) = mpsc::channel::<FolderChange>();
-            let id = hub.join(listener.clone(), tree_by_folder.then(|| added.clone()));
+            let gains = tree_by_folder || far.is_some();
+            let id = hub.join(listener.clone(), gains.then(|| added.clone()));
             let mut watch = Watch {
                 hub: hub.clone(),
                 id,
                 folders: None,
             };
-            for tree in trees {
+            if let Some(node) = &far {
+                approach(&hub, id, node)?;
+            }
+            for tree in trees.iter().filter(|_| far.is_none()) {
                 let watched = match reach {
                     // A file is watched through its folder, so a rename
                     // that replaces it is seen under its name.
@@ -626,15 +645,21 @@ mod platform {
                     add_below(&hub, id, &listener, &watched, false);
                 }
             }
-            if tree_by_folder {
+            if gains {
                 let hub = hub.clone();
                 let listener = listener.clone();
                 let thread = std::thread::Builder::new()
                     .name("inotify-folders".into())
                     .spawn(move || {
                         while let Ok(FolderChange::Added(folder)) = adding.recv() {
-                            if hub.add(id, &folder, false).is_ok() {
-                                add_below(&hub, id, &listener, &folder, true);
+                            match &far {
+                                Some(node) if node.starts_with(&folder) => arrive(&hub, id, &listener, node),
+                                Some(_) => {}
+                                None => {
+                                    if hub.add(id, &folder, false).is_ok() {
+                                        add_below(&hub, id, &listener, &folder, true);
+                                    }
+                                }
                             }
                         }
                     })
@@ -645,6 +670,42 @@ mod platform {
                 });
             }
             Ok(watch)
+        }
+    }
+
+    /// The folder nearest to `node` that is there: itself, or one above it.
+    fn nearest_folder(node: &Path) -> Option<&Path> {
+        node.ancestors().find(|folder| folder.is_dir())
+    }
+
+    /// Has the watch `id` follow the folder nearest to `node`: the node once
+    /// it is a folder, and until then the one where the next folder on the
+    /// way to it, or the node, will come.
+    fn approach(hub: &Hub, id: u64, node: &Path) -> Result<(), String> {
+        loop {
+            let folder = nearest_folder(node).ok_or("no folder above the path can be watched")?;
+            let followed = hub.add(id, folder, false);
+            // A folder that came or went before the watch did moved the
+            // nearest one.
+            if nearest_folder(node) == Some(folder) {
+                return followed;
+            }
+        }
+    }
+
+    /// A folder on the way to `node` came: the watch follows on from there,
+    /// and reports the node when it came with the folder, before the watch
+    /// did.
+    fn arrive(hub: &Hub, id: u64, listener: &Mutex<Listener>, node: &Path) {
+        if let Err(reason) = approach(hub, id, node) {
+            lock(listener).deliver(vec![Raw::Failed(reason)]);
+        } else if let Ok(metadata) = std::fs::metadata(node) {
+            lock(listener).deliver(vec![Raw::Changed {
+                path: node.to_path_buf(),
+                metadata: false,
+                entry: true,
+                folder: Some(metadata.is_dir()),
+            }]);
         }
     }
 
