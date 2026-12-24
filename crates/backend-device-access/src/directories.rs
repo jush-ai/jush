@@ -37,6 +37,9 @@ impl dyn DeviceShard + '_ {
     /// `path` on the user's paired device `device_id` as typed.
     pub async fn device_directory(&self, device_id: &DeviceId, path: &str) -> Result<String, ChangeRefusal> {
         let device = self.paired_device(device_id).await?;
+        if device.restricted {
+            return Err(ChangeRefusal::RestrictedDevice);
+        }
         typed_directory(&device, path)
     }
 
@@ -64,15 +67,27 @@ impl dyn DeviceShard + '_ {
         match to {
             ConversationTarget::Device { device_id, path } => {
                 let device = self.paired_device(&device_id).await?;
+                if device.restricted {
+                    return Err(ChangeRefusal::RestrictedDevice);
+                }
                 let path = typed_directory(&device, &path)?;
                 Ok(ConversationTarget::Device { device_id, path })
             }
             ConversationTarget::Project { project_id } => {
-                self.control()
+                let project = self
+                    .control()
                     .project(project_id.clone())
                     .await?
                     .filter(|project| project.user == *self.user())
                     .ok_or(ChangeRefusal::ProjectNotFound)?;
+                if self
+                    .control()
+                    .device(project.device)
+                    .await?
+                    .is_some_and(|device| device.restricted)
+                {
+                    return Err(ChangeRefusal::RestrictedDevice);
+                }
                 Ok(ConversationTarget::Project { project_id })
             }
             ConversationTarget::Cloud { path: Some(path) } => {

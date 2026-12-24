@@ -102,7 +102,7 @@ export const useDeviceSettings = defineStore('device-settings', () => {
    */
   function change(
     id: string,
-    body: { name: string } | { route: DeviceRoute },
+    body: { name: string } | { route: DeviceRoute } | { restricted: boolean },
     site: string,
     failed: HeadlineText,
   ): Promise<void> {
@@ -142,6 +142,11 @@ export const useDeviceSettings = defineStore('device-settings', () => {
   /** Sets a paired device's route, which every page of the user's follows. */
   function setRoute(id: string, route: DeviceRoute): Promise<void> {
     return change(id, { route }, 'devices.routeFailed', t('devices.routeFailed'))
+  }
+
+  /** Sets whether a paired device is restricted, which every page of the user's follows. */
+  function setRestricted(id: string, restricted: boolean): Promise<void> {
+    return change(id, { restricted }, 'devices.accessFailed', t('devices.accessFailed'))
   }
 
   async function resetCloud(operationId: string): Promise<void> {
@@ -187,6 +192,7 @@ export const useDeviceSettings = defineStore('device-settings', () => {
     elevate,
     rename,
     setRoute,
+    setRestricted,
     resetCloud,
   }
 })

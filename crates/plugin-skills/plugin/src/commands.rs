@@ -274,9 +274,16 @@ async fn add(state: &Rc<State>, args: AddArgs, port: &PluginPort) -> Result<Prin
         Some(name) => {
             let devices = port.devices().await?;
             let Some(device) = devices.iter().find(|device| device.name.eq_ignore_ascii_case(name.trim())) else {
-                let names: Vec<&str> = devices.iter().map(|device| device.name.as_str()).collect();
+                let names: Vec<&str> = devices
+                    .iter()
+                    .filter(|device| !device.restricted)
+                    .map(|device| device.name.as_str())
+                    .collect();
                 return Ok(Err(format!("no paired device is named \"{name}\"; the paired devices are {}", names.join(", "))));
             };
+            if device.restricted {
+                return Ok(Err(format!("{} is restricted and cannot fetch skills", device.name)));
+            }
             Some(device.id.clone())
         }
     };

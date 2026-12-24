@@ -108,6 +108,7 @@ impl Shard {
         }
         let primary = self.device_shard().resolve_target(&record).await?;
         let attached = control.attached_devices(record.id.clone()).await?;
+        let paired = control.paired_devices(self.user().clone()).await?;
         let mut lines = vec![marker, self.primary_device_line(&primary).await?];
         // A Cloud reset is announced to a node once
         // (`crates/backend-cloud/src/reset.rs`).
@@ -147,7 +148,7 @@ impl Shard {
             }
             None => {}
         }
-        lines.push(self.attached_devices_line(&attached));
+        lines.push(self.attached_devices_line(&attached, &paired));
         Ok(Some(lines.join("\n")))
     }
 
@@ -285,7 +286,7 @@ impl Shard {
 
     /// The attached devices as one line: each one's name, connection and
     /// directory, and how to reach them.
-    fn attached_devices_line(&self, attached: &[AttachedDevice]) -> String {
+    fn attached_devices_line(&self, attached: &[AttachedDevice], paired: &[DeviceRecord]) -> String {
         const LIST: &str = "`jush device list` shows all of the user's devices; a `shell` call with `device` runs on any of them, attaching it first.";
         if attached.is_empty() {
             return format!("{ATTACHED}none. {LIST}");
@@ -298,12 +299,17 @@ impl Shard {
                 } else {
                     "offline"
                 };
+                let restricted = if paired.iter().any(|record| record.id == each.device && record.restricted) {
+                    ", restricted"
+                } else {
+                    ""
+                };
                 let directory = each
                     .cwd
                     .clone()
                     .or_else(|| self.devices().home(&each.device))
                     .unwrap_or_else(|| "its home directory".into());
-                format!("{}{state}{STARTS_IN}{directory})", entry(each))
+                format!("{}{state}{restricted}{STARTS_IN}{directory})", entry(each))
             })
             .collect();
         format!("{ATTACHED}{}. {LIST}", entries.join(", "))

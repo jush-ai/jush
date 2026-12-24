@@ -85,6 +85,7 @@
     "notReported": "Ainda não informado",
     "runner": "Runner",
     "runnerUpdates": "Ele se atualiza sozinho na próxima vez que se conectar.",
+    "access": "Acesso",
     "lifecycle": "Ciclo de vida",
     "ephemeral": "Efêmero",
     "ephemeralValue": "Efêmero · Revogado após 10 min offline",
@@ -152,7 +153,19 @@
     "replaceSetupHint": "Inicie o runner no novo dispositivo para substituir “{device}”. O nome, os projetos e as conversas continuam os mesmos, e o runner anterior se remove se estiver conectado.",
     "replaceCodeHint": "Digite o código de pareamento exibido pelo novo runner.",
     "replaceDoneHint": "O novo dispositivo assumiu o lugar de “{device}” e está pronto para uso.",
-    "replaceAction": "Substituir dispositivo"
+    "replaceAction": "Substituir dispositivo",
+    "access": "Acesso"
+  },
+  "access": {
+    "full": "Completo",
+    "restricted": "Restrito",
+    "fullDescription": "Comandos neste dispositivo podem usar sua conta, credenciais e outros dispositivos.",
+    "restrictedDescription": "Não pode executar comandos da conta, ler credenciais, alcançar outros dispositivos nem receber skills sincronizadas."
+  },
+  "allowFull": {
+    "title": "Permitir acesso completo para “{device}”?",
+    "action": "Permitir acesso completo",
+    "body": "Os comandos executados neste dispositivo poderão ler suas credenciais, alcançar seus outros dispositivos e acessar suas conversas. Permita acesso completo apenas em computadores em que você confia."
   },
   "revoke": {
     "title": "Revogar este dispositivo?",

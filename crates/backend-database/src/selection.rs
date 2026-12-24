@@ -156,6 +156,8 @@ pub enum Unselectable {
     /// The device's runner never reported its home, so whether the
     /// directory is it is unknown.
     HomeUnknown,
+    /// A restricted device cannot be a conversation's primary device.
+    RestrictedDevice,
 }
 
 /// A destination's selection, and the project selecting it made, if it
@@ -198,6 +200,9 @@ pub(crate) fn select(
         ConversationTarget::Device { device_id, path } => {
             match device_in(connection, device_id)? {
                 Some(device) if device.user == *owner && device.kind == DeviceKind::User => {
+                    if device.restricted {
+                        return Ok(Err(Unselectable::RestrictedDevice));
+                    }
                     select_directory(connection, workspace, conversation, &device, path, now)
                 }
                 _ => Ok(Err(Unselectable::DeviceNotFound)),
@@ -205,17 +210,20 @@ pub(crate) fn select(
         }
         ConversationTarget::Project { project_id } => {
             let project = super::projects::project_in(connection, project_id)?;
-            Ok(match project {
+            match project {
                 Some(project) if project.user == *owner && project.workspace == *workspace && !project.deleted => {
-                    Selected::kept(Selection::Project {
+                    if device_in(connection, &project.device)?.is_some_and(|device| device.restricted) {
+                        return Ok(Err(Unselectable::RestrictedDevice));
+                    }
+                    Ok(Selected::kept(Selection::Project {
                         project_id: project.id,
                         device_id: project.device,
                         path: project.path,
                         worktree: None,
-                    })
+                    }))
                 }
-                _ => Err(Unselectable::ProjectNotFound),
-            })
+                _ => Ok(Err(Unselectable::ProjectNotFound)),
+            }
         }
     }
 }

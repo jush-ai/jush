@@ -151,6 +151,14 @@ impl ProjectFiles {
         self.plugins.online(device);
     }
 
+    /// Drops every cached instruction, workflow, and plugin project search for
+    /// `device` (such as when a device becomes restricted).
+    pub(crate) fn clear_device(&self, device: &DeviceId) {
+        self.instructions.clear_device(device);
+        self.workflows.clear_device(device);
+        self.plugins.clear_device(device);
+    }
+
     /// The conversation's tree closed: it no longer keeps anything.
     pub(crate) fn release(&self, conversation: &ConversationId) {
         self.instructions.release(conversation);
@@ -396,6 +404,28 @@ impl Shard {
                 worktree: None,
             }
         };
+        if self
+            .services()
+            .control
+            .device(device.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.restricted)
+        {
+            return ConversationWorkflowList {
+                revision: 0,
+                list: KeptWorkflowList::Read {
+                    list: ConversationWorkflows {
+                        directory: None,
+                        unavailable: None,
+                        workflows: Vec::new(),
+                    },
+                    read_at: self.services().clock.now(),
+                },
+                worktree: None,
+            };
+        }
         let kept = &self.project_files().workflows;
         if loaded {
             kept.keep(id, device, directory.to_owned());
@@ -443,6 +473,17 @@ impl Shard {
                 "this conversation has no device".to_owned(),
             );
         };
+        if self
+            .services()
+            .control
+            .device(device.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.restricted)
+        {
+            return WorkflowBoardLookup::Disabled;
+        }
         let directory = at.workflows_directory(*worktree).to_owned();
         let kept = &self.project_files().workflows;
         if at.loaded {

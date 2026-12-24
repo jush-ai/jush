@@ -140,6 +140,9 @@ pub enum ProviderRefusal {
     /// A device to connect through that is none of the entry owner's.
     #[error("throughDevice: no such device of the provider's owner")]
     UnknownDevice,
+    /// A restricted device cannot route provider requests.
+    #[error("throughDevice: {0} is restricted and can’t route provider requests")]
+    RestrictedDevice(String),
     /// A device for an entry whose family's requests the backend does not
     /// make with the entry's client; it names the entry.
     #[error("throughDevice: {0} makes its requests another way; it can’t connect through a device")]
@@ -867,8 +870,11 @@ impl Services {
         let control = self.vault.control();
         let mut devices = control.paired_devices(owner.clone()).await?;
         devices.extend(control.managed_device(owner.clone()).await?);
-        if !devices.iter().any(|owned| owned.id == device) {
+        let Some(owned) = devices.into_iter().find(|owned| owned.id == device) else {
             return Err(ProviderRefusal::UnknownDevice);
+        };
+        if owned.restricted {
+            return Err(ProviderRefusal::RestrictedDevice(owned.name));
         }
         Ok(Some(device))
     }

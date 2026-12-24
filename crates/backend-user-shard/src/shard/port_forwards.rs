@@ -158,7 +158,12 @@ impl Shard {
     /// of the user's devices as the devices list orders them, or on the
     /// Cloud, which every user has, for one who has no device yet.
     pub async fn create_port_forward(&self, patch: PortForwardPatch) -> Result<PortForwardDto, PortForwardError> {
-        let first = match self.device_records().await?.into_iter().next() {
+        let first = match self
+            .device_records()
+            .await?
+            .into_iter()
+            .find(|device| !device.restricted)
+        {
             Some(device) => device.id,
             None => self.cloud_shard().cloud_device().await?.id,
         };
@@ -264,6 +269,7 @@ impl Shard {
         records
             .iter()
             .filter(|record| record.enabled)
+            .filter(|record| find(&record.listen_device).is_some_and(|listen| !listen.restricted))
             .filter_map(|record| {
                 let connect = record.connect_device.as_ref()?;
                 let listens = record.listen_device == *device;
@@ -368,6 +374,10 @@ impl Shard {
                 return;
             }
         };
+        if devices.iter().any(|each| each.id == device && each.restricted) {
+            link.forward_opened(id, Err("Restricted devices cannot listen on port forwards".into()));
+            return;
+        }
         let record = records
             .into_iter()
             .find(|record| record.id.as_str() == forward && record.listen_device == device && record.enabled);
@@ -420,9 +430,12 @@ impl Shard {
                 // Either runner opens the pair's peer, for a forward between
                 // them or for a pipe that may go direct.
                 let between = |one: &DeviceId, two: &DeviceId| {
-                    records
-                        .iter()
-                        .any(|record| record.enabled && record.listen_device == *one && record.connect_device.as_ref() == Some(two))
+                    records.iter().any(|record| {
+                        record.enabled
+                            && record.listen_device == *one
+                            && record.connect_device.as_ref() == Some(two)
+                            && find(one).is_some_and(|listen| !listen.restricted)
+                    })
                 };
                 let linked = between(&device, &other)
                     || between(&other, &device)

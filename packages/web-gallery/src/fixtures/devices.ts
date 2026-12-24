@@ -127,7 +127,7 @@ const day = minutes(24 * 60)
  * measured nothing.
  */
 function demoDevice(
-  device: Pick<SettingsDevice, 'id' | 'name' | 'state' | 'downloadPercent' | 'seen' | 'start' | 'autostartUnavailable' | 'elevation' | 'home' | 'ephemeral' | 'mark'> & { os: SettingsDevice['os']; runnerVersion: string | null },
+  device: Pick<SettingsDevice, 'id' | 'name' | 'state' | 'downloadPercent' | 'seen' | 'start' | 'autostartUnavailable' | 'elevation' | 'home' | 'ephemeral' | 'restricted' | 'mark'> & { os: SettingsDevice['os']; runnerVersion: string | null },
   scenario: DirectScenario,
   paired: number,
   measured = true,
@@ -181,9 +181,9 @@ export function galleryDevices(): GalleryDevice[] {
       2 * day,
     ),
     demoDevice(
-      // An ephemeral disposable worker paired via CLI: revoked automatically
-      // after 10 minutes offline.
-      { id: 'worker', name: 'gpu-worker', state: 'online', seen: ago(0), home: '/home/alex', ephemeral: true, mark: { logo: 'debian', number: 1 }, os: { name: 'Debian 12', arch: 'x86_64' }, runnerVersion: DEMO_RUNNER_RELEASE },
+      // An ephemeral restricted worker paired via CLI: attach-only with no
+      // account RPCs, revoked automatically after 10 minutes offline.
+      { id: 'worker', name: 'gpu-worker', state: 'online', seen: ago(0), home: '/home/alex', ephemeral: true, restricted: true, mark: { logo: 'debian', number: 1 }, os: { name: 'Debian 12', arch: 'x86_64' }, runnerVersion: DEMO_RUNNER_RELEASE },
       'internet',
       minutes(35),
     ),
@@ -277,6 +277,13 @@ export function useGalleryDevices(initial: () => GalleryDevice[]) {
       if (status.peer)
         measure(device.id)
     })
+  }
+
+  function setRestricted(id: string, restricted: boolean) {
+    const device = find(id)
+    if (device) {
+      device.restricted = restricted
+    }
   }
 
   function setRoute(id: string, route: DeviceRoute) {
@@ -376,6 +383,7 @@ export function useGalleryDevices(initial: () => GalleryDevice[]) {
         elevation: null,
         elevationPrompt: false,
         ephemeral: false,
+        restricted: Boolean(target.restricted || options?.restricted),
         mark: nextMark,
         ...demoDeviceReport('linux', DEMO_RUNNER_RELEASE),
         direct: { ...demoDirect(route === 'server' ? 'serverOnly' : 'connected'), route, peer: false, chosen: false, attempt: null, figures: { direct: null, relay: null }, measuredAt: null },
@@ -392,6 +400,7 @@ export function useGalleryDevices(initial: () => GalleryDevice[]) {
       id: `device-${Date.now()}`,
       name: `device-${devices.value.length + 1}`,
       state: 'online',
+      restricted: Boolean(options?.restricted),
       mark: { logo: 'apple', number: Math.max(0, ...apple.map((device) => device.mark?.number ?? 0)) + 1 },
       seen: new Date().toISOString(),
       pairedAt: new Date().toISOString(),
@@ -406,5 +415,5 @@ export function useGalleryDevices(initial: () => GalleryDevice[]) {
   /** The list as the page shows it: a number only while another device has its logo. */
   const listed = computed(() => shownAmong(devices.value))
 
-  return { devices: listed, shown, scenarios, setScenario, measure, tryNow, setRoute, rename, revoke, elevate, claim }
+  return { devices: listed, shown, scenarios, setScenario, measure, tryNow, setRoute, setRestricted, rename, revoke, elevate, claim }
 }

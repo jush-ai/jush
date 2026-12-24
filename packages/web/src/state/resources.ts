@@ -58,6 +58,7 @@ function productDevice(device: DeviceDto, devices: readonly DeviceDto[]): Device
     os: device.os,
     runnerVersion: device.runnerVersion,
     ephemeral: device.ephemeral ?? false,
+    restricted: device.restricted ?? false,
     mark: deviceMarkOf(device, devices),
   }
 }
@@ -88,9 +89,13 @@ export const useResources = defineStore('resources', () => {
    */
   const pairingRequest = shallowRef<{
     onPaired?: (device: PairingDevice) => void
+    allowRestricted?: boolean
   } | null>(null)
-  function openPairing(onPaired?: (device: PairingDevice) => void) {
-    pairingRequest.value = { onPaired }
+  function openPairing(
+    onPaired?: (device: PairingDevice) => void,
+    options?: { allowRestricted?: boolean },
+  ) {
+    pairingRequest.value = { onPaired, allowRestricted: options?.allowRestricted }
   }
   const sidebarOpen = ref(false)
 

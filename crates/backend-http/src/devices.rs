@@ -60,6 +60,7 @@ pub(super) async fn claim(
         code,
         replace,
         ephemeral,
+        restricted,
     }): JsonBody<Claim>,
 ) -> Result<(StatusCode, Json<DeviceAnswer>), ApiError> {
     let services = &state.services;
@@ -68,7 +69,11 @@ pub(super) async fn claim(
     } else {
         StatusCode::CREATED
     };
-    let options = ClaimOptions { replace, ephemeral };
+    let options = ClaimOptions {
+        replace,
+        ephemeral,
+        restricted,
+    };
     match services
         .claims
         .claim(&services.control, &user.id, &code, options)
@@ -101,7 +106,11 @@ pub(super) async fn change(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
-    JsonBody(ChangeDevice { name, route }): JsonBody<ChangeDevice>,
+    JsonBody(ChangeDevice {
+        name,
+        route,
+        restricted,
+    }): JsonBody<ChangeDevice>,
 ) -> Result<Json<DeviceAnswer>, ApiError> {
     let device = owned_device(&state, &user.id, &id, None).await?;
     if device.kind == DeviceKind::Managed {
@@ -114,6 +123,7 @@ pub(super) async fn change(
     let change = DeviceChange {
         name: name.map(Trimmed::into_string),
         route,
+        restricted,
     };
     let changed = state
         .shards

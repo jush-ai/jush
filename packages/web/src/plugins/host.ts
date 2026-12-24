@@ -216,6 +216,7 @@ export function productPageHost(): PageHost {
             state: device.state,
             mark: device.mark,
             downloadPercent: device.downloadPercent,
+            restricted: device.restricted ?? false,
           })),
     },
     openSettings: (section) => void settings.open(section),

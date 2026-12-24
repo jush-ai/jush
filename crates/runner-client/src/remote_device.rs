@@ -163,6 +163,11 @@ impl RemoteDevice {
     pub async fn start_job(&self, job: JobStart) -> Result<RemoteJob, DeviceError> {
         let lease = self.admit()?;
         let id = job.id.clone();
+        let commands = if self.0.jobs.is_restricted() {
+            job.commands.as_ref().and_then(CommandSelection::native_only)
+        } else {
+            job.commands
+        };
         tracing::info!(
             event = "command.started",
             job_id = id.as_str(),
@@ -171,7 +176,7 @@ impl RemoteDevice {
             node = job.caller.as_ref().map(|caller| caller.node.to_string()),
             turn = job.caller.as_ref().and_then(|caller| caller.turn.as_ref()).map(ToString::to_string),
             piped = job.stdin.is_some() || job.stdout.is_some(),
-            declared_commands = job.commands.is_some(),
+            declared_commands = commands.is_some(),
             "a command's job started"
         );
         let origin = Rc::new(JobOrigin {
@@ -183,7 +188,7 @@ impl RemoteDevice {
             shared: Shared::new(),
             media: Rc::default(),
             origin: Some(origin),
-            commands: job.commands.clone(),
+            commands: commands.clone(),
             lease,
             stop: job.stop.clone(),
         };
@@ -202,8 +207,7 @@ impl RemoteDevice {
         let piped = job.stdin.is_some() || job.stdout.is_some();
         let start = Inbound::JobStart {
             job_id: id.clone(),
-            manifest_hash: job
-                .commands
+            manifest_hash: commands
                 .as_ref()
                 .map(|commands| commands.hash().to_owned()),
             context: job.context,
@@ -214,7 +218,7 @@ impl RemoteDevice {
             stdin: job.stdin,
             stdout: job.stdout,
         };
-        if let Err(error) = link.send_job_start(job.commands.as_ref(), &start) {
+        if let Err(error) = link.send_job_start(commands.as_ref(), &start) {
             self.0.jobs.forget(&id);
             claimed.shared.finish(JobEnd::lost(&error.message));
             return Err(error);
@@ -241,6 +245,11 @@ impl RemoteDevice {
         commands: Option<CommandSelection>,
         stop: CancellationToken,
     ) -> RemoteJob {
+        let commands = if self.0.jobs.is_restricted() {
+            commands.as_ref().and_then(CommandSelection::native_only)
+        } else {
+            commands
+        };
         let origin = context.map(|context| {
             Rc::new(JobOrigin {
                 device: self.0.key.clone(),

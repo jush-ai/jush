@@ -85,6 +85,7 @@
     "notReported": "아직 보고되지 않음",
     "runner": "러너",
     "runnerUpdates": "다음에 연결할 때 자동으로 업데이트됩니다.",
+    "access": "접근 권한",
     "lifecycle": "수명 주기",
     "ephemeral": "임시",
     "ephemeralValue": "임시 · 오프라인 10분 후 자동 해제",
@@ -152,7 +153,19 @@
     "replaceSetupHint": "새 기기에서 러너를 시작해 “{device}” 기기를 교체하십시오. 이름, 프로젝트, 대화는 그대로 유지되며 이전 러너가 연결되어 있으면 스스로 제거됩니다.",
     "replaceCodeHint": "새 러너가 표시한 페어링 코드를 입력하십시오.",
     "replaceDoneHint": "새 기기가 “{device}” 기기의 자리를 이어받았습니다. 이제 사용할 수 있습니다.",
-    "replaceAction": "기기 교체"
+    "replaceAction": "기기 교체",
+    "access": "접근 권한"
+  },
+  "access": {
+    "full": "전체",
+    "restricted": "제한됨",
+    "fullDescription": "이 기기의 명령이 계정, 자격 증명 및 다른 기기를 사용할 수 있습니다.",
+    "restrictedDescription": "계정 명령 실행, 자격 증명 읽기, 다른 기기 접근, 동기화된 스킬 수신이 차단됩니다."
+  },
+  "allowFull": {
+    "title": "“{device}”에 전체 접근 권한을 허용할까요?",
+    "action": "전체 접근 허용",
+    "body": "이 기기에서 실행되는 명령이 자격 증명을 읽고, 다른 기기에 연결하며, 대화에 접근할 수 있게 됩니다. 신뢰할 수 있는 컴퓨터에만 전체 접근 권한을 허용하세요."
   },
   "revoke": {
     "title": "이 기기의 페어링을 해제하시겠습니까?",

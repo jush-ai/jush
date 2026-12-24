@@ -243,7 +243,11 @@ CREATE TABLE devices (
   proxy_id TEXT REFERENCES proxies (id) CHECK (proxy_id IS NULL OR machine IS 'account'),
   -- Whether a paired device is revoked automatically after staying offline
   -- past the ephemeral grace window.
-  ephemeral INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1))
+  ephemeral INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1)),
+  -- Whether a paired device is restricted: attach-only, with no backend RPC
+  -- commands, outbound port forwards, synced skills, skill fetching, or
+  -- provider request routing.
+  restricted INTEGER NOT NULL DEFAULT 0 CHECK (restricted IN (0, 1))
 ) STRICT;
 CREATE UNIQUE INDEX devices_one_machine ON devices (user_id, machine)
   WHERE kind = 'managed' AND machine IS NOT 'account';

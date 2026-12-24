@@ -206,62 +206,70 @@ impl Shard {
         // recordings it removes (`crates/runner-jobs/src/scratch.rs`).
         // Without them the runner would remove every one, so a runner whose
         // welcome cannot name them is dropped and connects again.
-        let conversations = match self
-            .services()
-            .control
-            .conversation_order(self.user().clone())
-            .await
-        {
-            Ok(conversations) => conversations.iter().map(ToString::to_string).collect(),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's conversations could not be read");
-                return;
-            }
-        };
-        let archived = match self.services().control.conversations(self.user().clone(), Some(true)).await {
-            Ok(archived) => archived.iter().map(|record| record.id.to_string()).collect(),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "archived_conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's archived conversations could not be read");
-                return;
-            }
-        };
-        // What the device is to hold services for, and the packages it is to
-        // hold none of: it lets go of every other at once. Without them it
-        // would release what is in use, so a runner whose welcome cannot name
-        // them is dropped and connects again.
         let idle = self.idle_released();
-        // Beside the conversations whose records name the device: those a
-        // restart is resuming, whose trees are not open yet, first those
-        // still marked, then those whose mark was taken; and last those whose
-        // open tree has a live subagent there, which a move of the
-        // conversation left on it. Read in that order, a conversation that
-        // goes from one to the next meanwhile is named by one of them.
-        let held = match self.services().control.conversations_on(self.user().clone(), device.id.clone()).await {
+        let on_device = match self.services().control.conversations_on(self.user().clone(), device.id.clone()).await {
             Ok(held) => held,
             Err(error) => {
                 tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "held_conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the conversations the device holds could not be read");
                 return;
             }
         };
-        let marked = match self.services().control.interrupted_turns(self.user().clone()).await {
-            Ok(marked) => marked.into_iter().map(|mark| mark.conversation),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "interrupted_turns", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the conversations a restart resumes could not be read");
-                return;
-            }
-        };
-        let resuming = self.restart_resumes().all();
         let with_agents = self.conversations_with_agents_on(&device.id);
-        let held: Vec<String> = held
-            .into_iter()
-            .chain(marked)
-            .chain(resuming)
-            .chain(with_agents)
-            .filter(|id| !idle.contains(id))
-            .map(|id| id.to_string())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        // Restricted devices learn only the non-archived conversations that
+        // currently reach them: `conversations` keeps scratch directories for
+        // every still-attached conversation (idle or active), while `held`
+        // keeps resident processes only for active ones, and `archived` stays
+        // empty so unrelated conversation UUIDs never leave the backend.
+        let (conversations, archived, held) = if device.restricted {
+            let reachable: std::collections::BTreeSet<ConversationId> =
+                on_device.into_iter().chain(with_agents).collect();
+            let conversations: Vec<String> = reachable.iter().map(ToString::to_string).collect();
+            let held: Vec<String> = reachable
+                .iter()
+                .filter(|id| !idle.contains(*id))
+                .map(ToString::to_string)
+                .collect();
+            (conversations, Vec::new(), held)
+        } else {
+            let conversations = match self
+                .services()
+                .control
+                .conversation_order(self.user().clone())
+                .await
+            {
+                Ok(conversations) => conversations.iter().map(ToString::to_string).collect(),
+                Err(error) => {
+                    tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's conversations could not be read");
+                    return;
+                }
+            };
+            let archived = match self.services().control.conversations(self.user().clone(), Some(true)).await {
+                Ok(archived) => archived.iter().map(|record| record.id.to_string()).collect(),
+                Err(error) => {
+                    tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "archived_conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's archived conversations could not be read");
+                    return;
+                }
+            };
+            let marked = match self.services().control.interrupted_turns(self.user().clone()).await {
+                Ok(marked) => marked.into_iter().map(|mark| mark.conversation),
+                Err(error) => {
+                    tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "interrupted_turns", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the conversations a restart resumes could not be read");
+                    return;
+                }
+            };
+            let resuming = self.restart_resumes().all();
+            let held: Vec<String> = on_device
+                .into_iter()
+                .chain(marked)
+                .chain(resuming)
+                .chain(with_agents)
+                .filter(|id| !idle.contains(id))
+                .map(|id| id.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            (conversations, archived, held)
+        };
         let storage = match self.storage_rules().await {
             Ok(rules) => crate::shard::storage::wire_rules(rules),
             Err(error) => {
@@ -372,7 +380,7 @@ impl Shard {
                 .collect(),
         };
         // A closing shard takes no runner; dropping the socket closes it.
-        let Some((serving, reported)) = self.bind(&device.id, runner, hello) else {
+        let Some((serving, reported)) = self.bind(&device.id, device.restricted, runner, hello) else {
             return;
         };
         self.take_up(recorded.into_iter().map(|recorded| recorded.conversation));
@@ -438,6 +446,7 @@ impl Shard {
                     runner.platform,
                     hash.clone(),
                     options.ephemeral,
+                    options.restricted,
                 )
                 .await
             {
@@ -492,13 +501,26 @@ impl Shard {
             // starting the new session and binding.
             self.devices().revoke_for_replacement(&replaced.device.id);
             self.devices().settled(&replaced.device.id).await;
+            let restricted_tightened =
+                replaced.device.restricted && !replaced.rollback.was_restricted();
+            if restricted_tightened {
+                self.project_files().clear_device(&replaced.device.id);
+            }
             match self
                 .services()
                 .control
-                .clear_replaced_device_state(replaced.device.id.clone())
+                .clear_replaced_device_state(replaced.device.id.clone(), restricted_tightened)
                 .await
             {
-                Ok(running) => self.take_up(running.into_iter()),
+                Ok(cleared) => {
+                    self.take_up(cleared.running.into_iter());
+                    for conversation in cleared.conversations {
+                        self.mark(Part::Conversation(conversation));
+                    }
+                    if cleared.disabled_forwards {
+                        self.mark(Part::PortForwards);
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(
                         event = "runner_adoption.clear_failed",
@@ -524,6 +546,7 @@ impl Shard {
                     runner.platform,
                     hash,
                     options.ephemeral,
+                    options.restricted,
                 )
                 .await
             {
@@ -573,7 +596,7 @@ impl Shard {
             managed: false,
             recorded: Default::default(),
         };
-        let Some((serving, reported)) = self.bind(&device.id, runner, hello) else {
+        let Some((serving, reported)) = self.bind(&device.id, device.restricted, runner, hello) else {
             let _ = bound.send(Ok(self
                 .devices()
                 .dto(device, self.services().public_url.get())));
@@ -605,6 +628,9 @@ impl Shard {
         let _ = bound.send(Ok(self
             .devices()
             .dto(dto_record, self.services().public_url.get())));
+        if replacing {
+            self.forwards_changed().await;
+        }
         self.forwards_presence(&id, true).await;
         self.projects_presence(&id).await;
         drop(_gate);
@@ -726,12 +752,15 @@ impl Shard {
     fn bind(
         self: &Rc<Self>,
         device: &DeviceId,
+        restricted: bool,
         runner: RunnerInfo,
         hello: Hello,
     ) -> Option<(Serving, impl Future<Output = Option<impl Future<Output = ()> + 'static>> + 'static)> {
         if self.is_closing() {
             return None;
         }
+        let jobs = self.devices().jobs(device);
+        jobs.set_restricted(restricted);
         let hello_instance = hello.instance;
         let home = runner.identity.home_dir.clone();
         let (link, driver) = Link::new(LinkOptions {
@@ -744,7 +773,7 @@ impl Shard {
             pipes: self.pipes().clone(),
             policy: Rc::new(ShardPolicy::new(self, device.clone())),
             ping: self.services().runners.ping,
-            jobs: self.devices().jobs(device),
+            jobs,
             session: self.devices().session(device),
             hello,
         });
@@ -1054,14 +1083,34 @@ impl Shard {
         device: DeviceId,
         change: DeviceChange,
     ) -> Result<Option<DeviceDto>, StorageError> {
-        let Some(changed) = self.services().control.change_device(device, change).await? else {
+        // Serialize against reconnect, replacement, and revocation so an
+        // adoption pass cannot overwrite a concurrent access change or be
+        // overwritten by a replacement rollback.
+        let gate = self.device_gates().acquire(device.clone()).await;
+        let Some(changed) = self.services().control.change_device(device.clone(), change).await? else {
             return Ok(None);
         };
+        let jobs = self.devices().jobs(&device);
+        let was_restricted = jobs.is_restricted();
+        jobs.set_restricted(changed.device.restricted);
+        if changed.device.restricted && !was_restricted {
+            self.devices()
+                .session(&device)
+                .stop_all_calls("device was restricted");
+            self.project_files().clear_device(&device);
+            (self as &dyn DeviceShard).install_on(&device);
+            self.mark(Part::PortForwards);
+        } else if !changed.device.restricted && was_restricted {
+            self.project_files().online(&device);
+            (self as &dyn DeviceShard).install_on(&device);
+        }
         self.mark(Part::Devices);
         for conversation in changed.conversations {
             self.mark(Part::Conversation(conversation));
         }
-        // Its route decides whether its forwards' runners talk directly.
+        drop(gate);
+        // Its route decides whether its forwards' runners talk directly, and
+        // restricting it immediately removes any Listen On forwards.
         self.forwards_changed().await;
         Ok(Some(
             self.devices()

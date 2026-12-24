@@ -1007,6 +1007,7 @@
       "throughDevice": "請求從 {device} 送出，端點填它能連線的位址。",
       "throughDeviceSubscription": "請求從 {device} 送出。",
       "throughOffline": "{device} 離線：連線之前請求會失敗。",
+      "throughRestricted": "{device} 處於受限模式，無法轉發請求。請選擇其他裝置或伺服器。",
       "throughRemoved": "已移除的裝置",
       "throughRemovedDescription": "該裝置已被移除：選擇其他裝置之前請求會失敗。",
       "throughProxyIncomplete": "未完成的代理伺服器"

@@ -171,14 +171,20 @@ impl dyn DeviceShard + '_ {
 
     /// The device of the user's paired device `device`, while it is connected.
     async fn git_device(&self, device: &DeviceId) -> Result<RemoteDevice, DeviceGitError> {
-        let paired = self
+        let Some(record) = self
             .control()
             .device(device.clone())
             .await
             .map_err(|error| DeviceGitError::Failed(error.to_string()))?
-            .is_some_and(|record| record.user == *self.user() && record.kind == DeviceKind::User);
-        if !paired {
+            .filter(|record| record.user == *self.user() && record.kind == DeviceKind::User)
+        else {
             return Err(DeviceGitError::NotFound);
+        };
+        if record.restricted {
+            return Err(DeviceGitError::Failed(format!(
+                "{} is restricted and cannot fetch skills",
+                record.name
+            )));
         }
         if self.devices().link(device).is_none() {
             return Err(DeviceGitError::Offline);

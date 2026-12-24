@@ -105,7 +105,10 @@ const kindOptions = [
   },
 ] as const satisfies readonly ChoiceCardOption<Kind>[]
 
-const opening = openingChoice(props.lastDevice, props.devices)
+/** Restricted devices cannot host projects and are omitted from the picker. */
+const selectableDevices = computed(() => props.devices.filter((entry) => !entry.restricted))
+
+const opening = openingChoice(props.lastDevice, selectableDevices.value)
 const kind = ref<Kind>(opening.kind)
 const name = ref('')
 const path = ref('')
@@ -113,11 +116,11 @@ const deviceId = ref(opening.deviceId ?? '')
 const browsing = ref(false)
 
 const device = computed(
-  () => props.devices.find((entry) => entry.id === deviceId.value) ?? null,
+  () => selectableDevices.value.find((entry) => entry.id === deviceId.value) ?? null,
 )
 const deviceLabel = computed(() => device.value?.name ?? t('project.chooseDevice'))
 const browserDevices = computed(() =>
-  props.devices.map((entry) => ({
+  selectableDevices.value.map((entry) => ({
     id: entry.id,
     label: entry.name,
     state: entry.state,
@@ -157,7 +160,7 @@ watch(
     if (!shown || creating.value || props.message) {
       return
     }
-    const choice = openingChoice(props.lastDevice, props.devices)
+    const choice = openingChoice(props.lastDevice, selectableDevices.value)
     kind.value = choice.kind
     deviceId.value = choice.deviceId ?? ''
     path.value = homeOf(deviceId.value)
@@ -209,7 +212,7 @@ function chooseDevice(id: string): void {
   choose()
 }
 // A device paired from Add Device is chosen here once the list shows it.
-const paired = usePairedSelection(() => props.devices, chooseDevice)
+const paired = usePairedSelection(() => selectableDevices.value, chooseDevice)
 function selectDevice(id: string, close: () => void): void {
   chooseDevice(id)
   close()
@@ -306,7 +309,7 @@ function selectDevice(id: string, close: () => void): void {
                   <template #content="{ close, triggerWidth }">
                     <Menu :style="{ minWidth: `${triggerWidth}px` }">
                       <MenuItem
-                        v-for="entry in devices"
+                        v-for="entry in selectableDevices"
                         :key="entry.id"
                         :icon="deviceGlyph(entry.state, entry.mark)"
                         :label="entry.name"
@@ -318,7 +321,7 @@ function selectDevice(id: string, close: () => void): void {
                         @select="selectDevice(entry.id, close)"
                       />
                       <div
-                        v-if="!devices.length"
+                        v-if="!selectableDevices.length"
                         class="select-none px-2 py-3 text-center text-chrome text-fg-subtle"
                       >
                         {{ t('project.noDevices') }}

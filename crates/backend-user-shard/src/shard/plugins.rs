@@ -182,6 +182,7 @@ impl ProductPort for ShardPort {
                 .filter(|record| record.kind == DeviceKind::User)
                 .map(|record| DeviceName {
                     online: shard.device_shard().devices().link(&record.id).is_some(),
+                    restricted: record.restricted,
                     id: record.id,
                     name: record.name,
                 })

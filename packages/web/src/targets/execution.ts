@@ -34,6 +34,8 @@ export function executionFor(conversation: Pick<Conversation, 'target' | 'cwd'>)
     projectName: project?.name ?? null,
     /** Whether the device's runner serves it: a paired device's, or a running Cloud's. */
     state: device?.state ?? ('offline' as const),
+    /** Whether the device is restricted (attach-only). */
+    restricted: device?.restricted ?? false,
     /** How much of its next runner the device has downloaded, while that download moves. */
     downloadPercent: device?.downloadPercent ?? null,
     /** The device's mark; null for the Cloud and a device the account no longer lists. */
@@ -99,6 +101,7 @@ export function primaryDeviceOf(execution: ReturnType<typeof executionFor>): Men
     name: execution.name,
     kind: execution.kind,
     state: execution.state,
+    restricted: execution.restricted,
     downloadPercent: execution.downloadPercent,
     mark: execution.mark,
   }
@@ -114,6 +117,7 @@ export function deviceOptions(devices: readonly Device[]): DeviceOption[] {
     id: device.id,
     name: device.name,
     state: device.state,
+    restricted: device.restricted,
     downloadPercent: device.downloadPercent,
     mark: device.mark,
     path: directPath(device.id),

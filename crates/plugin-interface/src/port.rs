@@ -453,6 +453,9 @@ pub struct DeviceName {
     pub name: String,
     /// Its runner is connected.
     pub online: bool,
+    /// Restricted devices cannot fetch skills.
+    #[serde(default)]
+    pub restricted: bool,
 }
 
 /// A commit's tree as a device's `git` read it.

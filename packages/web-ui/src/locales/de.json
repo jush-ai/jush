@@ -184,6 +184,7 @@
     "device_managed": "Der Name der Cloud kann nicht geändert werden.",
     "device_offline": "Das Gerät ist offline.",
     "not_a_paired_device": "Die Cloud ist nicht direkt erreichbar.",
+    "restricted_device": "Dieses Gerät ist eingeschränkt und kann dafür nicht verwendet werden.",
     "conversation_not_found": "Der Chat wurde nicht gefunden.",
     "block_not_found": "Dieser Teil des Chats wurde nicht gefunden.",
     "transcript_changed": "Der Chat hat sich geändert. Lade ihn neu, um fortzufahren.",

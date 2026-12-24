@@ -271,6 +271,25 @@ where
         }
     }
 
+    /// Drops every entry kept for `device` (stopping its watch and clearing
+    /// cached results), and announces to any shown listener so open pages
+    /// drop stale data immediately.
+    pub fn clear_device(&self, device: &DeviceId) {
+        let mut affected = BTreeSet::new();
+        self.0.entries.borrow_mut().retain(|(on, _), entry| {
+            if on != device {
+                return true;
+            }
+            affected.extend(entry.state.users.borrow().iter().cloned());
+            false
+        });
+        if !affected.is_empty()
+            && let Some(shown) = self.0.shown.as_ref()
+        {
+            (shown.announce)(&affected);
+        }
+    }
+
     /// Keeps nothing of the keys `forgotten` takes, on any device: their
     /// subscriptions end, and the next call searches again.
     pub fn forget(&self, forgotten: impl Fn(&K) -> bool) {

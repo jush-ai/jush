@@ -6,6 +6,8 @@ export interface DeviceOption {
   id: string
   name: string
   state: DeviceState
+  /** Restricted devices are attach-only and omitted from Run On. */
+  restricted?: boolean
   /** How much of its next runner it has downloaded, while that download moves (`DeviceStatus`). */
   downloadPercent?: number | null
   /** Its mark, with the number it shows (`shownMark`); null draws the plain computer. */
@@ -27,6 +29,8 @@ export interface MenuDevice {
   name: string
   kind: TargetKind
   state: DeviceState
+  /** Restricted devices are attach-only and cannot become a conversation's primary device. */
+  restricted?: boolean
   /** How much of its next runner a device has downloaded, while that download moves (`DeviceStatus`). */
   downloadPercent?: number | null
   /** A device's mark, with the number it shows (`shownMark`); null for the Cloud and a device the account no longer lists. */

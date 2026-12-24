@@ -67,6 +67,7 @@ const offered = computed<MenuDevice[]>(() => [
     name: device.name,
     kind: 'device' as const,
     state: device.state,
+    restricted: device.restricted ?? false,
     mark: device.mark,
   })),
 ])

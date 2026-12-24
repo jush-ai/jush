@@ -1007,6 +1007,7 @@
       "throughDevice": "Anfragen gehen von {device} aus, das den Endpunkt in seinem eigenen Netzwerk erreicht.",
       "throughDeviceSubscription": "Anfragen gehen von {device} aus.",
       "throughOffline": "{device} ist offline: Anfragen schlagen fehl, bis es sich verbindet.",
+      "throughRestricted": "{device} ist eingeschränkt und kann keine Anfragen weiterleiten. Wähle ein anderes Gerät oder den Server.",
       "throughRemoved": "Entferntes Gerät",
       "throughRemovedDescription": "Das Gerät wurde entfernt: Anfragen schlagen fehl, bis du ein anderes wählst.",
       "throughProxyIncomplete": "Unvollständiger Proxy"

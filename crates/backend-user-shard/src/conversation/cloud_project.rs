@@ -69,7 +69,9 @@ impl Shard {
             ProjectCreation::Created(project) => Ok(CloudProject::Made(project)),
             ProjectCreation::Exists(_) => Ok(CloudProject::NameTaken),
             ProjectCreation::WorkspaceNotFound => Ok(CloudProject::WorkspaceNotFound),
-            ProjectCreation::DeviceNotFound | ProjectCreation::Home => Err(Refusal::DeviceGone.into()),
+            ProjectCreation::DeviceNotFound | ProjectCreation::Home | ProjectCreation::RestrictedDevice => {
+                Err(Refusal::DeviceGone.into())
+            }
         }
     }
 }

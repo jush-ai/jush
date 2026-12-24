@@ -2,6 +2,7 @@
 //! fixed at startup, pins each declared native command to its package's
 //! descriptor, and a job carries the resulting selection.
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use jush_command_protocol::{ArtifactLocation, PackageArtifact, PackageDescriptor};
@@ -65,6 +66,7 @@ impl CommandCatalog {
             manifest,
             wire,
             catalog: self.clone(),
+            native_only: OnceCell::new(),
         })))
     }
 }
@@ -80,6 +82,9 @@ struct Selection {
     wire: Value,
     /// The catalog it was selected from.
     catalog: CommandCatalog,
+    /// Lazily computed projection holding native-only commands for restricted
+    /// devices.
+    native_only: OnceCell<Option<CommandSelection>>,
 }
 
 impl CommandSelection {
@@ -90,6 +95,30 @@ impl CommandSelection {
     /// The selection of `commands` from the catalog this one came from.
     pub fn of(&self, commands: &CommandSet) -> Result<CommandSelection, ManifestError> {
         self.0.catalog.select(commands)
+    }
+
+    /// Projects this selection to native-only commands for restricted devices,
+    /// dropping every RPC leaf (recording each under
+    /// [`crate::RESTRICTED_RPC_REFUSAL`]) and returning `None` if no native
+    /// commands remain.
+    pub fn native_only(&self) -> Option<CommandSelection> {
+        self.0
+            .native_only
+            .get_or_init(|| {
+                let manifest = self
+                    .0
+                    .manifest
+                    .native_only(crate::RESTRICTED_RPC_REFUSAL)
+                    .ok()??;
+                let wire = serde_json::to_value(&manifest).ok()?;
+                Some(CommandSelection(Rc::new(Selection {
+                    manifest,
+                    wire,
+                    catalog: self.0.catalog.clone(),
+                    native_only: OnceCell::new(),
+                })))
+            })
+            .clone()
     }
 
     pub fn hash(&self) -> &str {

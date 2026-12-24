@@ -207,6 +207,7 @@ export function galleryPageHost(plugins: Record<string, GalleryPlugin>, shell: G
           state: device.state,
           mark: device.mark,
           downloadPercent: device.downloadPercent ?? null,
+          restricted: device.restricted ?? false,
         })),
     },
     openSettings: (section) => productWould(`Open ${section} Settings`),

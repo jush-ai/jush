@@ -55,6 +55,12 @@ impl Shard {
             .into_iter()
             .find(|device| device.id.as_str() == request.device)
             .ok_or(DeviceRefusal::Removed)?;
+        if device.restricted {
+            return Err(DeviceRefusal::Failed(format!(
+                "{} is restricted and cannot route provider requests",
+                device.name
+            )));
+        }
         // A stopped Cloud has no connection either: no request wakes it.
         let Some(link) = self.devices().link(&device.id) else {
             return Err(DeviceRefusal::Offline { device: device.name });

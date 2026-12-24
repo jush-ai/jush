@@ -5,7 +5,7 @@ import { t as uiText } from '../locales/text'
 import { t } from '../devices/locales/text'
 import { computed, ref } from 'vue'
 import { upperFirst } from '@jush-ai/utils'
-import { Cable, Server, WandSparkles } from '@lucide/vue'
+import { Cable, Lock, Server, ShieldCheck, WandSparkles } from '@lucide/vue'
 import type { Component } from 'vue'
 import Button from '../ui/Button.vue'
 import DetailsSheet from '../ui/DetailsSheet.vue'
@@ -16,6 +16,7 @@ import RelativeTime from '../ui/RelativeTime.vue'
 import type { StatusDotTone } from '../ui/StatusDot.vue'
 import { useRelativeTime, useTimeUntil } from '../composables/useRelativeTime'
 import { formatDay, formatMoment } from '../ui/dates'
+import DeviceAllowFullAccessDialog from '../devices/DeviceAllowFullAccessDialog.vue'
 import DeviceRenameDialog from '../devices/DeviceRenameDialog.vue'
 import DeviceRevokeDialog from '../devices/DeviceRevokeDialog.vue'
 import DeviceStartHint from '../devices/DeviceStartHint.vue'
@@ -87,6 +88,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   back: []
   setRoute: [route: DeviceRoute]
+  setRestricted: [restricted: boolean]
   tryNow: []
   measure: []
   rename: [name: string]
@@ -253,6 +255,25 @@ const details = computed(() => {
 const detailsOpen = ref(false)
 const renameOpen = ref(false)
 const revokeOpen = ref(false)
+const allowFullOpen = ref(false)
+
+/** Switching Full -> Restricted applies immediately; Restricted -> Full asks first. */
+function chooseAccess(nextRestricted: boolean): void {
+  const current = Boolean(device.value?.restricted)
+  if (nextRestricted === current) {
+    return
+  }
+  if (nextRestricted) {
+    emit('setRestricted', true)
+  } else {
+    allowFullOpen.value = true
+  }
+}
+
+function confirmAllowFull(): void {
+  allowFullOpen.value = false
+  emit('setRestricted', false)
+}
 /** Revoking the device, as an operation on it (`operations.ts`): Revoke… shows it while it runs, the page shown again included. */
 const revoking = computed(() => ({ action: 'revoke', target: `device:${device.value?.id ?? ''}` }))
 /** Revoke confirmed: once it is done, the question closes, if it still asks about this device. */
@@ -354,6 +375,40 @@ async function revoke(): Promise<void> {
           {{ t('page.request') }}
         </Button>
       </SettingsRow>
+      <SettingsRow
+        v-if="device"
+        :label="t('page.access')"
+        :description="device.restricted ? t('access.restrictedDescription') : t('access.fullDescription')"
+      >
+        <Dropdown
+          size="sm"
+          :overlay-store="overlayStore"
+          variant="default"
+          data-device-access
+          :trigger-label="t('page.access')"
+          :icon="device.restricted ? Lock : ShieldCheck"
+        >
+          <template #trigger>{{ device.restricted ? t('access.restricted') : t('access.full') }}</template>
+          <template #content="{ close }">
+            <Menu>
+              <MenuItem
+                :icon="ShieldCheck"
+                :label="t('access.full')"
+                choice
+                :is-selected="!device.restricted"
+                @select="close(); chooseAccess(false)"
+              />
+              <MenuItem
+                :icon="Lock"
+                :label="t('access.restricted')"
+                choice
+                :is-selected="Boolean(device.restricted)"
+                @select="close(); chooseAccess(true)"
+              />
+            </Menu>
+          </template>
+        </Dropdown>
+      </SettingsRow>
       <SettingsRow v-if="device?.ephemeral" :label="t('page.lifecycle')">
         <span class="text-chrome text-fg-muted">{{ t('page.ephemeralValue') }}</span>
       </SettingsRow>
@@ -384,6 +439,13 @@ async function revoke(): Promise<void> {
       :name="device?.name ?? ''"
       @close="renameOpen = false"
       @rename="emit('rename', $event)"
+    />
+    <DeviceAllowFullAccessDialog
+      :is-open="allowFullOpen"
+      :overlay-store="overlayStore"
+      :device="device?.name ?? ''"
+      @close="allowFullOpen = false"
+      @confirm="confirmAllowFull"
     />
     <DeviceRevokeDialog
       :is-open="revokeOpen"

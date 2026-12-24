@@ -194,6 +194,8 @@ export interface SettingsDevice extends DeviceReport {
   direct: DirectStatus
   /** Whether this paired device is revoked automatically after staying offline for 10 minutes. */
   ephemeral?: boolean
+  /** Whether this paired device is attach-only and denied all backend account RPCs. */
+  restricted?: boolean
   /** Its mark, with the number it shows (`shownMark`); null draws the plain computer. */
   mark: DeviceMark | null
 }

@@ -169,6 +169,22 @@ impl DeviceSession {
         self.restart(Some(reason), false);
     }
 
+    /// Stops every in-flight RPC call with `reason` without ending the
+    /// transport session, such as when a device transitions to restricted.
+    /// Leaves each call registered until its handler or grace-abort path
+    /// removes it and sends the terminal `RpcExit` to the runner.
+    pub fn stop_all_calls(&self, reason: &str) {
+        for call in self.calls() {
+            tracing::info!(
+                event = "call.stopped",
+                call_job = call.job_id.as_str(),
+                reason,
+                "stopping an in-flight RPC call"
+            );
+            call.stop(Stop::Ended(reason.into()));
+        }
+    }
+
     /// Stops every call with `reason` and waits for their handlers, which
     /// have [`END_GRACE`] to finish, such as one committing its change, and
     /// what still runs then is aborted. The backend shuts down.

@@ -115,6 +115,9 @@ fn refused(error: PortForwardError) -> ApiError {
         PortForwardError::Refused(PortForwardRefusal::NoSuchDevice) => {
             ApiError::new(StatusCode::NOT_FOUND, ErrorCode::DeviceNotFound, message)
         }
+        PortForwardError::Refused(PortForwardRefusal::RestrictedListenDevice) => {
+            ApiError::new(StatusCode::CONFLICT, ErrorCode::RestrictedDevice, message)
+        }
         PortForwardError::Storage(error) => error.into(),
     }
 }

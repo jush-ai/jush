@@ -912,6 +912,7 @@ onMounted(() => {
             :overlay-store="appOverlayStore"
             :install-commands="demoInstallCommands"
             :phase="projectPairing.phase.value"
+            :allow-restricted="false"
             @close="projectPairing.close"
             @next="projectPairing.phase.value = { kind: 'code' }"
             @back="projectPairing.phase.value = { kind: 'setup' }"

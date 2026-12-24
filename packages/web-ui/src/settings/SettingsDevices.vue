@@ -56,6 +56,7 @@ const emit = defineEmits<{
   /** Shows a device's page, or the list again with null. */
   show: [id: string | null]
   setRoute: [id: string, route: DeviceRoute]
+  setRestricted: [id: string, restricted: boolean]
   tryNow: [id: string]
   measure: [id: string]
   rename: [id: string, name: string]
@@ -107,10 +108,11 @@ const pageProjects = computed(() =>
     :can-replace="Boolean(installCommands)"
     @back="emit('show', null)"
     @set-route="emit('setRoute', shown!, $event)"
+    @set-restricted="emit('setRestricted', shown!, $event)"
     @try-now="emit('tryNow', shown!)"
     @measure="emit('measure', shown!)"
     @rename="emit('rename', shown!, $event)"
-    @replace="page.kind === 'device' && openReplace({ id: page.device.id, name: page.device.name })"
+    @replace="page.kind === 'device' && openReplace({ id: page.device.id, name: page.device.name, restricted: page.device.restricted })"
     @revoke="onRevoke?.(shown!)"
     @elevate="onElevate?.(shown!)"
   />
@@ -145,7 +147,7 @@ const pageProjects = computed(() =>
           @click="emit('show', device.id)"
         >
           <template #description>
-            <template v-if="device.os">{{ device.os.name }} · </template><template v-if="device.ephemeral">{{ devicesText('page.ephemeral') }} · </template>{{ reachedAs(device) }}<template v-if="device.state === 'offline' && device.seen"> · {{ t('devices.lastSeen') }} <RelativeTime :timestamp="device.seen" /></template>
+            <template v-if="device.os">{{ device.os.name }} · </template><template v-if="device.restricted">{{ devicesText('access.restricted') }} · </template><template v-if="device.ephemeral">{{ devicesText('page.ephemeral') }} · </template>{{ reachedAs(device) }}<template v-if="device.state === 'offline' && device.seen"> · {{ t('devices.lastSeen') }} <RelativeTime :timestamp="device.seen" /></template>
           </template>
           <template #leading>
             <DeviceIcon :state="device.state" :mark="device.mark" />
@@ -167,6 +169,7 @@ const pageProjects = computed(() =>
     :install-commands="installCommands"
     :phase="phase"
     :replacing="replacing?.name ?? null"
+    :replacing-restricted="Boolean(replacing?.restricted)"
     @close="close"
     @next="phase = { kind: 'code' }"
     @back="phase = { kind: 'setup' }"

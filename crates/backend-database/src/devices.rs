@@ -112,6 +112,10 @@ pub struct DeviceRecord {
     /// Whether this paired device is revoked automatically after staying
     /// offline past the ephemeral grace window.
     pub ephemeral: bool,
+    /// Whether this paired device is restricted to attach-only execution with
+    /// no account RPC commands, outbound port forwards, synced skills, skill
+    /// fetching, or provider request routing.
+    pub restricted: bool,
 }
 
 /// Why [`ControlService::replace_device`] refused to replace a device.
@@ -143,6 +147,7 @@ pub struct DeviceReplaceRollback {
     elevation: Option<String>,
     storage: Option<String>,
     ephemeral: i64,
+    restricted: i64,
 }
 
 impl DeviceReplaceRollback {
@@ -150,6 +155,23 @@ impl DeviceReplaceRollback {
     pub fn was_ephemeral(&self) -> bool {
         self.ephemeral != 0
     }
+
+    /// Whether the device being replaced was restricted prior to this attempt.
+    pub fn was_restricted(&self) -> bool {
+        self.restricted != 0
+    }
+}
+
+/// Runtime state cleared after an in-place device replacement commits.
+pub struct ClearedReplacedDevice {
+    /// Conversations whose running jobs were cleared and need take-up.
+    pub running: Vec<ConversationId>,
+    /// Conversations whose execution context and attached-device revision
+    /// advanced because replacement tightened access to restricted.
+    pub conversations: Vec<ConversationId>,
+    /// Whether any enabled outbound port forwards listening on the device
+    /// were automatically disabled because access tightened to restricted.
+    pub disabled_forwards: bool,
 }
 
 /// The device record after a replacement and the rollback snapshot of what it
@@ -264,10 +286,11 @@ pub struct HomeSettled {
 pub struct DeviceChange {
     pub name: Option<String>,
     pub route: Option<DeviceRoute>,
+    pub restricted: Option<bool>,
 }
 
 const DEVICE_COLUMNS: &str =
-    "id, user_id, kind, name, platform, claimed_at, last_seen_at, installed, os, runner_version, runner_instance, cloud_started_at, route, mark_number, machine, home, autostart_unavailable, hardware, elevation, proxy_id, ephemeral";
+    "id, user_id, kind, name, platform, claimed_at, last_seen_at, installed, os, runner_version, runner_instance, cloud_started_at, route, mark_number, machine, home, autostart_unavailable, hardware, elevation, proxy_id, ephemeral, restricted";
 
 /// The name and platform of the one device a user's Cloud is.
 pub const CLOUD_NAME: &str = "Cloud";
@@ -319,12 +342,13 @@ impl ControlService {
         platform: RunnerPlatform,
         token: TokenHash,
         ephemeral: bool,
+        restricted: bool,
     ) -> Result<DeviceRecord, StorageError> {
         let id = DeviceId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
         self.call(move |connection, now| {
             connection.execute(
-                "INSERT INTO devices (id, user_id, kind, name, platform, token_hash, claimed_at, last_seen_at, ephemeral)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+                "INSERT INTO devices (id, user_id, kind, name, platform, token_hash, claimed_at, last_seen_at, ephemeral, restricted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
                 params![
                     id.as_str(),
                     user.as_str(),
@@ -333,7 +357,8 @@ impl ControlService {
                     platform.to_string(),
                     token.as_str(),
                     now.as_millisecond(),
-                    i64::from(ephemeral)
+                    i64::from(ephemeral),
+                    i64::from(restricted)
                 ],
             )?;
             Ok(DeviceRecord {
@@ -358,6 +383,7 @@ impl ControlService {
                 elevation: None,
                 proxy: None,
                 ephemeral,
+                restricted,
             })
         })
         .await
@@ -365,8 +391,10 @@ impl ControlService {
 
     /// Replaces the paired device `device` of `user` in place: rotates its
     /// token, resets machine-specific facts and cached artifacts, and updates
-    /// `platform` and `ephemeral` while keeping its id, name, route, home,
-    /// projects, conversations, attachments and port forwards.
+    /// `platform`, `ephemeral`, and `restricted` while keeping its id, name,
+    /// route, home, projects, conversations, attachments and port forwards.
+    /// Replacement is sticky on `restricted`: replacing an already restricted
+    /// device keeps it restricted even when `restricted` is `false`.
     pub async fn replace_device(
         &self,
         user: UserId,
@@ -374,6 +402,7 @@ impl ControlService {
         platform: RunnerPlatform,
         token: TokenHash,
         ephemeral: bool,
+        restricted: bool,
     ) -> Result<Result<ReplacedDevice, ReplaceDeviceRefusal>, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
@@ -399,6 +428,7 @@ impl ControlService {
                         elevation: row.get("elevation")?,
                         storage: row.get("storage")?,
                         ephemeral: row.get("ephemeral")?,
+                        restricted: row.get("restricted")?,
                     };
                     Ok((record, rollback))
                 })
@@ -410,6 +440,7 @@ impl ControlService {
             if record.kind != DeviceKind::User {
                 return Ok(Err(ReplaceDeviceRefusal::Managed));
             }
+            let restricted = record.restricted || restricted;
             // Clear `mark_number` and `storage` alongside machine facts so the
             // new runner gets a collision-free badge number for its OS logo
             // and never shows the previous machine's disk usage.
@@ -418,13 +449,14 @@ impl ControlService {
                  SET token_hash = ?1, platform = ?2, claimed_at = ?3, last_seen_at = NULL,
                      installed = '[]', os = NULL, runner_version = NULL, runner_instance = NULL,
                      mark_number = NULL, autostart_unavailable = NULL, hardware = NULL,
-                     elevation = NULL, storage = NULL, ephemeral = ?4
-                 WHERE id = ?5",
+                     elevation = NULL, storage = NULL, ephemeral = ?4, restricted = ?5
+                 WHERE id = ?6",
                 params![
                     token.as_str(),
                     platform.to_string(),
                     now.as_millisecond(),
                     i64::from(ephemeral),
+                    i64::from(restricted),
                     device.as_str(),
                 ],
             )?;
@@ -441,6 +473,7 @@ impl ControlService {
                 hardware: None,
                 elevation: None,
                 ephemeral,
+                restricted,
                 ..record
             };
             transaction.commit()?;
@@ -466,8 +499,8 @@ impl ControlService {
                  SET token_hash = ?1, platform = ?2, claimed_at = ?3, last_seen_at = ?4,
                      installed = ?5, os = ?6, runner_version = ?7, runner_instance = ?8,
                      mark_number = ?9, autostart_unavailable = ?10, hardware = ?11,
-                     elevation = ?12, storage = ?13, ephemeral = ?14
-                 WHERE id = ?15 AND token_hash = ?16",
+                     elevation = ?12, storage = ?13, ephemeral = ?14, restricted = ?15
+                 WHERE id = ?16 AND token_hash = ?17",
                 params![
                     rollback.token_hash,
                     rollback.platform,
@@ -483,6 +516,7 @@ impl ControlService {
                     rollback.elevation,
                     rollback.storage,
                     rollback.ephemeral,
+                    rollback.restricted,
                     rollback.id.as_str(),
                     expected_token.as_str(),
                 ],
@@ -499,7 +533,8 @@ impl ControlService {
     pub async fn clear_replaced_device_state(
         &self,
         device: DeviceId,
-    ) -> Result<Vec<ConversationId>, StorageError> {
+        restricted_tightened: bool,
+    ) -> Result<ClearedReplacedDevice, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let mut statement = transaction.prepare_cached(
@@ -519,8 +554,32 @@ impl ControlService {
             transaction.execute("DELETE FROM running_jobs WHERE device_id = ?1", [device.as_str()])?;
             transaction.execute("DELETE FROM device_workflows WHERE device_id = ?1", [device.as_str()])?;
             transaction.execute("DELETE FROM directory_worktrees WHERE device_id = ?1", [device.as_str()])?;
+            let mut disabled_forwards = false;
+            let mut conversations = Vec::new();
+            if restricted_tightened {
+                disabled_forwards = transaction.execute(
+                    "UPDATE port_forwards SET enabled = 0 WHERE listen_device_id = ?1 AND enabled = 1",
+                    [device.as_str()],
+                )? > 0;
+                conversations = transaction
+                    .prepare_cached(
+                        "UPDATE conversations SET context_version = context_version + 1,
+                           devices_revision = devices_revision + 1
+                         WHERE id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
+                           OR target_device_id = ?1
+                           OR target_project_id IN (SELECT id FROM projects WHERE device_id = ?1)
+                         RETURNING id",
+                    )?
+                    .query_map([device.as_str()], |row| row.get::<_, String>(0))?
+                    .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             transaction.commit()?;
-            Ok(running)
+            Ok(ClearedReplacedDevice {
+                running,
+                conversations,
+                disabled_forwards,
+            })
         })
         .await
     }
@@ -1169,14 +1228,29 @@ impl ControlService {
             };
             let changed = transaction
                 .prepare_cached(&format!(
-                    "UPDATE devices SET name = coalesce(?1, name), route = coalesce(?2, route)
-                     WHERE id = ?3 RETURNING {DEVICE_COLUMNS}"
+                    "UPDATE devices SET name = coalesce(?1, name), route = coalesce(?2, route),
+                       restricted = coalesce(?3, restricted)
+                     WHERE id = ?4 RETURNING {DEVICE_COLUMNS}"
                 ))?
                 .query_row(
-                    params![change.name, change.route.map(|route| route.to_string()), device.as_str()],
+                    params![
+                        change.name,
+                        change.route.map(|route| route.to_string()),
+                        change.restricted.map(i64::from),
+                        device.as_str()
+                    ],
                     |row| Ok(device_row(row)),
                 )??;
-            let conversations = if changed.name == before.name {
+            if changed.restricted && !before.restricted {
+                // Turn off any existing outbound forwards listening on this
+                // device so they do not hang as "Starting..." in Settings/CLI
+                // while the shard stops pushing them to the runner.
+                transaction.execute(
+                    "UPDATE port_forwards SET enabled = 0 WHERE listen_device_id = ?1 AND enabled = 1",
+                    [device.as_str()],
+                )?;
+            }
+            let conversations = if changed.name == before.name && changed.restricted == before.restricted {
                 Vec::new()
             } else {
                 transaction
@@ -1492,6 +1566,7 @@ fn device_row(row: &Row<'_>) -> Result<DeviceRecord, StorageError> {
             None => None,
         },
         ephemeral: row.get::<_, i64>("ephemeral")? != 0,
+        restricted: row.get::<_, i64>("restricted")? != 0,
     })
 }
 

@@ -72,6 +72,9 @@ function portProblem(value: string): SentenceText | null {
   return /^\d+$/.test(value.trim()) && port >= 1 && port <= 65535 ? null : t('portForwards.page.portProblem')
 }
 
+/** Restricted devices cannot initiate outbound connections, so Listen On omits them. */
+const listenDevices = computed(() => props.devices.filter((device) => !device.restricted))
+
 const deviceName = (id: string | null) =>
   id === null ? null : (props.devices.find((device) => device.id === id)?.name ?? t('portForwards.unknownDevice'))
 
@@ -144,7 +147,7 @@ async function remove(): Promise<void> {
           <template #content="{ close }">
             <Menu>
               <MenuItem
-                v-for="device in devices"
+                v-for="device in listenDevices"
                 :key="device.id"
                 :icon="targetGlyph(device)"
                 :label="device.name"

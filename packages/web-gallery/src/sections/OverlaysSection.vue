@@ -89,6 +89,7 @@ const menuDevices: DeviceOption[] = shownAmong([
   { id: 'hk', name: 'hk-server', state: 'online', path: 'relay', downloadPercent: 40, mark: GALLERY_MARKS.debian },
   // Its server switched; it downloads the new runner, then restarts.
   { id: 'nas', name: 'home-nas', state: 'updating', downloadPercent: 26, mark: GALLERY_MARKS.ubuntu },
+  { id: 'gpu', name: 'gpu-box', state: 'online', path: 'internet', restricted: true, mark: GALLERY_MARKS.debian },
   { id: 'old', name: 'Old Laptop', state: 'offline', mark: GALLERY_MARKS.debian },
 ])
 const askedMove = useMoveQuestion()
@@ -574,7 +575,7 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
           />
         </GallerySpecimen>
         <GallerySpecimen variant="device menu · a conversation with messages: a move asks first">
-          <GalleryDeviceMenu :devices="menuDevices" primary-id="mac" :attached-ids="['build', 'old']" has-messages />
+          <GalleryDeviceMenu :devices="menuDevices" primary-id="mac" :attached-ids="['build', 'gpu', 'old']" has-messages />
         </GallerySpecimen>
         <GallerySpecimen variant="device menu · a new conversation moves at once">
           <GalleryDeviceMenu :devices="menuDevices" :primary-id="null" />

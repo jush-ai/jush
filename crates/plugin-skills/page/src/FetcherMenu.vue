@@ -33,6 +33,8 @@ const emit = defineEmits<{
 }>()
 
 const chosen = computed(() => props.devices.find((device) => device.id === props.fetcher))
+/** Restricted devices cannot fetch skills, so the menu omits them. */
+const selectableDevices = computed(() => props.devices.filter((device) => !device.restricted))
 
 const label = computed(() => {
   if (props.fetcher === null) {
@@ -74,7 +76,7 @@ function note(device: SettingsSkillDevice): string | undefined {
           @select="emit('choose', null); close()"
         />
         <MenuItem
-          v-for="device in devices"
+          v-for="device in selectableDevices"
           :key="device.id"
           :icon="deviceGlyph(device.state, device.mark)"
           :label="device.name"

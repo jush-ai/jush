@@ -1007,6 +1007,7 @@
       "throughDevice": "Requests go out from {device}, which reaches the endpoint on its own network.",
       "throughDeviceSubscription": "Requests go out from {device}.",
       "throughOffline": "{device} is offline: requests fail until it connects.",
+      "throughRestricted": "{device} is restricted and can’t route requests. Choose another device or the server.",
       "throughRemoved": "Removed Device",
       "throughRemovedDescription": "The device was removed: requests fail until you choose another.",
       "throughProxyIncomplete": "Incomplete Proxy"

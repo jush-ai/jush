@@ -20,6 +20,7 @@ const devices = ref<ForwardDevice[]>(shownAmong([
   { id: 'cloud', name: 'Cloud', kind: 'cloud', state: 'online', mark: null },
   { id: 'mac', name: 'alex-mbp', kind: 'device', state: 'online', mark: GALLERY_MARKS.mac },
   { id: 'build', name: 'build-01', kind: 'device', state: 'offline', mark: GALLERY_MARKS.ubuntu },
+  { id: 'gpu', name: 'gpu-box', kind: 'device', state: 'online', restricted: true, mark: GALLERY_MARKS.debian },
 ]))
 
 const forwards = ref<SettingsPortForward[]>([
@@ -28,6 +29,7 @@ const forwards = ref<SettingsPortForward[]>([
   { id: 'f3', listenDevice: 'cloud', listenPort: 5432, connectDevice: 'mac', connectAddress: '127.0.0.1:5432', enabled: true, state: { kind: 'portInUse' } },
   { id: 'f4', listenDevice: 'mac', listenPort: 9000, connectDevice: 'build', connectAddress: 'localhost:9000', enabled: true, state: { kind: 'listening', direct: 0, relay: 1, reason: { kind: 'slower' } } },
   { id: 'f5', listenDevice: 'mac', listenPort: 3000, connectDevice: 'cloud', connectAddress: 'localhost:3000', enabled: false, state: null },
+  { id: 'f6', listenDevice: 'mac', listenPort: 6006, connectDevice: 'gpu', connectAddress: 'localhost:6006', enabled: true, state: { kind: 'listening', direct: 1, relay: 0 } },
 ])
 const shown = ref<string | null>(null)
 let made = 0

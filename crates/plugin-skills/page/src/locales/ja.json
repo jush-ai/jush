@@ -31,7 +31,9 @@
     "offline": "{name} はオフラインです。",
     "removed": "削除されたデバイス",
     "removedLabel": "デバイスは削除されました",
-    "removedDetail": "フェッチしていたデバイスはペアリングされていません。フェッチする別のデバイスを選んでください。"
+    "removedDetail": "フェッチしていたデバイスはペアリングされていません。フェッチする別のデバイスを選んでください。",
+    "restrictedLabel": "制限付きデバイス",
+    "restrictedDetail": "{name} は制限モードのため更新を取得できません。別のデバイスかサーバーを選んでください。"
   },
   "skill": {
     "warning": "警告",
@@ -84,6 +86,7 @@
     "workspace_not_found": "このワークスペースはもうありません。",
     "ssh_needs_device": "SSH アドレスはデバイスでフェッチする必要があります。",
     "fetcher_offline": "{name} はオフラインです。",
-    "fetcher_not_found": "このデバイスはペアリングされていません。"
+    "fetcher_not_found": "このデバイスはペアリングされていません。",
+    "restricted_device": "{name} は制限モードのためスキルを取得できません。"
   }
 }

@@ -7,6 +7,7 @@
     "revokeFailed": "デバイスのアクセスを取り消せませんでした",
     "renameFailed": "デバイス名を変更できませんでした",
     "routeFailed": "経路を変更できませんでした",
+    "accessFailed": "アクセスを変更できませんでした",
     "elevateFailed": "管理者権限をリクエストできませんでした",
     "elevationUnavailable": "確認を表示できませんでした",
     "elevationUnavailableMessage": "Windows は現在 {device} に確認を表示できません。",

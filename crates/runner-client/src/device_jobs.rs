@@ -64,6 +64,10 @@ struct Table {
     /// gone: a job taken up afterwards is lost at once, since no runner
     /// will list it.
     gone: Option<String>,
+    /// Whether the device is restricted: jobs receive native-only manifests,
+    /// backend RPCs are unconditionally refused, and ended jobs never retain
+    /// detached RPC contexts.
+    restricted: bool,
 }
 
 /// One job of the device.
@@ -393,6 +397,21 @@ impl DeviceJobs {
         self.0.borrow().contexts.get(id).cloned()
     }
 
+    /// Whether the device is currently marked restricted.
+    pub fn is_restricted(&self) -> bool {
+        self.0.borrow().restricted
+    }
+
+    /// Updates the device's live restricted flag. Transitioning to restricted
+    /// immediately clears any detached job execution contexts.
+    pub fn set_restricted(&self, restricted: bool) {
+        let mut table = self.0.borrow_mut();
+        table.restricted = restricted;
+        if restricted {
+            table.contexts.clear();
+        }
+    }
+
     /// The runner ended the execution context of the job `id`: its commands
     /// are no one's any more.
     pub(crate) fn context_ended(&self, id: &str) {
@@ -627,20 +646,37 @@ impl DeviceJobs {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let restricted = table.restricted;
         for id in unlisted {
             let Some(job) = table.jobs.get_mut(&id) else {
                 continue;
             };
             // The runner its start went to, the same since, never received
             // it: it goes again, and goes on over this connection once it
-            // went.
+            // went. Re-project the command selection if the device became
+            // restricted before the runner received the original start.
             if job.sent_to == Some(hello.instance)
-                && let Some(start) = job.start.take()
+                && let Some(mut start) = job.start.take()
             {
+                let commands = if restricted {
+                    let projected = job
+                        .commands
+                        .as_ref()
+                        .and_then(CommandSelection::native_only);
+                    if let Inbound::JobStart { manifest_hash, .. } = &mut start {
+                        *manifest_hash = projected
+                            .as_ref()
+                            .map(|selection| selection.hash().to_owned());
+                    }
+                    job.commands = projected.clone();
+                    projected
+                } else {
+                    job.commands.clone()
+                };
                 job.attached = Some(link.downgrade());
                 job.away_since = None;
                 job.resending = true;
-                adoption.resend.push((id, start, job.commands.clone()));
+                adoption.resend.push((id, start, commands));
                 continue;
             }
             if let Some(job) = table.jobs.remove(&id) {
@@ -744,6 +780,7 @@ fn settle(table: &mut Table, id: &str, end: JobEnd) {
 /// origin stays until the runner says the context ended.
 fn forget(table: &mut Table, id: &str) {
     if let Some(job) = table.jobs.remove(id)
+        && !table.restricted
         && job.commands.is_some()
         && let Some(origin) = job.origin
     {

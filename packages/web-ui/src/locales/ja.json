@@ -184,6 +184,7 @@
     "device_managed": "クラウドの名前は変更できません。",
     "device_offline": "デバイスはオフラインです。",
     "not_a_paired_device": "クラウドには直接接続できません。",
+    "restricted_device": "このデバイスは制限モードのため、この操作には使用できません。",
     "conversation_not_found": "チャットが見つかりませんでした。",
     "block_not_found": "チャットのその部分が見つかりませんでした。",
     "transcript_changed": "チャットが変更されました。続けるには再読み込みしてください。",

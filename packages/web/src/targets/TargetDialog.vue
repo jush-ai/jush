@@ -67,6 +67,6 @@ async function create(draft: ProjectDraft): Promise<void> {
     @close="close"
     @create="create"
     @choose="(choice) => preferences.update({ lastProjectDevice: choice })"
-    @connect-device="resources.openPairing"
+    @connect-device="(paired) => resources.openPairing(paired, { allowRestricted: false })"
   />
 </template>

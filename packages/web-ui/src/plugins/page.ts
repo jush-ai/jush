@@ -215,6 +215,8 @@ export interface PageDevice {
   mark: DeviceMark | null
   /** How far the download of its next runner has come, while one moves. */
   downloadPercent: number | null
+  /** Restricted devices are attach-only and cannot fetch skills or run account RPCs. */
+  restricted?: boolean
 }
 
 /** A workspace of the user's, as a page names it. */

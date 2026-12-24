@@ -409,6 +409,44 @@ impl<B> Node<B> {
     }
 }
 
+impl<B: Clone> Node<B> {
+    /// Drops every RPC leaf from this tree, recording each dropped leaf or
+    /// emptied group in its parent's `disabled` map under `refusal`. Returns
+    /// `None` when this node is itself an RPC leaf or a group left with no
+    /// remaining subcommands.
+    pub fn native_only(&self, refusal: &str) -> Option<Self> {
+        match self {
+            Self::Leaf(leaf) => match leaf.kind {
+                LeafKind::Rpc => None,
+                LeafKind::Native(_) => Some(Self::Leaf(leaf.clone())),
+            },
+            Self::Group(group) => {
+                let mut disabled = group.disabled.clone();
+                let mut subcommands = Vec::new();
+                for child in &group.subcommands {
+                    match child.native_only(refusal) {
+                        Some(kept) => subcommands.push(kept),
+                        None => {
+                            disabled.insert(child.name().to_owned(), refusal.to_owned());
+                        }
+                    }
+                }
+                if subcommands.is_empty() {
+                    return None;
+                }
+                Some(Self::Group(Group {
+                    name: group.name.clone(),
+                    summary: group.summary.clone(),
+                    index_entry: group.index_entry.clone(),
+                    details: group.details.clone(),
+                    disabled,
+                    subcommands,
+                }))
+            }
+        }
+    }
+}
+
 impl Node<NativeOperation> {
     /// The manifest node of this declaration: each native command pinned to
     /// the descriptor `descriptor_hash` names for its operation.

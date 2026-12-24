@@ -184,6 +184,7 @@
     "device_managed": "O nome da nuvem não pode ser alterado.",
     "device_offline": "O dispositivo está offline.",
     "not_a_paired_device": "A nuvem não pode ser acessada diretamente.",
+    "restricted_device": "Este dispositivo é restrito e não pode ser usado para isso.",
     "conversation_not_found": "A conversa não foi encontrada.",
     "block_not_found": "Essa parte da conversa não foi encontrada.",
     "transcript_changed": "A conversa mudou. Recarregue-a para continuar.",

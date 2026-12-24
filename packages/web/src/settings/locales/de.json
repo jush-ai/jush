@@ -7,6 +7,7 @@
     "revokeFailed": "Gerät konnte nicht entkoppelt werden",
     "renameFailed": "Gerät konnte nicht umbenannt werden",
     "routeFailed": "Route konnte nicht geändert werden",
+    "accessFailed": "Zugriff konnte nicht geändert werden",
     "elevateFailed": "Administratorrechte konnten nicht angefordert werden",
     "elevationUnavailable": "Keine Abfrage angezeigt",
     "elevationUnavailableMessage": "Windows kann auf {device} gerade keine Abfrage anzeigen.",

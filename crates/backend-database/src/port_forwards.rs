@@ -51,6 +51,10 @@ pub enum PortForwardRefusal {
     /// A device that is not one of the user's devices.
     #[error("No such device")]
     NoSuchDevice,
+    /// A restricted device cannot listen on a port forward and initiate
+    /// outbound connections to another device.
+    #[error("Restricted devices cannot listen on port forwards")]
+    RestrictedListenDevice,
 }
 
 /// What a change answers: the forward as stored, or why it was not.
@@ -108,6 +112,18 @@ pub(crate) fn is_device(transaction: &Transaction<'_>, user: &UserId, device: &D
     )?)
 }
 
+/// Whether `device` is marked restricted.
+fn is_restricted(transaction: &Transaction<'_>, user: &UserId, device: &DeviceId) -> Result<bool, StorageError> {
+    Ok(transaction
+        .query_row(
+            "SELECT restricted FROM devices WHERE id = ?1 AND user_id = ?2",
+            params![device.as_str(), user.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some_and(|flag| flag != 0))
+}
+
 impl ControlService {
     /// The user's forwards, oldest first.
     pub async fn port_forwards(&self, user: UserId) -> Result<Vec<PortForwardRecord>, StorageError> {
@@ -158,6 +174,9 @@ impl ControlService {
                     return Ok(Err(PortForwardRefusal::NoSuchDevice));
                 }
             }
+            if is_restricted(&transaction, &user, &listen_device)? {
+                return Ok(Err(PortForwardRefusal::RestrictedListenDevice));
+            }
             let address = change.connect_address.clone().unwrap_or_else(|| {
                 ForwardAddress::try_from(DEFAULT_ADDRESS.to_owned()).expect("the default address is one")
             });
@@ -197,6 +216,7 @@ impl ControlService {
             let Some(mut forward) = by_id(&transaction, &user, &id)? else {
                 return Ok(Err(PortForwardRefusal::NotFound));
             };
+            let listen_changed = change.listen_device.is_some();
             if let Some(device) = change.listen_device {
                 forward.listen_device = device;
             }
@@ -216,6 +236,13 @@ impl ControlService {
                 if !is_device(&transaction, &user, device)? {
                     return Ok(Err(PortForwardRefusal::NoSuchDevice));
                 }
+            }
+            // Turning off an existing forward on a now-restricted listener stays
+            // allowed; enabling it or assigning a restricted listener is refused.
+            if (forward.enabled || listen_changed)
+                && is_restricted(&transaction, &user, &forward.listen_device)?
+            {
+                return Ok(Err(PortForwardRefusal::RestrictedListenDevice));
             }
             transaction.execute(
                 "UPDATE port_forwards SET listen_device_id = ?3, listen_port = ?4,

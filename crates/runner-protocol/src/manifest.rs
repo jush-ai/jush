@@ -93,6 +93,37 @@ impl Manifest {
         })
     }
 
+    /// Returns a copy of this manifest with every RPC leaf dropped (recording
+    /// each dropped leaf or emptied group under `refusal` in its parent's
+    /// `disabled` map) and unused package descriptors pruned. Returns `None`
+    /// when no native commands remain.
+    pub fn native_only(&self, refusal: &str) -> Result<Option<Self>, ManifestError> {
+        let mut roots = BTreeMap::new();
+        let mut used = HashSet::new();
+        for (name, root) in &self.roots {
+            if let Some(tree) = root.tree.native_only(refusal) {
+                for binding in tree.leaves().into_iter().filter_map(|leaf| leaf.binding()) {
+                    used.insert(binding.descriptor_hash.clone());
+                }
+                roots.insert(name.clone(), Root { tree });
+            }
+        }
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let packages: BTreeMap<String, PackageDescriptor> = self
+            .packages
+            .iter()
+            .filter(|(digest, _)| used.contains(digest.as_str()))
+            .map(|(digest, descriptor)| (digest.clone(), descriptor.clone()))
+            .collect();
+        Ok(Some(Self {
+            hash: hash(&roots, &packages)?,
+            roots,
+            packages,
+        }))
+    }
+
     /// Decodes a manifest and verifies it: each descriptor matches the digest
     /// it is filed under and package ids are unique, each root names its
     /// tree, each tree follows the declaration rules, each native command's

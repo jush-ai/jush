@@ -399,6 +399,7 @@ function resetShortcuts() {
     :claim-device="devices.claim"
     @show="devices.shown.value = $event"
     @set-route="devices.setRoute"
+    @set-restricted="devices.setRestricted"
     @try-now="devices.tryNow"
     @measure="devices.measure"
     @revoke="revokeDevice"

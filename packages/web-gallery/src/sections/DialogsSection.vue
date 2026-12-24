@@ -26,6 +26,7 @@ import AddSkillSourceDialog from '@jush-ai/plugin-skills/AddSkillSourceDialog.vu
 import { galleryDevices } from '../fixtures/devices'
 import type { AddSourceAnswer, SettingsSkillDevice } from '@jush-ai/plugin-skills/types'
 import type { SettingsModelDraft, SettingsVendor } from '@jush-ai/web-ui/settings/types'
+import DeviceAllowFullAccessDialog from '@jush-ai/web-ui/devices/DeviceAllowFullAccessDialog.vue'
 import DevicePairingDialog from '@jush-ai/web-ui/devices/DevicePairingDialog.vue'
 import DeviceRenameDialog from '@jush-ai/web-ui/devices/DeviceRenameDialog.vue'
 import DeviceRevokeDialog from '@jush-ai/web-ui/devices/DeviceRevokeDialog.vue'
@@ -393,7 +394,7 @@ const modelSearches: { variant: string; startText?: string; adding?: boolean; er
   { variant: 'adding the model chosen', adding: true },
   { variant: 'refused', error: requestFailure('The provider is busy. Try again in a moment.') },
 ]
-const pairingPhases: { variant: string; phase: PairingPhase; replacing?: string; installCommands?: DeviceInstallCommands }[] = [
+const pairingPhases: { variant: string; phase: PairingPhase; replacing?: string; replacingRestricted?: boolean; installCommands?: DeviceInstallCommands }[] = [
   { variant: 'start the runner', phase: { kind: 'setup' } },
   {
     variant: 'start the runner · development backend over http',
@@ -404,6 +405,7 @@ const pairingPhases: { variant: string; phase: PairingPhase; replacing?: string;
   { variant: 'pairing', phase: { kind: 'pairing' } },
   { variant: 'connected', phase: { kind: 'done', device: { id: 'demo-device', name: 'alex-mbp' } } },
   { variant: 'replace device · start the runner', phase: { kind: 'setup' }, replacing: 'build-01' },
+  { variant: 'replace restricted device · enter the code', phase: { kind: 'code' }, replacing: 'gpu-worker', replacingRestricted: true },
   { variant: 'replace device · connected', phase: { kind: 'done', device: { id: 'build', name: 'build-01' } }, replacing: 'build-01' },
 ]
 /** Each pairing specimen's phase: Next and Back move it, as the product's do; Open puts it back. */
@@ -794,10 +796,11 @@ const resetPhases: {
                 :install-commands="item.installCommands ?? demoInstallCommands"
                 :phase="pairingShown[index]!"
                 :replacing="item.replacing ?? null"
+                :replacing-restricted="Boolean(item.replacingRestricted)"
                 @close="close"
                 @next="pairingShown[index] = { kind: 'code' }"
                 @back="pairingShown[index] = { kind: 'setup' }"
-                @submit="(code) => productWould(item.replacing ? `Replace ${item.replacing} with Code ${code}` : `Pair the device with Code ${code}`)"
+                @submit="(code, restricted) => productWould(item.replacing ? `Replace ${item.replacing} (${restricted ? 'restricted' : 'full'}) with Code ${code}` : `Pair the ${restricted ? 'restricted' : 'full'} device with Code ${code}`)"
               />
             </GalleryDialogFrame>
           </GallerySpecimen>
@@ -806,6 +809,21 @@ const resetPhases: {
     </template>
 
     <template v-if="view === 'devices'">
+      <GallerySection title="Allow Full Access" note="Asked before a restricted paired device is promoted to full access. Switching Full to Restricted applies immediately without confirmation.">
+        <div class="grid items-start gap-6 lg:grid-cols-2">
+          <GallerySpecimen wide variant="restricted device">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <DeviceAllowFullAccessDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                device="gpu-worker"
+                @close="close"
+                @confirm="finishSlowly(close, 'Allow full access for gpu-worker')"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+        </div>
+      </GallerySection>
       <GallerySection title="Revoke Device" note="Asked before a device is revoked. The projects on it go with it, each named by its directory with its location beside it, so two of one name differ; their files and conversations stay. A device without projects is asked about plainly.">
         <div class="grid items-start gap-6 lg:grid-cols-2">
           <GallerySpecimen v-for="item in revokeConfirmations" :key="item.variant" wide :variant="item.variant">

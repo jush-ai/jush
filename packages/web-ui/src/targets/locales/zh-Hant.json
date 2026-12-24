@@ -4,7 +4,8 @@
     "runOn": "執行於",
     "addDevice": "新增裝置…",
     "attached": "已附加",
-    "detach": "取消附加"
+    "detach": "取消附加",
+    "restricted": "受限"
   },
   "lock": {
     "archived": "此對話已封存。",

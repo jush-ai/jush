@@ -47,6 +47,8 @@ export interface ForwardDevice {
   name: string
   kind: TargetKind
   state: DeviceState
+  /** Restricted devices cannot listen on port forwards, only accept forwarded connections. */
+  restricted?: boolean
   /** A device's mark, with the number it shows (`shownMark`); null for the Cloud. */
   mark: DeviceMark | null
 }

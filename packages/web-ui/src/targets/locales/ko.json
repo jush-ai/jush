@@ -4,7 +4,8 @@
     "runOn": "실행 위치",
     "addDevice": "기기 추가…",
     "attached": "연결됨",
-    "detach": "연결 해제"
+    "detach": "연결 해제",
+    "restricted": "제한됨"
   },
   "lock": {
     "archived": "이 대화는 보관되었습니다.",

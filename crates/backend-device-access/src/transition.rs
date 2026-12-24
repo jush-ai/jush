@@ -149,6 +149,9 @@ pub enum ChangeRefusal {
     /// The device to attach is the conversation's primary device.
     #[error("That device is the conversation's primary device")]
     DeviceIsPrimary,
+    /// A restricted device cannot be a conversation's primary device.
+    #[error("Restricted devices cannot be a conversation's primary device; attach the device and run commands with `shell(device: ...)`")]
+    RestrictedDevice,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -173,6 +176,7 @@ impl ChangeRefusal {
             Self::DeviceFailed(_) => (ErrorCode::DeviceOperationFailed, 502),
             Self::Conflict => (ErrorCode::TargetConflict, 409),
             Self::DeviceIsPrimary => (ErrorCode::DeviceIsPrimary, 409),
+            Self::RestrictedDevice => (ErrorCode::RestrictedDevice, 409),
             Self::Runtime(_) | Self::Storage(_) | Self::Cancelled => (ErrorCode::OperationFailed, 500),
         }
     }
@@ -185,6 +189,7 @@ impl From<Unselectable> for ChangeRefusal {
             Unselectable::WorkspaceNotFound => Self::WorkspaceNotFound,
             Unselectable::DeviceNotFound => Self::DeviceNotFound,
             Unselectable::HomeUnknown => Self::DeviceHomeUnknown,
+            Unselectable::RestrictedDevice => Self::RestrictedDevice,
         }
     }
 }

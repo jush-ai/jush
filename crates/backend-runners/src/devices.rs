@@ -844,6 +844,7 @@ impl Devices {
             autostart_unavailable: device.autostart_unavailable,
             elevation: device.elevation,
             ephemeral: device.ephemeral,
+            restricted: device.restricted,
         }
     }
 

@@ -250,6 +250,8 @@ export interface Device extends DeviceReport {
   elevationPrompt: boolean
   /** Whether this paired device is revoked automatically after staying offline for 10 minutes. */
   ephemeral: boolean
+  /** Whether this paired device is attach-only and denied all backend account RPCs. */
+  restricted: boolean
   /** Its mark, with the number it shows (`deviceMarkOf`); null for the Cloud. */
   mark: DeviceMark | null
 }

@@ -31,7 +31,9 @@
     "offline": "{name} está sin conexión.",
     "removed": "Dispositivo eliminado",
     "removedLabel": "Dispositivo eliminado",
-    "removedDetail": "El dispositivo que la obtuvo ya no está vinculado. Elige otro para obtenerla."
+    "removedDetail": "El dispositivo que la obtuvo ya no está vinculado. Elige otro para obtenerla.",
+    "restrictedLabel": "Dispositivo restringido",
+    "restrictedDetail": "{name} está restringido y no puede obtener actualizaciones. Elige otro dispositivo o el servidor."
   },
   "skill": {
     "warning": "Advertencia",
@@ -84,6 +86,7 @@
     "workspace_not_found": "Este espacio de trabajo ya no existe.",
     "ssh_needs_device": "Una dirección SSH necesita uno de tus dispositivos para obtenerla.",
     "fetcher_offline": "{name} está sin conexión.",
-    "fetcher_not_found": "Ese dispositivo ya no está vinculado."
+    "fetcher_not_found": "Ese dispositivo ya no está vinculado.",
+    "restricted_device": "{name} está restringido y no puede obtener skills."
   }
 }

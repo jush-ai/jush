@@ -244,16 +244,22 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
         let call_id = call.call_id.clone();
         let job_id = call.job_id.clone();
         let began = tokio::time::Instant::now();
-        let origin = tokio::select! {
-            origin = origin_of(&relaying, &call.job_id) => origin,
-            () = entry.stopped.cancelled() => Err(entry
-                .cause()
-                .map_or_else(|| "rpc call ended".to_owned(), |cause| cause.text().to_owned())),
-        };
-        let no_origin = origin.is_err();
-        let ran = match origin {
-            Ok(origin) => run(&relaying, call, origin, &entry).await,
-            Err(error) => Err(Ended::Failed(error)),
+        let restricted = relaying.jobs.is_restricted();
+        let (no_origin, ran) = if restricted {
+            (false, Err(Ended::Failed(crate::RESTRICTED_RPC_REFUSAL.to_owned())))
+        } else {
+            let origin = tokio::select! {
+                origin = origin_of(&relaying, &call.job_id) => origin,
+                () = entry.stopped.cancelled() => Err(entry
+                    .cause()
+                    .map_or_else(|| "rpc call ended".to_owned(), |cause| cause.text().to_owned())),
+            };
+            let no_origin = origin.is_err();
+            let ran = match origin {
+                Ok(origin) => run(&relaying, call, origin, &entry).await,
+                Err(error) => Err(Ended::Failed(error)),
+            };
+            (no_origin, ran)
         };
         let (outcome, reason, exit) = match (&ran, entry.cause()) {
             (Ok(code), _) => ("ok", None, Some(*code)),
@@ -264,6 +270,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
                 Some(if text.contains("disconnected") { "runner_disconnected" } else { "ended" }),
                 None,
             ),
+            (Err(Ended::Failed(_)), None) if restricted => ("refused", Some("restricted"), None),
             (Err(Ended::Failed(_)), None) if no_origin => ("refused", Some("no_origin"), None),
             (Err(Ended::Failed(_)), None) => ("failed", Some("handler_failed"), None),
         };

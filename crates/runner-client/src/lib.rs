@@ -42,6 +42,9 @@ mod runner_socket;
 #[cfg(feature = "edge")]
 mod stream_pipe;
 
+/// The refusal shown when a restricted device attempts to invoke an account RPC command.
+pub const RESTRICTED_RPC_REFUSAL: &str = "restricted devices cannot run account commands";
+
 pub use device_jobs::{CLOUD_RESTARTED, DeviceJobs, Hello, NEVER_RECEIVED, RUNNER_RESTARTED, UPGRADED};
 pub use file_watch::{DeviceEvent, DeviceSubscriber};
 pub use link::{

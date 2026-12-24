@@ -154,6 +154,9 @@ impl LinkPolicy for ShardPolicy {
             // refused. A conversation that cannot be read is refused by what
             // the call then needs.
             let shard = self.shard()?;
+            if shard.devices().jobs(&self.device).is_restricted() {
+                return Err(jush_runner_client::RESTRICTED_RPC_REFUSAL.to_owned());
+            }
             let Ok(conversation) = ConversationId::try_from(conversation) else {
                 return Ok(());
             };

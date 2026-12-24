@@ -1007,6 +1007,7 @@
       "throughDevice": "リクエストは {device} から送信され、そのネットワークからエンドポイントにアクセスします。",
       "throughDeviceSubscription": "リクエストは {device} から送信されます。",
       "throughOffline": "{device} はオフラインです。接続されるまでリクエストは失敗します。",
+      "throughRestricted": "{device} は制限モードのためリクエストを中継できません。別のデバイスかサーバーを選んでください。",
       "throughRemoved": "削除されたデバイス",
       "throughRemovedDescription": "デバイスは削除されました。別のデバイスを選ぶまでリクエストは失敗します。",
       "throughProxyIncomplete": "未完了のプロキシ"

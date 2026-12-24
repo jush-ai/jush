@@ -67,6 +67,9 @@ struct Installer {
     synced: Option<(WeakLink, String)>,
     /// Whether a task passes over the device now.
     running: bool,
+    /// Cancels an in-flight pass when sets or device access change, so a
+    /// stale pass cannot finish writing directories after restriction.
+    cancel: CancellationToken,
     /// A wake for that task: a set or the device's connection changed.
     wake: Rc<Notify>,
 }
@@ -139,6 +142,17 @@ impl dyn DeviceShard + '_ {
             return Err(ReadFilesError::Moved);
         }
         let access = self.admit_stream(id, device, Attention::Looks, cancel).await?;
+        // Never load project instructions, workflows, or device skills from a
+        // restricted device into the model's privileged prompt blocks.
+        if self
+            .control()
+            .device(access.device.clone())
+            .await
+            .map_err(DeviceAccessError::Storage)?
+            .is_some_and(|record| record.restricted)
+        {
+            return Err(ReadFilesError::NotRunning);
+        }
         let waits = Waits::until_ended(cancel, &access.open.ended);
         let found = waits.wait(read_device_files(&access.admitted.device, &self.blobs(), reads)).await?;
         Ok(found.map_err(DeviceAccessError::Device)?)
@@ -246,11 +260,16 @@ impl dyn DeviceShard + '_ {
             let installer = devices.entry(device.clone()).or_default();
             if installer.running {
                 if now {
+                    // Cancel any in-flight pass immediately so stale writes
+                    // stop before the fresh pass runs.
+                    installer.cancel.cancel();
+                    installer.cancel = CancellationToken::new();
                     installer.wake.notify_one();
                 }
                 return;
             }
             installer.running = true;
+            installer.cancel = CancellationToken::new();
             installer.wake.clone()
         };
         let shard = self.this();
@@ -268,7 +287,23 @@ async fn install_until_done(shard: Rc<dyn DeviceShard>, device: DeviceId, wake: 
     loop {
         // A wake before this pass is one it answers.
         let _ = wake.notified().now_or_never();
-        match pass(&*shard, &device).await {
+        let cancel = shard
+            .plugin_installs()
+            .devices
+            .borrow()
+            .get(&device)
+            .map(|installer| installer.cancel.clone())
+            .unwrap_or_default();
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                pause = FIRST_RETRY;
+                continue;
+            }
+            () = shard.closed() => break,
+            result = pass(&*shard, &device) => result,
+        };
+        match outcome {
             Ok(()) => pause = FIRST_RETRY,
             Err(error) => {
                 tracing::warn!(
@@ -313,15 +348,25 @@ async fn pass(shard: &dyn DeviceShard, device: &DeviceId) -> Result<(), String> 
     let Some(link) = shard.devices().link(device) else {
         return Ok(());
     };
-    let record = shard
+    let Some(record) = shard
         .control()
         .device(device.clone())
         .await
-        .map_err(|error| error.to_string())?;
-    if record.is_none_or(|record| record.machine.is_some_and(ManagedMachine::runs_accounts)) {
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    if record.machine.is_some_and(ManagedMachine::runs_accounts) {
         return Ok(());
     }
-    let sets = shard.directory_sets().await?;
+    // Restricted devices receive no plugin/skill directories; syncing empty
+    // sets also removes any directories previously installed before restriction.
+    let mut sets = shard.directory_sets().await?;
+    if record.restricted {
+        for (_, set) in &mut sets {
+            set.clear();
+        }
+    }
     let workspaces = shard
         .control()
         .device_workspaces(device.clone())

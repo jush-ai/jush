@@ -89,6 +89,9 @@ function choose(device: DeviceChoice) {
  * takes it back whatever its state.
  */
 function chooseAttached(device: MenuDevice) {
+  if (device.restricted) {
+    return
+  }
   if (device.kind === 'cloud') {
     choose({ kind: 'cloud' })
   } else if (device.state === 'online') {
@@ -159,6 +162,7 @@ function connect() {
             :key="device.id"
             :icon="targetGlyph(device)"
             :label="device.name"
+            :value="device.restricted ? t('menu.restricted') : undefined"
             :faded="device.kind === 'device' && device.state !== 'online'"
             :disabled="!!locked"
             :disabled-reason="locked ? MOVE_LOCK_REASON[locked] : undefined"

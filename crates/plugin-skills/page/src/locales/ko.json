@@ -31,7 +31,9 @@
     "offline": "{name}이(가) 오프라인입니다.",
     "removed": "제거된 기기",
     "removedLabel": "기기 제거됨",
-    "removedDetail": "가져오던 기기가 더 이상 페어링되어 있지 않습니다. 가져올 다른 기기를 선택하십시오."
+    "removedDetail": "가져오던 기기가 더 이상 페어링되어 있지 않습니다. 가져올 다른 기기를 선택하십시오.",
+    "restrictedLabel": "제한된 기기",
+    "restrictedDetail": "{name}은(는) 제한 모드여서 업데이트를 가져올 수 없습니다. 다른 기기나 서버를 선택하세요."
   },
   "skill": {
     "warning": "경고",
@@ -84,6 +86,7 @@
     "workspace_not_found": "이 워크스페이스는 더 이상 없습니다.",
     "ssh_needs_device": "SSH 주소는 기기에서 가져와야 합니다.",
     "fetcher_offline": "{name}이(가) 오프라인입니다.",
-    "fetcher_not_found": "이 기기는 더 이상 페어링되어 있지 않습니다."
+    "fetcher_not_found": "이 기기는 더 이상 페어링되어 있지 않습니다.",
+    "restricted_device": "{name}은(는) 제한 모드여서 스킬을 가져올 수 없습니다."
   }
 }

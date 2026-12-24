@@ -615,6 +615,7 @@ useAppShortcuts(
           :overlay-store="appOverlayStore"
           :install-commands="installCommands"
           :phase="pairing.phase.value"
+          :allow-restricted="resources.pairingRequest?.allowRestricted ?? true"
           @close="resources.pairingRequest = null"
           @next="pairing.phase.value = { kind: 'code' }"
           @back="pairing.phase.value = { kind: 'setup' }"

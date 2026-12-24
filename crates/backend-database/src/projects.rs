@@ -128,6 +128,8 @@ pub enum ProjectCreation {
     /// The directory is the device's home, which holds the conversations
     /// outside projects.
     Home,
+    /// A restricted device cannot hold a project.
+    RestrictedDevice,
 }
 
 impl ControlService {
@@ -191,6 +193,9 @@ impl ControlService {
             let Some(record) = device_in(&transaction, &device)?.filter(|record| record.user == user) else {
                 return Ok(ProjectCreation::DeviceNotFound);
             };
+            if record.restricted {
+                return Ok(ProjectCreation::RestrictedDevice);
+            }
             let paths = record.platform.paths();
             let path = directory(paths, &path);
             let home = match record.kind {

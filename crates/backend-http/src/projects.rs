@@ -88,6 +88,13 @@ pub(super) async fn create(
                     "No such device",
                 ));
             }
+            ProjectCreation::RestrictedDevice => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    ErrorCode::RestrictedDevice,
+                    "A restricted device cannot hold a project",
+                ));
+            }
             ProjectCreation::WorkspaceNotFound => return Err(workspace_not_found()),
         }
         }

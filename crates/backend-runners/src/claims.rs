@@ -62,6 +62,10 @@ pub struct ClaimOptions {
     pub replace: Option<DeviceId>,
     /// Revoke the device automatically after staying offline past the grace window.
     pub ephemeral: bool,
+    /// Mark the device restricted (attach-only, no backend RPC commands, no
+    /// outbound port forwards, no synced skills, no skill fetching, and no
+    /// provider request routing). Sticky when replacing a restricted device.
+    pub restricted: bool,
 }
 
 /// Why a claim paired no device.

@@ -1010,6 +1010,9 @@ const endpointFault = ref<string | null>(null)
 watch(selectedId, () => {
   endpointFault.value = null
 })
+/** Devices selectable for routing provider requests: restricted devices are omitted. */
+const selectableDevices = computed(() => (props.devices ?? []).filter((device) => !device.restricted))
+
 /** The Device the entry's requests go out from; null for the server, and for a device the page does not list. */
 function throughOf(provider: SettingsProviderEntry): MenuDevice | null {
   return provider.throughDevice ? props.devices?.find((device) => device.id === provider.throughDevice) ?? null : null
@@ -1046,8 +1049,9 @@ function throughDescriptions(provider: SettingsProviderEntry): { text: string; s
   // A subscription has no endpoint of the user's to reach.
   const online = provider.kind === 'subscription' ? 'providers.connection.throughDeviceSubscription' : 'providers.connection.throughDevice'
   return [
-    { text: t(online, { device: device.name }), shown: device.state === 'online' },
-    { text: t('providers.connection.throughOffline', { device: device.name }), shown: device.state !== 'online' },
+    { text: t(online, { device: device.name }), shown: !device.restricted && device.state === 'online' },
+    { text: t('providers.connection.throughOffline', { device: device.name }), shown: !device.restricted && device.state !== 'online' },
+    { text: t('providers.connection.throughRestricted', { device: device.name }), shown: Boolean(device.restricted) },
     { text: removed, shown: false },
   ]
 }
@@ -1203,9 +1207,9 @@ function endpointDescription(provider: SettingsProviderEntry): string | undefine
                   provider.throughDevice && emit('change', provider, { throughDevice: null })
                 "
               />
-              <MenuDivider v-if="devices?.length" />
+              <MenuDivider v-if="selectableDevices.length" />
               <MenuItem
-                v-for="device in devices ?? []"
+                v-for="device in selectableDevices"
                 :key="device.id"
                 :icon="targetGlyph(device)"
                 :label="device.name"

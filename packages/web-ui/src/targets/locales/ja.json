@@ -4,7 +4,8 @@
     "runOn": "実行先",
     "addDevice": "デバイスを追加…",
     "attached": "接続済み",
-    "detach": "接続を解除"
+    "detach": "接続を解除",
+    "restricted": "制限付き"
   },
   "lock": {
     "archived": "このチャットはアーカイブされています。",

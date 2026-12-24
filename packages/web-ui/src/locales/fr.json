@@ -184,6 +184,7 @@
     "device_managed": "Le nom du cloud ne peut pas être modifié.",
     "device_offline": "L’appareil est hors ligne.",
     "not_a_paired_device": "Le cloud n’est pas joignable directement.",
+    "restricted_device": "Cet appareil est restreint et ne peut pas être utilisé pour cela.",
     "conversation_not_found": "La conversation est introuvable.",
     "block_not_found": "Cette partie de la conversation est introuvable.",
     "transcript_changed": "La conversation a changé. Rechargez-la pour continuer.",

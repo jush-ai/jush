@@ -449,6 +449,11 @@ pub enum ErrorCode {
     /// The server has proxies, and a sign-in names neither the server nor
     /// one of them.
     ChooseThrough,
+    /// The device is restricted and cannot be used for this operation, such as
+    /// serving as a conversation's primary device, holding a project,
+    /// listening on a port forward, fetching skills, or routing provider
+    /// requests.
+    RestrictedDevice,
 }
 
 serde_plain::derive_display_from_serialize!(ErrorCode);

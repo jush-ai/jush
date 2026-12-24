@@ -569,6 +569,10 @@ impl State {
         let devices = port.devices().await?;
         match devices.iter().find(|device| device.id == *fetcher) {
             None => Err(PluginError::refused("fetcher_not_found", "The device that fetches the source is not paired")),
+            Some(device) if device.restricted => Err(PluginError::refused(
+                "restricted_device",
+                format!("{} is restricted and cannot fetch skills", device.name),
+            )),
             Some(device) if !device.online => {
                 Err(PluginError::refused("fetcher_offline", format!("{} is offline", device.name)))
             }
@@ -801,6 +805,15 @@ impl State {
             if source.fetcher != fetcher {
                 return Ok(Fetched::Superseded);
             }
+            if let Some(ref device_id) = fetcher {
+                let devices = port.devices().await?;
+                if !devices
+                    .iter()
+                    .any(|device| device.id == *device_id && !device.restricted)
+                {
+                    return Ok(Fetched::Superseded);
+                }
+            }
             let now = self.clock.now();
             let recorded = match &outcome {
                 Ok(fetched) => sources::fetched(&all, id, fetched, now),
@@ -892,8 +905,13 @@ impl State {
     async fn check_due(self: &Rc<Self>, port: &PluginPort) -> Result<(), PluginError> {
         // Read before the sources, so no fetch ends unseen between reading
         // them and starting one.
-        let online: Vec<DeviceId> =
-            port.devices().await?.into_iter().filter(|device| device.online).map(|device| device.id).collect();
+        let online: Vec<DeviceId> = port
+            .devices()
+            .await?
+            .into_iter()
+            .filter(|device| device.online && !device.restricted)
+            .map(|device| device.id)
+            .collect();
         let (all, _) = self.sources(port).await?;
         let now = self.clock.now();
         let mut due: Vec<(String, String)> = Vec::new();

@@ -85,6 +85,7 @@
     "notReported": "Noch nicht gemeldet",
     "runner": "Runner",
     "runnerUpdates": "Er aktualisiert sich bei der nächsten Verbindung selbst.",
+    "access": "Zugriff",
     "lifecycle": "Lebensdauer",
     "ephemeral": "Temporär",
     "ephemeralValue": "Temporär · Wird nach 10 Min. offline entkoppelt",
@@ -152,7 +153,19 @@
     "replaceSetupHint": "Starte den Runner auf dem neuen Gerät, um „{device}“ zu ersetzen. Name, Projekte und Konversationen bleiben erhalten; der bisherige Runner entfernt sich selbst, falls er verbunden ist.",
     "replaceCodeHint": "Gib den Kopplungscode ein, den der neue Runner ausgegeben hat.",
     "replaceDoneHint": "Das neue Gerät hat den Platz von „{device}“ übernommen und ist einsatzbereit.",
-    "replaceAction": "Gerät ersetzen"
+    "replaceAction": "Gerät ersetzen",
+    "access": "Zugriff"
+  },
+  "access": {
+    "full": "Voll",
+    "restricted": "Eingeschränkt",
+    "fullDescription": "Befehle auf diesem Gerät können dein Konto, Zugangsdaten und andere Geräte verwenden.",
+    "restrictedDescription": "Kann keine Kontobefehle ausführen, keine Zugangsdaten lesen, keine anderen Geräte erreichen und keine synchronisierten Skills empfangen."
+  },
+  "allowFull": {
+    "title": "Vollen Zugriff für „{device}“ erlauben?",
+    "action": "Vollen Zugriff erlauben",
+    "body": "Befehle auf diesem Gerät können deine Zugangsdaten lesen, deine anderen Geräte erreichen und auf deine Unterhaltungen zugreifen. Erlaube vollen Zugriff nur auf Computern, denen du vertraust."
   },
   "revoke": {
     "title": "Dieses Gerät entkoppeln?",

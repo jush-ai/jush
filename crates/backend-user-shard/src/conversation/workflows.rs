@@ -392,6 +392,17 @@ impl Shard {
         directory: &str,
     ) -> Result<KeptWorkflowList, DeviceWorkflowsRefusal> {
         let control = &self.services().control;
+        if control
+            .device(device.clone())
+            .await
+            .map_err(DeviceWorkflowsRefusal::Storage)?
+            .is_some_and(|record| record.restricted)
+        {
+            return Ok(KeptWorkflowList::Read {
+                list: ConversationWorkflows { directory: None, unavailable: None, workflows: Vec::new() },
+                read_at: self.services().clock.now(),
+            });
+        }
         let stored = control
             .device_workflows(device.clone(), directory.to_owned())
             .await
