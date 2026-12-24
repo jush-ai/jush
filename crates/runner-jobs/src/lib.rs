@@ -21,4 +21,5 @@ pub mod job_directories;
 pub mod job_media;
 pub mod kept_output;
 pub mod scratch;
+mod start_record;
 pub mod tasks;

@@ -33,6 +33,7 @@ use crate::job_directories::{JobDirectories, JobDirectory, Running, StreamLength
 use crate::job_media::{Arrival, JobMedia, MEDIA_DIRECTORY};
 use crate::kept_output::{KeptOutput, Reopened};
 use crate::scratch::{SCRATCH_ENV, Scratch};
+use crate::start_record;
 use crate::{
     commands::{
         contexts::{self, ContextLease, ContextPaths, ContextTable, ExecutionContext, PinnedManifest},
@@ -73,7 +74,8 @@ pub enum WorkId {
 }
 
 /// What a shell job's directory says of the job, which its start writes, for
-/// a runner that takes the job over (`JobTable::reattach`).
+/// a runner that takes the job over (`JobTable::reattach`), in the form
+/// [`start_record`] gives it on disk.
 #[derive(Serialize, Deserialize)]
 struct StartRecord {
     job: String,
@@ -367,7 +369,9 @@ impl JobTable {
     /// it cannot take over is left as it is.
     pub async fn reattach(&mut self, path: PathBuf, contexts: &mut ContextTable) -> io::Result<String> {
         let bytes = tokio::fs::read(path.join(START_RECORD)).await?;
-        let record: StartRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let mut record: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        start_record::read(&mut record);
+        let record: StartRecord = serde_json::from_value(record).map_err(io::Error::other)?;
         let id = record.job.clone();
         let key = WorkId::Job(id.clone());
         if self.entries.contains_key(&key) {
@@ -775,6 +779,8 @@ impl JobConfig {
                 };
                 // A runner that starts next takes the job over by what the
                 // record says (`JobTable::reattach`).
+                let mut record = serde_json::to_value(&record).map_err(io::Error::other)?;
+                start_record::write(&mut record);
                 let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
                 tokio::fs::write(path.join(START_RECORD), bytes).await?;
                 let child = self
