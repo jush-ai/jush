@@ -1,5 +1,7 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { MediaSource } from '@jush-ai/protocol'
+import { declaredSize } from '../../files/thumbnail'
+import { FULL_SRC_ATTRIBUTE, imageFullSrc } from '../media-source'
 import { copiedStoredFileSchema, type CopiedMessage } from '../message-input/copied-message'
 import { ATTACHMENT_FILE_ATTRIBUTE } from '../../markdown/render'
 import { ATTACHMENT_MARK } from '../../markdown/user-markdown'
@@ -53,10 +55,18 @@ function attachmentOf(image: HTMLImageElement): KeptPicture | null {
 }
 
 /**
- * The picture's size as it shows, which a tile of it is laid out by before its
- * bytes arrive.
+ * The picture's original size in pixels, from its rendered metadata when
+ * present; never falls back to a thumbnail element's natural dimensions.
  */
 function sizeOf(image: HTMLImageElement): { width?: number; height?: number } {
+  const { width, height } = image.dataset
+  if (width !== undefined && height !== undefined) {
+    const declared = declaredSize({ width: Number(width), height: Number(height) })
+    if (declared)
+      return declared
+  }
+  if (image.hasAttribute(FULL_SRC_ATTRIBUTE))
+    return {}
   return image.naturalWidth > 0 ? { width: image.naturalWidth, height: image.naturalHeight } : {}
 }
 
@@ -69,7 +79,7 @@ export async function pictureSource(image: HTMLImageElement, keep: KeepPicture |
   const attachment = attachmentOf(image)
   if (attachment)
     return { type: 'ref', ref: attachment.sha256, mediaType: attachment.mediaType, ...sizeOf(image) }
-  const src = image.currentSrc || image.src
+  const src = imageFullSrc(image)
   if (!keep)
     return { type: 'url', url: src }
   try {
@@ -97,7 +107,7 @@ export async function pictureWords(image: HTMLImageElement, keep: KeepPicture | 
   const attachment = attachmentOf(image)
   if (attachment)
     return file(attachment)
-  const src = image.currentSrc || image.src
+  const src = imageFullSrc(image)
   if (!keep)
     return { text: `![${name}](${src})`, files: [] }
   try {

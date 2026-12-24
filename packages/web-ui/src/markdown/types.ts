@@ -16,6 +16,8 @@ export interface MessageAttachment {
   mediaType: string
   /** Where its bytes load from, shown as its media type. */
   url: string
+  /** Where its WebP thumbnail loads from for message tiles, when it is a raster image. */
+  thumbnailUrl?: string
   /** Its size in bytes. */
   size: number
   /**

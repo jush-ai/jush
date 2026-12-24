@@ -1,11 +1,13 @@
 //! The object store, on local disk or S3 through `object_store`, and the
-//! attachment and transcript media over it.
+//! attachment, transcript media, and derived WebP thumbnails over it.
 //!
-//! The crate holds no records other than the blobs'.
+//! The crate holds no records other than the blobs' and their derived
+//! thumbnails.
 
 pub mod blobs;
 pub mod local;
 pub mod store;
+pub mod thumbnails;
 
 /// Why an operation on the object store failed.
 #[derive(Debug, thiserror::Error)]

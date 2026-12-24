@@ -3,6 +3,7 @@ import { Copy, Download, ExternalLink, Globe, Link, Search, SquareArrowOutUpRigh
 import type { CopySource } from '../composables/useCopy'
 import type { Operation } from './operations'
 import { t as shared } from '../locales/text'
+import { imageFullSrc } from '../agent/media-source'
 import { t } from './locales/text'
 import { SYSTEM_PICTURE_MENUS } from './system-picture-menu'
 import type { SentenceText, TitleText } from './ui-text'
@@ -339,7 +340,7 @@ function contentGroup(el: Element, services: ContextMenuServices): ContextMenuGr
   }
   // An icon, which the page hides from assistive technology as decoration, is no picture to copy or save.
   if (el instanceof HTMLImageElement && el.currentSrc + el.src !== '' && !el.closest('[aria-hidden="true"]')) {
-    const src = el.currentSrc || el.src
+    const src = imageFullSrc(el)
     const name = el.alt || src.split(/[/?#]/).filter(Boolean).at(-1) || 'image'
     return [
       { icon: Copy, label: t('contextMenu.copyImage'), run: () => services.copyImage(el) },

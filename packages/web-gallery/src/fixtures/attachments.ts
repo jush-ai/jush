@@ -1,6 +1,7 @@
 import { ref } from 'vue'
 import type { ReplyPicture, UserContentBlock } from '@jush-ai/protocol'
 import type { AttachmentLookup, AttachmentOrigin } from '@jush-ai/web-ui/markdown/types'
+import { isThumbnailableImage } from '@jush-ai/web-ui/agent/media-source'
 import { galleryBlobSize, galleryBlobUrl, galleryBlobs } from './blobs'
 import { PROJECT_ROOT } from './project'
 import { GALLERY_DEVICE } from './devices'
@@ -115,7 +116,15 @@ export function galleryAttachment(id: string): AttachmentLookup {
     if (reached.state !== 'found')
       return reached
     const { attachment } = reached
-    return { state: 'found', attachment: { ...attachment, name: 'sign-in.png', url: unloadedImageReached.value ? attachment.url : '/fixtures/preview/not-answered.png' } }
+    return {
+      state: 'found',
+      attachment: {
+        ...attachment,
+        name: 'sign-in.png',
+        url: unloadedImageReached.value ? attachment.url : '/fixtures/preview/not-answered.png',
+        thumbnailUrl: unloadedImageReached.value ? attachment.thumbnailUrl : undefined,
+      },
+    }
   }
   const held = attachments[id]
   if (!held) {
@@ -127,6 +136,9 @@ export function galleryAttachment(id: string): AttachmentLookup {
       name: held.name,
       mediaType: held.mediaType,
       url: galleryBlobUrl(held.blob, held.mediaType),
+      ...(isThumbnailableImage(held.mediaType)
+        ? { thumbnailUrl: galleryBlobUrl(held.blob, held.mediaType, 'md') }
+        : {}),
       size: held.size,
       sha256: held.blob,
       ...galleryBlobSize(held.blob),

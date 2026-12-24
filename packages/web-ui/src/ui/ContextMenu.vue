@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { appOverlayStore } from '../overlay/appOverlay'
+import { imageFullSrc } from '../agent/media-source'
 import { useCopy, type CopySource } from '../composables/useCopy'
 import { downloadUrl } from '../files/download'
 import { isPhone } from './phone'
@@ -37,7 +38,7 @@ function copy(source: CopySource): void {
 
 /** The picture as PNG, the one image type every browser's clipboard takes. */
 async function pngOf(image: HTMLImageElement): Promise<Blob> {
-  const blob = await (await fetch(image.currentSrc || image.src)).blob()
+  const blob = await (await fetch(imageFullSrc(image))).blob()
   if (blob.type === 'image/png')
     return blob
   const bitmap = await createImageBitmap(blob)

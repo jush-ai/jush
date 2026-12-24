@@ -17,9 +17,11 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt as _;
 use jush_backend_blobs::blobs::UserBlobs;
+use jush_backend_blobs::thumbnails::ThumbnailOutcome;
 use jush_backend_device_access::transfer::RangeAnswer;
 use jush_backend_user_shard::services::Services;
 use jush_shared_types::BlobRef;
+use jush_web_api_protocol::attachments::ThumbnailSize;
 use jush_web_api_protocol::error::ErrorCode;
 
 use super::content::content_headers;
@@ -52,25 +54,61 @@ pub(super) async fn blob(
 }
 
 /// Streams a blob as a blob route answers it: as the media type the query's
-/// `type` asks for, and only the byte range the request asks for, without
-/// buffering the whole blob in memory.
+/// `type` asks for (or as a cached WebP thumbnail when `thumb` names a preset),
+/// and only the byte range the request asks for, without buffering the whole
+/// original blob in memory.
 pub(super) async fn stream_blob_answer(
     blobs: &UserBlobs,
     blob: &BlobRef,
     query: Option<&str>,
     request: &HeaderMap,
 ) -> Result<Option<Response>, ApiError> {
+    // `type` asks to see the bytes as that media type, and is not validated:
+    // one the page does not show in place leaves the blob a download.
+    let mut requested: Option<String> = None;
+    let mut thumb_raw: Option<String> = None;
+    if let Some(query) = query {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "type" && requested.is_none() {
+                requested = Some(value.into_owned());
+            } else if key == "thumb" && thumb_raw.is_none() {
+                thumb_raw = Some(value.into_owned());
+            }
+        }
+    }
+    let thumb = match thumb_raw.as_deref() {
+        None => None,
+        Some(raw) => Some(ThumbnailSize::parse(raw).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidQuery,
+                "Unknown thumbnail size",
+            )
+        })?),
+    };
+    let range = request.get(RANGE).and_then(|value| value.to_str().ok());
+
+    if let Some(preset) = thumb
+        && can_thumbnail_requested_type(requested.as_deref())
+    {
+        match blobs.thumbnail(blob, preset).await? {
+            ThumbnailOutcome::Missing => return Ok(None),
+            ThumbnailOutcome::Ready(bytes) => {
+                let part = RangeAnswer::of(range, bytes.len() as u64);
+                let mut headers = content_headers(Some("image/webp"), false, None);
+                headers.extend(part.headers());
+                return Ok(Some(match part.part_of(&bytes) {
+                    Some(body) => (part.status(), headers, Body::from(body)).into_response(),
+                    None => (part.status(), headers).into_response(),
+                }));
+            }
+            ThumbnailOutcome::Fallback => {}
+        }
+    }
+
     let Some(size) = blobs.head_size(blob).await? else {
         return Ok(None);
     };
-    // `type` asks to see the bytes as that media type, and is not validated:
-    // one the page does not show in place leaves the blob a download.
-    let requested = query.and_then(|query| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == "type")
-            .map(|(_, media_type)| media_type.into_owned())
-    });
-    let range = request.get(RANGE).and_then(|value| value.to_str().ok());
     let part = RangeAnswer::of(range, size);
     let mut headers = content_headers(requested.as_deref(), false, None);
     headers.extend(part.headers());
@@ -94,6 +132,17 @@ pub(super) async fn stream_blob_answer(
             .map_err(|error| std::io::Error::other(error.to_string())),
     );
     Ok(Some((part.status(), headers, body).into_response()))
+}
+
+fn can_thumbnail_requested_type(requested: Option<&str>) -> bool {
+    match requested {
+        None => true,
+        Some(media_type) => {
+            let bare = media_type.split(';').next().unwrap_or(media_type).trim();
+            let lowered = bare.to_ascii_lowercase();
+            lowered.starts_with("image/") && lowered != "image/svg+xml"
+        }
+    }
 }
 
 fn no_such_blob() -> ApiError {

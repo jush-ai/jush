@@ -114,6 +114,46 @@ pub struct AttachmentDto {
     pub snippet: Option<String>,
 }
 
+/// The fixed thumbnail presets the blob routes serve as WebP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailSize {
+    /// Small thumbnails: at most 160 px on the longest side (row pictures, inline capsules).
+    Sm,
+    /// Medium thumbnails: at most 640 px on the longest side (message tiles, comment quotes).
+    Md,
+}
+
+impl ThumbnailSize {
+    /// Every preset the server generates and cleans up with its blob.
+    pub const ALL: [Self; 2] = [Self::Sm, Self::Md];
+
+    /// Parses a `thumb` query value (`sm` or `md`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "sm" => Some(Self::Sm),
+            "md" => Some(Self::Md),
+            _ => None,
+        }
+    }
+
+    /// The query and cache-key name of this preset.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sm => "sm",
+            Self::Md => "md",
+        }
+    }
+
+    /// The longest side of a thumbnail at this preset, in pixels.
+    pub const fn max_side(self) -> u32 {
+        match self {
+            Self::Sm => 160,
+            Self::Md => 640,
+        }
+    }
+}
+
 /// An attachment as a reply shows it, which a share's
 /// `GET /shares/:token/attachments/:attachment` answers.
 pub use jush_conversation_lane_protocol::{AttachmentSourceDto, ConversationAttachment};

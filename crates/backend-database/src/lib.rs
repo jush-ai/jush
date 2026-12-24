@@ -18,7 +18,8 @@
 //! +-- conversations/<id>.sqlite    one agent tree per conversation
 //! +-- search/<userId>.sqlite       a user's search index, derived
 //! +-- log.sqlite                   the log of backend, runners and pages (`server_log`)
-//! +-- blobs/<userId>/<sha256>      user-owned bytes        (`backend-blobs`)
+//! +-- blobs/<userId>/<sha256>                  user-owned bytes        (`backend-blobs`)
+//! +-- thumbnails/<userId>/<sha256>-<size>.webp derived WebP thumbnails (`backend-blobs`)
 //! +-- native/, .attributes/        published packages, object attributes
 //! +-- instance-secret              seals credentials, unless configured
 //! +-- snapshots/<version>/         the databases as an upgrade found them

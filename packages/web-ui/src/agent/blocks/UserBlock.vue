@@ -496,7 +496,12 @@ watch(() => props.pending, measure, { flush: 'post' })
               <template v-for="(comment, index) in comments" :key="comment.id">
                 <CommentDocumentLink v-if="comment.on.kind !== 'reply' && startsRun(index)" :on="comment.on" :comment-id="comment.id" />
                 <blockquote v-if="comment.picture" data-comment-picture>
-                  <img :src="mediaAddress(comment.picture)" :alt="comment.quote" class="max-h-24 max-w-40 rounded-md object-contain">
+                  <img
+                    :src="mediaAddress(comment.picture, 'md')"
+                    :data-full-src="mediaAddress(comment.picture, 'md') !== mediaAddress(comment.picture) ? mediaAddress(comment.picture) : undefined"
+                    :alt="comment.quote"
+                    class="max-h-24 max-w-40 rounded-md object-contain"
+                  >
                 </blockquote>
                 <blockquote v-else><p class="whitespace-pre-wrap">{{ comment.quote }}</p></blockquote>
                 <SentMessage :markdown="comment.markdown" :attachments="comment.attachments" />

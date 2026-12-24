@@ -36,7 +36,7 @@ use bytes::Bytes;
 use jush_agent_store::StoreError;
 use jush_agent_store::media::{BlobRead, BlobStore};
 use jush_shared_types::{B64Bytes, BlobHasher, BlobRef, Clock, Timestamp};
-use jush_web_api_protocol::attachments::UPLOAD_CHUNK_BYTES;
+use jush_web_api_protocol::attachments::{ThumbnailSize, UPLOAD_CHUNK_BYTES};
 use jush_web_api_protocol::ids::UserId;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use futures_util::future::LocalBoxFuture;
@@ -48,6 +48,7 @@ use object_store::{
 };
 
 use crate::ObjectError;
+use crate::thumbnails::{self, MAX_SOURCE_BYTES, ThumbnailOutcome};
 
 /// The most bytes of a blob read for what its opening tells.
 ///
@@ -269,18 +270,30 @@ pub struct StoredBlob {
 /// row that names it, and the day covers the wait.
 pub const GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Every user's blob namespace, with the puts of blobs that existed already
-/// and the contents being read in.
+/// Every user's blob namespace, with the puts of blobs that existed already,
+/// the contents being read in, and the thumbnails being generated.
 #[derive(Clone)]
 pub struct BlobStores {
     objects: Arc<dyn ObjectStore>,
     again: Arc<PutAgain>,
     fetching: Arc<Mutex<HashMap<UserId, Arc<Fetching>>>>,
+    thumbnailing: Arc<Mutex<HashMap<UserId, Arc<Thumbnailing>>>>,
+    /// Caps concurrent thumbnail decodes across all users so opening a
+    /// media-heavy conversation does not exhaust memory on small servers.
+    thumbnail_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// A user's contents being read into the namespace, each with how its read
 /// ended once it has: none while it goes on, or why it failed.
 type Fetching = Mutex<HashMap<BlobRef, tokio::sync::watch::Receiver<Option<Result<(), String>>>>>;
+
+/// A user's thumbnails currently being generated, deduplicated by blob and preset.
+type Thumbnailing = Mutex<
+    HashMap<
+        (BlobRef, ThumbnailSize),
+        tokio::sync::watch::Receiver<Option<Result<ThumbnailOutcome, String>>>,
+    >,
+>;
 
 /// Why a content was not read into the namespace.
 #[derive(Debug, thiserror::Error)]
@@ -300,23 +313,32 @@ pub enum FetchError<E> {
 }
 
 impl BlobStores {
-    /// The bytes each user's namespace holds, by the user's id: one listing of
-    /// every namespace, which on S3 is one request per 1,000 objects.
+    /// The bytes each user's blob and derived thumbnail namespaces hold, by the
+    /// user's id: one listing per prefix, which on S3 is one request per 1,000
+    /// objects.
     pub async fn bytes_by_user(&self) -> Result<HashMap<String, u64>, ObjectError> {
-        let mut listing = self.objects.list(Some(&Path::from("blobs")));
         let mut bytes: HashMap<String, u64> = HashMap::new();
-        while let Some(object) = listing.next().await {
-            let object = object?;
-            let Some(user) = object.location.parts().nth(1) else {
-                continue;
-            };
-            *bytes.entry(user.as_ref().to_owned()).or_default() += object.size;
+        for prefix in ["blobs", "thumbnails"] {
+            let mut listing = self.objects.list(Some(&Path::from(prefix)));
+            while let Some(object) = listing.next().await {
+                let object = object?;
+                let Some(user) = object.location.parts().nth(1) else {
+                    continue;
+                };
+                *bytes.entry(user.as_ref().to_owned()).or_default() += object.size;
+            }
         }
         Ok(bytes)
     }
 
     /// The namespaces in `objects`, whose puts are timed by `clock`.
     pub fn new(objects: Arc<dyn ObjectStore>, clock: Arc<dyn Clock>) -> Self {
+        // Bound concurrent thumbnail decodes to at most 4 (and at least 1) so
+        // bursts of uncached screenshots do not spike memory on small hosts.
+        let permits = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .clamp(1, 4);
         Self {
             objects,
             again: Arc::new(PutAgain {
@@ -324,6 +346,8 @@ impl BlobStores {
                 users: Mutex::new(HashMap::new()),
             }),
             fetching: Arc::default(),
+            thumbnailing: Arc::default(),
+            thumbnail_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         }
     }
 
@@ -333,6 +357,7 @@ impl BlobStores {
         UserBlobs {
             objects: self.objects.clone(),
             namespace: Path::from_iter(["blobs", user.as_str()]),
+            thumbnails_namespace: Path::from_iter(["thumbnails", user.as_str()]),
             clock: self.again.clock.clone(),
             puts: self.again.of(user),
             fetching: self
@@ -342,6 +367,14 @@ impl BlobStores {
                 .entry(user.clone())
                 .or_default()
                 .clone(),
+            thumbnailing: self
+                .thumbnailing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(user.clone())
+                .or_default()
+                .clone(),
+            thumbnail_permits: self.thumbnail_permits.clone(),
         }
     }
 }
@@ -396,9 +429,12 @@ fn forget_old(puts: &mut HashMap<BlobRef, Timestamp>, now: Timestamp) {
 pub struct UserBlobs {
     objects: Arc<dyn ObjectStore>,
     namespace: Path,
+    thumbnails_namespace: Path,
     clock: Arc<dyn Clock>,
     puts: Arc<UserPuts>,
     fetching: Arc<Fetching>,
+    thumbnailing: Arc<Thumbnailing>,
+    thumbnail_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl UserBlobs {
@@ -803,19 +839,215 @@ impl UserBlobs {
         puts.insert(blob.clone(), now);
     }
 
+    /// The cached WebP thumbnail of `blob` at `size`, generating and caching it
+    /// on demand when absent.
+    ///
+    /// Generation runs in a detached task that owns both the singleflight entry
+    /// and its concurrency permit, so cancelling an HTTP request never drops a
+    /// permit while a blocking decode is still running.
+    pub async fn thumbnail(
+        &self,
+        blob: &BlobRef,
+        size: ThumbnailSize,
+    ) -> Result<ThumbnailOutcome, ObjectError> {
+        let thumb_path = self.thumbnail_location(blob, size);
+        loop {
+            if let Some(bytes) = self.read_cached_thumbnail(&thumb_path, blob, size).await {
+                return Ok(ThumbnailOutcome::Ready(bytes));
+            }
+
+            let key = (blob.clone(), size);
+            let mut waiting = {
+                let mut thumbnailing = self
+                    .thumbnailing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(existing) = thumbnailing.get(&key) {
+                    existing.clone()
+                } else {
+                    let (ended, waiting) = tokio::sync::watch::channel(None);
+                    thumbnailing.insert(key.clone(), waiting.clone());
+                    let task_blobs = self.clone();
+                    let task_blob = blob.clone();
+                    let task_path = thumb_path.clone();
+                    tokio::spawn(async move {
+                        let _guard = ThumbnailingGuard {
+                            thumbnailing: task_blobs.thumbnailing.clone(),
+                            key: (task_blob.clone(), size),
+                        };
+                        let result = task_blobs
+                            .generate_and_cache(&task_blob, size, &task_path)
+                            .await
+                            .map_err(|error| error.to_string());
+                        ended.send_replace(Some(result));
+                    });
+                    waiting
+                }
+            };
+
+            match waiting.wait_for(Option::is_some).await {
+                Ok(outcome) => match outcome.as_ref() {
+                    Some(Ok(result)) => return Ok(result.clone()),
+                    Some(Err(reason)) => {
+                        return Err(ObjectError::Store(object_store::Error::Generic {
+                            store: "blobs",
+                            source: std::io::Error::other(reason.clone()).into(),
+                        }));
+                    }
+                    None => continue,
+                },
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Reads a cached thumbnail object, treating read errors other than
+    /// `NotFound` as a cache miss so a readable original still serves.
+    async fn read_cached_thumbnail(
+        &self,
+        thumb_path: &Path,
+        blob: &BlobRef,
+        size: ThumbnailSize,
+    ) -> Option<Bytes> {
+        let found = match self.objects.get(thumb_path).await {
+            Ok(found) => found,
+            Err(object_store::Error::NotFound { .. }) => return None,
+            Err(error) => {
+                tracing::warn!(
+                    event = "blobs.thumbnail_cache_read_failed",
+                    blob = %blob,
+                    preset = size.as_str(),
+                    %error,
+                    "failed to open derived thumbnail from object store; regenerating"
+                );
+                return None;
+            }
+        };
+        match found.bytes().await {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                tracing::warn!(
+                    event = "blobs.thumbnail_cache_read_failed",
+                    blob = %blob,
+                    preset = size.as_str(),
+                    %error,
+                    "failed to read derived thumbnail body from object store; regenerating"
+                );
+                None
+            }
+        }
+    }
+
+    /// Generates a thumbnail once singleflight ownership has been claimed and
+    /// publishes it only if the original blob has not been collected.
+    async fn generate_and_cache(
+        &self,
+        blob: &BlobRef,
+        size: ThumbnailSize,
+        thumb_path: &Path,
+    ) -> Result<ThumbnailOutcome, ObjectError> {
+        // Recheck after winning singleflight ownership in case another request
+        // published the thumbnail and left the map before we acquired the lock.
+        if let Some(bytes) = self.read_cached_thumbnail(thumb_path, blob, size).await {
+            return Ok(ThumbnailOutcome::Ready(bytes));
+        }
+
+        let Some(source_size) = self.head_size(blob).await? else {
+            return Ok(ThumbnailOutcome::Missing);
+        };
+        if source_size > MAX_SOURCE_BYTES {
+            return Ok(ThumbnailOutcome::Fallback);
+        }
+
+        let permit = self
+            .thumbnail_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("thumbnail semaphore is never closed");
+        let Some(source) = self.get(blob).await? else {
+            return Ok(ThumbnailOutcome::Missing);
+        };
+        if (source.len() as u64) > MAX_SOURCE_BYTES {
+            return Ok(ThumbnailOutcome::Fallback);
+        }
+        // Move the permit into the blocking closure so it stays held for the
+        // entire lifetime of the decode/resize/encode work.
+        let generated = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            thumbnails::generate(&source, size)
+        })
+        .await;
+        let Some(webp) = (match generated {
+            Ok(webp) => webp,
+            Err(error) => {
+                tracing::warn!(
+                    event = "blobs.thumbnail_generate_panicked",
+                    blob = %blob,
+                    preset = size.as_str(),
+                    %error,
+                    "thumbnail generation panicked; falling back to original blob"
+                );
+                None
+            }
+        }) else {
+            return Ok(ThumbnailOutcome::Fallback);
+        };
+
+        // Serialize publication with `delete_unless_put_again` via `self.puts`
+        // so collection can never delete the original and then have an
+        // in-flight generation recreate an orphaned thumbnail.
+        {
+            let _puts = self.puts.lock().await;
+            if self.head_size(blob).await?.is_none() {
+                return Ok(ThumbnailOutcome::Missing);
+            }
+            match self
+                .objects
+                .put_opts(
+                    thumb_path,
+                    PutPayload::from(webp.clone()),
+                    PutOptions::from(PutMode::Create),
+                )
+                .await
+            {
+                Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        event = "blobs.thumbnail_cache_write_failed",
+                        blob = %blob,
+                        preset = size.as_str(),
+                        %error,
+                        "failed to write derived thumbnail to object store"
+                    );
+                }
+            }
+        }
+
+        Ok(ThumbnailOutcome::Ready(webp))
+    }
+
     /// A collection's last step for `blob`, which the listing found older than
     /// the grace and no record names.
     ///
-    /// It deletes the blob unless it was put again within the grace, and
-    /// answers whether it did. The blob's age needs no second look: a put of a
-    /// blob that exists writes nothing, and only a collection, one at a time
-    /// per user, deletes one. A blob the namespace no longer holds is deleted
-    /// already.
+    /// It deletes any derived thumbnails before deleting the blob unless it was
+    /// put again within the grace, and answers whether it did. Deleting the
+    /// thumbnails first avoids leaving an orphaned thumbnail reachable if a
+    /// crash interrupts collection. The blob's age needs no second look: a put
+    /// of a blob that exists writes nothing, and only a collection, one at a
+    /// time per user, deletes one. A blob the namespace no longer holds is
+    /// deleted already.
     pub async fn delete_unless_put_again(&self, blob: &BlobRef) -> Result<bool, ObjectError> {
         let mut puts = self.puts.lock().await;
         forget_old(&mut puts, self.clock.now());
         if puts.contains_key(blob) {
             return Ok(false);
+        }
+        for size in ThumbnailSize::ALL {
+            match self.objects.delete(&self.thumbnail_location(blob, size)).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         match self.objects.delete(&self.location(blob)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
@@ -825,6 +1057,12 @@ impl UserBlobs {
 
     fn location(&self, blob: &BlobRef) -> Path {
         self.namespace.clone().join(blob.as_str())
+    }
+
+    fn thumbnail_location(&self, blob: &BlobRef, size: ThumbnailSize) -> Path {
+        self.thumbnails_namespace
+            .clone()
+            .join(format!("{}-{}.webp", blob.as_str(), size.as_str()))
     }
 }
 
@@ -841,6 +1079,22 @@ impl Drop for Reading<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(self.blob);
+    }
+}
+
+/// A thumbnail generation under way: its entry goes once the detached task
+/// finishes or unwinds.
+struct ThumbnailingGuard {
+    thumbnailing: Arc<Thumbnailing>,
+    key: (BlobRef, ThumbnailSize),
+}
+
+impl Drop for ThumbnailingGuard {
+    fn drop(&mut self) {
+        self.thumbnailing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 

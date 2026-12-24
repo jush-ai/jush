@@ -31,6 +31,8 @@ import { mediaReloads } from '../files/media-reload'
 const props = defineProps<{ picture: ToolPicture }>()
 
 const src = useMediaUrl(() => props.picture.source)
+const thumbSrc = useMediaUrl(() => props.picture.kind === 'image' ? props.picture.source : undefined, 'sm')
+const isThumbnail = computed(() => props.picture.kind === 'image' && thumbSrc.value !== '' && thumbSrc.value !== src.value)
 const viewer = useMediaViewer()
 const transcript = useTranscript()
 const failed = ref(false)
@@ -39,9 +41,12 @@ const element = ref<HTMLImageElement | HTMLVideoElement | null>(null)
 const declared = computed(() => declaredSize(props.picture.source))
 /** Its size once its bytes have loaded. */
 const loaded = ref<PixelSize | null>(null)
-const known = computed(() => declared.value ?? loaded.value)
+// When the inline `<img>` loaded a server thumbnail and no original size was
+// declared, let `PicturePreview` and the viewer read the full image's size
+// instead of reporting the thumbnail's pixels.
+const known = computed(() => declared.value ?? (isThumbnail.value ? null : loaded.value))
 const box = computed(() => rowPictureBox(props.picture))
-watch(src, () => {
+watch([src, thumbSrc], () => {
   failed.value = false
   loaded.value = null
 })
@@ -103,7 +108,8 @@ onBeforeUnmount(() => {
       <img
         v-if="picture.kind === 'image'"
         ref="element"
-        :src="src"
+        :src="thumbSrc"
+        :data-full-src="isThumbnail ? src : undefined"
         :alt="picture.name"
         class="block rounded object-cover object-top outline outline-1 -outline-offset-1 outline-line"
         :class="{ checkerboard: loaded }"

@@ -1,5 +1,5 @@
 import type { EditCopies } from '@jush-ai/protocol'
-import type { BlobUrl } from '@jush-ai/web-ui/agent/media-source'
+import { isThumbnailableImage, type BlobUrl } from '@jush-ai/web-ui/agent/media-source'
 import type { ReadCallChange } from '@jush-ai/web-ui/files/changes'
 import type { KeepPicture } from '@jush-ai/web-ui/agent/comments/pictures'
 
@@ -70,8 +70,20 @@ export function galleryBlobSize(ref: string): { width?: number; height?: number 
 /** A blob name the gallery does not hold: its medium cannot load. */
 export const missingBlob = '0e'.repeat(32)
 
-/** Where a blob loads from in the gallery; one it does not hold fails to load at once. */
-export const galleryBlobUrl: BlobUrl = (ref) => blobs.get(ref) ?? 'data:,'
+/**
+ * Where a blob loads from in the gallery; one it does not hold fails to load
+ * at once. Raster images carry `?thumb=<size>` when asked for a thumbnail so
+ * the gallery exercises the same `data-full-src` and thumbnail branches as the
+ * product.
+ */
+export const galleryBlobUrl: BlobUrl = (ref, mediaType, thumb) => {
+  const url = blobs.get(ref)
+  if (!url)
+    return 'data:,'
+  if (!thumb || !isThumbnailableImage(mediaType) || url.startsWith('data:'))
+    return url
+  return `${url}${url.includes('?') ? '&' : '?'}thumb=${thumb}`
+}
 
 /**
  * The gallery's stand-in for keeping a picture as a blob of the user's

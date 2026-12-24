@@ -19,10 +19,16 @@ jush-web-api-protocol = { path = "../web-api-protocol" }
 # objects' attributes beside them.
 async-trait = "0.1"
 bytes.workspace = true
+fast_image_resize = "6"
 futures-util.workspace = true
+# Decodes raster image blobs into thumbnails: the same formats a transcript holds.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# Encodes lossy and transparent WebP thumbnails via bundled static libwebp 1.5.0.
+libwebp-sys2 = { version = "0.1.11", features = ["static", "1_5"] }
 object_store = { workspace = true, features = ["aws", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url = { version = "2", features = ["serde"] }

@@ -175,6 +175,9 @@ opt-level = 3
 [profile.dev.package.fast_image_resize]
 opt-level = 3
 
+[profile.dev.package.libwebp-sys2]
+opt-level = 3
+
 # A screen whose frames keep coming is settled when two of its pictures look
 # the same (`crates/plugin-mobile/command/src/operations.rs`), so a
 # screenshot of it decodes two PNGs. Measured on two 721 × 1568 pictures:

@@ -27,7 +27,7 @@ export async function sweepUpload(signal: AbortSignal, report: (progress: number
 /** Sent files outlive the composer when a session switches to the frame's windows. */
 export function provideGalleryUploads(nextAttachment: number) {
   const uploads = galleryUploads(nextAttachment)
-  provideBlobUrl((ref, mediaType) => uploads.sentFileUrl(ref, mediaType) ?? galleryBlobUrl(ref, mediaType))
+  provideBlobUrl((ref, mediaType, thumb) => uploads.sentFileUrl(ref, mediaType) ?? galleryBlobUrl(ref, mediaType, thumb))
   onBeforeUnmount(uploads.release)
   return uploads
 }
