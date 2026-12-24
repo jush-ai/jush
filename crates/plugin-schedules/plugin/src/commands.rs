@@ -296,7 +296,7 @@ async fn print_shown(
 ) -> Result<u8, PluginError> {
     let address = address(port, &schedule).await?;
     if secret.is_some() {
-        let command = invocation.path.join(" ");
+        let command = format!("jush {}", invocation.path.join(" "));
         port.rpc()
             .stderr(warning(&command, "the secret is printed once; edit --new-secret makes a new one"))
             .await?;

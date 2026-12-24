@@ -213,7 +213,7 @@ async fn list(
     };
     // What a source's row cannot say: that it is being fetched, failed or
     // has an update, told on stderr.
-    let command = invocation.path.join(" ");
+    let command = format!("jush {}", invocation.path.join(" "));
     for source in &listed.sources {
         let mut notes = Vec::new();
         if source.fetching {

@@ -567,7 +567,7 @@ impl Call<'_> {
         let listed = view.listed();
         if view.facts.cloud.is_none() {
             let note = "the Cloud is not created yet; it is made when a conversation first runs there";
-            self.port.rpc().stderr(warning(&self.invocation.path.join(" "), note)).await?;
+            self.port.rpc().stderr(warning("jush device list", note)).await?;
         }
         if self.invocation.json {
             return self.print_json(&listed).await;
