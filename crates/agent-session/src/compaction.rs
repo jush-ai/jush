@@ -462,6 +462,22 @@ pub(super) async fn held_context_usage(s: &SessionShared) -> Option<ContextUsage
     s.read(|core| usage_at(core, &prompt, window).ok())
 }
 
+/// The estimated tokens of the session's next request, without reading a blob
+/// or computing the context card's breakdown rows: none while a model switch
+/// is pending or a weighed block references an unheld medium.
+pub(super) async fn held_context_tokens(s: &SessionShared) -> Option<u64> {
+    let model = s.read(|core| {
+        (core.model == *core.latest_selection()).then(|| core.model.clone())
+    })?;
+    let prompt = s.runtime.system_prompt(&model).await.ok()?;
+    let text = prompt.text();
+    s.read(|core| {
+        (core.model == model && core.model == *core.latest_selection())
+            .then(|| core.context_estimate(&text).ok())
+            .flatten()
+    })
+}
+
 /// The usage of `core`'s next request with `prompt` in `window`, the window in
 /// use, with what fills it; or the blobs to read first.
 ///

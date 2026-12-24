@@ -267,6 +267,17 @@ impl<H: DeviceResolver> Tree<H> {
         // A close meanwhile shows the child as it closed.
         if !gone() {
             self.remember(&child.node.record(), &shown);
+            // A pending model switch updates context usage when it lands; a
+            // Context change on the active model has no switch, so refresh it
+            // now.
+            if setup.context_limit != had.context_limit
+                && child.node.session().model() == setup.model
+            {
+                let usage = child.node.session().held_context_usage().await;
+                if !gone() && child.node.session().model() == setup.model {
+                    self.agents.change(child.node.id(), |entry| entry.context = usage);
+                }
+            }
         }
         tracing::info!(
             event = "subagent.setup_followed",
@@ -275,6 +286,7 @@ impl<H: DeviceResolver> Tree<H> {
             profile = record.profile.as_deref(),
             provider = %setup.model.provider_id,
             model = %setup.model.model.id,
+            context_limit = setup.context_limit,
             "a subagent took its setup as it is now"
         );
         true

@@ -23,7 +23,7 @@ const PARENT: &str = "parent";
 
 const PROFILES_GROUP: &str = "The user's subagent profiles: list them, show one, and create, edit or delete them; a change reaches every conversation.";
 
-const LIST_SUMMARY: &str = "List the profiles this conversation's agents may spawn with, as they are now: the chosen workflow's, then the user's enabled ones unless the workflow keeps them out, each with its source (the workflow's name or user), the model and effort its children run (inherited for the parent's), and when to use it. profiles show tells what an unavailable one is missing; a warning on stderr says when subagents are off. A read, not a wait.";
+const LIST_SUMMARY: &str = "List the profiles this conversation's agents may spawn with, as they are now: the chosen workflow's, then the user's enabled ones unless the workflow keeps them out, each with its source (the workflow's name or user), the model, effort and context its children run (inherited for the parent's), and when to use it. profiles show tells what an unavailable one is missing; a warning on stderr says when subagents are off. A read, not a wait.";
 
 const SHOW_SUMMARY: &str = "Show every field of one profile profiles list lists, or of one of the user's, enabled or not: name, source (the workflow's name or user), description, status, model (- for the parent's, or the model with its provider entry, effort and tier), context, spawning, web search, enabled, and its instructions in full. A read.";
 

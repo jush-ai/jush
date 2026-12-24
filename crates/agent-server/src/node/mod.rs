@@ -204,6 +204,17 @@ impl<H: DeviceResolver> Node<H> {
         Ok(())
     }
 
+    /// The context window `model` uses with optional per-node limit `own`, in
+    /// tokens; none for a model that reports no window.
+    pub(crate) async fn context_window_for(
+        &self,
+        model: &ModelSelection,
+        own: Option<u32>,
+    ) -> Option<u32> {
+        let window = self.runtime.providers.context_window(model, own).await;
+        (window > 0).then_some(window)
+    }
+
     /// The commands the node's shell offers: the product's, with the
     /// `jush agent` group grafted. The backend's command router dispatches
     /// the node's `rpc` calls through them.

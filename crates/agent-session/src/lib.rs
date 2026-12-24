@@ -1212,6 +1212,15 @@ impl AgentSession {
         compaction::held_context_usage(&self.shared).await
     }
 
+    /// The estimated tokens of the session's next request, without reading a
+    /// blob or computing the context card's breakdown rows.
+    ///
+    /// None while a model switch is pending or a weighed block references a
+    /// medium the session holds nothing for.
+    pub async fn held_context_tokens(&self) -> Option<u64> {
+        compaction::held_context_tokens(&self.shared).await
+    }
+
     /// Why the user's `compact` would be refused now, or none when it is taken.
     ///
     /// It is refused below half the window in use, unless the unfinished turn

@@ -55,7 +55,7 @@ const SEND_SUMMARY: &str = "Send a message to an agent of the tree, or to your p
 
 const ABORT_SUMMARY: &str = "Abort your own running children, each with its whole subtree. Siblings are untouched; only the spawning session may abort a child. --json takes one id.";
 
-const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the root down, each node's children after it: status, profile, the model and effort its next request runs on, execution, seconds since start and since the last event, and description; --all adds the archived children (finished; their parent's send has one go on).";
+const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the root down, each node's children after it: status, profile, the model, effort and context window its next request runs on, execution, seconds since start and since the last event, and description; --all adds the archived children (finished; their parent's send has one go on).";
 
 /// The `--profile` option's description, which names no profile: the help
 /// is rendered once per tree, and the profiles change with the user's
@@ -68,7 +68,7 @@ const SEND_PROFILE_OPTION: &str = "For one of your children that has ended: the 
 /// The `--profile` option's description of a send when `profiles` is disabled.
 const SEND_PROFILE_OPTION_RESTRICTED: &str = "For one of your children that has ended: a profile name to go on with. Without it the child goes on with the profile it runs on.";
 
-const SHOW_SUMMARY: &str = "Bounded snapshot of any agent in the tree (root excluded): its profile and the model and effort it runs on; for a live one, execution state and recent tool titles with durations; for an archived one, how and when it closed, with the reason if it failed. Idle (s), the seconds since its last event, and Execution for (s) tell motion from stall. Omits what it said, tool outputs, file contents, and older turns: its last line is the history read that prints its latest blocks. Several ids show each in order; --json takes one.";
+const SHOW_SUMMARY: &str = "Bounded snapshot of any agent in the tree (root excluded): its profile and the model, effort and context window it runs on; for a live one, context usage, execution state and recent tool titles with durations; for an archived one, how and when it closed, with the reason if it failed. Idle (s), the seconds since its last event, and Execution for (s) tell motion from stall. Omits what it said, tool outputs, file contents, and older turns: its last line is the history read that prints its latest blocks. Several ids show each in order; --json takes one.";
 
 /// The input of `jush agent spawn`.
 #[derive(Deserialize, JsonSchema)]
@@ -661,11 +661,12 @@ async fn abort<H: DeviceResolver>(
 }
 
 async fn list<H: DeviceResolver>(call: Invoked<H, ListArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let listing = match call.tree.listing().await {
+    let all = call.args.all == Some(true);
+    let listing = match call.tree.listing(all).await {
         Ok(listing) => listing,
         Err(error) => return fail(&error),
     };
-    let entries = listing.entries(&call.caller, call.args.all == Some(true));
+    let entries = listing.entries(&call.caller, all);
     if call.json {
         return json(&port, &entries).await;
     }

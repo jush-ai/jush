@@ -2035,13 +2035,14 @@ impl<H: DeviceResolver> Tree<H> {
         self.show_subagent(record, runs_on);
     }
 
-    /// The whole tree from the root down, with each node's archived
-    /// children after its live ones.
-    pub(crate) async fn listing(&self) -> Result<Listing, String> {
+    /// The tree from the root down, with each node's archived children after
+    /// its live ones when `all` is true.
+    pub(crate) async fn listing(&self, all: bool) -> Result<Listing, String> {
         let now = self.clock.now().as_millisecond();
         let placement = self.root.conversation_placement().await.map_err(|error| error.to_string())?;
+        let windows = ContextWindows::new(&self.root);
         let root = self
-            .list_node(self.root.id().clone(), None, &placement, now)
+            .list_node(self.root.id().clone(), None, &placement, now, all, &windows)
             .await?;
         Ok(Listing { root })
     }
@@ -2054,6 +2055,8 @@ impl<H: DeviceResolver> Tree<H> {
         child: Option<(Rc<Child<H>>, u64)>,
         placement: &'a Placement,
         now: i64,
+        all: bool,
+        windows: &'a ContextWindows<'a, H>,
     ) -> LocalBoxFuture<'a, Result<ListNode, String>> {
         Box::pin(async move {
             let number = match &child {
@@ -2064,44 +2067,52 @@ impl<H: DeviceResolver> Tree<H> {
             for live in self.children_of(&id) {
                 let live_id = live.id().clone();
                 children.push(
-                    self.list_node(live_id, Some((live, number)), placement, now)
+                    self.list_node(live_id, Some((live, number)), placement, now, all, windows)
                         .await?,
                 );
             }
-            let mut archived: Vec<NodeRecord> = self
-                .store
-                .children(&id)
-                .await
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .filter(|record| record.closed.is_some() && !self.is_live(&record.id))
-                .collect();
-            archived.sort_by_key(|record| {
-                std::cmp::Reverse(record.closed.as_ref().map(|close| close.at))
-            });
-            for record in archived {
-                let close = record.closed.as_ref().expect("an archived child is closed");
-                children.push(ListNode {
-                    kind: EntryKind::Archived,
-                    phase: Some(close.phase.job_phase()),
-                    started_at: Some(record.started_at),
-                    closed_at: Some(close.at),
-                    live: None,
-                    children: Vec::new(),
-                    number: record.number,
-                    parent: Some(number),
-                    description: record.description.clone(),
-                    profile: record.profile.clone(),
-                    profile_unavailable: false,
-                    runs_on: RunsOn::of(record.model.as_ref().ok_or("a child's record names its model")?),
-                    place: Some(place(placement, record.own_placement(), self.device_elsewhere(&record, placement).await.as_deref())),
-                    id: record.id,
+            if all {
+                let mut archived: Vec<NodeRecord> = self
+                    .store
+                    .children(&id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .filter(|record| record.closed.is_some() && !self.is_live(&record.id))
+                    .collect();
+                archived.sort_by_key(|record| {
+                    std::cmp::Reverse(record.closed.as_ref().map(|close| close.at))
                 });
+                for record in archived {
+                    let close = record.closed.as_ref().expect("an archived child is closed");
+                    let model = record.model.as_ref().ok_or("a child's record names its model")?;
+                    let context_window = windows.window(model, record.context_limit).await;
+                    children.push(ListNode {
+                        kind: EntryKind::Archived,
+                        phase: Some(close.phase.job_phase()),
+                        started_at: Some(record.started_at),
+                        closed_at: Some(close.at),
+                        live: None,
+                        children: Vec::new(),
+                        number: record.number,
+                        parent: Some(number),
+                        description: record.description.clone(),
+                        profile: record.profile.clone(),
+                        profile_unavailable: false,
+                        runs_on: RunsOn::of(model, context_window),
+                        place: Some(place(placement, record.own_placement(), self.device_elsewhere(&record, placement).await.as_deref())),
+                        id: record.id,
+                    });
+                }
             }
             Ok(match child {
                 Some((child, parent)) => {
+                    let device = self.device_elsewhere(&child.node.record(), placement).await;
                     let record = child.node.record();
-                    let device = self.device_elsewhere(&record, placement).await;
+                    let model = child.node.session().latest_model();
+                    let context_window = windows.window(&model, record.context_limit).await;
+                    let runs_on = RunsOn::of(&model, context_window);
+                    let live = self.snapshot(&child, parent, now, device.clone(), runs_on.clone(), None);
                     ListNode {
                         id,
                         number,
@@ -2110,31 +2121,35 @@ impl<H: DeviceResolver> Tree<H> {
                         description: record.description.clone(),
                         profile: record.profile.clone(),
                         profile_unavailable: self.profile_unavailable(record.number),
-                        runs_on: RunsOn::of(&child.node.session().latest_model()),
+                        runs_on,
                         phase: Some(JobPhase::Running),
                         started_at: Some(record.started_at),
                         closed_at: None,
                         place: Some(place(placement, record.own_placement(), device.as_deref())),
-                        live: Some(self.snapshot(&child, parent, now, device)),
+                        live: Some(live),
                         children,
                     }
                 }
-                None => ListNode {
-                    id,
-                    number,
-                    parent: None,
-                    kind: EntryKind::Root,
-                    description: String::new(),
-                    profile: None,
-                    profile_unavailable: false,
-                    runs_on: RunsOn::of(&self.root.session().latest_model()),
-                    phase: None,
-                    started_at: None,
-                    closed_at: None,
-                    place: None,
-                    live: None,
-                    children,
-                },
+                None => {
+                    let model = self.root.session().latest_model();
+                    let context_window = windows.window(&model, self.root.record().context_limit).await;
+                    ListNode {
+                        id,
+                        number,
+                        parent: None,
+                        kind: EntryKind::Root,
+                        description: String::new(),
+                        profile: None,
+                        profile_unavailable: false,
+                        runs_on: RunsOn::of(&model, context_window),
+                        phase: None,
+                        started_at: None,
+                        closed_at: None,
+                        place: None,
+                        live: None,
+                        children,
+                    }
+                }
             })
         })
     }
@@ -2152,7 +2167,12 @@ impl<H: DeviceResolver> Tree<H> {
                 return Ok(None);
             };
             let device = self.device_elsewhere(&child.node.record(), &placement).await;
-            let snapshot = self.snapshot(&child, parent.record().number, now, device);
+            let record = child.node.record();
+            let model = child.node.session().latest_model();
+            let context_window = self.root.context_window_for(&model, record.context_limit).await;
+            let runs_on = RunsOn::of(&model, context_window);
+            let context_used = child.node.session().held_context_tokens().await;
+            let snapshot = self.snapshot(&child, parent.record().number, now, device, runs_on, context_used);
             let read = self.read_of(child.id(), snapshot.id).await?;
             let text = show_text(&snapshot, &read);
             return Ok(Some((ShownAgent::Live(snapshot), text)));
@@ -2170,7 +2190,9 @@ impl<H: DeviceResolver> Tree<H> {
             ClosePhase::Error { ref failure } => Some(bounded(failure).to_owned()),
             ClosePhase::Completed | ClosePhase::Aborted => None,
         };
-        let runs_on = RunsOn::of(record.model.as_ref().ok_or("a child's record names its model")?);
+        let model = record.model.as_ref().ok_or("a child's record names its model")?;
+        let context_window = self.root.context_window_for(model, record.context_limit).await;
+        let runs_on = RunsOn::of(model, context_window);
         let archived = ArchivedSnapshot {
             id: record.number,
             parent,
@@ -2705,6 +2727,7 @@ pub(crate) fn list_text(entries: &[TreeEntry]) -> String {
         "profile",
         "model",
         "effort",
+        "context (tokens)",
         "execution",
         "elapsed (s)",
         "idle (s)",
@@ -2718,6 +2741,7 @@ pub(crate) fn list_text(entries: &[TreeEntry]) -> String {
             profile_cell(entry.profile.as_deref(), entry.profile_unavailable).as_deref().into(),
             entry.runs_on.model.as_str().into(),
             entry.runs_on.effort.as_deref().into(),
+            entry.runs_on.context_window.into(),
             entry.execution.map(Execution::as_str).into(),
             entry.elapsed_ms.map(seconds).into(),
             entry.idle_ms.map(seconds).into(),
@@ -2742,6 +2766,9 @@ pub(crate) struct AgentSnapshot {
     profile_unavailable: bool,
     #[serde(flatten)]
     runs_on: RunsOn,
+    /// Estimated tokens of its next request, without reading uncached media
+    /// blobs; null while a model switch is pending or unknown.
+    context_used: Option<u64>,
     status: JobPhase,
     started_at: Timestamp,
     elapsed_ms: u64,
@@ -2779,7 +2806,8 @@ pub(crate) struct ArchivedSnapshot {
     parent: u64,
     description: String,
     profile: Option<String>,
-    /// What its last round ran on.
+    /// What its last round ran on; without a profile Context override,
+    /// `context_window` reflects the user's current limit on that model.
     #[serde(flatten)]
     runs_on: RunsOn,
     /// How it closed: `completed`, `error` or `aborted`.
@@ -2797,21 +2825,60 @@ pub(crate) struct ArchivedSnapshot {
 }
 
 /// What an agent's next request runs on, as `jush agent profiles list` names
-/// a profile's: the model's id and its effort.
+/// a profile's: the model's id, its effort, and its context window in tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunsOn {
     model: String,
     /// The effort it runs at, or `off`; null for a model that lists none.
     effort: Option<String>,
+    /// The context window it uses, in tokens (its profile's Context, the
+    /// user's limit on the model, or the model's own window); null for a
+    /// model that reports none.
+    context_window: Option<u32>,
 }
 
 impl RunsOn {
-    fn of(selection: &ModelSelection) -> Self {
+    fn of(selection: &ModelSelection, context_window: Option<u32>) -> Self {
         Self {
             model: selection.model.id.clone(),
             effort: selection.thinking_effort().map(effort_word),
+            context_window,
         }
+    }
+}
+
+/// Memoizes user-preference context window lookups across one `listing` pass
+/// so trees with many archived children query preferences at most once per
+/// distinct `(provider_id, model_id, model_window)`.
+struct ContextWindows<'a, H: DeviceResolver> {
+    node: &'a Node<H>,
+    default_windows: RefCell<HashMap<(String, String, u32), Option<u32>>>,
+}
+
+impl<'a, H: DeviceResolver> ContextWindows<'a, H> {
+    fn new(node: &'a Node<H>) -> Self {
+        Self {
+            node,
+            default_windows: RefCell::new(HashMap::new()),
+        }
+    }
+
+    async fn window(&self, model: &ModelSelection, own: Option<u32>) -> Option<u32> {
+        if own.is_some() {
+            return self.node.context_window_for(model, own).await;
+        }
+        let key = (
+            model.provider_id.clone(),
+            model.model.id.clone(),
+            model.model.context_window,
+        );
+        if let Some(&window) = self.default_windows.borrow().get(&key) {
+            return window;
+        }
+        let window = self.node.context_window_for(model, None).await;
+        self.default_windows.borrow_mut().insert(key, window);
+        window
     }
 }
 
@@ -2836,12 +2903,14 @@ impl<H: DeviceResolver> Tree<H> {
         parent: u64,
         now: i64,
         device: Option<String>,
+        runs_on: RunsOn,
+        context_used: Option<u64>,
     ) -> AgentSnapshot {
         let execution = match child.node.session().execution() {
             Execution::Idle if !self.children_of(child.id()).is_empty() => Execution::Waiting,
             execution => execution,
         };
-        let mut snapshot = snapshot(child, parent, now, execution, device);
+        let mut snapshot = snapshot(child, parent, now, execution, device, runs_on, context_used);
         snapshot.profile_unavailable = self.profile_unavailable(snapshot.id);
         snapshot
     }
@@ -2870,6 +2939,8 @@ fn snapshot<H: DeviceResolver>(
     now: i64,
     execution: Execution,
     device: Option<String>,
+    runs_on: RunsOn,
+    context_used: Option<u64>,
 ) -> AgentSnapshot {
     let record = child.node.record();
     let telemetry = child.telemetry.borrow();
@@ -2889,7 +2960,8 @@ fn snapshot<H: DeviceResolver>(
         description: record.description.clone(),
         profile: record.profile.clone(),
         profile_unavailable: false,
-        runs_on: RunsOn::of(&child.node.session().latest_model()),
+        runs_on,
+        context_used,
         status: JobPhase::Running,
         started_at: record.started_at,
         elapsed_ms: age(now, record.started_at.as_millisecond()),
@@ -2944,6 +3016,8 @@ fn show_text(snapshot: &AgentSnapshot, more: &str) -> String {
         .field("Profile", profile_cell(snapshot.profile.as_deref(), snapshot.profile_unavailable).as_deref())
         .field("Model", snapshot.runs_on.model.as_str())
         .field("Effort", snapshot.runs_on.effort.as_deref())
+        .field("Context (tokens)", snapshot.runs_on.context_window)
+        .field("Context used (tokens)", snapshot.context_used)
         .field("Description", snapshot.description.as_str())
         .field("Directory", snapshot.cwd.as_str())
         .field("Device", snapshot.device.as_deref())
@@ -2978,6 +3052,7 @@ fn archived_text(archived: &ArchivedSnapshot, more: &str) -> String {
         .field("Profile", archived.profile.as_deref())
         .field("Model", archived.runs_on.model.as_str())
         .field("Effort", archived.runs_on.effort.as_deref())
+        .field("Context (tokens)", archived.runs_on.context_window)
         .field("Description", archived.description.as_str())
         .field("Directory", archived.cwd.as_str())
         .field("Device", archived.device.as_deref())

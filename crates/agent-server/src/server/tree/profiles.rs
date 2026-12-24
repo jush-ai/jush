@@ -159,6 +159,12 @@ pub(crate) struct ListedProfile {
     /// The effort its model runs at, or `off`; null for the parent's, and
     /// for a model that lists none.
     effort: Option<String>,
+    /// The context window its children use, as `--context` names it:
+    /// `default` for the user's limit, `full`, or a limit such as `500K`.
+    context: String,
+    /// The tokens of that window; null for the user's limit, and when the
+    /// model reports no window.
+    context_tokens: Option<u32>,
     /// Whether its children run the parent's model.
     inherited: bool,
     /// Whether its children may use vendor-hosted web search while their
@@ -355,26 +361,29 @@ impl<H: DeviceResolver> Tree<H> {
                 let mut profiles: Vec<ListedProfile> = workflow
                     .profiles
                     .iter()
-                    .map(|child| ListedProfile {
-                        name: child.name.clone(),
-                        workflow: Some(workflow.name.clone()),
-                        model: match &child.model {
-                            Some(Ok(selection)) => Some(selection.model.id.clone()),
-                            None | Some(Err(_)) => None,
-                        },
-                        effort: match &child.model {
-                            Some(Ok(selection)) => selection.thinking_effort().map(effort_word),
-                            None | Some(Err(_)) => None,
-                        },
-                        inherited: child.model.is_none(),
-                        web_search: child.web_search,
-                        description: child.description.clone(),
-                        unavailable: match &child.model {
-                            Some(Err(missing)) => {
-                                Some(format!("profile \"{}\" is unavailable: {missing}", child.name))
-                            }
-                            None | Some(Ok(_)) => None,
-                        },
+                    .map(|child| {
+                        let selection = child.model.as_ref().and_then(|model| model.as_ref().ok());
+                        let (context, context_tokens) = profile_context(
+                            child.context_limit,
+                            selection.map(|selection| selection.model.context_window),
+                        );
+                        ListedProfile {
+                            name: child.name.clone(),
+                            workflow: Some(workflow.name.clone()),
+                            model: selection.map(|selection| selection.model.id.clone()),
+                            effort: selection.and_then(|selection| selection.thinking_effort().map(effort_word)),
+                            context,
+                            context_tokens,
+                            inherited: child.model.is_none(),
+                            web_search: child.web_search,
+                            description: child.description.clone(),
+                            unavailable: match &child.model {
+                                Some(Err(missing)) => {
+                                    Some(format!("profile \"{}\" is unavailable: {missing}", child.name))
+                                }
+                                None | Some(Ok(_)) => None,
+                            },
+                        }
                     })
                     .collect();
                 profiles.extend(users);
@@ -571,9 +580,26 @@ fn status(unavailable: bool) -> &'static str {
     if unavailable { "unavailable" } else { "available" }
 }
 
+/// A profile's Context and its tokens for `list` and `show`, checked against
+/// its model's `window` when known: a stored choice the window no longer
+/// offers is the full window, as for a session.
+fn profile_context(context_limit: Option<u32>, window: Option<u32>) -> (String, Option<u32>) {
+    match (context_limit, window) {
+        (None, _) => ("default".to_owned(), None),
+        (Some(tokens), Some(window)) if !offers_context(window, tokens) || tokens == window => {
+            ("full".to_owned(), Some(window).filter(|window| *window > 0))
+        }
+        (Some(tokens), _) => (context_word(tokens), Some(tokens)),
+    }
+}
+
 /// The profile `child` of the chosen `workflow` as `show` gives it.
 fn workflow_answer(workflow: &ChosenWorkflow, child: &WorkflowChild) -> ProfileAnswer {
     let selection = child.model.as_ref().and_then(|model| model.as_ref().ok());
+    let (context, context_tokens) = profile_context(
+        child.context_limit,
+        selection.map(|selection| selection.model.context_window),
+    );
     ProfileAnswer {
         name: child.name.clone(),
         workflow: Some(workflow.name.clone()),
@@ -585,8 +611,8 @@ fn workflow_answer(workflow: &ChosenWorkflow, child: &WorkflowChild) -> ProfileA
             effort: selection.thinking_effort().map(effort_word),
             tier: selection.service_tier_id.clone(),
         }),
-        context: child.context_limit.map_or_else(|| "default".to_owned(), context_word),
-        context_tokens: child.context_limit,
+        context,
+        context_tokens,
         instructions: workflow.child_instructions(child.instructions.as_deref()),
         spawning: child.can_spawn,
         web_search: child.web_search,
@@ -608,15 +634,7 @@ async fn answer<H: DeviceResolver>(server: &AgentServer<H>, profile: &Profile) -
         Some(Ok(selection)) => Some(selection.model.context_window),
         _ => None,
     };
-    // What applies now: a stored choice the window no longer offers is the
-    // full window, as for a session.
-    let (context, context_tokens) = match (profile.context_limit, window) {
-        (None, _) => ("default".to_owned(), None),
-        (Some(tokens), Some(window)) if !offers_context(window, tokens) || tokens == window => {
-            ("full".to_owned(), Some(window).filter(|window| *window > 0))
-        }
-        (Some(tokens), _) => (context_word(tokens), Some(tokens)),
-    };
+    let (context, context_tokens) = profile_context(profile.context_limit, window);
     let missing = selection.and_then(Result::err);
     ProfileAnswer {
             name: profile.name.clone(),
@@ -698,10 +716,17 @@ impl ProfileListing {
     }
 
     /// The table `jush agent profiles list` prints: where each profile
-    /// comes from, the workflow's name or `user`, and the model and effort
-    /// its children run, so a caller choosing one sees what each runs.
+    /// comes from, the workflow's name or `user`, and the model, effort and
+    /// context its children run, so a caller choosing one sees what each runs.
     pub(crate) fn render(&self) -> String {
-        let mut table = Table::new(["name", "source", "model", "effort", "description"]);
+        let mut table = Table::new([
+            "name",
+            "source",
+            "model",
+            "effort",
+            "context (tokens)",
+            "description",
+        ]);
         for profile in &self.profiles {
             // An unavailable profile runs no model now: its reason is a
             // warning, never a row that names the model it cannot reach.
@@ -711,11 +736,13 @@ impl ProfileListing {
                 model => model.as_deref(),
             };
             let effort = profile.effort.as_deref().filter(|_| profile.unavailable.is_none());
+            let context = profile.context_tokens.filter(|_| profile.unavailable.is_none());
             table.row::<Cell>([
                 profile.name.as_str().into(),
                 profile.workflow.as_deref().unwrap_or("user").into(),
                 model.into(),
                 effort.into(),
+                context.into(),
                 profile.description.as_str().into(),
             ]);
         }
@@ -845,16 +872,24 @@ async fn read<H: DeviceResolver>(server: &AgentServer<H>) -> Result<SubagentSett
 
 /// An enabled profile as `jush agent profiles list` lists it, checked now.
 async fn listed<H: DeviceResolver>(server: &Rc<AgentServer<H>>, profile: &Profile) -> ListedProfile {
-    let missing = match &profile.model {
-        Some(model) => server.deps.providers.profile_selection(model).await.err(),
+    let selection = match &profile.model {
+        Some(model) => Some(server.deps.providers.profile_selection(model).await),
         None => None,
     };
+    let window = match &selection {
+        Some(Ok(selection)) => Some(selection.model.context_window),
+        _ => None,
+    };
+    let (context, context_tokens) = profile_context(profile.context_limit, window);
+    let missing = selection.and_then(Result::err);
     let model = profile.model.as_ref();
     ListedProfile {
         name: profile.name.clone(),
         workflow: None,
         model: model.map(|model| model.model_id.clone()),
         effort: model.and_then(|model| model.thinking_effort.as_deref()).map(effort_word),
+        context,
+        context_tokens,
         inherited: model.is_none(),
         web_search: profile.web_search,
         description: profile.description.clone(),
