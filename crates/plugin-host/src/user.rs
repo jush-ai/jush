@@ -3226,6 +3226,9 @@ impl RequestPort {
                     .oauth_token(self.plugin, refused.as_deref(), &self.cancel)
                     .await?,
             },
+            PortMessage::OauthStoredToken => PortAnswer::AccessToken {
+                token: shared.oauth_stored_token(self.plugin).await?,
+            },
             PortMessage::OauthSignOut => {
                 shared.oauth_sign_out(self.plugin, &self.cancel).await?;
                 PortAnswer::Done

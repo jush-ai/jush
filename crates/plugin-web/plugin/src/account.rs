@@ -3,7 +3,7 @@
 //!
 //! The device forgets a sign-in Exa refuses to renew, after which the user reads
 //! as never signed in. So the plugin keeps a value of its own saying the user
-//! was signed in, written while a token is live. A search that finds the
+//! was signed in, written while a sign-in is stored. A search that finds the
 //! sign-in gone while that value says otherwise fails once with the words for
 //! an expired sign-in, rather than turning anonymous unsaid.
 //!
@@ -73,20 +73,36 @@ pub(crate) async fn key(port: &PluginPort) -> Result<Option<String>, PortFailure
 }
 
 /// A live access token of the user's sign-in, or none while signed out.
-/// A live token records that the user is signed in.
-pub(crate) async fn token(port: &PluginPort) -> Result<Option<String>, PortFailure> {
+/// A token records that the user is signed in.
+async fn token(port: &PluginPort) -> Result<Option<String>, PortFailure> {
     match port.oauth_token().await {
         Ok(token) => {
-            if port.value(SIGNED_IN).await?.is_none() {
-                match port.write_value(SIGNED_IN, json!(true), None).await {
-                    // Another request recorded it first.
-                    Ok(_) | Err(PortFailure::Refused(PortRefusal::Conflict)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
+            record_signed_in(port).await?;
             Ok(Some(token))
         }
         Err(PortFailure::Refused(PortRefusal::SignedOut)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The access token of the user's sign-in as it is stored, or none while
+/// signed out, for the page: the page opens while Exa cannot be reached. A
+/// token records that the user is signed in.
+pub(crate) async fn stored_token(port: &PluginPort) -> Result<Option<String>, PortFailure> {
+    let token = port.oauth_stored_token().await?;
+    if token.is_some() {
+        record_signed_in(port).await?;
+    }
+    Ok(token)
+}
+
+async fn record_signed_in(port: &PluginPort) -> Result<(), PortFailure> {
+    if port.value(SIGNED_IN).await?.is_some() {
+        return Ok(());
+    }
+    match port.write_value(SIGNED_IN, json!(true), None).await {
+        // Another request recorded it first.
+        Ok(_) | Err(PortFailure::Refused(PortRefusal::Conflict)) => Ok(()),
         Err(error) => Err(error),
     }
 }

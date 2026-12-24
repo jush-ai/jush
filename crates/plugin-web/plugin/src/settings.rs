@@ -112,7 +112,7 @@ pub(crate) fn page() -> Page {
 /// The user's state as the page shows it.
 pub(crate) async fn state(port: &PluginPort) -> Result<WebState, PluginError> {
     let key = account::key(port).await?;
-    let account = account::token(port).await?.map(|token| Account {
+    let account = account::stored_token(port).await?.map(|token| Account {
         email: email(&token),
     });
     let in_use = match (&key, &account) {

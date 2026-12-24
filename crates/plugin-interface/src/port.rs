@@ -246,6 +246,9 @@ pub enum PortMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
     },
+    /// The access token of the user's sign-in as it is stored, live or
+    /// expired, without a request to the vendor.
+    OauthStoredToken,
     /// Revokes the user's sign-in at the vendor when it offers revocation,
     /// and forgets it either way.
     OauthSignOut,
@@ -1665,6 +1668,19 @@ impl PluginPort {
     /// when the user is not signed in.
     pub async fn oauth_token(&self) -> Result<String, PortFailure> {
         self.access_token(None).await
+    }
+
+    /// The access token of the user's sign-in as it is stored, for what it
+    /// says of the account; none when the user is not signed in. It may have
+    /// expired. It asks the vendor nothing, so a page state that reads it
+    /// neither waits for the vendor nor fails with it.
+    pub async fn oauth_stored_token(&self) -> Result<Option<String>, PortFailure> {
+        match self.ask(PortMessage::OauthStoredToken).await {
+            Ok(PortAnswer::AccessToken { token }) => Ok(Some(token)),
+            Ok(answer) => Err(unexpected("oauth_stored_token", &answer)),
+            Err(PortFailure::Refused(PortRefusal::SignedOut)) => Ok(None),
+            Err(failure) => Err(failure),
+        }
     }
 
     /// The access token to send in place of `refused`, which the vendor's

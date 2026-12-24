@@ -507,6 +507,20 @@ impl Shared {
         }
     }
 
+    /// The access token of the user's sign-in to plugin `plugin`'s vendor as
+    /// it is stored, live or expired. An expired one that nothing can renew
+    /// ends the sign-in, as [`Self::oauth_token`] ends it.
+    pub(crate) async fn oauth_stored_token(&self, plugin: usize) -> Result<String, PortFailure> {
+        self.oauth(plugin)?;
+        let Some((tokens, revision)) = self.stored_tokens(plugin).await? else {
+            return Err(PortFailure::Refused(PortRefusal::SignedOut));
+        };
+        if tokens.refresh_token.is_none() && self.due(&tokens) {
+            return self.signed_out(plugin, revision, "no_refresh_token").await;
+        }
+        Ok(tokens.access_token.expose().to_owned())
+    }
+
     /// Renews `tokens`, stored at `revision`, at plugin `plugin`'s vendor and
     /// stores what it answers.
     ///
