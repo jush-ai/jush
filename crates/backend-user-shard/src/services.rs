@@ -14,6 +14,7 @@ use jush_backend_accounts::sessions::WebSessions;
 use jush_core_blobs::blobs::BlobStores;
 use jush_backend_cloud::CloudServices;
 use jush_core_store::StorageError;
+use jush_backend_database::CONTROL_DATABASE;
 use jush_backend_database::control::ControlService;
 use jush_backend_database::core_stores::CoreStores;
 use jush_backend_database::server_log::ServerLog;
@@ -38,8 +39,6 @@ use jush_core::services::{CoreServices, CoreServicesError, CoreSettings, Migrati
 use crate::devices::PairingTuning;
 use crate::devices::claims::PendingClaims;
 use crate::product_stores::ProductStores;
-
-const CONTROL_DATABASE: &str = "control.sqlite";
 
 /// The services that span users, or that are needed before the user is
 /// known. The edge and every core share them.
@@ -253,7 +252,7 @@ impl Storage {
     /// The bytes of the databases in `data_dir` that the next start
     /// migrates or converts; none when all have the current form.
     pub fn due(data_dir: &Path) -> Result<Option<jush_backend_database::update::Due>, StorageError> {
-        jush_backend_database::update::due(&data_dir.join(CONTROL_DATABASE), data_dir)
+        jush_backend_database::update::due(data_dir)
     }
 
     /// The databases in `data_dir`, beside the object store `objects`, whose

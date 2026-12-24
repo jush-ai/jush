@@ -19,11 +19,19 @@
 //! history from an empty database of its schema and compares the result with
 //! a new database of the current one.
 
-use std::path::Path;
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
 
+use jush_backend_product_store::{PRODUCT_DATABASE, schema::PRODUCT};
 use jush_core_store::StorageError;
 use jush_core_store::schema::{CONVERSATION, CORE, Schema, SchemaFit, schema_fit};
+use jush_core_store::store::{CONVERSATION_DATABASES, CORE_DATABASE};
 use jush_web_api_protocol::ids::ProviderId;
+
+use crate::core_stores::USER_DATA;
 
 pub(crate) use jush_core_store::schema::{corrupt, corrupt_text};
 
@@ -43,12 +51,54 @@ pub const CONTROL: Schema<dyn ControlSteps> = Schema {
     history: control::HISTORY,
 };
 
+/// The name of the control database in the data directory.
+pub const CONTROL_DATABASE: &str = "control.sqlite";
+
 /// A kind of database, as a server's upgrade asks about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseKind {
     Control,
     Core,
+    /// What the server keeps of a user for the web app, beside the core's.
+    Product,
     Conversation,
+}
+
+/// The databases in the data directory `data`, relative to it, with their
+/// kinds: the control database, each user's, and the conversations' that a
+/// release from before the users' directories keeps beside the control
+/// database, which its migration moves.
+pub fn databases(data: &Path) -> io::Result<Vec<(PathBuf, DatabaseKind)>> {
+    let mut databases = vec![(PathBuf::from(CONTROL_DATABASE), DatabaseKind::Control)];
+    for user in names(&data.join(USER_DATA))? {
+        let user = Path::new(USER_DATA).join(user);
+        databases.push((user.join(CORE_DATABASE), DatabaseKind::Core));
+        databases.push((user.join(PRODUCT_DATABASE), DatabaseKind::Product));
+        conversations(data, &user.join(CONVERSATION_DATABASES), &mut databases)?;
+    }
+    conversations(data, Path::new(CONVERSATION_DATABASES), &mut databases)?;
+    databases.retain(|(database, _)| data.join(database).exists());
+    databases.sort_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(databases)
+}
+
+/// Adds the conversations' databases in `directory` of `data`.
+fn conversations(data: &Path, directory: &Path, databases: &mut Vec<(PathBuf, DatabaseKind)>) -> io::Result<()> {
+    for name in names(&data.join(directory))? {
+        if Path::new(&name).extension().is_some_and(|extension| extension == "sqlite") {
+            databases.push((directory.join(name), DatabaseKind::Conversation));
+        }
+    }
+    Ok(())
+}
+
+/// The names in `directory`; none when it is not there.
+fn names(directory: &Path) -> io::Result<Vec<OsString>> {
+    match std::fs::read_dir(directory) {
+        Ok(entries) => entries.map(|entry| Ok(entry?.file_name())).collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// What this build would do with the database of `kind` at `path` as it
@@ -57,6 +107,7 @@ pub fn database_fit(path: &Path, kind: DatabaseKind) -> Result<SchemaFit, Storag
     match kind {
         DatabaseKind::Control => schema_fit(path, &CONTROL),
         DatabaseKind::Core => schema_fit(path, &CORE),
+        DatabaseKind::Product => schema_fit(path, &PRODUCT),
         DatabaseKind::Conversation => schema_fit(path, &CONVERSATION),
     }
 }

@@ -16,61 +16,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jush_backend_database::{DatabaseKind, database_fit};
+use jush_backend_database::{databases, database_fit};
 use jush_core_store::schema::SchemaFit;
 use semver::Version;
-
-/// The databases of a data directory, relative to it, with their kinds.
-fn databases(data: &Path) -> io::Result<Vec<(PathBuf, DatabaseKind)>> {
-    let mut databases = Vec::new();
-    let control = PathBuf::from("control.sqlite");
-    if data.join(&control).exists() {
-        databases.push((control, DatabaseKind::Control));
-    }
-    match std::fs::read_dir(data.join("users")) {
-        Ok(users) => {
-            for user in users {
-                let user = PathBuf::from("users").join(user?.file_name());
-                let core = user.join("core.sqlite");
-                if data.join(&core).exists() {
-                    databases.push((core, DatabaseKind::Core));
-                }
-                let conversations = user.join("conversations");
-                match std::fs::read_dir(data.join(&conversations)) {
-                    Ok(entries) => {
-                        for entry in entries {
-                            let name = entry?.file_name();
-                            if Path::new(&name).extension().is_some_and(|extension| extension == "sqlite") {
-                                databases.push((conversations.join(name), DatabaseKind::Conversation));
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    match std::fs::read_dir(data.join("conversations")) {
-        Ok(entries) => {
-            for entry in entries {
-                let name = entry?.file_name();
-                if Path::new(&name).extension().is_some_and(|extension| extension == "sqlite") {
-                    databases.push((
-                        Path::new("conversations").join(name),
-                        DatabaseKind::Conversation,
-                    ));
-                }
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    databases.sort_by(|(left, _), (right, _)| left.cmp(right));
-    Ok(databases)
-}
 
 /// The databases of `data` that this release would migrate, relative to it. A database it could not open, of a schema neither its
 /// own nor in its history, stops the move here, before anything is

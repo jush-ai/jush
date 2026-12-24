@@ -479,7 +479,7 @@ live-view -> command-sdk, live-view-protocol, shared-types
 command-package-browser-chrome -> command-package-browser-protocol, command-protocol, command-sdk, live-view, live-view-protocol, shared-artifacts, shared-recording, shared-recording-protocol, shared-types
 core-sync -> web-api-protocol, plugin-host, core-store
 core-devices -> command-protocol, core-store, core-sync, device-interface, runner-client, runner-protocol, shared-gates, web-api-protocol
-backend-database -> shared-artifacts, agent-store, conversation-lane-protocol, shared-types, shared-gates, runner-client, machine-manager-protocol, runner-protocol, device-interface, device-paths, web-api-protocol, plugin-interface, plugin-host, core-store
+backend-database -> backend-product-store, shared-artifacts, agent-store, conversation-lane-protocol, shared-types, shared-gates, runner-client, machine-manager-protocol, runner-protocol, device-interface, device-paths, web-api-protocol, plugin-interface, plugin-host, core-store
 backend-product-store -> core-store, device-paths, shared-types, web-api-protocol
 core-blobs -> agent-store, shared-types, web-api-protocol
 backend-accounts -> backend-database, command-protocol, shared-types, web-api-protocol, core-store

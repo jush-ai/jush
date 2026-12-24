@@ -32,10 +32,7 @@ use jush_web_api_protocol::state::UpdateState;
 
 use jush_core_store::schema::SchemaFit;
 
-use jush_core_store::store::{CONVERSATION_DATABASES, CORE_DATABASE};
-
-use super::core_stores::USER_DATA;
-use super::{DatabaseKind, StorageError, database_fit};
+use super::{DatabaseKind, StorageError, database_fit, databases};
 
 /// How long an update runs before it estimates the time left: the first
 /// seconds' rate says little of the rest.
@@ -400,60 +397,33 @@ fn now() -> jush_shared_types::Timestamp {
 /// The databases a start migrates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Due {
-    /// The control database's bytes, or 0 when it has the current form.
+    /// The bytes of the control database and of each user's core and product
+    /// databases, or 0 when they have the current form.
     pub control: u64,
     /// How many conversation databases.
     pub conversations: u64,
-    /// The bytes of all of them, the control database's included.
+    /// The bytes of all of them, `control` included.
     pub all: u64,
 }
 
-/// What the control database at `control` and the conversation databases
-/// in `conversations` hold that a start migrates; none when
-/// every one has the current form. An empty file, which a start gives its
-/// schema at once, is none of them.
-pub fn due(control: &Path, data: &Path) -> Result<Option<Due>, StorageError> {
-    let mut control_bytes = due_bytes(control, DatabaseKind::Control)?;
-    // The conversations an earlier release keeps beside the control database,
-    // which its migration moves, and those of each user's directory.
-    let (mut bytes, mut count) = conversations_due(&data.join("conversations"))?;
-    let users = match std::fs::read_dir(data.join(USER_DATA)) {
-        Ok(entries) => entries.map(|entry| Ok(entry?.path())).collect::<Result<Vec<_>, std::io::Error>>()?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
+/// What the databases in the data directory `data` hold that a start
+/// migrates; none when every one has the current form. An empty file, which a
+/// start gives its schema at once, is none of them.
+pub fn due(data: &Path) -> Result<Option<Due>, StorageError> {
+    let mut due = Due {
+        control: 0,
+        conversations: 0,
+        all: 0,
     };
-    for user in users {
-        control_bytes += due_bytes(&user.join(CORE_DATABASE), DatabaseKind::Core)?;
-        let (user_bytes, user_count) = conversations_due(&user.join(CONVERSATION_DATABASES))?;
-        bytes += user_bytes;
-        count += user_count;
-    }
-    let all = control_bytes + bytes;
-    Ok((all > 0).then_some(Due {
-        control: control_bytes,
-        conversations: count,
-        all,
-    }))
-}
-
-/// The bytes and the count of the databases in `directory` a start migrates.
-fn conversations_due(directory: &Path) -> Result<(u64, u64), StorageError> {
-    let (mut all, mut count) = (0, 0);
-    match std::fs::read_dir(directory) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry?.path();
-                if path.extension().is_some_and(|extension| extension == "sqlite") {
-                    let bytes = due_bytes(&path, DatabaseKind::Conversation)?;
-                    all += bytes;
-                    count += u64::from(bytes > 0);
-                }
-            }
+    for (database, kind) in databases(data)? {
+        let bytes = due_bytes(&data.join(database), kind)?;
+        due.all += bytes;
+        match kind {
+            DatabaseKind::Conversation => due.conversations += u64::from(bytes > 0),
+            DatabaseKind::Control | DatabaseKind::Core | DatabaseKind::Product => due.control += bytes,
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
     }
-    Ok((all, count))
+    Ok((due.all > 0).then_some(due))
 }
 
 /// The size of the database at `path` when a start migrates it,

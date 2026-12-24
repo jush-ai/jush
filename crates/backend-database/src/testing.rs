@@ -1,7 +1,8 @@
 //! What the crate's test reads of each database's schemas, behind the
-//! `testing` feature: the control database's and a conversation's, whose
-//! schema is the core store's.
+//! `testing` feature: the control database's, a core's and a conversation's,
+//! whose schemas are the core store's, and the product store's.
 
+use jush_backend_product_store::schema::PRODUCT;
 use jush_core_store::schema::{CONVERSATION, CORE, NoBlobs, Schema};
 use jush_web_api_protocol::ids::ProviderId;
 use rusqlite::Connection;
@@ -15,6 +16,7 @@ pub fn current(kind: DatabaseKind) -> &'static str {
     match kind {
         DatabaseKind::Control => CONTROL.sql,
         DatabaseKind::Core => CORE.sql,
+        DatabaseKind::Product => PRODUCT.sql,
         DatabaseKind::Conversation => CONVERSATION.sql,
     }
 }
@@ -24,6 +26,7 @@ pub fn history(kind: DatabaseKind) -> Vec<&'static str> {
     match kind {
         DatabaseKind::Control => CONTROL.history_sql().collect(),
         DatabaseKind::Core => CORE.history_sql().collect(),
+        DatabaseKind::Product => PRODUCT.history_sql().collect(),
         DatabaseKind::Conversation => CONVERSATION.history_sql().collect(),
     }
 }
@@ -40,6 +43,7 @@ pub fn migrate(kind: DatabaseKind, connection: &mut Connection) -> Result<(), St
     match kind {
         DatabaseKind::Control => CONTROL.apply(connection, path, &NoSeals),
         DatabaseKind::Core => CORE.apply(connection, path, &()),
+        DatabaseKind::Product => PRODUCT.apply(connection, path, &()),
         DatabaseKind::Conversation => CONVERSATION.apply(connection, path, &NoBlobs),
     }
 }

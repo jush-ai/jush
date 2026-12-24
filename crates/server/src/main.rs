@@ -510,7 +510,7 @@ impl std::error::Error for moving::Failure {}
 /// administrator chose there, or the one the installation came from.
 fn server_channel(layout: &Layout) -> Result<Channel, Box<dyn std::error::Error>> {
     let settings = Settings::read(&layout.config())?;
-    let control = settings.backend_data()?.join("control.sqlite");
+    let control = settings.backend_data()?.join(jush_backend_database::CONTROL_DATABASE);
     let channel = match jush_backend_database::control::stored_upgrade_channel(&control)? {
         Some(channel) => channel,
         None => settings.upgrade_channel()?,

@@ -67,7 +67,7 @@ pub mod managed;
 pub mod passkeys;
 pub mod push;
 pub mod schema;
-pub use schema::{DatabaseKind, database_fit};
+pub use schema::{CONTROL_DATABASE, DatabaseKind, database_fit, databases};
 
 use jush_core_store::{StorageError, columns, sqlite};
 #[cfg(feature = "testing")]
