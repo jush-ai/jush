@@ -105,6 +105,7 @@ fn said(state: &UpdateState) -> Option<String> {
             let left = match left_seconds {
                 None => String::new(),
                 Some(seconds) if *seconds < 60 => ", less than a minute left".to_owned(),
+                Some(seconds) if *seconds < 90 => ", about a minute left".to_owned(),
                 Some(seconds) => format!(", about {} minutes left", (seconds + 30) / 60),
             };
             Some(format!(
