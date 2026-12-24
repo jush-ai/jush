@@ -265,11 +265,11 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
         move_conversations(transaction, user, data, &directory)?;
         move_database(&data.join("search").join(format!("{user}.sqlite")), &directory.join("search.sqlite"))?;
     }
-    // The directories go once every file has moved; a file no record named
-    // keeps its directory.
-    for left in ["conversations", "search"] {
-        remove_empty_directory(&data.join(left))?;
-    }
+    // The conversations' directory stays, empty: a rollback is carried out by
+    // the release before this step, which copies the databases it kept back
+    // into that directory and makes none. The search index's directory goes
+    // unless a file no record named keeps it; that release makes it again.
+    remove_empty_directory(&data.join("search"))?;
     // The users' databases and the moves are on disk before the control
     // database commits, which leaves them the records' only place: a power
     // loss may keep a commit and lose a rename that no directory's sync
