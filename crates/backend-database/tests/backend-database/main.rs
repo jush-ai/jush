@@ -3,11 +3,31 @@
 //! leave the database a new one of the current schema would be, so that a
 //! server that upgraded and one installed afresh hold the same tables.
 
-use jush_backend_database::DatabaseKind;
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use jush_backend_database::accounts::{PasswordHash, TokenHash};
+use jush_backend_database::control::ControlService;
+use jush_backend_database::conversation_index::ConversationStart;
+use jush_backend_database::conversations::{ConversationBlobs, ConversationStores};
+use jush_backend_database::legacy_subagents::{ExtractionSummary, extract_legacy_subagents};
 use jush_backend_database::providers::ResealSealed;
+use jush_backend_database::subagent_conversations::{
+    NewSubagentConversation, SubagentOutcome, SubagentSetupUpdate,
+};
 use jush_backend_database::testing::{current, history, migrate, migrate_control, version_of};
-use jush_web_api_protocol::ids::ProviderId;
-use rusqlite::Connection;
+use jush_backend_database::usage::UsageRow;
+use jush_backend_database::{DatabaseKind, Selection};
+use jush_runner_protocol::wire::RunnerPlatform;
+use jush_shared_types::{BlobRef, BlockId, Clock, SystemClock, TokenUsage, WorkflowChoice};
+use jush_web_api_protocol::conversations::ConversationTarget;
+use jush_web_api_protocol::ids::{ConversationId, ProjectId, ProviderId};
+use jush_web_api_protocol::text::EmailAddress;
+use rusqlite::{Connection, params};
+use uuid::Uuid;
 
 #[test]
 fn every_step_of_the_control_history_leads_to_the_current_schema() {
@@ -392,5 +412,765 @@ fn normalized(sql: &str) -> String {
 
 fn query<T>(connection: &Connection, sql: &str, row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> Vec<T> {
     connection.prepare(sql).unwrap().query_map([], row).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("jush-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct EmptyBlobs;
+
+impl ConversationBlobs for EmptyBlobs {
+    fn read(&self, _: &ConversationId, _: &BlobRef) -> Result<Option<Bytes>, String> {
+        Ok(None)
+    }
+}
+
+struct KeepSeals;
+
+impl ResealSealed for KeepSeals {
+    fn provider_config(&self, _: &ProviderId, _: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(sealed.to_vec())
+    }
+
+    fn schedule_secret(&self, _: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(sealed.to_vec())
+    }
+
+    fn provider_endpoint_on_device(
+        &self,
+        _: &ProviderId,
+        _: &[u8],
+        _: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        Ok(None)
+    }
+
+    fn provider_config_format_3(&self, _: &ProviderId, _: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+}
+
+fn new_conv_id() -> ConversationId {
+    ConversationId::try_from(Uuid::new_v4().to_string()).unwrap()
+}
+
+fn new_subagent_input(
+    id: ConversationId,
+    owner: jush_web_api_protocol::ids::UserId,
+    workspace: jush_web_api_protocol::ids::WorkspaceId,
+    title: &str,
+    target: Selection,
+    root: ConversationId,
+    spawner: ConversationId,
+    project_id: Option<ProjectId>,
+) -> NewSubagentConversation {
+    NewSubagentConversation {
+        id,
+        owner,
+        workspace,
+        title: title.to_owned(),
+        target,
+        model: None,
+        workflow: WorkflowChoice::Default,
+        root_conversation_id: root,
+        spawner_conversation_id: spawner,
+        project_id,
+        workflow_id: None,
+        started_by_block_id: Some(BlockId::try_from("blk-start-1").unwrap()),
+        forked_from_number: None,
+        profile: Some("review".to_owned()),
+        can_spawn: true,
+        web_search: true,
+        context_limit: Some(64_000),
+        instructions: Some("Check edge cases.".to_owned()),
+    }
+}
+
+#[test]
+fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_delete() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = TempDir::new("subagent-lifecycle");
+        let control = ControlService::open(
+            &dir.0.join("control.sqlite"),
+            Arc::new(SystemClock),
+            Arc::new(KeepSeals),
+        )
+        .await
+        .unwrap();
+
+        let user = control
+            .create_master(
+                "Alex".to_owned(),
+                EmailAddress::try_from("alex@example.com".to_owned()).unwrap(),
+                PasswordHash::parse("$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA".to_owned()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace = control
+            .create_workspace(user.id.clone(), "Default".to_owned())
+            .await
+            .unwrap();
+        let device = control
+            .create_device(
+                user.id.clone(),
+                "Laptop".to_owned(),
+                RunnerPlatform::Darwin,
+                TokenHash::of("test-device-token-1"),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let project_id = ProjectId::try_from(Uuid::new_v4().to_string()).unwrap();
+        let _ = control
+            .create_project(
+                project_id.clone(),
+                user.id.clone(),
+                workspace.id.clone(),
+                device.id.clone(),
+                "/Users/alex/demo".to_owned(),
+            )
+            .await
+            .unwrap();
+
+        let proj_target = ConversationTarget::Project {
+            project_id: project_id.clone(),
+        };
+        let proj_selection = Selection::Project {
+            project_id: project_id.clone(),
+            device_id: device.id.clone(),
+            path: "/Users/alex/demo".to_owned(),
+            worktree: None,
+        };
+
+        // Two root conversations in the same project share one numbering sequence.
+        let root_a = new_conv_id();
+        let root_b = new_conv_id();
+        let mut start_a = ConversationStart::in_workspace(workspace.id.clone());
+        start_a.target = proj_target.clone();
+        control
+            .create_conversation(user.id.clone(), root_a.clone(), start_a.clone())
+            .await
+            .unwrap();
+        control
+            .create_conversation(user.id.clone(), root_b.clone(), start_a)
+            .await
+            .unwrap();
+
+        // Two non-project conversations each number independently from #1.
+        let root_c = new_conv_id();
+        let root_d = new_conv_id();
+        control
+            .create_conversation(
+                user.id.clone(),
+                root_c.clone(),
+                ConversationStart::in_workspace(workspace.id.clone()),
+            )
+            .await
+            .unwrap();
+        control
+            .create_conversation(
+                user.id.clone(),
+                root_d.clone(),
+                ConversationStart::in_workspace(workspace.id.clone()),
+            )
+            .await
+            .unwrap();
+
+        let unwrap_created = |res: jush_backend_database::subagent_conversations::SubagentCreation| match res {
+            jush_backend_database::subagent_conversations::SubagentCreation::Created(_, rec) => rec,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        let sub_a1 = new_conv_id();
+        let sub_b1 = new_conv_id();
+        let sub_a2_grandchild = new_conv_id();
+        let rec_a1 = unwrap_created(
+            control
+                .create_subagent_conversation(new_subagent_input(
+                    sub_a1.clone(),
+                    user.id.clone(),
+                    workspace.id.clone(),
+                    "Audit parser",
+                    proj_selection.clone(),
+                    root_a.clone(),
+                    root_a.clone(),
+                    Some(project_id.clone()),
+                ))
+                .await
+                .unwrap(),
+        );
+        let rec_b1 = unwrap_created(
+            control
+                .create_subagent_conversation(new_subagent_input(
+                    sub_b1.clone(),
+                    user.id.clone(),
+                    workspace.id.clone(),
+                    "Check build",
+                    proj_selection.clone(),
+                    root_b.clone(),
+                    root_b.clone(),
+                    Some(project_id.clone()),
+                ))
+                .await
+                .unwrap(),
+        );
+        let rec_a2 = unwrap_created(
+            control
+                .create_subagent_conversation(new_subagent_input(
+                    sub_a2_grandchild.clone(),
+                    user.id.clone(),
+                    workspace.id.clone(),
+                    "Nested review",
+                    proj_selection.clone(),
+                    root_a.clone(),
+                    sub_a1.clone(),
+                    Some(project_id.clone()),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!((rec_a1.number, rec_b1.number, rec_a2.number), (1, 2, 3));
+
+        // Non-project roots allocate independent #1 numbers.
+        let sub_c1 = new_conv_id();
+        let sub_d1 = new_conv_id();
+        let rec_c1 = unwrap_created(
+            control
+                .create_subagent_conversation(new_subagent_input(
+                    sub_c1.clone(),
+                    user.id.clone(),
+                    workspace.id.clone(),
+                    "Cloud task C",
+                    Selection::Cloud { path: None },
+                    root_c.clone(),
+                    root_c.clone(),
+                    None,
+                ))
+                .await
+                .unwrap(),
+        );
+        let rec_d1 = unwrap_created(
+            control
+                .create_subagent_conversation(new_subagent_input(
+                    sub_d1.clone(),
+                    user.id.clone(),
+                    workspace.id.clone(),
+                    "Cloud task D",
+                    Selection::Cloud { path: None },
+                    root_d.clone(),
+                    root_d.clone(),
+                    None,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!((rec_c1.number, rec_d1.number), (1, 1));
+
+        // Moving root_c (which already has #1) into project_id and spawning again
+        // advances beyond both counters so no duplicate #1 can occur under root_c.
+        let sub_c2 = new_conv_id();
+        let rec_c2 = unwrap_created(
+            control
+                .create_subagent_conversation(new_subagent_input(
+                    sub_c2.clone(),
+                    user.id.clone(),
+                    workspace.id.clone(),
+                    "In-project task C2",
+                    proj_selection.clone(),
+                    root_c.clone(),
+                    root_c.clone(),
+                    Some(project_id.clone()),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(rec_c2.number, 4);
+
+        // all_conversation_ids includes subagents for runner scratch retention.
+        let all_ids = control.all_conversation_ids(user.id.clone()).await.unwrap();
+        assert!(all_ids.contains(&sub_a1));
+        assert!(all_ids.contains(&sub_c1));
+
+        // Subagents stay hidden from sidebar lists while directly fetchable by id.
+        let listed_ids: HashSet<_> = control
+            .conversations(user.id.clone(), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(listed_ids.len(), 4);
+        assert!(listed_ids.contains(&root_a));
+        assert!(!listed_ids.contains(&sub_a1));
+        assert!(!listed_ids.contains(&sub_c1));
+
+        // workspace_conversations returns all conversations (roots + subagents) for workspace deletion.
+        let ws_ids = control
+            .workspace_conversations(user.id.clone(), workspace.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ws_ids.len(), 10);
+        assert!(control.conversation(sub_a1.clone()).await.unwrap().is_some());
+
+        // Depth tracks spawner chain: root = 0, child = 1, grandchild = 2.
+        assert_eq!(control.subagent_depth(root_a.clone()).await.unwrap(), 0);
+        assert_eq!(control.subagent_depth(sub_a1.clone()).await.unwrap(), 1);
+        assert_eq!(control.subagent_depth(sub_a2_grandchild.clone()).await.unwrap(), 2);
+
+        // End -> reopen increments round and updates spawner + started_by_block_id.
+        let ended = control
+            .end_subagent_conversation(sub_a1.clone(), SubagentOutcome::Completed, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ended.is_running());
+        assert_eq!(ended.outcome, Some(SubagentOutcome::Completed));
+
+        // Spawning from an already-ended subagent is rejected atomically.
+        let late_grandchild = new_conv_id();
+        let late = control
+            .create_subagent_conversation(new_subagent_input(
+                late_grandchild,
+                user.id.clone(),
+                workspace.id.clone(),
+                "Too late",
+                proj_selection.clone(),
+                root_a.clone(),
+                sub_a1.clone(),
+                Some(project_id.clone()),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            late,
+            jush_backend_database::subagent_conversations::SubagentCreation::SpawnerEnded
+        ));
+
+        let reopened = control
+            .reopen_subagent_conversation(
+                sub_a1.clone(),
+                SubagentSetupUpdate {
+                    profile: Some("review".to_owned()),
+                    can_spawn: false,
+                    web_search: false,
+                    context_limit: Some(32_000),
+                    instructions: Some("Second pass.".to_owned()),
+                    model: None,
+                    spawner_conversation_id: Some(root_a.clone()),
+                    started_by_block_id: Some(BlockId::try_from("blk-reopen-2").unwrap()),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reopened.is_running());
+        assert_eq!(reopened.round, 2);
+        assert_eq!(
+            reopened.started_by_block_id.as_ref().map(BlockId::as_str),
+            Some("blk-reopen-2")
+        );
+
+        // Startup stale reconciliation aborts every running subagent not in keep_running
+        // and persists completion wakes for their spawners.
+        let keep = HashSet::from([sub_b1.clone()]);
+        let stale = control.reconcile_stale_subagents(keep).await.unwrap();
+        let stale_ids: HashSet<_> = stale.into_iter().map(|s| s.conversation_id).collect();
+        assert!(stale_ids.contains(&sub_a1));
+        assert!(stale_ids.contains(&sub_a2_grandchild));
+        assert!(!stale_ids.contains(&sub_b1));
+        let b1_after = control.subagent_conversation(sub_b1.clone()).await.unwrap().unwrap();
+        assert!(b1_after.is_running());
+        let wakes = control.undelivered_wakes(user.id.clone()).await.unwrap();
+        assert!(wakes.iter().any(|w| w.recipient == sub_a1));
+
+        // Moving root_b to another workspace takes its subagent along cleanly.
+        let workspace_2 = control
+            .create_workspace(user.id.clone(), "Second".to_owned())
+            .await
+            .unwrap();
+        let moved = control
+            .move_to_workspace(
+                user.id.clone(),
+                workspace_2.id.clone(),
+                vec![root_b.clone()],
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(moved.conversations.contains(&root_b));
+        let sub_b1_conv = control.conversation(sub_b1.clone()).await.unwrap().unwrap();
+        assert_eq!(sub_b1_conv.workspace, workspace_2.id);
+        let sub_b1_meta = control.subagent_conversation(sub_b1.clone()).await.unwrap().unwrap();
+        assert_ne!(sub_b1_meta.project_id, Some(project_id.clone()));
+
+        // Deleting root_a atomically deletes its subagents in the same transaction.
+        let (deleted_root, deleted_subs) = control
+            .delete_conversation_with_subagents(user.id.clone(), root_a.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted_root, root_a);
+        assert_eq!(deleted_subs.len(), 2);
+        assert!(control.conversation(sub_a1.clone()).await.unwrap().is_none());
+        assert!(control.conversation(sub_a2_grandchild.clone()).await.unwrap().is_none());
+
+        // project_conversations excludes subagents so project deletion never permanently archives them.
+        let proj_convs = control
+            .project_conversations(user.id.clone(), project_id.clone())
+            .await
+            .unwrap();
+        assert!(!proj_convs.contains(&sub_c2));
+        assert!(control.subagent_conversation(sub_a1).await.unwrap().is_none());
+        assert!(control.conversation(sub_b1).await.unwrap().is_some());
+
+        control.close().await.unwrap();
+    });
+}
+
+#[test]
+fn legacy_subagents_extract_idempotently_and_remap_usage() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = TempDir::new("legacy-extract");
+        let conv_dir = dir.0.join("conversations");
+        let control = ControlService::open(
+            &dir.0.join("control.sqlite"),
+            Arc::new(SystemClock),
+            Arc::new(KeepSeals),
+        )
+        .await
+        .unwrap();
+        let stores = ConversationStores::open(
+            conv_dir.clone(),
+            NonZeroUsize::new(8).unwrap(),
+            Arc::new(EmptyBlobs),
+        )
+        .await
+        .unwrap();
+
+        let user = control
+            .create_master(
+                "Alex".to_owned(),
+                EmailAddress::try_from("alex@example.com".to_owned()).unwrap(),
+                PasswordHash::parse("$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA".to_owned()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace = control
+            .create_workspace(user.id.clone(), "Default".to_owned())
+            .await
+            .unwrap();
+        let device = control
+            .create_device(
+                user.id.clone(),
+                "Laptop".to_owned(),
+                RunnerPlatform::Darwin,
+                TokenHash::of("test-device-token-2"),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let project_id = ProjectId::try_from(Uuid::new_v4().to_string()).unwrap();
+        let _ = control
+            .create_project(
+                project_id.clone(),
+                user.id.clone(),
+                workspace.id.clone(),
+                device.id.clone(),
+                "/Users/alex/demo".to_owned(),
+            )
+            .await
+            .unwrap();
+
+        let mut start = ConversationStart::in_workspace(workspace.id.clone());
+        start.target = ConversationTarget::Project {
+            project_id: project_id.clone(),
+        };
+        let parent_a = new_conv_id();
+        let parent_b = new_conv_id();
+        control
+            .create_conversation(user.id.clone(), parent_a.clone(), start.clone())
+            .await
+            .unwrap();
+        control
+            .create_conversation(user.id.clone(), parent_b.clone(), start)
+            .await
+            .unwrap();
+
+        let child_a1_node = Uuid::new_v4().to_string();
+        let child_a2_node = Uuid::new_v4().to_string();
+        let child_b1_node = Uuid::new_v4().to_string();
+        let side_node = Uuid::new_v4().to_string();
+
+        // Seed parent_a.sqlite with root (#0), a side question (NULL), and two legacy subagents (#1, #2).
+        {
+            let path_a = conv_dir.join(format!("{}.sqlite", parent_a.as_str().to_ascii_lowercase()));
+            let conn = Connection::open(&path_a).unwrap();
+            conn.execute_batch(current(DatabaseKind::Conversation)).unwrap();
+            conn.pragma_update(None, "user_version", version_of(current(DatabaseKind::Conversation)))
+                .unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            let root_id = parent_a.as_str();
+            let empty_state = "{}";
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, delivered, state, output_revision, leaf, web_search)
+                 VALUES (?1, 0, NULL, '', 1, 1000, 1, 0, ?2, 0, 0, 1)",
+                params![root_id, empty_state],
+            )
+            .unwrap();
+            // Side question on root must survive extraction untouched.
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, delivered, state, output_revision, web_search)
+                 VALUES (?1, NULL, ?2, 'Side Q', 1, 1005, 0, 0, ?3, 0, 1)",
+                params![side_node, root_id, empty_state],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO side_questions (node_id, block_id, start_offset, end_offset, quote, question, asked_at)
+                 VALUES (?1, 'blk-root-0', 0, 4, 'test', 'Why?', 1005)",
+                params![side_node],
+            )
+            .unwrap();
+            // Legacy subagent #1 (completed) and #2 (forked from #1, still open -> becomes aborted).
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, profile, instructions, round, started_at, can_spawn, closed_phase, closed_at, delivered, state, output_revision, leaf, web_search)
+                 VALUES (?1, 1, ?2, 'Review code', 'review', 'Be strict', 1, 1010, 0, 'completed', 1020, 1, ?3, 1, 0, 1)",
+                params![child_a1_node, root_id, empty_state],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, profile, round, started_at, can_spawn, delivered, state, output_revision, forked_from, leaf, web_search)
+                 VALUES (?1, 2, ?2, 'Follow-up check', 'review', 1, 1030, 0, 0, ?3, 0, 1, 0, 0)",
+                params![child_a2_node, child_a1_node, empty_state],
+            )
+            .unwrap();
+            // Populate blocks, contents, block_contents, path_runs, block_blobs, attachments, block_attachments, command_outputs for child #1.
+            let hash = [7u8; 32];
+            conn.execute("INSERT INTO contents (id, hash, bytes) VALUES (1, ?1, ?2)", params![&hash[..], b"hello".as_slice()])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO blocks (record, node_id, idx, format, type, id, command, forkable, outside_turn, resumed, body)
+                 VALUES (10, ?1, 0, 21, 'text', 'blk-a1-0', '12', 1, 0, 0, ?2)",
+                params![child_a1_node, b"{}".as_slice()],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO block_contents (record, content) VALUES (10, 1)", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO path_runs (node_id, start, first, length, source) VALUES (?1, 0, 0, 1, NULL)",
+                params![child_a1_node],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO block_blobs (node_id, idx, blob) VALUES (?1, 0, 'blob-sha-1')",
+                params![child_a1_node],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachments (number, name, media_type, size, blob, node_id) VALUES (1, 'report.txt', 'text/plain', 5, 'blob-sha-1', ?1)",
+                params![root_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO block_attachments (node_id, idx, attachment) VALUES (?1, 0, 1)",
+                params![child_a1_node],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO command_outputs (command_id, ended_at, blob, title) VALUES ('12', 1015, 'blob-cmd-1', 'Run tests')",
+                [],
+            )
+            .unwrap();
+            // Root block so parent_a isn't empty.
+            conn.execute(
+                "INSERT INTO blocks (record, node_id, idx, format, type, id, forkable, outside_turn, resumed, body)
+                 VALUES (1, ?1, 0, 21, 'text', 'blk-root-0', 1, 0, 0, ?2)",
+                params![root_id, b"{}".as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO path_runs (node_id, start, first, length, source) VALUES (?1, 0, 0, 1, NULL)",
+                params![root_id],
+            )
+            .unwrap();
+        }
+
+        // Seed parent_b.sqlite with 1 legacy subagent #1 (collides with parent_a's #1 in the same project).
+        {
+            let path_b = conv_dir.join(format!("{}.sqlite", parent_b.as_str().to_ascii_lowercase()));
+            let conn = Connection::open(&path_b).unwrap();
+            conn.execute_batch(current(DatabaseKind::Conversation)).unwrap();
+            conn.pragma_update(None, "user_version", version_of(current(DatabaseKind::Conversation)))
+                .unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            let empty_state = "{}";
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, delivered, state, output_revision, web_search)
+                 VALUES (?1, 0, NULL, '', 1, 2000, 1, 0, ?2, 0, 1)",
+                params![parent_b.as_str(), empty_state],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, closed_phase, closed_at, delivered, state, output_revision, web_search)
+                 VALUES (?1, 1, ?2, 'Other subagent', 1, 2010, 0, 'completed', 2020, 1, ?3, 0, 1)",
+                params![child_b1_node, parent_b.as_str(), empty_state],
+            )
+            .unwrap();
+        }
+
+        // Record legacy usage on (parent_a, agent = 1).
+        let now = SystemClock.now();
+        control
+            .append_usage(UsageRow {
+                user: user.id.clone(),
+                conversation: parent_a.clone(),
+                agent: Some(1),
+                turn: Some("turn-1".to_owned()),
+                purpose: "turn",
+                provider: ProviderId::try_from("openai").unwrap(),
+                account: None,
+                model: "gpt-5".to_owned(),
+                request: "req-legacy-1".to_owned(),
+                vendor_id: None,
+                usage: Some(TokenUsage {
+                    input_tokens: 1_000,
+                    output_tokens: 200,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                }),
+                cache_write_1h_tokens: 0,
+                outcome: "answered".to_owned(),
+                quota: None,
+                started_at: now,
+                ended_at: now,
+                media_seconds: None,
+                cost: None,
+                media_digest: None,
+                price: None,
+                system_hash: None,
+                tools_hash: None,
+                new_prompt: true,
+            })
+            .await
+            .unwrap();
+
+        // First extraction migrates both parents and all 3 legacy subagents.
+        let summary = extract_legacy_subagents(&control, &stores).await.unwrap();
+        assert_eq!(
+            summary,
+            ExtractionSummary {
+                parents_scanned: 2,
+                parents_migrated: 2,
+                subagents_extracted: 3,
+            }
+        );
+
+        let subs_a = control.subagents_of_root(parent_a.clone()).await.unwrap();
+        assert_eq!(subs_a.len(), 2);
+        assert_eq!(subs_a[0].0.number, 1);
+        assert_eq!(subs_a[0].0.outcome, Some(SubagentOutcome::Completed));
+        assert_eq!(subs_a[1].0.number, 2);
+        assert_eq!(subs_a[1].0.spawner_conversation_id, Some(subs_a[0].0.conversation_id.clone()));
+        assert_eq!(subs_a[1].0.forked_from_number, Some(1));
+        assert_eq!(subs_a[1].0.outcome, Some(SubagentOutcome::Aborted));
+
+        // Parent B preserves its original #1 without renumbering (links/board stay intact).
+        let subs_b = control.subagents_of_root(parent_b.clone()).await.unwrap();
+        assert_eq!(subs_b.len(), 1);
+        assert_eq!(subs_b[0].0.number, 1);
+        // Extracted children in a project preserve Selection::Project.
+        assert!(matches!(subs_a[0].1.target, Selection::Project { .. }));
+        // Running legacy child #2 receives a persisted completion wake.
+        let mig_wakes = control.undelivered_wakes(user.id.clone()).await.unwrap();
+        assert!(mig_wakes.iter().any(|w| w.recipient == subs_a[1].0.conversation_id));
+
+        // Child #1 DB contains promoted root node (number = 0), its block, blob, attachment, and command output.
+        let child_a1_id = subs_a[0].0.conversation_id.clone();
+        let child_a1_path = conv_dir.join(format!("{}.sqlite", child_a1_id.as_str().to_ascii_lowercase()));
+        assert!(child_a1_path.exists());
+        let child_conn = Connection::open(&child_a1_path).unwrap();
+        let child_nodes: Vec<(String, i64)> = query(&child_conn, "SELECT id, number FROM nodes", |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        });
+        assert_eq!(child_nodes, vec![(child_a1_id.as_str().to_owned(), 0)]);
+        assert_eq!(
+            query(&child_conn, "SELECT node_id, idx, blob FROM block_blobs", |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            }),
+            vec![(child_a1_id.as_str().to_owned(), 0, "blob-sha-1".to_owned())]
+        );
+        assert_eq!(
+            query(&child_conn, "SELECT node_id, idx, attachment FROM block_attachments", |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            }),
+            vec![(child_a1_id.as_str().to_owned(), 0, 1)]
+        );
+        assert_eq!(
+            query(&child_conn, "SELECT number, node_id FROM attachments", |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            }),
+            vec![(1, Some(child_a1_id.as_str().to_owned()))]
+        );
+        assert_eq!(
+            query(&child_conn, "SELECT command_id FROM command_outputs", |r| r.get::<_, String>(0)),
+            vec!["12".to_owned()]
+        );
+        // Command sequence advances past numeric command_id '12' so new commands never collide.
+        let next_cmd: i64 = child_conn
+            .query_row("SELECT next FROM sequences WHERE name = 'command'", [], |r| r.get(0))
+            .unwrap();
+        assert!(next_cmd >= 13, "expected command sequence >= 13, got {next_cmd}");
+
+        // Parent A DB retains root (#0) and side question (NULL), and removed child nodes (#1, #2).
+        let parent_a_path = conv_dir.join(format!("{}.sqlite", parent_a.as_str().to_ascii_lowercase()));
+        let parent_conn = Connection::open(&parent_a_path).unwrap();
+        let remaining: Vec<Option<i64>> = query(&parent_conn, "SELECT number FROM nodes ORDER BY number", |r| r.get(0));
+        assert_eq!(remaining, vec![None, Some(0)]);
+
+        // Usage was remapped from (parent_a, agent=1) -> (child_a1_id, agent=0) and rolls up cleanly.
+        let child_costs = control.conversation_costs(child_a1_id.clone()).await.unwrap();
+        assert_eq!(child_costs.len(), 1);
+        assert_eq!(child_costs[0].agent, Some(0));
+        let parent_costs = control.conversation_costs(parent_a.clone()).await.unwrap();
+        assert!(parent_costs.is_empty());
+        let (all_calls, _) = control
+            .conversation_calls_with_subagents(
+                parent_a.clone(),
+                vec![(child_a1_id.clone(), subs_a[0].0.number)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_calls.len(), 1);
+        assert_eq!(all_calls[0].agent, Some(1));
+
+        // Running extraction again skips scanning via the persisted completion marker.
+        let second = extract_legacy_subagents(&control, &stores).await.unwrap();
+        assert_eq!(second.parents_scanned, 0);
+        assert_eq!(second.parents_migrated, 0);
+        assert_eq!(second.subagents_extracted, 0);
+
+        let _ = stores.close().await;
+        control.close().await.unwrap();
+    });
 }
 

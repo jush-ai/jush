@@ -120,6 +120,7 @@ pub use product::{
     ChosenWorkflow, ContextAnswer, ContextSource, SeenBlock, ConversationProfiles, EFFORT_OFF, DeviceResolver,
     ListedWorkflow, Named, WorkflowChild, WorkflowListing,
     ModelChoice, ModelEdit, NewProfileDraft, NodeContext, Profile, ProfileEdit, ProfileModel,
+    AgentAborted, AgentCoordinator, AgentListRow, AgentRootSetup, AgentSent, AgentShown, AgentStarted, AgentToolSnapshot,
     SubagentSettings, SubagentSource, TIER_DEFAULT, Toolset, ToolsetSource, Unavailable, runs_on,
 };
 pub use prompt::{ModelIdentity, system_prompt};

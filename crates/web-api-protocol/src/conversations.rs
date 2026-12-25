@@ -337,6 +337,114 @@ pub struct ConversationMetadata {
     /// path, newest first. A command that runs is the live frames'.
     #[garde(skip)]
     pub ended_commands: Vec<EndedCommand>,
+    /// Subagent conversations originating from this conversation
+    /// (`root_conversation_id = id`), ordered by number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(dive)]
+    pub subagents: Vec<SubagentConversationSummary>,
+    /// When this conversation is itself a subagent conversation, its subagent
+    /// identity (number, profile, originating conversation, state); absent for
+    /// top-level conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "SubagentIdentity")]
+    #[garde(dive)]
+    pub subagent: Option<SubagentIdentity>,
+}
+
+/// Identity of a conversation that is a subagent (`subagent_conversations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentIdentity {
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub root_conversation_id: Option<ConversationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub spawner_conversation_id: Option<ConversationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub profile: Option<String>,
+    #[garde(skip)]
+    pub state: jush_conversation_lane_protocol::JobPhase,
+    #[garde(skip)]
+    pub started_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub ended_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub error: Option<String>,
+}
+
+/// Summary of one subagent conversation belonging to a top-level conversation's
+/// `Agents` window, `agent:<number>` links, and cost breakdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentConversationSummary {
+    /// The subagent's own conversation id.
+    #[garde(skip)]
+    pub id: ConversationId,
+    /// Immutable 1-based number (`agent:<number>`).
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub number: u64,
+    /// The conversation that spawned this subagent (root or another subagent).
+    #[garde(skip)]
+    pub spawner_id: ConversationId,
+    /// Display title / spawn description.
+    #[garde(skip)]
+    pub description: String,
+    /// Profile name, or null for the inherit profile.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[garde(skip)]
+    pub profile_unavailable: bool,
+    #[garde(dive)]
+    pub model: jush_conversation_lane_protocol::JobModel,
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub round: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<u64>")]
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub forked_from: Option<u64>,
+    #[garde(skip)]
+    pub state: jush_conversation_lane_protocol::JobPhase,
+    #[garde(skip)]
+    pub session_phase: jush_shared_types::SessionPhase,
+    #[garde(skip)]
+    pub started_at: Timestamp,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<Timestamp>")]
+    #[garde(skip)]
+    pub ended_at: Option<Timestamp>,
+    #[garde(skip)]
+    pub cwd: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub device: Option<String>,
+    /// Whether the spawn call block lies on the root conversation's current path.
+    #[garde(skip)]
+    pub on_path: bool,
+    #[garde(dive)]
+    pub cost: AgentCost,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<jush_shared_types::ContextUsage>")]
+    #[garde(dive)]
+    pub context: Option<jush_shared_types::ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub workflow_id: Option<String>,
 }
 
 /// A command a `shell` call left running, its call having returned while it

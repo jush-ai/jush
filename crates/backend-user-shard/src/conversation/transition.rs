@@ -173,6 +173,9 @@ impl Shard {
             }
             change => change,
         };
+        if self.has_live_children(&record.id).await {
+            return Err(ChangeRefusal::TurnInFlight);
+        }
         let tree = self.reserve_idle_tree(&record.id)?;
         let hold = access.hold_for_transition(&record.id, tree).await?;
         let committed = match change {
@@ -493,6 +496,9 @@ impl Shard {
     /// conversation without a live tree runs nothing; one whose tree works
     /// refuses the transition.
     fn reserve_idle_tree(&self, id: &ConversationId) -> Result<Option<Reservation>, ChangeRefusal> {
+        if self.subagents().has_live_children_sync(id) {
+            return Err(ChangeRefusal::TurnInFlight);
+        }
         let Some(tree) = self.agent().tree(&root_of(id)) else {
             return Ok(None);
         };
@@ -595,19 +601,20 @@ impl Shard {
         let mut results = Vec::new();
         for (fields, change) in changes {
             let outcome = self.transition_switching(id, change, &CancellationToken::new()).await;
-            if outcome.is_ok()
-                && fields.contains(&PatchField::Workflow)
-                && let Err(error) = self
+            if outcome.is_ok() && fields.contains(&PatchField::Workflow) {
+                if let Err(error) = self
                     .agent()
                     .adopt_tree_commands(&jush_backend_device_access::root_of(id))
                     .await
-            {
-                tracing::error!(
-                    event = "subagent_commands.workflow_switch_failed",
-                    conversation = %id,
-                    %error,
-                    "the open conversation could not update its subagent commands after a workflow change"
-                );
+                {
+                    tracing::error!(
+                        event = "subagent_commands.workflow_switch_failed",
+                        conversation = %id,
+                        %error,
+                        "the open conversation could not update its subagent commands after a workflow change"
+                    );
+                }
+                self.refresh_live_subagent_profiles(id).await;
             }
             for field in fields {
                 let result = match &outcome {

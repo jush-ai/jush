@@ -36,7 +36,7 @@
 
 use jush_agent_session::{AgentSession, EndedTurn, TurnOutcome};
 use jush_backend_database::tree;
-use jush_backend_database::wakes::PendingWake;
+use jush_backend_database::wakes::{PendingWake, WakeKind};
 use jush_backend_device_access::root_of;
 use jush_shared_types::{
     AgentMessage, AgentMessageEvent, CompletionOutcome, NodeId, Sender, SenderConversation, Timestamp, done_id,
@@ -216,6 +216,9 @@ impl Shard {
         };
         let waiting = sender.is_some_and(|record| record.owner == *self.user() && !record.archived());
         if waiting {
+            if wake.kind == WakeKind::Subagent {
+                self.subagents().remember_link(&wake.sender, &wake.recipient);
+            }
             let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
             if let Err(error) = self.wake_agent(&wake.sender, &wake.sender_node, &message).await {
                 // The notice stays; the next try delivers it.

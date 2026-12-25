@@ -95,6 +95,110 @@ impl ControlService {
         .await
     }
 
+    /// Atomically deletes `owner`'s conversation `id` together with every
+    /// subagent conversation owned by `id` (`root_conversation_id = id`) in a
+    /// single transaction, recording every deleted conversation in
+    /// `conversation_deletions` and returning `(root_id, subagent_ids)` plus
+    /// the device ids each subagent held before deletion.
+    ///
+    /// Returns `None` without modifying anything when `id` is missing, owned by
+    /// someone else, or outside `workspace`.
+    pub async fn delete_conversation_with_subagents(
+        &self,
+        owner: UserId,
+        id: ConversationId,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<Option<(ConversationId, Vec<(ConversationId, Vec<jush_web_api_protocol::ids::DeviceId>)>)>, StorageError> {
+        self.call(move |connection, now| {
+            let transaction = connection.transaction()?;
+            let Some(record) = conversation_by_id(&transaction, &id)?.filter(|record| {
+                record.owner == owner && workspace.as_ref().is_none_or(|workspace| record.workspace == *workspace)
+            }) else {
+                return Ok(None);
+            };
+            let root_id = record.id;
+            let now_ms = now.as_millisecond();
+
+            // Read all subagent ids owned by this root BEFORE deleting the root
+            // (whose FK ON DELETE SET NULL would otherwise unlink them).
+            let subagent_ids: Vec<ConversationId> = {
+                let mut stmt = transaction.prepare(
+                    "SELECT conversation_id FROM subagent_conversations
+                     WHERE root_conversation_id = ?1
+                     ORDER BY number DESC",
+                )?;
+                let mut rows = stmt.query([root_id.as_str()])?;
+                let mut ids = Vec::new();
+                while let Some(row) = rows.next()? {
+                    ids.push(decode(
+                        "subagent_conversations",
+                        "conversation_id",
+                        ConversationId::try_from(row.get::<_, String>(0)?),
+                    )?);
+                }
+                ids
+            };
+
+            let mut deleted_subagents = Vec::with_capacity(subagent_ids.len());
+            for sub_id in subagent_ids {
+                let Some(sub_rec) = conversation_by_id(&transaction, &sub_id)?.filter(|r| r.owner == owner) else {
+                    continue;
+                };
+                let canonical = sub_rec.id;
+                let mut devices = Vec::new();
+                if let Some(primary) = super::selection::execution_target(&transaction, &owner, &canonical, &sub_rec.target)
+                    .ok()
+                    .and_then(|target| target.device().cloned())
+                {
+                    devices.push(primary);
+                }
+                {
+                    let mut stmt = transaction.prepare(
+                        "SELECT device_id FROM conversation_devices WHERE conversation_id = ?1",
+                    )?;
+                    let mut rows = stmt.query([canonical.as_str()])?;
+                    while let Some(row) = rows.next()? {
+                        let dev = decode(
+                            "conversation_devices",
+                            "device_id",
+                            jush_web_api_protocol::ids::DeviceId::try_from(row.get::<_, String>(0)?),
+                        )?;
+                        if !devices.contains(&dev) {
+                            devices.push(dev);
+                        }
+                    }
+                }
+                transaction.execute(
+                    "DELETE FROM conversation_devices WHERE conversation_id = ?1",
+                    [canonical.as_str()],
+                )?;
+                transaction.execute(
+                    "DELETE FROM pending_wakes WHERE recipient_id = ?1 OR sender_id = ?1",
+                    [canonical.as_str()],
+                )?;
+                transaction.execute("DELETE FROM conversations WHERE id = ?1", [canonical.as_str()])?;
+                transaction.execute(
+                    "INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES (?1, ?2, ?3)",
+                    params![canonical.as_str(), owner.as_str(), now_ms],
+                )?;
+                deleted_subagents.push((canonical, devices));
+            }
+
+            transaction.execute(
+                "DELETE FROM conversation_devices WHERE conversation_id = ?1",
+                [root_id.as_str()],
+            )?;
+            transaction.execute("DELETE FROM conversations WHERE id = ?1", [root_id.as_str()])?;
+            transaction.execute(
+                "INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES (?1, ?2, ?3)",
+                params![root_id.as_str(), owner.as_str(), now_ms],
+            )?;
+            transaction.commit()?;
+            Ok(Some((root_id, deleted_subagents)))
+        })
+        .await
+    }
+
     /// The deletions not finished, oldest first.
     pub async fn pending_deletions(&self) -> Result<Vec<PendingDeletion>, StorageError> {
         self.call(|connection, _| {

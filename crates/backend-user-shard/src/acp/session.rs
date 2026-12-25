@@ -1098,7 +1098,11 @@ impl Session {
         let Conversation::Made(Some(following)) = &self.state else {
             return Ok(());
         };
-        let idle = !tree.works();
+        let idle = !tree.works()
+            && !self
+                .shard
+                .subagents()
+                .has_live_children_sync(&self.conversation);
         let queued = self.queued();
         let mut answers = Vec::new();
         let mut left = Vec::new();

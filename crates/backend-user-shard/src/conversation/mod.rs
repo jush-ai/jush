@@ -12,6 +12,7 @@
 //! - the resume of a failed turn at its retry time;
 //! - their deletion, and the search index that follows them.
 
+pub(crate) mod agents;
 mod announcement;
 pub mod subscription_cli;
 mod cloud_project;
@@ -192,39 +193,66 @@ pub(crate) fn conversation_parts(
         config,
         status_changed: {
             let shard = shard.clone();
+            let marks = marks.clone();
             Rc::new(move |root: &NodeId| {
                 let conversation = conversation_of(root);
                 if let Some(shard) = shard.upgrade() {
                     shard.follow_runs(&conversation);
                     shard.follow_failed_turn(&conversation);
                     shard.follow_turn_end(&conversation);
-                    shard.follow_suggested_replies(&conversation);
                     let tree = shard.agent().tree(root);
+                    let is_subagent = tree.as_ref().is_some_and(|t| t.is_subagent())
+                        || shard.subagents().parents_of(&conversation).is_some();
                     // A conversation no longer loaded runs no more.
                     let running = tree.as_ref().is_some_and(|tree| tree.is_running());
+                    if is_subagent && running {
+                        shard.ensure_subagent_reopened_for_running_turn(conversation.clone());
+                    }
+                    // Skip suggested replies on subagents and on roots that still
+                    // have live subagents working.
+                    if !is_subagent && !shard.subagents().has_live_children_sync(&conversation) {
+                        shard.follow_suggested_replies(&conversation);
+                    }
                     shard.plugins().conversation_running(&conversation, running);
                     // A conversation no longer loaded keeps no project files.
                     if tree.is_none() {
                         shard.project_files().release(&conversation);
                     }
-                    // Its tree opened, or its subagents may have left a
-                    // device it no longer reaches.
+                    // When a subagent conversation changes phase, update its
+                    // root/spawner metadata & sidebar status as well.
+                    if let Some((root_id, spawner_id)) = shard.subagents().parents_of(&conversation) {
+                        if let Some(root_id) = root_id {
+                            shard.follow_runs(&root_id);
+                            marks.mark(Part::Metadata(root_id.clone()));
+                            marks.mark(Part::Conversation(root_id));
+                        }
+                        if let Some(spawner_id) = spawner_id {
+                            marks.mark(Part::Metadata(spawner_id));
+                        }
+                    }
+                    // Its tree opened, or its session may have left a device
+                    // it no longer reaches.
                     let devices = shard.device_shard().this();
-                    let conversation = conversation.clone();
+                    let conv_for_release = conversation.clone();
                     shard.tasks().spawn_local(async move {
-                        devices.release_unreached(&conversation).await;
+                        devices.release_unreached(&conv_for_release).await;
                     });
+                    if is_subagent {
+                        marks.mark(Part::Metadata(conversation));
+                    } else {
+                        marks.mark(Part::Conversation(conversation));
+                    }
+                    return;
                 }
                 marks.mark(Part::Conversation(conversation));
             })
         },
-        subagent_phase_changed: {
-            let shard = shard.clone();
-            // A schedule's run that woke a subagent ends with its turn.
+        path_changed: {
+            let marks = marks.clone();
+            // A path cut (edit/regenerate/branch switch) can move spawned
+            // subagents on or off the root conversation's current path.
             Rc::new(move |root: &NodeId| {
-                if let Some(shard) = shard.upgrade() {
-                    shard.follow_runs(&conversation_of(root));
-                }
+                marks.mark(Part::Metadata(conversation_of(root)));
             })
         },
         agents: Rc::new(ShardAgents { shard: shard.clone() }),
@@ -233,7 +261,12 @@ pub(crate) fn conversation_parts(
             let shard = shard.clone();
             Rc::new(move |root: &NodeId, due| {
                 if let Some(shard) = shard.upgrade() {
-                    shard.follow_idle_compaction(&conversation_of(root), due);
+                    let conv = conversation_of(root);
+                    let is_sub = shard.agent().tree(root).is_some_and(|t| t.is_subagent())
+                        || shard.subagents().parents_of(&conv).is_some();
+                    if !is_sub && !shard.subagents().has_live_children_sync(&conv) {
+                        shard.follow_idle_compaction(&conv, due);
+                    }
                 }
             })
         },

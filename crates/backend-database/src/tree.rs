@@ -1461,6 +1461,40 @@ pub fn agent_blocks(connection: &Connection, node: &NodeId, range: Range<usize>)
     path_blocks(connection, node, &path, count(range.start)..count(range.end))
 }
 
+/// Whether this conversation database still holds any `running_commands` rows
+/// (used at startup to keep waiting subagents alive for runner adoption).
+pub fn has_running_commands(connection: &Connection) -> Result<bool, StorageError> {
+    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM running_commands)", [], |row| row.get(0))?)
+}
+
+/// The last `limit` blocks of `node`'s current path, in order.
+pub fn agent_tail_blocks(connection: &Connection, node: &NodeId, limit: usize) -> Result<Vec<Block>, StorageError> {
+    let path = Path::read(connection, node.as_str())?;
+    let end = path.len();
+    let start = end.saturating_sub(count(limit));
+    path_blocks(connection, node, &path, start..end)
+}
+
+/// All non-empty assistant `Block::Text` texts on `node`'s current path whose
+/// `created_at` is at or after `since`, in order.
+pub fn agent_texts_since(
+    connection: &Connection,
+    node: &NodeId,
+    since: Timestamp,
+) -> Result<Vec<String>, StorageError> {
+    let path = Path::read(connection, node.as_str())?;
+    let rows = blocks_of(connection, node, &path, &[Kind::Text], 0..path.len())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(_, block)| match block {
+            Block::Text(text) if text.created_at >= since && !text.text.trim().is_empty() => {
+                Some(text.text)
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 /// Hands each block at the positions `range` of `node`'s path to `take` in
 /// order, with its position, decoded one at a time: exactly one row for each
 /// position of the range, until `take` breaks, after which no row is read.
@@ -2817,8 +2851,7 @@ pub fn ended_commands(connection: &Connection) -> Result<Vec<EndedCommand>, Stor
 /// - The first, since a stored look at a command, from before such looks were
 ///   removed, came after it.
 /// - Of calls equally early, the oldest agent's, since a fork's copy of its
-///   source's call keeps the call's time
-///   (`crates/agent-server/src/server/tree/supervisor.rs`), and a side question's
+///   source's call keeps the call's time, and a side question's
 ///   copy comes after every agent's.
 pub fn command_call(
     connection: &Connection,

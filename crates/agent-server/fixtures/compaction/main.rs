@@ -537,7 +537,7 @@ impl Conversation {
             config: ServerConfig::default(),
             // No product shows the conversations' statuses.
             status_changed: Rc::new(|_| {}),
-            subagent_phase_changed: Rc::new(|_| {}),
+            path_changed: Rc::new(|_| {}),
             idle_compaction_due: Rc::new(|_, _| {}),
             agents: Rc::new(jush_agent_server::testing::NoKeptAgents),
             reply_files: Rc::new(jush_agent_server::testing::NoDeviceFiles),

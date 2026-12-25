@@ -268,12 +268,26 @@ impl ControlService {
                              WHERE target_project_id = ?1",
                             params![project.as_str(), into.id.as_str(), id.as_str()],
                         )?;
+                        super::subagent_conversations::merge_project_in(&transaction, project, &into.id)?;
+                        transaction.execute(
+                            "UPDATE conversations SET workspace_id = ?2
+                             WHERE id IN (SELECT conversation_id FROM subagent_conversations WHERE project_id = ?1)
+                               AND workspace_id <> ?2",
+                            params![into.id.as_str(), id.as_str()],
+                        )?;
                         transaction.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
                     }
                     // The conversations' key of their project takes them along.
                     None => {
                         transaction.execute(
                             "UPDATE projects SET workspace_id = ?2 WHERE id = ?1",
+                            params![project.as_str(), id.as_str()],
+                        )?;
+                        // Subagents of this project with custom directory targets do not carry target_project_id.
+                        transaction.execute(
+                            "UPDATE conversations SET workspace_id = ?2
+                             WHERE id IN (SELECT conversation_id FROM subagent_conversations WHERE project_id = ?1)
+                               AND workspace_id <> ?2",
                             params![project.as_str(), id.as_str()],
                         )?;
                     }
@@ -314,6 +328,7 @@ impl ControlService {
                             "UPDATE conversations SET target_project_id = ?2, workspace_id = ?3 WHERE id = ?1",
                             params![conversation.as_str(), into.as_str(), id.as_str()],
                         )?;
+                        move_root_subagents_to_project(&transaction, conversation, project_id, &into, &id)?;
                         super::saved::moved(&transaction, conversation, Some(project_id), Some(&into), now)?;
                         moved.saved.push(conversation.clone());
                         moved.projects = true;
@@ -323,6 +338,7 @@ impl ControlService {
                             "UPDATE conversations SET workspace_id = ?2 WHERE id = ?1",
                             params![conversation.as_str(), id.as_str()],
                         )?;
+                        move_root_subagents_detached(&transaction, conversation, &id)?;
                     }
                 }
                 moved.conversations.push(conversation.clone());
@@ -336,6 +352,110 @@ impl ControlService {
         })
         .await
     }
+}
+
+/// Moves a single root conversation's subagents when that root moves from
+/// `from_project` into `into_project` in `into_workspace`, preserving their
+/// numbers and advancing `into_project.next_agent_number`.
+fn move_root_subagents_to_project(
+    tx: &rusqlite::Transaction<'_>,
+    root: &ConversationId,
+    from_project: &ProjectId,
+    into_project: &ProjectId,
+    into_workspace: &WorkspaceId,
+) -> Result<(), StorageError> {
+    let max_num: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(number), 0) FROM subagent_conversations WHERE root_conversation_id = ?1",
+        [root.as_str()],
+        |row| row.get(0),
+    )?;
+    if max_num == 0 {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE subagent_conversations SET project_id = ?2 WHERE root_conversation_id = ?1",
+        params![root.as_str(), into_project.as_str()],
+    )?;
+    // Any subagent targeting a project in the old workspace that is NOT
+    // `from_project` must detach to its directory so the composite FK
+    // `(target_project_id, workspace_id)` stays valid.
+    detach_foreign_project_targets(tx, root, Some(from_project), into_workspace)?;
+    tx.execute(
+        "UPDATE conversations
+         SET target_project_id = CASE WHEN target_project_id = ?2 THEN ?3 ELSE target_project_id END,
+             workspace_id = ?4
+         WHERE id IN (SELECT conversation_id FROM subagent_conversations WHERE root_conversation_id = ?1)",
+        params![root.as_str(), from_project.as_str(), into_project.as_str(), into_workspace.as_str()],
+    )?;
+    tx.execute(
+        "UPDATE projects SET next_agent_number = MAX(next_agent_number, ?2) WHERE id = ?1",
+        params![into_project.as_str(), max_num + 1],
+    )?;
+    Ok(())
+}
+
+/// Moves a non-project root conversation's subagents into `into_workspace`,
+/// detaching any subagent whose `target_project_id` still pointed at a project
+/// in the old workspace so the `(target_project_id, workspace_id)` FK holds.
+fn move_root_subagents_detached(
+    tx: &rusqlite::Transaction<'_>,
+    root: &ConversationId,
+    into_workspace: &WorkspaceId,
+) -> Result<(), StorageError> {
+    detach_foreign_project_targets(tx, root, None, into_workspace)?;
+    tx.execute(
+        "UPDATE subagent_conversations SET project_id = NULL WHERE root_conversation_id = ?1",
+        [root.as_str()],
+    )?;
+    tx.execute(
+        "UPDATE conversations SET workspace_id = ?2
+         WHERE id IN (SELECT conversation_id FROM subagent_conversations WHERE root_conversation_id = ?1)",
+        params![root.as_str(), into_workspace.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Converts any subagent of `root` whose `target_project_id` points to a
+/// project outside `into_workspace` (other than `keep_project`, which the
+/// caller updates directly) into an equivalent `Selection::Directory`.
+fn detach_foreign_project_targets(
+    tx: &rusqlite::Transaction<'_>,
+    root: &ConversationId,
+    keep_project: Option<&ProjectId>,
+    into_workspace: &WorkspaceId,
+) -> Result<(), StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT c.id, c.target_project_id, p.device_id, COALESCE(c.target_worktree_path, p.path)
+         FROM conversations c
+         JOIN subagent_conversations sc ON sc.conversation_id = c.id
+         JOIN projects p ON p.id = c.target_project_id
+         WHERE sc.root_conversation_id = ?1
+           AND c.target_kind = 'project'
+           AND p.workspace_id <> ?2",
+    )?;
+    let rows: Vec<(String, String, String, String)> = stmt
+        .query_map(params![root.as_str(), into_workspace.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for (conv_id, proj_id, device_id, path) in rows {
+        if keep_project.is_some_and(|keep| keep.as_str().eq_ignore_ascii_case(&proj_id)) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE conversations
+             SET target_kind = 'directory',
+                 target_device_id = ?2,
+                 target_path = ?3,
+                 target_project_id = NULL,
+                 target_worktree_name = NULL,
+                 target_worktree_path = NULL
+             WHERE id = ?1",
+            params![conv_id, device_id, path],
+        )?;
+    }
+    Ok(())
 }
 
 /// Whether the workspace `id` is `user`'s.

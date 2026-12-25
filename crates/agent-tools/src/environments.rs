@@ -204,8 +204,7 @@ impl Environments {
     ///
     /// The node forgets them, as [`end_all`](Self::end_all) does, so its
     /// disposal lets none of their commands go. Each command reads as stopping
-    /// until its runner reports its end, which its environment then records
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// until its runner reports its end, which its environment then records.
     pub async fn stop_all(&self) -> Vec<Rc<dyn ShellEnvironment>> {
         let environments = self.forget_all();
         for environment in &environments {

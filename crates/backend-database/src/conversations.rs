@@ -193,6 +193,10 @@ impl ConversationStores {
         })))
     }
 
+    pub fn directory(&self) -> &Path {
+        &self.0.directory
+    }
+
     pub fn db(&self, conversation: &ConversationId) -> ConversationDb {
         ConversationDb {
             stores: self.0.clone(),

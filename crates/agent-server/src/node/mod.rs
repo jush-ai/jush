@@ -57,7 +57,7 @@ use jush_agent_session::{
     ToolInvocation,
 };
 use jush_agent_store::{
-    AgentTreeStore, Checkpoint, NodeRecord, NodeSetup, Placement, RunningCommand, StoreError,
+    AgentTreeStore, Checkpoint, NodeRecord, Placement, RunningCommand, StoreError,
     StoredCommand, StoredOutput,
     media::store_result,
 };
@@ -69,7 +69,7 @@ use jush_agent_tools::{
 };
 use jush_agent_transcript::{IdSource, TextBudget};
 use jush_device_interface::{
-    CapabilityIndex, CommandSet, CommandState, CommandStatus, Ending, FileKind, Device, DeviceError, Numbers, PageFeed, PageState, PageView, Seen,
+    CapabilityIndex, CommandSet, CommandState, CommandStatus, Ending, DeviceError, Numbers, PageFeed, PageState, PageView, Seen,
     ShellEnvironment,
 };
 use jush_provider_common::{ProviderRuntime, RequestLimits, ToolDefinition};
@@ -83,28 +83,20 @@ use futures_util::{FutureExt, future::LocalBoxFuture};
 
 use crate::server::{AgentServer, ProviderResolver, commands::SubagentCapability};
 
-/// What made Jush resume a child's turn the process interrupted, as its
-/// model reads it.
-const RESTARTED: &str = "Jush resumed this turn after the backend restarted.";
-
 /// A node's place in its tree, which sets its lifecycle policy.
 ///
-/// - A child resumes a turn the process interrupted and closes once it is
-///   quiescent.
-/// - The root leaves both to its client.
+/// - The root leaves restart resumption and closing to its client / product.
 /// - A side question closes once it is quiescent, and its interrupted turn is
 ///   its card's to retry, as the root's is its client's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeRole {
     Root,
-    Child,
     Side,
 }
 
 /// One live node: its role, its session, and its runtime, which holds its
 /// record.
 pub struct Node<H: DeviceResolver> {
-    role: NodeRole,
     session: AgentSession,
     runtime: Rc<NodeRuntime<H>>,
     /// Keeps with each text it completes which of its code spans name
@@ -117,15 +109,9 @@ impl<H: DeviceResolver> Node<H> {
         &self.runtime.node
     }
 
-    /// The node's record as it is now: a child's place changes with `jush
-    /// agent cwd`.
+    /// The node's record as it is now.
     pub fn record(&self) -> NodeRecord {
         self.runtime.record.borrow().clone()
-    }
-
-    /// The node that spawned it; none for the root.
-    pub(crate) fn parent(&self) -> Option<NodeId> {
-        self.runtime.record.borrow().parent.clone()
     }
 
     pub fn session(&self) -> &AgentSession {
@@ -137,82 +123,27 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.conversation_placement().await
     }
 
-    /// The name of the device whose device is `device`, as the pages name it;
-    /// none when it is not known.
-    pub(crate) async fn device_name(&self, device: &str) -> Option<String> {
-        self.runtime.devices.device_name(device).await
-    }
-
-    /// The node's place while the conversation works at `conversation`: a
-    /// child's own, the conversation's for the root.
-    pub(crate) fn placement_at(&self, conversation: &Placement) -> Placement {
-        self.runtime.placement_at(conversation)
-    }
-
-    /// The node's working directory while the conversation works at
-    /// `conversation`.
-    pub(crate) fn directory_at(&self, conversation: &Placement) -> String {
-        self.placement_at(conversation).directory
-    }
-
-    /// The place `dir`, read against the node's working directory while the
-    /// conversation works at `conversation`, names on the node's device, when
-    /// that is a directory the device access reaches.
-    ///
-    /// Otherwise the error says why it is not.
-    pub(crate) async fn existing_directory(&self, dir: &str, conversation: &Placement) -> Result<Placement, String> {
-        let base = self.placement_at(conversation);
-        // On the device of the placement read, not wherever the conversation
-        // works by now, which is where the answer says the directory is.
-        let remote = self
-            .runtime
-            .devices
-            .device(self.runtime.context_in(Some(&base)))
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = remote.identity().paths.resolve(&base.directory, dir);
-        match remote.fs().stat(&path).await {
-            Ok(stat) if stat.kind == FileKind::Directory => Ok(Placement {
-                device: base.device,
-                directory: path,
-            }),
-            Ok(_) => Err(format!("{path}: not a directory")),
-            Err(error) if error.code() == Some("ENOENT") => {
-                Err(format!("{path}: no such directory on this agent's device"))
+    /// Applies or clears root-node subagent setup (`AgentRootSetup`) for a
+    /// conversation that is itself a subagent.
+    pub(crate) fn apply_root_setup(&self, setup: Option<jush_agent_tools::AgentRootSetup>) {
+        match setup {
+            Some(setup) => {
+                self.runtime.instructions.borrow_mut().added = setup.instructions.as_deref().map(Rc::from);
+                self.runtime.preamble.replace((!setup.preamble.is_empty()).then_some(setup.preamble));
+                let mut record = self.runtime.record.borrow_mut();
+                record.can_spawn_subagents = setup.can_spawn;
+                record.web_search = setup.web_search;
+                record.context_limit = setup.context_limit;
             }
-            Err(error) => Err(format!("{path}: {error}")),
+            None => {
+                self.runtime.instructions.borrow_mut().added = None;
+                self.runtime.preamble.replace(None);
+                let mut record = self.runtime.record.borrow_mut();
+                record.can_spawn_subagents = true;
+                record.web_search = true;
+                record.context_limit = None;
+            }
         }
-    }
-
-    /// Moves the child to `placement`, a directory on its own device, from its
-    /// next `shell` call on: recorded, then the node's.
-    pub(crate) async fn set_placement(&self, placement: Placement) -> Result<(), StoreError> {
-        self.runtime.store.set_placement(&self.runtime.node, &placement).await?;
-        self.runtime.record.borrow_mut().placement = Some(placement);
-        Ok(())
-    }
-
-    /// The child runs on `setup` from its next request on, with `preamble`
-    /// naming its spawning right: recorded, then the node's. Its session
-    /// takes the model by its own switch, and its commands are replaced by
-    /// the caller.
-    pub(crate) async fn take_setup(&self, setup: NodeSetup, preamble: String) -> Result<(), StoreError> {
-        self.runtime.store.set_setup(&self.runtime.node, &setup).await?;
-        self.runtime.instructions.borrow_mut().added = setup.instructions.as_deref().map(Rc::from);
-        self.runtime.preamble.replace(Some(preamble));
-        self.runtime.record.borrow_mut().take_setup(setup);
-        Ok(())
-    }
-
-    /// The context window `model` uses with optional per-node limit `own`, in
-    /// tokens; none for a model that reports no window.
-    pub(crate) async fn context_window_for(
-        &self,
-        model: &ModelSelection,
-        own: Option<u32>,
-    ) -> Option<u32> {
-        let window = self.runtime.providers.context_window(model, own).await;
-        (window > 0).then_some(window)
     }
 
     /// The commands the node's shell offers: the product's, with the
@@ -372,7 +303,7 @@ impl<H: DeviceResolver> Node<H> {
 
     /// Ends the node's shells on every device, their running commands with
     /// them; a later tool call makes fresh ones.
-    pub(crate) async fn end_shells(&self) {
+    pub async fn end_shells(&self) {
         self.runtime.environments.end_all().await;
     }
 
@@ -382,7 +313,7 @@ impl<H: DeviceResolver> Node<H> {
     /// Commands that `held` says shells hold already are excepted. The rest are
     /// taken up in shells made for it with this node's means and telling the
     /// pages through `feed`. It asks each to stop again and hands the shells
-    /// over (`crates/agent-server/src/server/tree/supervisor.rs`). A command
+    /// over. A command
     /// whose device cannot be reached now stays recorded running for the next
     /// restore.
     pub(crate) async fn take_up_closed(
@@ -432,8 +363,7 @@ impl<H: DeviceResolver> Node<H> {
     /// shells.
     ///
     /// The shells follow the commands until their runners report their ends;
-    /// the node's disposal lets none of them go
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// the node's disposal lets none of them go.
     pub(crate) async fn stop_shells(&self) -> Vec<Rc<dyn ShellEnvironment>> {
         self.runtime.environments.stop_all().await
     }
@@ -450,14 +380,7 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.instructions.borrow().clone()
     }
 
-    /// Held by each start and close of the node's children, and reserved by
-    /// an edit of its transcript.
-    pub(crate) fn lifecycle(&self) -> &ActivityGate {
-        &self.runtime.lifecycle
-    }
-
-    /// Runs what a restored or new node has yet to run, under its role's policy
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// Runs what a restored or new node has yet to run, under its role's policy.
     ///
     /// - A child resumes the turn the process interrupted, while the root,
     ///   whose restore recorded the interruption, leaves the turn to its
@@ -480,13 +403,6 @@ impl<H: DeviceResolver> Node<H> {
         // failure is logged, and a report or an rpc call of it tries again.
         let _ = self.runtime.take_up(|_| true).await;
         let session = &self.session;
-        // The restore held a child, which its supervision releases at its
-        // first look, and ended a root's interrupted turn with its record.
-        if continuation.interrupted && self.role == NodeRole::Child {
-            // The action reports its course as events, and a refusal means
-            // the session is closing.
-            drop(session.resume(Some(RESTARTED)));
-        }
         for message in continuation.queued {
             // A restored session is live and has run nothing, so it admits
             // them; the actions report their course as events.
@@ -848,19 +764,13 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     fn reserve_edit(&self) -> LocalBoxFuture<'_, Result<Option<Reservation>, String>> {
         Box::pin(async move {
             let reservation = self.lifecycle.try_reserve().ok_or_else(|| {
-                "Cannot edit while a child lifecycle operation is in progress".to_owned()
+                "Cannot edit while a lifecycle operation is in progress".to_owned()
             })?;
-            let children = self
-                .store
-                .children(&self.node)
-                .await
-                .map_err(|error| error.to_string())?;
-            if children
-                .iter()
-                .any(|child| child.closed.is_none() || !child.delivered)
+            if let Some(server) = self.server.upgrade()
+                && server.has_live_children(&self.root).await
             {
                 return Err(
-                    "Cannot edit while children or completion notifications are pending".to_owned(),
+                    "Cannot edit while subagents are running".to_owned(),
                 );
             }
             Ok(Some(reservation))
@@ -972,8 +882,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 && let Some(tree) = server.tree(&self.root)
             {
                 let node_can_spawn = match self.role {
-                    NodeRole::Root => true,
-                    NodeRole::Child => self.record.borrow().can_spawn_subagents,
+                    NodeRole::Root => self.record.borrow().can_spawn_subagents,
                     NodeRole::Side => false,
                 };
                 let mut capability = tree
@@ -1051,8 +960,8 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     fn is_below(&self, node: &NodeId) -> bool {
         self.server
             .upgrade()
-            .and_then(|server| server.tree(&self.root))
-            .is_some_and(|tree| tree.is_below(node, &self.node))
+            .and_then(|server| server.coordinator())
+            .is_some_and(|coordinator| coordinator.is_below(&self.node, node))
     }
 
     /// The node's lines name its conversation and itself; its work outlives
@@ -1112,13 +1021,16 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 (view.command_id, title)
             })
             .collect();
-        let subagents = self
+        let coordinator = self
             .server
             .upgrade()
-            .and_then(|server| server.tree(&self.root))
-            .map(|tree| tree.live_children_of(&self.node))
-            .unwrap_or_default();
+            .and_then(|server| server.coordinator());
+        let owner = self.node.clone();
         Box::pin(async move {
+            let subagents = match coordinator {
+                Some(coordinator) => coordinator.running_children(&owner).await,
+                None => Vec::new(),
+            };
             RunningWork {
                 commands,
                 subagents,
@@ -1354,12 +1266,6 @@ impl Origin {
         }
     }
 
-    /// The model selection the node runs its next request on: its record's,
-    /// or [`model`](Self::model) for the root and a side question, whose
-    /// records name none.
-    pub(crate) fn target(&self) -> &ModelSelection {
-        self.record().model.as_ref().unwrap_or_else(|| self.model())
-    }
 }
 
 /// The instructions of a node's system prompt: the product's, its
@@ -1564,7 +1470,6 @@ pub(crate) async fn assemble<H: DeviceResolver>(
     let following = reply_files::follow(&session, Rc::downgrade(&node_runtime), reply_files);
     Ok(Assembled {
         node: Node {
-            role,
             session,
             runtime: node_runtime,
             _reply_files: following,

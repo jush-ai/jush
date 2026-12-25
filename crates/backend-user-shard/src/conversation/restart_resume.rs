@@ -116,16 +116,32 @@ impl Shard {
     /// Resume, and the subagents to the conversation's next opening.
     pub(crate) async fn mark_working_trees(&self) {
         let agent = self.agent();
-        let working: Vec<(ConversationId, SessionPhase)> = agent
+        let mut working: std::collections::HashMap<ConversationId, SessionPhase> = agent
             .live_roots()
             .into_iter()
             .filter_map(|root| {
                 let tree = agent.tree(&root)?;
                 let phase = tree.root().session().phase();
-                (phase != SessionPhase::Idle || tree.agents_work()).then(|| (conversation_of(&root), phase))
+                let conv = conversation_of(&root);
+                let busy = phase != SessionPhase::Idle
+                    || tree.agents_work()
+                    || self.subagents().has_live_children_sync(&conv);
+                busy.then_some((conv, phase))
             })
             .collect();
         let control = &self.services().control;
+        // Also mark every running subagent (including ones currently idle while
+        // waiting on a background command or grandchild) so startup reconciliation
+        // keeps them alive instead of aborting them.
+        if let Ok(live_subs) = control.live_subagents_for_user(self.user().clone()).await {
+            for sub in live_subs {
+                let phase = agent
+                    .tree(&root_of(&sub.conversation_id))
+                    .map(|tree| tree.root().session().phase())
+                    .unwrap_or(SessionPhase::Idle);
+                working.entry(sub.conversation_id).or_insert(phase);
+            }
+        }
         for (conversation, phase) in working {
             let root = phase != SessionPhase::Idle;
             match control.mark_interrupted_turn(conversation.clone(), root).await {
@@ -253,8 +269,10 @@ impl Shard {
         );
         if !on {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "held", reason = "user_preference", "a turn the shutdown interrupted waits for the user");
+            self.settle_unresumed_subagent(&conversation, None).await;
             return "held";
         }
+        self.subagents().clear_direct_turn_intent(&conversation);
         let mut resuming = Resuming::begin(self, &conversation);
         let interrupted = |record: &ErrorBlock| record.code.as_deref() == Some(INTERRUPTED_CODE);
         match self
@@ -268,10 +286,12 @@ impl Shard {
             }
             Ok(false) => {
                 tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "skipped", reason = "not_interrupted_or_not_ours", "a marked turn was not the conversation's to resume");
+                self.settle_unresumed_subagent(&conversation, None).await;
                 "skipped"
             }
             Err(why) => {
                 tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "a turn the shutdown interrupted was not resumed");
+                self.settle_unresumed_subagent(&conversation, Some(why.to_string())).await;
                 "failed"
             }
         }

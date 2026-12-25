@@ -35,6 +35,27 @@ export function useMessageAttachments(
   })
 }
 
+/**
+ * Attachment lookup scoped to a specific independent subagent conversation
+ * shown inside `conversationId`'s Agents window.
+ */
+export function useSubagentMessageAttachments(
+  conversationId: () => string | undefined,
+): ComputedRef<((agentId: string, id: string) => AttachmentLookup) | undefined> {
+  const conversations = useConversations()
+  return computed(() => {
+    const shown = conversationId()
+    const conversation = shown === undefined ? undefined : conversations.items.find((item) => item.id === shown)
+    if (shown === undefined) {
+      return undefined
+    }
+    return (agentId, id) => {
+      const described = conversation?.subagentAttachments[agentId]?.[id]
+      return described ? { state: 'found', attachment: describedAttachment(described, blobUrl) } : { state: 'missing' }
+    }
+  })
+}
+
 /** The conversation's device as a file card's opening asks it. */
 export interface OpeningDevice {
   /** The conversation whose card opens. */

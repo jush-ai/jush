@@ -240,9 +240,12 @@ struct Reader {
     /// named them: each command a read prints repeats them.
     agent: Option<u32>,
     other: Option<ConversationId>,
-    /// Whether the agent is the root, whose user is the user; a subagent's
-    /// is its parent.
+    /// Whether the agent is the root of its own conversation (always true for
+    /// both top-level and subagent conversations; false only for side questions).
     root: bool,
+    /// Whether this conversation is a subagent conversation (whose prompts come
+    /// from `"parent"` rather than `"user"`).
+    is_subagent: bool,
     zone: TimeZone,
     /// When the read started, which a running command's time counts to.
     now: Timestamp,
@@ -265,40 +268,73 @@ impl Reader {
         // shows the times in UTC rather than refusing the read.
         let zone = TimeZone::get(&call.invocation.context.locale.time_zone).unwrap_or(TimeZone::UTC);
         let no_transcript = || failed(format!("no transcript{}", flags(&target.conversation, target.agent)));
-        let (conversation, node) = match (&target.conversation, target.agent) {
+        let control = &shard.services().control;
+        let (conversation, node, is_subagent) = match (&target.conversation, target.agent) {
             (None, None) => {
                 let caller = call
                     .invocation
                     .caller
                     .as_ref()
                     .ok_or_else(|| failed("only an agent's command has a transcript to read"))?;
-                (here, caller.node.clone())
+                let is_sub = control
+                    .subagent_conversation(here.clone())
+                    .await
+                    .map_err(failed)?
+                    .is_some();
+                (here, caller.node.clone(), is_sub)
             }
             (other, agent) => {
-                let conversation = match other {
+                let base_conversation = match other {
                     // Another user's conversation is none of the caller's.
-                    Some(id) => match shard.services().control.conversation(id.clone()).await.map_err(failed)? {
+                    Some(id) => match control.conversation(id.clone()).await.map_err(failed)? {
                         Some(record) if record.owner == *shard.user() => record.id,
                         _ => return Err(no_transcript()),
                     },
-                    None => here,
+                    None => match agent {
+                        Some(_) => match control.subagent_conversation(here.clone()).await.map_err(failed)? {
+                            Some(sub) => sub.root_conversation_id.unwrap_or(here),
+                            None => here,
+                        },
+                        None => here,
+                    },
                 };
-                let node = match agent {
-                    None => root_of(&conversation),
-                    Some(number) => shard
-                        .services()
-                        .conversations
-                        .read(&conversation, move |connection| tree::node_numbered(connection, u64::from(number)))
-                        .await
-                        .map_err(failed)?
-                        .flatten()
-                        .ok_or_else(no_transcript)?,
-                };
-                (conversation, node)
+                match agent {
+                    None => {
+                        let is_sub = control
+                            .subagent_conversation(base_conversation.clone())
+                            .await
+                            .map_err(failed)?
+                            .is_some();
+                        let root = root_of(&base_conversation);
+                        (base_conversation, root, is_sub)
+                    }
+                    Some(0) => {
+                        let root = root_of(&base_conversation);
+                        (base_conversation, root, false)
+                    }
+                    Some(number) => {
+                        let lookup_root = match control
+                            .subagent_conversation(base_conversation.clone())
+                            .await
+                            .map_err(failed)?
+                        {
+                            Some(sub) => sub.root_conversation_id.unwrap_or(base_conversation),
+                            None => base_conversation,
+                        };
+                        let (sub, _) = control
+                            .subagent_by_root_number(lookup_root, u64::from(number))
+                            .await
+                            .map_err(failed)?
+                            .ok_or_else(no_transcript)?;
+                        let root = root_of(&sub.conversation_id);
+                        (sub.conversation_id, root, true)
+                    }
+                }
             }
         };
         Ok(Self {
             root: node == root_of(&conversation),
+            is_subagent,
             node,
             conversation,
             agent: target.agent,
@@ -348,7 +384,11 @@ impl Reader {
     }
 
     fn author(&self) -> &'static str {
-        if self.root { "user" } else { "parent" }
+        if self.root && !self.is_subagent {
+            "user"
+        } else {
+            "parent"
+        }
     }
 
     /// The bound `text` names of a search, `after` or before it: a block's

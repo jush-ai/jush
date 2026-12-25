@@ -98,9 +98,8 @@ impl Shard {
         // conversation was deleted, once it is: read before the stop below
         // ends the work, delivered after the commit, on their own.
         let wakes = self.wakes_of_deleted(&record.id).await;
-        // The work stops first: the tree takes no action, the root's stops as
-        // Stop stops it, its children are aborted and its commands end, so
-        // the file gate their jobs hold comes free.
+        // The root stops first so it cannot spawn any further children while
+        // deletion proceeds, and its commands end so its file gate comes free.
         let mut stopped = match self.agent().tree(&root) {
             Some(tree) => Some(tree.interrupt("the conversation is being deleted").await),
             None => None,
@@ -117,17 +116,23 @@ impl Shard {
         }
         // Its schedules go with its records; the shard forgets them after.
         let schedules = self.conversation_schedule_ids(&record.id).await;
-        // Step 1: from this commit on, no request finds the conversation. A
-        // fork of it under way finishes first, its plugins told
-        // (`fork.rs`).
+        // Step 1: atomically delete the root AND all of its subagent
+        // conversations in one control transaction so no late spawn or crash
+        // can leave hidden orphans behind.
         let lifecycle = self.lifecycle().acquire().await;
-        let Some(id) = services
+        let Some((id, deleted_subagents)) = services
             .control
-            .delete_conversation(self.user().clone(), record.id, workspace.cloned())
+            .delete_conversation_with_subagents(self.user().clone(), record.id, workspace.cloned())
             .await?
         else {
             return Ok(false);
         };
+        self.subagents().forget(&id);
+        // Collect schedule ids of deleted subagents before forgetting them.
+        let mut sub_schedules = Vec::new();
+        for (sub_id, _) in &deleted_subagents {
+            sub_schedules.extend(self.conversation_schedule_ids(sub_id).await);
+        }
         self.mark(Part::Conversation(id.clone()));
         if !wakes.is_empty() {
             let shard = self.this();
@@ -139,6 +144,7 @@ impl Shard {
         }
         // What the shard holds of its schedules stops.
         self.conversation_deleted_schedules(&schedules);
+        self.conversation_deleted_schedules(&sub_schedules);
         self.agent().close_tree(&root).await;
         drop(stopped);
         self.titles().abort(&id);
@@ -147,6 +153,33 @@ impl Shard {
         // Step 3: its devices let go of what they hold for it, its Chrome with
         // its tabs among them; nothing waits for them.
         access.tell_release(&id, &devices, true);
+        // Stop, close, and clean up every deleted subagent with its own devices.
+        for (sub_id, sub_devices) in &deleted_subagents {
+            self.subagents().forget(sub_id);
+            let sub_root = root_of(sub_id);
+            let sub_stopped = match self.agent().tree(&sub_root) {
+                Some(tree) => Some(tree.interrupt("the parent conversation was deleted").await),
+                None => None,
+            };
+            let sub_slot = self.conversations().slot(sub_id);
+            let _sub_transfers = sub_slot.transfers.close().await;
+            self.agent().close_tree(&sub_root).await;
+            drop(sub_stopped);
+            self.titles().abort(sub_id);
+            self.suggested_replies().stop(sub_id);
+            self.stop_idle(sub_id);
+            access.tell_release(sub_id, sub_devices, true);
+            if let Err(error) = self.finish_deletion(sub_id).await {
+                tracing::error!(
+                    event = "conversation_deletion.failed",
+                    conversation = %sub_id,
+                    stage = "subagent_finish",
+                    outcome = "pending",
+                    error = &error as &dyn std::error::Error,
+                    "a deleted parent's subagent deletion stays pending until the next start"
+                );
+            }
+        }
         // The conversation is gone for every request already, so a failure
         // of what is left refuses nothing: the deletion stays pending.
         let finished = self.finish_deletion(&id).await;

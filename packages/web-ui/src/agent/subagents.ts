@@ -1,4 +1,4 @@
-import type { AgentCost, AgentEntry, ContextUsage, JobModel, JobPhase, PendingCall, ProviderFailureFacts, SessionPhase, Subagent } from '@jush-ai/protocol'
+import type { AgentCost, ContextUsage, JobModel, JobPhase, PendingCall, ProviderFailureFacts, SessionPhase } from '@jush-ai/protocol'
 import type { AgentActivity } from './agent-activity'
 import type { HeldTranscript } from '@jush-ai/conversation-client'
 import type { ConversationStatus } from './conversation-status'
@@ -20,7 +20,7 @@ export interface AgentRun {
   profile: string | null
   /**
    * Its profile was deleted or cannot be used now, so it runs on what it last
-   * took of it (`crates/agent-server/src/server/tree/setups.rs`).
+   * took of it.
    */
   profileUnavailable?: boolean
   model: JobModel
@@ -119,38 +119,6 @@ export function subagentActivity(agent: Pick<SubagentRecord, 'pendingCalls' | 'w
   return { pendingCalls: agent.pendingCalls, waitingSince: agent.waitingSince, actionSent: false }
 }
 
-/** What a child's entry sets on its record: all of it but what the page holds of its transcript. */
-export type SubagentEntryFields = Omit<SubagentRecord, 'history' | 'shownAt' | 'failures'>
-
-/**
- * A child's record fields from its entry `entry`, whose role is `child`, as
- * it arrived at `receivedAt`, as `Date.now()`: a later round's entry replaces
- * the closed round's start, end, phase and model.
- */
-export function subagentEntryFields(entry: AgentEntry, child: Subagent, receivedAt: number): SubagentEntryFields {
-  return {
-    id: entry.id,
-    number: child.number,
-    parent: child.parent,
-    name: child.description,
-    onPath: child.onPath,
-    profile: child.profile,
-    profileUnavailable: child.profileUnavailable,
-    model: child.model,
-    round: child.round,
-    forkedFrom: child.forkedFrom,
-    phase: child.state,
-    startedAt: child.startedAt,
-    endedAt: child.endedAt ?? undefined,
-    cwd: child.cwd,
-    device: child.device,
-    sessionPhase: entry.phase,
-    pendingCalls: entry.pendingCalls,
-    waitingSince: entry.waitedMs === null ? null : receivedAt - entry.waitedMs,
-    contextUsage: entry.context,
-    cost: entry.cost,
-  }
-}
 
 /**
  * The effort a child's round runs with, in the words the model menu shows:

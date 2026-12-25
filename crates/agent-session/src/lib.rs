@@ -519,8 +519,8 @@ pub struct Status {
     pub awaited: bool,
 }
 
-/// What a session is doing, as a supervisor observes it
-/// (`crates/agent-server/src/server/tree/supervisor.rs`); not the phase that
+/// What a session is doing, as the agent coordinator observes it
+/// (`crates/backend-user-shard/src/conversation/agents.rs`); not the phase that
 /// `phase` frames carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -758,8 +758,8 @@ impl AgentSession {
     ///
     /// - A root's interrupted turn ends with its interruption record, which
     ///   holds what arrives as any failed root's turn does.
-    /// - A child is held until its supervisor looks at it or its next action
-    ///   starts (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// - A subagent is held until its coordinator looks at it or its next action
+    ///   starts (`crates/backend-user-shard/src/conversation/agents.rs`).
     ///
     /// The session holds the checkpoint's window. Of a checkpoint that holds
     /// its whole path, such as a Fork's seed, it holds the blocks from its last
@@ -1525,6 +1525,17 @@ impl AgentSession {
                 Block::ToolCall(call) if call.status == jush_shared_types::ToolCallStatus::Executing => {
                     Some(call.id.clone())
                 }
+                _ => None,
+            })
+        })
+    }
+
+    /// Finds the transcript `BlockId` of the tool call whose provider
+    /// `tool_use_id` matches `tool_use_id`.
+    pub fn call_block_id(&self, tool_use_id: &str) -> Option<BlockId> {
+        self.shared.read(|core| {
+            core.transcript.blocks().iter().rev().find_map(|block| match block {
+                Block::ToolCall(call) if call.tool_use_id == tool_use_id => Some(call.id.clone()),
                 _ => None,
             })
         })

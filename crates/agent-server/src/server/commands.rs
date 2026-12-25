@@ -37,12 +37,16 @@ use jush_shared_types::{NodeId, is_blank, trim};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use jush_agent_tools::{AgentListRow, AgentShown, AgentToolSnapshot};
+use jush_shared_types::Timestamp;
+use jush_shared_types::output::{Cell, Fields, Table};
+
 use super::{
     AgentServer,
     profile_commands::profiles_group,
     workflow_commands::workflows_group,
     shell_output::shell_group,
-    tree::{ShownAgent, StartInput, Stop, Tree, TreeEntry, list_text},
+    tree::Tree,
 };
 use crate::node::NodeRole;
 
@@ -173,11 +177,19 @@ impl SubagentCapability {
     /// conversation already has any live or archived subagent.
     pub(crate) fn for_node(
         role: NodeRole,
+        is_subagent: bool,
         node_can_spawn: bool,
         spawning_allowed: bool,
         has_subagents: bool,
     ) -> Self {
         match role {
+            NodeRole::Root if is_subagent => {
+                if spawning_allowed && node_can_spawn {
+                    Self::Full
+                } else {
+                    Self::TreeOnly
+                }
+            }
             NodeRole::Root => {
                 if spawning_allowed && node_can_spawn {
                     Self::Full
@@ -185,13 +197,6 @@ impl SubagentCapability {
                     Self::ManageExisting
                 } else {
                     Self::Off
-                }
-            }
-            NodeRole::Child => {
-                if spawning_allowed && node_can_spawn {
-                    Self::Full
-                } else {
-                    Self::TreeOnly
                 }
             }
             NodeRole::Side => {
@@ -421,10 +426,229 @@ fn abort_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
         .bind(TypedRpc::new(verb(server, abort)))
 }
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ListedAgent {
+    id: u64,
+    conversation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<u64>,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    profile_unavailable: bool,
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_secs: Option<u64>,
+    description: String,
+}
+
+impl From<AgentListRow> for ListedAgent {
+    fn from(row: AgentListRow) -> Self {
+        Self {
+            id: row.number,
+            conversation_id: row.conversation_id,
+            parent: row.spawner_number,
+            status: row.status,
+            profile: row.profile,
+            profile_unavailable: row.profile_unavailable,
+            model: row.model,
+            effort: row.effort,
+            context_window: row.context_window,
+            execution: row.execution,
+            elapsed_secs: row.elapsed_secs,
+            idle_secs: row.idle_secs,
+            description: row.description,
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ShownAgentJson {
+    id: u64,
+    conversation_id: String,
+    parent: u64,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    profile_unavailable: bool,
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_used: Option<u64>,
+    status: String,
+    round: u64,
+    cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+    started_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_for_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_event_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<AgentToolSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<String>,
+}
+
+impl From<&AgentShown> for ShownAgentJson {
+    fn from(shown: &AgentShown) -> Self {
+        Self {
+            id: shown.number,
+            conversation_id: shown.conversation_id.clone(),
+            parent: shown.parent,
+            description: shown.description.clone(),
+            profile: shown.profile.clone(),
+            profile_unavailable: shown.profile_unavailable,
+            model: shown.model.clone(),
+            effort: shown.effort.clone(),
+            context_window: shown.context_window,
+            context_used: shown.context_used,
+            status: shown.status.clone(),
+            round: shown.round,
+            cwd: shown.cwd.clone(),
+            device: shown.device.clone(),
+            started_at: shown.started_at,
+            ended_at: shown.ended_at,
+            elapsed_secs: shown.elapsed_secs,
+            execution: shown.execution.clone(),
+            execution_for_secs: shown.execution_for_secs,
+            last_event_at: shown.last_event_at,
+            idle_secs: shown.idle_secs,
+            activity: shown.activity.clone(),
+            tools: shown.tools.clone(),
+            failure: shown.failure.clone(),
+        }
+    }
+}
+
+fn profile_label(profile: Option<&str>, unavailable: bool) -> Option<String> {
+    match (profile, unavailable) {
+        (Some(name), true) => Some(format!("{name} (unavailable)")),
+        (Some(name), false) => Some(name.to_owned()),
+        (None, _) => None,
+    }
+}
+
+fn list_text(rows: &[ListedAgent]) -> String {
+    if rows.is_empty() {
+        return "No subagents.\n".to_owned();
+    }
+    let mut table = Table::new([
+        "id",
+        "parent",
+        "status",
+        "profile",
+        "model",
+        "effort",
+        "context (tokens)",
+        "execution",
+        "elapsed (s)",
+        "idle (s)",
+        "description",
+    ]);
+    for row in rows {
+        let profile = profile_label(row.profile.as_deref(), row.profile_unavailable);
+        table.row::<Cell>([
+            row.id.into(),
+            row.parent.into(),
+            row.status.as_str().into(),
+            profile.as_deref().into(),
+            row.model.as_str().into(),
+            row.effort.as_deref().into(),
+            row.context_window.into(),
+            row.execution.as_deref().into(),
+            row.elapsed_secs.into(),
+            row.idle_secs.into(),
+            row.description.as_str().into(),
+        ]);
+    }
+    table.render()
+}
+
+fn show_text(shown: &AgentShown) -> String {
+    let profile = profile_label(shown.profile.as_deref(), shown.profile_unavailable);
+    let more = format!(
+        "jush conversation history read --conversation {} 1..20",
+        shown.conversation_id
+    );
+    let mut fields = Fields::new();
+    fields
+        .field("ID", shown.number)
+        .field("Parent", shown.parent)
+        .field("Status", shown.status.as_str())
+        .field("Profile", profile.as_deref())
+        .field("Model", shown.model.as_str())
+        .field("Effort", shown.effort.as_deref())
+        .field("Context (tokens)", shown.context_window);
+    if shown.is_live {
+        fields
+            .field("Context used (tokens)", shown.context_used)
+            .field("Description", shown.description.as_str())
+            .field("Directory", shown.cwd.as_str())
+            .field("Device", shown.device.as_deref())
+            .field("Started", shown.started_at)
+            .field("Elapsed (s)", shown.elapsed_secs)
+            .field("Execution", shown.execution.as_deref())
+            .field("Execution for (s)", shown.execution_for_secs)
+            .field("Last event", shown.last_event_at)
+            .field("Idle (s)", shown.idle_secs)
+            .field("Activity", shown.activity.as_deref());
+        let mut tools = Table::new(["status", "started", "duration (s)", "ended", "title"]);
+        for tool in &shown.tools {
+            tools.row::<Cell>([
+                tool.status.as_str().into(),
+                tool.started_at.into(),
+                tool.duration_secs.into(),
+                tool.ended_at.into(),
+                tool.title.as_str().into(),
+            ]);
+        }
+        fields.table("Recent tool calls", &tools).field("More", more.as_str());
+    } else {
+        fields
+            .field("Description", shown.description.as_str())
+            .field("Directory", shown.cwd.as_str())
+            .field("Device", shown.device.as_deref())
+            .field("Started", shown.started_at)
+            .field("Closed", shown.ended_at);
+        if let Some(failure) = &shown.failure {
+            fields.text("Failure", failure);
+        }
+        fields.field("More", more.as_str());
+    }
+    fields.render()
+}
+
 fn list_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
     LeafBuilder::rpc("list", LIST_SUMMARY)
         .input::<ListArgs>()
-        .json_output::<Vec<TreeEntry>>()
+        .json_output::<Vec<ListedAgent>>()
         .bind(TypedRpc::new(verb(server, list)))
 }
 
@@ -432,7 +656,7 @@ fn show_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
     LeafBuilder::rpc("show", SHOW_SUMMARY)
         .input::<ShowArgs>()
         .positionals(["id"])
-        .json_output::<ShownAgent>()
+        .json_output::<ShownAgentJson>()
         .bind(TypedRpc::new(verb(server, show)))
 }
 
@@ -513,10 +737,11 @@ fn agent_group<H: DeviceResolver>(
 /// A verb's call against the live tree of the invoking job's conversation,
 /// on behalf of the job's node.
 pub(super) struct Invoked<H: DeviceResolver, A> {
+    pub(super) server: Rc<AgentServer<H>>,
     pub(super) tree: Rc<Tree<H>>,
     /// The node whose job runs the command.
     pub(super) caller: NodeId,
-    /// The node's `shell` call that started the job.
+    /// The `tool_use_id` of the `shell` call that started this job.
     pub(super) call: String,
     /// The invoking shell's directory, which a relative path an argument
     /// names is read against.
@@ -557,6 +782,7 @@ where
                 .tree(&root)
                 .ok_or_else(|| RpcError::Failed(format!("the conversation {root} is not open")))?;
             let invoked = Invoked {
+                server,
                 tree,
                 caller: job.node,
                 call: job.tool_use_id,
@@ -578,26 +804,38 @@ async fn spawn<H: DeviceResolver>(
     if prompt.is_empty() {
         return refuse("prompt must not be empty");
     }
-    let input = StartInput::Spawn {
-        prompt: prompt.to_owned(),
-        profile_name: call.args.profile,
-        description: call.args.description.unwrap_or_default(),
-        cwd: call.args.cwd,
+    let Some(coordinator) = call.server.coordinator() else {
+        return fail("subagents are not supported by this product");
     };
-    match call.tree.start(&call.caller, input).await {
-        Ok(child) => started(&port, call.json, child).await,
-        Err(error) => fail(&error.reason()),
+    let session = call.tree.root().session();
+    let started_by = session
+        .call_block_id(&call.call)
+        .or_else(|| session.executing_call());
+    match coordinator
+        .spawn(
+            &call.caller,
+            started_by,
+            prompt.to_owned(),
+            call.args.profile,
+            call.args.description,
+            call.args.cwd,
+        )
+        .await
+    {
+        Ok(child) => started(&port, call.json, child.number).await,
+        Err(error) => fail(&error),
     }
 }
 
-/// Prints the caller's directory, or moves the caller to `dir`
-/// (`crates/agent-server/src/node/mod.rs`).
+/// Prints the caller's directory, or moves the caller to `dir`.
 async fn cwd<H: DeviceResolver>(call: Invoked<H, CwdArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let changed = match &call.args.dir {
-        Some(dir) => call.tree.change_cwd(&call.caller, dir).await,
-        None => call.tree.directory_of(&call.caller).await,
+    if call.caller != *call.tree.root().id() {
+        return fail("a side question works in the conversation's directory and cannot change it");
+    }
+    let Some(coordinator) = call.server.coordinator() else {
+        return fail("subagents are not supported by this product");
     };
-    match changed {
+    match coordinator.cwd(&call.caller, call.args.dir).await {
         Ok(cwd) => out(&port, format!("{cwd}\n")).await,
         Err(error) => fail(&error),
     }
@@ -607,10 +845,16 @@ async fn send<H: DeviceResolver>(call: Invoked<H, SendArgs>, port: RpcPort) -> R
     if is_blank(&call.args.message) {
         return refuse("message must not be empty");
     }
+    let Some(coordinator) = call.server.coordinator() else {
+        return fail("subagents are not supported by this product");
+    };
+    let session = call.tree.root().session();
+    let started_by = session
+        .call_block_id(&call.call)
+        .or_else(|| session.executing_call());
     let message = trim(&call.args.message).to_owned();
-    match call
-        .tree
-        .send(&call.caller, &call.call, &call.args.id, message, call.args.profile)
+    match coordinator
+        .send(&call.caller, started_by, call.args.id, message, call.args.profile)
         .await
     {
         Ok(sent) if call.json => {
@@ -624,10 +868,7 @@ async fn send<H: DeviceResolver>(call: Invoked<H, SendArgs>, port: RpcPort) -> R
             )
             .await
         }
-        Ok(sent) if sent.reopened => {
-            out(&port, format!("sent to {}, which had ended and goes on now\n", sent.number)).await
-        }
-        Ok(sent) => out(&port, format!("sent to {}\n", sent.number)).await,
+        Ok(sent) => out(&port, sent.stdout).await,
         Err(error) => fail(&error),
     }
 }
@@ -637,63 +878,75 @@ async fn abort<H: DeviceResolver>(
     port: RpcPort,
 ) -> Result<u8, RpcError> {
     one_for_json(&call, call.args.id.len())?;
+    let Some(coordinator) = call.server.coordinator() else {
+        return fail("subagents are not supported by this product");
+    };
     let mut failed = false;
     for &number in &call.args.id {
-        let Some(child) = call.tree.live_child_of(&call.caller, number) else {
-            failed = true;
-            fail_one(&port, &call.command, number, "not one of your running children").await?;
-            continue;
-        };
-        call.tree.abort_child(&child, Stop::Parent).await;
-        if call.json {
-            return json(
-                &port,
-                &Aborted {
-                    id: number,
-                    aborted: true,
-                },
-            )
-            .await;
+        match coordinator.abort(&call.caller, vec![number.to_string()]).await {
+            Ok(aborted) if !aborted.is_empty() => {
+                if call.json {
+                    return json(
+                        &port,
+                        &Aborted {
+                            id: number,
+                            aborted: true,
+                        },
+                    )
+                    .await;
+                }
+                out(&port, format!("aborted {number}\n")).await?;
+            }
+            Ok(_) => {
+                failed = true;
+                fail_one(&port, &call.command, number, "not one of your running children").await?;
+            }
+            Err(error) => {
+                failed = true;
+                fail_one(&port, &call.command, number, &error).await?;
+            }
         }
-        out(&port, format!("aborted {number}\n")).await?;
     }
     Ok(u8::from(failed))
 }
 
 async fn list<H: DeviceResolver>(call: Invoked<H, ListArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let all = call.args.all == Some(true);
-    let listing = match call.tree.listing(all).await {
-        Ok(listing) => listing,
+    let Some(coordinator) = call.server.coordinator() else {
+        return fail("subagents are not supported by this product");
+    };
+    // Side questions belong to the conversation's root node; scope reads by root.
+    let scope = call.tree.root().id();
+    let rows = match coordinator.list(scope, all).await {
+        Ok(rows) => rows.into_iter().map(ListedAgent::from).collect::<Vec<_>>(),
         Err(error) => return fail(&error),
     };
-    let entries = listing.entries(&call.caller, all);
     if call.json {
-        return json(&port, &entries).await;
+        return json(&port, &rows).await;
     }
-    out(&port, list_text(&entries)).await
+    out(&port, list_text(&rows)).await
 }
 
 async fn show<H: DeviceResolver>(call: Invoked<H, ShowArgs>, port: RpcPort) -> Result<u8, RpcError> {
     one_for_json(&call, call.args.id.len())?;
+    let Some(coordinator) = call.server.coordinator() else {
+        return fail("subagents are not supported by this product");
+    };
+    let scope = call.tree.root().id();
     let mut failed = false;
     for &number in &call.args.id {
-        let (snapshot, text) = match call.tree.show(number).await {
-            Ok(Some(shown)) => shown,
-            Ok(None) => {
-                failed = true;
-                fail_one(&port, &call.command, number, "no such subagent").await?;
-                continue;
+        match coordinator.show(scope, number.to_string()).await {
+            Ok(shown) => {
+                if call.json {
+                    return json(&port, &ShownAgentJson::from(&shown)).await;
+                }
+                out(&port, show_text(&shown)).await?;
             }
             Err(error) => {
                 failed = true;
                 fail_one(&port, &call.command, number, &error).await?;
-                continue;
             }
-        };
-        if call.json {
-            return json(&port, &snapshot).await;
         }
-        out(&port, text).await?;
     }
     Ok(u8::from(failed))
 }

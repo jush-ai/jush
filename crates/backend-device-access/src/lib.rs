@@ -197,19 +197,6 @@ pub trait DeviceShard {
         to: ConversationTarget,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Option<Switched>, ChangeRefusal>>;
-    /// Whether the conversation's agent `node` may move with `jush device
-    /// move`, which refuses a side question before it reaches any device
-    /// (`AgentServer::may_move_agent`).
-    fn agent_may_move(&self, conversation: &ConversationId, node: &NodeId) -> Result<(), String>;
-    /// Moves the conversation's subagent `node` alone to `placement`, a
-    /// directory checked on that device, from its next `shell` call on
-    /// (`AgentServer::move_agent`).
-    fn move_agent<'a>(
-        &'a self,
-        conversation: &'a ConversationId,
-        node: &'a NodeId,
-        placement: Placement,
-    ) -> LocalBoxFuture<'a, Result<(), String>>;
     /// Tells the user's pages and the agents that a directory a device named
     /// at its first use replaced the one typed, for `conversation` and each
     /// conversation `named` lists (`ControlService::name_directory`).

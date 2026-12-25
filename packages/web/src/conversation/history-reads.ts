@@ -87,8 +87,12 @@ export interface HistoryHolder {
   sides?: HistoryAgent[]
   /** A conversation's descriptions of the attachments its replies name, which its pages bring (`describeAttachments`); a share has none. */
   attachmentDescriptions?: Record<string, ConversationAttachment>
+  /** Per-subagent attachment descriptions keyed by subagent conversation id. */
+  subagentAttachments?: Record<string, Record<string, ConversationAttachment>>
   /** The facts of the plugins' reply blocks its replies name, which its pages bring (`describeReplyBlocks`). */
   replyBlockFacts?: Record<string, unknown>
+  /** Per-subagent reply-block facts keyed by subagent conversation id. */
+  subagentReplyBlocks?: Record<string, Record<string, unknown>>
 }
 
 /**
@@ -254,10 +258,17 @@ export function createHistoryReads<T extends HistoryHolder>(
     // far from it, and the reader is about to reach it.
     const pageRange = { start: page.start, end: page.start + page.blocks.length }
     const failures = { ...page.failures }
-    if (holder.attachmentDescriptions) {
+    const isSubagent = node !== null && holder.subagents.some((agent) => agent.id === node)
+    if (isSubagent && holder.subagentAttachments) {
+      const map = (holder.subagentAttachments[node] ??= {})
+      describeAttachments({ attachmentDescriptions: map }, page.attachments ?? [])
+    } else if (holder.attachmentDescriptions) {
       describeAttachments({ attachmentDescriptions: holder.attachmentDescriptions }, page.attachments ?? [])
     }
-    if (holder.replyBlockFacts) {
+    if (isSubagent && holder.subagentReplyBlocks) {
+      const map = (holder.subagentReplyBlocks[node] ??= {})
+      describeReplyBlocks({ replyBlockFacts: map }, page.replyBlocks ?? [])
+    } else if (holder.replyBlockFacts) {
       describeReplyBlocks({ replyBlockFacts: holder.replyBlockFacts }, page.replyBlocks ?? [])
     }
     if (page.cacheChart && holder.charts) {

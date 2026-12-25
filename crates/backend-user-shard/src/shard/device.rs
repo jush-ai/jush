@@ -182,18 +182,6 @@ impl DeviceShard for Shard {
         Box::pin(Shard::move_to(self, conversation, to, cancel))
     }
 
-    fn agent_may_move(&self, conversation: &ConversationId, node: &NodeId) -> Result<(), String> {
-        self.agent.may_move_agent(&root_of(conversation), node)
-    }
-
-    fn move_agent<'a>(
-        &'a self,
-        conversation: &'a ConversationId,
-        node: &'a NodeId,
-        placement: Placement,
-    ) -> LocalBoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { self.agent.move_agent(&root_of(conversation), node, placement).await })
-    }
 
     fn port_forwards(&self) -> LocalBoxFuture<'_, Result<Vec<jush_web_api_protocol::port_forwards::PortForwardDto>, String>> {
         Box::pin(async move { self.port_forward_list().await.map_err(|error| error.to_string()) })

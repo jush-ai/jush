@@ -179,6 +179,8 @@ pub struct Shard {
     retry_resumes: RetryResumes,
     /// The conversations whose turn a restart interrupted that it resumes.
     restart_resumes: RestartResumes,
+    /// Runtime state for independent subagent conversations.
+    subagents: crate::conversation::agents::SubagentRuntime,
     idle_compactions: IdleCompactions,
     /// The turns its conversations' trees work on, and the agents' own
     /// notifications, for the user's push notifications.
@@ -285,6 +287,7 @@ impl Shard {
             schedules: crate::schedules::Schedules::default(),
             retry_resumes: RetryResumes::default(),
             restart_resumes: RestartResumes::default(),
+            subagents: crate::conversation::agents::SubagentRuntime::default(),
             idle_compactions: IdleCompactions::default(),
             notifications: Notifications::default(),
             shown_turns: crate::acp::ShownTurns::default(),
@@ -322,6 +325,10 @@ impl Shard {
 
     pub(crate) fn restart_resumes(&self) -> &RestartResumes {
         &self.restart_resumes
+    }
+
+    pub(crate) fn subagents(&self) -> &crate::conversation::agents::SubagentRuntime {
+        &self.subagents
     }
 
     pub(crate) fn idle_compactions(&self) -> &IdleCompactions {
@@ -924,6 +931,9 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                                 web.clone(),
                             )
                         });
+                        // Hydrate live subagent runtime indices from SQLite on
+                        // first open so restart/cold-start checks stay accurate.
+                        shard.tasks.spawn_local(shard.clone().hydrate_subagent_runtime());
                         // The search index follows the user's changes from
                         // the shard's first call until it closes.
                         shard.tasks.spawn_local(shard.clone().follow_for_search());

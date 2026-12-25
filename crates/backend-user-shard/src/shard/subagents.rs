@@ -10,8 +10,8 @@
 //!
 //! Each change reaches the user's pages as the `subagents` part, and the next
 //! spawn of every conversation reads it, since a spawn reads the settings each
-//! time. A change of a profile also reaches the live children of the open
-//! conversations (`crates/agent-server/src/server/tree/setups.rs`).
+//! time. A change of a profile also reaches live subagent conversations
+//! (`crates/backend-user-shard/src/conversation/agents.rs`).
 
 use jush_backend_accounts::subagents::{self, ContextRefusal, ProfileTextError};
 use jush_backend_database::StorageError;
@@ -190,5 +190,9 @@ impl Shard {
     fn profiles_changed(&self) {
         self.mark_subagents();
         self.agent().profiles_changed();
+        let shard = self.this();
+        self.tasks().spawn_local(async move {
+            shard.refresh_all_live_subagent_profiles().await;
+        });
     }
 }

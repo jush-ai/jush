@@ -236,6 +236,12 @@ impl SubagentSource for ShardSubagents {
                 .await
         })
     }
+
+    fn coordinator(&self) -> Option<Rc<dyn jush_agent_tools::AgentCoordinator>> {
+        Some(Rc::new(super::agents::ShardAgentCoordinator {
+            shard: self.shard.clone(),
+        }))
+    }
 }
 
 /// The provider entries in the user's scope.

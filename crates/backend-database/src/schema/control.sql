@@ -292,7 +292,9 @@ CREATE TABLE projects (
   saved_scope TEXT NOT NULL DEFAULT 'conversation' CHECK (saved_scope IN ('conversation', 'project')),
   -- When the user deleted it; null for a project in the sidebar.
   deleted_at INTEGER,
-  workspace_id TEXT NOT NULL REFERENCES workspaces (id)
+  workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+  -- Next 1-based agent number to allocate for subagents spawned in this project.
+  next_agent_number INTEGER NOT NULL DEFAULT 1 CHECK (next_agent_number >= 1)
 ) STRICT;
 CREATE INDEX projects_order ON projects (user_id, sort_order);
 CREATE UNIQUE INDEX projects_directory ON projects (workspace_id, device_id, path);
@@ -504,6 +506,7 @@ CREATE TABLE pending_wakes (
   sender_node  TEXT NOT NULL,
   notice       TEXT,
   recipient_node TEXT,
+  wake_kind    TEXT NOT NULL DEFAULT 'conversation' CHECK (wake_kind IN ('conversation', 'subagent')),
   PRIMARY KEY (recipient_id, message_id)
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
@@ -597,6 +600,8 @@ CREATE TABLE conversations (
   -- The conversation is unread while it is above read_revision.
   asked_end_revision INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_revision >= 0),
   asked_end_failed INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_failed IN (0, 1)),
+  -- Next 1-based agent number for subagents spawned outside any project.
+  next_agent_number INTEGER NOT NULL DEFAULT 1 CHECK (next_agent_number >= 1),
   CHECK (
     (target_kind = 'cloud'
       AND target_device_id IS NULL AND target_project_id IS NULL)
@@ -1151,7 +1156,10 @@ CREATE TABLE server_settings (
   -- Subscriptions machine, or on a machine of the account's own. A sign-in
   -- through a proxy always gets one of its own.
   subscription_machines TEXT NOT NULL DEFAULT 'shared'
-    CHECK (subscription_machines IN ('shared', 'per_account'))
+    CHECK (subscription_machines IN ('shared', 'per_account')),
+  -- Whether startup extraction of legacy in-tree subagents (`nodes.number > 0`)
+  -- has completed cleanly across all conversation databases.
+  legacy_subagents_extracted INTEGER NOT NULL DEFAULT 0 CHECK (legacy_subagents_extracted IN (0, 1))
 ) STRICT;
 
 -- A conversation's workflow-defined task board (`crates/backend-database/src/board.rs`):
@@ -1172,3 +1180,44 @@ CREATE TABLE conversation_board_rows (
   PRIMARY KEY (conversation_id, row_key)
 ) STRICT;
 CREATE INDEX conversation_board_rows_order ON conversation_board_rows (conversation_id, position);
+
+-- Subagent metadata linking an independent agent conversation to its
+-- originating top-level conversation, immediate spawner, project, and workflow
+-- (`crates/backend-database/src/subagent_conversations.rs`).
+CREATE TABLE subagent_conversations (
+  conversation_id         TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  root_conversation_id    TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
+  spawner_conversation_id TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
+  project_id              TEXT COLLATE NOCASE REFERENCES projects (id) ON DELETE SET NULL,
+  workflow_id             TEXT,
+  number                  INTEGER NOT NULL CHECK (number >= 1),
+  started_by_block_id     TEXT,
+  forked_from_number      INTEGER CHECK (forked_from_number >= 1),
+  profile                 TEXT,
+  can_spawn               INTEGER NOT NULL DEFAULT 0 CHECK (can_spawn IN (0, 1)),
+  web_search              INTEGER NOT NULL DEFAULT 1 CHECK (web_search IN (0, 1)),
+  context_limit           INTEGER CHECK (context_limit >= 1),
+  instructions            TEXT,
+  round                   INTEGER NOT NULL DEFAULT 1 CHECK (round >= 1),
+  started_at              INTEGER NOT NULL,
+  ended_at                INTEGER,
+  outcome                 TEXT CHECK (outcome IN ('completed', 'aborted', 'error')),
+  error                   TEXT,
+  CHECK ((ended_at IS NULL) = (outcome IS NULL)),
+  CHECK (error IS NULL OR outcome = 'error')
+) STRICT;
+CREATE UNIQUE INDEX subagent_conversations_root_number
+  ON subagent_conversations (root_conversation_id, number)
+  WHERE root_conversation_id IS NOT NULL;
+CREATE INDEX subagent_conversations_project_number
+  ON subagent_conversations (project_id, number)
+  WHERE project_id IS NOT NULL;
+CREATE INDEX subagent_conversations_project_workflow
+  ON subagent_conversations (project_id, workflow_id, ended_at, number)
+  WHERE project_id IS NOT NULL;
+CREATE INDEX subagent_conversations_spawner_live
+  ON subagent_conversations (spawner_conversation_id)
+  WHERE ended_at IS NULL AND spawner_conversation_id IS NOT NULL;
+CREATE INDEX subagent_conversations_live
+  ON subagent_conversations (ended_at)
+  WHERE ended_at IS NULL;

@@ -42,50 +42,89 @@ export function useReplyBlockFacts(
     return (tag, id) => {
       const facts = conversation?.replyBlockFacts[replyBlockKey(tag, id)]
       if (facts === undefined && conversation) {
-        ask(shown, tag, id)
+        ask(shown, undefined, tag, id)
       }
       return facts === undefined || facts === null ? { state: 'missing' } : { state: 'found', facts }
     }
   })
 }
 
-/** Asks for the facts of the block `id` of `tag` of `conversation`, once, with every other block asked for in the same task. */
-function ask(conversation: string, tag: string, id: string): void {
+/**
+ * Reply-block facts lookup scoped to an independent subagent conversation shown
+ * inside `conversationId`'s Agents window.
+ */
+export function useSubagentReplyBlockFacts(
+  conversationId: () => string | undefined,
+): ComputedRef<((agentId: string, tag: string, id: string) => ReplyBlockLookup) | undefined> {
+  const conversations = useConversations()
+  return computed(() => {
+    const shown = conversationId()
+    if (shown === undefined) {
+      return undefined
+    }
+    const conversation = conversations.items.find((item) => item.id === shown)
+    return (agentId, tag, id) => {
+      const facts = conversation?.subagentReplyBlocks[agentId]?.[replyBlockKey(tag, id)]
+      if (facts === undefined && conversation) {
+        ask(shown, agentId, tag, id)
+      }
+      return facts === undefined || facts === null ? { state: 'missing' } : { state: 'found', facts }
+    }
+  })
+}
+
+function scopeKey(conversation: string, subagentId?: string): string {
+  return subagentId ? `${conversation}:${subagentId}` : conversation
+}
+
+/** Asks for the facts of the block `id` of `tag`, once per conversation/subagent scope. */
+function ask(conversation: string, subagentId: string | undefined, tag: string, id: string): void {
+  const scope = scopeKey(conversation, subagentId)
   const key = replyBlockKey(tag, id)
-  const done = asked.get(conversation) ?? new Set<string>()
+  const done = asked.get(scope) ?? new Set<string>()
   if (done.has(key)) {
     return
   }
   done.add(key)
-  asked.set(conversation, done)
-  const next = waiting.get(conversation)
+  asked.set(scope, done)
+  const next = waiting.get(scope)
   if (next) {
     next.set(key, { tag, id })
     return
   }
-  waiting.set(conversation, new Map([[key, { tag, id }]]))
-  queueMicrotask(() => void read(conversation))
+  waiting.set(scope, new Map([[key, { tag, id }]]))
+  queueMicrotask(() => void read(conversation, subagentId))
 }
 
-/** Reads the facts of the blocks `conversation`'s page waits for, as many reads as the backend's bound needs, and holds them. */
-async function read(conversation: string): Promise<void> {
-  const blocks = [...(waiting.get(conversation)?.values() ?? [])]
-  waiting.delete(conversation)
+/** Reads the facts of the blocks waiting in `(conversation, subagentId)` and stores them. */
+async function read(conversation: string, subagentId: string | undefined): Promise<void> {
+  const scope = scopeKey(conversation, subagentId)
+  const blocks = [...(waiting.get(scope)?.values() ?? [])]
+  waiting.delete(scope)
   for (let start = 0; start < blocks.length; start += REPLY_BLOCKS_PER_READ) {
-    await readSome(conversation, blocks.slice(start, start + REPLY_BLOCKS_PER_READ))
+    await readSome(conversation, subagentId, blocks.slice(start, start + REPLY_BLOCKS_PER_READ))
   }
 }
 
-async function readSome(conversation: string, blocks: { tag: string, id: string }[]): Promise<void> {
+async function readSome(
+  conversation: string,
+  subagentId: string | undefined,
+  blocks: { tag: string, id: string }[],
+): Promise<void> {
   try {
     const response = await apiRequest('/reply-blocks', { method: 'POST', ...jsonBody({ blocks }) })
     const answer = await readResponse(response, replyBlocksAnswerSchema)
     const held = useConversations().items.find((item) => item.id === conversation)
     if (held) {
-      describeReplyBlocks(held, answer.replyBlocks)
+      if (subagentId) {
+        const map = (held.subagentReplyBlocks[subagentId] ??= {})
+        describeReplyBlocks({ replyBlockFacts: map }, answer.replyBlocks)
+      } else {
+        describeReplyBlocks(held, answer.replyBlocks)
+      }
     }
   } catch (error) {
     // The blocks stay missing; a page opened again asks again.
-    pageLog.warn('reply_blocks.read_failed', { blocks: blocks.length, ...errorFields(error) }, conversation)
+    pageLog.warn('reply_blocks.read_failed', { blocks: blocks.length, ...errorFields(error) }, subagentId ?? conversation)
   }
 }

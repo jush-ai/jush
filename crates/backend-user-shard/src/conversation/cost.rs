@@ -35,6 +35,22 @@ impl Shard {
         {
             tree.cost_changed(agent, written.cost, written.chart);
         }
+        // When a subagent conversation records usage, refresh its root
+        // conversation's metadata so its context card and Agents window update.
+        let root_id = match self.subagents().parents_of(&written.conversation) {
+            Some((root, _)) => root,
+            None => self
+                .services()
+                .control
+                .subagent_conversation(written.conversation.clone())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|sub| sub.root_conversation_id),
+        };
+        if let Some(root_id) = root_id {
+            self.mark(Part::Metadata(root_id));
+        }
     }
 }
 

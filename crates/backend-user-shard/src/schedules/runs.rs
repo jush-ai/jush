@@ -276,7 +276,6 @@ impl Shard {
         self.mark(Part::Conversation(conversation.clone()));
         self.restore_tree(&conversation).await?;
         let root = root_of(&conversation);
-        let agent = schedule.agent.clone().unwrap_or_else(|| root.clone());
         let prompt = message::prompt_of(schedule, fired.task.as_deref());
         let text = match fired.payload {
             Payload::None => message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::None),
@@ -288,8 +287,7 @@ impl Shard {
                 &message::Extra::Change { before, now },
             ),
             Payload::Calls(calls) => {
-                let recipient = self.agent().wake_recipient(&root, &agent).await?;
-                let written = self.write_bodies(&conversation, &recipient, &run.id, &calls).await?;
+                let written = self.write_bodies(&conversation, &root, &run.id, &calls).await?;
                 message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Calls { calls, written })
             }
             Payload::Done(finished) => {
@@ -311,16 +309,8 @@ impl Shard {
             message,
             steer: schedule.if_busy == IfBusy::Steer,
         };
-        let took = self.agent().wake(&root, &agent, wake).await?;
-        // Named once the agent holds the message: a settle before reads the
-        // main agent, which does not hold it, and waits, where an ended
-        // subagent the wake was about to reopen would end the run.
-        if took != root {
-            run.agent = Some(took);
-            control.update_schedule_run(run.clone()).await.map_err(|error| error.to_string())?;
-            // Its turn may have ended before the run named it.
-            self.follow_runs(&conversation);
-        }
+        self.subagents().clear_direct_turn_intent(&conversation);
+        let _ = self.agent().wake(&root, wake).await?;
         Ok(())
     }
 

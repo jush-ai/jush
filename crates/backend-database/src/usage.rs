@@ -342,6 +342,106 @@ impl ControlService {
         .await
     }
 
+    /// The root (`agent = 0`) kept cost for each conversation in `ids`.
+    pub async fn conversation_root_costs(
+        &self,
+        ids: Vec<ConversationId>,
+    ) -> Result<std::collections::HashMap<ConversationId, AgentCost>, StorageError> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.call(move |connection, _| {
+            let mut out = std::collections::HashMap::with_capacity(ids.len());
+            for id in ids {
+                let cost = kept_cost(connection, id.as_str(), Some(0))?;
+                out.insert(id, cost);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// When the conversation's (or any of its subagents') first call ended; none before the first.
+    pub async fn conversation_first_call_with_subagents(
+        &self,
+        conversation: ConversationId,
+        subagents: Vec<ConversationId>,
+    ) -> Result<Option<Timestamp>, StorageError> {
+        self.call(move |connection, _| {
+            let mut stmt = connection.prepare_cached("SELECT MIN(ended_at) FROM usage_ledger WHERE conversation_id = ?1")?;
+            let mut earliest: Option<i64> = stmt.query_row([conversation.as_str()], |row| row.get(0))?;
+            for sub in &subagents {
+                if let Some(ts) = stmt.query_row([sub.as_str()], |row| row.get::<_, Option<i64>>(0))? {
+                    earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+                }
+            }
+            earliest
+                .map(|first| decode("usage_ledger", "ended_at", Timestamp::from_millisecond(first)))
+                .transpose()
+        })
+        .await
+    }
+
+    /// What `conversation` and its subagents' calls that ended in `window` cost,
+    /// mapping each subagent's root (`agent = 0`) onto its subagent `number`.
+    pub async fn conversation_recent_with_subagents(
+        &self,
+        conversation: ConversationId,
+        subagents: Vec<(ConversationId, u64)>,
+        window: CostWindow,
+    ) -> Result<Vec<RecentAgent>, StorageError> {
+        self.call(move |connection, now| {
+            let since = now.as_millisecond() - window_ms(window);
+            let mut agents = recent(connection, conversation.as_str(), since)?;
+            for (sub_id, number) in subagents {
+                for mut entry in recent(connection, sub_id.as_str(), since)? {
+                    if entry.agent == Some(0) {
+                        entry.agent = Some(number);
+                        agents.push(entry);
+                    }
+                }
+            }
+            agents.sort_by_key(|entry| entry.agent);
+            Ok(agents)
+        })
+        .await
+    }
+
+    /// Every ledger row of `conversation` and its subagents (remapping each
+    /// subagent's `agent = 0` calls to its subagent `number`), ordered by `ended_at`.
+    pub async fn conversation_calls_with_subagents(
+        &self,
+        conversation: ConversationId,
+        subagents: Vec<(ConversationId, u64)>,
+    ) -> Result<(Vec<LedgerCall>, Timestamp), StorageError> {
+        self.call(move |connection, now| {
+            let mut stmt = connection.prepare_cached(&format!(
+                "SELECT {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
+                 WHERE conversation_id = ?1 ORDER BY ended_at, rowid"
+            ))?;
+            let mut calls = Vec::new();
+            {
+                let mut rows = stmt.query([conversation.as_str()])?;
+                while let Some(row) = rows.next()? {
+                    calls.push(ledger_call(row)?);
+                }
+            }
+            for (sub_id, number) in subagents {
+                let mut rows = stmt.query([sub_id.as_str()])?;
+                while let Some(row) = rows.next()? {
+                    let mut call = ledger_call(row)?;
+                    if call.agent == Some(0) {
+                        call.agent = Some(number);
+                        calls.push(call);
+                    }
+                }
+            }
+            calls.sort_by_key(|call| call.ended_at);
+            Ok((calls, now))
+        })
+        .await
+    }
+
     /// When the conversation's first call ended; none before it made one.
     pub async fn conversation_first_call(&self, conversation: ConversationId) -> Result<Option<Timestamp>, StorageError> {
         self.call(move |connection, _| {
@@ -351,16 +451,6 @@ impl ControlService {
             first
                 .map(|first| decode("usage_ledger", "ended_at", Timestamp::from_millisecond(first)))
                 .transpose()
-        })
-        .await
-    }
-
-    /// What the conversation's calls that ended in `window` cost, by agent,
-    /// and the share of each agent's turn calls' prompt tokens that the cache
-    /// served, as of the control store's clock.
-    pub async fn conversation_recent(&self, conversation: ConversationId, window: CostWindow) -> Result<Vec<RecentAgent>, StorageError> {
-        self.call(move |connection, now| {
-            recent(connection, conversation.as_str(), now.as_millisecond() - window_ms(window))
         })
         .await
     }
@@ -413,24 +503,6 @@ impl ControlService {
             )?;
             transaction.commit()?;
             Ok(())
-        })
-        .await
-    }
-
-    /// Every row of the conversation, in the order the calls ended, and the
-    /// control store's time of the read.
-    pub async fn conversation_calls(&self, conversation: ConversationId) -> Result<(Vec<LedgerCall>, Timestamp), StorageError> {
-        self.call(move |connection, now| {
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
-                 WHERE conversation_id = ?1 ORDER BY ended_at, rowid"
-            ))?;
-            let mut rows = statement.query([conversation.as_str()])?;
-            let mut calls = Vec::new();
-            while let Some(row) = rows.next()? {
-                calls.push(ledger_call(row)?);
-            }
-            Ok((calls, now))
         })
         .await
     }

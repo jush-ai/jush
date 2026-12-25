@@ -38,6 +38,7 @@ export function useRenderedFiles(files: () => MessageFiles | undefined): Compute
     const next = files()
     const same = previous !== undefined && next !== undefined
       && previous.cwd === next.cwd
+      && previous.agentScope === next.agentScope
       && previous.home === next.home
       && previous.contents === next.contents
       && !previous.open === !next.open

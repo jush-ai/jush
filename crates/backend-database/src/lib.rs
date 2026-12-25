@@ -118,6 +118,8 @@ pub mod drafts;
 pub mod device_workflows;
 pub mod forks;
 pub mod instructions;
+pub mod legacy_subagents;
+pub mod subagent_conversations;
 pub mod idle_compactions;
 pub mod interrupted_turns;
 pub mod managed;

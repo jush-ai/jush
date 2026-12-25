@@ -617,6 +617,34 @@ impl ControlService {
         .await
     }
 
+    /// Whether startup extraction of legacy in-tree subagents has finished cleanly.
+    pub async fn legacy_subagents_extracted(&self) -> Result<bool, StorageError> {
+        self.call(|connection, _| {
+            let done: Option<bool> = connection
+                .query_row(
+                    "SELECT legacy_subagents_extracted FROM server_settings WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(done.unwrap_or(false))
+        })
+        .await
+    }
+
+    /// Marks startup extraction of legacy in-tree subagents as complete.
+    pub async fn set_legacy_subagents_extracted(&self, done: bool) -> Result<(), StorageError> {
+        self.call(move |connection, _| {
+            connection.execute(
+                "INSERT INTO server_settings (id, legacy_subagents_extracted) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET legacy_subagents_extracted = excluded.legacy_subagents_extracted",
+                [done],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn set_upgrade_channel(&self, channel: UpgradeChannel) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(

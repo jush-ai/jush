@@ -48,7 +48,7 @@ use jush_agent_store::SavedVersions;
 use super::{
     AgentServer,
     content::{ContentResolver, resolve_edit, resolve_message},
-    tree::{Following, Stop, Tree, compare_stored},
+    tree::{Following, Tree, compare_stored},
 };
 
 /// What a connection follows of the tree: the agents, and the nodes whose
@@ -668,16 +668,17 @@ impl<H: DeviceResolver> Connection<H> {
                 self.send(ServerFrame::AbortResult { result });
                 return true;
             }
-            // The agents' entries show what these stopped.
             ClientFrame::AbortSubagents {} => {
-                tree.abort_children_of(tree.root().id(), Stop::User).await;
+                if let Some(coordinator) = self.server.coordinator() {
+                    coordinator.abort_all_for_user(tree.root().id()).await;
+                }
                 return true;
             }
             ClientFrame::AbortSubagent { subagent_id } => {
-                if tree.is_child_of(&subagent_id, tree.root().id()) {
-                    tree.abort_child(&subagent_id, Stop::User).await;
-                    return true;
+                if let Some(coordinator) = self.server.coordinator() {
+                    coordinator.abort_one_for_user(tree.root().id(), &subagent_id).await;
                 }
+                return true;
             }
             ClientFrame::Retry {} | ClientFrame::Resume {} => {
                 return self.recover(session, kind).await;

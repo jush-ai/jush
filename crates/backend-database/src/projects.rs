@@ -452,6 +452,7 @@ impl ControlService {
                             // A project the user deleted comes back with the directory.
                             revive(&transaction, &other.id)?;
                             saved = super::saved::project_ends(&transaction, &id, Some(&other.id), now)?;
+                            super::subagent_conversations::merge_project_in(&transaction, &id, &other.id)?;
                             // Each keeps the worktree it works in.
                             transaction.execute(
                                 "UPDATE conversations SET target_project_id = ?2, target_path = ?3 WHERE target_project_id = ?1",
@@ -641,6 +642,7 @@ fn fold_into_worktree(
         )?;
         super::conversation_index::advance_context(connection, member)?;
     }
+    super::subagent_conversations::merge_project_in(connection, &own.id, &project.id)?;
     connection.execute("DELETE FROM projects WHERE id = ?1", [own.id.as_str()])?;
     Ok(Some((members, saved)))
 }
@@ -652,7 +654,9 @@ fn project_conversations(
 ) -> Result<Vec<ConversationId>, StorageError> {
     connection
         .prepare_cached(
-            "SELECT id FROM conversations WHERE user_id = ?1 AND target_project_id = ?2 AND archived_at IS NULL",
+            "SELECT id FROM conversations
+             WHERE user_id = ?1 AND target_project_id = ?2 AND archived_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)",
         )?
         .query_map(params![user.as_str(), id.as_str()], |row| row.get::<_, String>(0))?
         .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))

@@ -17,7 +17,6 @@
 
 use std::collections::BTreeMap;
 
-use jush_backend_database::tree;
 use jush_backend_database::usage::{LedgerCall, add_call, turn_hit_rate, window_ms};
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_conversation_lane_protocol::{AgentCost, CacheMiss};
@@ -233,15 +232,23 @@ pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) 
         _ => return Err(failed(format!("no conversation {id}"))),
     };
     let (conversation, title) = (record.id, record.title);
-    let (calls, now) = services.control.conversation_calls(conversation.clone()).await.map_err(failed)?;
-    let profiles: BTreeMap<u64, Option<String>> = services
-        .conversations
-        .read(&conversation, tree::subagents)
+    let subagent_rows = services
+        .control
+        .subagents_of_root(conversation.clone())
         .await
-        .map_err(failed)?
-        .unwrap_or_default()
+        .map_err(failed)?;
+    let subagent_pairs: Vec<(ConversationId, u64)> = subagent_rows
+        .iter()
+        .map(|(subagent, _)| (subagent.conversation_id.clone(), subagent.number))
+        .collect();
+    let (calls, now) = services
+        .control
+        .conversation_calls_with_subagents(conversation.clone(), subagent_pairs)
+        .await
+        .map_err(failed)?;
+    let profiles: BTreeMap<u64, Option<String>> = subagent_rows
         .into_iter()
-        .map(|subagent| (subagent.record.number, subagent.record.profile))
+        .map(|(subagent, _)| (subagent.number, subagent.profile))
         .collect();
     let labels = Labels::of_calls(services, shard.user(), &calls).await;
     let report = report(conversation, title, &calls, now, &profiles, &labels);

@@ -868,12 +868,29 @@ impl Shard {
                 }
             }
             ClientFrame::Send(SendMessage { content, .. }) => {
-                self.title_first_message(&record, content).await?;
+                let is_subagent = record.subagent.is_some();
+                if !is_subagent {
+                    self.title_first_message(&record, content).await?;
+                }
                 services
                     .control
                     .touch_conversation(record.id.clone())
                     .await?;
-                self.mark(Part::Conversation(record.id));
+                if is_subagent {
+                    self.subagents().mark_direct_turn_intent(&record.id);
+                    self.mark(Part::Metadata(record.id));
+                } else {
+                    self.mark(Part::Conversation(record.id));
+                }
+            }
+            ClientFrame::SendSaved { .. }
+            | ClientFrame::Retry {}
+            | ClientFrame::Resume {}
+            | ClientFrame::Regenerate { .. }
+            | ClientFrame::EditAndSend { .. } => {
+                if record.subagent.is_some() {
+                    self.subagents().mark_direct_turn_intent(&record.id);
+                }
             }
             _ => {}
         }

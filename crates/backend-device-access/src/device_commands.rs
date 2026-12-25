@@ -63,9 +63,8 @@ use jush_backend_database::conversation_index::{
 };
 use jush_runner_client::{JobEnd, JobStart, Pipe, RemoteJob, Withdrawal};
 use jush_command_declarations::MAX_STDIN_BODY;
-use jush_agent_store::Placement;
 use jush_device_interface::{
-    Call, Device as _, FileKind, GroupBuilder, LeafBuilder, ProcessEnd, RpcError,
+    Call, GroupBuilder, LeafBuilder, ProcessEnd, RpcError,
     RpcInvocation, RpcPort, TypedRpc,
 };
 use jush_web_api_protocol::conversations::ConversationTarget;
@@ -1027,10 +1026,14 @@ async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort
         invocation,
     } = call;
     let conversation = conversation_of(&invocation)?;
-    let subagent = invocation.caller.as_ref().map(|caller| &caller.node).filter(|node| **node != root_of(&conversation));
-    // Refused before the device is looked at, which may wake the Cloud.
-    if let Some(node) = subagent {
-        shard.agent_may_move(&conversation, node).map_err(RpcError::Failed)?;
+    if invocation
+        .caller
+        .as_ref()
+        .is_some_and(|caller| caller.node != root_of(&conversation))
+    {
+        return Err(RpcError::Failed(
+            "a side question cannot change its working directory".to_owned(),
+        ));
     }
     let named = resolve_device(&*shard, &conversation, &device).await?;
     if named.restricted {
@@ -1038,9 +1041,6 @@ async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort
             "{} is restricted and cannot be a conversation's primary device; attach it and run commands there with shell(device: \"{}\")",
             named.name, named.name
         )));
-    }
-    if let Some(node) = subagent {
-        return move_agent(&*shard, &conversation, node, &named, &directory, &port).await;
     }
     let target = if named.cloud {
         ConversationTarget::Cloud {
@@ -1071,69 +1071,6 @@ async fn move_to(shard: Rc<dyn DeviceShard>, call: Call<MoveArgs>, port: RpcPort
     Ok(0)
 }
 
-/// `jush device move` of the subagent `node`: checks the directory on the
-/// device, on any device the user owns as its schedules' watches reach it,
-/// moves only the subagent there, and answers where the conversation stays.
-async fn move_agent(
-    shard: &dyn DeviceShard,
-    conversation: &ConversationId,
-    node: &jush_shared_types::NodeId,
-    named: &NamedDevice,
-    directory: &str,
-    port: &RpcPort,
-) -> Result<u8, RpcError> {
-    let cancel = CancellationToken::new();
-    let checked = shard
-        .with_agent_device(conversation, &named.device, &cancel, async |device| {
-            let paths = device.device.identity().paths;
-            if !paths.is_absolute(directory) {
-                return Err(format!("{directory}: not an absolute path"));
-            }
-            let path = paths.resolve(directory, ".");
-            match device.device.fs().stat(&path).await {
-                Ok(stat) if stat.kind == FileKind::Directory => Ok(path),
-                Ok(_) => Err(format!("{path}: not a directory")),
-                Err(error) if error.code() == Some("ENOENT") => Err(format!("{path}: no such directory on {}", named.name)),
-                Err(error) => Err(format!("{path}: {error}")),
-            }
-        })
-        .await
-        .map_err(|error| RpcError::Failed(format!("{}: {error}", named.name)))?
-        .map_err(RpcError::Failed)?;
-    // What the answer says of the conversation is read before the move, so
-    // a failed read moves nothing.
-    let failed = |error: &dyn std::fmt::Display| RpcError::Failed(error.to_string());
-    let record = shard.owned_conversation(conversation).await.map_err(|error| failed(&error))?;
-    let target = shard.resolve_target(&record).await.map_err(|error| failed(&error))?;
-    let stays = match target.device() {
-        Some(device) => {
-            let cloud = shard.control().managed_device(shard.user().clone()).await.map_err(|error| failed(&error))?;
-            if cloud.is_some_and(|cloud| cloud.id == *device) {
-                "the Cloud".to_owned()
-            } else {
-                shard
-                    .control()
-                    .device(device.clone())
-                    .await
-                    .map_err(|error| failed(&error))?
-                    .map_or_else(|| device.to_string(), |device| device.name)
-            }
-        }
-        None => "the Cloud".to_owned(),
-    };
-    let placement = Placement {
-        device: Some(named.device.to_string()),
-        directory: checked.clone(),
-    };
-    shard.move_agent(conversation, node, placement).await.map_err(RpcError::Failed)?;
-    let moved = if named.cloud { "the Cloud".to_owned() } else { named.name.clone() };
-    port.stdout(format!(
-        "Moved you to {moved} ({checked}); this conversation stays on {stays} ({}).\n",
-        target.path()
-    ))
-    .await?;
-    Ok(0)
-}
 
 async fn current(
     shard: Rc<dyn DeviceShard>,

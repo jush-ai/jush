@@ -15,9 +15,11 @@ import RegionStatus from '../ui/RegionStatus.vue'
 import AgentMessageList from './AgentMessageList.vue'
 import AgentStatusBar from './AgentStatusBar.vue'
 import RequestOutputMeter from './RequestOutputMeter.vue'
+import { provideMessageFiles, useMessageFiles } from '../markdown/message-files'
+import { provideCommandRevealer, useCommandRevealer } from './command-reports'
 import { provideLiveCalls } from './live-calls'
 import { agentCompaction, subagentActivity, subagentTabs, type SubagentRecord } from './subagents'
-import { useCallTerminals, type TerminalRecord } from './terminals'
+import { scopedCommandId, useCallTerminals, type TerminalRecord } from './terminals'
 import { latestBlocks, transcriptEnd, type TranscriptReveal } from './history'
 import { useTranscriptWindow, type PageReader } from './useTranscriptWindow'
 import type { PersistedScrollState } from '../composables/useBlockVirtualizer'
@@ -122,6 +124,33 @@ const active = computed(() => tabs.value.find((agent) => agent.id === activeId.v
 const catchingUp = computed(() => !!active.value && !!props.catchingUp?.(active.value.id))
 const commandOf = useCallTerminals(() => props.terminals)
 provideLiveCalls((toolUseId) => active.value ? commandOf(active.value.id, toolUseId) : undefined)
+const parentFiles = useMessageFiles()
+provideMessageFiles(() => {
+  const base = parentFiles()
+  const child = active.value
+  if (!base || !child) {
+    return base
+  }
+  return {
+    ...base,
+    agentScope: child.id,
+    cwd: child.cwd ?? base.cwd,
+    ...(base.attachmentForAgent
+      ? { attachment: (id: string) => base.attachmentForAgent!(child.id, id) }
+      : {}),
+    ...(base.replyBlockForAgent
+      ? { replyBlock: (tag: string, id: string) => base.replyBlockForAgent!(child.id, tag, id) }
+      : {}),
+    ...(base.attachmentOriginForAgent
+      ? { attachmentOrigin: (id: string, attachment) => base.attachmentOriginForAgent!(child.id, id, attachment) }
+      : {}),
+  }
+})
+const revealParentCommand = useCommandRevealer()
+provideCommandRevealer((commandId) => {
+  const childId = active.value?.id
+  revealParentCommand(childId ? scopedCommandId(commandId, childId) : commandId)
+})
 // The outgoing list knows its ID even after the next tab is selected.
 const owner = computed(() => props.conversation ?? props.agents)
 // Minimizing can release the transcript without changing the selected ID.

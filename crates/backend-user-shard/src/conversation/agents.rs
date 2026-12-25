@@ -1,0 +1,2488 @@
+//! Unified orchestration of independent subagent conversations.
+//!
+//! Every subagent is a first-class conversation (`conversations` row + own
+//! SQLite database) linked to its origin via `subagent_conversations`. This
+//! module implements [`jush_agent_tools::AgentCoordinator`] once on the user's
+//! shard, handling:
+//!
+//! - `jush agent spawn`, `send`, `list`, `show`, `abort`, and `cwd`;
+//! - UI stop-one / stop-all actions;
+//! - automatic completion reporting and durable wake delivery when a subagent
+//!   conversation rests;
+//! - live child tracking so parent conversations remain non-idle and
+//!   non-editable while their children work;
+//! - `ConversationMetadata.subagents` and `ConversationMetadata.subagent`
+//!   projection.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::{Rc, Weak};
+
+use jush_agent_server::{SetupFor, Wake};
+use jush_agent_session::{EndedTurn, Execution, TurnOutcome};
+use jush_agent_tools::{
+    AgentAborted, AgentCoordinator, AgentListRow, AgentRootSetup, AgentSent, AgentShown,
+    AgentStarted, AgentToolSnapshot,
+};
+use jush_backend_database::StorageError;
+use jush_backend_database::conversation_index::{ConversationRecord, ExecutionTarget};
+use jush_backend_database::Selection;
+use jush_backend_database::subagent_conversations::{
+    NewSubagentConversation, SubagentConversationRecord, SubagentCreation, SubagentOutcome,
+    SubagentSetupUpdate,
+};
+use jush_backend_database::tree::{self, Terminal};
+use jush_backend_database::wakes::{PendingWake, WakeKind};
+use jush_backend_device_access::{conversation_of, root_of};
+use jush_backend_page_sync::Part;
+use jush_conversation_lane_protocol::{JobModel, JobPhase};
+use jush_device_interface::{Device as _, FileKind};
+use jush_shared_gates::KeyedSerialGate;
+use jush_shared_types::{
+    AgentMessage, AgentMessageEvent, Block, BlockId, CompletionId, CompletionOutcome,
+    ModelSelection, NodeId, QueuedMessage, Sender, SessionPhase, Timestamp, ToolCallStatus,
+    TurnId, UserContentBlock, WorkflowChoice, session_context_window,
+};
+use jush_web_api_protocol::conversations::{SubagentConversationSummary, SubagentIdentity};
+use jush_web_api_protocol::ids::ConversationId;
+use futures_util::future::LocalBoxFuture;
+use tokio_util::sync::CancellationToken;
+
+use super::runs_on::runs_on;
+use crate::shard::Shard;
+
+/// Maximum characters taken from the initial prompt when no `--description` is given.
+const DESCRIPTION_CHARS: usize = 80;
+
+/// Maximum blocks tailed for `jush agent show`.
+const SHOW_TAIL_BLOCKS: usize = 24;
+
+/// Maximum recent tool calls included in `jush agent show`.
+const SHOW_RECENT_TOOLS: usize = 8;
+
+/// Error returned when the main agent tries to change cwd with `jush agent cwd`.
+const ROOT_CWD_REFUSAL: &str = "The main agent works in the conversation's directory; move the conversation with `jush device move` to work elsewhere.";
+
+/// Per-shard runtime state for subagent conversations.
+///
+/// Durable ownership, status, and numbering live in `subagent_conversations`.
+/// This struct holds only in-memory concurrency controls (in-flight `max_live`
+/// admission, per-subagent serialization) and warm indices for synchronous
+/// checks (`is_below`, live-children status, parent metadata invalidation).
+#[derive(Default)]
+pub(crate) struct SubagentRuntime {
+    /// Spawns/reopens that passed `max_live` and have not yet committed to SQLite.
+    admitted: Cell<usize>,
+    /// Serializes reopen, rest-end, and abort transitions per subagent conversation.
+    serial: KeyedSerialGate<ConversationId>,
+    /// Known `parent_conversation_id -> child_conversation_ids` edges (live or ended)
+    /// for synchronous `SessionRuntime::is_below`.
+    links: RefCell<HashMap<ConversationId, HashSet<ConversationId>>>,
+    /// `child_conversation_id -> (root_conversation_id, spawner_conversation_id)`
+    /// for synchronous status propagation when a subagent tree changes phase.
+    parents: RefCell<HashMap<ConversationId, (Option<ConversationId>, Option<ConversationId>)>>,
+    /// Currently running subagents grouped by `root_conversation_id`.
+    live_by_root: RefCell<HashMap<ConversationId, HashSet<ConversationId>>>,
+    /// Currently running subagents grouped by `spawner_conversation_id`.
+    live_by_spawner: RefCell<HashMap<ConversationId, HashSet<ConversationId>>>,
+    /// Subagent conversations with a pending direct-user UI turn (Send/Retry/etc.)
+    /// waiting for `phase_changed` to admit the turn.
+    direct_turn_intents: RefCell<HashSet<ConversationId>>,
+    /// Subagent conversations whose current running round was started directly
+    /// by the user on `/chat/<id>` rather than by a spawner agent; their rest
+    /// updates status without waking the spawner.
+    direct_turns: RefCell<HashSet<ConversationId>>,
+    /// Running subagents whose configured profile is currently deleted or
+    /// unavailable so they continue on their last resolved setup.
+    profile_unavailable: RefCell<HashSet<ConversationId>>,
+}
+
+impl SubagentRuntime {
+    /// Records static parent/child ancestry without modifying live sets.
+    ///
+    /// Read-only metadata projections call this so a stale snapshot read before
+    /// an `.await` can never re-insert an ended subagent into the live sets.
+    pub(crate) fn remember_ancestry(&self, sub: &SubagentConversationRecord) {
+        self.parents.borrow_mut().insert(
+            sub.conversation_id.clone(),
+            (
+                sub.root_conversation_id.clone(),
+                sub.spawner_conversation_id.clone(),
+            ),
+        );
+        if let Some(spawner) = &sub.spawner_conversation_id {
+            self.remember_link(spawner, &sub.conversation_id);
+        }
+        if let Some(root) = &sub.root_conversation_id {
+            self.remember_link(root, &sub.conversation_id);
+        }
+    }
+
+    /// Records parent/child relationships and live status for an authoritative
+    /// state transition (`hydrate`, `spawn`, `reopen`, `end`, `abort`).
+    pub(crate) fn remember_subagent(&self, sub: &SubagentConversationRecord) {
+        self.remember_ancestry(sub);
+        if sub.is_running() {
+            if let Some(root) = &sub.root_conversation_id {
+                self.live_by_root
+                    .borrow_mut()
+                    .entry(root.clone())
+                    .or_default()
+                    .insert(sub.conversation_id.clone());
+            }
+            if let Some(spawner) = &sub.spawner_conversation_id {
+                self.live_by_spawner
+                    .borrow_mut()
+                    .entry(spawner.clone())
+                    .or_default()
+                    .insert(sub.conversation_id.clone());
+            }
+        } else {
+            self.mark_ended(sub);
+        }
+    }
+
+    /// Marks that a human UI frame on `/chat/<id>` is about to start a turn on `id`.
+    pub(crate) fn mark_direct_turn_intent(&self, id: &ConversationId) {
+        self.direct_turn_intents.borrow_mut().insert(id.clone());
+    }
+
+    /// Clears any pending direct-turn intent (used before agent/wake/schedule turns).
+    pub(crate) fn clear_direct_turn_intent(&self, id: &ConversationId) {
+        self.direct_turn_intents.borrow_mut().remove(id);
+    }
+
+    /// Consumes a pending direct-turn intent for `id`.
+    pub(crate) fn take_direct_turn_intent(&self, id: &ConversationId) -> bool {
+        self.direct_turn_intents.borrow_mut().remove(id)
+    }
+
+    /// Marks `id` as currently running a direct user turn.
+    pub(crate) fn mark_direct_turn(&self, id: &ConversationId) {
+        self.direct_turns.borrow_mut().insert(id.clone());
+    }
+
+    /// Clears any direct-turn marker for `id` (returning true if one was set).
+    pub(crate) fn take_direct_turn(&self, id: &ConversationId) -> bool {
+        self.direct_turns.borrow_mut().remove(id)
+    }
+
+    /// Records whether `id`'s profile is currently unavailable.
+    pub(crate) fn set_profile_unavailable(&self, id: &ConversationId, unavailable: bool) {
+        let mut set = self.profile_unavailable.borrow_mut();
+        if unavailable {
+            set.insert(id.clone());
+        } else {
+            set.remove(id);
+        }
+    }
+
+    /// Whether `id`'s profile could not be resolved on the latest profile/workflow refresh.
+    pub(crate) fn is_profile_unavailable(&self, id: &ConversationId) -> bool {
+        self.profile_unavailable.borrow().contains(id)
+    }
+
+    /// Records a parent -> child edge for synchronous `is_below` checks.
+    pub(crate) fn remember_link(&self, parent: &ConversationId, child: &ConversationId) {
+        self.links
+            .borrow_mut()
+            .entry(parent.clone())
+            .or_default()
+            .insert(child.clone());
+    }
+
+    /// Removes `sub` from the in-memory live-child sets.
+    pub(crate) fn mark_ended(&self, sub: &SubagentConversationRecord) {
+        self.profile_unavailable
+            .borrow_mut()
+            .remove(&sub.conversation_id);
+        if let Some(root) = &sub.root_conversation_id {
+            let mut map = self.live_by_root.borrow_mut();
+            if let Some(set) = map.get_mut(root) {
+                set.remove(&sub.conversation_id);
+                if set.is_empty() {
+                    map.remove(root);
+                }
+            }
+        }
+        if let Some(spawner) = &sub.spawner_conversation_id {
+            let mut map = self.live_by_spawner.borrow_mut();
+            if let Some(set) = map.get_mut(spawner) {
+                set.remove(&sub.conversation_id);
+                if set.is_empty() {
+                    map.remove(spawner);
+                }
+            }
+        }
+    }
+
+    /// Removes a deleted subagent from all in-memory maps.
+    pub(crate) fn forget(&self, id: &ConversationId) {
+        if let Some((root, spawner)) = self.parents.borrow_mut().remove(id) {
+            if let Some(root) = root {
+                if let Some(set) = self.live_by_root.borrow_mut().get_mut(&root) {
+                    set.remove(id);
+                }
+                if let Some(set) = self.links.borrow_mut().get_mut(&root) {
+                    set.remove(id);
+                }
+            }
+            if let Some(spawner) = spawner {
+                if let Some(set) = self.live_by_spawner.borrow_mut().get_mut(&spawner) {
+                    set.remove(id);
+                }
+                if let Some(set) = self.links.borrow_mut().get_mut(&spawner) {
+                    set.remove(id);
+                }
+            }
+        }
+        self.links.borrow_mut().remove(id);
+        self.live_by_root.borrow_mut().remove(id);
+        self.live_by_spawner.borrow_mut().remove(id);
+        self.direct_turns.borrow_mut().remove(id);
+        self.direct_turn_intents.borrow_mut().remove(id);
+        self.profile_unavailable.borrow_mut().remove(id);
+    }
+
+    /// Returns `(root_conversation_id, spawner_conversation_id)` if `id` is a
+    /// known subagent conversation.
+    pub(crate) fn parents_of(
+        &self,
+        id: &ConversationId,
+    ) -> Option<(Option<ConversationId>, Option<ConversationId>)> {
+        self.parents.borrow().get(id).cloned()
+    }
+
+    /// Synchronous check whether `conversation` currently has any live children
+    /// (as either root or direct spawner).
+    pub(crate) fn has_live_children_sync(&self, conversation: &ConversationId) -> bool {
+        self.live_by_root
+            .borrow()
+            .get(conversation)
+            .is_some_and(|set| !set.is_empty())
+            || self
+                .live_by_spawner
+                .borrow()
+                .get(conversation)
+                .is_some_and(|set| !set.is_empty())
+    }
+
+    /// Synchronous descendant check (`node` is below `parent`).
+    pub(crate) fn is_below(&self, parent: &ConversationId, node: &ConversationId) -> bool {
+        if parent == node {
+            return false;
+        }
+        let links = self.links.borrow();
+        let mut stack = vec![parent];
+        let mut visited = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            if let Some(children) = links.get(current) {
+                if children.contains(node) {
+                    return true;
+                }
+                for child in children {
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// RAII guard holding one in-flight `max_live` slot while a subagent is being
+/// created or reopened in SQLite.
+struct LiveAdmitGuard {
+    shard: Rc<Shard>,
+}
+
+impl LiveAdmitGuard {
+    fn acquire(shard: Rc<Shard>) -> Self {
+        let count = shard.subagents().admitted.get();
+        shard.subagents().admitted.set(count + 1);
+        Self { shard }
+    }
+}
+
+impl Drop for LiveAdmitGuard {
+    fn drop(&mut self) {
+        let count = self.shard.subagents().admitted.get();
+        self.shard.subagents().admitted.set(count.saturating_sub(1));
+    }
+}
+
+/// Product implementation of [`AgentCoordinator`] backed by [`Shard`].
+pub(crate) struct ShardAgentCoordinator {
+    pub(crate) shard: Weak<Shard>,
+}
+
+impl ShardAgentCoordinator {
+    fn shard(&self) -> Result<Rc<Shard>, String> {
+        self.shard
+            .upgrade()
+            .ok_or_else(|| "the backend is shutting down".to_owned())
+    }
+}
+
+impl AgentCoordinator for ShardAgentCoordinator {
+    fn root_setup<'a>(
+        &'a self,
+        root: &'a NodeId,
+    ) -> LocalBoxFuture<'a, Result<Option<AgentRootSetup>, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard.subagent_root_setup(&conversation_of(root)).await
+        })
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        started_by: Option<BlockId>,
+        prompt: String,
+        profile: Option<String>,
+        description: Option<String>,
+        cwd: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<AgentStarted, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard
+                .spawn_subagent(
+                    &conversation_of(caller),
+                    started_by,
+                    prompt,
+                    profile,
+                    description,
+                    cwd,
+                )
+                .await
+        })
+    }
+
+    fn send<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        started_by: Option<BlockId>,
+        target: String,
+        message: String,
+        profile: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<AgentSent, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard
+                .send_subagent(&conversation_of(caller), started_by, target, message, profile)
+                .await
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        all: bool,
+    ) -> LocalBoxFuture<'a, Result<Vec<AgentListRow>, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard.list_subagents(&conversation_of(caller), all).await
+        })
+    }
+
+    fn show<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        target: String,
+    ) -> LocalBoxFuture<'a, Result<AgentShown, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard.show_subagent(&conversation_of(caller), target).await
+        })
+    }
+
+    fn abort<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        targets: Vec<String>,
+    ) -> LocalBoxFuture<'a, Result<Vec<AgentAborted>, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard
+                .abort_subagents_by_caller(&conversation_of(caller), targets)
+                .await
+        })
+    }
+
+    fn cwd<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        dir: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard.subagent_cwd(&conversation_of(caller), dir).await
+        })
+    }
+
+    fn abort_all_for_user<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(shard) = self.shard() {
+                shard.abort_all_subagents_for_user(&conversation_of(root)).await;
+            }
+        })
+    }
+
+    fn abort_one_for_user<'a>(
+        &'a self,
+        root: &'a NodeId,
+        subagent_id: &'a NodeId,
+    ) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(shard) = self.shard() {
+                shard
+                    .abort_one_subagent_for_user(
+                        &conversation_of(root),
+                        &conversation_of(subagent_id),
+                    )
+                    .await;
+            }
+        })
+    }
+
+    fn has_live_children<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(shard) = self.shard() else {
+                return false;
+            };
+            shard.has_live_children(&conversation_of(root)).await
+        })
+    }
+
+    fn has_subagents<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(shard) = self.shard() else {
+                return false;
+            };
+            shard.has_any_subagents(&conversation_of(root)).await
+        })
+    }
+
+    fn is_below(&self, parent: &NodeId, node: &NodeId) -> bool {
+        let Some(shard) = self.shard.upgrade() else {
+            return false;
+        };
+        shard
+            .subagents()
+            .is_below(&conversation_of(parent), &conversation_of(node))
+    }
+
+    fn running_children<'a>(&'a self, owner: &'a NodeId) -> LocalBoxFuture<'a, Vec<(u64, String)>> {
+        Box::pin(async move {
+            let Ok(shard) = self.shard() else {
+                return Vec::new();
+            };
+            shard.running_children_for_compaction(&conversation_of(owner)).await
+        })
+    }
+}
+
+impl Shard {
+    /// Hydrates the shard's in-memory live subagent indices from SQLite on
+    /// shard startup so restart/cold-start checks stay accurate before any
+    /// page opens a conversation.
+    pub(crate) async fn hydrate_subagent_runtime(self: Rc<Self>) {
+        let Ok(live) = self
+            .services()
+            .control
+            .live_subagents_for_user(self.user().clone())
+            .await
+        else {
+            return;
+        };
+        let mut roots = HashSet::new();
+        for sub in live {
+            if let Some(root) = &sub.root_conversation_id {
+                roots.insert(root.clone());
+            }
+            self.subagents().remember_subagent(&sub);
+        }
+        for root in roots {
+            self.mark(Part::Conversation(root.clone()));
+            self.mark(Part::Metadata(root));
+        }
+    }
+
+    /// Returns the subagent root setup if `id` is a subagent conversation, or
+    /// `Ok(None)` if `id` is a top-level conversation.
+    pub(crate) async fn subagent_root_setup(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Option<AgentRootSetup>, String> {
+        let control = &self.services().control;
+        let Some(sub) = control
+            .subagent_conversation(id.clone())
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        self.subagents().remember_ancestry(&sub);
+        let spawner_number = match &sub.spawner_conversation_id {
+            Some(spawner) if Some(spawner) != sub.root_conversation_id.as_ref() => control
+                .subagent_conversation(spawner.clone())
+                .await
+                .ok()
+                .flatten()
+                .map_or(0, |record| record.number),
+            _ => 0,
+        };
+        let model = control
+            .conversation(id.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .and_then(|record| record.model);
+        let preamble = format!(
+            "You are agent {} of this conversation, a subagent of agent {}: its messages reach you as user messages, and what you write reaches it.",
+            sub.number, spawner_number
+        );
+        Ok(Some(AgentRootSetup {
+            preamble,
+            instructions: sub.instructions,
+            can_spawn: sub.can_spawn,
+            web_search: sub.web_search,
+            context_limit: sub.context_limit.and_then(|value| u32::try_from(value).ok()),
+            model,
+        }))
+    }
+
+    /// Whether `id` currently has any live child subagents (as root or spawner).
+    pub(crate) async fn has_live_children(&self, id: &ConversationId) -> bool {
+        if self.subagents().has_live_children_sync(id) {
+            return true;
+        }
+        let control = &self.services().control;
+        if let Ok(live) = control.live_children_of_root(id.clone()).await
+            && !live.is_empty()
+        {
+            return true;
+        }
+        if let Ok(live) = control.live_children_of_spawner(id.clone()).await
+            && !live.is_empty()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Whether `id` owns any subagents (live or ended), checking its root if
+    /// `id` is itself a subagent conversation.
+    pub(crate) async fn has_any_subagents(&self, id: &ConversationId) -> bool {
+        let control = &self.services().control;
+        let root_id = match control.subagent_conversation(id.clone()).await {
+            Ok(Some(sub)) => sub.root_conversation_id.unwrap_or_else(|| id.clone()),
+            _ => id.clone(),
+        };
+        control
+            .subagents_of_root(root_id)
+            .await
+            .is_ok_and(|rows| !rows.is_empty())
+    }
+
+    /// Returns `(number, description)` of live children directly spawned by `owner`.
+    pub(crate) async fn running_children_for_compaction(
+        &self,
+        owner: &ConversationId,
+    ) -> Vec<(u64, String)> {
+        let control = &self.services().control;
+        let Ok(children) = control.live_children_of_spawner(owner.clone()).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for sub in children {
+            if let Ok(Some(conv)) = control.conversation(sub.conversation_id).await {
+                out.push((sub.number, conv.title.unwrap_or_default()));
+            }
+        }
+        out.sort_by_key(|(number, _)| *number);
+        out
+    }
+
+    /// Spawns a new subagent conversation on behalf of `caller`.
+    async fn spawn_subagent(
+        self: &Rc<Self>,
+        caller: &ConversationId,
+        started_by: Option<BlockId>,
+        prompt: String,
+        profile: Option<String>,
+        description: Option<String>,
+        cwd: Option<String>,
+    ) -> Result<AgentStarted, String> {
+        let control = &self.services().control;
+        let caller_record = control
+            .conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .filter(|record| record.owner == *self.user())
+            .ok_or_else(|| "the calling conversation no longer exists".to_owned())?;
+        if caller_record.archived() {
+            return Err("cannot spawn a subagent from an archived conversation".to_owned());
+        }
+
+        let caller_sub = control
+            .subagent_conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let (
+            root_id,
+            depth,
+            project_id,
+            workflow_id,
+            parent_context_limit,
+            parent_instructions,
+            parent_web_search,
+        ) = match &caller_sub {
+            Some(sub) => {
+                if !sub.can_spawn {
+                    return Err("this subagent profile does not allow spawning subagents".to_owned());
+                }
+                let root_id = sub
+                    .root_conversation_id
+                    .clone()
+                    .unwrap_or_else(|| caller.clone());
+                let depth = control
+                    .subagent_depth(caller.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                (
+                    root_id,
+                    depth,
+                    sub.project_id.clone(),
+                    sub.workflow_id.clone(),
+                    sub.context_limit.and_then(|v| u32::try_from(v).ok()),
+                    sub.instructions.clone(),
+                    sub.web_search,
+                )
+            }
+            None => {
+                let project_id = match &caller_record.target {
+                    Selection::Project { project_id, .. } => Some(project_id.clone()),
+                    _ => None,
+                };
+                let workflow_id = match &caller_record.workflow {
+                    WorkflowChoice::Workflow { id, .. } => Some(id.clone()),
+                    _ => None,
+                };
+                (caller.clone(), 0, project_id, workflow_id, None, None, true)
+            }
+        };
+
+        let caller_model = self.current_model_of(caller, &caller_record).await?;
+        let setup = self
+            .agent()
+            .resolve_spawn_setup(
+                &root_of(&root_id),
+                caller_model,
+                parent_context_limit,
+                parent_instructions,
+                parent_web_search,
+                profile.as_deref(),
+                SetupFor::Spawn,
+            )
+            .await?;
+
+        let new_depth = depth + 1;
+        if let Some(max_depth) = setup.limits.max_depth
+            && new_depth > max_depth.get() as usize
+        {
+            return Err(format!(
+                "subagent depth limit ({max_depth}) reached; do this work yourself or let an ancestor spawn it"
+            ));
+        }
+
+        let running = control
+            .running_subagent_count_for_user(self.user().clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let in_flight = self.subagents().admitted.get();
+        if let Some(max_live) = setup.limits.max_live
+            && running + in_flight >= max_live.get() as usize
+        {
+            return Err(format!(
+                "subagent limit ({max_live}) reached; wait for a running subagent to finish or abort one first"
+            ));
+        }
+        let _admit = LiveAdmitGuard::acquire(self.clone());
+
+        let target = self
+            .resolve_child_target(&caller_record, cwd.as_deref())
+            .await?;
+        let title = description
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| first_line_preview(&prompt));
+
+        let child_id = ConversationId::try_from(uuid::Uuid::new_v4().to_string())
+            .expect("a UUID is not empty");
+        let new = NewSubagentConversation {
+            id: child_id.clone(),
+            owner: self.user().clone(),
+            workspace: caller_record.workspace.clone(),
+            title,
+            target,
+            model: Some(setup.child.model.clone()),
+            workflow: caller_record.workflow.clone(),
+            root_conversation_id: root_id.clone(),
+            spawner_conversation_id: caller.clone(),
+            project_id,
+            workflow_id,
+            started_by_block_id: started_by,
+            forked_from_number: None,
+            profile: profile.clone(),
+            can_spawn: setup.child.can_spawn_subagents,
+            web_search: setup.child.web_search,
+            context_limit: setup.child.context_limit.map(u64::from),
+            instructions: setup.child.instructions.clone(),
+        };
+        let sub = match control
+            .create_subagent_conversation(new)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            SubagentCreation::Created(_conv, sub) => sub,
+            SubagentCreation::SpawnerEnded => {
+                return Err(
+                    "this subagent has already ended and cannot spawn children".to_owned(),
+                );
+            }
+            SubagentCreation::RootUnavailable => {
+                return Err("the parent conversation no longer exists".to_owned());
+            }
+        };
+        self.subagents().clear_direct_turn_intent(&child_id);
+        self.subagents().remember_subagent(&sub);
+        drop(_admit);
+
+        // Open child tree and queue its initial prompt.
+        let prompt_msg = queued_message(&prompt);
+        if let Err(error) = self.open_and_send_subagent(&child_id, prompt_msg).await {
+            let _ = control
+                .end_subagent_conversation(
+                    child_id.clone(),
+                    SubagentOutcome::Error,
+                    Some(error.clone()),
+                )
+                .await;
+            self.subagents().mark_ended(&sub);
+            self.notify_subagent_parents(&sub);
+            return Err(error);
+        }
+
+        self.notify_subagent_parents(&sub);
+        tracing::info!(
+            event = "subagent.spawned",
+            root = %root_id,
+            spawner = %caller,
+            subagent = %child_id,
+            number = sub.number,
+            profile = ?sub.profile,
+            "spawned an independent subagent conversation"
+        );
+        Ok(AgentStarted {
+            number: sub.number,
+            conversation_id: child_id.to_string(),
+        })
+    }
+
+    /// Sends a message to a subagent (live or ended) or `"parent"`.
+    async fn send_subagent(
+        self: &Rc<Self>,
+        caller: &ConversationId,
+        started_by: Option<BlockId>,
+        target: String,
+        message: String,
+        profile: Option<String>,
+    ) -> Result<AgentSent, String> {
+        let control = &self.services().control;
+        let caller_record = control
+            .conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .filter(|record| record.owner == *self.user())
+            .ok_or_else(|| "the calling conversation no longer exists".to_owned())?;
+        let caller_sub = control
+            .subagent_conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+
+        // `jush agent send parent "<message>"`
+        if target.trim().eq_ignore_ascii_case("parent") {
+            let Some(sub) = caller_sub else {
+                return Err("only a subagent can send to parent".to_owned());
+            };
+            if profile.is_some() {
+                return Err("--profile can only be used when reopening an ended child".to_owned());
+            }
+            let parent_id = sub
+                .spawner_conversation_id
+                .clone()
+                .or(sub.root_conversation_id.clone())
+                .ok_or_else(|| "this subagent has no parent conversation".to_owned())?;
+            let parent_number = match control
+                .subagent_conversation(parent_id.clone())
+                .await
+                .ok()
+                .flatten()
+            {
+                Some(parent_sub) => parent_sub.number,
+                None => 0,
+            };
+            self.subagents().remember_link(&parent_id, caller);
+            let msg_id = BlockId::try_from(uuid::Uuid::new_v4().to_string())
+                .expect("a UUID is not empty");
+            let now = self.services().clock.now();
+            let title = caller_record.title.unwrap_or_default();
+            let notice = |recipient: &NodeId| AgentMessage {
+                id: msg_id.clone(),
+                sender: Some(Sender {
+                    id: root_of(caller),
+                    number: sub.number,
+                    description: title.clone(),
+                    round: sub.round,
+                    conversation: None,
+                }),
+                recipient_id: recipient.clone(),
+                timestamp: now,
+                content: message.clone(),
+                event: AgentMessageEvent::Message {},
+                origin: started_by.clone(),
+            };
+            self.wake_agent(&parent_id, &root_of(&parent_id), &notice)
+                .await?;
+            return Ok(AgentSent {
+                number: parent_number,
+                reopened: false,
+                stdout: "Message sent to parent.\n".to_owned(),
+            });
+        }
+
+        let number = parse_agent_number(&target)?;
+        let root_id = caller_sub
+            .as_ref()
+            .and_then(|sub| sub.root_conversation_id.clone())
+            .unwrap_or_else(|| caller.clone());
+        let (target_sub, _target_conv) = control
+            .subagent_by_root_number(root_id.clone(), number)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("no subagent #{number} in this conversation"))?;
+        let child_id = target_sub.conversation_id.clone();
+        if child_id == *caller {
+            return Err("cannot send a message to yourself".to_owned());
+        }
+
+        let _turn = self.subagents().serial.acquire(child_id.clone()).await;
+        let current_sub = control
+            .subagent_conversation(child_id.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("subagent #{number} no longer exists"))?;
+
+        if current_sub.is_running() {
+            if profile.is_some() {
+                return Err(format!(
+                    "subagent #{number} is currently running; wait for it to finish before switching its profile"
+                ));
+            }
+            // An agent sending into a running subagent expects a completion report when it settles.
+            self.subagents().clear_direct_turn_intent(&child_id);
+            self.subagents().take_direct_turn(&child_id);
+            let queued = queued_message(&message);
+            self.open_and_send_subagent(&child_id, queued).await?;
+            return Ok(AgentSent {
+                number,
+                reopened: false,
+                stdout: format!("Message queued for subagent #{number}.\n"),
+            });
+        }
+
+        // Ended -> reopen for a new round (spawner only).
+        if current_sub.spawner_conversation_id.as_ref() != Some(caller) {
+            return Err(format!(
+                "agent {number} has ended; only its parent can go on with it"
+            ));
+        }
+        // Recheck that a subagent spawner itself has not been aborted meanwhile.
+        if caller_sub.is_some() {
+            let caller_now = control
+                .subagent_conversation(caller.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            if !caller_now.is_some_and(|sub| sub.is_running()) {
+                return Err("this subagent has already ended and cannot reopen children".to_owned());
+            }
+        }
+
+        let caller_model = self.current_model_of(caller, &caller_record).await?;
+        let (parent_context_limit, parent_instructions, parent_web_search) = match &caller_sub {
+            Some(sub) => (
+                sub.context_limit.and_then(|v| u32::try_from(v).ok()),
+                sub.instructions.clone(),
+                sub.web_search,
+            ),
+            None => (None, None, true),
+        };
+        let requested_profile = profile
+            .as_deref()
+            .or(current_sub.profile.as_deref());
+        let setup = self
+            .agent()
+            .resolve_spawn_setup(
+                &root_of(&root_id),
+                caller_model,
+                parent_context_limit,
+                parent_instructions,
+                parent_web_search,
+                requested_profile,
+                SetupFor::Reopen,
+            )
+            .await?;
+
+        let running = control
+            .running_subagent_count_for_user(self.user().clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let in_flight = self.subagents().admitted.get();
+        if let Some(max_live) = setup.limits.max_live
+            && running + in_flight >= max_live.get() as usize
+        {
+            return Err(format!(
+                "subagent limit ({max_live}) reached; wait for a running subagent to finish or abort one first"
+            ));
+        }
+        let _admit = LiveAdmitGuard::acquire(self.clone());
+
+        let reopened = control
+            .reopen_subagent_conversation(
+                child_id.clone(),
+                SubagentSetupUpdate {
+                    profile: requested_profile.map(str::to_owned),
+                    can_spawn: setup.child.can_spawn_subagents,
+                    web_search: setup.child.web_search,
+                    context_limit: setup.child.context_limit.map(u64::from),
+                    instructions: setup.child.instructions.clone(),
+                    model: Some(setup.child.model.clone()),
+                    spawner_conversation_id: Some(caller.clone()),
+                    started_by_block_id: started_by,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("subagent #{number} is already running"))?;
+        self.subagents().clear_direct_turn_intent(&child_id);
+        self.subagents().take_direct_turn(&child_id);
+        self.subagents().set_profile_unavailable(&child_id, false);
+        self.subagents().remember_subagent(&reopened);
+        drop(_admit);
+
+        // Apply model/setup refresh if tree is already open, then send the message.
+        let child_root = root_of(&child_id);
+        if self.agent().tree(&child_root).is_some() {
+            if let Ok(Some(switch)) = self
+                .agent()
+                .prepare_switch(&child_root, setup.child.model.clone())
+                .await
+            {
+                self.agent().switch_model(&child_root, switch).await;
+            }
+            let _ = self.agent().adopt_tree_commands(&child_root).await;
+        }
+        let queued = queued_message(&message);
+        if let Err(error) = self.open_and_send_subagent(&child_id, queued).await {
+            let _ = control
+                .end_subagent_conversation(
+                    child_id.clone(),
+                    SubagentOutcome::Error,
+                    Some(error.clone()),
+                )
+                .await;
+            self.subagents().mark_ended(&reopened);
+            self.notify_subagent_parents(&reopened);
+            return Err(error);
+        }
+
+        self.notify_subagent_parents(&reopened);
+        tracing::info!(
+            event = "subagent.reopened",
+            root = %root_id,
+            spawner = %caller,
+            subagent = %child_id,
+            number,
+            round = reopened.round,
+            "reopened a finished subagent conversation"
+        );
+        Ok(AgentSent {
+            number,
+            reopened: true,
+            stdout: format!("Reopened subagent #{number} (round {}).\n", reopened.round),
+        })
+    }
+
+    /// Lists subagent conversations visible to `caller`.
+    async fn list_subagents(
+        &self,
+        caller: &ConversationId,
+        all: bool,
+    ) -> Result<Vec<AgentListRow>, String> {
+        let control = &self.services().control;
+        let root_id = match control
+            .subagent_conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
+            None => caller.clone(),
+        };
+        let rows = control
+            .subagents_of_root(root_id.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let number_by_id: HashMap<ConversationId, u64> = rows
+            .iter()
+            .map(|(sub, _)| (sub.conversation_id.clone(), sub.number))
+            .collect();
+        let filtered: Vec<(SubagentConversationRecord, ConversationRecord)> = rows
+            .into_iter()
+            .filter(|(sub, _)| all || sub.is_running())
+            .collect();
+        if filtered.is_empty() {
+            return Ok(Vec::new());
+        }
+        let preferences = control.preferences(self.user().clone()).await.ok();
+        let now = self.services().clock.now();
+        let mut out = Vec::with_capacity(filtered.len());
+        for (sub, conv) in filtered {
+            let live_tree = self.agent().tree(&root_of(&sub.conversation_id));
+            let status = status_label(&sub, live_tree.as_ref().map(|t| t.root().session().phase()));
+            let (model, effort, context_window) =
+                runs_on_summary(conv.model.as_ref(), sub.context_limit, preferences.as_ref());
+            let (execution, elapsed_secs_opt, idle_secs_opt) = if sub.is_running() {
+                let (exec, last_event) = match &live_tree {
+                    Some(tree) => {
+                        let exec = match tree.root().session().execution() {
+                            Execution::Idle
+                                if self.subagents().has_live_children_sync(&sub.conversation_id) =>
+                            {
+                                Execution::Waiting
+                            }
+                            other => other,
+                        };
+                        (exec, tree.last_event_at())
+                    }
+                    None => (Execution::Waiting, sub.started_at),
+                };
+                (
+                    Some(exec.as_str().to_owned()),
+                    Some(elapsed_secs(now, sub.started_at)),
+                    Some(elapsed_secs(now, last_event)),
+                )
+            } else {
+                (None, None, None)
+            };
+            let spawner_number = sub.spawner_conversation_id.as_ref().map(|id| {
+                if *id == root_id {
+                    0
+                } else {
+                    number_by_id.get(id).copied().unwrap_or(0)
+                }
+            });
+            let profile_unavailable = sub.is_running()
+                && self.subagents().is_profile_unavailable(&sub.conversation_id);
+            out.push(AgentListRow {
+                number: sub.number,
+                conversation_id: sub.conversation_id.to_string(),
+                spawner_number,
+                status,
+                profile: sub.profile,
+                profile_unavailable,
+                model,
+                effort,
+                context_window,
+                execution,
+                elapsed_secs: elapsed_secs_opt,
+                idle_secs: idle_secs_opt,
+                description: conv.title.unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Shows bounded status and telemetry of one subagent conversation (omitting
+    /// assistant text body; ending with the history command to read blocks).
+    async fn show_subagent(
+        &self,
+        caller: &ConversationId,
+        target: String,
+    ) -> Result<AgentShown, String> {
+        let number = parse_agent_number(&target)?;
+        let control = &self.services().control;
+        let root_id = match control
+            .subagent_conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
+            None => caller.clone(),
+        };
+        let (sub, conv) = control
+            .subagent_by_root_number(root_id.clone(), number)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("no subagent #{number} in this conversation"))?;
+        let parent = match &sub.spawner_conversation_id {
+            Some(spawner) if *spawner != root_id => control
+                .subagent_conversation(spawner.clone())
+                .await
+                .ok()
+                .flatten()
+                .map_or(0, |record| record.number),
+            _ => 0,
+        };
+        let preferences = control.preferences(self.user().clone()).await.ok();
+        let (model, effort, context_window) =
+            runs_on_summary(conv.model.as_ref(), sub.context_limit, preferences.as_ref());
+        let child_root = root_of(&sub.conversation_id);
+        let live_tree = self.agent().tree(&child_root);
+        let status = status_label(&sub, live_tree.as_ref().map(|t| t.root().session().phase()));
+        let resolved = self
+            .device_shard()
+            .resolve_target(&conv)
+            .await
+            .map_err(|error| error.to_string())?;
+        let root_device = match control.conversation(root_id.clone()).await {
+            Ok(Some(root_rec)) => self
+                .device_shard()
+                .resolve_target(&root_rec)
+                .await
+                .ok()
+                .and_then(|target| target.device().cloned()),
+            _ => None,
+        };
+        let device = if resolved.device() != root_device.as_ref() {
+            match resolved.device() {
+                Some(dev_id) => Some(self.device_name(dev_id).await),
+                None => Some("Cloud".to_owned()),
+            }
+        } else {
+            None
+        };
+        let now = self.services().clock.now();
+        let is_live = sub.is_running();
+        let profile_unavailable =
+            is_live && self.subagents().is_profile_unavailable(&sub.conversation_id);
+
+        let (
+            context_used,
+            elapsed_secs_opt,
+            execution,
+            execution_for_secs,
+            last_event_at,
+            idle_secs,
+            activity,
+            tools,
+        ) = if is_live {
+            let (context_used, exec, exec_since, last_event, tail_blocks) = match &live_tree {
+                Some(tree) => {
+                    let ctx = tree
+                        .agents()
+                        .1
+                        .into_iter()
+                        .find(|entry| entry.id == child_root)
+                        .and_then(|entry| entry.context.map(|c| c.tokens));
+                    let (raw_exec, raw_since) = tree.execution_since();
+                    let exec = match raw_exec {
+                        Execution::Idle
+                            if self.subagents().has_live_children_sync(&sub.conversation_id) =>
+                        {
+                            Execution::Waiting
+                        }
+                        other => other,
+                    };
+                    let blocks = tree.root().session().latest_page(SHOW_TAIL_BLOCKS).blocks;
+                    (ctx, exec, raw_since, tree.last_event_at(), blocks)
+                }
+                None => (
+                    None,
+                    Execution::Waiting,
+                    sub.started_at,
+                    sub.started_at,
+                    Vec::new(),
+                ),
+            };
+            let mut recent_tools = Vec::new();
+            let mut in_flight: Option<(String, Timestamp)> = None;
+            for block in &tail_blocks {
+                if let Block::ToolCall(call) = block {
+                    let title = tool_title(call);
+                    let status_str = match call.status {
+                        ToolCallStatus::Executing => {
+                            in_flight = Some((title.clone(), call.created_at));
+                            "executing"
+                        }
+                        ToolCallStatus::Completed => "completed",
+                        ToolCallStatus::Error => "error",
+                    };
+                    recent_tools.push(AgentToolSnapshot {
+                        title,
+                        status: status_str.to_owned(),
+                        started_at: call.created_at,
+                        duration_secs: elapsed_secs(call.ended_at.unwrap_or(now), call.created_at),
+                        ended_at: call.ended_at,
+                    });
+                }
+            }
+            if recent_tools.len() > SHOW_RECENT_TOOLS {
+                let drop_n = recent_tools.len() - SHOW_RECENT_TOOLS;
+                recent_tools.drain(..drop_n);
+            }
+            let (activity_str, effective_since) = match (exec, in_flight) {
+                (Execution::ToolExecuting, Some((title, started))) => (title, started),
+                (Execution::ProviderStreaming, _) => ("streaming".to_owned(), exec_since),
+                (other, _) => (other.as_str().to_owned(), exec_since),
+            };
+            (
+                context_used,
+                Some(elapsed_secs(now, sub.started_at)),
+                Some(exec.as_str().to_owned()),
+                Some(elapsed_secs(now, effective_since)),
+                Some(last_event),
+                Some(elapsed_secs(now, last_event)),
+                Some(activity_str),
+                recent_tools,
+            )
+        } else {
+            (None, None, None, None, None, None, None, Vec::new())
+        };
+
+        Ok(AgentShown {
+            number: sub.number,
+            conversation_id: sub.conversation_id.to_string(),
+            parent,
+            description: conv.title.unwrap_or_default(),
+            profile: sub.profile,
+            profile_unavailable,
+            model,
+            effort,
+            context_window,
+            context_used,
+            status,
+            is_live,
+            round: sub.round,
+            cwd: resolved.path().to_owned(),
+            device,
+            started_at: sub.started_at,
+            ended_at: sub.ended_at,
+            elapsed_secs: elapsed_secs_opt,
+            execution,
+            execution_for_secs,
+            last_event_at,
+            idle_secs,
+            activity,
+            tools,
+            failure: sub.error,
+        })
+    }
+
+    /// Aborts one or more subagents requested via `jush agent abort`.
+    /// Only the spawning session may abort its own running children.
+    async fn abort_subagents_by_caller(
+        &self,
+        caller: &ConversationId,
+        targets: Vec<String>,
+    ) -> Result<Vec<AgentAborted>, String> {
+        let control = &self.services().control;
+        let root_id = match control
+            .subagent_conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
+            None => caller.clone(),
+        };
+        let mut ids = Vec::with_capacity(targets.len());
+        for target in targets {
+            let number = parse_agent_number(&target)?;
+            let Some((sub, _)) = control
+                .subagent_by_root_number(root_id.clone(), number)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Err("not one of your running children".to_owned());
+            };
+            if !sub.is_running() || sub.spawner_conversation_id.as_ref() != Some(caller) {
+                return Err("not one of your running children".to_owned());
+            }
+            ids.push(sub.conversation_id);
+        }
+        let mut aborted = Vec::new();
+        for child_id in ids {
+            if let Some(done) = self.abort_subagent(&child_id, false).await? {
+                aborted.push(done);
+            }
+        }
+        Ok(aborted)
+    }
+
+    /// Stops all live subagents below `owner` (top-level conversation or middle
+    /// subagent) for a UI Stop All action.
+    pub(crate) async fn abort_all_subagents_for_user(&self, owner: &ConversationId) {
+        let Ok(descendants) = self.descendant_subagents_of(owner).await else {
+            return;
+        };
+        // Abort direct live children first (cascading to their subtrees), then
+        // any remaining live descendants whose intermediate spawner had ended.
+        let mut direct = Vec::new();
+        let mut rest = Vec::new();
+        for (sub, _) in descendants {
+            if !sub.is_running() {
+                continue;
+            }
+            if sub.spawner_conversation_id.as_ref() == Some(owner) {
+                direct.push(sub.conversation_id);
+            } else {
+                rest.push(sub.conversation_id);
+            }
+        }
+        for child_id in direct {
+            let _ = self.abort_subagent(&child_id, true).await;
+        }
+        for child_id in rest {
+            let _ = self.abort_subagent(&child_id, true).await;
+        }
+    }
+
+    /// Stops one live subagent below `owner` (top-level conversation or middle
+    /// subagent) for a UI Stop action.
+    pub(crate) async fn abort_one_subagent_for_user(
+        &self,
+        owner: &ConversationId,
+        subagent_id: &ConversationId,
+    ) {
+        let Ok(descendants) = self.descendant_subagents_of(owner).await else {
+            return;
+        };
+        if !descendants
+            .iter()
+            .any(|(sub, _)| sub.conversation_id == *subagent_id)
+        {
+            return;
+        }
+        let _ = self.abort_subagent(subagent_id, true).await;
+    }
+
+    /// Returns all subagent rows below `owner` (all subagents of `owner` when
+    /// `owner` is a top-level conversation, or all descendants spawned under
+    /// `owner` when `owner` is itself a middle subagent).
+    async fn descendant_subagents_of(
+        &self,
+        owner: &ConversationId,
+    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+        let control = &self.services().control;
+        let Some(owner_sub) = control.subagent_conversation(owner.clone()).await? else {
+            return control.subagents_of_root(owner.clone()).await;
+        };
+        // Fast path: leaf subagents have no direct children.
+        let direct = control.subagents_of_spawner(owner.clone()).await?;
+        if direct.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(root_id) = owner_sub.root_conversation_id else {
+            return Ok(direct);
+        };
+        let all = control.subagents_of_root(root_id).await?;
+        let spawner_by_id: HashMap<ConversationId, Option<ConversationId>> = all
+            .iter()
+            .map(|(sub, _)| (sub.conversation_id.clone(), sub.spawner_conversation_id.clone()))
+            .collect();
+        let filtered = all
+            .into_iter()
+            .filter(|(sub, _)| {
+                let mut cursor = sub.spawner_conversation_id.as_ref();
+                let mut seen = HashSet::new();
+                while let Some(spawner) = cursor {
+                    if spawner == owner {
+                        return true;
+                    }
+                    if !seen.insert(spawner) {
+                        break;
+                    }
+                    cursor = spawner_by_id.get(spawner).and_then(|s| s.as_ref());
+                }
+                false
+            })
+            .collect();
+        Ok(filtered)
+    }
+
+    /// Aborts a single running subagent conversation and recursively aborts
+    /// any live children it spawned.
+    pub(crate) fn abort_subagent<'a>(
+        &'a self,
+        child_id: &'a ConversationId,
+        notify_parent: bool,
+    ) -> LocalBoxFuture<'a, Result<Option<AgentAborted>, String>> {
+        Box::pin(async move {
+            let _turn = self.subagents().serial.acquire(child_id.clone()).await;
+            let control = &self.services().control;
+            let Some(ended) = control
+                .end_subagent_conversation(child_id.clone(), SubagentOutcome::Aborted, None)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            self.subagents().mark_ended(&ended);
+            self.agent()
+                .abort_root_completely(&root_of(child_id))
+                .await;
+
+            // Cascade stop any live children spawned by this subagent silently.
+            if let Ok(grandchildren) = control.live_children_of_spawner(child_id.clone()).await {
+                for grand in grandchildren {
+                    let _ = self.abort_subagent(&grand.conversation_id, false).await;
+                }
+            }
+
+            self.notify_subagent_parents(&ended);
+            if notify_parent {
+                self.deliver_subagent_completion(&ended, String::new()).await;
+            } else if let Some(spawner) = &ended.spawner_conversation_id {
+                self.settle_parent_if_waiting(spawner);
+            }
+            Ok(Some(AgentAborted {
+                number: ended.number,
+                conversation_id: child_id.to_string(),
+            }))
+        })
+    }
+
+    /// Reads or updates `caller`'s working directory (`jush agent cwd`).
+    async fn subagent_cwd(
+        &self,
+        caller: &ConversationId,
+        dir: Option<String>,
+    ) -> Result<String, String> {
+        let control = &self.services().control;
+        let record = control
+            .conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .filter(|record| record.owner == *self.user())
+            .ok_or_else(|| "the calling conversation no longer exists".to_owned())?;
+        let resolved = self
+            .device_shard()
+            .resolve_target(&record)
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(dir) = dir else {
+            return Ok(resolved.path().to_owned());
+        };
+        let Some(sub) = control
+            .subagent_conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Err(ROOT_CWD_REFUSAL.to_owned());
+        };
+        let new_target = self
+            .resolve_child_target(&record, Some(dir.as_str()))
+            .await?;
+        control
+            .set_subagent_target(caller.clone(), new_target)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.project_files().release(caller);
+        self.agent().placement_changed(&root_of(caller)).await;
+        self.notify_subagent_parents(&sub);
+        let updated = control
+            .conversation(caller.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the calling conversation no longer exists".to_owned())?;
+        let updated_resolved = self
+            .device_shard()
+            .resolve_target(&updated)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(updated_resolved.path().to_owned())
+    }
+
+    /// Called when a subagent conversation's root rests after a turn and has no
+    /// live children of its own: transitions `subagent_conversations` to ended
+    /// and delivers the completion report to its spawner.
+    pub(crate) fn on_subagent_rest(
+        &self,
+        child_id: ConversationId,
+        last: EndedTurn,
+        error: Option<String>,
+    ) {
+        let shard = self.this();
+        self.tasks().spawn_local(async move {
+            let _turn = shard.subagents().serial.acquire(child_id.clone()).await;
+            let control = &shard.services().control;
+            let Ok(Some(sub)) = control.subagent_conversation(child_id.clone()).await else {
+                return;
+            };
+            if !sub.is_running() {
+                return;
+            }
+            // If reopened or a new turn started while waiting for the lock, stay live.
+            if let Some(tree) = shard.agent().tree(&root_of(&child_id))
+                && tree.is_running()
+            {
+                return;
+            }
+            if shard.has_live_children(&child_id).await {
+                return;
+            }
+
+            let outcome = match last.outcome {
+                TurnOutcome::Answered => SubagentOutcome::Completed,
+                TurnOutcome::Failed => SubagentOutcome::Error,
+                TurnOutcome::Stopped => SubagentOutcome::Aborted,
+            };
+            let written = shard
+                .read_subagent_written(&child_id, sub.started_at)
+                .await;
+            let Ok(Some(ended)) = control
+                .end_subagent_conversation(child_id.clone(), outcome, error)
+                .await
+            else {
+                return;
+            };
+            shard.subagents().mark_ended(&ended);
+            // Stop any lingering services on the subagent once it ends.
+            if let Some(tree) = shard.agent().tree(&root_of(&child_id)) {
+                tree.root().end_shells().await;
+            }
+            shard.notify_subagent_parents(&ended);
+            let direct = shard.subagents().take_direct_turn(&child_id);
+            if direct {
+                if let Some(spawner) = &ended.spawner_conversation_id {
+                    shard.settle_parent_if_waiting(spawner);
+                }
+            } else {
+                shard.deliver_subagent_completion(&ended, written).await;
+                if let Some(spawner) = &ended.spawner_conversation_id {
+                    shard.settle_parent_if_waiting(spawner);
+                }
+            }
+        });
+    }
+
+    /// Reopens an ended subagent conversation after `agent-server` has actually
+    /// admitted a running turn (`phase_changed` -> `tree.is_running()`).
+    ///
+    /// This single hook covers every turn-starting path uniformly: direct UI
+    /// `Send`, `SendSaved`, `Retry`, `Resume`, `Regenerate`, `Edit`, `wake_agent`
+    /// (`conversation send`, `send parent`), schedules, and failed-turn
+    /// auto-resume — without prematurely reopening a send that the session refuses.
+    pub(crate) fn ensure_subagent_reopened_for_running_turn(&self, child_id: ConversationId) {
+        let direct_intent = self.subagents().take_direct_turn_intent(&child_id);
+        let shard = self.this();
+        self.tasks().spawn_local(async move {
+            let _turn = shard.subagents().serial.acquire(child_id.clone()).await;
+            let control = &shard.services().control;
+            let Ok(Some(current)) = control.subagent_conversation(child_id.clone()).await else {
+                return;
+            };
+            if current.is_running() {
+                return;
+            }
+            if shard.agent().tree(&root_of(&child_id)).is_none() {
+                return;
+            }
+            let model = control
+                .conversation(child_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|rec| rec.model);
+            let update = SubagentSetupUpdate {
+                profile: current.profile.clone(),
+                can_spawn: current.can_spawn,
+                web_search: current.web_search,
+                context_limit: current.context_limit,
+                instructions: current.instructions.clone(),
+                model,
+                spawner_conversation_id: None,
+                started_by_block_id: None,
+            };
+            if let Ok(Some(reopened)) = control
+                .reopen_subagent_conversation(child_id.clone(), update)
+                .await
+            {
+                if direct_intent {
+                    shard.subagents().mark_direct_turn(&child_id);
+                } else {
+                    shard.subagents().take_direct_turn(&child_id);
+                }
+                shard.subagents().remember_subagent(&reopened);
+                shard.notify_subagent_parents(&reopened);
+            }
+        });
+    }
+
+    /// Settles a subagent conversation marked interrupted at shutdown when
+    /// restart resume does not resume it (`held`, `skipped`, or `failed`), so
+    /// the row does not remain `running` forever or leak a `max_live` slot.
+    pub(crate) async fn settle_unresumed_subagent(
+        &self,
+        conversation: &ConversationId,
+        error: Option<String>,
+    ) {
+        let _turn = self.subagents().serial.acquire(conversation.clone()).await;
+        let control = &self.services().control;
+        let Ok(Some(sub)) = control.subagent_conversation(conversation.clone()).await else {
+            return;
+        };
+        if !sub.is_running() {
+            return;
+        }
+        if self
+            .agent()
+            .tree(&root_of(conversation))
+            .is_some_and(|tree| tree.is_running())
+        {
+            return;
+        }
+        if self.has_live_children(conversation).await {
+            return;
+        }
+        let has_cmds = self
+            .services()
+            .conversations
+            .read(conversation, tree::has_running_commands)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if has_cmds {
+            return;
+        }
+        let outcome = if error.is_some() {
+            SubagentOutcome::Error
+        } else {
+            SubagentOutcome::Aborted
+        };
+        let Ok(Some(ended)) = control
+            .end_subagent_conversation(conversation.clone(), outcome, error)
+            .await
+        else {
+            return;
+        };
+        self.subagents().mark_ended(&ended);
+        self.notify_subagent_parents(&ended);
+        self.deliver_subagent_completion(&ended, String::new()).await;
+        if let Some(spawner) = &ended.spawner_conversation_id {
+            self.settle_parent_if_waiting(spawner);
+        }
+    }
+
+    /// Re-evaluates all running subagents under `root_id` after a workflow
+    /// switch, workflow file change, or user profile change, updating their
+    /// stored setup, live model, commands, and `profile_unavailable` state.
+    pub(crate) async fn refresh_live_subagent_profiles(&self, root_id: &ConversationId) {
+        let control = &self.services().control;
+        let Ok(live) = control.live_children_of_root(root_id.clone()).await else {
+            return;
+        };
+        if live.is_empty() {
+            return;
+        }
+        let Ok(Some(root_record)) = control.conversation(root_id.clone()).await else {
+            return;
+        };
+        let Ok(root_model) = self.current_model_of(root_id, &root_record).await else {
+            return;
+        };
+
+        // Order parents before children so inherited setups propagate top-down.
+        let mut by_id: HashMap<ConversationId, SubagentConversationRecord> = live
+            .into_iter()
+            .map(|sub| (sub.conversation_id.clone(), sub))
+            .collect();
+        let mut ordered: Vec<SubagentConversationRecord> = Vec::with_capacity(by_id.len());
+        let mut resolved_ids: HashSet<ConversationId> = HashSet::new();
+        resolved_ids.insert(root_id.clone());
+        while !by_id.is_empty() {
+            let ready: Vec<ConversationId> = by_id
+                .iter()
+                .filter(|(_, sub)| {
+                    sub.spawner_conversation_id
+                        .as_ref()
+                        .is_none_or(|spawner| !by_id.contains_key(spawner) || resolved_ids.contains(spawner))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if ready.is_empty() {
+                ordered.extend(by_id.into_values());
+                break;
+            }
+            for id in ready {
+                if let Some(sub) = by_id.remove(&id) {
+                    resolved_ids.insert(id);
+                    ordered.push(sub);
+                }
+            }
+        }
+
+        // Track effective parent setups as we walk top-down.
+        struct ParentState {
+            model: ModelSelection,
+            context_limit: Option<u32>,
+            instructions: Option<String>,
+            web_search: bool,
+        }
+        let mut parent_states: HashMap<ConversationId, ParentState> = HashMap::new();
+        parent_states.insert(
+            root_id.clone(),
+            ParentState {
+                model: root_model,
+                context_limit: None,
+                instructions: None,
+                web_search: true,
+            },
+        );
+
+        for sub in ordered {
+            let Ok(Some(conv)) = control.conversation(sub.conversation_id.clone()).await else {
+                continue;
+            };
+            let spawner_id = sub
+                .spawner_conversation_id
+                .clone()
+                .unwrap_or_else(|| root_id.clone());
+            let parent = match parent_states.get(&spawner_id) {
+                Some(state) => state,
+                None => parent_states.get(root_id).expect("root state inserted"),
+            };
+            let resolved = self
+                .agent()
+                .resolve_spawn_setup(
+                    &root_of(root_id),
+                    parent.model.clone(),
+                    parent.context_limit,
+                    parent.instructions.clone(),
+                    parent.web_search,
+                    sub.profile.as_deref(),
+                    SetupFor::Reopen,
+                )
+                .await;
+            match resolved {
+                Err(_) => {
+                    self.subagents()
+                        .set_profile_unavailable(&sub.conversation_id, true);
+                    let fallback_model = conv.model.clone().unwrap_or_else(|| parent.model.clone());
+                    parent_states.insert(
+                        sub.conversation_id.clone(),
+                        ParentState {
+                            model: fallback_model,
+                            context_limit: sub.context_limit.and_then(|v| u32::try_from(v).ok()),
+                            instructions: sub.instructions.clone(),
+                            web_search: sub.web_search,
+                        },
+                    );
+                    self.notify_subagent_parents(&sub);
+                }
+                Ok(setup) => {
+                    self.subagents()
+                        .set_profile_unavailable(&sub.conversation_id, false);
+                    let new_limit = setup.child.context_limit.map(u64::from);
+                    let changed = sub.can_spawn != setup.child.can_spawn_subagents
+                        || sub.web_search != setup.child.web_search
+                        || sub.context_limit != new_limit
+                        || sub.instructions != setup.child.instructions
+                        || conv.model.as_ref() != Some(&setup.child.model);
+                    if changed {
+                        let update = SubagentSetupUpdate {
+                            profile: sub.profile.clone(),
+                            can_spawn: setup.child.can_spawn_subagents,
+                            web_search: setup.child.web_search,
+                            context_limit: new_limit,
+                            instructions: setup.child.instructions.clone(),
+                            model: Some(setup.child.model.clone()),
+                            spawner_conversation_id: None,
+                            started_by_block_id: None,
+                        };
+                        let _ = control
+                            .update_subagent_setup(sub.conversation_id.clone(), update)
+                            .await;
+                        let child_root = root_of(&sub.conversation_id);
+                        if self.agent().tree(&child_root).is_some() {
+                            if conv.model.as_ref() != Some(&setup.child.model)
+                                && let Ok(Some(switch)) = self
+                                    .agent()
+                                    .prepare_switch(&child_root, setup.child.model.clone())
+                                    .await
+                            {
+                                self.agent().switch_model(&child_root, switch).await;
+                            }
+                            let _ = self.agent().adopt_tree_commands(&child_root).await;
+                        }
+                    }
+                    parent_states.insert(
+                        sub.conversation_id.clone(),
+                        ParentState {
+                            model: setup.child.model,
+                            context_limit: setup.child.context_limit,
+                            instructions: setup.child.instructions,
+                            web_search: setup.child.web_search,
+                        },
+                    );
+                    self.notify_subagent_parents(&sub);
+                }
+            }
+        }
+    }
+
+    /// Re-evaluates all running subagents across all roots for this user when
+    /// user-level profiles change.
+    pub(crate) async fn refresh_all_live_subagent_profiles(&self) {
+        let Ok(live) = self
+            .services()
+            .control
+            .live_subagents_for_user(self.user().clone())
+            .await
+        else {
+            return;
+        };
+        let roots: HashSet<ConversationId> = live
+            .into_iter()
+            .filter_map(|sub| sub.root_conversation_id)
+            .collect();
+        for root_id in roots {
+            self.refresh_live_subagent_profiles(&root_id).await;
+        }
+    }
+
+    /// Persists and delivers the completion report for an ended subagent to its
+    /// spawner (walking up to root if the direct spawner has ended/gone).
+    async fn deliver_subagent_completion(
+        &self,
+        ended: &SubagentConversationRecord,
+        written: String,
+    ) {
+        let Some(recipient_conv) = self.completion_recipient(ended).await else {
+            return;
+        };
+        let control = &self.services().control;
+        let child_title = control
+            .conversation(ended.conversation_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|record| record.title)
+            .unwrap_or_default();
+        let child_root = root_of(&ended.conversation_id);
+        let completion_id = CompletionId {
+            child: child_root.clone(),
+            round: ended.round,
+        };
+        let (outcome, failure) = match ended.outcome {
+            Some(SubagentOutcome::Completed) | None => (CompletionOutcome::Completed, None),
+            Some(SubagentOutcome::Aborted) => (CompletionOutcome::Aborted, None),
+            Some(SubagentOutcome::Error) => (CompletionOutcome::Failed, ended.error.as_deref()),
+        };
+        let content = std::iter::once(written.as_str())
+            .chain(failure)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let notice = AgentMessage {
+            id: completion_id.block_id(),
+            sender: Some(Sender {
+                id: child_root,
+                number: ended.number,
+                description: child_title,
+                round: ended.round,
+                conversation: None,
+            }),
+            recipient_id: root_of(&recipient_conv),
+            timestamp: ended.ended_at.unwrap_or_else(|| self.services().clock.now()),
+            content,
+            event: AgentMessageEvent::Completion { outcome },
+            origin: ended.started_by_block_id.clone(),
+        };
+        self.subagents()
+            .remember_link(&recipient_conv, &ended.conversation_id);
+        let wake = PendingWake {
+            recipient: ended.conversation_id.clone(),
+            message: notice.id.clone(),
+            recipient_node: None,
+            sender: recipient_conv.clone(),
+            sender_node: root_of(&recipient_conv),
+            notice: Some(notice.clone()),
+            kind: WakeKind::Subagent,
+        };
+        if let Err(error) = control.keep_wake(wake.clone()).await {
+            tracing::warn!(
+                event = "subagent.wake_not_kept",
+                subagent = %ended.conversation_id,
+                to = %recipient_conv,
+                %error,
+                "could not persist subagent completion wake; delivering directly"
+            );
+        }
+        self.deliver_wake(&wake, notice).await;
+    }
+
+    /// Resolves which ancestor conversation should receive `ended`'s completion
+    /// notice: its direct spawner if still present/active, else its root.
+    async fn completion_recipient(
+        &self,
+        ended: &SubagentConversationRecord,
+    ) -> Option<ConversationId> {
+        let control = &self.services().control;
+        let mut current = ended.spawner_conversation_id.clone();
+        let mut seen = HashSet::new();
+        while let Some(candidate) = current {
+            if !seen.insert(candidate.clone()) {
+                break;
+            }
+            // If candidate is a top-level conversation, deliver to it.
+            match control.subagent_conversation(candidate.clone()).await {
+                Ok(None) => return Some(candidate),
+                Ok(Some(parent_sub)) => {
+                    if parent_sub.is_running() {
+                        return Some(candidate);
+                    }
+                    // A stopped/ended intermediate subagent escalates to its parent.
+                    current = parent_sub
+                        .spawner_conversation_id
+                        .or(parent_sub.root_conversation_id);
+                }
+                Err(_) => return Some(candidate),
+            }
+        }
+        ended.root_conversation_id.clone()
+    }
+
+    /// Re-checks whether `parent` (which may have been waiting for its children
+    /// to finish before settling) should now settle — including an intermediate
+    /// subagent whose in-memory tree was evicted while waiting on its children.
+    fn settle_parent_if_waiting(&self, parent: &ConversationId) {
+        if self.subagents().has_live_children_sync(parent) {
+            return;
+        }
+        if self.agent().tree(&root_of(parent)).is_some() {
+            self.follow_turn_end(parent);
+        }
+        // If `parent` is itself a running middle subagent whose tree was
+        // evicted (or not tracked in `notifications.working` after a restart),
+        // settle it directly once its last child ends.
+        let shard = self.this();
+        let parent_id = parent.clone();
+        self.tasks().spawn_local(async move {
+            let _turn = shard.subagents().serial.acquire(parent_id.clone()).await;
+            let control = &shard.services().control;
+            let Ok(Some(sub)) = control.subagent_conversation(parent_id.clone()).await else {
+                return;
+            };
+            if !sub.is_running() {
+                return;
+            }
+            if shard
+                .agent()
+                .tree(&root_of(&parent_id))
+                .is_some_and(|tree| tree.is_running())
+            {
+                return;
+            }
+            if shard.has_live_children(&parent_id).await {
+                return;
+            }
+            let has_cmds = shard
+                .services()
+                .conversations
+                .read(&parent_id, tree::has_running_commands)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if has_cmds {
+                return;
+            }
+            let facts = shard.summary_facts(&parent_id).await;
+            let outcome = match facts.last_turn.as_ref().map(|t| t.outcome) {
+                Some(Terminal::Error) => SubagentOutcome::Error,
+                Some(Terminal::Abort) => SubagentOutcome::Aborted,
+                _ => SubagentOutcome::Completed,
+            };
+            let written = shard
+                .read_subagent_written(&parent_id, sub.started_at)
+                .await;
+            let Ok(Some(ended)) = control
+                .end_subagent_conversation(parent_id.clone(), outcome, None)
+                .await
+            else {
+                return;
+            };
+            shard.subagents().mark_ended(&ended);
+            if let Some(tree) = shard.agent().tree(&root_of(&parent_id)) {
+                tree.root().end_shells().await;
+            }
+            shard.notify_subagent_parents(&ended);
+            let direct = shard.subagents().take_direct_turn(&parent_id);
+            if !direct {
+                shard.deliver_subagent_completion(&ended, written).await;
+            }
+            if let Some(spawner) = &ended.spawner_conversation_id {
+                shard.settle_parent_if_waiting(spawner);
+            }
+        });
+    }
+
+    /// Reads all assistant text blocks written by `child_id` since `since`.
+    async fn read_subagent_written(&self, child_id: &ConversationId, since: Timestamp) -> String {
+        let root = root_of(child_id);
+        let read = self
+            .services()
+            .conversations
+            .read(child_id, move |connection| {
+                tree::agent_texts_since(connection, &root, since)
+            })
+            .await;
+        match read {
+            Ok(Some(texts)) => texts.join("\n\n"),
+            Ok(None) => String::new(),
+            Err(error) => {
+                tracing::warn!(
+                    event = "subagent.written_read_failed",
+                    subagent = %child_id,
+                    %error,
+                    "could not read subagent transcript for completion report"
+                );
+                String::new()
+            }
+        }
+    }
+
+    /// Builds `ConversationMetadata.subagents` for a top-level conversation or
+    /// for a middle subagent that spawned its own children.
+    pub(crate) async fn subagent_summaries(
+        &self,
+        owner_record: &ConversationRecord,
+        owner_resolved: &ExecutionTarget,
+    ) -> Result<Vec<SubagentConversationSummary>, StorageError> {
+        let control = &self.services().control;
+        let rows = self.descendant_subagents_of(&owner_record.id).await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<ConversationId> = rows
+            .iter()
+            .map(|(sub, _)| sub.conversation_id.clone())
+            .collect();
+        let costs = control.conversation_root_costs(ids).await?;
+        let selections: Vec<ModelSelection> = rows
+            .iter()
+            .filter_map(|(_, conv)| conv.model.clone())
+            .collect();
+        let models = runs_on(self.services(), self.user(), &selections).await;
+        let mut model_iter = models.into_iter();
+
+        // Build index of each subagent's (spawner, started_by) so `on_path`
+        // walks the full ancestor chain (including grandchildren) against each
+        // spawner's own transcript, memoizing per (spawner, block_id).
+        let ancestry: HashMap<ConversationId, (Option<ConversationId>, Option<BlockId>)> = rows
+            .iter()
+            .map(|(sub, _)| {
+                (
+                    sub.conversation_id.clone(),
+                    (
+                        sub.spawner_conversation_id.clone(),
+                        sub.started_by_block_id.clone(),
+                    ),
+                )
+            })
+            .collect();
+        let mut holds_cache: HashMap<(ConversationId, BlockId), bool> = HashMap::new();
+        let mut out = Vec::with_capacity(rows.len());
+
+        for (sub, conv) in rows {
+            // Read-only projection: record static ancestry only, never mutate
+            // live sets with a snapshot read before `.await`s.
+            self.subagents().remember_ancestry(&sub);
+            let job_model = if conv.model.is_some() {
+                model_iter.next().unwrap_or_else(fallback_job_model)
+            } else {
+                fallback_job_model()
+            };
+            let mut on_path = true;
+            let mut cursor = Some(sub.conversation_id.clone());
+            let mut visited = HashSet::new();
+            while let Some(id) = cursor {
+                if !visited.insert(id.clone()) {
+                    break;
+                }
+                let Some((spawner_opt, started_by_opt)) = ancestry.get(&id) else {
+                    break;
+                };
+                let spawner_id = spawner_opt
+                    .clone()
+                    .unwrap_or_else(|| owner_record.id.clone());
+                if let Some(block_id) = started_by_opt {
+                    let key = (spawner_id.clone(), block_id.clone());
+                    let held = if let Some(&cached) = holds_cache.get(&key) {
+                        cached
+                    } else {
+                        let spawner_node = root_of(&spawner_id);
+                        let result = if let Some(tree) = self.agent().tree(&spawner_node) {
+                            tree.root().session().holds_call(block_id)
+                        } else {
+                            let block = block_id.clone();
+                            self.services()
+                                .conversations
+                                .read(&spawner_id, move |conn| {
+                                    tree::holds_block(conn, &spawner_node, &block)
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or(true)
+                        };
+                        holds_cache.insert(key, result);
+                        result
+                    };
+                    if !held {
+                        on_path = false;
+                        break;
+                    }
+                }
+                if spawner_id == owner_record.id {
+                    break;
+                }
+                cursor = Some(spawner_id);
+            }
+            let child_root = root_of(&sub.conversation_id);
+            let live_child = self.agent().tree(&child_root);
+            let (session_phase, context) = match &live_child {
+                Some(tree) => {
+                    let phase = tree.root().session().phase();
+                    let context = tree
+                        .agents()
+                        .1
+                        .into_iter()
+                        .find(|entry| entry.id == child_root)
+                        .and_then(|entry| entry.context);
+                    (phase, context)
+                }
+                None => (SessionPhase::Idle, None),
+            };
+            let state = job_phase_of(&sub);
+            let resolved = self.device_shard().resolve_target(&conv).await?;
+            let device = if resolved.device() != owner_resolved.device() {
+                match resolved.device() {
+                    Some(dev_id) => Some(self.device_name(dev_id).await),
+                    None => Some("Cloud".to_owned()),
+                }
+            } else {
+                None
+            };
+            let cost = costs
+                .get(&sub.conversation_id)
+                .copied()
+                .unwrap_or_default();
+            let profile_unavailable = sub.is_running()
+                && self.subagents().is_profile_unavailable(&sub.conversation_id);
+            out.push(SubagentConversationSummary {
+                id: sub.conversation_id.clone(),
+                number: sub.number,
+                spawner_id: sub
+                    .spawner_conversation_id
+                    .unwrap_or_else(|| owner_record.id.clone()),
+                description: conv.title.unwrap_or_default(),
+                profile: sub.profile,
+                profile_unavailable,
+                model: job_model,
+                round: sub.round,
+                forked_from: sub.forked_from_number,
+                state,
+                session_phase,
+                started_at: sub.started_at,
+                ended_at: sub.ended_at,
+                cwd: resolved.path().to_owned(),
+                device,
+                on_path,
+                cost,
+                context,
+                workflow_id: sub.workflow_id,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Builds `ConversationMetadata.subagent` when `record` is itself a subagent
+    /// conversation.
+    pub(crate) fn subagent_identity(
+        &self,
+        record: &ConversationRecord,
+    ) -> Option<SubagentIdentity> {
+        let sub = record.subagent.as_ref()?;
+        self.subagents().remember_ancestry(sub);
+        Some(SubagentIdentity {
+            number: sub.number,
+            root_conversation_id: sub.root_conversation_id.clone(),
+            spawner_conversation_id: sub.spawner_conversation_id.clone(),
+            project_id: sub.project_id.clone(),
+            workflow_id: sub.workflow_id.clone(),
+            profile: sub.profile.clone(),
+            state: job_phase_of(sub),
+            started_at: sub.started_at,
+            ended_at: sub.ended_at,
+            error: sub.error.clone(),
+        })
+    }
+
+    /// Marks metadata and sidebar summary dirty for `sub`'s own conversation
+    /// and its parent/root conversations.
+    pub(crate) fn notify_subagent_parents(&self, sub: &SubagentConversationRecord) {
+        self.mark(Part::Metadata(sub.conversation_id.clone()));
+        if let Some(root) = &sub.root_conversation_id {
+            self.mark(Part::Metadata(root.clone()));
+            self.mark(Part::Conversation(root.clone()));
+        }
+        if let Some(spawner) = &sub.spawner_conversation_id
+            && sub.root_conversation_id.as_ref() != Some(spawner)
+        {
+            self.mark(Part::Metadata(spawner.clone()));
+        }
+    }
+
+    /// Opens `child_id`'s tree if not live and delivers `message` to its root.
+    async fn open_and_send_subagent(
+        &self,
+        child_id: &ConversationId,
+        message: QueuedMessage,
+    ) -> Result<(), String> {
+        let child_root = root_of(child_id);
+        if self.agent().tree(&child_root).is_none() {
+            let _opening = self.tree_openers().token();
+            if self.is_closing() {
+                return Err("the backend is shutting down".to_owned());
+            }
+            self.restore_tree(child_id).await?;
+        }
+        self.agent()
+            .wake(
+                &child_root,
+                Wake::Queued {
+                    message,
+                    steer: false,
+                },
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Resolves the model selection currently used by `id`.
+    async fn current_model_of(
+        &self,
+        id: &ConversationId,
+        record: &ConversationRecord,
+    ) -> Result<ModelSelection, String> {
+        if let Some(tree) = self.agent().tree(&root_of(id)) {
+            return Ok(tree.root().session().latest_model());
+        }
+        if let Some(model) = &record.model {
+            return Ok(model.clone());
+        }
+        Err("could not determine the calling conversation's model".to_owned())
+    }
+
+    /// Resolves the target `Selection` for a spawned child or `jush agent cwd`.
+    async fn resolve_child_target(
+        &self,
+        caller_record: &ConversationRecord,
+        cwd: Option<&str>,
+    ) -> Result<Selection, String> {
+        let resolved = self
+            .device_shard()
+            .resolve_target(caller_record)
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(dir) = cwd.map(str::trim).filter(|dir| !dir.is_empty()) else {
+            // Inherit parent's exact working directory. For Cloud with path=None,
+            // pin the parent's concrete path so the child works in the same folder.
+            return Ok(match &caller_record.target {
+                Selection::Cloud { path: None } => Selection::Cloud {
+                    path: Some(resolved.path().to_owned()),
+                },
+                other => other.clone(),
+            });
+        };
+        let base_path = resolved.path().to_owned();
+        let target_device = resolved.device().cloned();
+        let cancel = CancellationToken::new();
+        let checked = self
+            .device_shard()
+            .with_device(&caller_record.id, target_device.as_ref(), &cancel, async |device| {
+                let path = device.device.identity().paths.resolve(&base_path, dir);
+                match device.device.fs().stat(&path).await {
+                    Ok(stat) if stat.kind == FileKind::Directory => Ok(path),
+                    Ok(_) => Err(format!("{path}: not a directory")),
+                    Err(error) if error.code() == Some("ENOENT") => {
+                        Err(format!("{path}: no such directory on this agent's device"))
+                    }
+                    Err(error) => Err(format!("{path}: {error}")),
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+
+        if checked == base_path {
+            return Ok(match &caller_record.target {
+                Selection::Cloud { path: None } => Selection::Cloud {
+                    path: Some(checked),
+                },
+                other => other.clone(),
+            });
+        }
+        Ok(match resolved {
+            ExecutionTarget::Cloud { .. } => Selection::Cloud {
+                path: Some(checked),
+            },
+            ExecutionTarget::Device { device_id, .. } => Selection::Directory {
+                device_id,
+                path: checked,
+            },
+            ExecutionTarget::Project {
+                project_id,
+                device_id,
+                ..
+            } => Selection::Project {
+                project_id,
+                device_id,
+                path: checked,
+                worktree: None,
+            },
+        })
+    }
+}
+
+fn runs_on_summary(
+    model: Option<&ModelSelection>,
+    own_limit: Option<u64>,
+    preferences: Option<&jush_web_api_protocol::settings::Preferences>,
+) -> (String, Option<String>, Option<u32>) {
+    let Some(selection) = model else {
+        return (String::new(), None, None);
+    };
+    let own = own_limit.and_then(|value| u32::try_from(value).ok());
+    let pref_limit = preferences.and_then(|prefs| {
+        prefs
+            .context_limits
+            .iter()
+            .find(|(provider, _)| provider.as_str() == selection.provider_id)
+            .and_then(|(_, models)| models.get(&selection.model.id))
+            .copied()
+    });
+    let window = session_context_window(selection.model.context_window, own, pref_limit);
+    let context_window = (window > 0).then_some(window);
+    let effort = selection.thinking_effort().map(|effort| {
+        if effort == jush_shared_types::THINKING_OFF {
+            "off".to_owned()
+        } else {
+            effort.to_owned()
+        }
+    });
+    (selection.model.id.clone(), effort, context_window)
+}
+
+fn tool_title(call: &jush_shared_types::ToolCallBlock) -> String {
+    serde_json::from_str::<serde_json::Value>(&call.input)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(jush_shared_types::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| call.tool_name.clone())
+}
+
+fn job_phase_of(sub: &SubagentConversationRecord) -> JobPhase {
+    if sub.is_running() {
+        JobPhase::Running
+    } else {
+        match sub.outcome {
+            Some(SubagentOutcome::Completed) | None => JobPhase::Completed,
+            Some(SubagentOutcome::Aborted) => JobPhase::Aborted,
+            Some(SubagentOutcome::Error) => JobPhase::Error,
+        }
+    }
+}
+
+fn status_label(sub: &SubagentConversationRecord, live_phase: Option<SessionPhase>) -> String {
+    if sub.is_running() {
+        match live_phase {
+            Some(SessionPhase::Compacting | SessionPhase::CompactingIdle) => "compacting".to_owned(),
+            _ => "running".to_owned(),
+        }
+    } else {
+        match sub.outcome {
+            Some(SubagentOutcome::Completed) | None => "completed".to_owned(),
+            Some(SubagentOutcome::Aborted) => "aborted".to_owned(),
+            Some(SubagentOutcome::Error) => "error".to_owned(),
+        }
+    }
+}
+
+fn parse_agent_number(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    let number: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("{raw}: expected a subagent number"))?;
+    if number == 0 {
+        return Err("subagent numbers start at 1".to_owned());
+    }
+    Ok(number)
+}
+
+fn first_line_preview(prompt: &str) -> String {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Subagent");
+    line.chars().take(DESCRIPTION_CHARS).collect()
+}
+
+fn queued_message(text: &str) -> QueuedMessage {
+    QueuedMessage {
+        comments: Vec::new(),
+        id: TurnId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty"),
+        content: vec![UserContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        schedule: None,
+    }
+}
+
+fn fallback_job_model() -> JobModel {
+    JobModel {
+        provider_id: String::new(),
+        provider: String::new(),
+        model: String::new(),
+        effort: None,
+        fast: false,
+    }
+}
+
+fn elapsed_secs(now: Timestamp, then: Timestamp) -> u64 {
+    let diff = now.as_millisecond().saturating_sub(then.as_millisecond());
+    u64::try_from(diff / 1000).unwrap_or(0)
+}

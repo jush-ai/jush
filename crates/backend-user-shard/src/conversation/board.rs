@@ -14,10 +14,8 @@ use std::rc::{Rc, Weak};
 use jush_backend_database::board::{
     BoardCellPatch, BoardClearOutcome, BoardRemoveOutcome, BoardSetOutcome,
 };
-use jush_backend_database::tree;
 use jush_backend_database::StorageError;
 use jush_backend_device_access::device_commands::conversation_of;
-use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{Cell, Table};
@@ -203,38 +201,52 @@ impl Shard {
         }
     }
 
+    /// Resolves which conversation owns the task board for `caller_conversation`
+    /// (`root_conversation_id` when `caller_conversation` is a subagent).
+    async fn board_owner(&self, caller_conversation: &ConversationId) -> Result<ConversationId, RpcError> {
+        match self
+            .services()
+            .control
+            .subagent_conversation(caller_conversation.clone())
+            .await
+            .map_err(failed)?
+        {
+            Some(sub) => Ok(sub
+                .root_conversation_id
+                .unwrap_or_else(|| caller_conversation.clone())),
+            None => Ok(caller_conversation.clone()),
+        }
+    }
+
     /// Resolves the calling node's decimal agent number (`0` for root, `N` for
-    /// child `#N`).
+    /// subagent `#N`).
     async fn caller_agent_number<A>(
         &self,
-        conversation: &ConversationId,
+        caller_conversation: &ConversationId,
         call: &Call<A>,
     ) -> Result<u64, RpcError> {
-        let caller = call
+        let _caller = call
             .invocation
             .caller
             .as_ref()
             .ok_or_else(|| failed("`self` requires an agent caller"))?;
-        if caller.node == root_of(conversation) {
-            return Ok(0);
-        }
-        let node = caller.node.clone();
-        let number = self
+        match self
             .services()
-            .conversations
-            .read(conversation, move |connection| tree::agent_number(connection, &node))
+            .control
+            .subagent_conversation(caller_conversation.clone())
             .await
             .map_err(failed)?
-            .flatten()
-            .ok_or_else(|| failed("could not resolve the calling agent's number"))?;
-        Ok(number)
+        {
+            Some(sub) => Ok(sub.number),
+            None => Ok(0),
+        }
     }
 
-    /// Verifies that agent `number` exists in `conversation` (`0` is always the
+    /// Verifies that agent `number` exists in `board_owner` (`0` is always the
     /// main agent).
     async fn check_agent_exists(
         &self,
-        conversation: &ConversationId,
+        board_owner: &ConversationId,
         number: u64,
     ) -> Result<(), RpcError> {
         if number == 0 {
@@ -242,11 +254,10 @@ impl Shard {
         }
         let exists = self
             .services()
-            .conversations
-            .read(conversation, move |connection| tree::node_numbered(connection, number))
+            .control
+            .subagent_by_root_number(board_owner.clone(), number)
             .await
             .map_err(failed)?
-            .flatten()
             .is_some();
         if !exists {
             return Err(failed(format!("no subagent {number} in this conversation")));
@@ -277,9 +288,10 @@ async fn resolve_row_key<A>(
 }
 
 async fn set(shard: Rc<Shard>, call: Call<SetArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
+    let caller_conversation = conversation_of(&call.invocation)?;
+    let conversation = shard.board_owner(&caller_conversation).await?;
     let (workflow, schema) = shard.active_board(&conversation).await?;
-    let row_key = resolve_row_key(&shard, &conversation, &call, &call.args.row).await?;
+    let row_key = resolve_row_key(&shard, &caller_conversation, &call, &call.args.row).await?;
     let now = shard.services().clock.now();
 
     let mut seen_columns = HashSet::with_capacity(call.args.fields.len());
@@ -305,7 +317,7 @@ async fn set(shard: Rc<Shard>, call: Call<SetArgs>, port: RpcPort) -> Result<u8,
             patches.push((col_id.to_owned(), BoardCellPatch::Clear));
             continue;
         }
-        let patch = parse_cell_patch(&shard, &conversation, &call, column, raw_value, now).await?;
+        let patch = parse_cell_patch(&shard, &conversation, &caller_conversation, &call, column, raw_value, now).await?;
         patches.push((col_id.to_owned(), patch));
     }
 
@@ -357,13 +369,14 @@ async fn remove(shard: Rc<Shard>, call: Call<RemoveArgs>, port: RpcPort) -> Resu
     if call.invocation.json && call.args.row.len() > 1 {
         return Err(refused("--json takes one row; remove the others in separate calls"));
     }
-    let conversation = conversation_of(&call.invocation)?;
+    let caller_conversation = conversation_of(&call.invocation)?;
+    let conversation = shard.board_owner(&caller_conversation).await?;
     let (workflow, _) = shard.active_board(&conversation).await?;
 
     // Resolve and validate every row key before committing any deletion.
     let mut keys = Vec::with_capacity(call.args.row.len());
     for raw in &call.args.row {
-        keys.push(resolve_row_key(&shard, &conversation, &call, raw).await?);
+        keys.push(resolve_row_key(&shard, &caller_conversation, &call, raw).await?);
     }
 
     let results = match shard
@@ -408,7 +421,8 @@ async fn remove(shard: Rc<Shard>, call: Call<RemoveArgs>, port: RpcPort) -> Resu
 }
 
 async fn clear(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
+    let caller_conversation = conversation_of(&call.invocation)?;
+    let conversation = shard.board_owner(&caller_conversation).await?;
     let (workflow, _) = shard.active_board(&conversation).await?;
     let removed = match shard
         .services()
@@ -446,7 +460,8 @@ async fn clear(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8
 }
 
 async fn list(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let conversation = conversation_of(&call.invocation)?;
+    let caller_conversation = conversation_of(&call.invocation)?;
+    let conversation = shard.board_owner(&caller_conversation).await?;
     let choice = shard.workflow_choice(&conversation).await.map_err(failed)?;
     let lookup = shard.lookup_board_for_list(&conversation, &choice).await;
     let stored = shard
@@ -543,7 +558,8 @@ async fn list(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8,
 
 async fn parse_cell_patch<A>(
     shard: &Shard,
-    conversation: &ConversationId,
+    board_owner: &ConversationId,
+    caller_conversation: &ConversationId,
     call: &Call<A>,
     column: &BoardColumn,
     raw: &str,
@@ -553,7 +569,7 @@ async fn parse_cell_patch<A>(
     match column.kind {
         BoardColumnType::Subagent => {
             let number = if raw == "self" {
-                shard.caller_agent_number(conversation, call).await?
+                shard.caller_agent_number(caller_conversation, call).await?
             } else {
                 let parsed: u64 = raw.parse().map_err(|_| {
                     refused(format!(
@@ -563,7 +579,7 @@ async fn parse_cell_patch<A>(
                 if parsed > MAX_SAFE_INTEGER {
                     return Err(refused(format!("agent number {parsed} is out of range")));
                 }
-                shard.check_agent_exists(conversation, parsed).await?;
+                shard.check_agent_exists(board_owner, parsed).await?;
                 parsed
             };
             Ok(BoardCellPatch::Set(BoardCellValue::Subagent { number }))

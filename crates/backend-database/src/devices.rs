@@ -837,6 +837,18 @@ impl ControlService {
                 }
                 conversations
             };
+            {
+                let mut proj_stmt = transaction.prepare_cached("SELECT id FROM projects WHERE device_id = ?1")?;
+                let proj_ids: Vec<ProjectId> = proj_stmt
+                    .query_map([device.as_str()], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .map(|raw| decode("projects", "id", ProjectId::try_from(raw)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for pid in &proj_ids {
+                    super::subagent_conversations::detach_project_in(&transaction, pid)?;
+                }
+            }
             let projects = {
                 let mut statement = transaction.prepare_cached(
                     "DELETE FROM projects WHERE device_id = ?1 RETURNING id, path,
@@ -1110,6 +1122,9 @@ impl ControlService {
                             Some(&decode("projects", "id", ProjectId::try_from(survivor.as_str()))?),
                             now,
                         )?);
+                        let src_pid = decode("projects", "id", ProjectId::try_from(id.as_str()))?;
+                        let dst_pid = decode("projects", "id", ProjectId::try_from(survivor.as_str()))?;
+                        super::subagent_conversations::merge_project_in(&transaction, &src_pid, &dst_pid)?;
                         settled.moved.extend(project_conversations(&transaction, &id)?);
                         transaction.execute(
                             "UPDATE conversations SET target_project_id = ?2, target_path = ?3 WHERE target_project_id = ?1",
@@ -1137,6 +1152,8 @@ impl ControlService {
                         None,
                         now,
                     )?);
+                    let pid = decode("projects", "id", ProjectId::try_from(id.as_str()))?;
+                    super::subagent_conversations::detach_project_in(&transaction, &pid)?;
                     for conversation in &conversations {
                         set_selection(&transaction, conversation, &Selection::Home { device_id: device.id.clone() })?;
                     }

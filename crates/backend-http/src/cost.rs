@@ -26,6 +26,18 @@ pub(super) async fn recent(
     Query(query): Query<RecentQuery>,
 ) -> Result<Json<RecentCost>, ApiError> {
     let record = owned(&state.services, &user.id, &id).await?;
-    let agents = state.services.control.conversation_recent(record.id, query.window).await?;
+    let subagents = state
+        .services
+        .control
+        .subagents_of_root(record.id.clone())
+        .await?
+        .into_iter()
+        .map(|(sub, _)| (sub.conversation_id, sub.number))
+        .collect();
+    let agents = state
+        .services
+        .control
+        .conversation_recent_with_subagents(record.id, subagents, query.window)
+        .await?;
     Ok(Json(RecentCost { agents }))
 }

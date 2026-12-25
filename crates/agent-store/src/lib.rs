@@ -15,7 +15,7 @@
 //! record holds its profile's name and the setup it last took of it (its
 //! model, the instructions the profile added, its Context, the spawn
 //! restriction), which a restore or reopen brings current when it can
-//! (`crates/agent-server/src/server/tree/setups.rs`).
+//! (`crates/backend-user-shard/src/conversation/agents.rs`).
 //!
 //! What the commits guarantee:
 //!
@@ -237,8 +237,7 @@ pub trait AgentTreeStore {
         reprofile: Option<Reprofile>,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
 
-    /// Changes the child `id`'s setup to `setup`, which its profile or its
-    /// parent gives it now (`crates/agent-server/src/server/tree/setups.rs`).
+    /// Changes the node `id`'s setup to `setup`.
     fn set_setup<'a>(
         &'a self,
         id: &'a NodeId,
@@ -413,8 +412,7 @@ pub struct NodeRecord {
     /// parent's own when it inherits, as the node last took them.
     ///
     /// None when none were added. The profile or the parent owns them; the
-    /// record keeps what the node runs on while it cannot follow them
-    /// (`crates/agent-server/src/server/tree/setups.rs`).
+    /// record keeps what the node runs on while it cannot follow them.
     pub instructions: Option<String>,
     /// The Context its profile chose, in tokens.
     ///

@@ -185,7 +185,17 @@ pub async fn ask_credential(
     ask: CredentialAsk,
     port: &RpcPort,
 ) -> Result<Answer, RpcError> {
-    let conversation = conversation_of(invocation)?;
+    let caller_conversation = conversation_of(invocation)?;
+    // Surface subagent credential requests on their owning root conversation so
+    // the user sees and answers them on the parent page.
+    let conversation = match shard
+        .control()
+        .subagent_conversation(caller_conversation.clone())
+        .await
+    {
+        Ok(Some(sub)) => sub.root_conversation_id.unwrap_or(caller_conversation),
+        _ => caller_conversation,
+    };
     let request = CredentialRequestId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
     // Waiting before the request is stored, so an answer that comes at
     // once finds its command.

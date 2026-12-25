@@ -234,7 +234,7 @@ impl Shard {
             let conversations = match self
                 .services()
                 .control
-                .conversation_order(self.user().clone())
+                .all_conversation_ids(self.user().clone())
                 .await
             {
                 Ok(conversations) => conversations.iter().map(ToString::to_string).collect(),

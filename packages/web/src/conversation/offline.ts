@@ -2,7 +2,6 @@ import { toRaw, watch, type WatchStopHandle } from 'vue'
 import type { AgentEntry, ProviderFailureFacts, Version } from '@jush-ai/protocol'
 import { latestWindow, windowEnd, type HeldBlock, type HeldTranscript, type TranscriptWindow } from '@jush-ai/web-ui/transport/protocol'
 import { transcriptShown } from '@jush-ai/web-ui/agent/session-status'
-import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
 import { NO_COST } from '@jush-ai/web-ui/agent/context-cost'
 import { writeConversationCopy, writeNode, type ConversationCopy, type NodeWrite } from '../state/offline'
 import type { Conversation, SideRecord } from '../state/types'
@@ -314,41 +313,9 @@ function copyOf(conversation: Conversation): ConversationCopy | null {
       pendingSteers: [],
       starting: null,
     },
-    ...conversation.subagents.map((agent) => subagentEntry(toRaw(agent))),
     ...conversation.sides.flatMap((side) => sideEntry(toRaw(side))),
   ]
   return { metadata: toRaw(metadata), run: conversation.metadataRun, agents: { version: toRaw(version), entries }, attachments: toRaw(conversation.attachmentDescriptions), replyBlocks: knownBlocks(conversation) }
-}
-
-/** A child as its entry says it. */
-function subagentEntry(agent: SubagentRecord): AgentEntry {
-  return {
-    id: agent.id,
-    role: {
-      kind: 'subagent',
-      number: agent.number,
-      parent: agent.parent,
-      description: agent.name,
-      profile: agent.profile,
-      model: toRaw(agent.model),
-      round: agent.round,
-      forkedFrom: agent.forkedFrom,
-      state: agent.phase,
-      startedAt: agent.startedAt,
-      endedAt: agent.endedAt ?? null,
-      cwd: agent.cwd,
-      device: agent.device,
-      onPath: agent.onPath,
-    },
-    phase: agent.sessionPhase,
-    waitedMs: null,
-    pendingCalls: toRaw(agent.pendingCalls),
-    context: toRaw(agent.contextUsage),
-    cost: toRaw(agent.cost),
-    queue: [],
-    pendingSteers: [],
-    starting: null,
-  }
 }
 
 /** A side question as its entry says it; none for one still being asked, which no entry names yet. */

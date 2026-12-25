@@ -239,6 +239,12 @@ impl Shard {
                 working.remove(conversation);
             }
             Some(tree) => {
+                // Keep waiting while this conversation still has live child
+                // subagents: it is not truly at rest until its children settle.
+                if self.subagents().has_live_children_sync(conversation) {
+                    return;
+                }
+                let is_subagent = tree.is_subagent() || self.subagents().parents_of(conversation).is_some();
                 let session = tree.root().session();
                 // Taken at every rest, whatever follows, so a turn is
                 // notified of at most once, and only at the rest after it.
@@ -264,7 +270,11 @@ impl Shard {
                     _ => None,
                 };
                 self.fire_done(conversation, last.clone(), error.clone());
-                self.settle_wakes_at_rest(conversation, last.clone(), error);
+                self.settle_wakes_at_rest(conversation, last.clone(), error.clone());
+                if is_subagent {
+                    self.on_subagent_rest(conversation.clone(), last, error);
+                    return;
+                }
                 // A turn the user stopped last says the user was there.
                 if last.outcome == TurnOutcome::Stopped {
                     return;

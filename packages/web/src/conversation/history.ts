@@ -1,4 +1,5 @@
 import type { TranscriptReveal } from '@jush-ai/web-ui/agent/history'
+import { parseScopedCommandId } from '@jush-ai/web-ui/agent/terminals'
 import { errorMessage } from '@jush-ai/web-ui/infra/errors'
 import { isAbortError } from '@jush-ai/utils'
 import { apiRequest, readResponse } from '../api/client'
@@ -23,7 +24,12 @@ export function createConversationHistoryReads(
       ? live(conversation)
       : conversation.subagents.find((agent) => agent.id === node)?.phase === 'running'
         || conversation.sides.find((side) => side.id === node)?.sessionPhase === 'running',
-    (conversation, node) => `/conversations/${encodeURIComponent(conversation.id)}/agents/${encodeURIComponent(node ?? conversation.id)}`,
+    (conversation, node) => {
+      if (node !== null && conversation.subagents.some((agent) => agent.id === node)) {
+        return `/conversations/${encodeURIComponent(node)}/agents/${encodeURIComponent(node)}`
+      }
+      return `/conversations/${encodeURIComponent(conversation.id)}/agents/${encodeURIComponent(node ?? conversation.id)}`
+    },
     async (conversation, node, end, edge) => {
       const user = userId()
       return user ? readNodeBlocks(user, node ?? conversation.id, end, edge) : null
@@ -31,30 +37,37 @@ export function createConversationHistoryReads(
   )
   return {
     ...reads,
-    /** Where the call that started the command `commandId` lies. */
-    async findCommand(conversation: Conversation, commandId: string): Promise<TranscriptReveal> {
+    /** Where the call that started the command `id` lies (accepting scoped `<subagentId>:<commandId>`). */
+    async findCommand(conversation: Conversation, id: string): Promise<TranscriptReveal> {
+      const { subagentId, commandId } = parseScopedCommandId(id)
+      const targetConversation = subagentId ?? conversation.id
       const response = await apiRequest(
-        `/conversations/${encodeURIComponent(conversation.id)}/commands/${encodeURIComponent(commandId)}`,
+        `/conversations/${encodeURIComponent(targetConversation)}/commands/${encodeURIComponent(commandId)}`,
         { signal: signal() },
       )
       const call = await readResponse(response, commandCallSchema)
-      return { node: call.node === conversation.id ? null : call.node, blockId: call.blockId }
+      return {
+        node: subagentId ?? (call.node === conversation.id ? null : call.node),
+        blockId: call.blockId,
+      }
     },
     /**
-     * Reads the output of the ended command `commandId` into the
-     * conversation's `endedOutputs`, which says meanwhile that it reads, and
-     * after a failure why; a read the page gave up leaves it unread.
+     * Reads the output of the ended command `id` into the conversation's
+     * `endedOutputs`, which says meanwhile that it reads, and after a failure
+     * why; a read the page gave up leaves it unread.
      */
-    async readEndedOutput(conversation: Conversation, commandId: string): Promise<void> {
-      conversation.endedOutputs[commandId] = { state: 'reading' }
+    async readEndedOutput(conversation: Conversation, id: string): Promise<void> {
+      const { subagentId, commandId } = parseScopedCommandId(id)
+      const targetConversation = subagentId ?? conversation.id
+      conversation.endedOutputs[id] = { state: 'reading' }
       try {
         const response = await apiRequest(
-          `/conversations/${encodeURIComponent(conversation.id)}/commands/${encodeURIComponent(commandId)}/output`,
+          `/conversations/${encodeURIComponent(targetConversation)}/commands/${encodeURIComponent(commandId)}/output`,
           { signal: signal() },
         )
-        conversation.endedOutputs[commandId] = await readResponse(response, endedOutputSchema)
+        conversation.endedOutputs[id] = await readResponse(response, endedOutputSchema)
       } catch (error) {
-        conversation.endedOutputs[commandId] = isAbortError(error)
+        conversation.endedOutputs[id] = isAbortError(error)
           ? { state: 'unread' }
           : { state: 'failed', message: errorMessage(error) }
       }

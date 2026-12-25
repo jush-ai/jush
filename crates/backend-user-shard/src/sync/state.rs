@@ -212,6 +212,10 @@ impl Shard {
                 let Some(record) = record.filter(|record| record.owner == *self.user()) else {
                     return Ok(Some(SyncEvent::ConversationDeleted { id: id.clone() }));
                 };
+                // Subagent conversations never appear in the sidebar list.
+                if record.subagent.is_some() {
+                    return Ok(None);
+                }
                 SyncEvent::Conversation {
                     conversation: Box::new(self.conversation_summary(record).await?),
                 }

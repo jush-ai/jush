@@ -61,7 +61,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::Tree;
-use crate::{Node, server::AgentServer};
+use crate::server::AgentServer;
 
 /// Why a spawn fails while the user has subagents off.
 const SUBAGENTS_OFF: &str = "subagents are turned off in settings; do this work in this session, or ask the user to turn subagents on in Settings > Subagents.";
@@ -76,7 +76,7 @@ const OFF_HERE: &str = "subagents are turned off for this conversation; do this 
 /// a reopen moves a child that exists to another profile, which the switches do
 /// not guard (`Tree::spawn_setup`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SetupFor {
+pub enum SetupFor {
     Spawn,
     Reopen,
 }
@@ -93,24 +93,114 @@ impl SetupFor {
 
 /// What a spawn makes its child of: the profile's settings, or the
 /// parent's for the inherit profile.
-pub(super) struct Setup {
+pub struct Setup {
     /// What the child runs on. Its instructions are the ones its system
     /// prompt adds to the product's: the profile's, or the parent's own for
     /// the inherit profile. Its Context is the profile's, in place of the
     /// user's limit; with the parent's model, the parent's.
-    pub(super) child: NodeSetup,
+    pub child: NodeSetup,
     /// The limits the settings set at that moment, which the spawn checks
     /// next ([`Limits`]).
-    pub(super) limits: Limits,
+    pub limits: Limits,
 }
 
 /// The user's two limits on subagents: the live
 /// subagents of all the user's conversations together and each tree's
 /// depth, each none for Unlimited.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Limits {
-    pub(super) max_live: Option<NonZeroU32>,
-    pub(super) max_depth: Option<NonZeroU32>,
+pub struct Limits {
+    pub max_live: Option<NonZeroU32>,
+    pub max_depth: Option<NonZeroU32>,
+}
+
+/// Resolves a subagent's spawn or reopen setup against the user's settings and
+/// `root`'s active workflow, inheriting from `parent_model` / `parent_context_limit`
+/// when the chosen profile specifies no model of its own.
+pub(crate) async fn resolve_setup<H: DeviceResolver>(
+    server: &AgentServer<H>,
+    root: &jush_shared_types::NodeId,
+    parent_model: ModelSelection,
+    parent_context_limit: Option<u32>,
+    parent_instructions: Option<String>,
+    parent_web_search: bool,
+    name: Option<&str>,
+    purpose: SetupFor,
+) -> Result<Setup, String> {
+    let settings = read(server).await?;
+    let limits = Limits::of(&settings);
+    let parents = || (parent_model.clone(), parent_context_limit);
+    let inherit = || Setup {
+        child: NodeSetup {
+            model: parent_model.clone(),
+            instructions: parent_instructions.clone(),
+            context_limit: parent_context_limit,
+            can_spawn_subagents: true,
+            web_search: parent_web_search,
+        },
+        limits,
+    };
+    let omitting = purpose.omitting();
+    let profiles = match server.deps.subagents.conversation_profiles(root).await? {
+        ConversationProfiles::Off if purpose == SetupFor::Spawn => return Err(OFF_HERE.to_owned()),
+        ConversationProfiles::Off => ConversationProfiles::Settings,
+        profiles => profiles,
+    };
+    match profiles {
+        ConversationProfiles::Off => unreachable!("an Off choice is a spawn's refusal or the user's settings"),
+        ConversationProfiles::Unavailable { id, reason, .. } => Err(format!(
+            "this conversation's workflow \"{id}\" is unavailable: {reason}; do this work in this session, or have another picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use <id>."
+        )),
+        ConversationProfiles::Workflow(workflow) => {
+            let Some(name) = name else {
+                return Err(unnamed_in(&workflow, &settings));
+            };
+            let Some(child) = workflow.profiles.iter().find(|child| child.name == name) else {
+                let omit = (purpose == SetupFor::Reopen).then_some(omitting);
+                let profile = workflow
+                    .user_profiles
+                    .then(|| settings.profiles.iter().find(|profile| profile.name == name))
+                    .flatten()
+                    .ok_or_else(|| unknown_in(name, &workflow, &settings, purpose, omit))?;
+                if !takes_users(&settings, purpose) {
+                    return Err(users_off(&workflow));
+                }
+                let mut setup = user_setup(server, profile, omit, parents, limits).await?;
+                setup.child.instructions = workflow.child_instructions(setup.child.instructions.as_deref());
+                return Ok(setup);
+            };
+            let (model, context_limit) = match &child.model {
+                None => parents(),
+                Some(Ok(selection)) => (selection.clone(), child.context_limit),
+                Some(Err(missing)) => {
+                    return Err(format!("profile \"{name}\" is unavailable: {missing}"));
+                }
+            };
+            Ok(Setup {
+                child: NodeSetup {
+                    model,
+                    instructions: workflow.child_instructions(child.instructions.as_deref()),
+                    context_limit,
+                    can_spawn_subagents: child.can_spawn,
+                    web_search: child.web_search,
+                },
+                limits,
+            })
+        }
+        ConversationProfiles::Settings => {
+            if !settings.enabled && purpose == SetupFor::Spawn {
+                return Err(SUBAGENTS_OFF.to_owned());
+            }
+            let Some(name) = name else {
+                return Ok(inherit());
+            };
+            let profile = settings
+                .profiles
+                .iter()
+                .find(|profile| profile.name == name)
+                .ok_or_else(|| unknown(name, &settings, omitting))?;
+            user_setup(server, profile, Some(omitting), parents, limits).await
+        }
+    }
 }
 
 impl Limits {
@@ -182,107 +272,6 @@ pub(super) fn effort_word(effort: &str) -> String {
 }
 
 impl<H: DeviceResolver> Tree<H> {
-    /// What a spawn by `owner` with the profile `name` makes its child of; for
-    /// a reopen, what the child the reopen moves to the profile is made of.
-    ///
-    /// `name` is none for the inherit profile, which only a spawn with the
-    /// user's profiles takes; a workflow's spawn without it fails. The
-    /// checks run against the user's current settings and the conversation's
-    /// choice. The first that fails ends the call before anything is created
-    /// or changed. In order, they require that:
-    ///
-    /// 1. subagents are on, for a spawn only;
-    /// 2. the name is known;
-    /// 3. the profile is enabled;
-    /// 4. its model settings make a selection.
-    ///
-    /// A workflow's own profiles answer to no switch of the user's; the
-    /// user's profiles it offers come after them and answer to the switch.
-    /// A reopen in a conversation that says No Subagents names the user's
-    /// profiles, which are the ones left. The limits the call checks next come
-    /// with the answer.
-    pub(super) async fn spawn_setup(
-        &self,
-        server: &AgentServer<H>,
-        owner: &Node<H>,
-        name: Option<&str>,
-        purpose: SetupFor,
-    ) -> Result<Setup, String> {
-        let settings = read(server).await?;
-        let limits = Limits::of(&settings);
-        // The parent's model comes with the parent's Context, for the
-        // inherit profile and for a profile without a model of its own
-        // alike.
-        let parents = || parents_model(owner);
-        let inherit = || Setup {
-            child: inherited(owner),
-            limits,
-        };
-        let omitting = purpose.omitting();
-        let profiles = match self.conversation_profiles(server).await? {
-            ConversationProfiles::Off if purpose == SetupFor::Spawn => return Err(OFF_HERE.to_owned()),
-            ConversationProfiles::Off => ConversationProfiles::Settings,
-            profiles => profiles,
-        };
-        match profiles {
-            ConversationProfiles::Off => unreachable!("an Off choice is a spawn's refusal or the user's settings"),
-            ConversationProfiles::Unavailable { id, reason, .. } => Err(format!(
-                "this conversation's workflow \"{id}\" is unavailable: {reason}; do this work in this session, or have another picked: the user picks one in the composer's Workflow menu, or you pick one with jush agent workflows use <id>."
-            )),
-            ConversationProfiles::Workflow(workflow) => {
-                let Some(name) = name else {
-                    return Err(unnamed_in(&workflow, &settings));
-                };
-                let Some(child) = workflow.profiles.iter().find(|child| child.name == name) else {
-                    // A workflow's spawn has no profile to fall back on; a reopen goes on with the child's.
-                    let omit = (purpose == SetupFor::Reopen).then_some(omitting);
-                    let profile = workflow
-                        .user_profiles
-                        .then(|| settings.profiles.iter().find(|profile| profile.name == name))
-                        .flatten()
-                        .ok_or_else(|| unknown_in(name, &workflow, &settings, purpose, omit))?;
-                    if !takes_users(&settings, purpose) {
-                        return Err(users_off(&workflow));
-                    }
-                    let mut setup = user_setup(server, profile, omit, parents, limits).await?;
-                    setup.child.instructions = workflow.child_instructions(setup.child.instructions.as_deref());
-                    return Ok(setup);
-                };
-                let (model, context_limit) = match &child.model {
-                    None => parents(),
-                    Some(Ok(selection)) => (selection.clone(), child.context_limit),
-                    Some(Err(missing)) => {
-                        return Err(format!("profile \"{name}\" is unavailable: {missing}"));
-                    }
-                };
-                Ok(Setup {
-                    child: NodeSetup {
-                        model,
-                        instructions: workflow.child_instructions(child.instructions.as_deref()),
-                        context_limit,
-                        can_spawn_subagents: child.can_spawn,
-                        web_search: child.web_search,
-                    },
-                    limits,
-                })
-            }
-            ConversationProfiles::Settings => {
-                if !settings.enabled && purpose == SetupFor::Spawn {
-                    return Err(SUBAGENTS_OFF.to_owned());
-                }
-                let Some(name) = name else {
-                    return Ok(inherit());
-                };
-                let profile = settings
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.name == name)
-                    .ok_or_else(|| unknown(name, &settings, omitting))?;
-                user_setup(server, profile, Some(omitting), parents, limits).await
-            }
-        }
-    }
-
     /// `jush agent workflows list`: the workflows of the conversation's
     /// working directory, as the product holds them, and its choice.
     pub(crate) async fn workflows(&self) -> Result<WorkflowListing, String> {
@@ -307,11 +296,6 @@ impl<H: DeviceResolver> Tree<H> {
             .subagents
             .read_workflow_file(self.root.id(), directory, path)
             .await
-    }
-
-    /// The limits the user's settings set now, which a reopen checks.
-    pub(super) async fn limits(&self, server: &AgentServer<H>) -> Result<Limits, String> {
-        Ok(Limits::of(&read(server).await?))
     }
 
     /// The profiles this conversation's spawns use now.
@@ -789,32 +773,6 @@ async fn user_setup<H: DeviceResolver>(
         },
         limits,
     })
-}
-
-/// The model `owner` runs on now, with its Context, which a child that takes
-/// its parent's model takes: a child's from its record, the root's the
-/// selection its next request lands with.
-fn parents_model<H: DeviceResolver>(owner: &Node<H>) -> (ModelSelection, Option<u32>) {
-    let record = owner.record();
-    let model = record
-        .model
-        .clone()
-        .unwrap_or_else(|| owner.session().latest_model());
-    (model, record.context_limit)
-}
-
-/// What a child of `owner` that inherits runs on: the parent's model,
-/// Context and own instructions, now.
-pub(super) fn inherited<H: DeviceResolver>(owner: &Node<H>) -> NodeSetup {
-    let (model, context_limit) = parents_model(owner);
-    let record = owner.record();
-    NodeSetup {
-        model,
-        instructions: record.instructions.clone(),
-        context_limit,
-        can_spawn_subagents: true,
-        web_search: record.web_search,
-    }
 }
 
 /// Whether the user's switch lets a setup for `purpose` take the user's

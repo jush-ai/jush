@@ -13,7 +13,7 @@ import { settleSent, sideRecord } from './side-records'
 import { conversationRun } from '@jush-ai/web-ui/agent/conversation-status'
 import { isCompactionDivider } from '@jush-ai/web-ui/agent/visible-blocks'
 import { followFrame, isTerminalRunning } from '@jush-ai/web-ui/agent/terminals'
-import { subagentEntryFields } from '@jush-ai/web-ui/agent/subagents'
+import type { SubagentConversationSummary } from '../api/generated/web-api'
 
 /** Map agent events to the product's child and terminal presentation records. */
 export function updateLiveStatus(conversation: Conversation): void {
@@ -52,25 +52,15 @@ export function takeAgents(
   receivedAt: number,
   whole: boolean,
 ): void {
-  const children = new Map(conversation.subagents.map((agent) => [agent.id, agent]))
   const sides = new Map(conversation.sides.map((side) => [side.id, side]))
-  const listedChildren = whole ? [] : [...conversation.subagents]
   let listedSides = whole ? conversation.sides.filter((side) => !side.listed) : [...conversation.sides]
   for (const entry of entries) {
     const role = entry.role
     if (role.kind === 'root') {
       conversation.cost = entry.cost
     } else if (role.kind === 'subagent') {
-      const fields = subagentEntryFields(entry, role, receivedAt)
-      const held = children.get(entry.id)
-      if (held) {
-        Object.assign(held, fields)
-        if (!listedChildren.includes(held)) {
-          listedChildren.push(held)
-        }
-      } else {
-        listedChildren.push({ ...fields, history: EMPTY_TRANSCRIPT, shownAt: null, failures: {} })
-      }
+      // Subagents are independent conversations synced via metadata.subagents.
+      continue
     } else if (entry.deleted) {
       // The user deleted the side question: every page that holds it drops it.
       listedSides = listedSides.filter((each) => each.id !== entry.id)
@@ -89,9 +79,65 @@ export function takeAgents(
       }
     }
   }
-  conversation.subagents = listedChildren
   conversation.sides = listedSides
   conversation.agentsHeld = version
+}
+
+/**
+ * Synchronizes `conversation.subagents` from `ConversationMetadata.subagents`,
+ * preserving each existing record's transcript, live activity, and failures.
+ */
+export function syncSubagents(
+  conversation: Conversation,
+  summaries: readonly SubagentConversationSummary[],
+): void {
+  const existing = new Map(conversation.subagents.map((agent) => [agent.id, agent]))
+  const next: Conversation['subagents'] = []
+  for (const summary of summaries) {
+    const held = existing.get(summary.id)
+    const fields = {
+      id: summary.id,
+      number: summary.number,
+      parent: summary.spawnerId,
+      name: summary.description,
+      onPath: summary.onPath,
+      profile: summary.profile,
+      profileUnavailable: summary.profileUnavailable ?? false,
+      model: summary.model,
+      round: summary.round,
+      forkedFrom: summary.forkedFrom,
+      phase: summary.state,
+      startedAt: summary.startedAt,
+      endedAt: summary.endedAt ?? undefined,
+      cwd: summary.cwd,
+      device: summary.device,
+      sessionPhase: summary.sessionPhase,
+      cost: summary.cost,
+    }
+    if (held) {
+      Object.assign(held, fields)
+      if (summary.context !== null) {
+        held.contextUsage = summary.context
+      }
+      if (summary.state !== 'running') {
+        held.pendingCalls = []
+        held.waitingSince = null
+      }
+      next.push(held)
+    } else {
+      next.push({
+        ...fields,
+        pendingCalls: [],
+        waitingSince: null,
+        contextUsage: summary.context,
+        history: EMPTY_TRANSCRIPT,
+        shownAt: null,
+        failures: {},
+      })
+    }
+  }
+  conversation.subagents = next
+  updateLiveStatus(conversation)
 }
 
 /**
@@ -185,11 +231,14 @@ export function applyConversationEvent(
     // calls, which its context card draws.
     conversation.charts[event.node] = event.chart
   } else if (event.type === 'opened') {
-    // The open's snapshot brings every running command of the nodes the
-    // page shows, and the page's running commands are those: one that ended
-    // or went while the page was away shows so, and one that still runs
-    // comes back with its next frame.
-    conversation.terminals = conversation.terminals.filter((terminal) => !isTerminalRunning(terminal.phase))
+    // The open's snapshot brings every running command of the parent's own
+    // tree (root + side questions). Keep running terminals belonging to
+    // independent subagent conversations, which stream on their own lanes.
+    conversation.terminals = conversation.terminals.filter(
+      (terminal) => !isTerminalRunning(terminal.phase)
+        || (terminal.subagentId !== undefined
+          && conversation.subagents.some((agent) => agent.id === terminal.subagentId)),
+    )
   } else if (event.type === 'shell_output') {
     // A command's live view, the same for every page that shows its node
     // (`crates/agent-server/src/server/tree/live.rs`): what it adds to the

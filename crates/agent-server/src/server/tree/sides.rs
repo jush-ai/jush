@@ -33,8 +33,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    Tree, agents, cut_path, note_agent, note_running,
-    supervisor::{OWNER_CLOSING, stop_all},
+    OWNER_CLOSING, Tree, agents, cut_path, note_agent, note_running, stop_all,
     told::{self, Asked},
 };
 use crate::{

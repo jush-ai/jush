@@ -584,8 +584,10 @@ fn shown_workflows(shard: Weak<Shard>) -> Shown<String, Rc<ProjectWorkflows>> {
             if let Some(shard) = announcer.upgrade() {
                 for conversation in conversations {
                     shard.mark(Part::Metadata(conversation.clone()));
+                    let shard_ref = shard.this();
                     let agent = shard.agent().clone();
-                    let root = jush_backend_device_access::root_of(&conversation);
+                    let conv_id = conversation.clone();
+                    let root = jush_backend_device_access::root_of(&conv_id);
                     shard.tasks().spawn_local(async move {
                         if let Err(error) = agent.adopt_tree_commands(&root).await {
                             tracing::error!(
@@ -595,6 +597,7 @@ fn shown_workflows(shard: Weak<Shard>) -> Shown<String, Rc<ProjectWorkflows>> {
                                 "the open conversation could not refresh its commands after a workflow change"
                             );
                         }
+                        shard_ref.refresh_live_subagent_profiles(&conv_id).await;
                     });
                 }
             }

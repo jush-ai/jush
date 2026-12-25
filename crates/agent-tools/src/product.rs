@@ -430,6 +430,196 @@ pub trait SubagentSource {
     ) -> LocalBoxFuture<'a, Result<String, String>> {
         Box::pin(async { Err(NO_WORKFLOWS.to_owned()) })
     }
+
+    /// Unified subagent coordinator owned by the product shard. None in tests
+    /// or products without subagent orchestration.
+    fn coordinator(&self) -> Option<Rc<dyn AgentCoordinator>> {
+        None
+    }
+}
+
+/// Root-node setup applied to a conversation that is a subagent.
+#[derive(Debug, Clone)]
+pub struct AgentRootSetup {
+    /// Preamble prepended to the subagent's first request context (identity and spawning guidance).
+    pub preamble: String,
+    /// Profile instructions appended to the immutable system prompt.
+    pub instructions: Option<String>,
+    /// Whether this subagent can spawn child subagents.
+    pub can_spawn: bool,
+    /// Whether vendor web search is enabled for this subagent.
+    pub web_search: bool,
+    /// Context limit override from the profile, if any.
+    pub context_limit: Option<u32>,
+    /// Model selection resolved from the profile (if any).
+    pub model: Option<ModelSelection>,
+}
+
+/// Result of `jush agent spawn`.
+#[derive(Debug, Clone)]
+pub struct AgentStarted {
+    pub number: u64,
+    pub conversation_id: String,
+}
+
+/// Result of `jush agent send`.
+#[derive(Debug, Clone)]
+pub struct AgentSent {
+    pub number: u64,
+    pub reopened: bool,
+    pub stdout: String,
+}
+
+/// One row returned by `jush agent list`.
+#[derive(Debug, Clone)]
+pub struct AgentListRow {
+    pub number: u64,
+    pub conversation_id: String,
+    pub spawner_number: Option<u64>,
+    pub status: String,
+    pub profile: Option<String>,
+    pub profile_unavailable: bool,
+    pub model: String,
+    pub effort: Option<String>,
+    pub context_window: Option<u32>,
+    pub execution: Option<String>,
+    pub elapsed_secs: Option<u64>,
+    pub idle_secs: Option<u64>,
+    pub description: String,
+}
+
+/// One recent tool call entry reported by `jush agent show`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolSnapshot {
+    pub title: String,
+    pub status: String,
+    pub started_at: jush_shared_types::Timestamp,
+    pub duration_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<jush_shared_types::Timestamp>,
+}
+
+/// Snapshot returned by `jush agent show`.
+#[derive(Debug, Clone)]
+pub struct AgentShown {
+    pub number: u64,
+    pub conversation_id: String,
+    pub parent: u64,
+    pub description: String,
+    pub profile: Option<String>,
+    pub profile_unavailable: bool,
+    pub model: String,
+    pub effort: Option<String>,
+    pub context_window: Option<u32>,
+    pub context_used: Option<u64>,
+    pub status: String,
+    pub is_live: bool,
+    pub round: u64,
+    pub cwd: String,
+    pub device: Option<String>,
+    pub started_at: jush_shared_types::Timestamp,
+    pub ended_at: Option<jush_shared_types::Timestamp>,
+    pub elapsed_secs: Option<u64>,
+    pub execution: Option<String>,
+    pub execution_for_secs: Option<u64>,
+    pub last_event_at: Option<jush_shared_types::Timestamp>,
+    pub idle_secs: Option<u64>,
+    pub activity: Option<String>,
+    pub tools: Vec<AgentToolSnapshot>,
+    pub failure: Option<String>,
+}
+
+/// One aborted agent returned by `jush agent abort`.
+#[derive(Debug, Clone)]
+pub struct AgentAborted {
+    pub number: u64,
+    pub conversation_id: String,
+}
+
+/// Unified subagent orchestration implemented once by the product shard for
+/// independent subagent conversations.
+pub trait AgentCoordinator {
+    /// Returns the root setup for `root` when `root` is a subagent conversation;
+    /// `Ok(None)` for top-level conversations.
+    fn root_setup<'a>(
+        &'a self,
+        root: &'a NodeId,
+    ) -> LocalBoxFuture<'a, Result<Option<AgentRootSetup>, String>>;
+
+    /// Starts a new subagent conversation (`jush agent spawn`).
+    fn spawn<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        started_by: Option<jush_shared_types::BlockId>,
+        prompt: String,
+        profile: Option<String>,
+        description: Option<String>,
+        cwd: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<AgentStarted, String>>;
+
+    /// Sends a message to a live or ended subagent conversation (`jush agent send`).
+    fn send<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        started_by: Option<jush_shared_types::BlockId>,
+        target: String,
+        message: String,
+        profile: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<AgentSent, String>>;
+
+    /// Lists subagent conversations in `caller`'s active scope (`jush agent list`).
+    fn list<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        all: bool,
+    ) -> LocalBoxFuture<'a, Result<Vec<AgentListRow>, String>>;
+
+    /// Shows details and recent output for one subagent conversation (`jush agent show`).
+    fn show<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        target: String,
+    ) -> LocalBoxFuture<'a, Result<AgentShown, String>>;
+
+    /// Aborts one or more running subagents (`jush agent abort`).
+    fn abort<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        targets: Vec<String>,
+    ) -> LocalBoxFuture<'a, Result<Vec<AgentAborted>, String>>;
+
+    /// Reads or changes `caller`'s working directory (`jush agent cwd`).
+    fn cwd<'a>(
+        &'a self,
+        caller: &'a NodeId,
+        dir: Option<String>,
+    ) -> LocalBoxFuture<'a, Result<String, String>>;
+
+    /// Stops all running subagents owned by `root` (triggered from UI Stop All).
+    fn abort_all_for_user<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, ()>;
+
+    /// Stops one running subagent owned by `root` (triggered from UI Stop).
+    fn abort_one_for_user<'a>(
+        &'a self,
+        root: &'a NodeId,
+        subagent_id: &'a NodeId,
+    ) -> LocalBoxFuture<'a, ()>;
+
+    /// Whether `root` currently has any live conversation-scoped subagents
+    /// (keeps `root` non-idle / non-editable while children work).
+    fn has_live_children<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, bool>;
+
+    /// Whether `root` has any subagents (live or finished), enabling
+    /// `ManageExisting` commands when spawning is turned off.
+    fn has_subagents<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, bool>;
+
+    /// Whether `node` is a subagent descendant below `parent` (live or ended).
+    fn is_below(&self, parent: &NodeId, node: &NodeId) -> bool;
+
+    /// Returns `(number, description)` of every live child subagent spawned by
+    /// `owner`, in spawn order, for compaction markers.
+    fn running_children<'a>(&'a self, owner: &'a NodeId) -> LocalBoxFuture<'a, Vec<(u64, String)>>;
 }
 
 /// Why a product without a device to read workflows from lists none.

@@ -38,8 +38,8 @@ import { useSideQuestions } from './side-questions'
 import { conversationFiles } from './files'
 import type { EditSelectionHandler } from '@jush-ai/web-ui/agent/edit-selection'
 import { blobUrl } from '../api/blobs'
-import { attachmentOrigin, useMessageAttachments } from './attachments'
-import { useReplyBlockFacts } from './reply-blocks'
+import { attachmentOrigin, useMessageAttachments, useSubagentMessageAttachments } from './attachments'
+import { useReplyBlockFacts, useSubagentReplyBlockFacts } from './reply-blocks'
 import type { ConversationFiles } from '@jush-ai/web-ui/markdown/types'
 import { FileBrowserError } from '@jush-ai/web-ui/files/types'
 import { readCommitHash } from '@jush-ai/web-ui/files/history'
@@ -143,7 +143,9 @@ const primaryDevice = keptComputed(() =>
  * address waits for them.
  */
 const listStatus = computed(() =>
-  props.id !== undefined && !conversation.value && store.restoringLocalDrafts ? 'loading' : product.partLoad('conversations'),
+  props.id !== undefined && !conversation.value && (store.restoringLocalDrafts || store.loadingUnlisted === props.id)
+    ? 'loading'
+    : product.partLoad('conversations'),
 )
 const pageKind = computed(() =>
   !props.id && listStatus.value === 'ready'
@@ -271,8 +273,12 @@ const selectEdit = computed<EditSelectionHandler | undefined>(() => {
 
 /** The attachments the conversation's messages name. */
 const attachments = useMessageAttachments(() => props.id)
+/** Scoped attachments for independent subagents shown in the Agents window. */
+const subagentAttachments = useSubagentMessageAttachments(() => props.id)
 /** The facts of the plugins' reply blocks the conversation's messages name. */
 const replyBlocks = useReplyBlockFacts(() => props.id)
+/** Scoped reply-block facts for independent subagents shown in the Agents window. */
+const subagentReplyBlocks = useSubagentReplyBlockFacts(() => props.id)
 /** The user's credentials, which the cards of the replies name. */
 const credentials = messageCredentials()
 
@@ -324,10 +330,17 @@ const files = computed<ConversationFiles | undefined>(() => {
       return readCommitHash(history, commit)
     },
     ...(attachments.value ? { attachment: attachments.value } : {}),
+    ...(subagentAttachments.value ? { attachmentForAgent: subagentAttachments.value } : {}),
     ...(replyBlocks.value ? { replyBlock: replyBlocks.value } : {}),
+    ...(subagentReplyBlocks.value ? { replyBlockForAgent: subagentReplyBlocks.value } : {}),
     credentials,
     attachmentOrigin: (id, attachment) => attachmentOrigin(id, attachment, {
       conversation: current.id,
+      device: executionFor(current).deviceId ?? null,
+      online: primaryDevice.value?.state === 'online',
+    }),
+    attachmentOriginForAgent: (agentId, id, attachment) => attachmentOrigin(id, attachment, {
+      conversation: agentId,
       device: executionFor(current).deviceId ?? null,
       online: primaryDevice.value?.state === 'online',
     }),
@@ -373,7 +386,9 @@ function subagentCatchingUp(id: string): boolean {
 }
 const listed = keptComputed(() => {
   const current = conversation.value
-  return current?.persistence === 'synced' && !current.archived ? { pinned: current.pinned } : undefined
+  return current?.persistence === 'synced' && !current.archived && !current.subagent
+    ? { pinned: current.pinned }
+    : undefined
 })
 async function readBlock(node: string | null, id: string): Promise<void> {
   if (conversation.value)

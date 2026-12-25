@@ -23,7 +23,7 @@ import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
 import type { EndedOutputRead, EndedOutputText, TerminalRecord } from '@jush-ai/web-ui/agent/terminals'
 import type { Raw } from 'vue'
 import type { Slot } from '@jush-ai/web-ui/infra/slot'
-import type { AttachedDevice, ConversationMetadata, ConversationTarget, CostWindow, DeviceKind, ConversationWorkflowList, RecentCost, SuggestedReplies } from '../api/generated/web-api'
+import type { AttachedDevice, ConversationMetadata, ConversationTarget, CostWindow, DeviceKind, ConversationWorkflowList, RecentCost, SubagentIdentity, SuggestedReplies } from '../api/generated/web-api'
 import type { WorkflowChoice } from '@jush-ai/protocol'
 import type { HeldTranscript } from '@jush-ai/web-ui/transport/protocol'
 import type { RecordSlot } from '../conversation/record'
@@ -179,13 +179,24 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
    */
   attachmentDescriptions: Record<string, ConversationAttachment>
   /**
+   * Per-subagent attachment descriptions keyed by subagent conversation id,
+   * isolating each independent child's `a1..aN` sequence from the parent's.
+   */
+  subagentAttachments: Record<string, Record<string, ConversationAttachment>>
+  /**
    * The facts of the plugins' reply blocks its replies name, by `tag:id`,
    * such as `widget:w1`, null for a block the user does not have: what the
    * transcript's frames and pages bring. A block's facts never change, so
    * they stand once held.
    */
   replyBlockFacts: Record<string, unknown>
+  /**
+   * Per-subagent reply-block facts keyed by subagent conversation id.
+   */
+  subagentReplyBlocks: Record<string, Record<string, unknown>>
   subagents: SubagentRecord[]
+  /** Identity when this conversation is itself a subagent conversation. */
+  subagent?: SubagentIdentity
   /** The child the Agents window shows; null when it shows none. */
   shownSubagent: string | null
   /**

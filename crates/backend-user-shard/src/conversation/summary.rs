@@ -71,10 +71,18 @@ impl Shard {
     /// Where the conversation `id` stands, as its sidebar row shows it, and
     /// what its summary reads of its database.
     async fn standing(&self, id: &ConversationId) -> (ConversationStatus, SummaryFacts) {
-        let live = self
-            .agent()
-            .tree(&root_of(id))
-            .map(|tree| (LiveRun::of(tree.is_running(), tree.agents_work()), tree.root().session().phase()));
+        let has_live_children = self.has_live_children(id).await;
+        let live = match self.agent().tree(&root_of(id)) {
+            Some(tree) => Some((
+                LiveRun::of(
+                    tree.is_running() || has_live_children,
+                    tree.agents_work() || has_live_children,
+                ),
+                tree.root().session().phase(),
+            )),
+            None if has_live_children => Some((LiveRun::of(true, true), SessionPhase::Idle)),
+            None => None,
+        };
         let facts = self.summary_facts(id).await;
         let resuming = self.restart_resumes().contains(id);
         (status(live, resuming, &facts), facts)
@@ -156,12 +164,34 @@ impl Shard {
             .find(|kept| kept.agent.is_none())
             .map(|kept| kept.cost)
             .unwrap_or_default();
-        let first_call_at = services.control.conversation_first_call(record.id.clone()).await?;
+        let subagents = self.subagent_summaries(&record, &resolved).await?;
+        let first_call_at = if subagents.is_empty() {
+            services.control.conversation_first_call(record.id.clone()).await?
+        } else {
+            let subagent_ids = subagents.iter().map(|s| s.id.clone()).collect();
+            services
+                .control
+                .conversation_first_call_with_subagents(record.id.clone(), subagent_ids)
+                .await?
+        };
+        let subagent = self.subagent_identity(&record);
         let schedules = self.conversation_schedules(&record.id).await?;
         let ended_commands = self.ended_commands(&record.id).await;
         let notifications_card = services.control.notifications_card(record.id.clone()).await?;
         let pins = self.conversation_pins(&record.id).await?;
-        let board = self.conversation_board(&record.id, &record.workflow).await?;
+        let (board_owner, board_workflow) = match &subagent {
+            Some(identity) => {
+                if let Some(root_id) = &identity.root_conversation_id
+                    && let Some(root_rec) = services.control.conversation(root_id.clone()).await?
+                {
+                    (root_rec.id, root_rec.workflow)
+                } else {
+                    (record.id.clone(), record.workflow.clone())
+                }
+            }
+            None => (record.id.clone(), record.workflow.clone()),
+        };
+        let board = self.conversation_board(&board_owner, &board_workflow).await?;
         Ok(ConversationMetadata {
             model: record.model.as_ref().map(settings).transpose()?,
             workflow: record.workflow,
@@ -184,6 +214,8 @@ impl Shard {
             schedules,
             board,
             ended_commands,
+            subagents,
+            subagent,
             id: record.id,
         })
     }

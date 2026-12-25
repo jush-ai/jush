@@ -28,6 +28,7 @@ use super::control::ControlService;
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
 use super::projects::ProjectRecord;
+use super::subagent_conversations::{SubagentConversationRecord, subagent_by_id_in};
 
 /// A conversation as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +80,8 @@ pub struct ConversationRecord {
     pub unread_credential_requests: u64,
     /// Whether it has a schedule, which the sidebar marks.
     pub scheduled: bool,
+    /// Subagent metadata when this conversation is a subagent; none for top-level conversations.
+    pub subagent: Option<SubagentConversationRecord>,
 }
 
 impl ConversationRecord {
@@ -281,7 +284,7 @@ pub enum Creation {
 /// at one moment, a project's conversations, keeps that order too.
 const CONVERSATION_ORDER: &str = "archived_at DESC, pinned DESC, sort_order, id";
 
-const CONVERSATION_COLUMNS: &str = "id, user_id, workspace_id, title, title_origin, archived_at, pinned, read_revision,
+pub(crate) const CONVERSATION_COLUMNS: &str = "id, user_id, workspace_id, title, title_origin, archived_at, pinned, read_revision,
      asked_end_revision, asked_end_failed, target_kind, target_device_id,
      target_path, target_project_id, target_worktree_name, target_worktree_path, context_version, model, workflow_kind,
      workflow_id, workflow_worktree, created_at, updated_at, devices_revision,
@@ -500,7 +503,9 @@ impl ControlService {
             match archived {
                 Some(archived) => {
                     let mut statement = connection.prepare_cached(&format!(
-                        "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE user_id = ?1 AND (archived_at IS NOT NULL) = ?2
+                        "SELECT {CONVERSATION_COLUMNS} FROM conversations
+                         WHERE user_id = ?1 AND (archived_at IS NOT NULL) = ?2
+                           AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)
                          ORDER BY {CONVERSATION_ORDER}"
                     ))?;
                     let mut rows = statement.query(params![owner.as_str(), archived])?;
@@ -510,7 +515,9 @@ impl ControlService {
                 }
                 None => {
                     let mut statement = connection.prepare_cached(&format!(
-                        "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE user_id = ?1
+                        "SELECT {CONVERSATION_COLUMNS} FROM conversations
+                         WHERE user_id = ?1
+                           AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)
                          ORDER BY archived_at IS NOT NULL, {CONVERSATION_ORDER}"
                     ))?;
                     let mut rows = statement.query([owner.as_str()])?;
@@ -538,7 +545,8 @@ impl ControlService {
                 .query_map([device.as_str()], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             let mut statement = connection.prepare(&format!(
-                "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE user_id = ?1 AND archived_at IS NULL"
+                "SELECT {CONVERSATION_COLUMNS} FROM conversations
+                 WHERE user_id = ?1 AND archived_at IS NULL"
             ))?;
             let mut rows = statement.query(params![owner.as_str()])?;
             let mut held = Vec::new();
@@ -564,8 +572,33 @@ impl ControlService {
     ) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare(&format!(
-                "SELECT id FROM conversations WHERE user_id = ?1 ORDER BY archived_at IS NOT NULL, {CONVERSATION_ORDER}"
+                "SELECT id FROM conversations
+                 WHERE user_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)
+                 ORDER BY archived_at IS NOT NULL, {CONVERSATION_ORDER}"
             ))?;
+            let mut rows = statement.query([owner.as_str()])?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                ids.push(decode(
+                    "conversations",
+                    "id",
+                    ConversationId::try_from(row.get::<_, String>(0)?),
+                )?);
+            }
+            Ok(ids)
+        })
+        .await
+    }
+
+    /// Every conversation id of `owner` (top-level and subagent conversations
+    /// alike), for runner scratch-directory retention across reconnects.
+    pub async fn all_conversation_ids(
+        &self,
+        owner: UserId,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare("SELECT id FROM conversations WHERE user_id = ?1")?;
             let mut rows = statement.query([owner.as_str()])?;
             let mut ids = Vec::new();
             while let Some(row) = rows.next()? {
@@ -937,7 +970,11 @@ pub fn conversation_by_id(
         "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"
     ))?;
     let mut rows = statement.query([id.as_str()])?;
-    rows.next()?.map(conversation_row).transpose()
+    let Some(mut record) = rows.next()?.map(conversation_row).transpose()? else {
+        return Ok(None);
+    };
+    record.subagent = subagent_by_id_in(connection, &record.id)?;
+    Ok(Some(record))
 }
 
 /// The choice a `conversations` row's workflow columns hold.
@@ -975,7 +1012,7 @@ pub(crate) fn conversation_workspace(
         .transpose()
 }
 
-fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
+pub(crate) fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
     const TABLE: &str = "conversations";
     let model: Option<String> = row.get("model")?;
     let model = model.map(|text| json(TABLE, "model", &text)).transpose()?;
@@ -1056,6 +1093,7 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             u64::try_from(row.get::<_, i64>("unread_credential_requests")?),
         )?,
         scheduled: row.get("scheduled")?,
+        subagent: None,
     })
 }
 

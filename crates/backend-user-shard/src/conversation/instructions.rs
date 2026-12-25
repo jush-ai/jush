@@ -136,10 +136,15 @@ impl ContextSource for Instructions {
                 .await
                 .map_err(|error| format!("the working directory cannot be read: {error}"))?;
             let conversation = conversation_of(node.root);
-            // The workflow's element is the root's alone. Its
-            // discovery and the files' start together, so their first
-            // searches share one hold.
-            let chosen = if node.node == node.root {
+            // The workflow's element is for top-level conversations only;
+            // subagent conversations carry their profile instructions and
+            // preamble instead.
+            let is_subagent = shard
+                .agent()
+                .tree(node.root)
+                .is_some_and(|tree| tree.is_subagent())
+                || shard.subagents().parents_of(&conversation).is_some();
+            let chosen = if node.node == node.root && !is_subagent {
                 match shard.workflow_choice(&conversation).await? {
                     WorkflowChoice::Workflow { id, worktree } => Some((id, worktree)),
                     WorkflowChoice::Default | WorkflowChoice::None => None,

@@ -32,8 +32,7 @@ use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, 
 use jush_shared_types::output::{self, Cell, Table};
 use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, NodeId, Sender as AgentSender, SenderConversation, Timestamp};
 use jush_web_api_protocol::devices::DeviceKind;
-use jush_backend_database::tree;
-use jush_backend_database::wakes::PendingWake;
+use jush_backend_database::wakes::{PendingWake, WakeKind};
 use jush_backend_database::workspaces::WorkspaceRecord;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::search::{RESULTS_MAX, SearchText};
@@ -240,36 +239,27 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
     let sender = sender_of(&shard, &call, &sending, wakes, &port).await?;
     let name = Finished::name_of(&recipient.id, recipient.title.as_deref());
     let root = root_of(&recipient.id);
-    let conversations = &shard.services().conversations;
+    let control = &shard.services().control;
     // The main agent is agent 0.
     let asked = call.args.agent.filter(|number| *number != 0);
-    let to = match asked {
-        None => root.clone(),
-        Some(number) => conversations
-            .read(&recipient.id, move |connection| tree::node_numbered(connection, number))
-            .await
-            .map_err(failed)?
-            .flatten()
-            .ok_or_else(|| failed(format!("{name} has no agent {number}")))?,
+    let (target_conv, to) = match asked {
+        None => (recipient.id.clone(), root.clone()),
+        Some(number) => {
+            let (sub, _) = control
+                .subagent_by_root_number(recipient.id.clone(), number)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| failed(format!("{name} has no agent {number}")))?;
+            let target_node = root_of(&sub.conversation_id);
+            (sub.conversation_id, target_node)
+        }
     };
-    let took = deliver(&shard, &sender, &recipient.id, &to, content).await.map_err(failed)?;
+    let _took = deliver(&shard, &sender, &target_conv, &to, content)
+        .await
+        .map_err(failed)?;
     let shown = match asked {
         None => name,
-        Some(number) if took == to => format!("agent {number} of {name}"),
-        // The agent asked for could not go on, so the agent above it took
-        // the message (`AgentServer::wake`).
-        Some(number) => {
-            let above = if took == root {
-                "the main agent".to_owned()
-            } else {
-                let node = took.clone();
-                match conversations.read(&recipient.id, move |connection| tree::agent_number(connection, &node)).await {
-                    Ok(Some(Some(above))) => format!("agent {above}"),
-                    _ => "another agent".to_owned(),
-                }
-            };
-            format!("{above} of {name}: agent {number} cannot go on, so the agent above it took the message")
-        }
+        Some(number) => format!("agent {number} of {name}"),
     };
     port.stdout(format!("Sent to {shown}.{}\n", woken(wakes))).await?;
     Ok(0)
@@ -296,34 +286,21 @@ async fn sender_of<A>(
         .agent()
         .tree(&root)
         .ok_or_else(|| failed("the sending conversation's agents are not running"))?;
-    let (mut sender, origin) = if tree.node(&caller.node).is_some() {
-        tree.sender_of(&caller.node, &caller.tool_use_id).map_err(failed)?
-    } else if caller.turn.is_none() {
-        let node = caller.node.clone();
-        let record = shard
-            .services()
-            .conversations
-            .read(&sending.id, move |connection| tree::node_record(connection, &node))
-            .await
-            .map_err(failed)?
-            .flatten()
-            .ok_or_else(|| failed("this session is not in the agent directory"))?;
-        let description = if record.parent.is_none() {
-            "root session".to_owned()
-        } else {
-            record.description
-        };
-        let sender = AgentSender {
-            id: caller.node.clone(),
-            number: record.number,
-            description,
-            round: record.round,
-            conversation: None,
-        };
-        (sender, None)
-    } else {
-        return Err(failed("this session is not in the agent directory"));
+    if caller.node != root {
+        return Err(failed("a side question cannot send messages to another conversation"));
+    }
+    let (number, description, round) = match &sending.subagent {
+        Some(sub) => (sub.number, sending.title.clone().unwrap_or_default(), sub.round),
+        None => (0, "root session".to_owned(), 1),
     };
+    let mut sender = AgentSender {
+        id: caller.node.clone(),
+        number,
+        description,
+        round,
+        conversation: None,
+    };
+    let origin = tree.root().session().call_block(&caller.tool_use_id);
     sender.conversation = Some(SenderConversation {
         id: root_of(&sending.id),
         title: sending.title.clone(),
@@ -352,9 +329,10 @@ impl Shard {
     pub(crate) async fn wake_agent(
         &self,
         conversation: &ConversationId,
-        node: &NodeId,
+        _node: &NodeId,
         message: &dyn Fn(&NodeId) -> AgentMessage,
     ) -> Result<NodeId, String> {
+        self.subagents().clear_direct_turn_intent(conversation);
         let root = root_of(conversation);
         if self.agent().tree(&root).is_none() {
             // Counted before the open, so the close waits for it before the
@@ -366,7 +344,7 @@ impl Shard {
             self.restore_tree(conversation).await?;
         }
         self.settle_failure_hold(conversation).await;
-        self.agent().wake(&root, node, Wake::Notice(message)).await
+        self.agent().wake(&root, Wake::Notice(message)).await
     }
 }
 
@@ -399,6 +377,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &Nod
             sender: sender.sending.clone(),
             sender_node: sender.node.clone(),
             notice: None,
+            kind: WakeKind::Conversation,
         };
         shard
             .services()

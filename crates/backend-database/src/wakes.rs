@@ -18,7 +18,34 @@ use super::control::ControlService;
 
 const TABLE: &str = "pending_wakes";
 
-const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice, recipient_node";
+const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice, recipient_node, wake_kind";
+
+/// What kind of work created a wake, determining how its completion notice is formatted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WakeKind {
+    /// From `jush conversation send --wake-when-done` or `jush conversation new --wake-when-done`.
+    #[default]
+    Conversation,
+    /// From `jush agent spawn` or `jush agent send` reopening a subagent conversation.
+    Subagent,
+}
+
+impl WakeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Subagent => "subagent",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "conversation" => Some(Self::Conversation),
+            "subagent" => Some(Self::Subagent),
+            _ => None,
+        }
+    }
+}
 
 /// A wake a message asked for, until its sender is woken.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +60,8 @@ pub struct PendingWake {
     pub sender_node: NodeId,
     /// The notice to deliver, once the work the message started ended.
     pub notice: Option<AgentMessage>,
+    /// Whether this wake originated from cross-conversation send or a subagent round.
+    pub kind: WakeKind,
 }
 
 impl ControlService {
@@ -40,8 +69,8 @@ impl ControlService {
     pub async fn keep_wake(&self, wake: PendingWake) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                "INSERT OR IGNORE INTO pending_wakes (recipient_id, message_id, sender_id, sender_node, notice, recipient_node)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR IGNORE INTO pending_wakes (recipient_id, message_id, sender_id, sender_node, notice, recipient_node, wake_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     wake.recipient.as_str(),
                     wake.message.as_str(),
@@ -49,8 +78,31 @@ impl ControlService {
                     wake.sender_node.as_str(),
                     wake.notice.as_ref().map(to_json),
                     wake.recipient_node.as_ref().map(NodeId::as_str),
+                    wake.kind.as_str(),
                 ],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Drops every pending wake waiting on any conversation in `recipients`
+    /// (used when batch-aborting subagents so stopped children never wake their spawner).
+    pub async fn forget_wakes_for_conversations(
+        &self,
+        recipients: Vec<ConversationId>,
+    ) -> Result<(), StorageError> {
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        self.call(move |connection, _| {
+            let tx = connection.transaction()?;
+            let mut stmt = tx.prepare_cached("DELETE FROM pending_wakes WHERE recipient_id = ?1")?;
+            for recipient in &recipients {
+                stmt.execute([recipient.as_str()])?;
+            }
+            drop(stmt);
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -137,5 +189,10 @@ fn wake(row: &Row<'_>) -> Result<PendingWake, StorageError> {
             .get::<_, Option<String>>("notice")?
             .map(|text| json(TABLE, "notice", &text))
             .transpose()?,
+        kind: WakeKind::parse(&row.get::<_, String>("wake_kind")?).ok_or_else(|| StorageError::Corrupt {
+            table: TABLE,
+            column: "wake_kind",
+            reason: "unknown wake kind".into(),
+        })?,
     })
 }
