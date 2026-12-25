@@ -26,7 +26,7 @@ subagent_instructions: |
 profiles:
   - id: review
     description: "Use to review a change before it is committed."
-    model: gpt-6.3-astra
-    effort: high
+    model: claude-opus-5-6
+    effort: xhigh
     instructions: |
       You review the change the brief names: the diff and the code around it. Report each problem with its file and line, how it happens and what it does. You build and run nothing, and change nothing.
