@@ -46,7 +46,7 @@ import { provideOriginRevealer } from './agent-receipts'
 import { provideCommentRevealer, sentByMessages, type CommentPlace, type ShownComment } from './comments/comments'
 import { provideConversationComments } from './comments/document-comments'
 import { highlightFound } from '../ui/found-highlight'
-import { agentLinkWindow, findAgent, provideMessageAgents } from './agent-links'
+import { agentLinkWindow, findAgent, findPoolAgent, provideMessageAgents, type PoolAgentView } from './agent-links'
 import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
 import type { ChatSessionState, PendingSubmissionState } from './types'
 import { rootActivity } from './agent-activity'
@@ -69,7 +69,9 @@ import Menu from '../ui/Menu.vue'
 import MenuDivider from '../ui/MenuDivider.vue'
 import MenuItem from '../ui/MenuItem.vue'
 import MenuEntries from '../ui/MenuEntries.vue'
-import { selectionEntries } from '../sidebar/selection-menu'
+import Tag from '../ui/Tag.vue'
+import { poolRowEntries, selectionEntries } from '../sidebar/selection-menu'
+import type { SidebarPoolMember } from '../sidebar/types'
 import ConversationDeleteDialog from '../sidebar/ConversationDeleteDialog.vue'
 import { copyId } from '../infra/copy-id'
 import StatusDot from '../ui/StatusDot.vue'
@@ -164,6 +166,19 @@ const props = withDefaults(defineProps<{
    * workflow or holding historical rows.
    */
   board?: ConversationBoard | null
+  /**
+   * True when this conversation's project runs in project Worker Pool mode:
+   * hides the taskbar Agents window and resolves `agent:<number>` links and
+   * Board subagent cells against `poolAgents`.
+   */
+  poolMode?: boolean
+  /**
+   * Pool membership when this conversation is itself a Worker Pool member;
+   * absent for ordinary conversations.
+   */
+  poolMember?: SidebarPoolMember | null
+  /** Project pool workers resolved for live Board cells and `agent:` links in pool mode. */
+  poolAgents?: readonly PoolAgentView[]
   /**
    * The commands the conversation's calls left running that ended, as the
    * conversation lists them (`endedTerminal`), with their output once read,
@@ -358,6 +373,8 @@ const emit = defineEmits<{
   deleteUnsent: [id: string]
   abortSubagents: []
   abortSubagent: [id: string]
+  /** Stop a running pool worker from an `agent:` link or Board cell in pool mode. */
+  abortPoolWorker: [conversationId: string]
   abortTerminal: [id: string]
   /** Read the output of the ended command `id`, which a window shows. */
   readOutput: [id: string]
@@ -559,6 +576,18 @@ const deleteAsked = ref(false)
  * since it is the one shown.
  */
 function titleSheetEntries(listed: { pinned: boolean }) {
+  if (props.poolMember) {
+    return poolRowEntries(
+      { id: props.conversation.id, running: props.conversation.phase === 'running' },
+      {
+        open: () => undefined,
+        stop: () => fromTitleSheet(() => emit('abortPoolWorker', props.conversation.id)),
+        copyId: () => fromTitleSheet(() => void copyId(props.conversation.id)),
+        delete: () => fromTitleSheet(() => (deleteAsked.value = true)),
+      },
+      true,
+    )
+  }
   return selectionEntries([{ id: props.conversation.id, pinned: listed.pinned }], {
     open: () => undefined,
     rename: () => fromTitleSheet(() => (renaming.value = true)),
@@ -898,7 +927,10 @@ function showAgent(id: string | null): void {
 }
 
 const ownWindows = computed<OwnWindow[]>(() => {
-  const windows: OwnWindow[] = [agentsWindow.window.value, ...commandWindows.windows.value]
+  const windows: OwnWindow[] = [
+    ...(props.poolMode ? [] : [agentsWindow.window.value]),
+    ...commandWindows.windows.value,
+  ]
   const board = boardWindow.value
   if (board) {
     windows.push(board)
@@ -932,6 +964,17 @@ watch(
   },
   { immediate: true },
 )
+// Worker Pool mode replaces the per-conversation Agents window with the
+// sidebar's Worker Pool folder; remove any restored Agents window from stage.
+watch(
+  [() => props.poolMode, stage],
+  ([poolMode, current]) => {
+    if (poolMode && current.find('agents')) {
+      current.remove('agents')
+    }
+  },
+  { immediate: true },
+)
 // ↗ on a side question's card opens its window; a layout kept with one open
 // shows none, as the question it showed is not open.
 watch(fullQuestion, (question) => {
@@ -961,39 +1004,58 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
     }
   }
 })
-// A message's link to an agent opens the Agents window on its tab, and leaves
-// it as it is when it shows that tab already. Agent 0's link brings this
-// transcript into view.
-provideMessageAgents(() => ({
-  find: (number) => findAgent(shownAgents.value, number),
-  open: (number) => {
-    const next = agentLinkWindow(
-      { open: agentsOpen.value, activeId: activeSubagentId.value },
-      shownAgents.value,
-      number,
-    )
-    if (!next) {
-      return
+// A message's link to an agent opens the Agents window on its tab (or opens
+// the pool worker conversation directly in Worker Pool mode).
+provideMessageAgents(() => {
+  if (props.poolMode) {
+    const members = props.poolAgents ?? []
+    return {
+      find: (number) => findPoolAgent(members, number),
+      open: (number) => {
+        const entry = members.find((candidate) => candidate.number === number)
+        if (entry) {
+          emit('openConversation', { conversationId: entry.conversationId, node: null, blockId: null })
+        }
+      },
+      stop: (number) => {
+        const entry = members.find((candidate) => candidate.number === number)
+        if (entry?.running) {
+          emit('abortPoolWorker', entry.conversationId)
+        }
+      },
     }
-    if (next.open) {
-      showAgent(next.activeId)
-    } else if (stage.value.find('agents')) {
-      stage.value.minimize('agents')
-    }
-  },
-  // Stop Agent in the link's menu stops it as its tab's does; the
-  // conversation's own agent has no tab to stop.
-  stop: (number) => {
-    const agent = shownAgents.value.find((candidate) => candidate.number === number)
-    if (agent) {
-      emit('abortSubagent', agent.id)
-    }
-  },
-}))
+  }
+  return {
+    find: (number) => findAgent(shownAgents.value, number),
+    open: (number) => {
+      const next = agentLinkWindow(
+        { open: agentsOpen.value, activeId: activeSubagentId.value },
+        shownAgents.value,
+        number,
+      )
+      if (!next) {
+        return
+      }
+      if (next.open) {
+        showAgent(next.activeId)
+      } else if (stage.value.find('agents')) {
+        stage.value.minimize('agents')
+      }
+    },
+    // Stop Agent in the link's menu stops it as its tab's does; the
+    // conversation's own agent has no tab to stop.
+    stop: (number) => {
+      const agent = shownAgents.value.find((candidate) => candidate.number === number)
+      if (agent) {
+        emit('abortSubagent', agent.id)
+      }
+    },
+  }
+})
 // The page is told which child the Agents window shows, which a receipt's name
 // and a followed link open it on, and keeps that child read and followed.
 watch(
-  () => (agentsOpen.value ? activeSubagentId.value : null),
+  () => (props.poolMode ? null : agentsOpen.value ? activeSubagentId.value : null),
   (id) => emit('showSubagent', id),
   { immediate: true },
 )
@@ -1133,13 +1195,15 @@ watch(
           <h1
             ref="title"
             class="min-w-0 select-none truncate text-chrome font-normal leading-5 text-fg"
-            @dblclick="beginRename"
+            @dblclick="!poolMember && beginRename()"
           >
             {{ shownTitle }}
           </h1>
+          <Tag v-if="poolMember" class="shrink-0">#{{ poolMember.number }}</Tag>
+          <Tag v-if="poolMember?.profile" class="shrink-0">{{ poolMember.profile }}</Tag>
           <!-- A cut title shows whole in its tip, as a sidebar row's does. -->
           <Tooltip :trigger="title" :content="shownTitle" :show-if="isTextCut" placement="bottom-start" />
-<Tooltip :content="shared('common.rename')" class="shrink-0">
+          <Tooltip v-if="!poolMember" :content="shared('common.rename')" class="shrink-0">
             <IconButton
               :icon="TextCursorInput"
               variant="ghost"

@@ -161,7 +161,11 @@ impl DeviceShard for Shard {
         let shard = Shard::this(self);
         let conversations = named.conversations;
         let first = conversation.clone();
+        let projects_changed = named.projects;
         self.tasks().spawn_local(async move {
+            if projects_changed {
+                shard.reconcile_project_pools_runtime().await;
+            }
             for conversation in std::iter::once(&first).chain(conversations.iter().filter(|other| **other != first)) {
                 shard.mark(Part::Conversation(conversation.clone()));
                 // What it kept of its project's files and instructions where

@@ -37,7 +37,8 @@ import { cliNameOf } from '../state/catalog'
 import { useSettingsAddress } from '../settings/address'
 import { useContextCard } from './context-card'
 import { useConversationWorkflows } from './workflows'
-import { workflowProfiles } from '@jush-ai/web-ui/agent/workflow-menu'
+import { workflowProfiles, workflowShown, type WorkflowChoice } from '@jush-ai/web-ui/agent/workflow-menu'
+import { usePoolSwitch } from '../state/pool-switch'
 import { t } from './locales/text'
 
 const props = defineProps<{
@@ -53,6 +54,7 @@ const store = useConversations()
 const resources = useResources()
 const preferences = usePreferences()
 const product = useProduct()
+const poolSwitch = usePoolSwitch()
 // The Workflow menu's profiles come with the subagent settings, which the composer holds while it shows.
 useHeldList('subagents')
 const settings = useSettingsAddress()
@@ -188,10 +190,128 @@ const workflowList = useConversationWorkflows(() => props.conversation)
  * The record's choice, with the changes on their way; a new conversation's
  * own until its record is made, whatever the channel already brought of it.
  */
-const workflow = keptComputed(() => ({
-  choice: props.conversation.persistence === 'synced' && record.value ? record.value.workflow : props.conversation.workflow,
-  list: workflowList.value,
-}))
+const conversationProject = computed(() => {
+  const ownerId = props.conversation.pool?.projectId ?? props.conversation.projectId
+  return ownerId ? resources.projects.find((project) => project.id === ownerId) ?? null : null
+})
+const workflow = keptComputed(() => {
+  const baseChoice =
+    props.conversation.persistence === 'synced' && record.value
+      ? record.value.workflow
+      : conversationProject.value?.pool
+        ? ({ type: 'workflow', id: conversationProject.value.pool.workflowId } satisfies WorkflowChoice)
+        : props.conversation.workflow
+  return {
+    choice: baseChoice,
+    list: workflowList.value,
+    canEnablePool: conversationProject.value !== null,
+  }
+})
+/** Subagent and pool worker conversations inherit their workflow and do not expose the Workflow menu. */
+const workflowMenu = computed(() =>
+  props.conversation.pool || props.conversation.subagent ? undefined : workflow.value,
+)
+
+// If an unsynced draft inherited a remembered workflow whose YAML later gained
+// `pool: true` while the project is not running that pool, normalize it to
+// Global Workflow so the first send is never refused with 409.
+watch(
+  [() => props.conversation.persistence, () => props.conversation.workflow, workflowList, conversationProject],
+  ([persistence, choice, list, project]) => {
+    if (persistence === 'synced' || choice.type !== 'workflow' || choice.worktree) return
+    if (list.state !== 'read') return
+    const option = list.workflows.find((item) => item.id === choice.id)
+    if (!option?.pool) return
+    if (project?.pool?.workflowId === choice.id) return
+    props.conversation.workflow = { type: 'default' }
+  },
+  { immediate: true },
+)
+
+function isPoolChoice(choice: WorkflowChoice): { id: string; name: string } | null {
+  if (choice.type !== 'workflow' || choice.worktree) return null
+  if (workflowList.value.state !== 'read') return null
+  const found = workflowList.value.workflows.find((item) => item.id === choice.id)
+  if (!found?.pool) return null
+  return { id: found.id, name: found.name ?? found.id }
+}
+
+function handleChangeWorkflow(choice: WorkflowChoice): void {
+  const project = conversationProject.value
+  const currentPool = project?.pool ?? null
+  const targetPool = isPoolChoice(choice)
+
+  // Pool workflows require a project and cannot be selected outside one.
+  if (targetPool && !project) {
+    return
+  }
+
+  if (!project || (!currentPool && !targetPool)) {
+    void store.changeWorkflow(props.conversation.id, choice)
+    return
+  }
+
+  // Already on this pool workflow.
+  if (currentPool && targetPool && currentPool.workflowId === targetPool.id) {
+    return
+  }
+
+  const synced = props.conversation.persistence === 'synced'
+  if (!currentPool && targetPool) {
+    // Subagents already running under the target pool workflow seamlessly join
+    // the pool; count every running subagent of any other workflow across the
+    // whole project using the server-supplied breakdown (including conversations
+    // never opened in this browser tab).
+    const runningSubagentCount = (project.runningSubagents ?? [])
+      .filter((entry) => (entry.workflowId ?? null) !== targetPool.id)
+      .reduce((sum, entry) => sum + entry.count, 0)
+    poolSwitch.open({
+      mode: 'enable',
+      projectId: project.id,
+      projectName: project.name,
+      targetWorkflowId: targetPool.id,
+      targetWorkflowName: targetPool.name,
+      runningSubagentCount,
+    })
+    return
+  }
+
+  if (currentPool && targetPool) {
+    poolSwitch.open({
+      mode: 'switch',
+      projectId: project.id,
+      projectName: project.name,
+      currentWorkflowName: currentPool.workflowName ?? currentPool.workflowId,
+      targetWorkflowId: targetPool.id,
+      targetWorkflowName: targetPool.name,
+      runningPoolCount: currentPool.runningCount,
+    })
+    return
+  }
+
+  if (currentPool && !targetPool) {
+    const shown = workflowShown(choice, workflowList.value)
+    poolSwitch.open({
+      mode: 'leave',
+      projectId: project.id,
+      projectName: project.name,
+      currentWorkflowName: currentPool.workflowName ?? currentPool.workflowId,
+      targetWorkflowId: null,
+      runningPoolCount: currentPool.runningCount,
+      initiating: {
+        conversationId: props.conversation.id,
+        choice,
+        label: shown.label,
+        synced,
+      },
+      onApplied: synced
+        ? undefined
+        : () => {
+            void store.changeWorkflow(props.conversation.id, choice)
+          },
+    })
+  }
+}
 /** The profiles the Workflow menu's choice offers now, whose subagents the cost's Profiles part shows. */
 const costProfiles = keptComputed(() => workflowProfiles(
   workflow.value.choice,
@@ -319,7 +439,7 @@ function attachRemote(file: { deviceId: string; device: string; path: string }) 
       @move-device="emit('moveDevice', $event)"
       :draft-shown="conversation.draftShown"
       :saved="savedRows"
-      :workflow="workflow"
+      :workflow="workflowMenu"
       v-model:saved-open="savedOpen"
       @save-for-later="store.saveForLater(conversation)"
       @edit-saved="store.editSaved(conversation, $event)"
@@ -333,7 +453,7 @@ function attachRemote(file: { deviceId: string; device: string; path: string }) 
       @arrange-attachments="store.arrangeFiles(conversation, $event)"
       @retry-attachment="store.retryFile(conversation, $event)"
       @change-model="store.changeModel(conversation, $event)"
-      @change-workflow="void store.changeWorkflow(conversation.id, $event)"
+      @change-workflow="handleChangeWorkflow($event)"
       @change-context-limit="preferences.setContextLimit($event)"
       :conversation-id="conversation.id"
       @stop="store.stop(conversation)"

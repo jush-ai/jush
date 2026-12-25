@@ -119,6 +119,21 @@ impl Shard {
         // Step 1: atomically delete the root AND all of its subagent
         // conversations in one control transaction so no late spawn or crash
         // can leave hidden orphans behind.
+        let mut pool_projects_affected: std::collections::HashSet<jush_web_api_protocol::ids::ProjectId> =
+            std::collections::HashSet::new();
+        if let Some(pid) = self.subagents().pool_project_of(&record.id) {
+            pool_projects_affected.insert(pid);
+        }
+        if let Some(pool) = &record.pool {
+            pool_projects_affected.insert(pool.project_id.clone());
+        }
+        if let jush_backend_database::Selection::Project { project_id, .. } = &record.target {
+            if let Ok(Some(proj)) = services.control.project(project_id.clone()).await
+                && proj.pool_workflow_id.is_some()
+            {
+                pool_projects_affected.insert(project_id.clone());
+            }
+        }
         let lifecycle = self.lifecycle().acquire().await;
         let Some((id, deleted_subagents)) = services
             .control
@@ -127,6 +142,11 @@ impl Shard {
         else {
             return Ok(false);
         };
+        for (sub_id, _) in &deleted_subagents {
+            if let Some(pid) = self.subagents().pool_project_of(sub_id) {
+                pool_projects_affected.insert(pid);
+            }
+        }
         self.subagents().forget(&id);
         // Collect schedule ids of deleted subagents before forgetting them.
         let mut sub_schedules = Vec::new();
@@ -134,6 +154,12 @@ impl Shard {
             sub_schedules.extend(self.conversation_schedule_ids(sub_id).await);
         }
         self.mark(Part::Conversation(id.clone()));
+        if !pool_projects_affected.is_empty() {
+            self.mark(Part::Projects);
+            for pid in pool_projects_affected {
+                self.mark_project_pool_metadata_async(pid);
+            }
+        }
         if !wakes.is_empty() {
             let shard = self.this();
             self.tasks().spawn_local(async move {

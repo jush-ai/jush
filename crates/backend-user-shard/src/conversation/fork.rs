@@ -171,6 +171,10 @@ impl Shard {
                     },
                     selection => selection.shown(&resolved),
                 };
+                let workflow = self
+                    .checked_starting_workflow(&source.workspace, &target, source.workflow.clone(), true)
+                    .await
+                    .unwrap_or(jush_shared_types::WorkflowChoice::Default);
                 let operation = ForkOperation {
                     id: destination.clone(),
                     owner: self.user().clone(),
@@ -182,8 +186,8 @@ impl Shard {
                         // The destination inherits the source's model
                         // settings, the selection its record holds.
                         model: source.model.clone(),
-                        // And its workflow.
-                        workflow: source.workflow.clone(),
+                        // And its workflow (normalized away from any pool workflow).
+                        workflow,
                         created_at: services.clock.now(),
                         attached_devices: control
                             .attached_devices(source.id.clone())

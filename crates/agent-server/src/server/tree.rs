@@ -420,12 +420,14 @@ impl<H: DeviceResolver> Tree<H> {
     ) -> super::commands::SubagentCapability {
         let spawning = server.spawning_allowed(self.root.id()).await;
         let has_subagents = server.has_subagents(self.root.id()).await;
+        let in_pool = server.is_pool_mode(self.root.id()).await;
         super::commands::SubagentCapability::for_node(
             role,
             self.is_subagent.get(),
             node_can_spawn,
             spawning,
             has_subagents,
+            in_pool,
         )
     }
 
@@ -457,6 +459,7 @@ impl<H: DeviceResolver> Tree<H> {
         let inherited = toolset.commands;
         let spawning = server.spawning_allowed(self.root.id()).await;
         let has_subagents = server.has_subagents(self.root.id()).await;
+        let in_pool = server.is_pool_mode(self.root.id()).await;
         let sides = self
             .sides
             .borrow()
@@ -476,6 +479,7 @@ impl<H: DeviceResolver> Tree<H> {
                 can_spawn,
                 spawning,
                 has_subagents,
+                in_pool,
             );
             let commands = server
                 .runtime_commands(&inherited, capability)
@@ -519,12 +523,14 @@ impl<H: DeviceResolver> Tree<H> {
             .map_err(AssembleError::from)?;
         let spawning = server.spawning_allowed(root).await;
         let has_subagents = server.has_subagents(root).await;
+        let in_pool = server.is_pool_mode(root).await;
         let capability = super::commands::SubagentCapability::for_node(
             NodeRole::Root,
             is_subagent,
             root_can_spawn,
             spawning,
             has_subagents,
+            in_pool,
         );
         let commands = server.runtime_commands(&inherited, capability)?;
         let origin = stored.unwrap_or_else(|| Origin::New {

@@ -112,16 +112,16 @@ struct SendArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct AbortArgs {
-    /// subagentIds from spawn stdout, aborted in order
+    /// Agent numbers (or pool worker conversation ids in pool mode), aborted in order
     #[schemars(length(min = 1))]
-    id: Vec<u64>,
+    id: Vec<String>,
 }
 
 /// The input of `jush agent list`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {
-    /// Also list the archived children, which only history keeps.
+    /// Also list finished agents, which only history keeps.
     all: Option<bool>,
 }
 
@@ -129,9 +129,9 @@ struct ListArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ShowArgs {
-    /// Agent numbers from the tree, shown in order
+    /// Agent numbers (or pool worker conversation ids in pool mode), shown in order
     #[schemars(length(min = 1))]
-    id: Vec<u64>,
+    id: Vec<String>,
 }
 
 /// The group's entry in the model's capability index.
@@ -145,6 +145,12 @@ const AGENT_MANAGE_EXISTING_ENTRY: &str = "- jush agent: Spawning new subagents 
 const AGENT_TREE_ONLY_ENTRY: &str = "- jush agent: Agent tree communication (this session may not spawn subagents): send, list, show, cwd.\n  Link a subagent as `[File icons](agent:4)`.";
 
 const AGENT_INSPECT_ONLY_ENTRY: &str = "- jush agent: Read-only inspection of existing subagents for this side question (cannot spawn, send, abort, or change cwd): list, show.\n  Link a subagent as `[File icons](agent:4)`.";
+
+const AGENT_POOL_FULL_ENTRY: &str = "- jush agent: Project-wide worker pool shared by every conversation in this project: spawn, send (message a live worker or reopen an ended one, by number or conversation id), abort, list, show; profiles; workflows.\n  To wait for a worker, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a pool worker as `[File icons](agent:4)`.";
+
+const AGENT_POOL_COMMUNICATE_ENTRY: &str = "- jush agent: Project-wide worker pool communication (this session may not spawn new workers): send, abort, list, show, cwd; profiles; workflows.\n  Link a pool worker as `[File icons](agent:4)`.";
+
+const AGENT_POOL_INSPECT_ONLY_ENTRY: &str = "- jush agent: Read-only inspection of the project's worker pool for this side question (cannot spawn, send, abort, or change cwd): list, show.\n  Link a pool worker as `[File icons](agent:4)`.";
 
 /// What a node may do with the `jush agent` command group: one source of truth
 /// driving both `agent_group` and the `node_capabilities` context block.
@@ -169,19 +175,42 @@ pub(crate) enum SubagentCapability {
     /// Full agent tree access: spawn, cwd, send, abort, list, show, profiles,
     /// workflows.
     Full,
+    /// Full project worker pool access: spawn, cwd, send, abort, list, show,
+    /// profiles, workflows.
+    PoolFull,
+    /// Project worker pool communication (without spawning): cwd, send, abort,
+    /// list, show, profiles, workflows.
+    PoolCommunicate,
+    /// Read-only inspection of the project worker pool for a side question:
+    /// list, show.
+    PoolInspectOnly,
 }
 
 impl SubagentCapability {
     /// Resolves a node's subagent capability from its role, own `can_spawn`
-    /// right, whether the conversation allows spawning now, and whether the
-    /// conversation already has any live or archived subagent.
+    /// right, whether the conversation allows spawning now, whether the
+    /// conversation already has any live or archived subagent, and whether the
+    /// conversation's project currently runs in worker pool mode.
     pub(crate) fn for_node(
         role: NodeRole,
         is_subagent: bool,
         node_can_spawn: bool,
         spawning_allowed: bool,
         has_subagents: bool,
+        in_pool: bool,
     ) -> Self {
+        if in_pool {
+            return match role {
+                NodeRole::Side => Self::PoolInspectOnly,
+                NodeRole::Root => {
+                    if spawning_allowed && node_can_spawn {
+                        Self::PoolFull
+                    } else {
+                        Self::PoolCommunicate
+                    }
+                }
+            };
+        }
         match role {
             NodeRole::Root if is_subagent => {
                 if spawning_allowed && node_can_spawn {
@@ -214,7 +243,13 @@ impl SubagentCapability {
         match self {
             Self::Off => Some("subagents are turned off"),
             Self::SideOff => Some("side questions cannot manage subagents"),
-            Self::InspectOnly | Self::ManageExisting | Self::TreeOnly | Self::Full => None,
+            Self::InspectOnly
+            | Self::ManageExisting
+            | Self::TreeOnly
+            | Self::Full
+            | Self::PoolFull
+            | Self::PoolCommunicate
+            | Self::PoolInspectOnly => None,
         }
     }
 
@@ -227,6 +262,9 @@ impl SubagentCapability {
             Self::ManageExisting => AGENT_MANAGE_EXISTING_ENTRY,
             Self::TreeOnly => AGENT_TREE_ONLY_ENTRY,
             Self::Full => AGENT_FULL_ENTRY,
+            Self::PoolFull => AGENT_POOL_FULL_ENTRY,
+            Self::PoolCommunicate => AGENT_POOL_COMMUNICATE_ENTRY,
+            Self::PoolInspectOnly => AGENT_POOL_INSPECT_ONLY_ENTRY,
         };
         Some(CapabilityEntry {
             id: SUBAGENTS_CAPABILITY_ID.to_owned(),
@@ -681,12 +719,32 @@ fn agent_group<H: DeviceResolver>(
         SubagentCapability::Full => {
             "Agent tree: spawn and manage your own children; send, list and show any live agent, and send to one of your children that has ended to have it go on."
         }
+        SubagentCapability::PoolFull => {
+            "Project worker pool: spawn, message, reopen, abort, list and show workers shared across every conversation in this project."
+        }
+        SubagentCapability::PoolCommunicate => {
+            "Project worker pool communication: message, reopen, abort, list and show workers shared across this project."
+        }
+        SubagentCapability::PoolInspectOnly => {
+            "Read-only worker pool inspection for this side question: list and show workers in this project's pool."
+        }
     };
     let mut group = GroupBuilder::new("agent", summary).omitted_from_index();
     match mode {
-        SubagentCapability::Full => {
+        SubagentCapability::Full | SubagentCapability::PoolFull => {
             group = group
                 .leaf(spawn_leaf(server.clone()))
+                .leaf(cwd_leaf(server.clone()))
+                .leaf(send_leaf(server.clone(), true))
+                .leaf(abort_leaf(server.clone()))
+                .leaf(list_leaf(server.clone()))
+                .leaf(show_leaf(server.clone()))
+                .group(profiles_group(server.clone()))
+                .group(workflows_group(server));
+        }
+        SubagentCapability::PoolCommunicate => {
+            group = group
+                .disabled("spawn", "this session may not spawn new pool workers")
                 .leaf(cwd_leaf(server.clone()))
                 .leaf(send_leaf(server.clone(), true))
                 .leaf(abort_leaf(server.clone()))
@@ -717,7 +775,7 @@ fn agent_group<H: DeviceResolver>(
                 .leaf(list_leaf(server.clone()))
                 .leaf(show_leaf(server));
         }
-        SubagentCapability::InspectOnly => {
+        SubagentCapability::InspectOnly | SubagentCapability::PoolInspectOnly => {
             let reason = "side questions can only inspect existing subagents";
             group = group
                 .disabled("spawn", reason)
@@ -882,28 +940,29 @@ async fn abort<H: DeviceResolver>(
         return fail("subagents are not supported by this product");
     };
     let mut failed = false;
-    for &number in &call.args.id {
-        match coordinator.abort(&call.caller, vec![number.to_string()]).await {
+    for target in &call.args.id {
+        match coordinator.abort(&call.caller, vec![target.clone()]).await {
             Ok(aborted) if !aborted.is_empty() => {
+                let first_number = aborted[0].number;
                 if call.json {
                     return json(
                         &port,
                         &Aborted {
-                            id: number,
+                            id: first_number,
                             aborted: true,
                         },
                     )
                     .await;
                 }
-                out(&port, format!("aborted {number}\n")).await?;
+                out(&port, format!("aborted {first_number}\n")).await?;
             }
             Ok(_) => {
                 failed = true;
-                fail_one(&port, &call.command, number, "not one of your running children").await?;
+                fail_one(&port, &call.command, target, "not a running target you may abort").await?;
             }
             Err(error) => {
                 failed = true;
-                fail_one(&port, &call.command, number, &error).await?;
+                fail_one(&port, &call.command, target, &error).await?;
             }
         }
     }
@@ -934,8 +993,8 @@ async fn show<H: DeviceResolver>(call: Invoked<H, ShowArgs>, port: RpcPort) -> R
     };
     let scope = call.tree.root().id();
     let mut failed = false;
-    for &number in &call.args.id {
-        match coordinator.show(scope, number.to_string()).await {
+    for target in &call.args.id {
+        match coordinator.show(scope, target.clone()).await {
             Ok(shown) => {
                 if call.json {
                     return json(&port, &ShownAgentJson::from(&shown)).await;
@@ -944,7 +1003,7 @@ async fn show<H: DeviceResolver>(call: Invoked<H, ShowArgs>, port: RpcPort) -> R
             }
             Err(error) => {
                 failed = true;
-                fail_one(&port, &call.command, number, &error).await?;
+                fail_one(&port, &call.command, target, &error).await?;
             }
         }
     }

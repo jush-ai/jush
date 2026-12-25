@@ -189,7 +189,7 @@ const props = withDefaults(
      * The conversation's Workflow menu choice and the project's workflows. None
      * where a conversation has no choice yet, as before its first send.
      */
-    workflow?: { choice: WorkflowChoice; list: WorkflowList } | null
+    workflow?: { choice: WorkflowChoice; list: WorkflowList; canEnablePool?: boolean } | null
     /**
      * The conversation's messages saved for later, newest first. The entry
      * under the composer counts them and opens their list.
@@ -867,6 +867,7 @@ function changeDraft(markdown: string, attachments: MessageCapsule[]): void {
               v-if="workflow"
               :choice="workflow.choice"
               :list="workflow.list"
+              :can-enable-pool="workflow.canEnablePool ?? true"
               :compact="compactEntry"
               @change="emit('changeWorkflow', $event)"
             />

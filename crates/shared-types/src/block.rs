@@ -579,16 +579,22 @@ pub const CAPABILITIES_SOURCE: &str = "capabilities";
 /// (`_` is forbidden in plugin ids).
 pub const NODE_CAPABILITIES_SOURCE: &str = "node_capabilities";
 
+/// The context source of a project's peer top-level conversations in worker
+/// pool mode: initial snapshot plus appended deltas when peer conversations
+/// are created, renamed, archived, or deleted.
+pub const PROJECT_PEERS_SOURCE: &str = "project_peers";
+
 /// Whether replay sends a context block of `source` whole: instructions,
-/// pinned documents, persistent-mode guidance, and capability blocks, each
-/// bounded by its owner. Replay keeps only the start and the end of any other
-/// long text.
+/// pinned documents, persistent-mode guidance, capability blocks, and project
+/// peer snapshots, each bounded by its owner. Replay keeps only the start and
+/// the end of any other long text.
 pub fn sent_whole(source: &str) -> bool {
     source == INSTRUCTIONS_SOURCE
         || source == PINNED_DOCUMENTS_SOURCE
         || source == PERSISTENT_MODE_SOURCE
         || source == CAPABILITIES_SOURCE
         || source == NODE_CAPABILITIES_SOURCE
+        || source == PROJECT_PEERS_SOURCE
 }
 
 /// Whether replay emits a context block of `source` as

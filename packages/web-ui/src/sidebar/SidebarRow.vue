@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { t } from './locales/text'
 import { computed } from 'vue'
-import { AlarmClock, Archive, Pin, PinOff } from '@lucide/vue'
+import { AlarmClock, Archive, Pin, PinOff, Square } from '@lucide/vue'
 import WorktreeIcon from '@jush-ai/web-ui/ui/WorktreeIcon.vue'
 import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
+import Tag from '@jush-ai/web-ui/ui/Tag.vue'
 import Tooltip from '@jush-ai/web-ui/ui/Tooltip.vue'
 import TitleInput from '@jush-ai/web-ui/ui/TitleInput.vue'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
@@ -40,12 +41,16 @@ const emit = defineEmits<{
   renameSubmit: [id: string, title: string]
   renameCancel: []
   unpin: [id: string]
+  /** Stop a running pool worker row. */
+  stop: [id: string]
 }>()
 
 // The dot's look is `ConversationDot`'s. An unread answer also shows in the title's emphasis.
 
 const phone = usePhone()
 const shownTitle = computed(() => conversationTitle(props.conversation.title))
+const isPool = computed(() => props.conversation.pool !== undefined)
+const poolRunning = computed(() => isPool.value && isRunning(props.conversation.status))
 
 // The row's end holds, in the flow, the marks: the pin, the alarm clock and the device's
 // mark, each in a box as wide as its glyph (14, 14 and 16px), 6px from the row's
@@ -91,6 +96,12 @@ const titleMargin = computed(() => {
   if (phone.value) {
     return ''
   }
+  if (isPool.value) {
+    if (!poolRunning.value) {
+      return ''
+    }
+    return props.menuOpen ? 'mr-[26px]' : 'group-hover/row:mr-[26px]'
+  }
   // Pinned: the pin holds the title back by Archive's glyph; Unpin's glyph, the gap before
   // Archive's and 12px remain, less the title's own 8px gap. Not pinned: the first mark
   // holds it back, and Archive's glyph, the gap and the 12px remain the same way; with no
@@ -129,8 +140,8 @@ const rowClass = computed(() => [
 
 <template>
   <div
-    class="group/row relative flex h-7 cursor-default select-none items-center gap-2 rounded-md pl-2.5 pr-1.5 text-chrome transition-colors duration-200 ease-out phone:h-11 phone:gap-3 phone:rounded-lg phone:pl-3 phone:pr-0.5 phone:text-[16px]"
-    :class="rowClass"
+    class="group/row relative flex h-7 cursor-default select-none items-center gap-2 rounded-md pr-1.5 text-chrome transition-colors duration-200 ease-out phone:h-11 phone:gap-3 phone:rounded-lg phone:pr-0.5 phone:text-[16px]"
+    :class="[rowClass, isPool ? 'pl-1.5 phone:pl-2' : 'pl-2.5 phone:pl-3']"
     :aria-selected="selected"
     v-context-menu="menu(conversation.id)"
     @click="emit('click', conversation.id, $event)"
@@ -152,12 +163,17 @@ const rowClass = computed(() => [
       v-else
       :data-sidebar-title="conversation.id"
       class="min-w-0 flex-1 overflow-clip text-ellipsis whitespace-nowrap transition-[margin] duration-[80ms] ease-out"
-      :class="[conversation.unread && !open ? 'text-fg-emphasis' : '', titleMargin]"
-      @dblclick="emit('renameStart', conversation.id)"
+      :class="[!isPool && conversation.unread && !open ? 'text-fg-emphasis' : '', conversation.pool?.profile ? '' : titleMargin]"
+      @dblclick="!isPool && emit('renameStart', conversation.id)"
     >{{ shownTitle }}</span>
+    <Tag
+      v-if="!renaming && conversation.pool?.profile"
+      class="shrink-0 transition-[margin] duration-[80ms] ease-out"
+      :class="titleMargin"
+    >{{ conversation.pool.profile }}</Tag>
     <!-- The pin's glyph, the alarm clock, the worktree's mark and the device's mark end the row, in the flow, so the title never
          reaches them. The marks stay on hover; the pin gives its place to Archive. -->
-    <span v-if="!renaming && (conversation.pinned || conversation.device || conversation.scheduled || conversation.worktree)" class="flex shrink-0 items-center gap-1.5 phone:gap-0.5">
+    <span v-if="!renaming && !isPool && (conversation.pinned || conversation.device || conversation.scheduled || conversation.worktree)" class="flex shrink-0 items-center gap-1.5 phone:gap-0.5">
       <span
         v-if="conversation.pinned"
         class="pointer-events-none flex h-6 w-3.5 items-center justify-center text-fg-muted transition-opacity phone:size-8"
@@ -192,33 +208,47 @@ const rowClass = computed(() => [
     <!-- While renaming the field has the whole row: no actions, no pin glyph over it. The actions
          stand where the pin is, and left of the alarm clock and the device's mark when the row is not pinned. -->
     <span
-      v-if="!renaming && !phone"
+      v-if="!renaming && !phone && (!isPool || poolRunning)"
       class="on-fill absolute inset-y-0 flex items-center transition-opacity"
       :class="menuOpen ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100 focus-within:opacity-100'"
-      :style="{ right: `${actionsRight}px` }"
+      :style="{ right: `${isPool ? END_INSET_PX - BUTTON_INSET_PX : actionsRight}px` }"
     >
-      <!-- A pinned row offers Unpin before Archive; Pin is in the row's menu. -->
-      <span v-if="conversation.pinned" data-sidebar-action="unpin" class="flex items-center">
-        <IconButton
-          :icon="PinOff"
-          size="xs"
-          :icon-size="ICON_PX.in24"
-          variant="ghost"
-          :aria-label="t('row.unpin')"
-          @click.stop="emit('unpin', conversation.id)"
-        />
-      </span>
-      <span data-sidebar-action="archive" class="flex items-center">
-        <IconButton
-          :icon="Archive"
-          size="xs"
-          :icon-size="ICON_PX.in24"
-          variant="ghost"
-          :aria-label="t('row.archive')"
-          :disabled="isRunning(conversation.status)"
-          @click.stop="emit('archive', conversation.id)"
-        />
-      </span>
+      <template v-if="isPool">
+        <span data-sidebar-action="stop" class="flex items-center">
+          <IconButton
+            :icon="Square"
+            size="xs"
+            :icon-size="ICON_PX.in24"
+            variant="ghost"
+            :aria-label="t('pool.stop')"
+            @click.stop="emit('stop', conversation.id)"
+          />
+        </span>
+      </template>
+      <template v-else>
+        <!-- A pinned row offers Unpin before Archive; Pin is in the row's menu. -->
+        <span v-if="conversation.pinned" data-sidebar-action="unpin" class="flex items-center">
+          <IconButton
+            :icon="PinOff"
+            size="xs"
+            :icon-size="ICON_PX.in24"
+            variant="ghost"
+            :aria-label="t('row.unpin')"
+            @click.stop="emit('unpin', conversation.id)"
+          />
+        </span>
+        <span data-sidebar-action="archive" class="flex items-center">
+          <IconButton
+            :icon="Archive"
+            size="xs"
+            :icon-size="ICON_PX.in24"
+            variant="ghost"
+            :aria-label="t('row.archive')"
+            :disabled="isRunning(conversation.status)"
+            @click.stop="emit('archive', conversation.id)"
+          />
+        </span>
+      </template>
     </span>
   </div>
 </template>

@@ -385,7 +385,9 @@
     "failed": "No se pudieron leer los flujos de trabajo",
     "unavailable": "Flujos de trabajo no disponibles",
     "gone": "Este flujo de trabajo ya no está en el proyecto. Elige otro.",
-    "worktree": "Worktree {name}"
+    "worktree": "Worktree {name}",
+    "poolTag": "Grupo",
+    "poolProjectOnly": "Los flujos de grupo de workers solo pueden activarse desde el directorio principal del proyecto."
   },
   "context": {
     "window": "Ventana de contexto",

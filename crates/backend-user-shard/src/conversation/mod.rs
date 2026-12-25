@@ -13,6 +13,7 @@
 //! - their deletion, and the search index that follows them.
 
 pub(crate) mod agents;
+pub use agents::PoolSwitchError;
 mod announcement;
 pub mod subscription_cli;
 mod cloud_project;
@@ -32,6 +33,7 @@ mod instructions;
 mod live_reads;
 pub(crate) mod notifications;
 pub(crate) mod project_files;
+mod project_peers;
 pub(crate) mod organize;
 mod persistent_mode;
 pub(crate) mod board;
@@ -218,6 +220,13 @@ pub(crate) fn conversation_parts(
                     if tree.is_none() {
                         shard.project_files().release(&conversation);
                     }
+                    // When a live pool worker changes phase (starts or stops
+                    // working), refresh the project's pool breathing indicator
+                    // and live Board cells.
+                    if let Some(project_id) = shard.subagents().pool_project_of(&conversation) {
+                        marks.mark(Part::Projects);
+                        shard.mark_project_pool_metadata_async(project_id);
+                    }
                     // When a subagent conversation changes phase, update its
                     // root/spawner metadata & sidebar status as well.
                     if let Some((root_id, spawner_id)) = shard.subagents().parents_of(&conversation) {
@@ -238,7 +247,10 @@ pub(crate) fn conversation_parts(
                         devices.release_unreached(&conv_for_release).await;
                     });
                     if is_subagent {
-                        marks.mark(Part::Metadata(conversation));
+                        marks.mark(Part::Metadata(conversation.clone()));
+                        if shard.subagents().pool_project_of(&conversation).is_some() {
+                            marks.mark(Part::Conversation(conversation));
+                        }
                     } else {
                         marks.mark(Part::Conversation(conversation));
                     }
@@ -289,6 +301,7 @@ fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn Conte
     let instructions = Rc::new(Instructions::new(shard.clone())) as Rc<dyn ContextSource>;
     let side_questions = Rc::new(side_questions::Told::new(shard.clone())) as Rc<dyn ContextSource>;
     let pinned = Rc::new(pins::Pins { shard: shard.clone() }) as Rc<dyn ContextSource>;
+    let project_peers = Rc::new(project_peers::ProjectPeers { shard: shard.clone() }) as Rc<dyn ContextSource>;
     let persistent = Rc::new(persistent_mode::PersistentMode) as Rc<dyn ContextSource>;
     let time = Rc::new(user_time::UserTime { shard: shard.clone() }) as Rc<dyn ContextSource>;
     let plugins = services
@@ -301,7 +314,7 @@ fn context_sources(shard: &Weak<Shard>, services: &Services) -> Rc<[Rc<dyn Conte
                 plugin,
             }) as Rc<dyn ContextSource>
         });
-    [capabilities, instructions, execution, pinned, side_questions]
+    [capabilities, instructions, execution, pinned, side_questions, project_peers]
         .into_iter()
         .chain(plugins)
         .chain([persistent, time])

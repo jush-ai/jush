@@ -146,7 +146,41 @@
     "move": {
       "one": "{name} konnte nicht verschoben werden",
       "many": "{count} Chats konnten nicht verschoben werden"
-    }
+    },
+    "poolSwitch": "Worker-Pool konnte nicht gewechselt werden",
+    "poolStop": "Pool-Worker konnten nicht gestoppt werden"
+  },
+  "pool": {
+    "title": "Worker-Pool",
+    "history": "Pool-Verlauf",
+    "searchHistory": "Pool-Verlauf durchsuchen",
+    "noHistory": "Noch keine abgeschlossenen Worker",
+    "loadingHistory": "Pool-Verlauf wird geladen…",
+    "failedHistory": "Pool-Verlauf konnte nicht geladen werden",
+    "retryHistory": "Erneut versuchen",
+    "expand": "Ausklappen",
+    "collapse": "Einklappen",
+    "stop": "Stoppen",
+    "stopAll": "Alle laufenden stoppen",
+    "leave": "Pool-Modus verlassen…",
+    "running": "{count} aktiv",
+    "outcomeError": "Fehlgeschlagen",
+    "outcomeAborted": "Gestoppt"
+  },
+  "poolSwitch": {
+    "enableTitle": "Worker-Pool für „{project}“ aktivieren?",
+    "enableBody": "Alle Chats in „{project}“ wechseln zu „{workflow}“ und teilen sich einen projektweiten Worker-Pool und ein Aufgaben-Board. Vorherige Workflow-Auswahlen werden beim Verlassen wiederhergestellt.",
+    "enableSubagentsWarning": "1 laufender Subagent in diesem Projekt wird gestoppt. | {count} laufende Subagents in diesem Projekt werden gestoppt.",
+    "enableAction": "Worker-Pool aktivieren",
+    "switchTitle": "„{project}“ zu „{workflow}“ wechseln?",
+    "switchBody": "Alle Chats in „{project}“ wechseln von „{current}“ zu „{workflow}“.",
+    "switchRunningWarning": "1 laufender Pool-Worker wird gestoppt. | {count} laufende Pool-Worker werden gestoppt.",
+    "switchAction": "Workflow wechseln",
+    "leaveTitle": "Worker-Pool für „{project}“ verlassen?",
+    "leaveBodyWithInitiating": "Dieser Chat wechselt zu „{choice}“. Alle anderen Chats in „{project}“ kehren zu ihrem vorherigen Workflow zurück.",
+    "leaveBodyAll": "Alle Chats in „{project}“ kehren zu ihrem vorherigen Workflow zurück.",
+    "leaveRunningWarning": "1 laufender Pool-Worker wird gestoppt. | {count} laufende Pool-Worker werden gestoppt.",
+    "leaveAction": "Pool-Modus verlassen"
   },
   "layout": {
     "sidebarWidth": "Breite der Seitenleiste",

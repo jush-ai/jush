@@ -271,6 +271,8 @@ export type Project = SidebarProject & {
   deviceId: string
   /** The workspace it is in. */
   workspaceId: string
+  /** Server-reported live subagent counts grouped by workflow id across every conversation in this project. */
+  runningSubagents?: readonly { workflowId?: string; count: number }[]
 }
 
 /**

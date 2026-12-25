@@ -367,6 +367,14 @@ impl<H: DeviceResolver> AgentServer<H> {
         }
     }
 
+    /// Whether `root`'s project currently runs in project worker pool mode.
+    pub(crate) async fn is_pool_mode(&self, root: &NodeId) -> bool {
+        match self.coordinator() {
+            Some(coordinator) => coordinator.is_pool_mode(root).await,
+            None => false,
+        }
+    }
+
     /// Resolves the spawn/send setup for a profile in the context of `root`.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_spawn_setup(
@@ -688,12 +696,14 @@ impl<H: DeviceResolver> AgentServer<H> {
             None => false,
         };
         let has_subagents = self.has_subagents(root).await;
+        let in_pool = self.is_pool_mode(root).await;
         let subagents = commands::SubagentCapability::for_node(
             role,
             is_subagent,
             can_spawn,
             spawning,
             has_subagents,
+            in_pool,
         );
         self.runtime_commands(&toolset.commands, subagents)
             .map_err(|error| error.to_string())

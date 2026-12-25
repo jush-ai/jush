@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import GalleryBoard from '../components/GalleryBoard.vue'
 import GalleryEmbeddedBoard from '../components/GalleryEmbeddedBoard.vue'
+import GalleryPoolBoard from '../components/GalleryPoolBoard.vue'
 import GallerySection from '../components/GallerySection.vue'
 </script>
 
@@ -17,6 +18,12 @@ import GallerySection from '../components/GallerySection.vue'
       note="Any reply can embed the live board inline by placing <board /> on its own line. It shares the same live state, sorting, subagent links, and timers as the Task Board window, caps its height with scroll, and offers an Open in Window action in its header."
     >
       <GalleryEmbeddedBoard />
+    </GallerySection>
+    <GallerySection
+      title="Project Worker Pool Mode"
+      note="When a project enables a pool workflow, the taskbar omits the Agents window and shares the workflow’s Task Board across every conversation in the project. Pool worker headers show their number and profile tags, and clicking any Board subagent cell or agent:N link opens that worker’s conversation directly."
+    >
+      <GalleryPoolBoard />
     </GallerySection>
   </div>
 </template>

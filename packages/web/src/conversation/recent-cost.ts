@@ -57,7 +57,12 @@ export function createRecentCostWatch(source: RecentCostSource) {
     // the conversation's metadata. The costs are compared by value, so what
     // else of an agent or of the metadata changes reads nothing.
     const stopFollowing = watch(
-      () => JSON.stringify([conversation.cost, conversation.subagents.map((agent) => agent.cost), conversation.metadata.shown.value?.otherCost]),
+      () => JSON.stringify([
+        conversation.cost,
+        conversation.subagents.map((agent) => agent.cost),
+        conversation.metadata.shown.value?.subagentCosts?.map((agent) => agent.cost) ?? [],
+        conversation.metadata.shown.value?.otherCost,
+      ]),
       read,
     )
     return () => {

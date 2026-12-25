@@ -177,6 +177,8 @@ pub struct ChosenWorkflow {
     /// What every child of the conversation is told before its profile's
     /// own instructions; none when the file says nothing.
     pub subagent_instructions: Option<String>,
+    /// Whether this workflow enables a project-wide worker pool.
+    pub pool: bool,
     /// The task board schema enabled by this workflow, if any.
     pub board: Option<BoardSchema>,
 }
@@ -252,6 +254,8 @@ pub struct ListedWorkflow {
     pub name: Option<String>,
     /// The file on the device.
     pub path: String,
+    /// Whether this workflow enables a project-wide worker pool.
+    pub pool: bool,
     /// Why it cannot be used: the parser's whole error, or why the device could
     /// not read it; null while it can.
     pub unavailable: Option<String>,
@@ -620,6 +624,11 @@ pub trait AgentCoordinator {
     /// Returns `(number, description)` of every live child subagent spawned by
     /// `owner`, in spawn order, for compaction markers.
     fn running_children<'a>(&'a self, owner: &'a NodeId) -> LocalBoxFuture<'a, Vec<(u64, String)>>;
+
+    /// Whether `root`'s project currently runs in project worker pool mode.
+    fn is_pool_mode<'a>(&'a self, _root: &'a NodeId) -> LocalBoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// Why a product without a device to read workflows from lists none.

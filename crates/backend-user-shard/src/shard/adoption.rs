@@ -802,6 +802,7 @@ impl Shard {
         (&**self as &dyn DeviceShard).install_on(device);
         let access = Some(serving.device_access());
         let device = device.clone();
+        let shard_weak = Rc::downgrade(self);
         let reported = async move {
             let first = seen
                 .hello(
@@ -815,7 +816,7 @@ impl Shard {
                     runner.elevation,
                 )
                 .await?;
-            Some(settle_first_home(access, seen, device, first))
+            Some(settle_first_home(access, seen, device, first, shard_weak))
         };
         Some((serving, reported))
     }
@@ -1041,7 +1042,7 @@ impl Shard {
             .await?;
         self.mark(Part::Devices);
         if !removal.projects.is_empty() {
-            self.mark(Part::Projects);
+            self.reconcile_project_pools_runtime().await;
         }
         for conversation in &removal.conversations {
             self.mark(Part::Conversation(conversation.clone()));
@@ -1134,7 +1135,13 @@ impl Shard {
 /// records the device's first home (`crates/server/src/main.rs`). A
 /// directory gone is kept as it is; a runner that went away leaves the home
 /// unrecorded, which its next hello settles again.
-async fn settle_first_home(access: Option<RemoteDevice>, seen: DeviceRecorder, device: DeviceId, first: FirstHome) {
+async fn settle_first_home(
+    access: Option<RemoteDevice>,
+    seen: DeviceRecorder,
+    device: DeviceId,
+    first: FirstHome,
+    shard: Weak<Shard>,
+) {
     let Some(access) = access else {
         return;
     };
@@ -1149,6 +1156,9 @@ async fn settle_first_home(access: Option<RemoteDevice>, seen: DeviceRecorder, d
         }
     }
     seen.settle_first_home(device, first, resolved).await;
+    if let Some(shard) = shard.upgrade() {
+        shard.reconcile_project_pools_runtime().await;
+    }
 }
 
 /// Waits `delay` (plus any remaining post-restart returning window), acquires

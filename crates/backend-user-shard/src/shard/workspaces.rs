@@ -55,7 +55,7 @@ impl Shard {
             WorkspaceDeletion::Changed => return Err(WorkspaceRefusal::Changed),
         }
         self.mark(Part::Workspaces);
-        self.mark(Part::Projects);
+        self.reconcile_project_pools_runtime().await;
         Ok(())
     }
 
@@ -77,7 +77,7 @@ impl Shard {
             Err(refusal) => return Ok(Err(refusal)),
         };
         if moved.projects {
-            self.mark(Part::Projects);
+            self.reconcile_project_pools_runtime().await;
         }
         // The pages of every conversation that shows a list a move changed,
         // the receiving project's others included, read it again.

@@ -1,16 +1,33 @@
 import { inject, provide, type InjectionKey } from 'vue'
+import type { PoolOutcome } from '../sidebar/types'
 import { agentName, type AgentRun, type SubagentPhase, type SubagentRecord } from './subagents'
 import { t } from './locales/text'
 
+/** The subset of a run needed by agent marks, links, and Board cells. */
+export type MessageAgentRun = Pick<AgentRun, 'phase' | 'sessionPhase' | 'startedAt' | 'endedAt'>
+
 /**
- * An agent a message links as `agent:<number>`: a subagent with its description
- * and its round, whose phase changes as it runs and ends, or the conversation's
- * own agent, number 0, which has no round of its own here.
+ * An agent a message links as `agent:<number>`: a subagent or project pool
+ * worker with its description and run state, or the conversation's own agent,
+ * number 0, which has no round of its own here.
  */
 export interface MessageAgent {
   number: number
   description: string
-  run: AgentRun | null
+  run: MessageAgentRun | null
+}
+
+/** One project pool worker resolved for `agent:<number>` links and Board cells. */
+export interface PoolAgentView {
+  number: number
+  conversationId: string
+  title: string
+  profile?: string
+  running: boolean
+  working: boolean
+  outcome?: PoolOutcome
+  startedAt: string
+  endedAt?: string
 }
 
 /**
@@ -50,6 +67,32 @@ export function findAgent(agents: readonly SubagentRecord[], number: number): Me
     return { number: 0, description: t('subagents.mainAgent'), run: null }
   const agent = agents.find((candidate) => candidate.number === number)
   return agent ? { number, description: agentName(agent.name, number), run: agent } : null
+}
+
+/** Resolves `agent:<number>` against a project's Worker Pool members. */
+export function findPoolAgent(agents: readonly PoolAgentView[], number: number): MessageAgent | null {
+  if (number === 0)
+    return { number: 0, description: t('subagents.mainAgent'), run: null }
+  const entry = agents.find((candidate) => candidate.number === number)
+  if (!entry)
+    return null
+  const phase: SubagentPhase = entry.running
+    ? 'running'
+    : entry.outcome === 'error'
+      ? 'error'
+      : entry.outcome === 'aborted'
+        ? 'aborted'
+        : 'completed'
+  return {
+    number,
+    description: entry.title,
+    run: {
+      phase,
+      sessionPhase: entry.working ? 'running' : 'idle',
+      startedAt: entry.startedAt,
+      ...(entry.endedAt ? { endedAt: entry.endedAt } : {}),
+    },
+  }
 }
 
 /**

@@ -152,6 +152,15 @@ pub enum ChangeRefusal {
     /// A restricted device cannot be a conversation's primary device.
     #[error("Restricted devices cannot be a conversation's primary device; attach the device and run commands with `shell(device: ...)`")]
     RestrictedDevice,
+    /// Enabling, switching, or leaving a project worker pool requires user
+    /// confirmation via `PUT /projects/:id/pool`.
+    #[error("{0}")]
+    PoolConfirmationRequired(String),
+    /// A conversation change is not allowed on a pool worker or subagent
+    /// conversation (such as renaming, pinning, archiving, or changing its
+    /// workflow).
+    #[error("{0}")]
+    PoolWorkerUnsupported(String),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -177,6 +186,8 @@ impl ChangeRefusal {
             Self::Conflict => (ErrorCode::TargetConflict, 409),
             Self::DeviceIsPrimary => (ErrorCode::DeviceIsPrimary, 409),
             Self::RestrictedDevice => (ErrorCode::RestrictedDevice, 409),
+            Self::PoolConfirmationRequired(_) => (ErrorCode::PoolConfirmationRequired, 409),
+            Self::PoolWorkerUnsupported(_) => (ErrorCode::PoolWorkerUnsupported, 409),
             Self::Runtime(_) | Self::Storage(_) | Self::Cancelled => (ErrorCode::OperationFailed, 500),
         }
     }

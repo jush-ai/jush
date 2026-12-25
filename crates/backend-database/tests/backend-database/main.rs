@@ -485,10 +485,12 @@ fn new_subagent_input(
         target,
         model: None,
         workflow: WorkflowChoice::Default,
-        root_conversation_id: root,
+        root_conversation_id: Some(root),
         spawner_conversation_id: spawner,
         project_id,
         workflow_id: None,
+        expected_pool_workflow: None,
+        max_live: None,
         started_by_block_id: Some(BlockId::try_from("blk-start-1").unwrap()),
         forked_from_number: None,
         profile: Some("review".to_owned()),
@@ -763,7 +765,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
             jush_backend_database::subagent_conversations::SubagentCreation::SpawnerEnded
         ));
 
-        let reopened = control
+        let reopened = match control
             .reopen_subagent_conversation(
                 sub_a1.clone(),
                 SubagentSetupUpdate {
@@ -775,11 +777,15 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
                     model: None,
                     spawner_conversation_id: Some(root_a.clone()),
                     started_by_block_id: Some(BlockId::try_from("blk-reopen-2").unwrap()),
+                    expected_pool: None,
                 },
             )
             .await
             .unwrap()
-            .unwrap();
+        {
+            jush_backend_database::subagent_conversations::ReopenSubagent::Reopened(sub) => sub,
+            other => panic!("expected Reopened, got {other:?}"),
+        };
         assert!(reopened.is_running());
         assert_eq!(reopened.round, 2);
         assert_eq!(
@@ -1170,6 +1176,88 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
         assert_eq!(second.subagents_extracted, 0);
 
         let _ = stores.close().await;
+        control.close().await.unwrap();
+    });
+}
+
+#[test]
+fn control_migration_isolates_boards_by_workflow_and_adopts_legacy_rows() {
+    use jush_shared_types::BoardSchema;
+
+    let shipped = include_str!("../../src/schema/control/from_0_3_6503_dev_subagent_conversations.sql");
+    let dir = TempDir::new("pool-board-migration");
+    let db_path = dir.0.join("control.sqlite");
+    let schema_json = serde_json::to_string(&BoardSchema::default_parallel()).unwrap();
+    let conv_wf = ConversationId::try_from("00000000-0000-4000-8000-000000000002").unwrap();
+    let conv_default = ConversationId::try_from("00000000-0000-4000-8000-000000000001").unwrap();
+
+    {
+        let mut connection = Connection::open(&db_path).unwrap();
+        connection.execute_batch(shipped).unwrap();
+        connection.pragma_update(None, "user_version", version_of(shipped)).unwrap();
+        connection.pragma_update(None, "foreign_keys", false).unwrap();
+        connection
+            .execute(
+                "INSERT INTO conversations
+                   (id, user_id, workspace_id, title, title_origin, pinned, sort_order, read_revision, target_kind, context_version, workflow_kind, workflow_id, created_at, updated_at)
+                 VALUES
+                   (?1, 'u1', 'w1', 'Workflow chat', 'user', 0, 1, 0, 'cloud', 1, 'workflow', 'solo-review', 1, 1),
+                   (?2, 'u1', 'w1', 'Default chat', 'user', 0, 2, 0, 'cloud', 1, 'default', NULL, 1, 1)",
+                rusqlite::params![conv_wf.as_str(), conv_default.as_str()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO conversation_boards (conversation_id, schema_json, updated_at) VALUES
+                   (?1, ?3, 10),
+                   (?2, ?3, 20)",
+                rusqlite::params![conv_wf.as_str(), conv_default.as_str(), &schema_json],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO conversation_board_rows (conversation_id, row_key, position, cells_json, updated_at) VALUES
+                   (?1, 'r1', 1, '{}', 10),
+                   (?2, 'r2', 1, '{}', 20)",
+                rusqlite::params![conv_wf.as_str(), conv_default.as_str()],
+            )
+            .unwrap();
+        migrate(DatabaseKind::Control, &mut connection).unwrap();
+
+        let migrated_boards = query(
+            &connection,
+            "SELECT conversation_id, workflow_id FROM conversation_boards ORDER BY conversation_id",
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        );
+        assert_eq!(
+            migrated_boards,
+            vec![
+                (conv_default.as_str().to_owned(), String::new()),
+                (conv_wf.as_str().to_owned(), "solo-review".to_owned()),
+            ]
+        );
+    }
+
+    // Opening ControlService and adopting legacy `''` rows on first board-enabled
+    // workflow recovers rows from conversations that were on Default at upgrade.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let control = ControlService::open(&db_path, Arc::new(SystemClock), Arc::new(KeepSeals))
+            .await
+            .unwrap();
+        assert!(
+            control
+                .adopt_legacy_conversation_board(conv_default.clone(), "solo-review".to_owned())
+                .await
+                .unwrap()
+        );
+        let adopted = control
+            .board(conv_default, "solo-review".to_owned())
+            .await
+            .unwrap()
+            .expect("legacy board adopted");
+        assert_eq!(adopted.rows.len(), 1);
+        assert_eq!(adopted.rows[0].key, "r2");
         control.close().await.unwrap();
     });
 }

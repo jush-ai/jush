@@ -214,8 +214,18 @@ watch(
   },
   { immediate: true },
 )
-const project = computed(() =>
-  resources.projects.find((p) => p.id === conversation.value?.projectId),
+const project = computed(() => {
+  const ownerId = conversation.value?.pool?.projectId ?? conversation.value?.projectId
+  return resources.projects.find((p) => p.id === ownerId)
+})
+const poolMode = computed(() =>
+  conversation.value?.metadata.shown.value?.poolMode ?? Boolean(project.value?.pool),
+)
+const poolMember = computed(() =>
+  conversation.value?.pool ?? conversation.value?.metadata.shown.value?.poolMember ?? null,
+)
+const poolAgents = computed(() =>
+  conversation.value?.metadata.shown.value?.poolAgents ?? [],
 )
 /** What each entry holds, which a failure's record names. */
 const credentialKinds: CredentialKinds = (providerId) =>
@@ -465,8 +475,12 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @archive="void store.archive([conversation.id])"
     @delete="void store.remove([conversation.id])"
     @retry-load="store.reloadSession(conversation.id)"
+    :pool-mode="poolMode"
+    :pool-member="poolMember"
+    :pool-agents="poolAgents"
     @abort-subagents="store.abortSubagents(conversation)"
     @abort-subagent="store.abortSubagent(conversation, $event)"
+    @abort-pool-worker="(workerId) => project && void resources.stopPoolWorker(project.id, workerId)"
     @abort-terminal="store.abortTerminal(conversation, $event)"
     @read-output="store.history.readEndedOutput(conversation, $event)"
     @recall-queued="store.recall(conversation, $event)"

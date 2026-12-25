@@ -68,7 +68,9 @@ export function useConversationWorkflows(conversation: () => Conversation): Comp
     if (deviceId === null) {
       return null
     }
-    const recorded = product.conversationSummaries?.some((item) => item.id === shown.id) ?? false
+    const recorded =
+      shown.persistence === 'synced' ||
+      (product.conversationSummaries?.some((item) => item.id === shown.id) ?? false)
     if (recorded) {
       return { deviceId, directory: path, conversationId: shown.id }
     }

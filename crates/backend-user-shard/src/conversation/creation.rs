@@ -17,10 +17,12 @@
 use jush_backend_database::conversation_index::{ConversationStart, Creation};
 use jush_backend_device_access::transition::ChangeRefusal;
 use jush_backend_page_sync::Part;
+use jush_shared_types::WorkflowChoice;
 use jush_web_api_protocol::conversations::{
     ConversationTarget, CreateConversation, FirstMessageAnswer, ModelSettings,
 };
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, WorkspaceId};
+use jush_web_api_protocol::workflows::KeptWorkflowList;
 
 use crate::shard::Shard;
 
@@ -77,6 +79,9 @@ impl Shard {
         let control = &self.services().control;
         // Its directory is the one its device names (§ Resolve a target).
         start.target = self.device_shard().resolved_destination(start.target).await?;
+        start.workflow = self
+            .checked_starting_workflow(&start.workspace, &start.target, start.workflow, false)
+            .await?;
         let (created, made) = control
             .create_conversation_selecting(self.user().clone(), id, start)
             .await?;
@@ -126,5 +131,85 @@ impl Shard {
             model,
             workflow: request.workflow.unwrap_or_default(),
         })
+    }
+
+    async fn is_pool_workflow_in(&self, device_id: &DeviceId, dir: &str, wf_id: &str) -> bool {
+        match self.device_workflows(device_id, dir).await {
+            Ok(KeptWorkflowList::Read { list, .. }) => list
+                .workflows
+                .iter()
+                .any(|listed| listed.id == wf_id && listed.pool),
+            _ => false,
+        }
+    }
+
+    /// Guards `workflow` for a newly created or forked conversation against
+    /// silently storing a `pool: true` workflow on an individual conversation:
+    ///
+    /// - Inside a project whose pool is already active, passing the active pool
+    ///   workflow normalizes to a non-pool pre-pool default so leaving pool
+    ///   mode restores it cleanly.
+    /// - When `allow_pool_fallback` is true (such as forking a pool worker) or
+    ///   when `workflow` matches a previously remembered `last_workflow` whose
+    ///   YAML later gained `pool: true`, falls back to `WorkflowChoice::Default`.
+    /// - Passing any other `pool: true` workflow is refused with
+    ///   `PoolConfirmationRequired`, since pool mode can only be enabled after
+    ///   explicit user confirmation via `PUT /projects/:id/pool`.
+    pub(crate) async fn checked_starting_workflow(
+        &self,
+        workspace: &WorkspaceId,
+        target: &ConversationTarget,
+        workflow: WorkflowChoice,
+        allow_pool_fallback: bool,
+    ) -> Result<WorkflowChoice, ChangeRefusal> {
+        let WorkflowChoice::Workflow { id: wf_id, worktree } = &workflow else {
+            return Ok(workflow);
+        };
+        let control = &self.services().control;
+        let project = match target {
+            ConversationTarget::Project { project_id } => control
+                .project(project_id.clone())
+                .await?
+                .filter(|p| p.user == *self.user() && !p.deleted),
+            ConversationTarget::Device { device_id, path } => control
+                .projects(self.user().clone())
+                .await?
+                .into_iter()
+                .find(|p| p.workspace == *workspace && p.device == *device_id && p.path == *path),
+            ConversationTarget::Cloud { .. } => None,
+        };
+        let lookup = match (&project, target) {
+            (Some(proj), _) => Some((proj.device.clone(), proj.path.clone())),
+            (None, ConversationTarget::Device { device_id, path }) => {
+                Some((device_id.clone(), path.clone()))
+            }
+            _ => None,
+        };
+        let prefs = control.preferences(self.user().clone()).await?;
+        let remembered = super::starting::starting_choices(&prefs, project.as_ref()).workflow;
+        if let Some(proj) = &project
+            && let Some(active_pool) = &proj.pool_workflow_id
+            && active_pool == wf_id
+            && !worktree
+        {
+            if let WorkflowChoice::Workflow { id: ref rem_id, .. } = remembered
+                && let Some((ref device_id, ref dir)) = lookup
+                && self.is_pool_workflow_in(device_id, dir, rem_id).await
+            {
+                return Ok(WorkflowChoice::Default);
+            }
+            return Ok(remembered);
+        }
+        if let Some((device_id, dir)) = lookup
+            && self.is_pool_workflow_in(&device_id, &dir, wf_id).await
+        {
+            if allow_pool_fallback || workflow == remembered {
+                return Ok(WorkflowChoice::Default);
+            }
+            return Err(ChangeRefusal::PoolConfirmationRequired(format!(
+                "Workflow \"{wf_id}\" enables a project-wide worker pool; confirm enabling it in the Workflow menu"
+            )));
+        }
+        Ok(workflow)
     }
 }

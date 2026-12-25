@@ -169,6 +169,45 @@ impl Shard {
                         return Err(ChangeRefusal::DeviceIsPrimary);
                     }
                 }
+                if let RecordChange::Pinned(true) = &change
+                    && record.pool.is_some()
+                {
+                    return Err(ChangeRefusal::PoolWorkerUnsupported(
+                        "Pool worker conversations cannot be pinned".to_owned(),
+                    ));
+                }
+                if let RecordChange::Title(_) = &change
+                    && record.pool.is_some()
+                {
+                    return Err(ChangeRefusal::PoolWorkerUnsupported(
+                        "Pool worker conversations cannot be renamed".to_owned(),
+                    ));
+                }
+                if let RecordChange::Workflow(choice) = &change {
+                    if record.pool.is_some() || record.subagent.is_some() {
+                        return Err(ChangeRefusal::PoolWorkerUnsupported(
+                            "Subagent and pool worker conversations cannot change workflow".to_owned(),
+                        ));
+                    }
+                    if let super::agents::EffectiveWorkflow::ProjectPool { workflow_id, .. } =
+                        self.effective_workflow_of(&record).await?
+                    {
+                        return Err(ChangeRefusal::PoolConfirmationRequired(format!(
+                            "This project is in worker pool mode ({workflow_id}); confirm leaving or switching the pool in the Workflow menu"
+                        )));
+                    }
+                    if let jush_shared_types::WorkflowChoice::Workflow { id: wf_id, worktree } = choice
+                        && let Ok(found) = self.project_workflows(&record.id, *worktree).await
+                        && found
+                            .get(wf_id)
+                            .and_then(|file| file.read.as_ref().ok())
+                            .is_some_and(|wf| wf.pool)
+                    {
+                        return Err(ChangeRefusal::PoolConfirmationRequired(format!(
+                            "Workflow \"{wf_id}\" enables a project-wide worker pool; confirm enabling it in the Workflow menu"
+                        )));
+                    }
+                }
                 return access.commit(&record.id, change).await.map(|()| None);
             }
             change => change,
@@ -180,6 +219,12 @@ impl Shard {
         let hold = access.hold_for_transition(&record.id, tree).await?;
         let committed = match change {
             ConversationChange::Record(RecordChange::Archived(true)) => {
+                if record.pool.is_some() {
+                    drop(hold);
+                    return Err(ChangeRefusal::PoolWorkerUnsupported(
+                        "Pool worker conversations cannot be archived".to_owned(),
+                    ));
+                }
                 let archived = access.archive(&record).await;
                 if archived.is_ok() {
                     self.archived(&record.id);
@@ -457,8 +502,29 @@ impl Shard {
             // The connected devices are told now, the others by their `hello`.
             device.tell_release(conversation, devices, true);
         }
+        // Clear active pool tracking for this project and stop every running
+        // subagent/pool worker owned by it (including any started with `--cwd`
+        // elsewhere) without waking archived conversations.
+        self.subagents().set_active_pool_project(id.clone(), None);
+        if let Ok(running) = control.running_subagents_for_project(id.clone()).await {
+            let worker_ids: Vec<ConversationId> = running
+                .iter()
+                .map(|(sub, _)| sub.conversation_id.clone())
+                .collect();
+            let _ = self.abort_project_live_subagents(&id, None, None, false).await;
+            for worker_id in &worker_ids {
+                if let Ok(Some(record)) = control.conversation(worker_id.clone()).await
+                    && let Ok(devices) = device.release_devices(&record).await
+                {
+                    device.tell_release(worker_id, &devices, true);
+                }
+                self.mark(Part::Conversation(worker_id.clone()));
+                self.mark(Part::Metadata(worker_id.clone()));
+            }
+        }
         self.mark(Part::ConversationOrder);
         self.mark(Part::Projects);
+        self.mark(Part::StartingChoices);
         Ok(())
     }
 

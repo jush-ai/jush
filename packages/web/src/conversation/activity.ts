@@ -113,6 +113,7 @@ export function syncSubagents(
       device: summary.device,
       sessionPhase: summary.sessionPhase,
       cost: summary.cost,
+      workflowId: summary.workflowId ?? null,
     }
     if (held) {
       Object.assign(held, fields)

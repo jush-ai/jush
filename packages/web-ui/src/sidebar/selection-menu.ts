@@ -1,5 +1,5 @@
 import { h } from 'vue'
-import { Archive, ArrowDownUp, ArrowRight, ChevronsDownUp, ChevronsUpDown, Copy, FolderInput, ListChecks, NotebookPen, Pin, PinOff, SquarePen, TextCursorInput, Trash2 } from '@lucide/vue'
+import { Archive, ArrowDownUp, ArrowRight, ChevronsDownUp, ChevronsUpDown, Copy, FolderInput, History, ListChecks, LogOut, NotebookPen, Pin, PinOff, Square, SquarePen, TextCursorInput, Trash2 } from '@lucide/vue'
 import type { ContextMenuEntry, ContextMenuGroup } from '../ui/context-menu'
 import { namedKeyCap, shortcutFor } from '../ui/shortcut'
 import { t } from './locales/text'
@@ -150,5 +150,90 @@ export function projectEntries(
     ],
     // Asks before the project is deleted (`ProjectDeleteDialog`).
     [{ icon: Trash2, label: t('projectMenu.delete'), danger: true, run: actions.delete }],
+  ]
+}
+
+/** A Worker Pool folder header's context menu commands. */
+export function poolFolderEntries(
+  state: { expanded: boolean; runningCount: number },
+  actions: {
+    toggleExpand: () => void
+    openHistory: () => void
+    stopAll: () => void
+    leavePool: () => void
+  },
+): ContextMenuGroup[] {
+  return [
+    [
+      {
+        icon: state.expanded ? ChevronsDownUp : ChevronsUpDown,
+        label: state.expanded ? t('pool.collapse') : t('pool.expand'),
+        shortcut: namedKeyCap('Enter'),
+        run: actions.toggleExpand,
+      },
+      {
+        icon: History,
+        label: t('pool.history'),
+        run: actions.openHistory,
+      },
+      {
+        icon: Square,
+        label: t('pool.stopAll'),
+        disabled: state.runningCount === 0,
+        run: actions.stopAll,
+      },
+    ],
+    [
+      {
+        icon: LogOut,
+        label: t('pool.leave'),
+        run: actions.leavePool,
+      },
+    ],
+  ]
+}
+
+/** A pool worker conversation row's context menu commands: no Pin, Archive or Move To. */
+export function poolRowEntries(
+  target: { id: string; running: boolean },
+  actions: {
+    open: () => void
+    stop?: () => void
+    copyId: () => void
+    delete: () => void
+  },
+  shown = false,
+): ContextMenuGroup[] {
+  const first: ContextMenuEntry[] = []
+  if (!shown) {
+    first.push({
+      icon: ArrowRight,
+      label: t('selection.open'),
+      shortcut: namedKeyCap('Enter'),
+      run: actions.open,
+    })
+  }
+  if (target.running && actions.stop) {
+    first.push({
+      icon: Square,
+      label: t('pool.stop'),
+      run: actions.stop,
+    })
+  }
+  first.push({
+    icon: Copy,
+    label: t('selection.copyId'),
+    run: actions.copyId,
+  })
+  return [
+    first,
+    [
+      {
+        icon: Trash2,
+        label: t('selection.delete'),
+        danger: true,
+        run: actions.delete,
+      },
+    ],
   ]
 }

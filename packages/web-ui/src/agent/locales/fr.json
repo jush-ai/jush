@@ -385,7 +385,9 @@
     "failed": "Impossible de lire les flux de travail",
     "unavailable": "Flux de travail indisponibles",
     "gone": "Ce flux de travail n’est plus dans le projet. Choisissez-en un autre.",
-    "worktree": "Worktree {name}"
+    "worktree": "Worktree {name}",
+    "poolTag": "Pool",
+    "poolProjectOnly": "Les workflows de pool de workers ne peuvent être activés que depuis le répertoire principal du projet."
   },
   "context": {
     "window": "Fenêtre de contexte",

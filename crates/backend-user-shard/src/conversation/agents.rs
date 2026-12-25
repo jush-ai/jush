@@ -26,10 +26,11 @@ use jush_agent_tools::{
 };
 use jush_backend_database::StorageError;
 use jush_backend_database::conversation_index::{ConversationRecord, ExecutionTarget};
+use jush_backend_database::projects::{ProjectRecord, SetProjectPoolOutcome};
 use jush_backend_database::Selection;
 use jush_backend_database::subagent_conversations::{
-    NewSubagentConversation, SubagentConversationRecord, SubagentCreation, SubagentOutcome,
-    SubagentSetupUpdate,
+    NewSubagentConversation, ReopenSubagent, SubagentConversationRecord, SubagentCreation,
+    SubagentOutcome, SubagentSetupUpdate,
 };
 use jush_backend_database::tree::{self, Terminal};
 use jush_backend_database::wakes::{PendingWake, WakeKind};
@@ -43,8 +44,14 @@ use jush_shared_types::{
     ModelSelection, NodeId, QueuedMessage, Sender, SessionPhase, Timestamp, ToolCallStatus,
     TurnId, UserContentBlock, WorkflowChoice, session_context_window,
 };
-use jush_web_api_protocol::conversations::{SubagentConversationSummary, SubagentIdentity};
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::conversations::{
+    SubagentConversationSummary, SubagentCostEntry, SubagentIdentity,
+};
+use jush_web_api_protocol::ids::{ConversationId, ProjectId};
+use jush_web_api_protocol::projects::{
+    InitiatingWorkflowChoice, PoolAgentEntry, PoolHistory, PoolHistoryEntry, PoolMemberSummary,
+    ProjectDto, ProjectPoolSummary, RunningWorkflowCount,
+};
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
@@ -63,27 +70,75 @@ const SHOW_RECENT_TOOLS: usize = 8;
 /// Error returned when the main agent tries to change cwd with `jush agent cwd`.
 const ROOT_CWD_REFUSAL: &str = "The main agent works in the conversation's directory; move the conversation with `jush device move` to work elsewhere.";
 
-/// Per-shard runtime state for subagent conversations.
+/// Resolved effective workflow governing a conversation now: either its
+/// project's active worker pool workflow or its own stored workflow choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EffectiveWorkflow {
+    ProjectPool {
+        project_id: ProjectId,
+        workflow_id: String,
+        is_worker: bool,
+    },
+    Conversation(WorkflowChoice),
+}
+
+impl EffectiveWorkflow {
+    pub(crate) fn choice(&self) -> WorkflowChoice {
+        match self {
+            Self::ProjectPool { workflow_id, .. } => WorkflowChoice::Workflow {
+                id: workflow_id.clone(),
+                worktree: false,
+            },
+            Self::Conversation(choice) => choice.clone(),
+        }
+    }
+}
+
+/// Errors returned by project worker pool HTTP operations.
+#[derive(Debug)]
+pub enum PoolSwitchError {
+    ProjectNotFound,
+    InvalidWorkflow(String),
+    DeviceUnavailable(String),
+    Storage(StorageError),
+}
+
+impl From<StorageError> for PoolSwitchError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// Per-shard runtime state for subagent and project worker pool conversations.
 ///
 /// Durable ownership, status, and numbering live in `subagent_conversations`.
 /// This struct holds only in-memory concurrency controls (in-flight `max_live`
-/// admission, per-subagent serialization) and warm indices for synchronous
-/// checks (`is_below`, live-children status, parent metadata invalidation).
+/// admission, per-subagent and per-project serialization) and warm indices for
+/// synchronous checks (`is_below`, live-children status, pool project status,
+/// and parent metadata invalidation).
 #[derive(Default)]
 pub(crate) struct SubagentRuntime {
     /// Spawns/reopens that passed `max_live` and have not yet committed to SQLite.
     admitted: Cell<usize>,
     /// Serializes reopen, rest-end, and abort transitions per subagent conversation.
     serial: KeyedSerialGate<ConversationId>,
+    /// Serializes project worker pool enable/switch/leave transitions per project.
+    pool_switches: KeyedSerialGate<ProjectId>,
+    /// Active `project_id -> pool_workflow_id` mirror hydrated on startup and
+    /// updated on every pool transition or project deletion.
+    active_pool_projects: RefCell<HashMap<ProjectId, String>>,
+    /// Live pool workers `conversation_id -> project_id` for O(1) synchronous
+    /// `Part::Projects` / Board metadata invalidation on phase changes.
+    live_pool_workers: RefCell<HashMap<ConversationId, ProjectId>>,
     /// Known `parent_conversation_id -> child_conversation_ids` edges (live or ended)
     /// for synchronous `SessionRuntime::is_below`.
     links: RefCell<HashMap<ConversationId, HashSet<ConversationId>>>,
     /// `child_conversation_id -> (root_conversation_id, spawner_conversation_id)`
     /// for synchronous status propagation when a subagent tree changes phase.
     parents: RefCell<HashMap<ConversationId, (Option<ConversationId>, Option<ConversationId>)>>,
-    /// Currently running subagents grouped by `root_conversation_id`.
+    /// Currently running non-pool subagents grouped by `root_conversation_id`.
     live_by_root: RefCell<HashMap<ConversationId, HashSet<ConversationId>>>,
-    /// Currently running subagents grouped by `spawner_conversation_id`.
+    /// Currently running non-pool subagents grouped by `spawner_conversation_id`.
     live_by_spawner: RefCell<HashMap<ConversationId, HashSet<ConversationId>>>,
     /// Subagent conversations with a pending direct-user UI turn (Send/Retry/etc.)
     /// waiting for `phase_changed` to admit the turn.
@@ -98,6 +153,35 @@ pub(crate) struct SubagentRuntime {
 }
 
 impl SubagentRuntime {
+    /// Updates the in-memory active pool workflow mirror for `project_id`.
+    pub(crate) fn set_active_pool_project(&self, project_id: ProjectId, workflow_id: Option<String>) {
+        let mut map = self.active_pool_projects.borrow_mut();
+        match workflow_id {
+            Some(wf) => {
+                map.insert(project_id, wf);
+            }
+            None => {
+                map.remove(&project_id);
+            }
+        }
+    }
+
+    /// Whether `sub` belongs to a project's currently active worker pool.
+    pub(crate) fn is_active_pool_subagent(&self, sub: &SubagentConversationRecord) -> bool {
+        let (Some(pid), Some(wf)) = (&sub.project_id, &sub.workflow_id) else {
+            return false;
+        };
+        self.active_pool_projects
+            .borrow()
+            .get(pid)
+            .is_some_and(|active| active == wf)
+    }
+
+    /// Returns the owning project id if `id` is tracked as a live pool worker.
+    pub(crate) fn pool_project_of(&self, id: &ConversationId) -> Option<ProjectId> {
+        self.live_pool_workers.borrow().get(id).cloned()
+    }
+
     /// Records static parent/child ancestry without modifying live sets.
     ///
     /// Read-only metadata projections call this so a stale snapshot read before
@@ -118,18 +202,30 @@ impl SubagentRuntime {
         }
     }
 
+    /// Replaces the entire active project pool map (used after project merges
+    /// or deletions to reconcile runtime tracking with SQLite).
+    pub(crate) fn replace_active_pool_projects(&self, map: HashMap<ProjectId, String>) {
+        *self.active_pool_projects.borrow_mut() = map;
+    }
+
+    /// Clears all live sets prior to rebuilding them from SQLite.
+    pub(crate) fn clear_live_sets(&self) {
+        self.live_pool_workers.borrow_mut().clear();
+        self.live_by_root.borrow_mut().clear();
+        self.live_by_spawner.borrow_mut().clear();
+    }
+
     /// Records parent/child relationships and live status for an authoritative
     /// state transition (`hydrate`, `spawn`, `reopen`, `end`, `abort`).
+    ///
+    /// Active pool workers are tracked in `live_pool_workers` rather than
+    /// `live_by_root` so they never block top-level conversations from resting,
+    /// editing, or archiving. `live_by_spawner` always records every live child
+    /// so a pool worker that spawns another worker and ends its turn still
+    /// waits for its child to finish (`has_live_children_sync`).
     pub(crate) fn remember_subagent(&self, sub: &SubagentConversationRecord) {
         self.remember_ancestry(sub);
         if sub.is_running() {
-            if let Some(root) = &sub.root_conversation_id {
-                self.live_by_root
-                    .borrow_mut()
-                    .entry(root.clone())
-                    .or_default()
-                    .insert(sub.conversation_id.clone());
-            }
             if let Some(spawner) = &sub.spawner_conversation_id {
                 self.live_by_spawner
                     .borrow_mut()
@@ -137,8 +233,52 @@ impl SubagentRuntime {
                     .or_default()
                     .insert(sub.conversation_id.clone());
             }
+            if self.is_active_pool_subagent(sub) {
+                self.remove_from_live_root(sub);
+                if let Some(pid) = &sub.project_id {
+                    self.live_pool_workers
+                        .borrow_mut()
+                        .insert(sub.conversation_id.clone(), pid.clone());
+                }
+            } else {
+                self.live_pool_workers
+                    .borrow_mut()
+                    .remove(&sub.conversation_id);
+                if let Some(root) = &sub.root_conversation_id {
+                    self.live_by_root
+                        .borrow_mut()
+                        .entry(root.clone())
+                        .or_default()
+                        .insert(sub.conversation_id.clone());
+                }
+            }
         } else {
             self.mark_ended(sub);
+        }
+    }
+
+    fn remove_from_live_root(&self, sub: &SubagentConversationRecord) {
+        if let Some(root) = &sub.root_conversation_id {
+            let mut map = self.live_by_root.borrow_mut();
+            if let Some(set) = map.get_mut(root) {
+                set.remove(&sub.conversation_id);
+                if set.is_empty() {
+                    map.remove(root);
+                }
+            }
+        }
+    }
+
+    fn remove_from_blocking_live_sets(&self, sub: &SubagentConversationRecord) {
+        self.remove_from_live_root(sub);
+        if let Some(spawner) = &sub.spawner_conversation_id {
+            let mut map = self.live_by_spawner.borrow_mut();
+            if let Some(set) = map.get_mut(spawner) {
+                set.remove(&sub.conversation_id);
+                if set.is_empty() {
+                    map.remove(spawner);
+                }
+            }
         }
     }
 
@@ -196,28 +336,15 @@ impl SubagentRuntime {
         self.profile_unavailable
             .borrow_mut()
             .remove(&sub.conversation_id);
-        if let Some(root) = &sub.root_conversation_id {
-            let mut map = self.live_by_root.borrow_mut();
-            if let Some(set) = map.get_mut(root) {
-                set.remove(&sub.conversation_id);
-                if set.is_empty() {
-                    map.remove(root);
-                }
-            }
-        }
-        if let Some(spawner) = &sub.spawner_conversation_id {
-            let mut map = self.live_by_spawner.borrow_mut();
-            if let Some(set) = map.get_mut(spawner) {
-                set.remove(&sub.conversation_id);
-                if set.is_empty() {
-                    map.remove(spawner);
-                }
-            }
-        }
+        self.live_pool_workers
+            .borrow_mut()
+            .remove(&sub.conversation_id);
+        self.remove_from_blocking_live_sets(sub);
     }
 
     /// Removes a deleted subagent from all in-memory maps.
     pub(crate) fn forget(&self, id: &ConversationId) {
+        self.live_pool_workers.borrow_mut().remove(id);
         if let Some((root, spawner)) = self.parents.borrow_mut().remove(id) {
             if let Some(root) = root {
                 if let Some(set) = self.live_by_root.borrow_mut().get_mut(&root) {
@@ -253,18 +380,36 @@ impl SubagentRuntime {
         self.parents.borrow().get(id).cloned()
     }
 
-    /// Synchronous check whether `conversation` currently has any live children
-    /// (as either root or direct spawner).
+    /// Synchronous check whether `conversation` currently has any live children.
+    ///
+    /// - For a subagent or pool worker (`parents` or `live_pool_workers` entry),
+    ///   any live child it spawned counts so waiting parent workers do not
+    ///   complete prematurely.
+    /// - For a top-level conversation, active pool workers are excluded so the
+    ///   top-level conversation never blocks on the shared project pool.
     pub(crate) fn has_live_children_sync(&self, conversation: &ConversationId) -> bool {
-        self.live_by_root
-            .borrow()
-            .get(conversation)
-            .is_some_and(|set| !set.is_empty())
-            || self
+        let is_subagent = self.parents.borrow().contains_key(conversation)
+            || self.live_pool_workers.borrow().contains_key(conversation);
+        if is_subagent {
+            return self
                 .live_by_spawner
                 .borrow()
                 .get(conversation)
-                .is_some_and(|set| !set.is_empty())
+                .is_some_and(|set| !set.is_empty());
+        }
+        if self
+            .live_by_root
+            .borrow()
+            .get(conversation)
+            .is_some_and(|set| !set.is_empty())
+        {
+            return true;
+        }
+        let pool_workers = self.live_pool_workers.borrow();
+        self.live_by_spawner
+            .borrow()
+            .get(conversation)
+            .is_some_and(|set| set.iter().any(|child| !pool_workers.contains_key(child)))
     }
 
     /// Synchronous descendant check (`node` is below `parent`).
@@ -483,6 +628,18 @@ impl AgentCoordinator for ShardAgentCoordinator {
             shard.running_children_for_compaction(&conversation_of(owner)).await
         })
     }
+
+    fn is_pool_mode<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(shard) = self.shard() else {
+                return false;
+            };
+            matches!(
+                shard.effective_workflow(&conversation_of(root)).await,
+                Ok(EffectiveWorkflow::ProjectPool { .. })
+            )
+        })
+    }
 }
 
 impl Shard {
@@ -490,17 +647,28 @@ impl Shard {
     /// shard startup so restart/cold-start checks stay accurate before any
     /// page opens a conversation.
     pub(crate) async fn hydrate_subagent_runtime(self: Rc<Self>) {
-        let Ok(live) = self
-            .services()
-            .control
+        let control = &self.services().control;
+        if let Ok(projects) = control.projects(self.user().clone()).await {
+            for project in projects {
+                if !project.deleted && let Some(wf) = project.pool_workflow_id {
+                    self.subagents().set_active_pool_project(project.id, Some(wf));
+                }
+            }
+        }
+        let Ok(live) = control
             .live_subagents_for_user(self.user().clone())
             .await
         else {
             return;
         };
         let mut roots = HashSet::new();
+        let mut pool_projects = HashSet::new();
         for sub in live {
-            if let Some(root) = &sub.root_conversation_id {
+            if self.subagents().is_active_pool_subagent(&sub) {
+                if let Some(pid) = &sub.project_id {
+                    pool_projects.insert(pid.clone());
+                }
+            } else if let Some(root) = &sub.root_conversation_id {
                 roots.insert(root.clone());
             }
             self.subagents().remember_subagent(&sub);
@@ -508,6 +676,86 @@ impl Shard {
         for root in roots {
             self.mark(Part::Conversation(root.clone()));
             self.mark(Part::Metadata(root));
+        }
+        if !pool_projects.is_empty() {
+            self.mark(Part::Projects);
+            self.mark(Part::ConversationOrder);
+        }
+    }
+
+    /// Resolves the effective workflow governing `id` now: its project's active
+    /// `pool_workflow_id` when in pool mode, else its own stored workflow choice.
+    pub(crate) async fn effective_workflow(
+        &self,
+        id: &ConversationId,
+    ) -> Result<EffectiveWorkflow, String> {
+        let control = &self.services().control;
+        let record = control
+            .conversation(id.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the conversation is gone".to_owned())?;
+        self.effective_workflow_for_record(&record).await
+    }
+
+    /// Resolves the effective workflow from an already-loaded `ConversationRecord`.
+    pub(crate) async fn effective_workflow_for_record(
+        &self,
+        record: &ConversationRecord,
+    ) -> Result<EffectiveWorkflow, String> {
+        self.effective_workflow_of(record)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Resolves the effective workflow from an already-loaded `ConversationRecord`,
+    /// preserving `StorageError`.
+    pub(crate) async fn effective_workflow_of(
+        &self,
+        record: &ConversationRecord,
+    ) -> Result<EffectiveWorkflow, StorageError> {
+        if let Some(pool) = &record.pool {
+            return Ok(EffectiveWorkflow::ProjectPool {
+                project_id: pool.project_id.clone(),
+                workflow_id: pool.workflow_id.clone(),
+                is_worker: true,
+            });
+        }
+        if record.subagent.is_some() {
+            return Ok(EffectiveWorkflow::Conversation(record.workflow.clone()));
+        }
+        if let Selection::Project { project_id, .. } = &record.target
+            && let Some(project) = self
+                .services()
+                .control
+                .project(project_id.clone())
+                .await?
+            && !project.deleted
+            && let Some(workflow_id) = project.pool_workflow_id
+        {
+            return Ok(EffectiveWorkflow::ProjectPool {
+                project_id: project.id,
+                workflow_id,
+                is_worker: false,
+            });
+        }
+        Ok(EffectiveWorkflow::Conversation(record.workflow.clone()))
+    }
+
+    /// The owning project of `record` (its active pool project, its subagent's
+    /// project, or its project target).
+    pub(crate) fn effective_project_of(record: &ConversationRecord) -> Option<ProjectId> {
+        if let Some(pool) = &record.pool {
+            return Some(pool.project_id.clone());
+        }
+        if let Some(sub) = &record.subagent
+            && let Some(project_id) = &sub.project_id
+        {
+            return Some(project_id.clone());
+        }
+        match &record.target {
+            Selection::Project { project_id, .. } => Some(project_id.clone()),
+            _ => None,
         }
     }
 
@@ -526,24 +774,39 @@ impl Shard {
             return Ok(None);
         };
         self.subagents().remember_ancestry(&sub);
-        let spawner_number = match &sub.spawner_conversation_id {
-            Some(spawner) if Some(spawner) != sub.root_conversation_id.as_ref() => control
-                .subagent_conversation(spawner.clone())
-                .await
-                .ok()
-                .flatten()
-                .map_or(0, |record| record.number),
-            _ => 0,
-        };
-        let model = control
+        let conv = control
             .conversation(id.clone())
             .await
-            .map_err(|error| error.to_string())?
-            .and_then(|record| record.model);
-        let preamble = format!(
-            "You are agent {} of this conversation, a subagent of agent {}: its messages reach you as user messages, and what you write reaches it.",
-            sub.number, spawner_number
-        );
+            .map_err(|error| error.to_string())?;
+        let model = conv.as_ref().and_then(|record| record.model.clone());
+        let in_pool = conv.as_ref().is_some_and(|record| record.pool.is_some());
+        let preamble = if in_pool {
+            let dispatcher = match &sub.spawner_conversation_id {
+                Some(spawner) => match control.subagent_conversation(spawner.clone()).await.ok().flatten() {
+                    Some(parent_sub) => format!("worker #{}", parent_sub.number),
+                    None => format!("conversation {spawner}"),
+                },
+                None => "the project".to_owned(),
+            };
+            format!(
+                "You are worker #{} in this project's worker pool, dispatched by {dispatcher}: its messages reach you as user messages, and what you write reaches it when you finish.",
+                sub.number
+            )
+        } else {
+            let spawner_number = match &sub.spawner_conversation_id {
+                Some(spawner) if Some(spawner) != sub.root_conversation_id.as_ref() => control
+                    .subagent_conversation(spawner.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(0, |record| record.number),
+                _ => 0,
+            };
+            format!(
+                "You are agent {} of this conversation, a subagent of agent {}: its messages reach you as user messages, and what you write reaches it.",
+                sub.number, spawner_number
+            )
+        };
         Ok(Some(AgentRootSetup {
             preamble,
             instructions: sub.instructions,
@@ -554,29 +817,55 @@ impl Shard {
         }))
     }
 
-    /// Whether `id` currently has any live child subagents (as root or spawner).
+    /// Whether `id` currently has any live blocking child subagents.
+    ///
+    /// Top-level conversations ignore active pool workers; a subagent or pool
+    /// worker always waits on live children it spawned directly.
     pub(crate) async fn has_live_children(&self, id: &ConversationId) -> bool {
         if self.subagents().has_live_children_sync(id) {
             return true;
         }
         let control = &self.services().control;
+        let is_subagent = control
+            .subagent_conversation(id.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if is_subagent {
+            return control
+                .live_children_of_spawner(id.clone())
+                .await
+                .is_ok_and(|live| !live.is_empty());
+        }
         if let Ok(live) = control.live_children_of_root(id.clone()).await
-            && !live.is_empty()
+            && live.iter().any(|sub| !self.subagents().is_active_pool_subagent(sub))
         {
             return true;
         }
         if let Ok(live) = control.live_children_of_spawner(id.clone()).await
-            && !live.is_empty()
+            && live.iter().any(|sub| !self.subagents().is_active_pool_subagent(sub))
         {
             return true;
         }
         false
     }
 
-    /// Whether `id` owns any subagents (live or ended), checking its root if
-    /// `id` is itself a subagent conversation.
+    /// Whether `id` owns any subagents (live or ended), checking its active
+    /// scope (project worker pool when in pool mode, else its root conversation).
     pub(crate) async fn has_any_subagents(&self, id: &ConversationId) -> bool {
         let control = &self.services().control;
+        if let Ok(EffectiveWorkflow::ProjectPool {
+            project_id,
+            workflow_id,
+            ..
+        }) = self.effective_workflow(id).await
+        {
+            return control
+                .subagents_for_project_workflow(project_id, workflow_id)
+                .await
+                .is_ok_and(|rows| !rows.is_empty());
+        }
         let root_id = match control.subagent_conversation(id.clone()).await {
             Ok(Some(sub)) => sub.root_conversation_id.unwrap_or_else(|| id.clone()),
             _ => id.clone(),
@@ -627,12 +916,22 @@ impl Shard {
             return Err("cannot spawn a subagent from an archived conversation".to_owned());
         }
 
+        let effective = self.effective_workflow_for_record(&caller_record).await?;
+        let pool_scope = match &effective {
+            EffectiveWorkflow::ProjectPool {
+                project_id,
+                workflow_id,
+                ..
+            } => Some((project_id.clone(), workflow_id.clone())),
+            EffectiveWorkflow::Conversation(_) => None,
+        };
         let caller_sub = control
             .subagent_conversation(caller.clone())
             .await
             .map_err(|error| error.to_string())?;
         let (
-            root_id,
+            root_id_opt,
+            profile_owner,
             depth,
             project_id,
             workflow_id,
@@ -644,34 +943,52 @@ impl Shard {
                 if !sub.can_spawn {
                     return Err("this subagent profile does not allow spawning subagents".to_owned());
                 }
-                let root_id = sub
-                    .root_conversation_id
-                    .clone()
-                    .unwrap_or_else(|| caller.clone());
-                let depth = control
-                    .subagent_depth(caller.clone())
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let depth = if pool_scope.is_some() {
+                    0
+                } else {
+                    control
+                        .subagent_depth(caller.clone())
+                        .await
+                        .map_err(|error| error.to_string())?
+                };
+                let (pid, wf) = match &pool_scope {
+                    Some((pid, wf)) => (Some(pid.clone()), Some(wf.clone())),
+                    None => (sub.project_id.clone(), sub.workflow_id.clone()),
+                };
+                let profile_owner = if pool_scope.is_some() {
+                    caller.clone()
+                } else {
+                    sub.root_conversation_id
+                        .clone()
+                        .unwrap_or_else(|| caller.clone())
+                };
                 (
-                    root_id,
+                    sub.root_conversation_id.clone(),
+                    profile_owner,
                     depth,
-                    sub.project_id.clone(),
-                    sub.workflow_id.clone(),
+                    pid,
+                    wf,
                     sub.context_limit.and_then(|v| u32::try_from(v).ok()),
                     sub.instructions.clone(),
                     sub.web_search,
                 )
             }
             None => {
-                let project_id = match &caller_record.target {
-                    Selection::Project { project_id, .. } => Some(project_id.clone()),
-                    _ => None,
+                let (pid, wf) = match &pool_scope {
+                    Some((pid, wf)) => (Some(pid.clone()), Some(wf.clone())),
+                    None => {
+                        let project_id = match &caller_record.target {
+                            Selection::Project { project_id, .. } => Some(project_id.clone()),
+                            _ => None,
+                        };
+                        let workflow_id = match &caller_record.workflow {
+                            WorkflowChoice::Workflow { id, .. } => Some(id.clone()),
+                            _ => None,
+                        };
+                        (project_id, workflow_id)
+                    }
                 };
-                let workflow_id = match &caller_record.workflow {
-                    WorkflowChoice::Workflow { id, .. } => Some(id.clone()),
-                    _ => None,
-                };
-                (caller.clone(), 0, project_id, workflow_id, None, None, true)
+                (Some(caller.clone()), caller.clone(), 0, pid, wf, None, None, true)
             }
         };
 
@@ -679,7 +996,7 @@ impl Shard {
         let setup = self
             .agent()
             .resolve_spawn_setup(
-                &root_of(&root_id),
+                &root_of(&profile_owner),
                 caller_model,
                 parent_context_limit,
                 parent_instructions,
@@ -689,25 +1006,29 @@ impl Shard {
             )
             .await?;
 
-        let new_depth = depth + 1;
-        if let Some(max_depth) = setup.limits.max_depth
-            && new_depth > max_depth.get() as usize
-        {
-            return Err(format!(
-                "subagent depth limit ({max_depth}) reached; do this work yourself or let an ancestor spawn it"
-            ));
+        // Flat project worker pool does not impose max_depth.
+        if pool_scope.is_none() {
+            let new_depth = depth + 1;
+            if let Some(max_depth) = setup.limits.max_depth
+                && new_depth > max_depth.get() as usize
+            {
+                return Err(format!(
+                    "subagent depth limit ({max_depth}) reached; do this work yourself or let an ancestor spawn it"
+                ));
+            }
         }
 
+        let max_live = setup.limits.max_live.map(|n| n.get() as usize);
         let running = control
             .running_subagent_count_for_user(self.user().clone())
             .await
             .map_err(|error| error.to_string())?;
         let in_flight = self.subagents().admitted.get();
-        if let Some(max_live) = setup.limits.max_live
-            && running + in_flight >= max_live.get() as usize
+        if let Some(limit) = max_live
+            && running + in_flight >= limit
         {
             return Err(format!(
-                "subagent limit ({max_live}) reached; wait for a running subagent to finish or abort one first"
+                "subagent limit ({limit}) reached; wait for a running subagent to finish or abort one first"
             ));
         }
         let _admit = LiveAdmitGuard::acquire(self.clone());
@@ -724,6 +1045,13 @@ impl Shard {
 
         let child_id = ConversationId::try_from(uuid::Uuid::new_v4().to_string())
             .expect("a UUID is not empty");
+        let child_workflow = match &pool_scope {
+            Some((_, wf)) => WorkflowChoice::Workflow {
+                id: wf.clone(),
+                worktree: false,
+            },
+            None => caller_record.workflow.clone(),
+        };
         let new = NewSubagentConversation {
             id: child_id.clone(),
             owner: self.user().clone(),
@@ -731,11 +1059,13 @@ impl Shard {
             title,
             target,
             model: Some(setup.child.model.clone()),
-            workflow: caller_record.workflow.clone(),
-            root_conversation_id: root_id.clone(),
+            workflow: child_workflow,
+            root_conversation_id: root_id_opt.clone(),
             spawner_conversation_id: caller.clone(),
             project_id,
             workflow_id,
+            expected_pool_workflow: pool_scope.clone(),
+            max_live,
             started_by_block_id: started_by,
             forked_from_number: None,
             profile: profile.clone(),
@@ -744,6 +1074,10 @@ impl Shard {
             context_limit: setup.child.context_limit.map(u64::from),
             instructions: setup.child.instructions.clone(),
         };
+        // Hold the child's serial gate across DB creation and initial prompt
+        // delivery so a concurrent pool switch cannot abort the committed row
+        // before `open_and_send_subagent` wakes its tree.
+        let _child_turn = self.subagents().serial.acquire(child_id.clone()).await;
         let sub = match control
             .create_subagent_conversation(new)
             .await
@@ -757,6 +1091,16 @@ impl Shard {
             }
             SubagentCreation::RootUnavailable => {
                 return Err("the parent conversation no longer exists".to_owned());
+            }
+            SubagentCreation::PoolChanged => {
+                return Err(
+                    "the project's worker pool workflow changed before the worker started".to_owned(),
+                );
+            }
+            SubagentCreation::LimitReached { limit, .. } => {
+                return Err(format!(
+                    "subagent limit ({limit}) reached; wait for a running subagent to finish or abort one first"
+                ));
             }
         };
         self.subagents().clear_direct_turn_intent(&child_id);
@@ -777,14 +1121,16 @@ impl Shard {
             self.notify_subagent_parents(&sub);
             return Err(error);
         }
+        drop(_child_turn);
 
         self.notify_subagent_parents(&sub);
         tracing::info!(
             event = "subagent.spawned",
-            root = %root_id,
+            root = ?root_id_opt,
             spawner = %caller,
             subagent = %child_id,
             number = sub.number,
+            pool = pool_scope.is_some(),
             profile = ?sub.profile,
             "spawned an independent subagent conversation"
         );
@@ -815,8 +1161,18 @@ impl Shard {
             .await
             .map_err(|error| error.to_string())?;
 
-        // `jush agent send parent "<message>"`
-        if target.trim().eq_ignore_ascii_case("parent") {
+        let effective = self.effective_workflow_for_record(&caller_record).await?;
+        let pool_scope = match &effective {
+            EffectiveWorkflow::ProjectPool {
+                project_id,
+                workflow_id,
+                ..
+            } => Some((project_id.clone(), workflow_id.clone())),
+            EffectiveWorkflow::Conversation(_) => None,
+        };
+
+        // `jush agent send parent "<message>"` (or `0` from a subagent/worker)
+        if target.trim().eq_ignore_ascii_case("parent") || (target.trim() == "0" && caller_sub.is_some()) {
             let Some(sub) = caller_sub else {
                 return Err("only a subagent can send to parent".to_owned());
             };
@@ -866,16 +1222,10 @@ impl Shard {
             });
         }
 
-        let number = parse_agent_number(&target)?;
-        let root_id = caller_sub
-            .as_ref()
-            .and_then(|sub| sub.root_conversation_id.clone())
-            .unwrap_or_else(|| caller.clone());
-        let (target_sub, _target_conv) = control
-            .subagent_by_root_number(root_id.clone(), number)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("no subagent #{number} in this conversation"))?;
+        let (target_sub, _target_conv) = self
+            .resolve_agent_target(caller, &caller_sub, &pool_scope, &target)
+            .await?;
+        let number = target_sub.number;
         let child_id = target_sub.conversation_id.clone();
         if child_id == *caller {
             return Err("cannot send a message to yourself".to_owned());
@@ -906,11 +1256,27 @@ impl Shard {
             });
         }
 
-        // Ended -> reopen for a new round (spawner only).
-        if current_sub.spawner_conversation_id.as_ref() != Some(caller) {
-            return Err(format!(
-                "agent {number} has ended; only its parent can go on with it"
-            ));
+        // Ended -> reopen for a new round (spawner only outside pool mode; any
+        // peer in the project pool may reopen any ended pool worker). After
+        // leaving pool mode, a worker that was last reopened by a peer top-level
+        // conversation returns to its `root_conversation_id`, so the root may
+        // continue it whenever its previous spawner was not a subagent.
+        if pool_scope.is_none() && current_sub.spawner_conversation_id.as_ref() != Some(caller) {
+            let root_owns_after_pool = caller_sub.is_none()
+                && current_sub.root_conversation_id.as_ref() == Some(caller)
+                && match &current_sub.spawner_conversation_id {
+                    Some(spawner) => control
+                        .subagent_conversation(spawner.clone())
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .is_none(),
+                    None => true,
+                };
+            if !root_owns_after_pool {
+                return Err(format!(
+                    "agent {number} has ended; only its parent can go on with it"
+                ));
+            }
         }
         // Recheck that a subagent spawner itself has not been aborted meanwhile.
         if caller_sub.is_some() {
@@ -923,6 +1289,14 @@ impl Shard {
             }
         }
 
+        let root_id = if pool_scope.is_some() {
+            caller.clone()
+        } else {
+            caller_sub
+                .as_ref()
+                .and_then(|sub| sub.root_conversation_id.clone())
+                .unwrap_or_else(|| caller.clone())
+        };
         let caller_model = self.current_model_of(caller, &caller_record).await?;
         let (parent_context_limit, parent_instructions, parent_web_search) = match &caller_sub {
             Some(sub) => (
@@ -961,8 +1335,13 @@ impl Shard {
             ));
         }
         let _admit = LiveAdmitGuard::acquire(self.clone());
+        let expected_pool = match &pool_scope {
+            Some((pid, wf)) => Some((pid.clone(), Some(wf.clone()))),
+            None => current_sub.project_id.clone().map(|pid| (pid, None)),
+        };
+        let _child_turn = self.subagents().serial.acquire(child_id.clone()).await;
 
-        let reopened = control
+        let reopened = match control
             .reopen_subagent_conversation(
                 child_id.clone(),
                 SubagentSetupUpdate {
@@ -974,11 +1353,22 @@ impl Shard {
                     model: Some(setup.child.model.clone()),
                     spawner_conversation_id: Some(caller.clone()),
                     started_by_block_id: started_by,
+                    expected_pool,
                 },
             )
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("subagent #{number} is already running"))?;
+        {
+            ReopenSubagent::Reopened(sub) => sub,
+            ReopenSubagent::NotEnded => {
+                return Err(format!("subagent #{number} is already running"));
+            }
+            ReopenSubagent::PoolChanged => {
+                return Err(
+                    "the project's worker pool workflow changed before the worker reopened".to_owned(),
+                );
+            }
+        };
         self.subagents().clear_direct_turn_intent(&child_id);
         self.subagents().take_direct_turn(&child_id);
         self.subagents().set_profile_unavailable(&child_id, false);
@@ -1010,6 +1400,7 @@ impl Shard {
             self.notify_subagent_parents(&reopened);
             return Err(error);
         }
+        drop(_child_turn);
 
         self.notify_subagent_parents(&reopened);
         tracing::info!(
@@ -1035,18 +1426,35 @@ impl Shard {
         all: bool,
     ) -> Result<Vec<AgentListRow>, String> {
         let control = &self.services().control;
-        let root_id = match control
-            .subagent_conversation(caller.clone())
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
-            None => caller.clone(),
+        let effective = self.effective_workflow(caller).await?;
+        let (_root_id, rows) = match effective {
+            EffectiveWorkflow::ProjectPool {
+                project_id,
+                workflow_id,
+                ..
+            } => {
+                let rows = control
+                    .subagents_for_project_workflow(project_id, workflow_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                (caller.clone(), rows)
+            }
+            EffectiveWorkflow::Conversation(_) => {
+                let root_id = match control
+                    .subagent_conversation(caller.clone())
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
+                    None => caller.clone(),
+                };
+                let rows = control
+                    .subagents_of_root(root_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                (root_id, rows)
+            }
         };
-        let rows = control
-            .subagents_of_root(root_id.clone())
-            .await
-            .map_err(|error| error.to_string())?;
         let number_by_id: HashMap<ConversationId, u64> = rows
             .iter()
             .map(|(sub, _)| (sub.conversation_id.clone(), sub.number))
@@ -1089,13 +1497,10 @@ impl Shard {
             } else {
                 (None, None, None)
             };
-            let spawner_number = sub.spawner_conversation_id.as_ref().map(|id| {
-                if *id == root_id {
-                    0
-                } else {
-                    number_by_id.get(id).copied().unwrap_or(0)
-                }
-            });
+            let spawner_number = sub
+                .spawner_conversation_id
+                .as_ref()
+                .map(|id| number_by_id.get(id).copied().unwrap_or(0));
             let profile_unavailable = sub.is_running()
                 && self.subagents().is_profile_unavailable(&sub.conversation_id);
             out.push(AgentListRow {
@@ -1124,21 +1529,27 @@ impl Shard {
         caller: &ConversationId,
         target: String,
     ) -> Result<AgentShown, String> {
-        let number = parse_agent_number(&target)?;
         let control = &self.services().control;
-        let root_id = match control
+        let caller_sub = control
             .subagent_conversation(caller.clone())
             .await
-            .map_err(|error| error.to_string())?
-        {
-            Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
-            None => caller.clone(),
+            .map_err(|error| error.to_string())?;
+        let effective = self.effective_workflow(caller).await?;
+        let pool_scope = match &effective {
+            EffectiveWorkflow::ProjectPool {
+                project_id,
+                workflow_id,
+                ..
+            } => Some((project_id.clone(), workflow_id.clone())),
+            EffectiveWorkflow::Conversation(_) => None,
         };
-        let (sub, conv) = control
-            .subagent_by_root_number(root_id.clone(), number)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("no subagent #{number} in this conversation"))?;
+        let (sub, conv) = self
+            .resolve_agent_target(caller, &caller_sub, &pool_scope, &target)
+            .await?;
+        let root_id = sub
+            .root_conversation_id
+            .clone()
+            .unwrap_or_else(|| caller.clone());
         let parent = match &sub.spawner_conversation_id {
             Some(spawner) if *spawner != root_id => control
                 .subagent_conversation(spawner.clone())
@@ -1294,32 +1705,51 @@ impl Shard {
     }
 
     /// Aborts one or more subagents requested via `jush agent abort`.
-    /// Only the spawning session may abort its own running children.
+    /// Outside pool mode, only the spawning session may abort its own running
+    /// children; inside project worker pool mode, any conversation or worker in
+    /// the project may abort any other running worker in the pool.
     async fn abort_subagents_by_caller(
         &self,
         caller: &ConversationId,
         targets: Vec<String>,
     ) -> Result<Vec<AgentAborted>, String> {
         let control = &self.services().control;
-        let root_id = match control
+        let caller_sub = control
             .subagent_conversation(caller.clone())
             .await
-            .map_err(|error| error.to_string())?
-        {
-            Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
-            None => caller.clone(),
+            .map_err(|error| error.to_string())?;
+        let effective = self.effective_workflow(caller).await?;
+        let pool_scope = match &effective {
+            EffectiveWorkflow::ProjectPool {
+                project_id,
+                workflow_id,
+                ..
+            } => Some((project_id.clone(), workflow_id.clone())),
+            EffectiveWorkflow::Conversation(_) => None,
         };
         let mut ids = Vec::with_capacity(targets.len());
         for target in targets {
-            let number = parse_agent_number(&target)?;
-            let Some((sub, _)) = control
-                .subagent_by_root_number(root_id.clone(), number)
+            let (sub, _) = match self
+                .resolve_agent_target(caller, &caller_sub, &pool_scope, &target)
                 .await
-                .map_err(|error| error.to_string())?
-            else {
-                return Err("not one of your running children".to_owned());
+            {
+                Ok(found) => found,
+                Err(_) if pool_scope.is_none() => {
+                    return Err("not one of your running children".to_owned());
+                }
+                Err(err) => return Err(err),
             };
-            if !sub.is_running() || sub.spawner_conversation_id.as_ref() != Some(caller) {
+            if sub.conversation_id == *caller {
+                return Err("cannot abort yourself".to_owned());
+            }
+            if !sub.is_running() {
+                return Err(if pool_scope.is_some() {
+                    format!("worker #{} is not running", sub.number)
+                } else {
+                    "not one of your running children".to_owned()
+                });
+            }
+            if pool_scope.is_none() && sub.spawner_conversation_id.as_ref() != Some(caller) {
                 return Err("not one of your running children".to_owned());
             }
             ids.push(sub.conversation_id);
@@ -1331,6 +1761,50 @@ impl Shard {
             }
         }
         Ok(aborted)
+    }
+
+    /// Resolves a target string (`1`, `#1`, or a conversation id in pool mode)
+    /// against `caller`'s active scope.
+    async fn resolve_agent_target(
+        &self,
+        caller: &ConversationId,
+        caller_sub: &Option<SubagentConversationRecord>,
+        pool_scope: &Option<(ProjectId, String)>,
+        target: &str,
+    ) -> Result<(SubagentConversationRecord, ConversationRecord), String> {
+        let control = &self.services().control;
+        if let Some((project_id, workflow_id)) = pool_scope {
+            let trimmed = target.trim();
+            if let Ok(number) = parse_agent_number(trimmed) {
+                return control
+                    .subagent_by_project_workflow_number(
+                        project_id.clone(),
+                        workflow_id.clone(),
+                        number,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("no worker #{number} in this project's pool"));
+            }
+            if let Ok(cid) = ConversationId::try_from(trimmed) {
+                return control
+                    .subagent_by_project_workflow_id(project_id.clone(), workflow_id.clone(), cid)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("no worker {trimmed} in this project's pool"));
+            }
+            return Err(format!("invalid worker id '{trimmed}'"));
+        }
+        let number = parse_agent_number(target)?;
+        let root_id = caller_sub
+            .as_ref()
+            .and_then(|sub| sub.root_conversation_id.clone())
+            .unwrap_or_else(|| caller.clone());
+        control
+            .subagent_by_root_number(root_id, number)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("no subagent #{number} in this conversation"))
     }
 
     /// Stops all live subagents below `owner` (top-level conversation or middle
@@ -1433,6 +1907,7 @@ impl Shard {
     ) -> LocalBoxFuture<'a, Result<Option<AgentAborted>, String>> {
         Box::pin(async move {
             let _turn = self.subagents().serial.acquire(child_id.clone()).await;
+            let _ = self.subagents().take_direct_turn_intent(child_id);
             let control = &self.services().control;
             let Some(ended) = control
                 .end_subagent_conversation(child_id.clone(), SubagentOutcome::Aborted, None)
@@ -1441,13 +1916,17 @@ impl Shard {
             else {
                 return Ok(None);
             };
+            let was_pool_worker = self.subagents().is_active_pool_subagent(&ended);
             self.subagents().mark_ended(&ended);
             self.agent()
                 .abort_root_completely(&root_of(child_id))
                 .await;
 
-            // Cascade stop any live children spawned by this subagent silently.
-            if let Ok(grandchildren) = control.live_children_of_spawner(child_id.clone()).await {
+            // Outside flat pool mode, cascade-stop any live children spawned by
+            // this subagent silently. In pool mode, workers are flat peers.
+            if !was_pool_worker
+                && let Ok(grandchildren) = control.live_children_of_spawner(child_id.clone()).await
+            {
                 for grand in grandchildren {
                     let _ = self.abort_subagent(&grand.conversation_id, false).await;
                 }
@@ -1599,7 +2078,14 @@ impl Shard {
             if current.is_running() {
                 return;
             }
-            if shard.agent().tree(&root_of(&child_id)).is_none() {
+            // Re-check liveness after acquiring `_turn`: an abort or a fast
+            // turn that already settled while we waited must not reopen the
+            // subagent into a spurious next round.
+            if !shard
+                .agent()
+                .tree(&root_of(&child_id))
+                .is_some_and(|tree| tree.is_running())
+            {
                 return;
             }
             let model = control
@@ -1617,8 +2103,9 @@ impl Shard {
                 model,
                 spawner_conversation_id: None,
                 started_by_block_id: None,
+                expected_pool: None,
             };
-            if let Ok(Some(reopened)) = control
+            if let Ok(ReopenSubagent::Reopened(reopened)) = control
                 .reopen_subagent_conversation(child_id.clone(), update)
                 .await
             {
@@ -1694,6 +2181,15 @@ impl Shard {
     /// stored setup, live model, commands, and `profile_unavailable` state.
     pub(crate) async fn refresh_live_subagent_profiles(&self, root_id: &ConversationId) {
         let control = &self.services().control;
+        // A rootless pool worker whose own conversation received a workflow
+        // watch event refreshes itself directly.
+        if let Ok(Some(own)) = control.subagent_conversation(root_id.clone()).await
+            && own.is_running()
+            && own.root_conversation_id.is_none()
+        {
+            self.refresh_rootless_pool_worker(&own).await;
+            return;
+        }
         let Ok(live) = control.live_children_of_root(root_id.clone()).await else {
             return;
         };
@@ -1763,6 +2259,31 @@ impl Shard {
                 .spawner_conversation_id
                 .clone()
                 .unwrap_or_else(|| root_id.clone());
+            if !parent_states.contains_key(&spawner_id) {
+                // In pool mode a peer top-level conversation can spawn or
+                // reopen a worker rooted elsewhere: look up its own model so
+                // workflow refreshes do not overwrite the worker's model with
+                // `root_id`'s.
+                let peer_model = match control.conversation(spawner_id.clone()).await {
+                    Ok(Some(peer_rec)) => self
+                        .current_model_of(&spawner_id, &peer_rec)
+                        .await
+                        .ok()
+                        .or_else(|| conv.model.clone()),
+                    _ => conv.model.clone(),
+                };
+                if let Some(model) = peer_model {
+                    parent_states.insert(
+                        spawner_id.clone(),
+                        ParentState {
+                            model,
+                            context_limit: None,
+                            instructions: None,
+                            web_search: true,
+                        },
+                    );
+                }
+            }
             let parent = match parent_states.get(&spawner_id) {
                 Some(state) => state,
                 None => parent_states.get(root_id).expect("root state inserted"),
@@ -1814,6 +2335,7 @@ impl Shard {
                             model: Some(setup.child.model.clone()),
                             spawner_conversation_id: None,
                             started_by_block_id: None,
+                            expected_pool: None,
                         };
                         let _ = control
                             .update_subagent_setup(sub.conversation_id.clone(), update)
@@ -1846,23 +2368,98 @@ impl Shard {
         }
     }
 
-    /// Re-evaluates all running subagents across all roots for this user when
-    /// user-level profiles change.
+    /// Re-evaluates all running subagents across all roots (and any rootless
+    /// pool workers whose originating root was deleted) for this user when
+    /// user-level profiles or project workflows change.
     pub(crate) async fn refresh_all_live_subagent_profiles(&self) {
-        let Ok(live) = self
-            .services()
-            .control
+        let control = &self.services().control;
+        let Ok(live) = control
             .live_subagents_for_user(self.user().clone())
             .await
         else {
             return;
         };
-        let roots: HashSet<ConversationId> = live
-            .into_iter()
-            .filter_map(|sub| sub.root_conversation_id)
-            .collect();
+        let mut roots: HashSet<ConversationId> = HashSet::new();
+        let mut rootless: Vec<SubagentConversationRecord> = Vec::new();
+        for sub in live {
+            if let Some(root_id) = sub.root_conversation_id {
+                roots.insert(root_id);
+            } else {
+                rootless.push(sub);
+            }
+        }
         for root_id in roots {
             self.refresh_live_subagent_profiles(&root_id).await;
+        }
+        for sub in rootless {
+            self.refresh_rootless_pool_worker(&sub).await;
+        }
+    }
+
+    async fn refresh_rootless_pool_worker(&self, sub: &SubagentConversationRecord) {
+        let control = &self.services().control;
+        let Ok(Some(conv)) = control.conversation(sub.conversation_id.clone()).await else {
+            return;
+        };
+        let Some(base_model) = conv.model.clone() else {
+            return;
+        };
+        let resolved = self
+            .agent()
+            .resolve_spawn_setup(
+                &root_of(&sub.conversation_id),
+                base_model,
+                None,
+                None,
+                true,
+                sub.profile.as_deref(),
+                SetupFor::Reopen,
+            )
+            .await;
+        match resolved {
+            Err(_) => {
+                self.subagents()
+                    .set_profile_unavailable(&sub.conversation_id, true);
+                self.notify_subagent_parents(sub);
+            }
+            Ok(setup) => {
+                self.subagents()
+                    .set_profile_unavailable(&sub.conversation_id, false);
+                let new_limit = setup.child.context_limit.map(u64::from);
+                let changed = sub.can_spawn != setup.child.can_spawn_subagents
+                    || sub.web_search != setup.child.web_search
+                    || sub.context_limit != new_limit
+                    || sub.instructions != setup.child.instructions
+                    || conv.model.as_ref() != Some(&setup.child.model);
+                if changed {
+                    let update = SubagentSetupUpdate {
+                        profile: sub.profile.clone(),
+                        can_spawn: setup.child.can_spawn_subagents,
+                        web_search: setup.child.web_search,
+                        context_limit: new_limit,
+                        instructions: setup.child.instructions.clone(),
+                        model: Some(setup.child.model.clone()),
+                        spawner_conversation_id: None,
+                        started_by_block_id: None,
+                        expected_pool: None,
+                    };
+                    let _ = control
+                        .update_subagent_setup(sub.conversation_id.clone(), update)
+                        .await;
+                    let child_root = root_of(&sub.conversation_id);
+                    if self.agent().tree(&child_root).is_some() {
+                        if let Ok(Some(switch)) = self
+                            .agent()
+                            .prepare_switch(&child_root, setup.child.model.clone())
+                            .await
+                        {
+                            self.agent().switch_model(&child_root, switch).await;
+                        }
+                        let _ = self.agent().adopt_tree_commands(&child_root).await;
+                    }
+                    self.notify_subagent_parents(sub);
+                }
+            }
         }
     }
 
@@ -2068,6 +2665,38 @@ impl Shard {
         }
     }
 
+    /// Builds lightweight cost entries and conversation ids for every subagent
+    /// rooted in `owner_id`, used when `pool_mode` hides the per-conversation
+    /// `subagents` list so the context card totals and `first_call_at` stay
+    /// consistent with `jush conversation cost`.
+    pub(crate) async fn subagent_cost_entries(
+        &self,
+        owner_id: &ConversationId,
+    ) -> Result<(Vec<SubagentCostEntry>, Vec<ConversationId>), StorageError> {
+        let control = &self.services().control;
+        let rows = self.descendant_subagents_of(owner_id).await?;
+        if rows.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let ids: Vec<ConversationId> = rows
+            .iter()
+            .map(|(sub, _)| sub.conversation_id.clone())
+            .collect();
+        let costs = control.conversation_root_costs(ids.clone()).await?;
+        let entries = rows
+            .into_iter()
+            .map(|(sub, _)| {
+                let cost = costs.get(&sub.conversation_id).cloned().unwrap_or_default();
+                SubagentCostEntry {
+                    number: sub.number,
+                    profile: sub.profile,
+                    cost,
+                }
+            })
+            .collect();
+        Ok((entries, ids))
+    }
+
     /// Builds `ConversationMetadata.subagents` for a top-level conversation or
     /// for a middle subagent that spawned its own children.
     pub(crate) async fn subagent_summaries(
@@ -2245,10 +2874,24 @@ impl Shard {
         })
     }
 
-    /// Marks metadata and sidebar summary dirty for `sub`'s own conversation
-    /// and its parent/root conversations.
+    /// Marks metadata and sidebar summary dirty for `sub`'s own conversation,
+    /// its parent/root conversations, and (when in active pool mode) the
+    /// project's pool list, summary, and peer metadata.
     pub(crate) fn notify_subagent_parents(&self, sub: &SubagentConversationRecord) {
+        self.mark(Part::Conversation(sub.conversation_id.clone()));
         self.mark(Part::Metadata(sub.conversation_id.clone()));
+        if self.subagents().is_active_pool_subagent(sub) {
+            self.mark(Part::ConversationOrder);
+            self.mark(Part::Projects);
+            if let Some(project_id) = sub.project_id.clone() {
+                self.mark_project_pool_metadata_async(project_id);
+            }
+            return;
+        }
+        if sub.project_id.is_some() {
+            // Keep `ProjectDto.running_subagents` fresh for Enable Pool warnings.
+            self.mark(Part::Projects);
+        }
         if let Some(root) = &sub.root_conversation_id {
             self.mark(Part::Metadata(root.clone()));
             self.mark(Part::Conversation(root.clone()));
@@ -2258,6 +2901,613 @@ impl Shard {
         {
             self.mark(Part::Metadata(spawner.clone()));
         }
+    }
+
+    /// Schedules metadata invalidation for all conversations in `project_id`
+    /// so live Board `subagent` cells and `poolAgents` update immediately.
+    pub(crate) fn mark_project_pool_metadata_async(&self, project_id: ProjectId) {
+        let shard = self.this();
+        self.tasks().spawn_local(async move {
+            shard.mark_project_pool_metadata(&project_id).await;
+        });
+    }
+
+    /// Marks `Part::Metadata` dirty for every top-level conversation and active
+    /// pool worker belonging to `project_id`.
+    pub(crate) async fn mark_project_pool_metadata(&self, project_id: &ProjectId) {
+        let control = &self.services().control;
+        if let Ok(convs) = control
+            .project_top_level_conversation_ids(self.user().clone(), project_id.clone())
+            .await
+        {
+            for cid in convs {
+                self.mark(Part::Metadata(cid));
+            }
+        }
+        if let Ok(Some(project)) = control.project(project_id.clone()).await
+            && let Some(wf) = project.pool_workflow_id
+            && let Ok(workers) = control
+                .pool_agent_rows_for_project_workflow(project_id.clone(), wf)
+                .await
+        {
+            for (sub, _) in workers {
+                self.mark(Part::Metadata(sub.conversation_id));
+            }
+        }
+    }
+
+    /// Reconciles in-memory project pool tracking with SQLite after project
+    /// merges, device removals, or home resolution, aborting any running
+    /// subagents that no longer match their merged project's active pool.
+    pub(crate) async fn reconcile_project_pools_runtime(&self) {
+        let control = &self.services().control;
+        let Ok(projects) = control.projects(self.user().clone()).await else {
+            return;
+        };
+        let mut active: HashMap<ProjectId, String> = HashMap::new();
+        for proj in projects {
+            if let Some(wf) = proj.pool_workflow_id {
+                active.insert(proj.id, wf);
+            }
+        }
+        self.subagents().replace_active_pool_projects(active.clone());
+        self.subagents().clear_live_sets();
+
+        let Ok(live) = control.live_subagents_for_user(self.user().clone()).await else {
+            self.mark(Part::Projects);
+            self.mark(Part::ConversationOrder);
+            return;
+        };
+        let mut to_abort: Vec<ConversationId> = Vec::new();
+        for sub in live {
+            if let Some(pid) = &sub.project_id
+                && let Some(pool_wf) = active.get(pid)
+                && sub.workflow_id.as_deref() != Some(pool_wf.as_str())
+            {
+                to_abort.push(sub.conversation_id);
+                continue;
+            }
+            self.subagents().remember_subagent(&sub);
+        }
+        if !to_abort.is_empty() {
+            let _ = control.forget_wakes_for_conversations(to_abort.clone()).await;
+            for cid in to_abort {
+                let _ = self.abort_subagent(&cid, false).await;
+            }
+        }
+        self.mark(Part::Projects);
+        self.mark(Part::ConversationOrder);
+    }
+
+    /// Enriches a slice of `ProjectRecord`s with live `ProjectPoolSummary`
+    /// values (workflow display name/unavailable status, running count,
+    /// working indicator, history count, and per-workflow live subagent counts).
+    pub(crate) async fn enrich_project_dtos(
+        &self,
+        projects: Vec<ProjectRecord>,
+    ) -> Result<Vec<ProjectDto>, StorageError> {
+        let control = &self.services().control;
+        let overview = control.pool_overview_for_user(self.user().clone()).await?;
+        let running_by_wf = control
+            .running_subagents_by_project_workflow(self.user().clone())
+            .await?;
+        let mut out = Vec::with_capacity(projects.len());
+        for project in projects {
+            out.push(
+                self.enrich_one_project_dto(project, &overview, &running_by_wf)
+                    .await,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Enriches a single `ProjectRecord` into a `ProjectDto`.
+    pub async fn project_dto(&self, project: ProjectRecord) -> Result<ProjectDto, StorageError> {
+        let control = &self.services().control;
+        let overview = control.pool_overview_for_user(self.user().clone()).await?;
+        let running_by_wf = control
+            .running_subagents_by_project_workflow(self.user().clone())
+            .await?;
+        Ok(self
+            .enrich_one_project_dto(project, &overview, &running_by_wf)
+            .await)
+    }
+
+    /// Lists all non-deleted projects of this user as enriched `ProjectDto`s.
+    pub async fn project_dtos(&self) -> Result<Vec<ProjectDto>, StorageError> {
+        let projects = self
+            .services()
+            .control
+            .projects(self.user().clone())
+            .await?;
+        self.enrich_project_dtos(projects).await
+    }
+
+    async fn enrich_one_project_dto(
+        &self,
+        project: ProjectRecord,
+        overview: &HashMap<ProjectId, (Vec<ConversationId>, u32)>,
+        running_by_wf: &HashMap<ProjectId, Vec<(Option<String>, u32)>>,
+    ) -> ProjectDto {
+        let pool_wf = project.pool_workflow_id.clone();
+        let project_id = project.id.clone();
+        let (workflow_name, unavailable) = match &pool_wf {
+            Some(wf_id) => self.cached_project_pool_workflow_info(&project, wf_id).await,
+            None => (None, None),
+        };
+        let mut dto = project.dto();
+        if let Some(counts) = running_by_wf.get(&project_id) {
+            dto.running_subagents = counts
+                .iter()
+                .map(|(wf_id, count)| RunningWorkflowCount {
+                    workflow_id: wf_id.clone(),
+                    count: *count,
+                })
+                .collect();
+        }
+        if let Some(wf_id) = pool_wf {
+            let (running_ids, history_count) = overview
+                .get(&project_id)
+                .map(|(ids, hist)| (ids.as_slice(), *hist))
+                .unwrap_or((&[], 0));
+            let working = running_ids.iter().any(|cid| {
+                self.agent()
+                    .tree(&root_of(cid))
+                    .is_some_and(|tree| tree.is_running())
+            });
+            dto.pool = Some(ProjectPoolSummary {
+                workflow_id: wf_id,
+                workflow_name,
+                unavailable,
+                running_count: u32::try_from(running_ids.len()).unwrap_or(u32::MAX),
+                working,
+                history_count,
+            });
+        }
+        dto
+    }
+
+    async fn cached_project_pool_workflow_info(
+        &self,
+        project: &ProjectRecord,
+        workflow_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        if let Some(found) = self
+            .project_files()
+            .workflows
+            .held(&project.device, project.path.clone())
+        {
+            return workflow_info_from(&found, workflow_id);
+        }
+        if let Ok(Some(stored)) = self
+            .services()
+            .control
+            .device_workflows(project.device.clone(), project.path.clone())
+            .await
+        {
+            if let Some(reason) = stored.list.unavailable {
+                return (None, Some(reason));
+            }
+            if let Some(wf) = stored.list.workflows.into_iter().find(|w| w.id == workflow_id) {
+                if let Some(reason) = wf.unavailable {
+                    return (wf.name, Some(reason));
+                }
+                if !wf.pool {
+                    return (
+                        wf.name,
+                        Some(format!(
+                            "workflow \"{workflow_id}\" no longer enables a worker pool"
+                        )),
+                    );
+                }
+                return (wf.name, None);
+            }
+            return (
+                None,
+                Some("it is no longer in the project's .jush/workflows/".to_owned()),
+            );
+        }
+        (None, None)
+    }
+
+    /// Computes `(pool_mode, pool_member, pool_agents)` for `ConversationMetadata`.
+    pub(crate) async fn pool_metadata(
+        &self,
+        record: &ConversationRecord,
+        effective: &EffectiveWorkflow,
+    ) -> Result<(bool, Option<PoolMemberSummary>, Vec<PoolAgentEntry>), StorageError> {
+        let EffectiveWorkflow::ProjectPool {
+            project_id,
+            workflow_id,
+            ..
+        } = effective
+        else {
+            return Ok((false, None, Vec::new()));
+        };
+        let rows = self
+            .services()
+            .control
+            .pool_agent_rows_for_project_workflow(project_id.clone(), workflow_id.clone())
+            .await?;
+        let mut pool_agents = Vec::with_capacity(rows.len());
+        for (sub, title) in rows {
+            let running = sub.is_running();
+            let working = running
+                && self
+                    .agent()
+                    .tree(&root_of(&sub.conversation_id))
+                    .is_some_and(|tree| tree.is_running());
+            pool_agents.push(PoolAgentEntry {
+                number: sub.number,
+                conversation_id: sub.conversation_id,
+                title: title.unwrap_or_default(),
+                profile: sub.profile,
+                running,
+                working,
+                outcome: sub.outcome.map(SubagentOutcome::to_pool_outcome),
+                started_at: sub.started_at,
+                ended_at: sub.ended_at,
+            });
+        }
+        Ok((true, record.pool.clone(), pool_agents))
+    }
+
+    /// Confirmed project-wide Worker Pool transition (`PUT /projects/:id/pool`):
+    /// enables, switches, or leaves pool mode.
+    pub async fn set_project_pool(
+        &self,
+        project_id: &ProjectId,
+        target_workflow_id: Option<String>,
+        initiating: Option<InitiatingWorkflowChoice>,
+    ) -> Result<ProjectDto, PoolSwitchError> {
+        let _gate = self
+            .subagents()
+            .pool_switches
+            .acquire(project_id.clone())
+            .await;
+        let control = &self.services().control;
+        let project = control
+            .project(project_id.clone())
+            .await?
+            .filter(|p| p.user == *self.user() && !p.deleted)
+            .ok_or(PoolSwitchError::ProjectNotFound)?;
+
+        // Validate target workflow when enabling or switching.
+        if let Some(ref wf_id) = target_workflow_id {
+            let workflows = self
+                .project_workflows_for_project(&project)
+                .await
+                .map_err(PoolSwitchError::DeviceUnavailable)?;
+            let Some(file) = workflows.get(wf_id) else {
+                return Err(PoolSwitchError::InvalidWorkflow(format!(
+                    "Workflow \"{wf_id}\" was not found in this project's .jush/workflows/"
+                )));
+            };
+            if let Some(reason) = file.reason() {
+                return Err(PoolSwitchError::InvalidWorkflow(format!(
+                    "Workflow \"{wf_id}\" cannot be used: {reason}"
+                )));
+            }
+            if !file.read.as_ref().is_ok_and(|wf| wf.pool) {
+                return Err(PoolSwitchError::InvalidWorkflow(format!(
+                    "Workflow \"{wf_id}\" does not declare `pool: true`"
+                )));
+            }
+        }
+
+        // Validate initiating workflow choice when leaving pool mode.
+        let initiating_pair = if target_workflow_id.is_none() {
+            if let Some(init) = initiating {
+                if let WorkflowChoice::Workflow { ref id, worktree } = init.choice {
+                    if !worktree && project.pool_workflow_id.as_deref() == Some(id.as_str()) {
+                        return Err(PoolSwitchError::InvalidWorkflow(format!(
+                            "Workflow \"{id}\" enables a worker pool and cannot be chosen when leaving pool mode"
+                        )));
+                    }
+                    let is_pool = if worktree {
+                        self.project_workflows(&init.conversation_id, true)
+                            .await
+                            .ok()
+                            .is_some_and(|wfs| {
+                                wfs.get(id)
+                                    .is_some_and(|file| file.read.as_ref().is_ok_and(|wf| wf.pool))
+                            })
+                    } else {
+                        match self.project_workflows_for_project(&project).await {
+                            Ok(workflows) => workflows
+                                .get(id)
+                                .is_some_and(|file| file.read.as_ref().is_ok_and(|wf| wf.pool)),
+                            Err(_) => control
+                                .device_workflows(project.device.clone(), project.path.clone())
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|stored| {
+                                    stored
+                                        .list
+                                        .workflows
+                                        .iter()
+                                        .any(|wf| wf.id == *id && wf.pool)
+                                }),
+                        }
+                    };
+                    if is_pool {
+                        return Err(PoolSwitchError::InvalidWorkflow(format!(
+                            "Workflow \"{id}\" enables a worker pool and cannot be chosen when leaving pool mode"
+                        )));
+                    }
+                }
+                Some((init.conversation_id, init.choice))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Commit the pool transition (and board carryover on enter / initiating
+        // conversation update on leave) atomically FIRST so no concurrent spawn
+        // or reopen can commit under the old pool state while we sweep workers.
+        let updated = match control
+            .set_project_pool_workflow(
+                self.user().clone(),
+                project_id.clone(),
+                target_workflow_id.clone(),
+                initiating_pair,
+            )
+            .await?
+        {
+            SetProjectPoolOutcome::Updated(updated) => updated,
+            SetProjectPoolOutcome::NotFound => return Err(PoolSwitchError::ProjectNotFound),
+            SetProjectPoolOutcome::InvalidInitiatingConversation => {
+                return Err(PoolSwitchError::InvalidWorkflow(
+                    "The initiating conversation is no longer an active top-level conversation in this project"
+                        .to_owned(),
+                ));
+            }
+        };
+        self.subagents()
+            .set_active_pool_project(project_id.clone(), target_workflow_id.clone());
+
+        // Now sweep and stop any running subagents that do not belong to the
+        // destination pool workflow (on enter/switch to W, keep live subagents
+        // already on W running seamlessly; on leave, stop all running workers
+        // of the departing pool workflow).
+        let keep_workflow: Option<&str> = match (&project.pool_workflow_id, &target_workflow_id) {
+            (_, Some(target)) => Some(target.as_str()),
+            (Some(_), None) => None,
+            (None, None) => None,
+        };
+        let should_stop = project.pool_workflow_id.is_some() || target_workflow_id.is_some();
+        if should_stop {
+            let stop_only_pool_wf = if target_workflow_id.is_none() {
+                project.pool_workflow_id.as_deref()
+            } else {
+                None
+            };
+            self.abort_project_live_subagents(project_id, keep_workflow, stop_only_pool_wf, false)
+                .await?;
+        }
+
+        // Move any surviving live subagents of `(project_id, target_workflow)`
+        // from blocking root sets into `live_pool_workers` and unblock only
+        // top-level parents (nested waiting subagents must stay waiting on
+        // their own live children).
+        if let Some(ref wf_id) = target_workflow_id
+            && let Ok(live_workers) = control.running_subagents_for_project(project_id.clone()).await
+        {
+            let mut unblocked_parents = HashSet::new();
+            for (sub, _) in live_workers {
+                if sub.workflow_id.as_deref() == Some(wf_id.as_str()) {
+                    if let Some(root) = &sub.root_conversation_id {
+                        unblocked_parents.insert(root.clone());
+                    }
+                    if let Some(spawner) = &sub.spawner_conversation_id
+                        && control
+                            .subagent_conversation(spawner.clone())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_none()
+                    {
+                        unblocked_parents.insert(spawner.clone());
+                    }
+                    self.subagents().remember_subagent(&sub);
+                    let _ = self.agent().adopt_tree_commands(&root_of(&sub.conversation_id)).await;
+                }
+            }
+            for parent in unblocked_parents {
+                self.settle_parent_if_waiting(&parent);
+            }
+        }
+
+        // Refresh commands & metadata for every live conversation in the project
+        // so `jush agent` capabilities, Board, and pool UI update immediately.
+        let project_convs = control
+            .project_top_level_conversation_ids(self.user().clone(), project_id.clone())
+            .await
+            .unwrap_or_default();
+        for cid in &project_convs {
+            if self.agent().tree(&root_of(cid)).is_some() {
+                let _ = self.agent().adopt_tree_commands(&root_of(cid)).await;
+            }
+            self.mark(Part::Metadata(cid.clone()));
+            self.mark(Part::Conversation(cid.clone()));
+        }
+        // Also invalidate metadata on workers of the previous or new pool workflow.
+        for wf in [project.pool_workflow_id.as_deref(), target_workflow_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(workers) = control
+                .pool_agent_rows_for_project_workflow(project_id.clone(), wf.to_owned())
+                .await
+            {
+                for (sub, _) in workers {
+                    self.mark(Part::Metadata(sub.conversation_id.clone()));
+                    self.mark(Part::Conversation(sub.conversation_id));
+                }
+            }
+        }
+        self.mark(Part::ConversationOrder);
+        self.mark(Part::Projects);
+        self.mark(Part::StartingChoices);
+        Ok(self.project_dto(updated).await?)
+    }
+
+    /// Aborts live subagents owned by `project_id` in reverse number order.
+    ///
+    /// - When `notify_parent` is `false` (leaving/switching pool mode or
+    ///   deleting the project), drops pending wakes first and stops silently.
+    /// - When `notify_parent` is `true` (explicit Stop All while staying in
+    ///   pool mode), notifies each stopped worker's spawner and lets peer
+    ///   `--wake-when-done` wakes settle.
+    /// - When `keep_workflow` is `Some(wf)`, skips subagents whose `workflow_id == Some(wf)`.
+    /// - When `only_workflow` is `Some(wf)`, aborts only subagents whose `workflow_id == Some(wf)`.
+    pub(crate) async fn abort_project_live_subagents(
+        &self,
+        project_id: &ProjectId,
+        keep_workflow: Option<&str>,
+        only_workflow: Option<&str>,
+        notify_parent: bool,
+    ) -> Result<u32, StorageError> {
+        let control = &self.services().control;
+        let running = control
+            .running_subagents_for_project(project_id.clone())
+            .await?;
+        let targets: Vec<ConversationId> = running
+            .into_iter()
+            .filter(|(sub, _)| {
+                if let Some(keep) = keep_workflow
+                    && sub.workflow_id.as_deref() == Some(keep)
+                {
+                    return false;
+                }
+                if let Some(only) = only_workflow
+                    && sub.workflow_id.as_deref() != Some(only)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|(sub, _)| sub.conversation_id)
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        if !notify_parent {
+            let _ = control.forget_wakes_for_conversations(targets.clone()).await;
+        }
+        let mut stopped: u32 = 0;
+        for cid in &targets {
+            if let Ok(Some(_)) = self.abort_subagent(cid, notify_parent).await {
+                stopped = stopped.saturating_add(1);
+            }
+        }
+        Ok(stopped)
+    }
+
+    /// Returns finished pool workers for `project_id`'s active pool workflow
+    /// (or an explicit `workflow_override`), newest ended first.
+    pub async fn pool_history(
+        &self,
+        project_id: &ProjectId,
+        workflow_override: Option<String>,
+    ) -> Result<PoolHistory, PoolSwitchError> {
+        let control = &self.services().control;
+        let project = control
+            .project(project_id.clone())
+            .await?
+            .filter(|p| p.user == *self.user() && !p.deleted)
+            .ok_or(PoolSwitchError::ProjectNotFound)?;
+        let Some(workflow_id) = workflow_override.or(project.pool_workflow_id) else {
+            return Ok(PoolHistory {
+                workflow_id: String::new(),
+                entries: Vec::new(),
+            });
+        };
+        let mut rows = control
+            .pool_agent_rows_for_project_workflow(project_id.clone(), workflow_id.clone())
+            .await?;
+        rows.retain(|(sub, _)| sub.ended_at.is_some());
+        rows.sort_by(|(a, _), (b, _)| {
+            b.ended_at
+                .cmp(&a.ended_at)
+                .then_with(|| b.number.cmp(&a.number))
+        });
+        let entries = rows
+            .into_iter()
+            .filter_map(|(sub, title)| {
+                let ended_at = sub.ended_at?;
+                let outcome = sub.outcome?.to_pool_outcome();
+                Some(PoolHistoryEntry {
+                    conversation_id: sub.conversation_id,
+                    number: sub.number,
+                    title: title.unwrap_or_default(),
+                    profile: sub.profile,
+                    started_at: sub.started_at,
+                    ended_at,
+                    outcome,
+                    error: sub.error,
+                })
+            })
+            .collect();
+        Ok(PoolHistory {
+            workflow_id,
+            entries,
+        })
+    }
+
+    /// Aborts every running worker in `project_id`'s active worker pool
+    /// (`POST /projects/:id/pool/stop-all`), notifying their dispatching agents.
+    pub async fn stop_all_pool_workers(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<u32, PoolSwitchError> {
+        let control = &self.services().control;
+        let project = control
+            .project(project_id.clone())
+            .await?
+            .filter(|p| p.user == *self.user() && !p.deleted)
+            .ok_or(PoolSwitchError::ProjectNotFound)?;
+        let Some(wf_id) = project.pool_workflow_id else {
+            return Ok(0);
+        };
+        let stopped = self
+            .abort_project_live_subagents(project_id, None, Some(wf_id.as_str()), true)
+            .await?;
+        self.mark(Part::ConversationOrder);
+        self.mark(Part::Projects);
+        self.mark_project_pool_metadata(project_id).await;
+        Ok(stopped)
+    }
+
+    /// Aborts one running worker in `project_id`'s active worker pool
+    /// (`POST /projects/:id/pool/:conversationId/stop`).
+    pub async fn stop_pool_worker(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &ConversationId,
+    ) -> Result<(), PoolSwitchError> {
+        let control = &self.services().control;
+        let project = control
+            .project(project_id.clone())
+            .await?
+            .filter(|p| p.user == *self.user() && !p.deleted)
+            .ok_or(PoolSwitchError::ProjectNotFound)?;
+        let Some(wf_id) = project.pool_workflow_id else {
+            return Err(PoolSwitchError::ProjectNotFound);
+        };
+        let Some((sub, _)) = control
+            .subagent_by_project_workflow_id(project_id.clone(), wf_id, worker_id.clone())
+            .await?
+        else {
+            return Err(PoolSwitchError::ProjectNotFound);
+        };
+        if sub.is_running() {
+            let _ = self.abort_subagent(worker_id, true).await;
+        }
+        Ok(())
     }
 
     /// Opens `child_id`'s tree if not live and delivers `message` to its root.
@@ -2485,4 +3735,27 @@ fn fallback_job_model() -> JobModel {
 fn elapsed_secs(now: Timestamp, then: Timestamp) -> u64 {
     let diff = now.as_millisecond().saturating_sub(then.as_millisecond());
     u64::try_from(diff / 1000).unwrap_or(0)
+}
+
+fn workflow_info_from(
+    workflows: &super::workflows::ProjectWorkflows,
+    workflow_id: &str,
+) -> (Option<String>, Option<String>) {
+    if let Some(reason) = &workflows.unavailable {
+        return (None, Some(reason.clone()));
+    }
+    let Some(file) = workflows.get(workflow_id) else {
+        return (
+            None,
+            Some("it is no longer in the project's .jush/workflows/".to_owned()),
+        );
+    };
+    match &file.read {
+        Ok(wf) if wf.pool => (Some(wf.name.clone()), None),
+        Ok(wf) => (
+            Some(wf.name.clone()),
+            Some("its file no longer enables `pool: true`".to_owned()),
+        ),
+        Err(reason) => (None, Some(reason.clone())),
+    }
 }

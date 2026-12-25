@@ -553,6 +553,7 @@ fn menus_offer_same(project: &ConversationWorkflows, own: &ConversationWorkflows
                     workflow.id.clone(),
                     workflow.name.clone(),
                     workflow.profiles.clone(),
+                    workflow.pool,
                     workflow.board.clone(),
                     workflow.unavailable.is_some(),
                 )
@@ -582,6 +583,7 @@ fn shown_workflows(shard: Weak<Shard>) -> Shown<String, Rc<ProjectWorkflows>> {
         }),
         announce: Box::new(move |conversations| {
             if let Some(shard) = announcer.upgrade() {
+                shard.mark(Part::Projects);
                 for conversation in conversations {
                     shard.mark(Part::Metadata(conversation.clone()));
                     let shard_ref = shard.this();

@@ -19,6 +19,7 @@
 use jush_shared_types::{ModelSelection, Timestamp, WorkflowChoice};
 use jush_web_api_protocol::conversations::{ConversationTarget, ModelChoice};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, UserId, WorkspaceId};
+use jush_web_api_protocol::projects::PoolMemberSummary;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +29,7 @@ use super::control::ControlService;
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
 use super::projects::ProjectRecord;
-use super::subagent_conversations::{SubagentConversationRecord, subagent_by_id_in};
+use super::subagent_conversations::{SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
 
 /// A conversation as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +83,9 @@ pub struct ConversationRecord {
     pub scheduled: bool,
     /// Subagent metadata when this conversation is a subagent; none for top-level conversations.
     pub subagent: Option<SubagentConversationRecord>,
+    /// Active project worker pool membership when this conversation belongs to
+    /// its project's currently active `pool_workflow_id`.
+    pub pool: Option<PoolMemberSummary>,
 }
 
 impl ConversationRecord {
@@ -91,7 +95,11 @@ impl ConversationRecord {
     }
 
     /// The end of a turn the user asked for that the user has not read.
+    /// Subagent and pool worker conversations never become unread.
     pub fn unread_end(&self) -> Option<AskedEnd> {
+        if self.subagent.is_some() || self.pool.is_some() {
+            return None;
+        }
         (self.asked_end.revision > self.read_revision).then_some(self.asked_end)
     }
 }
@@ -282,12 +290,22 @@ pub enum Creation {
 /// archived first, which leaves the active ones, none archived, to the
 /// sidebar's order, pinned first, then by the user's order. What was archived
 /// at one moment, a project's conversations, keeps that order too.
-const CONVERSATION_ORDER: &str = "archived_at DESC, pinned DESC, sort_order, id";
+const CONVERSATION_ORDER: &str = "conversations.archived_at DESC, conversations.pinned DESC, conversations.sort_order, conversations.id";
 
-pub(crate) const CONVERSATION_COLUMNS: &str = "id, user_id, workspace_id, title, title_origin, archived_at, pinned, read_revision,
-     asked_end_revision, asked_end_failed, target_kind, target_device_id,
-     target_path, target_project_id, target_worktree_name, target_worktree_path, context_version, model, workflow_kind,
-     workflow_id, workflow_worktree, created_at, updated_at, devices_revision,
+const CONVERSATION_FROM: &str = "conversations
+     LEFT JOIN subagent_conversations sc ON sc.conversation_id = conversations.id
+     LEFT JOIN projects p_pool ON p_pool.id = sc.project_id
+       AND p_pool.deleted_at IS NULL
+       AND p_pool.pool_workflow_id = sc.workflow_id";
+
+pub(crate) const CONVERSATION_COLUMNS: &str = "conversations.id, conversations.user_id, conversations.workspace_id,
+     conversations.title, conversations.title_origin, conversations.archived_at, conversations.pinned,
+     conversations.read_revision, conversations.asked_end_revision, conversations.asked_end_failed,
+     conversations.target_kind, conversations.target_device_id, conversations.target_path,
+     conversations.target_project_id, conversations.target_worktree_name, conversations.target_worktree_path,
+     conversations.context_version, conversations.model, conversations.workflow_kind,
+     conversations.workflow_id, conversations.workflow_worktree, conversations.created_at,
+     conversations.updated_at, conversations.devices_revision,
      COALESCE((SELECT revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS draft_revision,
      COALESCE((SELECT saved_revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS saved_revision,
      (SELECT count(*) FROM saved_messages
@@ -297,7 +315,15 @@ pub(crate) const CONVERSATION_COLUMNS: &str = "id, user_id, workspace_id, title,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
      (SELECT count(*) FROM credential_requests WHERE conversation_id = conversations.id) AS credential_requests,
      (SELECT count(*) FROM credential_requests WHERE conversation_id = conversations.id AND NOT read) AS unread_credential_requests,
-     EXISTS (SELECT 1 FROM schedules WHERE conversation_id = conversations.id) AS scheduled";
+     EXISTS (SELECT 1 FROM schedules WHERE conversation_id = conversations.id) AS scheduled,
+     p_pool.id AS active_pool_project_id,
+     sc.workflow_id AS pool_workflow_id,
+     sc.number AS pool_number,
+     sc.profile AS pool_profile,
+     sc.spawner_conversation_id AS pool_spawner_conversation_id,
+     sc.ended_at AS pool_ended_at,
+     sc.outcome AS pool_outcome,
+     sc.error AS pool_error";
 
 /// A selection as its typed columns: the kind and what the kind names.
 pub struct TargetColumns {
@@ -501,24 +527,44 @@ impl ControlService {
         self.call(move |connection, _| {
             let mut conversations = Vec::new();
             match archived {
-                Some(archived) => {
+                Some(true) => {
+                    // Archived list contains only top-level conversations;
+                    // subagents and pool workers never pollute Archived.
                     let mut statement = connection.prepare_cached(&format!(
-                        "SELECT {CONVERSATION_COLUMNS} FROM conversations
-                         WHERE user_id = ?1 AND (archived_at IS NOT NULL) = ?2
-                           AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)
+                        "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM}
+                         WHERE conversations.user_id = ?1
+                           AND conversations.archived_at IS NOT NULL
+                           AND sc.conversation_id IS NULL
                          ORDER BY {CONVERSATION_ORDER}"
                     ))?;
-                    let mut rows = statement.query(params![owner.as_str(), archived])?;
+                    let mut rows = statement.query([owner.as_str()])?;
+                    while let Some(row) = rows.next()? {
+                        conversations.push(conversation_row(row)?);
+                    }
+                }
+                Some(false) => {
+                    // Active sidebar list contains unarchived top-level
+                    // conversations plus currently running pool workers of each
+                    // project's active pool workflow.
+                    let mut statement = connection.prepare_cached(&format!(
+                        "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM}
+                         WHERE conversations.user_id = ?1
+                           AND conversations.archived_at IS NULL
+                           AND (sc.conversation_id IS NULL OR (p_pool.id IS NOT NULL AND sc.ended_at IS NULL))
+                         ORDER BY {CONVERSATION_ORDER}"
+                    ))?;
+                    let mut rows = statement.query([owner.as_str()])?;
                     while let Some(row) = rows.next()? {
                         conversations.push(conversation_row(row)?);
                     }
                 }
                 None => {
                     let mut statement = connection.prepare_cached(&format!(
-                        "SELECT {CONVERSATION_COLUMNS} FROM conversations
-                         WHERE user_id = ?1
-                           AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)
-                         ORDER BY archived_at IS NOT NULL, {CONVERSATION_ORDER}"
+                        "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM}
+                         WHERE conversations.user_id = ?1
+                           AND (sc.conversation_id IS NULL
+                                OR (conversations.archived_at IS NULL AND p_pool.id IS NOT NULL AND sc.ended_at IS NULL))
+                         ORDER BY conversations.archived_at IS NOT NULL, {CONVERSATION_ORDER}"
                     ))?;
                     let mut rows = statement.query([owner.as_str()])?;
                     while let Some(row) = rows.next()? {
@@ -545,8 +591,8 @@ impl ControlService {
                 .query_map([device.as_str()], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             let mut statement = connection.prepare(&format!(
-                "SELECT {CONVERSATION_COLUMNS} FROM conversations
-                 WHERE user_id = ?1 AND archived_at IS NULL"
+                "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM}
+                 WHERE conversations.user_id = ?1 AND conversations.archived_at IS NULL"
             ))?;
             let mut rows = statement.query(params![owner.as_str()])?;
             let mut held = Vec::new();
@@ -572,10 +618,11 @@ impl ControlService {
     ) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare(&format!(
-                "SELECT id FROM conversations
-                 WHERE user_id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)
-                 ORDER BY archived_at IS NOT NULL, {CONVERSATION_ORDER}"
+                "SELECT conversations.id FROM {CONVERSATION_FROM}
+                 WHERE conversations.user_id = ?1
+                   AND (sc.conversation_id IS NULL
+                        OR (conversations.archived_at IS NULL AND p_pool.id IS NOT NULL AND sc.ended_at IS NULL))
+                 ORDER BY conversations.archived_at IS NOT NULL, {CONVERSATION_ORDER}"
             ))?;
             let mut rows = statement.query([owner.as_str()])?;
             let mut ids = Vec::new();
@@ -636,14 +683,40 @@ impl ControlService {
 
     /// Keeps `end` as the conversation's latest end of a turn the user asked
     /// for, unless it keeps a later one. Answers whether it changed.
+    /// Subagent and pool worker conversations never become unread.
     pub async fn keep_asked_end(&self, id: ConversationId, end: AskedEnd) -> Result<bool, StorageError> {
         self.call(move |connection, _| {
             Ok(connection.execute(
                 "UPDATE conversations SET asked_end_revision = ?2, asked_end_failed = ?3
                  WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id)
                    AND (asked_end_revision < ?2 OR (asked_end_revision = ?2 AND asked_end_failed <> ?3))",
                 params![id.as_str(), revision_column(end.revision), end.failed],
             )? > 0)
+        })
+        .await
+    }
+
+    /// All non-archived top-level conversations belonging to `project_id`
+    /// (excluding subagents and pool workers), for peer discovery context.
+    pub async fn project_top_level_conversations(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<ConversationRecord>, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM}
+                 WHERE conversations.target_project_id = ?1
+                   AND conversations.archived_at IS NULL
+                   AND sc.conversation_id IS NULL
+                 ORDER BY {CONVERSATION_ORDER}"
+            ))?;
+            let mut rows = statement.query([project_id.as_str()])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(conversation_row(row)?);
+            }
+            Ok(out)
         })
         .await
     }
@@ -967,7 +1040,7 @@ pub fn conversation_by_id(
     id: &ConversationId,
 ) -> Result<Option<ConversationRecord>, StorageError> {
     let mut statement = connection.prepare(&format!(
-        "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"
+        "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM} WHERE conversations.id = ?1"
     ))?;
     let mut rows = statement.query([id.as_str()])?;
     let Some(mut record) = rows.next()?.map(conversation_row).transpose()? else {
@@ -1094,7 +1167,52 @@ pub(crate) fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, Stor
         )?,
         scheduled: row.get("scheduled")?,
         subagent: None,
+        pool: pool_from_joined_row(row)?,
     })
+}
+
+fn pool_from_joined_row(row: &Row<'_>) -> Result<Option<PoolMemberSummary>, StorageError> {
+    const TABLE: &str = "subagent_conversations";
+    let Some(project_id): Option<String> = row.get("active_pool_project_id")? else {
+        return Ok(None);
+    };
+    let Some(workflow_id): Option<String> = row.get("pool_workflow_id")? else {
+        return Ok(None);
+    };
+    let Some(number): Option<i64> = row.get("pool_number")? else {
+        return Ok(None);
+    };
+    let profile: Option<String> = row.get("pool_profile")?;
+    let spawner_conv: Option<String> = row.get("pool_spawner_conversation_id")?;
+    let ended_at: Option<i64> = row.get("pool_ended_at")?;
+    let outcome_raw: Option<String> = row.get("pool_outcome")?;
+    let outcome = outcome_raw
+        .as_deref()
+        .map(|text| {
+            SubagentOutcome::parse(text)
+                .map(SubagentOutcome::to_pool_outcome)
+                .ok_or_else(|| StorageError::Corrupt {
+                    table: TABLE,
+                    column: "outcome",
+                    reason: format!("unknown outcome '{text}'"),
+                })
+        })
+        .transpose()?;
+    let error: Option<String> = row.get("pool_error")?;
+    Ok(Some(PoolMemberSummary {
+        project_id: decode(TABLE, "project_id", ProjectId::try_from(project_id))?,
+        workflow_id,
+        number: decode(TABLE, "number", u64::try_from(number))?,
+        profile,
+        spawner_conversation_id: spawner_conv
+            .map(|id| decode(TABLE, "spawner_conversation_id", ConversationId::try_from(id)))
+            .transpose()?,
+        ended_at: ended_at
+            .map(|ms| decode(TABLE, "ended_at", Timestamp::from_millisecond(ms)))
+            .transpose()?,
+        outcome,
+        error,
+    }))
 }
 
 /// The selection a row's typed columns hold.

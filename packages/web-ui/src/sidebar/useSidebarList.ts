@@ -5,6 +5,7 @@ import {
   conversationIds,
   conversationIdsBetween,
   entryIndex,
+  poolLineId,
   stepEntry,
   type ListEntry
 } from './list-model'
@@ -14,6 +15,9 @@ export interface SidebarListActions {
   open: (id: string) => void
   toggleFold: (projectId: string) => void
   fold: (projectId: string, folded: boolean) => void
+  togglePool?: (projectId: string) => void
+  expandPool?: (projectId: string, expanded: boolean) => void
+  isPoolExpanded?: (projectId: string) => boolean
   rename: (id: string) => void
   togglePin: (ids: string[]) => void
   /** Show More at the end of the list of `projectId`, or of the plain conversations. */
@@ -117,8 +121,18 @@ export function useSidebarList(
     return [...selected]
   }
 
+  function isPoolEntry(id: string): boolean {
+    const entry = entries.value.find((candidate) => candidate.id === id)
+    return entry?.kind === 'conversation' && entry.pool === true
+  }
+
   function onRowClick(id: string, event: MouseEvent): void {
     keyboardNav.value = false
+    if (isPoolEntry(id)) {
+      selectOnly(id)
+      actions.open(id)
+      return
+    }
     if (event.shiftKey) {
       rangeTo(id)
       return
@@ -133,7 +147,7 @@ export function useSidebarList(
 
   function onRowContextMenu(id: string): void {
     keyboardNav.value = false
-    if (!selected.has(id))
+    if (isPoolEntry(id) || !selected.has(id))
       selectOnly(id)
     focusedId.value = id
   }
@@ -144,13 +158,19 @@ export function useSidebarList(
     actions.toggleFold(projectId)
   }
 
+  function onPoolClick(projectId: string): void {
+    keyboardNav.value = false
+    focusedId.value = poolLineId(projectId)
+    actions.togglePool?.(projectId)
+  }
+
   function focusEntry(entry: ListEntry | undefined, extend: boolean): void {
     if (!entry)
       return
     focusedId.value = entry.id
     if (entry.kind !== 'conversation')
       return
-    if (extend)
+    if (extend && !entry.pool)
       rangeTo(entry.id)
     else selectOnly(entry.id)
   }
@@ -188,13 +208,36 @@ export function useSidebarList(
           focusEntry(entries.value[entries.value.length - 1], event.shiftKey)
           return true
         case 'ArrowRight':
-          if (focused?.kind === 'project')
+          if (focused?.kind === 'project') {
             actions.fold(focused.id, false)
-          return focused?.kind === 'project'
+            return true
+          }
+          if (focused?.kind === 'pool') {
+            actions.expandPool?.(focused.projectId, true)
+            return true
+          }
+          return false
         case 'ArrowLeft':
           if (focused?.kind === 'project') {
             actions.fold(focused.id, true)
             return true
+          }
+          if (focused?.kind === 'pool') {
+            if (actions.isPoolExpanded?.(focused.projectId)) {
+              actions.expandPool?.(focused.projectId, false)
+              return true
+            }
+            actions.fold(focused.projectId, true)
+            focusedId.value = focused.projectId
+            return true
+          }
+          if (focused?.kind === 'conversation' && focused.pool && focused.projectId) {
+            const poolId = poolLineId(focused.projectId)
+            if (entryIndex(entries.value, poolId) >= 0) {
+              actions.expandPool?.(focused.projectId, false)
+              focusedId.value = poolId
+              return true
+            }
           }
           if (focused?.projectId) {
             actions.fold(focused.projectId, true)
@@ -205,30 +248,39 @@ export function useSidebarList(
         case 'Enter':
           if (focused?.kind === 'project')
             actions.toggleFold(focused.id)
+          else if (focused?.kind === 'pool')
+            actions.togglePool?.(focused.projectId)
           else if (focused?.kind === 'conversation')
             actions.open(focused.id)
           else if (focused?.kind === 'more')
             actions.showMore(focused.projectId)
           return focused !== undefined
         case ' ':
-          if (focused?.kind === 'conversation')
+          if (focused?.kind === 'conversation' && !focused.pool) {
             toggle(focused.id)
-          return focused?.kind === 'conversation'
+            return true
+          }
+          return false
         case 'Escape':
           clearSelection()
           return true
         case 'F2':
-          if (focused?.kind === 'conversation')
+          if (focused?.kind === 'conversation' && !focused.pool) {
             actions.rename(focused.id)
-          return focused?.kind === 'conversation'
+            return true
+          }
+          return false
         default:
           if (matchesShortcut(event, shortcutFor({ mac: '⌘A', pc: 'Ctrl+A' }))) {
             selectAll()
             return true
           }
           if (matchesShortcut(event, pinKeys()) && selected.size > 0) {
-            actions.togglePin([...selected])
-            return true
+            const pinnable = [...selected].filter((id) => !isPoolEntry(id))
+            if (pinnable.length > 0) {
+              actions.togglePin(pinnable)
+              return true
+            }
           }
           return false
       }
@@ -289,6 +341,7 @@ export function useSidebarList(
     onRowClick,
     onRowContextMenu,
     onProjectClick,
+    onPoolClick,
     onKeydown,
     onFocus,
     prune,

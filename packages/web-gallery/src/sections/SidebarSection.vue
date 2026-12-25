@@ -19,6 +19,7 @@ import GallerySettingsFull from '../components/GallerySettingsFull.vue'
 import GallerySpecimen from '../components/GallerySpecimen.vue'
 import AppSidebar from '@jush-ai/web-ui/sidebar/AppSidebar.vue'
 import SidebarUnreadEntry from '@jush-ai/web-ui/sidebar/SidebarUnreadEntry.vue'
+import GalleryPoolSidebar from '../components/GalleryPoolSidebar.vue'
 import { FRAME_INPUT, USER_ACTION_EVENTS } from '@jush-ai/web-ui/ui/user-input'
 import type { UnreadEntry } from '@jush-ai/web-ui/sidebar/unread-entry'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
@@ -1337,6 +1338,15 @@ onBeforeUnmount(() => {
           </div>
         </GallerySpecimen>
       </div>
+    </GallerySection>
+
+    <GallerySection
+      title="Worker Pool"
+      note="A project running a pool-enabled workflow gains a pinned Worker Pool folder as its first child, folded by default. Its running dot and count reserve a fixed width so starting or finishing workers never shifts layout. Finished workers vanish immediately from the active list—staying visible only while open until navigating away—and move to the folder’s own searchable Pool History popover, excluded from Unread and Archived."
+    >
+      <GallerySpecimen wide variant="live · expand Worker Pool, open Pool History, right-click for pool actions">
+        <GalleryPoolSidebar />
+      </GallerySpecimen>
     </GallerySection>
 
     <GallerySection

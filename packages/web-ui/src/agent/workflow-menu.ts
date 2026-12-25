@@ -33,6 +33,8 @@ export interface WorkflowOption {
   profiles: readonly string[]
   /** Whether the conversation spawns the user's enabled profiles beside them. */
   userProfiles: boolean
+  /** Whether this workflow enables a project-wide worker pool. */
+  pool?: boolean
 }
 
 /**
@@ -73,6 +75,8 @@ export interface WorkflowRow {
   selected: boolean
   /** Why it cannot be chosen; null when it can. */
   unavailable: string | null
+  /** Whether this workflow enables a project-wide worker pool. */
+  pool?: boolean
 }
 
 /** The rows of one directory's workflows, headed by its name when the menu lists two. */
@@ -87,6 +91,8 @@ export interface WorkflowShown {
   label: string
   /** Why the chosen workflow cannot be used now; null while it can. */
   unavailable: string | null
+  /** Whether the chosen workflow enables a project-wide worker pool. */
+  pool?: boolean
 }
 
 function sameChoice(a: WorkflowChoice, b: WorkflowChoice): boolean {
@@ -155,14 +161,18 @@ export function workflowShown(choice: WorkflowChoice, shownList: WorkflowList): 
   const listed = list.workflows.find((workflow) => workflow.id === choice.id)
   if (!listed)
     return { label: choice.id, unavailable: t('workflows.gone') }
-  return { label: listed.name ?? choice.id, unavailable: listed.unavailable }
+  return { label: listed.name ?? choice.id, unavailable: listed.unavailable, pool: listed.pool === true }
 }
 
 /**
  * The rows of the menu: Global Workflow and No Subagents, then the project's
  * workflows, and the worktree's under each one's name while they differ.
  */
-export function workflowRows(choice: WorkflowChoice, list: WorkflowList): { fixed: WorkflowRow[]; groups: WorkflowGroup[] } {
+export function workflowRows(
+  choice: WorkflowChoice,
+  list: WorkflowList,
+  canEnablePool = true,
+): { fixed: WorkflowRow[]; groups: WorkflowGroup[] } {
   const fixed = [
     row('default', t('workflows.default'), { type: 'default' }, choice),
     row('none', t('workflows.none'), { type: 'none' }, choice),
@@ -172,20 +182,27 @@ export function workflowRows(choice: WorkflowChoice, list: WorkflowList): { fixe
     // A worktree's workflow, once the worktree's are the project's again,
     // is the project's row.
     const shown: WorkflowChoice = choice.type === 'workflow' && choice.worktree ? { type: 'workflow', id: choice.id } : choice
-    const rows = listRows(shown, list, false)
+    const rows = listRows(shown, list, false, canEnablePool)
     return { fixed, groups: rows.length ? [{ key: 'project', label: null, rows }] : [] }
   }
   return {
     fixed,
     groups: [
-      { key: 'project', label: worktree.project, rows: listRows(choice, list, false) },
-      { key: 'worktree', label: t('workflows.worktree', { name: worktree.name }), rows: listRows(choice, worktree.list, true) },
+      { key: 'project', label: worktree.project, rows: listRows(choice, list, false, canEnablePool) },
+      { key: 'worktree', label: t('workflows.worktree', { name: worktree.name }), rows: listRows(choice, worktree.list, true, canEnablePool) },
     ],
   }
 }
 
-function row(key: string, label: string, made: WorkflowChoice | null, choice: WorkflowChoice, unavailable: string | null = null): WorkflowRow {
-  return { key, label, choice: made, selected: made !== null && sameChoice(made, choice), unavailable }
+function row(
+  key: string,
+  label: string,
+  made: WorkflowChoice | null,
+  choice: WorkflowChoice,
+  unavailable: string | null = null,
+  pool = false,
+): WorkflowRow {
+  return { key, label, choice: made, selected: made !== null && sameChoice(made, choice), unavailable, pool }
 }
 
 /**
@@ -193,7 +210,12 @@ function row(key: string, label: string, made: WorkflowChoice | null, choice: Wo
  * workflow by its name, one that does not read with why, and the chosen one
  * when it is gone.
  */
-function listRows(choice: WorkflowChoice, list: WorkflowList, worktree: boolean): WorkflowRow[] {
+function listRows(
+  choice: WorkflowChoice,
+  list: WorkflowList,
+  worktree: boolean,
+  canEnablePool: boolean,
+): WorkflowRow[] {
   const prefix = worktree ? 'worktree:' : ''
   const chosen = choice.type === 'workflow' && (choice.worktree ?? false) === worktree ? choice : null
   const chosenRow = (unavailable: string | null) => chosen ? [row(`${prefix}workflow:${chosen.id}`, chosen.id, chosen, choice, unavailable)] : []
@@ -205,13 +227,21 @@ function listRows(choice: WorkflowChoice, list: WorkflowList, worktree: boolean)
     return [row(`${prefix}failed`, t('workflows.failed'), null, choice, list.reason)]
   if (list.state === 'unavailable')
     return [row(`${prefix}unavailable`, t('workflows.unavailable'), null, choice, list.reason), ...chosenRow(list.reason)]
-  const rows = list.workflows.map((workflow) => row(
-    `${prefix}workflow:${workflow.id}`,
-    workflow.name ?? workflow.id,
-    worktree ? { type: 'workflow', id: workflow.id, worktree: true } : { type: 'workflow', id: workflow.id },
-    choice,
-    workflow.unavailable,
-  ))
+  const rows = list.workflows.map((workflow) => {
+    const isPool = workflow.pool === true
+    // Pool workflows can only be enabled from a project's main directory, not
+    // from a linked worktree copy or a directory outside any project.
+    const unavailable =
+      workflow.unavailable ?? ((worktree || !canEnablePool) && isPool ? t('workflows.poolProjectOnly') : null)
+    return row(
+      `${prefix}workflow:${workflow.id}`,
+      workflow.name ?? workflow.id,
+      worktree ? { type: 'workflow', id: workflow.id, worktree: true } : { type: 'workflow', id: workflow.id },
+      choice,
+      unavailable,
+      isPool,
+    )
+  })
   if (chosen && !list.workflows.some((workflow) => workflow.id === chosen.id))
     rows.push(...chosenRow(t('workflows.gone')))
   return rows

@@ -3,17 +3,25 @@ import type { SidebarConversation } from './types'
 
 /**
  * One navigable line of the list, in display order: a conversation row, a project
- * header, or the Show More that ends a list Recent Activity cut (`recentShown`).
+ * header, a project's pinned Worker Pool folder, or the Show More that ends a
+ * list Recent Activity cut (`recentShown`).
  */
 export type ListEntry =
   | {
     kind: 'conversation';
     id: string;
-    projectId: string | null
+    projectId: string | null;
+    /** True when this conversation is a worker inside its project's Worker Pool. */
+    pool?: boolean
   }
   | {
     kind: 'project';
     id: string
+  }
+  | {
+    kind: 'pool';
+    id: string;
+    projectId: string
   }
   | {
     kind: 'more';
@@ -25,6 +33,11 @@ export type ListEntry =
 /** The id of the Show More that ends the list of `projectId`, or of the plain conversations. */
 export function moreLineId(projectId: string | null): string {
   return `more:${projectId ?? ''}`
+}
+
+/** The id of the Worker Pool folder line for `projectId`. */
+export function poolLineId(projectId: string): string {
+  return `pool:${projectId}`
 }
 
 /** The sidebar's two groups, each folding under its label. */
@@ -55,6 +68,7 @@ export function listLines(
   foldedGroups: ReadonlySet<SidebarGroup>,
   openId: string | null,
   shown: ReadonlyMap<string | null, number>,
+  expandedPools: ReadonlySet<string> = new Set(),
 ): ListLine[] {
   const conversationsFolded = foldedGroups.has('conversations')
   const projectsFolded = foldedGroups.has('projects')
@@ -72,12 +86,56 @@ export function listLines(
   }
   list(plain, null, (open) => conversationsFolded && !open)
   for (const group of groups) {
-    const holdsOpen = group.items.some((conversation) => conversation.id === openId)
+    const openPoolItem = group.poolItems.find((conversation) => conversation.id === openId)
+    const holdsOpenTop = group.items.some((conversation) => conversation.id === openId)
+    const holdsOpen = holdsOpenTop || openPoolItem !== undefined
     lines.push({ kind: 'project', id: group.project.id, hidden: projectsFolded && !holdsOpen })
     if (foldedProjects.has(group.project.id)) {
-      if (holdsOpen)
+      if (holdsOpenTop)
         lines.push({ kind: 'conversation', id: openId!, projectId: group.project.id, hidden: false })
+      else if (openPoolItem)
+        lines.push({ kind: 'conversation', id: openPoolItem.id, projectId: group.project.id, pool: true, hidden: false })
       continue
+    }
+    if (group.project.pool) {
+      const poolExpanded = expandedPools.has(group.project.id)
+      lines.push({
+        kind: 'pool',
+        id: poolLineId(group.project.id),
+        projectId: group.project.id,
+        hidden: projectsFolded && !openPoolItem,
+      })
+      const visiblePool = group.poolItems.filter(
+        (conversation) => !conversation.pool?.endedAt || conversation.id === openId,
+      )
+      if (poolExpanded) {
+        for (const conversation of visiblePool) {
+          const open = conversation.id === openId
+          lines.push({
+            kind: 'conversation',
+            id: conversation.id,
+            projectId: group.project.id,
+            pool: true,
+            hidden: projectsFolded && !open,
+          })
+        }
+      } else if (openPoolItem) {
+        lines.push({
+          kind: 'conversation',
+          id: openPoolItem.id,
+          projectId: group.project.id,
+          pool: true,
+          hidden: false,
+        })
+      }
+    } else if (openPoolItem) {
+      lines.push({
+        kind: 'conversation',
+        id: openPoolItem.id,
+        projectId: group.project.id,
+        pool: true,
+        hidden: false,
+      })
     }
     list(group.items, group.project.id, (open) => projectsFolded && !open)
   }
@@ -88,7 +146,7 @@ export function entryIndex(entries: readonly ListEntry[], id: string | null): nu
   return id === null ? -1 : entries.findIndex((entry) => entry.id === id)
 }
 
-/** The conversation ids between two entries inclusive, in display order; project headers are skipped. */
+/** The conversation ids between two entries inclusive, in display order; headers and pool rows are skipped. */
 export function conversationIdsBetween(
   entries: readonly ListEntry[],
   fromId: string,
@@ -100,12 +158,12 @@ export function conversationIdsBetween(
     return []
   const [start, end] = from <= to ? [from, to] : [to, from]
   return entries.slice(start, end + 1).flatMap(
-    (entry) => (entry.kind === 'conversation' ? [entry.id] : [])
+    (entry) => (entry.kind === 'conversation' && !entry.pool ? [entry.id] : [])
   )
 }
 
 export function conversationIds(entries: readonly ListEntry[]): string[] {
-  return entries.flatMap((entry) => (entry.kind === 'conversation'
+  return entries.flatMap((entry) => (entry.kind === 'conversation' && !entry.pool
     ? [entry.id]
     : []))
 }

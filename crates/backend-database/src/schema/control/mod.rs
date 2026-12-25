@@ -113,6 +113,7 @@ mod from_0_3_6493;
 mod from_0_3_6495;
 mod from_0_3_6498;
 mod from_0_3_6503;
+mod from_0_3_6503_dev_subagent_conversations;
 
 pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
@@ -529,5 +530,9 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_3_6503.sql"),
         migration: from_0_3_6503::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6503_dev_subagent_conversations.sql"),
+        migration: from_0_3_6503_dev_subagent_conversations::MIGRATION,
     },
 ];

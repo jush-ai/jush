@@ -66,6 +66,8 @@ export interface SubagentRecord extends AgentRun {
   onPath: boolean
   startedAt: string
   endedAt?: string
+  /** Workflow id that spawned this subagent, when spawned under a project workflow. */
+  workflowId?: string | null
   /**
    * The parts of this agent's transcript the page holds, from its pages and its
    * stream.

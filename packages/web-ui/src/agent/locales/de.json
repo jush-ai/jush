@@ -385,7 +385,9 @@
     "failed": "Workflows konnten nicht gelesen werden",
     "unavailable": "Workflows nicht verfügbar",
     "gone": "Dieser Workflow ist nicht mehr im Projekt. Wähle einen anderen.",
-    "worktree": "Worktree {name}"
+    "worktree": "Worktree {name}",
+    "poolTag": "Pool",
+    "poolProjectOnly": "Worker-Pool-Workflows können nur aus dem Hauptverzeichnis des Projekts aktiviert werden."
   },
   "context": {
     "window": "Kontextfenster",

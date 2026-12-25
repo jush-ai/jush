@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use jush_shared_types::{BlockId, ModelSelection, Timestamp, WorkflowChoice};
 use jush_web_api_protocol::ids::{ConversationId, ProjectId, UserId, WorkspaceId};
+use jush_web_api_protocol::projects::PoolOutcome;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::StorageError;
@@ -47,6 +48,14 @@ impl SubagentOutcome {
             "aborted" => Some(Self::Aborted),
             "error" => Some(Self::Error),
             _ => None,
+        }
+    }
+
+    pub fn to_pool_outcome(self) -> PoolOutcome {
+        match self {
+            Self::Completed => PoolOutcome::Completed,
+            Self::Aborted => PoolOutcome::Aborted,
+            Self::Error => PoolOutcome::Error,
         }
     }
 }
@@ -89,6 +98,10 @@ pub enum SubagentCreation {
     SpawnerEnded,
     /// The root conversation no longer exists or is archived.
     RootUnavailable,
+    /// The project left pool mode or switched pool workflows before commit.
+    PoolChanged,
+    /// Global `max_live` subagent limit was reached before commit.
+    LimitReached { live: usize, limit: usize },
 }
 
 /// Input to atomically create a new subagent conversation and its metadata row.
@@ -101,10 +114,18 @@ pub struct NewSubagentConversation {
     pub target: Selection,
     pub model: Option<ModelSelection>,
     pub workflow: WorkflowChoice,
-    pub root_conversation_id: ConversationId,
+    /// Originating top-level conversation (`None` only when a pool worker
+    /// spawns another pool worker after its original root conversation was
+    /// deleted).
+    pub root_conversation_id: Option<ConversationId>,
     pub spawner_conversation_id: ConversationId,
     pub project_id: Option<ProjectId>,
     pub workflow_id: Option<String>,
+    /// When `Some((project_id, workflow_id))`, atomically verifies that the
+    /// project still runs that pool workflow before committing the spawn.
+    pub expected_pool_workflow: Option<(ProjectId, String)>,
+    /// Optional global `max_live` cap checked atomically in the transaction.
+    pub max_live: Option<usize>,
     pub started_by_block_id: Option<BlockId>,
     pub forked_from_number: Option<u64>,
     pub profile: Option<String>,
@@ -127,6 +148,19 @@ pub struct SubagentSetupUpdate {
     pub spawner_conversation_id: Option<ConversationId>,
     /// When `Some`, updates `started_by_block_id` on reopen.
     pub started_by_block_id: Option<BlockId>,
+    /// When `Some((project_id, expected_pool_workflow))`, reopening fails with
+    /// `ReopenSubagent::PoolChanged` unless `project_id`'s active
+    /// `pool_workflow_id` matches `expected_pool_workflow` (and is not deleted
+    /// when `expected_pool_workflow` is `Some`).
+    pub expected_pool: Option<(ProjectId, Option<String>)>,
+}
+
+/// Outcome of `ControlService::reopen_subagent_conversation`.
+#[derive(Debug, Clone)]
+pub enum ReopenSubagent {
+    Reopened(SubagentConversationRecord),
+    NotEnded,
+    PoolChanged,
 }
 
 pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, StorageError> {
@@ -207,19 +241,26 @@ pub(crate) fn subagent_by_id_in(
 pub(crate) fn allocate_agent_number(
     tx: &Transaction<'_>,
     project_id: Option<&ProjectId>,
-    root_conversation_id: &ConversationId,
+    root_conversation_id: Option<&ConversationId>,
 ) -> Result<u64, StorageError> {
-    let root_next: i64 = tx.query_row(
-        "SELECT next_agent_number FROM conversations WHERE id = ?1",
-        [root_conversation_id.as_str()],
-        |row| row.get(0),
-    )?;
-    let root_max: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(number), 0) FROM subagent_conversations WHERE root_conversation_id = ?1",
-        [root_conversation_id.as_str()],
-        |row| row.get(0),
-    )?;
-    let mut allocated = root_next.max(root_max + 1);
+    let mut allocated: i64 = 1;
+    if let Some(root_id) = root_conversation_id {
+        if let Some(root_next) = tx
+            .query_row(
+                "SELECT next_agent_number FROM conversations WHERE id = ?1",
+                [root_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            let root_max: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(number), 0) FROM subagent_conversations WHERE root_conversation_id = ?1",
+                [root_id.as_str()],
+                |row| row.get(0),
+            )?;
+            allocated = allocated.max(root_next).max(root_max + 1);
+        }
+    }
     if let Some(pid) = project_id {
         let proj_next: i64 = tx.query_row(
             "SELECT next_agent_number FROM projects WHERE id = ?1",
@@ -237,10 +278,12 @@ pub(crate) fn allocate_agent_number(
             params![pid.as_str(), allocated + 1],
         )?;
     }
-    tx.execute(
-        "UPDATE conversations SET next_agent_number = MAX(next_agent_number, ?2) WHERE id = ?1",
-        params![root_conversation_id.as_str(), allocated + 1],
-    )?;
+    if let Some(root_id) = root_conversation_id {
+        tx.execute(
+            "UPDATE conversations SET next_agent_number = MAX(next_agent_number, ?2) WHERE id = ?1",
+            params![root_id.as_str(), allocated + 1],
+        )?;
+    }
     decode("conversations", "next_agent_number", u64::try_from(allocated))
 }
 
@@ -273,10 +316,26 @@ pub(crate) fn merge_project_in(
         "UPDATE subagent_conversations SET project_id = ?2 WHERE project_id = ?1",
         params![source_project.as_str(), dest_project.as_str()],
     )?;
+    let source_pool_wf: Option<String> = tx
+        .query_row(
+            "SELECT pool_workflow_id FROM projects WHERE id = ?1",
+            [source_project.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
     tx.execute(
-        "UPDATE projects SET next_agent_number = MAX(next_agent_number, ?2) WHERE id = ?1",
-        params![dest_project.as_str(), source_next.max(source_max + 1)],
+        "UPDATE projects
+         SET next_agent_number = MAX(next_agent_number, ?2),
+             pool_workflow_id = COALESCE(pool_workflow_id, ?3)
+         WHERE id = ?1",
+        params![
+            dest_project.as_str(),
+            source_next.max(source_max + 1),
+            source_pool_wf.as_deref(),
+        ],
     )?;
+    super::board::merge_project_boards_in(tx, source_project, dest_project)?;
     Ok(())
 }
 
@@ -358,33 +417,111 @@ impl ControlService {
     /// active (present and unarchived) and that a subagent spawner has not ended.
     pub async fn create_subagent_conversation(
         &self,
-        new: NewSubagentConversation,
+        mut new: NewSubagentConversation,
     ) -> Result<SubagentCreation, StorageError> {
         self.call(move |connection, now| {
             let tx = connection.transaction()?;
-            let root_archived: Option<Option<i64>> = tx
+            let in_pool = if let Some((ref pid, ref wf_id)) = new.expected_pool_workflow {
+                let row: Option<(Option<String>, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT pool_workflow_id, deleted_at FROM projects WHERE id = ?1",
+                        [pid.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                match row {
+                    Some((Some(ref active_wf), None)) if active_wf == wf_id => true,
+                    _ => return Ok(SubagentCreation::PoolChanged),
+                }
+            } else {
+                // Guard conversation-mode spawns against racing with an Enable
+                // Pool transition on the same project.
+                if let Some(ref pid) = new.project_id {
+                    let active_pool: Option<String> = tx
+                        .query_row(
+                            "SELECT pool_workflow_id FROM projects WHERE id = ?1 AND deleted_at IS NULL",
+                            [pid.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if active_pool.is_some() {
+                        return Ok(SubagentCreation::PoolChanged);
+                    }
+                }
+                false
+            };
+
+            if let Some(limit) = new.max_live {
+                let live: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM subagent_conversations sc
+                     JOIN conversations c ON c.id = sc.conversation_id
+                     WHERE c.user_id = ?1 AND sc.ended_at IS NULL",
+                    [new.owner.as_str()],
+                    |row| row.get(0),
+                )?;
+                let live_usize = usize::try_from(live).unwrap_or(0);
+                if live_usize >= limit {
+                    return Ok(SubagentCreation::LimitReached {
+                        live: live_usize,
+                        limit,
+                    });
+                }
+            }
+
+            // Check spawner liveness.
+            let spawner_sub: Option<Option<i64>> = tx
                 .query_row(
-                    "SELECT archived_at FROM conversations WHERE id = ?1",
-                    [new.root_conversation_id.as_str()],
+                    "SELECT ended_at FROM subagent_conversations WHERE conversation_id = ?1",
+                    [new.spawner_conversation_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if !matches!(root_archived, Some(None)) {
-                return Ok(SubagentCreation::RootUnavailable);
+            match spawner_sub {
+                Some(Some(_)) => return Ok(SubagentCreation::SpawnerEnded),
+                Some(None) => {}
+                None => {
+                    let spawner_archived: Option<Option<i64>> = tx
+                        .query_row(
+                            "SELECT archived_at FROM conversations WHERE id = ?1",
+                            [new.spawner_conversation_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if !matches!(spawner_archived, Some(None)) {
+                        return Ok(SubagentCreation::RootUnavailable);
+                    }
+                }
             }
-            if new.spawner_conversation_id != new.root_conversation_id {
-                let spawner_ended: Option<Option<i64>> = tx
+
+            // Check root availability: outside pool mode, root must exist and be
+            // unarchived; inside pool mode, if the inherited root was deleted,
+            // leave root_conversation_id as NULL so shared pool workers can
+            // still spawn.
+            if let Some(ref root_id) = new.root_conversation_id {
+                let root_archived: Option<Option<i64>> = tx
                     .query_row(
-                        "SELECT ended_at FROM subagent_conversations WHERE conversation_id = ?1",
-                        [new.spawner_conversation_id.as_str()],
+                        "SELECT archived_at FROM conversations WHERE id = ?1",
+                        [root_id.as_str()],
                         |row| row.get(0),
                     )
                     .optional()?;
-                if !matches!(spawner_ended, Some(None)) {
-                    return Ok(SubagentCreation::SpawnerEnded);
+                if in_pool {
+                    if root_archived.is_none() {
+                        new.root_conversation_id = None;
+                    }
+                } else if !matches!(root_archived, Some(None)) {
+                    return Ok(SubagentCreation::RootUnavailable);
                 }
+            } else if !in_pool {
+                return Ok(SubagentCreation::RootUnavailable);
             }
-            let number = allocate_agent_number(&tx, new.project_id.as_ref(), &new.root_conversation_id)?;
+
+            let number = allocate_agent_number(
+                &tx,
+                new.project_id.as_ref(),
+                new.root_conversation_id.as_ref(),
+            )?;
             let target = TargetColumns::of(&new.target);
             let (workflow_kind, workflow_id, workflow_worktree) = workflow_columns(&new.workflow);
             let title_origin = if new.title.is_empty() { "placeholder" } else { "message" };
@@ -441,7 +578,7 @@ impl ControlService {
                  )",
                 params![
                     new.id.as_str(),
-                    new.root_conversation_id.as_str(),
+                    new.root_conversation_id.as_ref().map(ConversationId::as_str),
                     new.spawner_conversation_id.as_str(),
                     new.project_id.as_ref().map(ProjectId::as_str),
                     new.workflow_id.as_deref(),
@@ -698,6 +835,272 @@ impl ControlService {
         .await
     }
 
+    /// Lists all subagent conversations matching `(project_id, workflow_id)`,
+    /// ordered by 1-based `number` ascending. Used for project worker pool
+    /// listings and metadata (`poolAgents`).
+    pub async fn subagents_for_project_workflow(
+        &self,
+        project_id: ProjectId,
+        workflow_id: String,
+    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+        self.call(move |connection, _| {
+            let mut stmt = connection.prepare_cached(&format!(
+                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                 WHERE project_id = ?1 AND workflow_id = ?2
+                 ORDER BY number ASC, started_at ASC"
+            ))?;
+            let mut rows = stmt.query(params![project_id.as_str(), workflow_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sub = subagent_row(row)?;
+                if let Some(conv) =
+                    super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
+                {
+                    out.push((sub, conv));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Lightweight single-query JOIN returning every pool worker in
+    /// `(project_id, workflow_id)` with its conversation title (avoiding N+1
+    /// full `conversation_by_id` loads for metadata and history).
+    pub async fn pool_agent_rows_for_project_workflow(
+        &self,
+        project_id: ProjectId,
+        workflow_id: String,
+    ) -> Result<Vec<(SubagentConversationRecord, Option<String>)>, StorageError> {
+        self.call(move |connection, _| {
+            let mut stmt = connection.prepare_cached(&format!(
+                "SELECT sc.conversation_id, sc.root_conversation_id, sc.spawner_conversation_id,
+                        sc.project_id, sc.workflow_id, sc.number, sc.profile, sc.can_spawn,
+                        sc.web_search, sc.context_limit, sc.instructions, sc.round,
+                        sc.started_at, sc.ended_at, sc.outcome, sc.error,
+                        sc.started_by_block_id, sc.forked_from_number,
+                        c.title AS conversation_title
+                 FROM {TABLE} sc
+                 JOIN conversations c ON c.id = sc.conversation_id
+                 WHERE sc.project_id = ?1 AND sc.workflow_id = ?2
+                 ORDER BY sc.number ASC, sc.started_at ASC"
+            ))?;
+            let mut rows = stmt.query(params![project_id.as_str(), workflow_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sub = subagent_row(row)?;
+                let title: Option<String> = row.get("conversation_title")?;
+                out.push((sub, title));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Running subagent counts grouped by `(project_id, workflow_id)` across
+    /// every non-deleted project of `owner`, in one SQL query.
+    pub async fn running_subagents_by_project_workflow(
+        &self,
+        owner: UserId,
+    ) -> Result<HashMap<ProjectId, Vec<(Option<String>, u32)>>, StorageError> {
+        self.call(move |connection, _| {
+            let mut out: HashMap<ProjectId, Vec<(Option<String>, u32)>> = HashMap::new();
+            let mut stmt = connection.prepare_cached(
+                "SELECT sc.project_id, sc.workflow_id, COUNT(*)
+                 FROM subagent_conversations sc
+                 JOIN projects p ON p.id = sc.project_id
+                 WHERE p.user_id = ?1
+                   AND p.deleted_at IS NULL
+                   AND sc.ended_at IS NULL
+                 GROUP BY sc.project_id, sc.workflow_id",
+            )?;
+            let mut rows = stmt.query([owner.as_str()])?;
+            while let Some(row) = rows.next()? {
+                let pid = decode(
+                    TABLE,
+                    "project_id",
+                    ProjectId::try_from(row.get::<_, String>(0)?),
+                )?;
+                let wf_id: Option<String> = row.get(1)?;
+                let count = u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX);
+                out.entry(pid).or_default().push((wf_id, count));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Looks up a pool worker in `(project_id, workflow_id)` by its 1-based
+    /// `number`. Prefers a running row, then most recently started, so even
+    /// after merging two projects with overlapping historical numbers lookup is
+    /// deterministic.
+    pub async fn subagent_by_project_workflow_number(
+        &self,
+        project_id: ProjectId,
+        workflow_id: String,
+        number: u64,
+    ) -> Result<Option<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+        self.call(move |connection, _| {
+            let sub = connection
+                .prepare_cached(&format!(
+                    "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                     WHERE project_id = ?1 AND workflow_id = ?2 AND number = ?3
+                     ORDER BY (ended_at IS NULL) DESC, started_at DESC, conversation_id ASC
+                     LIMIT 1"
+                ))?
+                .query_row(
+                    params![
+                        project_id.as_str(),
+                        workflow_id,
+                        i64::try_from(number).unwrap_or(i64::MAX),
+                    ],
+                    |row| Ok(subagent_row(row)),
+                )
+                .optional()?
+                .transpose()?;
+            let Some(sub) = sub else {
+                return Ok(None);
+            };
+            let Some(conv) =
+                super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((sub, conv)))
+        })
+        .await
+    }
+
+    /// Looks up a pool worker in `(project_id, workflow_id)` by conversation id.
+    pub async fn subagent_by_project_workflow_id(
+        &self,
+        project_id: ProjectId,
+        workflow_id: String,
+        conversation_id: ConversationId,
+    ) -> Result<Option<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+        self.call(move |connection, _| {
+            let sub = connection
+                .prepare_cached(&format!(
+                    "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                     WHERE project_id = ?1 AND workflow_id = ?2 AND conversation_id = ?3"
+                ))?
+                .query_row(
+                    params![project_id.as_str(), workflow_id, conversation_id.as_str()],
+                    |row| Ok(subagent_row(row)),
+                )
+                .optional()?
+                .transpose()?;
+            let Some(sub) = sub else {
+                return Ok(None);
+            };
+            let Some(conv) =
+                super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((sub, conv)))
+        })
+        .await
+    }
+
+    /// Lists all currently running subagent conversations owned by `project_id`,
+    /// ordered by `number DESC` (for orderly shutdown on pool switch/leave or
+    /// project deletion).
+    pub async fn running_subagents_for_project(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+        self.call(move |connection, _| {
+            let mut stmt = connection.prepare_cached(&format!(
+                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                 WHERE project_id = ?1 AND ended_at IS NULL
+                 ORDER BY number DESC, started_at DESC"
+            ))?;
+            let mut rows = stmt.query([project_id.as_str()])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sub = subagent_row(row)?;
+                if let Some(conv) =
+                    super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
+                {
+                    out.push((sub, conv));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Lists finished pool worker conversations for `(project_id, workflow_id)`,
+    /// newest ended first, for `GET /projects/:id/pool/history`.
+    pub async fn pool_history_entries(
+        &self,
+        project_id: ProjectId,
+        workflow_id: String,
+    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+        self.call(move |connection, _| {
+            let mut stmt = connection.prepare_cached(&format!(
+                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                 WHERE project_id = ?1 AND workflow_id = ?2 AND ended_at IS NOT NULL
+                 ORDER BY ended_at DESC, number DESC"
+            ))?;
+            let mut rows = stmt.query(params![project_id.as_str(), workflow_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sub = subagent_row(row)?;
+                if let Some(conv) =
+                    super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
+                {
+                    out.push((sub, conv));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Returns `(running_ids, history_count)` for every non-deleted project of
+    /// `owner` that currently has an active `pool_workflow_id`.
+    pub async fn pool_overview_for_user(
+        &self,
+        owner: UserId,
+    ) -> Result<HashMap<ProjectId, (Vec<ConversationId>, u32)>, StorageError> {
+        self.call(move |connection, _| {
+            let mut out: HashMap<ProjectId, (Vec<ConversationId>, u32)> = HashMap::new();
+            let mut stmt = connection.prepare_cached(
+                "SELECT sc.project_id, sc.conversation_id, sc.ended_at
+                 FROM subagent_conversations sc
+                 JOIN projects p ON p.id = sc.project_id
+                 WHERE p.user_id = ?1
+                   AND p.deleted_at IS NULL
+                   AND p.pool_workflow_id IS NOT NULL
+                   AND sc.workflow_id = p.pool_workflow_id",
+            )?;
+            let mut rows = stmt.query([owner.as_str()])?;
+            while let Some(row) = rows.next()? {
+                let pid = decode(
+                    TABLE,
+                    "project_id",
+                    ProjectId::try_from(row.get::<_, String>(0)?),
+                )?;
+                let cid = decode(
+                    TABLE,
+                    "conversation_id",
+                    ConversationId::try_from(row.get::<_, String>(1)?),
+                )?;
+                let ended_at: Option<i64> = row.get(2)?;
+                let entry = out.entry(pid).or_insert_with(|| (Vec::new(), 0));
+                if ended_at.is_none() {
+                    entry.0.push(cid);
+                } else {
+                    entry.1 = entry.1.saturating_add(1);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Computes nesting depth of `id` by walking `spawner_conversation_id` up
     /// to a top-level conversation (depth 0 for top-level, 1 for direct child, etc.).
     pub async fn subagent_depth(&self, id: ConversationId) -> Result<usize, StorageError> {
@@ -721,14 +1124,32 @@ impl ControlService {
     }
 
     /// Reopens a finished subagent conversation for a new round (bumping `round`,
-    /// clearing `ended_at/outcome/error`, updating setup and model).
+    /// clearing `ended_at/outcome/error`, updating setup and model), checking
+    /// `update.expected_pool` inside the same transaction when supplied.
     pub async fn reopen_subagent_conversation(
         &self,
         id: ConversationId,
         update: SubagentSetupUpdate,
-    ) -> Result<Option<SubagentConversationRecord>, StorageError> {
+    ) -> Result<ReopenSubagent, StorageError> {
         self.call(move |connection, now| {
             let tx = connection.transaction()?;
+            if let Some((ref pid, ref expected_wf)) = update.expected_pool {
+                let row: Option<(Option<String>, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT pool_workflow_id, deleted_at FROM projects WHERE id = ?1",
+                        [pid.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let matches = match (expected_wf, row) {
+                    (Some(wf), Some((Some(ref active_wf), None))) => active_wf == wf,
+                    (None, Some((None, _))) | (None, Some((_, Some(_)))) | (None, None) => true,
+                    _ => false,
+                };
+                if !matches {
+                    return Ok(ReopenSubagent::PoolChanged);
+                }
+            }
             let now_ms = now.as_millisecond();
             let changed = tx.execute(
                 "UPDATE subagent_conversations
@@ -758,7 +1179,7 @@ impl ControlService {
                 ],
             )?;
             if changed == 0 {
-                return Ok(None);
+                return Ok(ReopenSubagent::NotEnded);
             }
             if let Some(model) = &update.model {
                 tx.execute(
@@ -766,9 +1187,11 @@ impl ControlService {
                     params![id.as_str(), to_json(model), now_ms],
                 )?;
             }
-            let updated = subagent_by_id_in(&tx, &id)?;
+            let Some(updated) = subagent_by_id_in(&tx, &id)? else {
+                return Ok(ReopenSubagent::NotEnded);
+            };
             tx.commit()?;
-            Ok(updated)
+            Ok(ReopenSubagent::Reopened(updated))
         })
         .await
     }

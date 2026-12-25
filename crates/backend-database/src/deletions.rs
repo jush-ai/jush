@@ -121,11 +121,20 @@ impl ControlService {
 
             // Read all subagent ids owned by this root BEFORE deleting the root
             // (whose FK ON DELETE SET NULL would otherwise unlink them).
+            // Workers belonging to their project's currently active worker pool
+            // survive the deletion of an individual top-level conversation
+            // (`root_conversation_id` becomes NULL via ON DELETE SET NULL).
             let subagent_ids: Vec<ConversationId> = {
                 let mut stmt = transaction.prepare(
-                    "SELECT conversation_id FROM subagent_conversations
-                     WHERE root_conversation_id = ?1
-                     ORDER BY number DESC",
+                    "SELECT sc.conversation_id FROM subagent_conversations sc
+                     WHERE sc.root_conversation_id = ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM projects p
+                         WHERE p.id = sc.project_id
+                           AND p.deleted_at IS NULL
+                           AND p.pool_workflow_id = sc.workflow_id
+                       )
+                     ORDER BY sc.number DESC",
                 )?;
                 let mut rows = stmt.query([root_id.as_str()])?;
                 let mut ids = Vec::new();

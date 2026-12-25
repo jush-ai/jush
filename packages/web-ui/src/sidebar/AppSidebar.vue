@@ -23,12 +23,14 @@ import { focusByPage } from '@jush-ai/web-ui/ui/focus-by-page'
 import { FOLD_MS } from '@jush-ai/web-ui/ui/fold'
 import { usePhone } from '@jush-ai/web-ui/ui/phone'
 import { copyId } from '../infra/copy-id'
+import { isRunning } from '../agent/conversation-status'
 import type {
   ListLoad,
   SavedScope,
   SidebarAccount,
   SidebarConversation,
   SidebarEntry,
+  SidebarPoolHistoryEntry,
   SidebarProject,
   SidebarReorder,
   SidebarUpdate
@@ -36,7 +38,7 @@ import type {
 import { plainConversations, projectGroups, recentShown, type SidebarSort, type SidebarSorts } from './group-conversations'
 import { useSidebarDrag } from './useSidebarDrag'
 import { reorderPeers } from './reorder'
-import { listLines, type SidebarGroup } from './list-model'
+import { listLines, poolLineId, type SidebarGroup } from './list-model'
 import SidebarMoreRow from './SidebarMoreRow.vue'
 import { groupDot, type DotSource } from './conversation-dot'
 import { useSidebarList } from './useSidebarList'
@@ -47,8 +49,9 @@ import SidebarNavItem from './SidebarNavItem.vue'
 import SidebarUnreadEntry from './SidebarUnreadEntry.vue'
 import { nextOf, unreadEntry, type EntryPlace, type UnreadEntry } from './unread-entry'
 import SidebarProjectHeader from './SidebarProjectHeader.vue'
+import SidebarPoolHeader from './SidebarPoolHeader.vue'
 import { projectDeviceName, projectQualifiers } from './project-devices'
-import { groupEntries, projectEntries, selectionEntries } from './selection-menu'
+import { groupEntries, poolFolderEntries, poolRowEntries, projectEntries, selectionEntries } from './selection-menu'
 import SidebarRow from './SidebarRow.vue'
 import ConversationDeleteDialog from './ConversationDeleteDialog.vue'
 import ProjectDeleteDialog from './ProjectDeleteDialog.vue'
@@ -112,6 +115,8 @@ const props = defineProps<{
   workspaceDots?: Readonly<Record<string, DotSource>>
   /** The keys that switch to the workspace at each place of the list. */
   workspaceShortcuts?: readonly (string | undefined)[]
+  /** Loads finished worker history for a project's Worker Pool History popover. */
+  loadPoolHistory?: (projectId: string) => Promise<SidebarPoolHistoryEntry[]>
 }>()
 
 const emit = defineEmits<{
@@ -141,6 +146,12 @@ const emit = defineEmits<{
   createWorkspace: []
   /** Move To: conversations or projects into the workspace `workspaceId`. */
   moveToWorkspace: [workspaceId: string, conversations: string[], projects: string[]]
+  /** Stop one running pool worker conversation. */
+  stopPoolWorker: [projectId: string, conversationId: string]
+  /** Stop all running pool workers in a project. */
+  stopAllPool: [projectId: string]
+  /** Ask the host to confirm leaving Worker Pool mode for `projectId`. */
+  leavePool: [projectId: string]
 }>()
 
 /** Move To for the menus, while there is another workspace to move to. */
@@ -159,6 +170,29 @@ function workspaceMove(conversations: string[], projects: string[]) {
 const phone = usePhone()
 
 const collapsedProjects = defineModel<string[]>('collapsedProjects', { default: () => [] })
+/** Projects whose Worker Pool folder is expanded; folded by default. */
+const expandedPools = ref(new Set<string>())
+const poolHeaders = new Map<string, InstanceType<typeof SidebarPoolHeader>>()
+function setPoolHeaderRef(projectId: string, instance: unknown): void {
+  if (instance) {
+    poolHeaders.set(projectId, instance as InstanceType<typeof SidebarPoolHeader>)
+  } else {
+    poolHeaders.delete(projectId)
+  }
+}
+function isPoolExpanded(projectId: string): boolean {
+  return expandedPools.value.has(projectId)
+}
+function setPoolExpanded(projectId: string, expanded: boolean): void {
+  if (expanded === expandedPools.value.has(projectId))
+    return
+  const next = new Set(expandedPools.value)
+  if (expanded)
+    next.add(projectId)
+  else
+    next.delete(projectId)
+  expandedPools.value = next
+}
 /** The groups folded under their label; the host keeps them per browser. */
 const foldedGroups = defineModel<SidebarGroup[]>('foldedGroups', { default: () => [] })
 /** How each group sorts; the host keeps it per browser. */
@@ -274,17 +308,22 @@ const actionTip = computed(() => ({
     const trigger = target.closest<HTMLElement>('[data-sidebar-action]')
     if (!trigger || !listRef.value?.contains(trigger))
       return null
-    return { trigger, content: trigger.dataset.sidebarAction === 'unpin' ? t('row.unpin') : t('row.archive') }
+    const action = trigger.dataset.sidebarAction
+    const content = action === 'unpin' ? t('row.unpin') : action === 'stop' ? t('pool.stop') : t('row.archive')
+    return { trigger, content }
   },
 }))
 
 // An archived conversation can be open without a row to select.
 const openRow = computed(() => props.activeId ? byId.value.get(props.activeId) : undefined)
 // Only the row a fold or a day's cut would hide changes the list's shape.
+// An open pool worker always stays visible in the sidebar until navigation away.
 const keptOpen = computed(() => {
   const row = openRow.value
   if (!row)
     return null
+  if (row.pool)
+    return row.id
   const folded = row.projectId === null
     ? foldedGroups.value.includes('conversations')
     : foldedGroups.value.includes('projects') || foldedSet.value.has(row.projectId)
@@ -297,6 +336,7 @@ const lines = computed(() => listLines(
   new Set(foldedGroups.value),
   keptOpen.value,
   shownCounts.value,
+  expandedPools.value,
 ))
 /** The lines the keyboard reaches: those no folded group hides. */
 const entries = computed(() => lines.value.filter((line) => !line.hidden))
@@ -510,6 +550,9 @@ const list = useSidebarList(entries, computed(() => openRow.value?.id ?? null), 
   open: (id) => emit('select', id),
   toggleFold: (projectId) => setFolded(projectId, !isFolded(projectId)),
   fold: setFolded,
+  togglePool: (projectId) => setPoolExpanded(projectId, !isPoolExpanded(projectId)),
+  expandPool: setPoolExpanded,
+  isPoolExpanded,
   rename: (id) => {
     renamingId.value = id
   },
@@ -573,18 +616,64 @@ function rowMenu(id: string): ContextMenuDeclaration {
       list.onRowContextMenu(id)
       menuTargets.value = conversationsOf(list.targetIds(id))
     },
-    entries: () => selectionEntries(menuTargets.value, {
-      open: (target) => emit('select', target),
-      rename: (target) => (renamingId.value = target),
-      copyId: (target) => void copyId(target),
-      pin: (ids, pinned) => emit('pin', ids, pinned),
-      archive: (ids) => emit('archive', ids),
-      delete: (ids) => askDelete(ids),
-      moveTo: workspaceMove(menuTargets.value.map((target) => target.id), []),
-    }),
+    entries: () => {
+      const target = byId.value.get(id)
+      if (target?.pool) {
+        const poolOwner = target.pool.projectId
+        return poolRowEntries(
+          { id: target.id, running: isRunning(target.status) },
+          {
+            open: () => emit('select', target.id),
+            stop: () => emit('stopPoolWorker', poolOwner, target.id),
+            copyId: () => void copyId(target.id),
+            delete: () => askDelete([target.id]),
+          },
+          target.id === props.activeId,
+        )
+      }
+      return selectionEntries(menuTargets.value, {
+        open: (targetId) => emit('select', targetId),
+        rename: (targetId) => (renamingId.value = targetId),
+        copyId: (targetId) => void copyId(targetId),
+        pin: (ids, pinned) => emit('pin', ids, pinned),
+        archive: (ids) => emit('archive', ids),
+        delete: (ids) => askDelete(ids),
+        moveTo: workspaceMove(menuTargets.value.map((row) => row.id), []),
+      })
+    },
     closed: () => {
       menuTargets.value = []
     },
+  }
+}
+
+function poolFolderMenu(projectId: string): ContextMenuDeclaration {
+  return {
+    opened: () => {
+      list.focusedId.value = poolLineId(projectId)
+    },
+    entries: () => {
+      const project = projectById.value.get(projectId)
+      return poolFolderEntries(
+        {
+          expanded: isPoolExpanded(projectId),
+          runningCount: project?.pool?.runningCount ?? 0,
+        },
+        {
+          toggleExpand: () => setPoolExpanded(projectId, !isPoolExpanded(projectId)),
+          openHistory: () => poolHeaders.get(projectId)?.openHistory(),
+          stopAll: () => emit('stopAllPool', projectId),
+          leavePool: () => emit('leavePool', projectId),
+        },
+      )
+    },
+  }
+}
+
+function stopPoolRow(id: string): void {
+  const row = byId.value.get(id)
+  if (row?.pool) {
+    emit('stopPoolWorker', row.pool.projectId, row.id)
   }
 }
 
@@ -670,7 +759,7 @@ function onListKeydown(event: KeyboardEvent): void {
   }
   if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
     const entry = entries.value.find((item) => item.id === list.focusedId.value)
-    if (!entry || entry.kind === 'more')
+    if (!entry || entry.kind === 'more' || entry.kind === 'pool')
       return
     event.preventDefault()
     const peers = reorderPeers(entry, shownProjects.value, props.conversations, sorts.value)
@@ -792,7 +881,7 @@ const savingConversations = computed(() => {
     return []
   }
   return props.conversations
-    .filter((conversation) => conversation.projectId === project.id)
+    .filter((conversation) => !conversation.pool && conversation.projectId === project.id)
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
 })
 
@@ -1086,6 +1175,20 @@ function selectProjectConversations(project: SidebarProject): void {
                 @toggle="list.onProjectClick"
                 @create="createIn"
               />
+              <SidebarPoolHeader
+                v-else-if="entry.kind === 'pool'"
+                :id="rowId(entry.id)"
+                :ref="(instance) => setPoolHeaderRef(entry.projectId, instance)"
+                :project-id="entry.projectId"
+                :pool="projectById.get(entry.projectId)!.pool!"
+                :expanded="isPoolExpanded(entry.projectId)"
+                :focused="list.isFocused(entry.id)"
+                :active-id="activeId"
+                :menu="poolFolderMenu"
+                :load-history="loadPoolHistory"
+                @toggle="list.onPoolClick"
+                @select-history="emit('select', $event)"
+              />
               <SidebarMoreRow
                 v-else-if="entry.kind === 'more'"
                 :id="rowId(entry.id)"
@@ -1094,6 +1197,28 @@ function selectProjectConversations(project: SidebarProject): void {
                 :focused="list.isFocused(entry.id)"
                 @click="list.keyboardNav.value = false; showMore(entry.projectId)"
               />
+              <div
+                v-else-if="entry.pool"
+                class="ml-4 border-l border-line-subtle pl-1.5 phone:ml-5 phone:pl-2"
+              >
+                <SidebarRow
+                  :id="rowId(entry.id)"
+                  :conversation="byId.get(entry.id)!"
+                  :is-open="list.isOpen"
+                  :is-selected="list.isSelected"
+                  :is-focused="list.isFocused"
+                  :menu-open="rowMenuOpenFor(entry.id)"
+                  :renaming="renamingId === entry.id"
+                  :menu="rowMenu"
+                  @click="list.onRowClick"
+                  @archive="archiveRow"
+                  @rename-start="startRename"
+                  @rename-submit="submitRename"
+                  @rename-cancel="cancelRename"
+                  @unpin="unpinRow"
+                  @stop="stopPoolRow"
+                />
+              </div>
               <SidebarRow
                 v-else
                 :id="rowId(entry.id)"
@@ -1110,6 +1235,7 @@ function selectProjectConversations(project: SidebarProject): void {
                 @rename-submit="submitRename"
                 @rename-cancel="cancelRename"
                 @unpin="unpinRow"
+                @stop="stopPoolRow"
               />
             </Fold>
           </div>

@@ -146,7 +146,41 @@
     "move": {
       "one": "Could Not Move {name}",
       "many": "Could Not Move {count} Conversations"
-    }
+    },
+    "poolSwitch": "Could Not Switch Worker Pool",
+    "poolStop": "Could Not Stop Pool Workers"
+  },
+  "pool": {
+    "title": "Worker Pool",
+    "history": "Pool History",
+    "searchHistory": "Search Pool History",
+    "noHistory": "No finished workers yet",
+    "loadingHistory": "Loading Pool History…",
+    "failedHistory": "Could Not Load Pool History",
+    "retryHistory": "Retry",
+    "expand": "Expand",
+    "collapse": "Collapse",
+    "stop": "Stop",
+    "stopAll": "Stop All Running",
+    "leave": "Leave Pool Mode…",
+    "running": "{count} running",
+    "outcomeError": "Failed",
+    "outcomeAborted": "Stopped"
+  },
+  "poolSwitch": {
+    "enableTitle": "Enable Worker Pool for “{project}”?",
+    "enableBody": "Every conversation in “{project}” will switch to “{workflow}” and share a project-wide Worker Pool and Task Board. Previous workflow choices are restored if you leave pool mode.",
+    "enableSubagentsWarning": "1 running subagent in this project will be stopped. | {count} running subagents in this project will be stopped.",
+    "enableAction": "Enable Worker Pool",
+    "switchTitle": "Switch “{project}” to “{workflow}”?",
+    "switchBody": "Every conversation in “{project}” will switch from “{current}” to “{workflow}”.",
+    "switchRunningWarning": "1 running pool worker will be stopped. | {count} running pool workers will be stopped.",
+    "switchAction": "Switch Workflow",
+    "leaveTitle": "Leave Worker Pool for “{project}”?",
+    "leaveBodyWithInitiating": "This conversation will switch to “{choice}”. Every other conversation in “{project}” will return to its previous workflow.",
+    "leaveBodyAll": "Every conversation in “{project}” will return to its previous workflow.",
+    "leaveRunningWarning": "1 running pool worker will be stopped. | {count} running pool workers will be stopped.",
+    "leaveAction": "Leave Pool Mode"
   },
   "layout": {
     "sidebarWidth": "Sidebar width",

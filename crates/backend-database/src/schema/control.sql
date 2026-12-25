@@ -294,7 +294,10 @@ CREATE TABLE projects (
   deleted_at INTEGER,
   workspace_id TEXT NOT NULL REFERENCES workspaces (id),
   -- Next 1-based agent number to allocate for subagents spawned in this project.
-  next_agent_number INTEGER NOT NULL DEFAULT 1 CHECK (next_agent_number >= 1)
+  next_agent_number INTEGER NOT NULL DEFAULT 1 CHECK (next_agent_number >= 1),
+  -- Active project-wide worker pool workflow id; null while the project uses
+  -- per-conversation workflows.
+  pool_workflow_id TEXT
 ) STRICT;
 CREATE INDEX projects_order ON projects (user_id, sort_order);
 CREATE UNIQUE INDEX projects_directory ON projects (workspace_id, device_id, path);
@@ -1162,24 +1165,51 @@ CREATE TABLE server_settings (
   legacy_subagents_extracted INTEGER NOT NULL DEFAULT 0 CHECK (legacy_subagents_extracted IN (0, 1))
 ) STRICT;
 
--- A conversation's workflow-defined task board (`crates/backend-database/src/board.rs`):
--- the last active schema snapshot and each row's typed cell values in insertion order.
+-- A conversation's workflow-defined task board (`crates/backend-database/src/board.rs`),
+-- isolated by `(conversation_id, workflow_id)`.
 CREATE TABLE conversation_boards (
-  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  workflow_id     TEXT NOT NULL,
   schema_json     TEXT NOT NULL,
-  updated_at      INTEGER NOT NULL
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, workflow_id)
 ) STRICT;
 
 CREATE TABLE conversation_board_rows (
-  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL COLLATE NOCASE,
+  workflow_id     TEXT NOT NULL,
   row_key         TEXT NOT NULL,
   position        INTEGER NOT NULL CHECK (position >= 1),
   cells_json      TEXT NOT NULL,
   updated_at      INTEGER NOT NULL,
   updated_by_node TEXT,
-  PRIMARY KEY (conversation_id, row_key)
+  PRIMARY KEY (conversation_id, workflow_id, row_key),
+  FOREIGN KEY (conversation_id, workflow_id) REFERENCES conversation_boards (conversation_id, workflow_id) ON DELETE CASCADE
 ) STRICT;
-CREATE INDEX conversation_board_rows_order ON conversation_board_rows (conversation_id, position);
+CREATE INDEX conversation_board_rows_order ON conversation_board_rows (conversation_id, workflow_id, position);
+
+-- A project's shared workflow-defined task board in worker pool mode, isolated
+-- by `(project_id, workflow_id)`.
+CREATE TABLE project_boards (
+  project_id  TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+  workflow_id TEXT NOT NULL,
+  schema_json TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (project_id, workflow_id)
+) STRICT;
+
+CREATE TABLE project_board_rows (
+  project_id      TEXT NOT NULL,
+  workflow_id     TEXT NOT NULL,
+  row_key         TEXT NOT NULL,
+  position        INTEGER NOT NULL CHECK (position >= 1),
+  cells_json      TEXT NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  updated_by_node TEXT,
+  PRIMARY KEY (project_id, workflow_id, row_key),
+  FOREIGN KEY (project_id, workflow_id) REFERENCES project_boards (project_id, workflow_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX project_board_rows_order ON project_board_rows (project_id, workflow_id, position);
 
 -- Subagent metadata linking an independent agent conversation to its
 -- originating top-level conversation, immediate spawner, project, and workflow

@@ -364,6 +364,14 @@ pub enum ErrorCode {
     /// The conversation named to take a project's saved messages is not one
     /// of the project's that is not archived.
     SavedDestinationInvalid,
+    /// Enabling, switching, or leaving a project-wide worker pool requires
+    /// user confirmation via `PUT /projects/:id/pool`.
+    PoolConfirmationRequired,
+    /// The requested workflow cannot be used for a project worker pool.
+    PoolWorkflowInvalid,
+    /// The requested conversation change (such as renaming, pinning, archiving,
+    /// or changing the workflow) is not allowed on a pool worker conversation.
+    PoolWorkerUnsupported,
     /// A move names a directory on a device whose runner never reported its
     /// home, so whether the directory is a project's is unknown
     /// (`crates/backend-database/src/selection.rs`).

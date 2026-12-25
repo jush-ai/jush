@@ -6,6 +6,42 @@ import type { ListLoad } from '@jush-ai/web-ui/agent/session-status'
 
 export type { ListLoad }
 
+/** How a pool worker conversation ended. */
+export type PoolOutcome = 'completed' | 'error' | 'aborted'
+
+/** Active project-wide worker pool state carried on a project row. */
+export interface SidebarProjectPool {
+  workflowId: string
+  workflowName?: string
+  unavailable?: string
+  runningCount: number
+  working: boolean
+  historyCount: number
+}
+
+/** Pool membership metadata carried on a pool worker conversation row. */
+export interface SidebarPoolMember {
+  projectId: string
+  workflowId: string
+  number: number
+  profile?: string
+  endedAt?: string
+  outcome?: PoolOutcome
+  error?: string
+}
+
+/** One finished worker shown in the Pool folder's History menu. */
+export interface SidebarPoolHistoryEntry {
+  conversationId: string
+  number: number
+  title: string
+  profile?: string
+  startedAt: string
+  endedAt: string
+  outcome: PoolOutcome
+  error?: string
+}
+
 /** A checkout the agent works in, on the device that has it. Conversations that belong to one run there. */
 export type SidebarProject = {
   id: string
@@ -16,6 +52,8 @@ export type SidebarProject = {
   savedScope: SavedScope
   /** How many messages the project's own list keeps; 0 while each conversation keeps its own. */
   savedCount: number
+  /** Active project-wide worker pool; absent when pool mode is off. */
+  pool?: SidebarProjectPool
 } & SidebarProjectDevice
 
 /** How a project's conversations keep their messages saved for later. */
@@ -62,6 +100,8 @@ export interface SidebarConversation {
   scheduled?: boolean
   /** The name git gives the linked worktree it works in, which a mark at its row's end shows. */
   worktree?: string
+  /** Pool membership when this conversation belongs to a project worker pool. */
+  pool?: SidebarPoolMember
 }
 
 /** A device as a row's mark shows it: by name, state and mark (`shownMark`), or as one since removed. */

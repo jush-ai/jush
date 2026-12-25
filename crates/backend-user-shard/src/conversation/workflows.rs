@@ -37,6 +37,7 @@ use jush_backend_device_access::transition::ChangeRefusal;
 use std::rc::Rc;
 use std::future::Future;
 
+use jush_backend_database::projects::ProjectRecord;
 use jush_backend_device_access::plugin_files::look_files;
 use jush_device_interface::{Device as _, DeviceError};
 use jush_device_paths::DevicePaths;
@@ -82,7 +83,7 @@ pub(crate) struct WorkflowFile {
 pub(crate) struct NoDirectory;
 
 impl ProjectWorkflows {
-    fn get(&self, id: &str) -> Option<&WorkflowFile> {
+    pub(crate) fn get(&self, id: &str) -> Option<&WorkflowFile> {
         self.files.iter().find(|file| file.id == id)
     }
 
@@ -140,6 +141,7 @@ impl ProjectWorkflows {
                     .map(|workflow| workflow.profiles.iter().map(|profile| profile.id.clone()).collect())
                     .unwrap_or_default(),
                 user_profiles: file.read.as_ref().is_ok_and(|workflow| workflow.user_profiles),
+                pool: file.read.as_ref().is_ok_and(|workflow| workflow.pool),
                 board: file.read.as_ref().ok().and_then(|workflow| workflow.board_schema()),
             })
             .collect();
@@ -154,7 +156,7 @@ impl ProjectWorkflows {
 impl WorkflowFile {
     /// Why it cannot be used, in one line, the path first for a file that
     /// does not read.
-    fn reason(&self) -> Option<String> {
+    pub(crate) fn reason(&self) -> Option<String> {
         let error = self.read.as_ref().err()?;
         let first = error.lines().next().unwrap_or_default();
         let first = first.strip_prefix("error: ").unwrap_or(first);
@@ -363,10 +365,70 @@ impl Shard {
     /// with `worktree` for the linked worktree it works in; why none are,
     /// while it holds none, as on a device that has not run since.
     pub(crate) async fn project_workflows(&self, id: &ConversationId, worktree: bool) -> Result<Rc<ProjectWorkflows>, String> {
+        // Pool workers read workflows from their owning project's directory,
+        // holding a watched cache entry when on the project's device and
+        // falling back to a direct project read if moved elsewhere via `--cwd`.
+        if !worktree
+            && let Ok(Some(record)) = self.services().control.conversation(id.clone()).await
+            && let Some(pool) = record.pool
+            && let Ok(Some(project)) = self.services().control.project(pool.project_id).await
+            && !project.deleted
+        {
+            let loaded = self
+                .agent()
+                .tree(&jush_backend_device_access::root_of(id))
+                .is_some();
+            match self
+                .project_files()
+                .workflows
+                .get(id, &project.device, project.path.clone(), loaded)
+                .await
+            {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) | Err(_) => return self.project_workflows_for_project(&project).await,
+            }
+        }
         match self.kept_workflows(id, worktree).await.map_err(|error| error.to_string())? {
             KeptWorkflows::Found(found) => Ok(found),
             KeptWorkflows::None => Err(ReadFilesError::NotRunning.to_string()),
         }
+    }
+
+    /// Reads the workflows of `project` directly from the held cache or the
+    /// project's device (caching the menu summary on success).
+    pub(crate) async fn project_workflows_for_project(
+        &self,
+        project: &ProjectRecord,
+    ) -> Result<Rc<ProjectWorkflows>, String> {
+        if let Some(held) = self
+            .project_files()
+            .workflows
+            .held(&project.device, project.path.clone())
+        {
+            return Ok(held);
+        }
+        let remote = self
+            .devices()
+            .device_access(&project.device)
+            .await
+            .ok_or_else(|| "the project's device is offline".to_owned())?;
+        let paths = remote.identity().paths;
+        let remote = &remote;
+        let found = search_workflows(paths, &project.path, |reads| async move {
+            look_files(remote, &reads).await
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|NoDirectory| {
+            format!("directory {} does not exist on the project's device", project.path)
+        })?;
+        let list = found.menu();
+        let _ = self
+            .services()
+            .control
+            .keep_device_workflows(project.device.clone(), project.path.clone(), list)
+            .await;
+        Ok(Rc::new(found))
     }
 
     /// The workflows of the linked worktree the conversation `id` works in,
@@ -447,6 +509,7 @@ impl Shard {
                     worktree,
                     name: file.read.as_ref().ok().map(|workflow| workflow.name.clone()),
                     path: file.path.clone(),
+                    pool: file.read.as_ref().is_ok_and(|workflow| workflow.pool),
                     unavailable: file.read.as_ref().err().cloned(),
                 })
                 .collect::<Vec<_>>()
@@ -489,6 +552,13 @@ impl Shard {
         id: &ConversationId,
         choice: WorkflowChoice,
     ) -> Result<(WorkflowChoice, Option<String>), String> {
+        if let super::agents::EffectiveWorkflow::ProjectPool { workflow_id, .. } =
+            self.effective_workflow(id).await?
+        {
+            return Err(format!(
+                "this project is in worker pool mode ({workflow_id}); only the user can switch workflows in the Workflow menu"
+            ));
+        }
         let mut choice = choice;
         let name = match &mut choice {
             WorkflowChoice::Default | WorkflowChoice::None => None,
@@ -524,6 +594,11 @@ impl Shard {
                 if let Some(reason) = file.reason() {
                     return Err(format!("workflow \"{chosen}\" cannot be used: {reason}"));
                 }
+                if file.read.as_ref().is_ok_and(|workflow| workflow.pool) {
+                    return Err(format!(
+                        "workflow \"{chosen}\" enables a project-wide worker pool; only the user can enable it in the Workflow menu"
+                    ));
+                }
                 file.read.as_ref().ok().map(|workflow| workflow.name.clone())
             }
         };
@@ -544,16 +619,11 @@ impl Shard {
         Ok((choice, name))
     }
 
-    /// The Workflow menu choice of the conversation `id`.
+    /// The effective Workflow choice of the conversation `id` (the project's
+    /// active pool workflow when pool mode is enabled, else the conversation's
+    /// own choice).
     pub(crate) async fn workflow_choice(&self, id: &ConversationId) -> Result<WorkflowChoice, String> {
-        let record = self
-            .services()
-            .control
-            .conversation(id.clone())
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("the conversation is gone")?;
-        Ok(record.workflow)
+        Ok(self.effective_workflow(id).await?.choice())
     }
 
     /// The profiles the spawns of the conversation `id` use now: the
@@ -616,6 +686,7 @@ impl Shard {
             profiles,
             user_profiles: workflow.user_profiles,
             subagent_instructions: workflow.subagent_instructions.clone(),
+            pool: workflow.pool,
             board: workflow.board_schema(),
         }))
     }

@@ -146,7 +146,41 @@
     "move": {
       "one": "Não foi possível mover {name}",
       "many": "Não foi possível mover {count} conversas"
-    }
+    },
+    "poolSwitch": "Não foi possível alternar o pool de workers",
+    "poolStop": "Não foi possível parar os workers do pool"
+  },
+  "pool": {
+    "title": "Pool de workers",
+    "history": "Histórico do pool",
+    "searchHistory": "Buscar no histórico do pool",
+    "noHistory": "Nenhum worker concluído ainda",
+    "loadingHistory": "Carregando histórico do pool…",
+    "failedHistory": "Não foi possível carregar o histórico do pool",
+    "retryHistory": "Tentar novamente",
+    "expand": "Expandir",
+    "collapse": "Recolher",
+    "stop": "Parar",
+    "stopAll": "Parar todos em execução",
+    "leave": "Sair do modo pool…",
+    "running": "{count} em execução",
+    "outcomeError": "Falhou",
+    "outcomeAborted": "Parado"
+  },
+  "poolSwitch": {
+    "enableTitle": "Ativar o pool de workers em “{project}”?",
+    "enableBody": "Todas as conversas em “{project}” mudarão para “{workflow}” e compartilharão um pool de workers e um quadro de tarefas. As escolhas anteriores serão restauradas ao sair do modo pool.",
+    "enableSubagentsWarning": "1 subagente em execução neste projeto será parado. | {count} subagentes em execução neste projeto serão parados.",
+    "enableAction": "Ativar pool",
+    "switchTitle": "Alterar “{project}” para “{workflow}”?",
+    "switchBody": "Todas as conversas em “{project}” mudarão de “{current}” para “{workflow}”.",
+    "switchRunningWarning": "1 worker em execução será parado. | {count} workers em execução serão parados.",
+    "switchAction": "Alterar fluxo de trabalho",
+    "leaveTitle": "Sair do pool de workers de “{project}”?",
+    "leaveBodyWithInitiating": "Esta conversa mudará para “{choice}”. Todas as outras conversas em “{project}” voltarão ao fluxo de trabalho anterior.",
+    "leaveBodyAll": "Todas as conversas em “{project}” voltarão ao fluxo de trabalho anterior.",
+    "leaveRunningWarning": "1 worker em execução será parado. | {count} workers em execução serão parados.",
+    "leaveAction": "Sair do modo pool"
   },
   "layout": {
     "sidebarWidth": "Largura da barra lateral",

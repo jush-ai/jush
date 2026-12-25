@@ -32,6 +32,7 @@ import DeviceRenameDialog from '@jush-ai/web-ui/devices/DeviceRenameDialog.vue'
 import DeviceRevokeDialog from '@jush-ai/web-ui/devices/DeviceRevokeDialog.vue'
 import ConfirmDialog from '@jush-ai/web-ui/ui/ConfirmDialog.vue'
 import ConversationDeleteDialog from '@jush-ai/web-ui/sidebar/ConversationDeleteDialog.vue'
+import PoolSwitchDialog from '@jush-ai/web-ui/sidebar/PoolSwitchDialog.vue'
 import type { PairingPhase } from '@jush-ai/web-ui/devices/pairing'
 import type { DeviceInstallCommands } from '@jush-ai/web-ui/devices/installation'
 import ProjectDialog from '@jush-ai/web-ui/targets/ProjectDialog.vue'
@@ -943,6 +944,58 @@ const resetPhases: {
                 :devices="fileDevices"
                 @close="close"
                 @select="(path) => finish(close, `Attach ${path} to the Message`)"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+        </div>
+      </GallerySection>
+
+      <GallerySection
+        title="Worker Pool Switch"
+        note="Entering, switching, or leaving a project-wide Worker Pool workflow always asks a human to confirm. Leaving warns about running workers and moves only the initiating conversation to the newly chosen workflow while restoring every other conversation in the project to its pre-pool choice."
+      >
+        <div class="grid items-start gap-6 lg:grid-cols-3">
+          <GallerySpecimen wide variant="enable · stops running subagents">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <PoolSwitchDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                mode="enable"
+                project-name="aurora-engine"
+                target-workflow-name="Build Pool"
+                :running-subagent-count="2"
+                @close="close"
+                @confirm="finishSlowly(close, 'Enable Worker Pool for aurora-engine')"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+          <GallerySpecimen wide variant="switch · interrupts running pool workers">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <PoolSwitchDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                mode="switch"
+                project-name="aurora-engine"
+                current-workflow-name="Build Pool"
+                target-workflow-name="Release Pool"
+                :running-pool-count="3"
+                @close="close"
+                @confirm="finishSlowly(close, 'Switch aurora-engine to Release Pool')"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+          <GallerySpecimen wide variant="leave · switches initiating conversation and restores others">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <PoolSwitchDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                mode="leave"
+                project-name="aurora-engine"
+                current-workflow-name="Build Pool"
+                initiating-choice-label="Global Workflow"
+                :running-pool-count="2"
+                @close="close"
+                @confirm="finishSlowly(close, 'Leave Worker Pool Mode for aurora-engine')"
               />
             </GalleryDialogFrame>
           </GallerySpecimen>

@@ -419,6 +419,11 @@ async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8,
         .ok_or_else(|| failed("the starting conversation is gone"))?;
     let wakes = call.args.wake_when_done == Some(true);
     let sender = sender_of(&shard, &call, &starting, wakes, &port).await?;
+    let starting_in_pool = starting.pool.is_some()
+        || matches!(
+            shard.effective_workflow_of(&starting).await,
+            Ok(super::agents::EffectiveWorkflow::ProjectPool { .. })
+        );
     let (workspace, target, workflow) = match &call.args.project {
         Some(id) => {
             let projects = control.projects(shard.user().clone()).await.map_err(failed)?;
@@ -429,15 +434,44 @@ async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8,
             let same = matches!(&starting.target, Selection::Project { project_id, .. } if project_id == id);
             // A workflow is a file of its project: another project's
             // conversation takes the user's settings instead, unless
-            // subagents were off.
-            let workflow = match &starting.workflow {
-                WorkflowChoice::Workflow { .. } if !same => WorkflowChoice::Default,
-                workflow => workflow.clone(),
+            // subagents were off. A pool worker does not copy the pool workflow
+            // onto a new top-level conversation.
+            let workflow = if starting_in_pool {
+                let prefs = control.preferences(shard.user().clone()).await.map_err(failed)?;
+                super::starting::starting_choices(&prefs, Some(project)).workflow
+            } else {
+                match &starting.workflow {
+                    WorkflowChoice::Workflow { .. } if !same => WorkflowChoice::Default,
+                    workflow => workflow.clone(),
+                }
             };
             (project.workspace.clone(), ConversationTarget::Project { project_id: id.clone() }, workflow)
         }
-        None => (starting.workspace.clone(), place_of(&shard, &starting).await?, starting.workflow.clone()),
+        None => {
+            let target = place_of(&shard, &starting).await?;
+            let workflow = if starting_in_pool {
+                let prefs = control.preferences(shard.user().clone()).await.map_err(failed)?;
+                let proj = match &starting.target {
+                    Selection::Project { project_id, .. } => control
+                        .project(project_id.clone())
+                        .await
+                        .map_err(failed)?
+                        .filter(|p| p.user == *shard.user() && !p.deleted),
+                    _ => None,
+                };
+                super::starting::starting_choices(&prefs, proj.as_ref()).workflow
+            } else {
+                starting.workflow.clone()
+            };
+            (starting.workspace.clone(), target, workflow)
+        }
     };
+    // Ensure a pool worker's new conversation never fails if the remembered
+    // default later gained `pool: true` (including inside a linked worktree).
+    let workflow = shard
+        .checked_starting_workflow(&workspace, &target, workflow, starting_in_pool)
+        .await
+        .map_err(failed)?;
     let start = ConversationStart {
         workspace,
         title: title.map(str::to_owned),
@@ -458,8 +492,9 @@ async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8,
     };
     // A new conversation in a linked worktree reads a workflow from the
     // worktree, as its menu lists them before it exists; this one keeps the
-    // choice its starting conversation made.
-    if record.workflow != workflow {
+    // choice its starting conversation made (never overriding a pool workflow
+    // normalization).
+    if matches!(workflow, WorkflowChoice::Workflow { worktree: true, .. }) && record.workflow != workflow {
         let patch = ConversationPatch { workflow: Some(workflow), ..ConversationPatch::default() };
         let update = shard
             .apply_patch(&record.id, patch)
@@ -584,6 +619,11 @@ struct ListArgs {
     words: Option<Vec<String>>,
     /// List only archived conversations, last archived first
     archived: Option<bool>,
+    /// List all top-level conversations of the current project (non-archived unless --archived is also set)
+    project: Option<bool>,
+    /// List all top-level conversations of the named project id (see `jush conversation projects`)
+    #[serde(rename = "project-id", alias = "projectId")]
+    project_id: Option<ProjectId>,
     /// The page, from 1; twenty conversations to a page
     #[schemars(range(min = 1))]
     page: Option<u64>,
@@ -614,6 +654,24 @@ const LISTED_PER_PAGE: usize = 20;
 async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let services = shard.services();
     let only_archived = call.args.archived == Some(true);
+    let filter_project = if let Some(project_id) = call.args.project_id.clone() {
+        Some(project_id)
+    } else if call.args.project == Some(true) {
+        let here = conversation_of(&call.invocation)?;
+        let record = services
+            .control
+            .conversation(here)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| failed("this conversation is gone"))?;
+        let Some(project_id) = Shard::effective_project_of(&record) else {
+            return Err(failed("this conversation is not in a project"));
+        };
+        Some(project_id)
+    } else {
+        None
+    };
+    let project_scoped = filter_project.is_some();
     let scope = if only_archived { ListScope::Archived } else { ListScope::All };
     let given = call.args.words.clone().unwrap_or_default();
     let words = given.join(" ");
@@ -627,8 +685,18 @@ async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u
         capped = records.len() >= RESULTS_MAX;
         records
     };
+    // Subagent and pool worker conversations are listed by `jush agent list`,
+    // never mixed into `jush conversation list`.
+    records.retain(|record| record.subagent.is_none() && record.pool.is_none());
+    if let Some(project_id) = &filter_project {
+        records.retain(|record| {
+            (only_archived || !record.archived())
+                && matches!(&record.target, Selection::Project { project_id: pid, .. } if pid == project_id)
+        });
+    }
     scope.sort(&mut records);
-    let pages = records.len().div_ceil(LISTED_PER_PAGE).max(1);
+    let per_page = if project_scoped { records.len().max(1) } else { LISTED_PER_PAGE };
+    let pages = records.len().div_ceil(per_page).max(1);
     let page = usize::try_from(call.args.page.unwrap_or(1)).unwrap_or(usize::MAX);
     if page > pages {
         return Err(failed(format!("the list has {pages} pages")));
@@ -639,8 +707,8 @@ async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u
         .map(|project| (project.id, Some(project.name)))
         .collect();
     let workspaces = services.control.workspaces(shard.user().clone()).await.map_err(failed)?;
-    let mut listed: Vec<ListedConversation> = Vec::with_capacity(LISTED_PER_PAGE);
-    for record in records.iter().skip((page - 1) * LISTED_PER_PAGE).take(LISTED_PER_PAGE) {
+    let mut listed: Vec<ListedConversation> = Vec::with_capacity(per_page);
+    for record in records.iter().skip((page - 1) * per_page).take(per_page) {
         let project = match &record.target {
             Selection::Project { project_id, .. } => match project_names.get(project_id) {
                 Some(name) => name.clone(),

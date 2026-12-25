@@ -385,7 +385,9 @@
     "failed": "無法讀取工作流程",
     "unavailable": "工作流程無法使用",
     "gone": "此工作流程已不在專案中。請選擇其他工作流程。",
-    "worktree": "工作樹 {name}"
+    "worktree": "工作樹 {name}",
+    "poolTag": "工作池",
+    "poolProjectOnly": "工作池工作流只能從專案主目錄啟用。"
   },
   "context": {
     "window": "上下文視窗",

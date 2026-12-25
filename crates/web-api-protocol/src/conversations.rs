@@ -241,6 +241,12 @@ pub struct ConversationSummary {
     /// as the conversation is listed.
     #[garde(dive)]
     pub work: Work,
+    /// Pool membership when this conversation belongs to its project's active
+    /// worker pool; absent for top-level conversations and non-pool subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "crate::projects::PoolMemberSummary")]
+    #[garde(skip)]
+    pub pool: Option<crate::projects::PoolMemberSummary>,
 }
 
 /// What a page shows of an open conversation beside its sidebar entry, its
@@ -349,6 +355,42 @@ pub struct ConversationMetadata {
     #[schemars(with = "SubagentIdentity")]
     #[garde(dive)]
     pub subagent: Option<SubagentIdentity>,
+    /// Whether this conversation's project currently runs in worker pool mode.
+    #[serde(default)]
+    #[garde(skip)]
+    pub pool_mode: bool,
+    /// Pool membership when this conversation is a member of its project's
+    /// active worker pool; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "crate::projects::PoolMemberSummary")]
+    #[garde(skip)]
+    pub pool_member: Option<crate::projects::PoolMemberSummary>,
+    /// Project worker pool members resolved for live Task Board `subagent`
+    /// cells and `agent:<number>` links when `pool_mode` is true.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(skip)]
+    pub pool_agents: Vec<crate::projects::PoolAgentEntry>,
+    /// Costs of subagents rooted in this conversation when `pool_mode` omits
+    /// `subagents` from the Agents window, so the context card totals and
+    /// profile breakdown match `jush conversation cost`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(skip)]
+    pub subagent_costs: Vec<SubagentCostEntry>,
+}
+
+/// Lightweight cost entry for a subagent rooted in a conversation when
+/// `pool_mode` hides the per-conversation `subagents` list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentCostEntry {
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(skip)]
+    pub profile: Option<String>,
+    #[garde(skip)]
+    pub cost: AgentCost,
 }
 
 /// Identity of a conversation that is a subagent (`subagent_conversations`).

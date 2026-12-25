@@ -48,6 +48,7 @@ async fn workflow_text(
     conversation: &ConversationId,
     id: &str,
     worktree: bool,
+    pool_mode: bool,
     user_profiles_available: bool,
 ) -> Option<WorkflowText> {
     let found = match shard.kept_workflows(conversation, worktree).await {
@@ -72,6 +73,12 @@ async fn workflow_text(
     let file = file.expect("an available workflow is listed");
     let workflow = file.read.as_ref().ok().expect("an available workflow reads");
     let mut parts: Vec<String> = Vec::new();
+    if pool_mode {
+        parts.push(
+            "This project runs in Worker Pool mode: workers spawned with `jush agent spawn` and any task board (`jush board`) are shared across every conversation in this project. Use `jush agent list` to inspect the shared pool and `jush conversation list --project` to see peer conversations."
+                .to_owned(),
+        );
+    }
     if let Some(instructions) = workflow
         .instructions
         .as_deref()
@@ -86,8 +93,9 @@ async fn workflow_text(
     let offer_users = workflow.user_profiles && user_profiles_available;
     if !workflow.profiles.is_empty() || offer_users {
         let only = if offer_users { "The" } else { "The only" };
+        let noun = if pool_mode { "pool workers" } else { "subagents" };
         let mut spawn_list = format!(
-            "{only} subagents you can spawn, with jush agent spawn --profile <id>:"
+            "{only} {noun} you can spawn, with jush agent spawn --profile <id>:"
         );
         for profile in &workflow.profiles {
             spawn_list.push_str(&format!("\n- {}: {}", profile.id, profile.description));
@@ -145,16 +153,22 @@ impl ContextSource for Instructions {
                 .is_some_and(|tree| tree.is_subagent())
                 || shard.subagents().parents_of(&conversation).is_some();
             let chosen = if node.node == node.root && !is_subagent {
-                match shard.workflow_choice(&conversation).await? {
-                    WorkflowChoice::Workflow { id, worktree } => Some((id, worktree)),
-                    WorkflowChoice::Default | WorkflowChoice::None => None,
+                match shard.effective_workflow(&conversation).await? {
+                    super::agents::EffectiveWorkflow::ProjectPool { is_worker: true, .. } => None,
+                    super::agents::EffectiveWorkflow::ProjectPool { workflow_id, .. } => {
+                        Some((workflow_id, false, true))
+                    }
+                    super::agents::EffectiveWorkflow::Conversation(choice) => match choice {
+                        WorkflowChoice::Workflow { id, worktree } => Some((id, worktree, false)),
+                        WorkflowChoice::Default | WorkflowChoice::None => None,
+                    },
                 }
             } else {
                 None
             };
             let workflow = async {
                 match &chosen {
-                    Some((id, worktree)) => {
+                    Some((id, worktree, pool_mode)) => {
                         let user_profiles_available = shard
                             .services()
                             .control
@@ -165,7 +179,7 @@ impl ContextSource for Instructions {
                                     && settings.profiles.iter().any(|profile| profile.enabled)
                             })
                             .unwrap_or(false);
-                        workflow_text(&shard, &conversation, id, *worktree, user_profiles_available).await
+                        workflow_text(&shard, &conversation, id, *worktree, *pool_mode, user_profiles_available).await
                     }
                     None => None,
                 }

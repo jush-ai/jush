@@ -385,7 +385,9 @@
     "failed": "Não foi possível ler os fluxos de trabalho",
     "unavailable": "Fluxos de trabalho indisponíveis",
     "gone": "Este fluxo de trabalho não está mais no projeto. Escolha outro.",
-    "worktree": "Worktree {name}"
+    "worktree": "Worktree {name}",
+    "poolTag": "Pool",
+    "poolProjectOnly": "Fluxos de pool de workers só podem ser ativados a partir do diretório principal do projeto."
   },
   "context": {
     "window": "Janela de contexto",

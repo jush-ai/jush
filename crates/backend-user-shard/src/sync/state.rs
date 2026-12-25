@@ -152,6 +152,8 @@ impl Shard {
             manages_ms = ms.manages,
             "the product state was read"
         );
+        let starting_choices = starting_choices_by_place(&preferences, &projects);
+        let project_dtos = timed(&mut ms.projects, self.enrich_project_dtos(projects)).await?;
         let public_url = services
             .public_url
             .get()
@@ -163,15 +165,12 @@ impl Shard {
             mode: services.vault.mode(),
             shared_subscriptions: services.vault.shared_subscriptions(),
             manages,
-            starting_choices: starting_choices_by_place(&preferences, &projects),
+            starting_choices,
             preferences,
             providers,
             models,
             workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect(),
-            projects: projects
-                .into_iter()
-                .map(|project| project.dto())
-                .collect(),
+            projects: project_dtos,
             devices,
             public_url: public_url.as_str().to_owned(),
             install_commands: install_commands(public_url),
@@ -212,9 +211,17 @@ impl Shard {
                 let Some(record) = record.filter(|record| record.owner == *self.user()) else {
                     return Ok(Some(SyncEvent::ConversationDeleted { id: id.clone() }));
                 };
-                // Subagent conversations never appear in the sidebar list.
-                if record.subagent.is_some() {
-                    return Ok(None);
+                // Regular subagents and finished pool workers do not appear in
+                // the sidebar's active list; emit ConversationDeleted so a pool
+                // worker that just finished or left pool mode leaves the active
+                // list cleanly while any open tab retains it via heldUnlisted.
+                let is_active_pool_worker = record.pool.is_some()
+                    && record
+                        .subagent
+                        .as_ref()
+                        .is_some_and(|sub| sub.ended_at.is_none());
+                if record.subagent.is_some() && !is_active_pool_worker {
+                    return Ok(Some(SyncEvent::ConversationDeleted { id: id.clone() }));
                 }
                 SyncEvent::Conversation {
                     conversation: Box::new(self.conversation_summary(record).await?),
@@ -245,12 +252,7 @@ impl Shard {
                     .collect(),
             },
             Part::Projects => SyncEvent::Projects {
-                projects: control
-                    .projects(self.user().clone())
-                    .await?
-                    .into_iter()
-                    .map(|project| project.dto())
-                    .collect(),
+                projects: self.project_dtos().await?,
             },
             Part::StartingChoices => SyncEvent::StartingChoices {
                 starting_choices: starting_choices_by_place(

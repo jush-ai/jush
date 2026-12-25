@@ -97,8 +97,15 @@ impl Shard {
         let (status, facts) = self.standing(&record.id).await;
         let resolved = self.device_shard().resolve_target(&record).await?;
         let archived = record.archived();
+        let unread = if record.pool.is_some() {
+            None
+        } else {
+            record
+                .unread_end()
+                .map(|end| if end.failed { UnreadEnd::Failed } else { UnreadEnd::Answered })
+        };
         Ok(ConversationSummary {
-            unread: record.unread_end().map(|end| if end.failed { UnreadEnd::Failed } else { UnreadEnd::Answered }),
+            unread,
             status,
             target: record.target.shown(&resolved),
             worktree: record.target.worktree().map(|worktree| worktree.name.clone()),
@@ -116,6 +123,7 @@ impl Shard {
             unread_credential_requests: record.unread_credential_requests,
             scheduled: record.scheduled,
             work,
+            pool: record.pool,
         })
     }
 
@@ -164,14 +172,22 @@ impl Shard {
             .find(|kept| kept.agent.is_none())
             .map(|kept| kept.cost)
             .unwrap_or_default();
-        let subagents = self.subagent_summaries(&record, &resolved).await?;
-        let first_call_at = if subagents.is_empty() {
+        let effective = self.effective_workflow_of(&record).await?;
+        let (pool_mode, pool_member, pool_agents) = self.pool_metadata(&record, &effective).await?;
+        let (subagents, subagent_costs, cost_subagent_ids) = if pool_mode {
+            let (costs, ids) = self.subagent_cost_entries(&record.id).await?;
+            (Vec::new(), costs, ids)
+        } else {
+            let list = self.subagent_summaries(&record, &resolved).await?;
+            let ids = list.iter().map(|s| s.id.clone()).collect();
+            (list, Vec::new(), ids)
+        };
+        let first_call_at = if cost_subagent_ids.is_empty() {
             services.control.conversation_first_call(record.id.clone()).await?
         } else {
-            let subagent_ids = subagents.iter().map(|s| s.id.clone()).collect();
             services
                 .control
-                .conversation_first_call_with_subagents(record.id.clone(), subagent_ids)
+                .conversation_first_call_with_subagents(record.id.clone(), cost_subagent_ids)
                 .await?
         };
         let subagent = self.subagent_identity(&record);
@@ -179,22 +195,21 @@ impl Shard {
         let ended_commands = self.ended_commands(&record.id).await;
         let notifications_card = services.control.notifications_card(record.id.clone()).await?;
         let pins = self.conversation_pins(&record.id).await?;
-        let (board_owner, board_workflow) = match &subagent {
-            Some(identity) => {
-                if let Some(root_id) = &identity.root_conversation_id
-                    && let Some(root_rec) = services.control.conversation(root_id.clone()).await?
-                {
-                    (root_rec.id, root_rec.workflow)
-                } else {
-                    (record.id.clone(), record.workflow.clone())
-                }
-            }
-            None => (record.id.clone(), record.workflow.clone()),
+        let (board_owner, board_effective) = if pool_mode {
+            (record.id.clone(), effective.clone())
+        } else if let Some(identity) = &subagent
+            && let Some(root_id) = &identity.root_conversation_id
+            && let Some(root_rec) = services.control.conversation(root_id.clone()).await?
+        {
+            let root_eff = self.effective_workflow_of(&root_rec).await?;
+            (root_rec.id, root_eff)
+        } else {
+            (record.id.clone(), effective.clone())
         };
-        let board = self.conversation_board(&board_owner, &board_workflow).await?;
+        let board = self.conversation_board(&board_owner, &board_effective).await?;
         Ok(ConversationMetadata {
             model: record.model.as_ref().map(settings).transpose()?,
-            workflow: record.workflow,
+            workflow: effective.choice(),
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,
@@ -216,6 +231,10 @@ impl Shard {
             ended_commands,
             subagents,
             subagent,
+            pool_mode,
+            pool_member,
+            pool_agents,
+            subagent_costs,
             id: record.id,
         })
     }

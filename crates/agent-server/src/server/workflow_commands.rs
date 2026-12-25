@@ -108,6 +108,8 @@ struct ListedEntry {
     path: String,
     /// Whether this conversation uses it.
     current: bool,
+    /// Whether this workflow enables a project-wide worker pool.
+    pool: bool,
     /// Why it cannot be used; null while it can.
     unavailable: Option<String>,
 }
@@ -121,6 +123,8 @@ struct Checked {
     profiles: Vec<CheckedProfile>,
     /// Whether its conversations spawn the user's profiles too.
     user_profiles: bool,
+    /// Whether this workflow enables a project-wide worker pool.
+    pool: bool,
     /// The enabled task board's column ids, or empty when disabled.
     board_columns: Vec<String>,
     /// Why the name does not read as a menu item; null when it does.
@@ -154,17 +158,19 @@ async fn list<H: DeviceResolver>(call: Invoked<H, ListArgs>, port: RpcPort) -> R
             name: workflow.name.clone(),
             path: workflow.path.clone(),
             current: Some((workflow.id.as_str(), workflow.worktree)) == chosen,
+            pool: workflow.pool,
             unavailable: workflow.unavailable.clone(),
         })
         .collect();
     if call.json {
         return json(&port, &entries).await;
     }
-    let mut table = Table::new(["id", "worktree", "current", "status", "path", "name"]);
+    let mut table = Table::new(["id", "worktree", "pool", "current", "status", "path", "name"]);
     for entry in &entries {
         table.row::<Cell>([
             entry.id.as_str().into(),
             entry.worktree.into(),
+            entry.pool.into(),
             entry.current.into(),
             if entry.unavailable.is_some() { "unavailable" } else { "available" }.into(),
             entry.path.as_str().into(),
@@ -238,6 +244,7 @@ async fn check<H: DeviceResolver>(call: Invoked<H, CheckArgs>, port: RpcPort) ->
             })
             .collect(),
         user_profiles: workflow.user_profiles,
+        pool: workflow.pool,
         board_columns,
         warning: workflow.name_warning(),
     };
@@ -256,7 +263,8 @@ async fn check<H: DeviceResolver>(call: Invoked<H, CheckArgs>, port: RpcPort) ->
         .field("File", checked.file.as_str())
         .field("Name", checked.name.as_str())
         .table("Profiles", &profiles)
-        .field("User profiles", if checked.user_profiles { "yes" } else { "no" });
+        .field("User profiles", if checked.user_profiles { "yes" } else { "no" })
+        .field("Pool", if checked.pool { "yes" } else { "no" });
     if checked.board_columns.is_empty() {
         fields.field("Board", "off");
     } else {

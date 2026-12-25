@@ -115,6 +115,9 @@ pub struct MenuWorkflow {
     /// these, which the cost part follows too; false for a file that does
     /// not read.
     pub user_profiles: bool,
+    /// Whether this workflow enables a project-wide worker pool.
+    #[serde(default)]
+    pub pool: bool,
     /// The workflow's enabled task board schema, if any.
     #[serde(
         default,
