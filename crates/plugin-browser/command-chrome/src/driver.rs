@@ -25,7 +25,6 @@ use jush_command_package_browser_protocol::browser as protocol;
 pub mod apps;
 pub mod capture;
 pub mod frames;
-pub mod glibc;
 pub mod handles;
 pub mod installation;
 pub mod launch;

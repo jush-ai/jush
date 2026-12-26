@@ -4,7 +4,11 @@
 //!
 //! Linux executables link musl statically, so one file runs on any distribution
 //! and inside the Cloud guest, and Windows executables link the C runtime
-//! statically.
+//! statically. The browser, mobile and Skydive programs link the device's glibc
+//! instead, 2.28 or newer: they load Cisco's OpenH264 as they run, and a static
+//! program can load no library. A device without that glibc runs no Chrome
+//! either. Their releases keep the name of the musl target, which is what a
+//! Linux device asks for ([`Executable::cargo_target`]).
 //!
 //! On a musl target the programs that run on a device allocate with mimalloc
 //! (`crates/shared-cli/src/lib.rs`), and the backend with jemalloc
@@ -189,6 +193,31 @@ impl Executable {
         }
     }
 
+    /// Whether it links the device's glibc on Linux rather than musl, because
+    /// it loads a library as it runs.
+    pub(crate) fn links_glibc(self) -> bool {
+        match self {
+            Self::Browser | Self::Mobile | Self::Skydive => true,
+            Self::Runner
+            | Self::File
+            | Self::Fetch
+            | Self::SubscriptionCli
+            | Self::Backend
+            | Self::Machines
+            | Self::Server => false,
+        }
+    }
+
+    /// The Rust target that makes its release for `target`, which also names
+    /// its directory in the Cargo target directory.
+    pub(crate) fn cargo_target(self, target: &'static str) -> &'static str {
+        match target {
+            "aarch64-unknown-linux-musl" if self.links_glibc() => "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl" if self.links_glibc() => "x86_64-unknown-linux-gnu",
+            _ => target,
+        }
+    }
+
     /// The targets it runs on, in the order of the release matrix.
     pub(crate) fn targets(self) -> &'static [&'static str] {
         match self {
@@ -275,9 +304,9 @@ pub fn targets(
 
 /// Where a build of `executable` for `target` lies in the Cargo target
 /// directory `artifacts`.
-pub fn built(artifacts: &Path, executable: Executable, target: &str) -> PathBuf {
+pub fn built(artifacts: &Path, executable: Executable, target: &'static str) -> PathBuf {
     artifacts
-        .join(target)
+        .join(executable.cargo_target(target))
         .join("release")
         .join(executable.file_name(target))
 }

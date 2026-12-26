@@ -1,10 +1,12 @@
-//! `xtask native build`: one release build per target.
+//! `xtask native build`: a release build for each target and, within it, for
+//! each group of executables that Cargo must not build together.
 //!
 //! The tools depend on the target's platform:
 //!
 //! - A target of the machine's own platform builds with that platform's
 //!   toolchain, Apple's on a Mac and MSVC on Windows, checked against the pins.
-//!   Linux keeps cargo-zigbuild for its static musl build.
+//!   Linux keeps cargo-zigbuild, for its static musl builds and for the glibc
+//!   ones, which must start on an older glibc than the machine's.
 //! - A target of another platform builds with the cross tools, cargo-zigbuild
 //!   for the Apple and Linux targets and cargo-xwin for Windows, here or inside
 //!   the build container's image.
@@ -136,6 +138,9 @@ const CARGO_XWIN_VERSION: &str = "0.25.0";
 const MSVC_TOOLSET: &str = "14.44.";
 /// The oldest macOS the Apple builds run on.
 const MACOS_MINIMUM: &str = "13.0";
+/// The oldest glibc the Linux executables that link it run on, as
+/// cargo-zigbuild's target names it: Chrome's own on Linux.
+const GLIBC_MINIMUM: &str = "2.28";
 /// What the linker reads of macOS's system libraries where no Apple SDK is.
 const APPLE_STUBS: &str = "scripts/native/apple-stubs";
 /// The build container's paths: the checkout, and the Cargo target directory
@@ -216,21 +221,22 @@ pub fn run(options: Options) -> Result<(), Error> {
         println!("Native build: {target}");
         // Cargo unifies the features of the packages one build selects, so
         // the device programs, which turn on shared-cli's `device-allocator`,
-        // build apart from the server's, which must not get it.
-        for on_device in [true, false] {
-            let built: Vec<Executable> = executables
-                .iter()
-                .copied()
-                .filter(|executable| {
-                    executable.runs_on_device() == on_device && executable.targets().contains(&target)
-                })
-                .collect();
-            if built.is_empty() {
-                continue;
+        // build apart from the server's, which must not get it. One build also
+        // has one Rust target, so those that link glibc build apart from those
+        // that link musl.
+        let mut groups: Vec<(bool, &'static str, Vec<Executable>)> = Vec::new();
+        for &executable in executables.iter().filter(|executable| executable.targets().contains(&target)) {
+            let on_device = executable.runs_on_device();
+            let cargo_target = executable.cargo_target(target);
+            match groups.iter_mut().find(|group| (group.0, group.1) == (on_device, cargo_target)) {
+                Some((_, _, group)) => group.push(executable),
+                None => groups.push((on_device, cargo_target, vec![executable])),
             }
+        }
+        for (_, cargo_target, built) in groups {
             let mut command = match &options.container {
-                Some(image) => build.in_container(image, target, &built)?,
-                None => build.here(target, &built),
+                Some(image) => build.in_container(image, cargo_target, &built)?,
+                None => build.here(cargo_target, &built),
             };
             let status = command.status()?;
             if !status.success() {
@@ -449,8 +455,8 @@ enum Tool {
     /// Windows.
     Cargo,
     /// cargo-zigbuild: the Linux targets everywhere, since Zig carries the
-    /// musl that `aws-lc-sys` builds against, and the Apple targets from
-    /// another platform.
+    /// musl that `aws-lc-sys` builds against and every glibc's symbols, and
+    /// the Apple targets from another platform.
     Zig,
     /// cargo-xwin: the Windows targets from another platform.
     Xwin,
@@ -483,9 +489,15 @@ impl Build<'_> {
             Tool::Zig => vec!["zigbuild".into()],
             Tool::Xwin => vec!["xwin".into(), "build".into()],
         };
-        for argument in ["--release", "--locked", "--target", target] {
+        for argument in ["--release", "--locked", "--target"] {
             arguments.push(argument.into());
         }
+        // cargo-zigbuild takes the glibc to link against after the target.
+        arguments.push(if target.ends_with("linux-gnu") {
+            format!("{target}.{GLIBC_MINIMUM}").into()
+        } else {
+            target.into()
+        });
         for executable in executables {
             arguments.push("-p".into());
             arguments.push(executable.name().into());

@@ -6,7 +6,7 @@ RUN ln -s /usr/bin/clang /usr/local/bin/clang-cl
 RUN pip3 install --break-system-packages --no-cache-dir ziglang==0.17.1
 RUN cargo install --locked cargo-zigbuild --version 0.25.1 \
     && cargo install --locked cargo-xwin --version 0.25.0
-# The repository's pinned toolchain with its six targets.
+# The repository's pinned toolchain with its targets.
 COPY rust-toolchain.toml /tmp/toolchain/
 RUN cd /tmp/toolchain && rustup toolchain install && rm -rf /tmp/toolchain
 WORKDIR /work

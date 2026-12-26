@@ -125,7 +125,10 @@ jobs:
         uses: ./.github/actions/version
 
   # Each target's programs in two jobs, the runner and the command programs,
-  # so no runner compiles two targets or two groups one after the other.
+  # so no runner compiles two targets or two groups one after the other. The
+  # command programs of a Linux target are two builds in one job, one for each
+  # C library they link (`crates/xtask/src/native/mod.rs`), so the dependencies
+  # both have compile twice when the cache does not hold them.
   programs:
     name: ${{ matrix.group }} ${{ matrix.target }}
     needs: version
