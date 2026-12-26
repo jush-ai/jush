@@ -2,8 +2,9 @@
 //! per searchable text.
 //!
 //! A searchable text is a conversation's title or the text of a message, an
-//! answer or a command's title of any of its agents, with the saved version of
-//! each agent's transcript it was built from.
+//! incoming agent message (messages from other agents, completion reports, or
+//! notices), an answer or a command's title of any of its agents, with the
+//! saved version of each agent's transcript it was built from.
 //!
 //! - The product's search finds titles and the root's messages and answers.
 //! - `jush conversation history search` finds an agent's own rows.
@@ -64,14 +65,14 @@ CREATE TABLE agents (
 ) STRICT;
 
 -- One row per searchable text: a conversation's title, which has no agent
--- and no block, or the text of an agent's message, answer or command's
--- title, at the block's index, with the block's time in milliseconds since
--- the Unix epoch.
+-- and no block, or the text of an agent's message, incoming agent message,
+-- answer or command's title, at the block's index, with the block's time in
+-- milliseconds since the Unix epoch.
 CREATE TABLE texts (
   id           INTEGER PRIMARY KEY,
   conversation TEXT NOT NULL COLLATE NOCASE,
   agent        INTEGER CHECK (agent >= 0),
-  kind         TEXT CHECK (kind IN ('message', 'answer', 'command')),
+  kind         TEXT CHECK (kind IN ('message', 'answer', 'command', 'agent_message')),
   block        TEXT,
   position     INTEGER CHECK (position >= 0),
   time         INTEGER,
@@ -166,11 +167,14 @@ pub struct Searchable {
 }
 
 /// The kinds of a block's searchable text. The product's search finds a
-/// root's messages and answers; an agent's history search finds all three.
+/// root's messages and answers; an agent's history search finds all four.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchKind {
     /// A `user` or `steer` block's text.
     Message,
+    /// An `agent_message` block's text (messages from other conversations,
+    /// subagent completion reports, and product notices).
+    AgentMessage,
     /// An agent's text.
     Answer,
     /// The title of a command a `shell` call ran.
@@ -181,13 +185,16 @@ impl SearchKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Message => "message",
+            Self::AgentMessage => "agent_message",
             Self::Answer => "answer",
             Self::Command => "command",
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
-        [Self::Message, Self::Answer, Self::Command].into_iter().find(|kind| kind.as_str() == text)
+        [Self::Message, Self::AgentMessage, Self::Answer, Self::Command]
+            .into_iter()
+            .find(|kind| kind.as_str() == text)
     }
 }
 
@@ -901,15 +908,19 @@ fn open_current(path: &Path) -> Result<Option<Connection>, StorageError> {
     Ok(Some(connection))
 }
 
-/// The text a search finds of a block: a user's message's or steer's, an answer's,
-/// or the title of the command a `shell` call ran.
+/// The text a search finds of a block: a user's message's or steer's, an
+/// incoming agent message's, completion report's or notice's, an answer's, or
+/// the title of the command a `shell` call ran.
 ///
 /// Thinking, other tools' calls and every call's result, commands' scripts and
-/// output, files and the blocks the runtime writes have none, and neither does a
-/// message without text.
+/// output, files and internal runtime blocks (context, wakeups, compaction,
+/// resumes, errors, aborts) have none, and neither does a block without text.
 pub fn searchable_text(block: &Block) -> Option<Searchable> {
     let (kind, text) = match block {
         Block::User(_) | Block::Steer(_) => (SearchKind::Message, message_text(block)?),
+        Block::AgentMessage(message) if !message.message.content.trim().is_empty() => {
+            (SearchKind::AgentMessage, message.message.content.clone())
+        }
         Block::Text(answer) if !answer.text.trim().is_empty() => (SearchKind::Answer, answer.text.clone()),
         Block::ToolCall(call) => (SearchKind::Command, call.shell_command()?.title),
         _ => return None,

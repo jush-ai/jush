@@ -11,7 +11,8 @@
 //!   keep (`turn_timing.rs`), and `cost` what each turn's calls cost, from
 //!   the usage ledger rows of its turn id (`cost_report.rs`); both page the
 //!   turns alike.
-//! - A search covers messages, texts and the commands' descriptions only.
+//! - A search covers messages, incoming agent messages/reports/notices, texts
+//!   and the commands' descriptions only.
 //!   Thinking, scripts and command output are most of a transcript's text and
 //!   would drown what was said.
 //!
@@ -66,7 +67,7 @@ const BATCH: usize = 64;
 
 const GROUP_SUMMARY: &str = "A transcript, which keeps every block, also what a compaction summarized: search it, read a range of it, open a command, a thinking block, a subagent's report or an attachment it names. Yours by default; --agent <n> takes another agent of this conversation, --conversation <id> an agent of another conversation of the user, its main agent unless --agent names one. \"You\" below is the agent read. A block is named by its index, such as 4213.";
 
-const SEARCH_SUMMARY: &str = "Find your messages, your user's or parent's messages and steers, your texts and the titles of the commands you ran that hold every word, or any with --any; a word matches anywhere in a text, in any language, case aside. The newest come first, five to a page, each a row with its index, who wrote it, when and its text cut around the words, which are marked **like this**, between rows of the message before and after it; stderr names the page and the search of the next. Thinking, scripts and command output are not searched. Filters narrow the search, so a common word does not bury what was asked: --from user keeps your user's or parent's messages and steers, --from agent your texts and commands; --after and --before keep what lies after or before a block, 4213, or a day, 2026-10-14, in the user's time zone, and both may be given; --oldest lists the oldest first. For example, search --from user --before 2026-10-15 README finds what the user asked of the README in the days before.";
+const SEARCH_SUMMARY: &str = "Find your messages, your user's or parent's messages and steers, incoming agent messages, subagent reports and notices, your texts and the titles of the commands you ran that hold every word, or any with --any; a word matches anywhere in a text, in any language, case aside. The newest come first, five to a page, each a row with its index, who wrote it, when and its text cut around the words, which are marked **like this**, between rows of the message before and after it; stderr names the page and the search of the next. Thinking, scripts and command output are not searched. Filters narrow the search, so a common word does not bury what was asked: --from user keeps your user's or parent's messages and steers, --from agent your texts and commands (omit --from to include incoming agent messages, reports and notices); --after and --before keep what lies after or before a block, 4213, or a day, 2026-10-14, in the user's time zone, and both may be given; --oldest lists the oldest first. For example, search --from user --before 2026-10-15 README finds what the user asked of the README in the days before.";
 
 const READ_SUMMARY: &str = "Print the transcript in a range of block indices, 4213..4260, 4213.. or ..4260: each message and each of your texts whole, every other block as one line saying what it is and how to open it, such as [4214 command: Run the tests · exit 0 · 3s]; thinking and context blocks are left out. With --from user only your user's or parent's messages are printed, with --from agent only your texts and command lines, as search --from counts them. A read stops at about 8,000 characters, at a block's end, and its last line says where to go on.";
 
@@ -600,10 +601,10 @@ async fn search(shard: Rc<Shard>, call: Call<SearchArgs>, port: RpcPort) -> Resu
         let Some((who, text)) = said(&reader, hit) else {
             continue;
         };
-        let row = |index: usize, block: &Block, who: &str, text: String, hit: bool| SearchRow {
+        let row = |index: usize, block: &Block, who: String, text: String, hit: bool| SearchRow {
             index,
             hit,
-            author: who.to_owned(),
+            author: who,
             created_at: block.created_at(),
             text,
         };
@@ -670,34 +671,49 @@ struct SearchRow {
     /// Whether the block holds the words; the others are the messages
     /// beside it.
     hit: bool,
-    /// `user`, `parent`, `agent` or `command`.
+    /// `user`, `parent`, `agent`, `command`, or the sender of an incoming agent
+    /// message (such as `agent 3`, `conversation <id> agent 0`, or `Jush`).
     author: String,
     created_at: Timestamp,
     /// Its text cut around the words, which are marked **like this**.
     text: String,
 }
 
+/// Who sent an incoming agent message, shared by search rows and read headers.
+fn agent_message_sender(message: &jush_shared_types::AgentMessageBlock) -> String {
+    match &message.message.sender {
+        Some(sender) => match &sender.conversation {
+            Some(conversation) => format!("conversation {} agent {}", conversation.id, sender.number),
+            None => format!("agent {}", sender.number),
+        },
+        None => "Jush".to_owned(),
+    }
+}
+
 /// Who wrote a block a search finds, and its text as a hit shows it: a
 /// command's title with how it stands; none for a block a search does not
 /// find.
-fn said(reader: &Reader, block: &Block) -> Option<(&'static str, String)> {
+fn said(reader: &Reader, block: &Block) -> Option<(String, String)> {
     let found = searchable_text(block)?;
     Some(match (found.kind, block) {
-        (SearchKind::Message, Block::User(_)) => (reader.author(), found.text),
-        (SearchKind::Message, _) => ("user", found.text),
-        (SearchKind::Answer, _) => ("agent", found.text),
-        (SearchKind::Command, Block::ToolCall(call)) => ("command", command(reader, call)?),
+        (SearchKind::Message, Block::User(_)) => (reader.author().to_owned(), found.text),
+        (SearchKind::Message, _) => ("user".to_owned(), found.text),
+        (SearchKind::AgentMessage, Block::AgentMessage(message)) => (agent_message_sender(message), found.text),
+        (SearchKind::AgentMessage, _) => return None,
+        (SearchKind::Answer, _) => ("agent".to_owned(), found.text),
+        (SearchKind::Command, Block::ToolCall(call)) => ("command".to_owned(), command(reader, call)?),
         (SearchKind::Command, _) => return None,
     })
 }
 
 /// Whose a block a read with `--from` prints is, as a search with `--from`
 /// counts it: a message or a steer is the user's or parent's, a text or a
-/// command the agent's; none for any other block.
+/// command the agent's; none for incoming agent messages or any other block.
 fn side_of(block: &Block) -> Option<Side> {
     match searchable_text(block)?.kind {
         SearchKind::Message => Some(Side::User),
         SearchKind::Answer | SearchKind::Command => Some(Side::Agent),
+        SearchKind::AgentMessage => None,
     }
 }
 
@@ -1083,13 +1099,7 @@ fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
         }),
         Block::AgentMessage(message) => {
             let when = reader.when(message.created_at);
-            let from = match &message.message.sender {
-                Some(sender) => match &sender.conversation {
-                    Some(conversation) => format!("conversation {} agent {}", conversation.id, sender.number),
-                    None => format!("agent {}", sender.number),
-                },
-                None => "Jush".to_owned(),
-            };
+            let from = agent_message_sender(message);
             let kind = match &message.message.event {
                 AgentMessageEvent::Completion { .. } => return line(report_line(at, message)),
                 AgentMessageEvent::Message {} => "message",

@@ -1710,3 +1710,248 @@ fn summary_facts_expose_pending_watches_and_ended_turn_details() {
     assert_eq!(err_turn.error_message.as_deref(), Some("You've hit your usage limit"));
 }
 
+#[test]
+fn search_indexes_agent_messages_for_history_but_keeps_product_search_scoped() {
+    use jush_backend_database::search::{
+        HistoryQuery, IndexedAgent, IndexedConversation, IndexedMessage, SearchIndexes, SearchKind,
+        TranscriptChange, searchable_text,
+    };
+    use jush_backend_database::tree::SavedVersion;
+    use jush_shared_types::{
+        AgentMessage, AgentMessageBlock, AgentMessageEvent, Block, BlockId, CompletionOutcome,
+        Model, ModelSelection, NodeId, Sender, TextBlock, Timestamp, TurnId,
+    };
+    use jush_web_api_protocol::ids::UserId;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = TempDir::new("search-agent-message");
+        let indexes = SearchIndexes::open(dir.0.clone()).await.unwrap();
+        let user = UserId::try_from("u1").unwrap();
+        let conv = ConversationId::try_from(Uuid::new_v4().to_string()).unwrap();
+        let model = ModelSelection {
+            provider_id: "openai".to_owned(),
+            model: Model {
+                id: "gpt-5".to_owned(),
+                name: "GPT-5".to_owned(),
+                context_window: 128_000,
+                output_limit: Some(8_192),
+                thinking: Vec::new(),
+                accepted_extensions: None,
+            },
+            thinking: None,
+            service_tier_id: None,
+        };
+
+        let peer_sender = Sender {
+            id: NodeId::try_from(Uuid::new_v4().to_string()).unwrap(),
+            number: 2,
+            description: "Shader worker".to_owned(),
+            round: 1,
+            conversation: None,
+        };
+        let agent_msg = Block::AgentMessage(AgentMessageBlock {
+            id: BlockId::try_from("blk-am-1").unwrap(),
+            created_at: Timestamp::from_millisecond(1_000).unwrap(),
+            request: None,
+            turn_id: TurnId::try_from("turn-1").unwrap(),
+            model: model.clone(),
+            message: AgentMessage {
+                id: BlockId::try_from("blk-am-1").unwrap(),
+                sender: Some(peer_sender.clone()),
+                recipient_id: NodeId::try_from(conv.as_str().to_owned()).unwrap(),
+                timestamp: Timestamp::from_millisecond(1_000).unwrap(),
+                content: "Shader cache warmup finished".to_owned(),
+                event: AgentMessageEvent::Message {},
+                origin: None,
+            },
+            run: None,
+            entries: Vec::new(),
+        });
+        let blank_msg = Block::AgentMessage(AgentMessageBlock {
+            id: BlockId::try_from("blk-am-blank").unwrap(),
+            created_at: Timestamp::from_millisecond(1_500).unwrap(),
+            request: None,
+            turn_id: TurnId::try_from("turn-1").unwrap(),
+            model: model.clone(),
+            message: AgentMessage {
+                id: BlockId::try_from("blk-am-blank").unwrap(),
+                sender: Some(peer_sender.clone()),
+                recipient_id: NodeId::try_from(conv.as_str().to_owned()).unwrap(),
+                timestamp: Timestamp::from_millisecond(1_500).unwrap(),
+                content: "   ".to_owned(),
+                event: AgentMessageEvent::Message {},
+                origin: None,
+            },
+            run: None,
+            entries: Vec::new(),
+        });
+        let completion_msg = Block::AgentMessage(AgentMessageBlock {
+            id: BlockId::try_from("blk-am-done").unwrap(),
+            created_at: Timestamp::from_millisecond(2_500).unwrap(),
+            request: None,
+            turn_id: TurnId::try_from("turn-2").unwrap(),
+            model: model.clone(),
+            message: AgentMessage {
+                id: BlockId::try_from("blk-am-done").unwrap(),
+                sender: Some(peer_sender),
+                recipient_id: NodeId::try_from(conv.as_str().to_owned()).unwrap(),
+                timestamp: Timestamp::from_millisecond(2_500).unwrap(),
+                content: "Pipeline benchmark passed".to_owned(),
+                event: AgentMessageEvent::Completion {
+                    outcome: CompletionOutcome::Completed,
+                },
+                origin: None,
+            },
+            run: None,
+            entries: Vec::new(),
+        });
+        let answer = Block::Text(TextBlock {
+            id: BlockId::try_from("blk-ans-1").unwrap(),
+            created_at: Timestamp::from_millisecond(2_000).unwrap(),
+            request: None,
+            model,
+            text: "Acknowledged shader status".to_owned(),
+            ended_at: None,
+            forkable: true,
+            code_files: None,
+            pictures: None,
+            entries: Vec::new(),
+        });
+
+        let indexed_am = searchable_text(&agent_msg).expect("non-empty agent message is searchable");
+        assert_eq!(indexed_am.kind, SearchKind::AgentMessage);
+        assert!(searchable_text(&blank_msg).is_none(), "blank agent message is not indexed");
+        let indexed_ans = searchable_text(&answer).expect("answer is searchable");
+
+        indexes
+            .index(
+                &user,
+                &conv,
+                IndexedConversation {
+                    title: "Graphics Pipeline".to_owned(),
+                    agents: vec![IndexedAgent {
+                        agent: 0,
+                        version: SavedVersion { revision: 1, blocks: 2 },
+                        messages: vec![
+                            IndexedMessage {
+                                block: agent_msg.id().clone(),
+                                position: 0,
+                                text: indexed_am,
+                            },
+                            IndexedMessage {
+                                block: answer.id().clone(),
+                                position: 1,
+                                text: indexed_ans,
+                            },
+                        ],
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+
+        // History search finds AgentMessage with empty kinds and with --from user kinds.
+        let all_hits = indexes
+            .find_in(
+                &user,
+                &conv,
+                0,
+                HistoryQuery {
+                    words: vec!["warmup".to_owned()],
+                    any: false,
+                    kinds: Vec::new(),
+                    after: None,
+                    before: None,
+                    oldest: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_hits.len(), 1);
+        assert_eq!(all_hits[0].kind, SearchKind::AgentMessage);
+
+        // Incremental `apply` indexes newly written Completion reports too.
+        let applied = indexes
+            .apply(
+                &user,
+                &conv,
+                TranscriptChange::new(
+                    0,
+                    SavedVersion { revision: 1, blocks: 2 },
+                    SavedVersion { revision: 2, blocks: 3 },
+                    &[(2, completion_msg)],
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(applied);
+        let completion_hits = indexes
+            .find_in(
+                &user,
+                &conv,
+                0,
+                HistoryQuery {
+                    words: vec!["benchmark".to_owned()],
+                    any: false,
+                    kinds: Vec::new(),
+                    after: None,
+                    before: None,
+                    oldest: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(completion_hits.len(), 1);
+        assert_eq!(completion_hits[0].kind, SearchKind::AgentMessage);
+
+        // User-only (`--from user`) stays scoped to `SearchKind::Message`, excluding reports.
+        let user_only = indexes
+            .find_in(
+                &user,
+                &conv,
+                0,
+                HistoryQuery {
+                    words: vec!["shader".to_owned()],
+                    any: false,
+                    kinds: vec![SearchKind::Message],
+                    after: None,
+                    before: None,
+                    oldest: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(user_only.is_empty());
+
+        let agent_side = indexes
+            .find_in(
+                &user,
+                &conv,
+                0,
+                HistoryQuery {
+                    words: vec!["warmup".to_owned()],
+                    any: false,
+                    kinds: vec![SearchKind::Answer, SearchKind::Command],
+                    after: None,
+                    before: None,
+                    oldest: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(agent_side.is_empty());
+
+        // Product search stays scoped to title, Message, and Answer.
+        let product_hits = indexes
+            .find(&user, vec!["warmup".to_owned()], vec![conv.clone()], 10)
+            .await
+            .unwrap();
+        assert!(product_hits.is_empty());
+    });
+}
+
