@@ -1001,6 +1001,10 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
   if (node === null && blockId === null) {
     return undefined
   }
+  // A pool's worker has no tab here: its own conversation opens.
+  if (props.poolMode && node !== null) {
+    return () => emit('openConversation', { conversationId: node, node: null, blockId })
+  }
   return () => {
     if (node !== null) {
       showAgent(node)
