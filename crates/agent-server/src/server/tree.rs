@@ -29,7 +29,7 @@ use std::{
 };
 
 use jush_agent_session::{
-    AdmissionError, AgentMessageError, AgentSession, Continuation, LatestPage, ModelSwitch,
+    AdmissionError, AgentMessageDelivery, AgentMessageError, AgentSession, Continuation, LatestPage, ModelSwitch,
     SessionEvent, Settle, Status, Subscription,
 };
 use jush_agent_store::{AgentTreeStore, NodeRecord, StoreError};
@@ -66,6 +66,16 @@ pub(super) const OWNER_CLOSING: &str = "the conversation is closing";
 /// Loops `session.abort()` until no running turn or queued message remains.
 pub(super) async fn stop_all(session: &AgentSession) {
     while session.abort().await.target.is_some() {}
+}
+
+/// Result of delivering a wake message to a conversation's tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeReceipt {
+    /// The node that received the message.
+    pub node: NodeId,
+    /// Present when the message was persisted into a failed turn without
+    /// waking the recipient because that turn's failure has not passed yet.
+    pub held_by_failure: Option<String>,
 }
 
 /// What wakes a conversation's root agent from outside its own turn (such as a
@@ -879,7 +889,7 @@ impl<H: DeviceResolver> Tree<H> {
     }
 
     /// Delivers `wake` to this tree's root session.
-    pub(crate) async fn wake(&self, wake: Wake<'_>) -> Result<NodeId, String> {
+    pub(crate) async fn wake(&self, wake: Wake<'_>) -> Result<WakeReceipt, String> {
         let root_id = self.root.id().clone();
         let session = self.root.session();
         match wake {
@@ -890,7 +900,10 @@ impl<H: DeviceResolver> Tree<H> {
                         if steer {
                             session.send_queued_message(&turn);
                         }
-                        Ok(root_id)
+                        Ok(WakeReceipt {
+                            node: root_id,
+                            held_by_failure: None,
+                        })
                     }
                     Err(AdmissionError::Closed) => Err(OWNER_CLOSING.to_owned()),
                     Err(error) => Err(error.to_string()),
@@ -899,7 +912,14 @@ impl<H: DeviceResolver> Tree<H> {
             Wake::Notice(make) => {
                 let message = make(&root_id);
                 match session.accept_agent_message(message).await {
-                    Ok(()) => Ok(root_id),
+                    Ok(AgentMessageDelivery::Woke) => Ok(WakeReceipt {
+                        node: root_id,
+                        held_by_failure: None,
+                    }),
+                    Ok(AgentMessageDelivery::HeldByFailure { error }) => Ok(WakeReceipt {
+                        node: root_id,
+                        held_by_failure: Some(error),
+                    }),
                     Err(AgentMessageError::Closed) => Err(OWNER_CLOSING.to_owned()),
                     Err(error) => Err(error.to_string()),
                 }

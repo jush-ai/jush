@@ -45,7 +45,7 @@ use jush_shared_types::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ActionEnd, ActionHandle, ActionReply, AdmissionError, AgentMessageError, ErrorReport,
+    ActionEnd, ActionHandle, ActionReply, AdmissionError, AgentMessageDelivery, AgentMessageError, ErrorReport,
     Execution, IdleCompactionDue, ModelSwitch, SessionEvent, Settle, Status, SteerError,
     cancel::{CancelReason, TurnCancel},
     compaction::{IDLE_COMPACTION_SHARE, IDLE_COMPACTION_WINDOW},
@@ -307,6 +307,9 @@ pub(super) struct ActionRun {
     pub(super) turn: TurnId,
     pub(super) cancel: Rc<TurnCancel>,
     pub(super) stage: TurnStage,
+    /// The action is a standalone compaction pass (manual or idle), which
+    /// does not clear a failed turn's hold.
+    compacting: bool,
     /// The action is a compaction the session runs by itself while idle,
     /// which clients see as `compacting_idle` from its start to its end.
     idle_compaction: bool,
@@ -1182,6 +1185,7 @@ impl SessionCore {
             turn: turn.clone(),
             cancel: cancel.clone(),
             stage: TurnStage::Preparing,
+            compacting: matches!(kind, ActionKind::Compact { .. }),
             idle_compaction: matches!(kind, ActionKind::Compact { idle: true }),
             started_at: self.transcript.version().revision,
             sends: matches!(kind, ActionKind::Send { .. }),
@@ -1240,6 +1244,45 @@ impl SessionCore {
                 .transcript
                 .turn_failure()
                 .is_some_and(|failure| self.passed_failure.as_ref() != Some(&failure.id))
+    }
+
+    /// Whether no running or queued turn will run after the current activity
+    /// ends. Standalone compactions and closing saves run no turn and leave a
+    /// failed turn's hold intact, whereas a Resume, Retry, Send, Clear, or
+    /// steer starts work of its own.
+    fn no_turn_follows(&self) -> bool {
+        let activity_starts_no_turn = match &self.activity {
+            Activity::Idle | Activity::Finishing { .. } => true,
+            Activity::Running(run) => run.compacting,
+            Activity::Closed { .. } => false,
+        };
+        activity_starts_no_turn
+            && !self.inputs.has_any_steer()
+            && self
+                .pending
+                .iter()
+                .all(|action| matches!(action.kind, ActionKind::Compact { .. }))
+    }
+
+    fn written_after(&self, earlier: &BlockId, target: &BlockId) -> bool {
+        let blocks = self.transcript.blocks();
+        let Some(at) = blocks.iter().rposition(|block| block.id() == earlier) else {
+            return false;
+        };
+        blocks[at + 1..].iter().any(|block| block.id() == target)
+    }
+
+    fn agent_message_delivery(&self) -> AgentMessageDelivery {
+        if self.no_turn_follows()
+            && !self.held
+            && self.failed_turn_holds()
+            && let Some(failure) = self.transcript.turn_failure()
+        {
+            return AgentMessageDelivery::HeldByFailure {
+                error: failure.message.clone(),
+            };
+        }
+        AgentMessageDelivery::Woke
     }
 
     /// Ends the hold of the failed turn whose record is `failure`, whose
@@ -2173,7 +2216,7 @@ impl SessionCore {
         &mut self,
         message: AgentMessage,
         stored: Option<&Block>,
-    ) -> Result<(), AgentMessageError> {
+    ) -> Result<AgentMessageDelivery, AgentMessageError> {
         if message.recipient_id != self.id {
             return Err(AgentMessageError::Recipient);
         }
@@ -2194,8 +2237,20 @@ impl SessionCore {
             if existing != &message {
                 return Err(AgentMessageError::DifferentContent);
             }
+            let still_pending = self.inputs.agent_message(&message.id).is_some();
             self.wake();
-            return Ok(());
+            if still_pending {
+                return Ok(self.agent_message_delivery());
+            }
+            if self.no_turn_follows()
+                && let Some(failure) = self.transcript.turn_failure()
+                && self.written_after(&failure.id, &message.id)
+            {
+                return Ok(AgentMessageDelivery::HeldByFailure {
+                    error: failure.message.clone(),
+                });
+            }
+            return Ok(AgentMessageDelivery::Woke);
         }
         if self.inputs.contains(message.id.as_str()) || written.is_some() {
             return Err(AgentMessageError::Conflict);
@@ -2214,8 +2269,8 @@ impl SessionCore {
             input = %message.id,
             kind = "agent_message",
             from_node = message.sender.as_ref().map(|sender| sender.id.to_string()),
-            path = match (&self.activity, self.failed_turn_holds()) {
-                (Activity::Running(_), _) => "pending_for_boundary",
+            path = match (&self.activity, !from_product && self.failed_turn_holds()) {
+                (Activity::Running(run), _) if !run.compacting => "pending_for_boundary",
                 (_, true) => "failed_turn",
                 (_, false) => "starts_turn",
             },
@@ -2233,7 +2288,7 @@ impl SessionCore {
         } else {
             self.wake();
         }
-        Ok(())
+        Ok(self.agent_message_delivery())
     }
 
     /// Writes the waiting input `take` names into the running turn, in arrival

@@ -42,7 +42,7 @@ use tokio_util::task::TaskTracker;
 
 pub use connection::{Connection, Follows, FrameRx, Outgoing};
 pub use content::{ContentError, ContentResolver, FileReference, ResolvedFiles, resolve_content};
-pub use tree::{AskError, KeptAgents, Limits, Setup, SetupFor, SideCard, Tree, Wake, side_instruction};
+pub use tree::{AskError, KeptAgents, Limits, Setup, SetupFor, SideCard, Tree, Wake, WakeReceipt, side_instruction};
 
 use tree::OpenError;
 
@@ -648,7 +648,7 @@ impl<H: DeviceResolver> AgentServer<H> {
     }
 
     /// Gives `wake` to the root session of the conversation `root`'s open tree.
-    pub async fn wake(&self, root: &NodeId, wake: Wake<'_>) -> Result<NodeId, String> {
+    pub async fn wake(&self, root: &NodeId, wake: Wake<'_>) -> Result<WakeReceipt, String> {
         let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
         tree.wake(wake).await
     }

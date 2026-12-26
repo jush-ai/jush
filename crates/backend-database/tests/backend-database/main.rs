@@ -1262,3 +1262,54 @@ fn control_migration_isolates_boards_by_workflow_and_adopts_legacy_rows() {
     });
 }
 
+#[test]
+fn has_interrupted_root_turn_distinguishes_root_and_subagent_marks() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = TempDir::new("interrupted-root-turn");
+        let control = ControlService::open(
+            &dir.0.join("control.sqlite"),
+            Arc::new(SystemClock),
+            Arc::new(KeepSeals),
+        )
+        .await
+        .unwrap();
+        let user = control
+            .create_master(
+                "Alex".to_owned(),
+                EmailAddress::try_from("alex@example.com".to_owned()).unwrap(),
+                PasswordHash::parse("$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA".to_owned()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace = control
+            .create_workspace(user.id.clone(), "Default".to_owned())
+            .await
+            .unwrap();
+        let root_conv = ConversationId::try_from(Uuid::new_v4().to_string()).unwrap();
+        let sub_only_conv = ConversationId::try_from(Uuid::new_v4().to_string()).unwrap();
+        for conv in [&root_conv, &sub_only_conv] {
+            control
+                .create_conversation(
+                    user.id.clone(),
+                    conv.clone(),
+                    ConversationStart::in_workspace(workspace.id.clone()),
+                )
+                .await
+                .unwrap();
+        }
+
+        assert!(!control.has_interrupted_root_turn(root_conv.clone()).await.unwrap());
+        control.mark_interrupted_turn(root_conv.clone(), true).await.unwrap();
+        control.mark_interrupted_turn(sub_only_conv.clone(), false).await.unwrap();
+
+        assert!(control.has_interrupted_root_turn(root_conv.clone()).await.unwrap());
+        assert!(!control.has_interrupted_root_turn(sub_only_conv.clone()).await.unwrap());
+
+        assert!(control.take_interrupted_turn(root_conv.clone()).await.unwrap());
+        assert!(!control.has_interrupted_root_turn(root_conv).await.unwrap());
+        control.close().await.unwrap();
+    });
+}
+

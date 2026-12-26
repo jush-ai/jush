@@ -154,6 +154,13 @@ impl InputQueue {
             .any(|input| matches!(input, Input::Steer(steer) if &steer.id == id))
     }
 
+    /// Whether any human steer waits to open the next turn.
+    pub(super) fn has_any_steer(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|input| matches!(input, Input::Steer(_)))
+    }
+
     /// Withdraws the pending human steer `id`; false when none is pending.
     pub(super) fn cancel_steer(&mut self, id: &BlockId) -> bool {
         let Some(index) = self

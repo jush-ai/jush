@@ -18,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use jush_agent_server::{SetupFor, Wake};
+use jush_agent_server::{SetupFor, Wake, WakeReceipt};
 use jush_agent_session::{EndedTurn, Execution, TurnOutcome};
 use jush_agent_tools::{
     AgentAborted, AgentCoordinator, AgentListRow, AgentRootSetup, AgentSent, AgentShown,
@@ -1209,12 +1209,19 @@ impl Shard {
             };
             let message = self.carry_attachments(caller, &parent_id, &message).await?;
             self.subagents().remember_link(&parent_id, caller);
-            self.send_agent_message(&parent_id, sender, message, started_by)
+            let receipt = self
+                .send_agent_message(&parent_id, sender, message, started_by)
                 .await?;
+            let stdout = match receipt.held_by_failure {
+                Some(error) => format!(
+                    "Message delivered to parent, but it did not wake because its last turn failed ({error}). The message waits there until the user resumes it or writes to it.\n"
+                ),
+                None => "Message sent to parent.\n".to_owned(),
+            };
             return Ok(AgentSent {
                 number: parent_number,
                 reopened: false,
-                stdout: "Message sent to parent.\n".to_owned(),
+                stdout,
             });
         }
 
@@ -3564,7 +3571,7 @@ impl Shard {
         sender: Sender,
         content: String,
         origin: Option<BlockId>,
-    ) -> Result<NodeId, String> {
+    ) -> Result<WakeReceipt, String> {
         let id = BlockId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
         let timestamp = self.services().clock.now();
         let message = |recipient: &NodeId| AgentMessage {

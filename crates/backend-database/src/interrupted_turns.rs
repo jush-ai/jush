@@ -87,6 +87,23 @@ impl ControlService {
         .await
     }
 
+    /// Whether `conversation` still has a shutdown mark whose root's turn was
+    /// interrupted (`root = 1`).
+    pub async fn has_interrupted_root_turn(
+        &self,
+        conversation: ConversationId,
+    ) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM interrupted_turns WHERE conversation_id = ?1 AND root = 1)",
+                [conversation.as_str()],
+                |row| row.get(0),
+            )?;
+            Ok(exists)
+        })
+        .await
+    }
+
     /// Removes the conversation's mark, as its start takes it up; false
     /// when it is no longer there.
     pub async fn take_interrupted_turn(&self, conversation: ConversationId) -> Result<bool, StorageError> {

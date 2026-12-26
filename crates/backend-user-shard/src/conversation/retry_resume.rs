@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_backend_device_access::root_of;
 use jush_shared_gates::Purpose;
 use jush_shared_types::{Block, BlockId, ErrorBlock, SessionPhase, Timestamp};
@@ -134,22 +135,58 @@ impl Shard {
     /// Before a message from outside the conversation's tree is admitted:
     /// tells a root at rest whose last turn failed that the failure has
     /// passed when a request could succeed now, so the message opens a turn.
-    pub(crate) async fn settle_failure_hold(&self, conversation: &ConversationId) {
+    ///
+    /// A turn interrupted by a backend shutdown or crash also stops holding
+    /// once no restart-resume of its root is pending, so an incoming message
+    /// or subagent completion notice can wake the conversation while crashes
+    /// and restore-time checkpoint input still wait for the user. Returns
+    /// whether a restart-resume of `conversation`'s root is pending.
+    pub(crate) async fn settle_failure_hold(&self, conversation: &ConversationId) -> bool {
         let Some(tree) = self.agent().tree(&root_of(conversation)) else {
-            return;
+            return false;
         };
         let session = tree.root().session();
-        if session.phase() != SessionPhase::Idle {
-            return;
+        if !matches!(session.phase(), SessionPhase::Idle | SessionPhase::CompactingIdle) {
+            return false;
         }
         let Some(error) = session.failed_turn() else {
-            return;
+            return false;
         };
         let id = error.id.clone();
+        if error.code.as_deref() == Some(INTERRUPTED_CODE) {
+            if self.restart_resume_pending(conversation).await {
+                return true;
+            }
+            self.failure_passed(conversation, &id);
+            return false;
+        }
         let now = self.services().clock.now();
         if self.retry_at(error).await.is_some_and(|at| at <= now) {
             self.failure_passed(conversation, &id);
         }
+        false
+    }
+
+    /// Whether `conversation`'s root has a graceful-shutdown resume still
+    /// pending (either actively running in `RestartResumes` or marked
+    /// `root = 1` in `interrupted_turns` while `resumeAfterRestart` is on).
+    async fn restart_resume_pending(&self, conversation: &ConversationId) -> bool {
+        if self.restart_resumes().contains(conversation) {
+            return true;
+        }
+        let control = &self.services().control;
+        let has_mark = match control.has_interrupted_root_turn(conversation.clone()).await {
+            Ok(has_mark) => has_mark,
+            Err(_) => return true,
+        };
+        if !has_mark {
+            return false;
+        }
+        control
+            .preferences(self.user().clone())
+            .await
+            .map(|preferences| preferences.resume_after_restart != Some(false))
+            .unwrap_or(true)
     }
 
     /// Ends the hold of the failed last turn of the conversation's root, when

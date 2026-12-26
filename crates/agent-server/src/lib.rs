@@ -78,5 +78,5 @@ pub use server::{
     Outgoing, SideCard, side_instruction, Follows,
     ProviderResolver, ResolveError, ResolvedFiles, RestoreError, ServerConfig,
     ServerDeps, Tree,
-    TreeStores, Wake,
+    TreeStores, Wake, WakeReceipt,
 };

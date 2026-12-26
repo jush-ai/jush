@@ -317,6 +317,17 @@ impl SteerError {
     }
 }
 
+/// Whether an admitted agent message woke the session (or queued into a
+/// running turn) or was held in the transcript of a failed turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentMessageDelivery {
+    /// Queued into a running turn or opened a new continuation turn.
+    Woke,
+    /// Written into the last failed turn without opening a new turn because
+    /// the failure has not passed yet.
+    HeldByFailure { error: String },
+}
+
 /// Why an agent message was refused (`crates/agent-session/src/input.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentMessageError {
@@ -1309,15 +1320,15 @@ impl AgentSession {
     pub async fn accept_agent_message(
         &self,
         message: AgentMessage,
-    ) -> Result<(), AgentMessageError> {
+    ) -> Result<AgentMessageDelivery, AgentMessageError> {
         if let Err(report) = garde::Validate::validate(&message) {
             return Err(AgentMessageError::Invalid(report.to_string()));
         }
         // A message whose block is before the window is admitted once too:
         // its block is read from the store, while the save order keeps the
         // window where it is.
-        if self.shared.read(|core| core.transcript.start()) == 0 {
-            self.shared.update(|core| core.admit_agent_message(message, None))?;
+        let delivery = if self.shared.read(|core| core.transcript.start()) == 0 {
+            self.shared.update(|core| core.admit_agent_message(message, None))?
         } else {
             let _turn = self.shared.persist_gate.acquire().await;
             let unheld = self.shared.read(|core| {
@@ -1333,12 +1344,12 @@ impl AgentSession {
                 false => None,
             };
             self.shared
-                .update(|core| core.admit_agent_message(message, stored.as_ref()))?;
-        }
+                .update(|core| core.admit_agent_message(message, stored.as_ref()))?
+        };
         // A message admitted before is saved already, or its save is under
         // way ahead of this one; either way it is durable when this returns.
         persist::flush(&self.shared).await?;
-        Ok(())
+        Ok(delivery)
     }
 
     /// What the session knows of an edit request before its uploads are
