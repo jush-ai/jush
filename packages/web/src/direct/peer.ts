@@ -159,7 +159,7 @@ function note(addresses: DirectAddresses, line: string): void {
   const candidate = candidateOf(line)
   if (!candidate)
     return
-  const kind = candidate.type === 'device' ? addresses.local : candidate.type === 'srflx' || candidate.type === 'prflx' ? addresses.public : null
+  const kind = candidate.type === 'host' ? addresses.local : candidate.type === 'srflx' || candidate.type === 'prflx' ? addresses.public : null
   if (kind && !kind.includes(candidate.address))
     kind.push(candidate.address)
 }
