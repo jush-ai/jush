@@ -9,11 +9,14 @@
 //! Every coordinate here is a point of the screen turned upright, as the
 //! picture shows it. The commands map them to screenshot pixels.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use tokio::sync::watch;
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 use jush_command_package_mobile_protocol::{
@@ -271,6 +274,15 @@ pub enum Button {
     Back,
 }
 
+/// How the finger of a swipe lifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifts {
+    /// As it moves: the screen glides on, as after a person's flick.
+    Moving,
+    /// Once it rested where it ended: the screen stays there.
+    Rested,
+}
+
 /// A key of a hardware keyboard, by its USB HID usage, with the modifiers
 /// held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +380,9 @@ pub trait DeviceCapture: Send + 'static {
     /// Codes the screen as it is once more, as a delta frame
     /// (`jush_live_view::stream::Capture::repeat`).
     fn repeat(&self);
+    /// Codes the screen as it is once more, and says `mark` in that picture
+    /// and in every one after it (`jush_live_view::stream::Capture::mark`).
+    fn mark(&self, mark: u32);
 }
 
 /// What a driver tells of a boot it starts, which the device table records
@@ -406,6 +421,29 @@ pub trait Driver: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Arc<dyn Device>>>;
 }
 
+/// How often a finger that swipes says where it is.
+pub const SWIPE_STEP: Duration = Duration::from_millis(16);
+
+/// A finger's way from `from` to `to`, a [`SWIPE_STEP`] apart, as a person's
+/// swipe reports it: an app takes one that jumps for no swipe.
+pub fn swiped(from: Points, to: Points) -> impl Iterator<Item = Points> {
+    const STEPS: u32 = 12;
+    (1..=STEPS).map(move |step| {
+        let progress = f64::from(step) / f64::from(STEPS);
+        Points {
+            x: from.x + (to.x - from.x) * progress,
+            y: from.y + (to.y - from.y) * progress,
+        }
+    })
+}
+
+/// How long a screen draws nothing once its app has taken its input: Chrome
+/// on Android misplaced characters typed up to 0.05 s after a tap.
+const TAKEN: Duration = Duration::from_millis(100);
+/// The longest an app that never stops drawing, such as one that plays a
+/// video, may take with each input: Chrome took 11 ms with a character.
+const TAKES: Duration = Duration::from_millis(30);
+
 /// An open device: what the commands and the live view do with it.
 pub trait Device: Send + Sync + 'static {
     /// The screen as it shows now; it changes with each turn the screen
@@ -426,7 +464,7 @@ pub trait Device: Send + Sync + 'static {
     fn tree(&self) -> BoxFuture<'_, Result<Vec<RawElement>>>;
     fn touch(&self, phase: TouchPhase, at: Points) -> BoxFuture<'_, Result<()>>;
     fn tap(&self, at: Points, seconds: f64) -> BoxFuture<'_, Result<()>>;
-    fn swipe(&self, from: Points, to: Points) -> BoxFuture<'_, Result<()>>;
+    fn swipe(&self, from: Points, to: Points, lifts: Lifts) -> BoxFuture<'_, Result<()>>;
     fn press(&self, button: Button) -> BoxFuture<'_, Result<()>>;
     fn key(&self, key: KeyPress) -> BoxFuture<'_, Result<()>>;
     /// Turns the screen on, and never off.
@@ -439,6 +477,19 @@ pub trait Device: Send + Sync + 'static {
     /// (`crates/plugin-mobile/command/src/operations.rs`); returns once
     /// the app took it.
     fn insert<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// Waits until the app in front has taken the last `inputs` keys or
+    /// touches. An app takes keys slower than they go in, and neither platform
+    /// says when it has. Input of another kind given before then goes wrong:
+    /// on Android a touch or a Tab overtakes the typed text, which goes
+    /// through the input method, and iOS drops keys. The app draws as it takes
+    /// them, so it is done once the screen rests.
+    fn settled(&self, inputs: usize) -> BoxFuture<'_, ()> {
+        let mut drawn = self.drawn();
+        let latest = Instant::now() + TAKEN + TAKES * u32::try_from(inputs).unwrap_or(u32::MAX);
+        Box::pin(async move {
+            while Instant::now() < latest && matches!(timeout(TAKEN, drawn.changed()).await, Ok(Ok(()))) {}
+        })
+    }
     /// Sets the text of the field at `at` at once.
     fn set_value<'a>(&'a self, at: Points, text: &'a str) -> BoxFuture<'a, Result<()>>;
     /// Turns the device to `orientation`; returns once the screen took the

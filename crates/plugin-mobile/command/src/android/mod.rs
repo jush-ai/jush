@@ -62,7 +62,7 @@ use jush_command_package_mobile_protocol::{
 use crate::{
     driver::{
         Booting, Button, Device, DeviceCapture, Driver, DriverError, Folded, Frame, FrameArea, Framed, InstalledApp, KeyPress,
-        Launched, Png, Points, RawElement, Rect, Result, Screen, Simulator, TouchPhase,
+        Launched, Lifts, Png, Points, RawElement, Rect, Result, SWIPE_STEP, Screen, Simulator, TouchPhase, swiped,
     },
     keys,
     log::{AppEntries, Log},
@@ -1205,10 +1205,9 @@ async fn release(client: emulator::Client, held: Held) -> Result<()> {
     }
 }
 
-/// A finger's path from `from` to `to`, in steps as a person's swipe
-/// reports them.
-const SWIPE_STEPS: u32 = 12;
-const SWIPE_STEP: Duration = Duration::from_millis(16);
+/// How long a finger rests before it lifts for the screen to stay where it
+/// is: Android takes a finger that is still for 40 ms as stopped.
+const SWIPE_REST: Duration = Duration::from_millis(100);
 
 impl Device for AndroidDevice {
     fn screen(&self) -> watch::Receiver<Screen> {
@@ -1306,17 +1305,15 @@ impl Device for AndroidDevice {
         })
     }
 
-    fn swipe(&self, from: Points, to: Points) -> BoxFuture<'_, Result<()>> {
+    fn swipe(&self, from: Points, to: Points, lifts: Lifts) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let mut finger = self.finger_down(self.panel_point(from)).await?;
-            for step in 1..=SWIPE_STEPS {
+            for at in swiped(from, to) {
                 tokio::time::sleep(SWIPE_STEP).await;
-                let progress = f64::from(step) / f64::from(SWIPE_STEPS);
-                let at = Points {
-                    x: from.x + (to.x - from.x) * progress,
-                    y: from.y + (to.y - from.y) * progress,
-                };
                 finger.moved(self.panel_point(at)).await?;
+            }
+            if lifts == Lifts::Rested {
+                tokio::time::sleep(SWIPE_REST).await;
             }
             finger.release().await
         })

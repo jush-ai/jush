@@ -14,6 +14,8 @@ use crate::driver::{Device, Result};
 
 /// The usage of Left Shift.
 pub const SHIFT: u32 = 0xe1;
+pub const ENTER: u32 = 0x28;
+pub const TAB: u32 = 0x2b;
 
 /// The usage of the key `code` names, as `KeyboardEvent.code` names keys;
 /// none for a key the simulator has no use for.
@@ -34,10 +36,10 @@ pub fn usage(code: &str) -> Option<u32> {
         });
     }
     Some(match code {
-        "Enter" | "NumpadEnter" => 0x28,
+        "Enter" | "NumpadEnter" => ENTER,
         "Escape" => 0x29,
         "Backspace" => 0x2a,
-        "Tab" => 0x2b,
+        "Tab" => TAB,
         "Space" => 0x2c,
         "Minus" => 0x2d,
         "Equal" => 0x2e,
@@ -89,8 +91,8 @@ pub fn typed(character: char) -> Option<(u32, bool)> {
     Some(match character {
         '1'..='9' => (0x1e + u32::from(character as u8 - b'1'), false),
         '0' => (0x27, false),
-        '\n' => (0x28, false),
-        '\t' => (0x2b, false),
+        '\n' => (ENTER, false),
+        '\t' => (TAB, false),
         ' ' => (0x2c, false),
         '-' => (0x2d, false),
         '_' => (0x2d, true),
@@ -152,15 +154,33 @@ tokio::task_local! {
 
 /// Enters `text` at the cursor of `device`: typed where a US keyboard has
 /// the keys, the rest as the device's platform allows
-/// (`crates/plugin-mobile/command/src/operations.rs`).
-pub async fn enter(device: &Arc<dyn Device>, text: &str) -> Result<()> {
+/// (`crates/plugin-mobile/command/src/operations.rs`). A Tab or an Enter in it
+/// may move the focus, so the app takes each before what follows. Answers how
+/// many of the last keys the app may not have taken yet.
+pub async fn enter(device: &Arc<dyn Device>, text: &str) -> Result<usize> {
     // The agent's typing is drawn as its keys go out, a run at a time.
     let _told = TYPED.try_with(|told| told(text));
+    let moves = |key: &Typed| matches!(*key, (ENTER | TAB, _));
+    let mut given = 0;
     for run in runs(text) {
         match run {
-            Run::Keys(keys) => device.type_keys(&keys).await?,
-            Run::Inserted(text) => device.insert(&text).await?,
+            Run::Keys(keys) => {
+                for keys in keys.chunk_by(|one, next| !moves(one) && !moves(next)) {
+                    if given > 0 {
+                        device.settled(given).await;
+                    }
+                    device.type_keys(keys).await?;
+                    given = keys.len();
+                }
+            }
+            Run::Inserted(text) => {
+                if given > 0 {
+                    device.settled(given).await;
+                }
+                device.insert(&text).await?;
+                given = 0;
+            }
         }
     }
-    Ok(())
+    Ok(given)
 }

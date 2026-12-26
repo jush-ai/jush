@@ -114,6 +114,7 @@ async fn prepare<'a>(
         Ok(Ok(Answer::Refused { reason })) => return Err(reason),
         Ok(Err(_)) | Err(_) => return Err("Jush's server did not answer".to_owned()),
     }
+    let operator = Operator::new(surface.size());
     Ok(Some(Session {
         open,
         connection,
@@ -121,7 +122,7 @@ async fn prepare<'a>(
         pictures,
         peer,
         size,
-        operator: Operator::default(),
+        operator,
         phase: Phase::Starting { until: Instant::now() + READY },
         planned: VecDeque::new(),
         giving: None,
@@ -318,6 +319,7 @@ impl Session<'_> {
             .map_err(|error| format!("the connection to Skydive failed: {error}"))?;
         if picture.size != self.size {
             self.size = picture.size;
+            self.operator.resized(self.surface.size());
             if let (Phase::Working { .. }, (width, height)) = (self.phase, self.size) {
                 self.say(&format!("The screen is now {width}x{height}: click coordinates are in 0..{width}, 0..{height}."));
             }
@@ -335,15 +337,20 @@ impl Session<'_> {
     /// Tells Skydive `text`, which drops what it planned before.
     fn say(&mut self, text: &str) {
         self.skip();
-        if self.operator.holds() {
-            let released = self.operator.release();
-            self.surface.give(released);
-        }
+        self.let_go();
         self.told = ntp_ms();
         let submission = Uuid::new_v4().to_string();
         self.peer.send(service::say(text, &submission).to_string());
         self.unheard.push((submission, text.to_owned()));
         self.alive();
+    }
+
+    /// Lets go what Skydive holds, if it holds anything.
+    fn let_go(&mut self) {
+        if self.operator.holds() {
+            let released = self.operator.release();
+            self.surface.give(released);
+        }
     }
 
     /// Drops what is planned and has not begun.
@@ -515,9 +522,11 @@ impl Session<'_> {
                 self.plan = Some(picture);
             }
             match command {
-                // It ends once the pictures show the last action: whoever
-                // hears that it stopped goes on from there.
-                Some(Command::Stop {}) if self.surface.shown().is_none() => {
+                // It ends once the pictures show the last action, which lets go
+                // what is held: whoever hears that it stopped goes on from
+                // there.
+                Some(Command::Stop {}) if self.operator.holds() || self.surface.shown().is_none() => {
+                    self.let_go();
                     self.planned.push_front(Planned { id, command, picture });
                     return;
                 }
@@ -558,11 +567,8 @@ impl Session<'_> {
     /// a command that is no input.
     fn input(&mut self, command: &Command) -> Option<u32> {
         let (width, height) = self.surface.size();
-        let across = width / f64::from(self.size.0);
-        let down = height / f64::from(self.size.1);
-        let to_screen = |(x, y): (f64, f64)| ((x * across).clamp(0.0, width), (y * down).clamp(0.0, height));
-        let to_picture = |(x, y): (f64, f64)| (x / across, y / down);
-        let Some(input) = self.operator.input(command, to_screen, to_picture) else {
+        let picture = (f64::from(self.size.0), f64::from(self.size.1));
+        let Some(input) = self.operator.input(command, picture, (width, height)) else {
             tracing::warn!(event = "skydive_task.unsupported", task = self.open.id.as_str(), ?command, "Skydive sent a command the screen has no input for");
             return None;
         };

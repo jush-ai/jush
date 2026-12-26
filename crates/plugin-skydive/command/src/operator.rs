@@ -156,9 +156,14 @@ fn modifier(code: &str) -> Option<u8> {
     MODIFIERS.iter().find(|(_, _, _, modifier, _)| *modifier == code).map(|(_, bit, ..)| *bit)
 }
 
+/// Where the pointer is before Skydive says: a screen scrolls from there, and
+/// a finger from the edge has no way to go.
+fn middle(screen: (f64, f64)) -> (f64, f64) {
+    (screen.0 / 2.0, screen.1 / 2.0)
+}
+
 /// The mouse and the keyboard as Skydive left them, in the screen's
 /// coordinates.
-#[derive(Default)]
 pub struct Operator {
     at: (f64, f64),
     /// The buttons held, as a page's pointer event counts them.
@@ -169,6 +174,17 @@ pub struct Operator {
 }
 
 impl Operator {
+    /// One on a screen of the size `screen` that did nothing yet.
+    pub fn new(screen: (f64, f64)) -> Self {
+        Self { at: middle(screen), buttons: 0, held: Vec::new(), clicked: None }
+    }
+
+    /// The screen has the size `screen` now, where its pointer's place shows
+    /// something else, if it is on it at all.
+    pub fn resized(&mut self, screen: (f64, f64)) {
+        self.at = middle(screen);
+    }
+
     /// Where its pointer is.
     pub fn at(&self) -> (f64, f64) {
         self.at
@@ -187,18 +203,21 @@ impl Operator {
         self.held.iter().filter_map(|key| modifier(&key.code)).fold(0, |bits, bit| bits | bit)
     }
 
-    /// The input of `command`, whose places `to_screen` turns from the
-    /// picture's into the screen's and `to_picture` back; none for a command
-    /// that is no input or that the keyboard has no key for.
+    /// The input of `command`, which gives places and distances in a picture
+    /// of the size `picture`, to a screen of the size `screen`; none for a
+    /// command that is no input or that the keyboard has no key for.
     pub fn input(
         &mut self,
         command: &Command,
-        to_screen: impl Fn((f64, f64)) -> (f64, f64),
-        to_picture: impl Fn((f64, f64)) -> (f64, f64),
+        picture: (f64, f64),
+        screen: (f64, f64),
     ) -> Option<Vec<OperatorMessage>> {
+        let across = screen.0 / picture.0;
+        let down = screen.1 / picture.1;
         let place = |now: (f64, f64), x: Option<crate::service::Axis>, y: Option<crate::service::Axis>| {
-            let now = to_picture(now);
-            to_screen((x.unwrap_or_default().from(now.0), y.unwrap_or_default().from(now.1)))
+            let x = x.unwrap_or_default().from(now.0 / across) * across;
+            let y = y.unwrap_or_default().from(now.1 / down) * down;
+            (x.clamp(0.0, screen.0), y.clamp(0.0, screen.1))
         };
         let inputs = match command {
             Command::Move { x, y } => {
@@ -255,8 +274,8 @@ impl Operator {
             Command::Scroll { dx, dy } => vec![ViewerInput::Wheel {
                 x: self.at.0,
                 y: self.at.1,
-                delta_x: (-dx).clamp(-10_000.0, 10_000.0),
-                delta_y: (-dy).clamp(-10_000.0, 10_000.0),
+                delta_x: (-dx * across).clamp(-10_000.0, 10_000.0),
+                delta_y: (-dy * down).clamp(-10_000.0, 10_000.0),
                 modifiers: self.modifiers(),
             }],
             Command::Sleep { .. } | Command::Ink { .. } | Command::Stop {} | Command::Unknown => return None,

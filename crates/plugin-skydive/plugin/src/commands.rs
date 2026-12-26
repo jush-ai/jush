@@ -13,7 +13,7 @@ use crate::page::operation;
 /// The group's summary.
 const SUMMARY: &str = "Hand one task on one screen to Skydive, which watches the screen as video and clicks and types within a fraction of a second, while the user watches it in its window. It sees that screen and what you tell it, nothing else.";
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "Hands a task on a screen, such as a browser tab, to a real-time operator that sees it as video and clicks and types at once; quicker than a command for each step.";
+const ENTRY: &str = "Hands a task on a screen, a browser tab or a simulator, to a real-time operator that sees it as video and clicks and types at once; quicker than a command for each step.";
 
 const FAILURE: &str = "a Skydive error on stderr with nonzero exit status; what Skydive did until then stays done";
 /// What a command that follows a task prints.
@@ -24,7 +24,7 @@ pub(crate) fn skydive_group() -> GroupBuilder {
     [
         leaf::<RunInput, Task>(
             "run",
-            "Start a task on the screen at --surface and follow it until Skydive stops, done or with a question: jush skydive run --surface \"$(jush browser surface t1)\" \"Order the blue mug and write its order number.\"",
+            "Start a task on the screen at --surface, whose address jush browser surface or jush mobile surface prints, and follow it until Skydive stops, done or with a question: jush skydive run --surface \"$(jush browser surface t1)\" \"Order the blue mug and write its order number.\"",
             FOLLOWS,
         ),
         leaf::<SendInput, Task>(

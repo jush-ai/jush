@@ -32,7 +32,7 @@ use jush_shared_recording::Sink;
 use crate::{
     driver::{
         Booting, Button, Device, DeviceCapture, Driver, DriverError, Folded, Frame, FrameArea, Framed, InstalledApp, KeyPress, Launched,
-        PixelRect, Png, Points, RawElement, Rect, Result, Screen, Simulator, TouchPhase,
+        Lifts, PixelRect, Png, Points, RawElement, Rect, Result, Screen, Simulator, TouchPhase,
     },
     keys,
     log::{AppEntries, Log},
@@ -747,8 +747,9 @@ impl Device for IosDevice {
         Box::pin(self.input("tap", json!({ "x": at.x, "y": at.y, "seconds": seconds })))
     }
 
-    fn swipe(&self, from: Points, to: Points) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.input("swipe", json!({ "x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y })))
+    fn swipe(&self, from: Points, to: Points, lifts: Lifts) -> BoxFuture<'_, Result<()>> {
+        let rests = lifts == Lifts::Rested;
+        Box::pin(self.input("swipe", json!({ "x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y, "rests": rests })))
     }
 
     fn press(&self, button: Button) -> BoxFuture<'_, Result<()>> {
@@ -1094,6 +1095,11 @@ impl DeviceCapture for IosCapture {
 
     fn repeat(&self) {
         self.tell("captureRepeat", json!({}));
+    }
+
+    fn mark(&self, mark: u32) {
+        // The helper keeps the largest, whichever message comes last.
+        self.tell("captureMark", json!({ "mark": mark }));
     }
 }
 

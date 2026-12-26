@@ -61,4 +61,8 @@ impl DeviceCapture for AndroidCapture {
     fn repeat(&self) {
         self.capture.repeat();
     }
+
+    fn mark(&self, mark: u32) {
+        self.capture.mark(mark);
+    }
 }

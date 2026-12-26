@@ -272,9 +272,16 @@ impl Open {
         self.connection.lock().expect("the task's connection is intact").clone()
     }
 
-    /// Adds a text to the task.
+    /// Adds a text to the task. Skydive plans anew on every picture, so it may
+    /// write what it just wrote once more: that is the same text.
     pub fn wrote(&self, by: Speaker, text: &str) {
-        self.task.send_modify(|task| task.lines.push(TaskLine { by, text: text.to_owned() }));
+        self.task.send_if_modified(|task| {
+            let again = by == Speaker::Skydive && task.lines.last().is_some_and(|last| last.by == by && last.text == text);
+            if !again {
+                task.lines.push(TaskLine { by, text: text.to_owned() });
+            }
+            !again
+        });
     }
 
     /// Tells the running connection `text`; false when none takes it.

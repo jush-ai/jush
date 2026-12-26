@@ -58,7 +58,7 @@ pub struct TaskLine {
 pub struct Task {
     #[garde(skip)]
     pub id: TaskId,
-    /// What its screen is called, such as `Browser t1`.
+    /// What its screen is called, such as `Browser t1` or `iPhone 17 m1`.
     #[garde(skip)]
     pub surface: String,
     #[garde(skip)]
@@ -153,7 +153,7 @@ pub struct RunInput {
     /// What to do on the screen, in words, and what to report back
     #[garde(length(chars, min = 1))]
     pub task: String,
-    /// The screen's address, such as jush browser surface t1 prints
+    /// The screen's address, such as jush browser surface t1 or jush mobile surface m1 prints
     #[garde(length(chars, min = 1))]
     pub surface: String,
 }

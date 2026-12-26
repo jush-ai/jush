@@ -230,8 +230,10 @@ impl Handler for JushMobile {
         let devices = self.devices.clone();
         let hub = self.hub.clone();
         Box::pin(async move {
-            hub.close().await;
+            // The devices first: a surface the hub waits for ends with its
+            // device.
             devices.close_all().await;
+            hub.close().await;
             Ok(())
         })
     }
@@ -269,7 +271,7 @@ impl Handler for JushMobile {
                 cancel: &context.cancellation,
             };
             let outcome = match operation {
-                Ok(operation) => operations::run(&devices, &call, operation).await,
+                Ok(operation) => operations::run(&devices, &hub, &call, operation).await,
                 Err(error) => Err(error),
             };
             match outcome {

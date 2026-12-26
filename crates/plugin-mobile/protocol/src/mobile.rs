@@ -431,6 +431,7 @@ operations! {
     "appearance" => Appearance(AppearanceInput) -> AppearanceResult;
     "wait" => Wait(WaitInput) -> WaitResult;
     "record" => Record(RecordInput) -> RecordResult;
+    "surface" => Surface(SurfaceInput) -> SurfaceResult;
     "install" => Install(InstallInput) -> InstallResult;
     "launch" => Launch(LaunchInput) -> LaunchResult;
     "logs" => Logs(LogsInput) -> LogsResult;
@@ -773,6 +774,20 @@ pub struct AppearanceResult {
 }
 
 device_input! {
+    /// `surface`: offers a device to a program on this computer that operates
+    /// screens.
+    pub struct SurfaceInput {
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceResult {
+    /// The address of the socket that offers the device.
+    pub address: String,
+}
+
+device_input! {
     /// `wait`: until text or an element appears, or an element is gone.
     pub struct WaitInput {
         /// Wait until an element shows this text, as text= finds it
@@ -1056,6 +1071,7 @@ pub fn positionals(name: &str) -> &'static [&'static str] {
         "appearance" => &["device", "appearance"],
         "wait" => &["device"],
         "record" => &["target", "action", "text"],
+        "surface" => &["device"],
         "install" => &["device", "file"],
         "launch" => &["device", "app"],
         "logs" => &["device"],

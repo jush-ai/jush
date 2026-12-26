@@ -17,16 +17,17 @@ use jush_command_package_mobile_protocol::mobile::{
     FLAT_DEGREES, FoldResult, FoldTo, InstallResult, LaunchResult, Posture,
     InspectResult, Key, KeyResult, MobileOperation, OpenResult, Orientation,
     MobilePlatform, RecordAction, RecordInput, RecordTarget, Rotation, RotateResult,
-    FIND_SECONDS, ScreenshotResult, SwipeResult, TapResult, TypeResult, TypedField, WAIT_SECONDS, WaitResult,
+    FIND_SECONDS, ScreenshotResult, SurfaceResult, SwipeResult, TapResult, TypeResult, TypedField, WAIT_SECONDS,
+    WaitResult,
 };
-use jush_live_view_protocol::LivePoint;
 use jush_shared_recording::{Answer, Library, Reading, started};
 use jush_shared_recording_protocol::{Input, InputBy};
 
 use crate::{
     devices::{Devices, OpenDevice},
-    driver::{Button, Folded, KeyPress, Points},
+    driver::{Button, Folded, KeyPress, Lifts, Points},
     error::MobileError,
+    live::Hub,
     refs::Listed,
     scale::Scale,
     target::{self, Selector, Target},
@@ -109,6 +110,7 @@ impl Outcome {
 
 pub async fn run(
     devices: &Arc<Devices>,
+    hub: &Arc<Hub>,
     call: &Call<'_>,
     operation: MobileOperation,
 ) -> Result<Outcome, MobileError> {
@@ -286,7 +288,7 @@ pub async fn run(
                     }
                 };
                 let _lift = open.touching(from, to);
-                acting(&open, call, to, open.device.swipe(from, to)).await?;
+                acting(&open, call, to, open.device.swipe(from, to, Lifts::Moving)).await?;
                 let (start, end) = (scale.point(from), scale.point(to));
                 let text = match &element {
                     Some(element) => format!(
@@ -505,6 +507,13 @@ pub async fn run(
             }
             (MobileOperation::Wait(input), Some(open)) => wait(&open, input).await,
             (MobileOperation::Record(input), open) => record(call, open, input).await,
+            (MobileOperation::Surface(_), Some(open)) => {
+                let address = hub.surface(&open).await?;
+                // The address alone, so a command takes it as
+                // --surface "$(jush mobile surface m1)".
+                let text = format!("{address}\n");
+                Outcome::result(SurfaceResult { address }, text)
+            }
             (MobileOperation::Install(input), Some(open)) => {
                 let file = std::path::Path::new(call.cwd).join(&input.file);
                 if !file.exists() {
@@ -617,7 +626,7 @@ fn queue_of(operation: &MobileOperation) -> Queue {
         MobileOperation::Close(_) | MobileOperation::List(_) | MobileOperation::Open(_) | MobileOperation::Erase(_) => {
             Queue::Both
         }
-        MobileOperation::Logs(_) => Queue::Free,
+        MobileOperation::Logs(_) | MobileOperation::Surface(_) => Queue::Free,
     }
 }
 
@@ -902,10 +911,7 @@ async fn acting<T>(
     input: impl std::future::Future<Output = crate::driver::Result<T>>,
 ) -> Result<T, MobileError> {
     if call.agent {
-        open.agent_tapped(LivePoint {
-            x: at.x.clamp(0.0, 4096.0),
-            y: at.y.clamp(0.0, 4096.0),
-        });
+        open.agent_tapped(at);
     }
     Ok(input.await?)
 }
@@ -935,10 +941,10 @@ async fn press(open: &OpenDevice, key: Key, by: InputBy) -> Result<(), MobileErr
                 "back is Android's button; an iOS app goes back with its own control".into(),
             ));
         }
-        Key::Enter => 0x28,
+        Key::Enter => crate::keys::ENTER,
         Key::Escape => 0x29,
         Key::Delete => 0x2a,
-        Key::Tab => 0x2b,
+        Key::Tab => crate::keys::TAB,
     };
     open.device.key(KeyPress { usage, down: true }).await?;
     Ok(open.device.key(KeyPress { usage, down: false }).await?)

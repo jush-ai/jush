@@ -309,8 +309,9 @@ impl OpenDevice {
         AgentUsing(self.clone())
     }
 
-    /// The agent tapped at `point`, which the view marks.
-    pub fn agent_tapped(&self, point: LivePoint) {
+    /// The agent tapped at `at`, in points, which the view marks.
+    pub fn agent_tapped(&self, at: crate::driver::Points) {
+        let point = LivePoint { x: at.x.clamp(0.0, 4096.0), y: at.y.clamp(0.0, 4096.0) };
         self.activity.send_modify(|activity| activity.point = Some(point));
     }
 }

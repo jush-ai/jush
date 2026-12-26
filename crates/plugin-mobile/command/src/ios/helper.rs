@@ -60,8 +60,9 @@ const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// A video frame's header, big-endian: the capture (u32), the sequence
 /// (u32), flags (u8, 1 = key frame, 2 = the picture coded again at the
 /// module's asking), three reserved bytes, the timestamp in microseconds
-/// (f64), the width and the height (u16 each).
-pub const HEADER_BYTES: usize = 24;
+/// (f64), the width and the height (u16 each), and the newest mark the
+/// picture says (u32).
+pub const HEADER_BYTES: usize = 28;
 
 /// A recording's picture's header, big-endian: the recording (u32), how many
 /// draws the helper missed before this picture (u32), flags (u8, 1 = key
@@ -371,6 +372,7 @@ async fn read(
                     let timestamp = header.get_f64();
                     let width = header.get_u16();
                     let height = header.get_u16();
+                    let mark = header.get_u32();
                     let sender = helper
                         .captures
                         .lock()
@@ -387,7 +389,7 @@ async fn read(
                             timestamp,
                             width,
                             height,
-                            mark: 0,
+                            mark,
                             data: if key { jush_shared_h264::parameters::without_reordering(payload) } else { payload },
                         }));
                     }

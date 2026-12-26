@@ -47,6 +47,7 @@ operations! {
     "appearance" => AppearanceInput, AppearanceResult, "Switch the system to light or dark, or toggle it.";
     "wait" => WaitInput, WaitResult, "Wait until an element shows --text, an element appears (--element) or is gone (--gone), such as --gone text=Loading, re-reading the tree; 30 s by default.";
     "record" => RecordInput, RecordResult, record_about("device", "m1");
+    "surface" => SurfaceInput, SurfaceResult, "Print the address that offers a device to a command that operates screens, such as jush skydive run --surface; it stays the same while the device stays connected.";
     "install" => InstallInput, InstallResult, "Install an app's build, an .apk on an Android emulator or an .app on an iOS simulator, replacing an installed version and keeping its data; prints the app's id, which launch and logs take.";
     "launch" => LaunchInput, LaunchResult, "Bring an installed app in front by its id, starting it when it is not running, as a tap on its icon does; --restart stops it first, so it starts from the beginning.";
     "logs" => LogsInput, LogsResult, format!("Read the device's log, followed since it opened, without clearing it: the last entries, or those after --after <cursor>, the cursor the last read printed; --app keeps one app's entries across its restarts, --filter those holding a text, --level those at a level or above. An iOS app's own debug messages and what it prints are there when launch started it. The last {} MB are kept.", LOG_BYTES / (1024 * 1024));

@@ -53,9 +53,9 @@ const IOS_REQUIRED: &str = "JUSH_MOBILE_IOS_HELPER";
 const IOS_ARCHIVE: &str = "JUSH_MOBILE_IOS_HELPER_ARCHIVE";
 /// The iOS helper's release.
 const IOS_HELPER: Pinned = Pinned {
-    url: "https://github.com/jush-ai/jush-ios-sim/releases/download/1/jush-ios-sim.tar.zst",
-    file: "jush-ios-sim-1.tar.zst",
-    sha256: "47a4f56f0848ce0435b77f989b4822bccf864680ec8f10a4053892eef90a1f4c",
+    url: "https://github.com/jush-ai/jush-ios-sim/releases/download/2/jush-ios-sim.tar.zst",
+    file: "jush-ios-sim-2.tar.zst",
+    sha256: "f143353c66b19b114f97d1954204c4ef62f1597902cae5e91a6c99ad972cc227",
 };
 
 /// What a release build sets so a build without the Android helper fails.
