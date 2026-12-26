@@ -27,8 +27,9 @@ fn columns() -> String {
     format!(
         "id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy, prompt,
          paused, since, secret IS NOT NULL AS has_secret,
-         (SELECT {ARCHIVED_AT} IS NOT NULL FROM {CONVERSATION_FROM}
-          WHERE conversations.id = schedules.conversation_id) AS conversation_archived,
+         (SELECT {ARCHIVED_AT} IS NOT NULL
+            OR EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id AND outcome = 'aborted')
+          FROM {CONVERSATION_FROM} WHERE conversations.id = schedules.conversation_id) AS conversation_held,
          watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id"
     )
 }
@@ -51,9 +52,10 @@ pub struct StoredSchedule {
     pub if_busy: IfBusy,
     pub prompt: String,
     pub paused: bool,
-    /// Whether its conversation is archived, which keeps it from waking the
-    /// conversation while it is. Read with the schedule, never kept with it.
-    pub conversation_archived: bool,
+    /// Whether its conversation is archived, or is a subagent's that was
+    /// stopped, which keeps it from waking the conversation while it is. Read
+    /// with the schedule, never kept with it.
+    pub conversation_held: bool,
     /// When its trigger was last set or it was last turned on: no time of
     /// its timing before this fires.
     pub since: Timestamp,
@@ -67,10 +69,26 @@ pub struct StoredSchedule {
 
 impl StoredSchedule {
     /// Whether it wakes its conversation: neither paused, by the user, nor
-    /// held back while its conversation is archived.
+    /// held back while its conversation is archived or its subagent stopped.
     pub fn on(&self) -> bool {
-        !self.paused && !self.conversation_archived
+        !self.paused && !self.conversation_held
     }
+}
+
+/// Has the schedules of `conversation` and of its subagents, which were held
+/// back, count from `now`, as a schedule turned on does, so nothing held back
+/// fires: no time that passed, and no change a watch's command shows since,
+/// whose next check only records its output again.
+pub(crate) fn count_from_now_in(connection: &Connection, conversation: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
+    connection.execute(
+        &format!(
+            "UPDATE schedules SET since = ?2, watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
+               watch_checked_at = NULL
+             WHERE conversation_id = ?1 OR conversation_id IN ({OWN_SUBAGENTS})"
+        ),
+        params![conversation.as_str(), now.as_millisecond()],
+    )?;
+    Ok(())
 }
 
 /// What a change watch's command last gave: its standard output's last
@@ -261,7 +279,7 @@ fn schedule_row(row: &Row<'_>) -> Result<StoredSchedule, StorageError> {
         if_busy: busy_of(&row.get::<_, String>("if_busy")?)?,
         prompt: row.get("prompt")?,
         paused: row.get("paused")?,
-        conversation_archived: row.get("conversation_archived")?,
+        conversation_held: row.get("conversation_held")?,
         since: instant(row, TABLE, "since")?,
         has_secret: row.get("has_secret")?,
         watch,
@@ -332,9 +350,9 @@ impl ControlService {
         .await
     }
 
-    /// The schedules an archive of the conversation `root` holds back, which its
-    /// restore turns on again: its own and its subagents'.
-    pub async fn schedules_archived_with(&self, root: ConversationId) -> Result<Vec<StoredSchedule>, StorageError> {
+    /// The schedules held back while the conversation `root` is archived, or its
+    /// subagent stopped: its own and its subagents'.
+    pub async fn schedules_held_with(&self, root: ConversationId) -> Result<Vec<StoredSchedule>, StorageError> {
         self.call(move |connection, _| {
             connection
                 .prepare_cached(&format!(

@@ -213,8 +213,10 @@ impl Shard {
         let shard = self.this();
         self.tasks().spawn_local(async move {
             shard.check_watch(&schedule, generation, &stop).await;
-            let now = shard.services().control.now();
-            shard.schedules().tried.borrow_mut().insert(schedule.id.clone(), now);
+            if shard.schedule_current(&schedule.id, generation) {
+                let now = shard.services().control.now();
+                shard.schedules().tried.borrow_mut().insert(schedule.id.clone(), now);
+            }
             let done = {
                 let mut pending = shard.schedules().pending.borrow_mut();
                 pending

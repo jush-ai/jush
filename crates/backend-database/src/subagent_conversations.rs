@@ -17,6 +17,7 @@ use super::StorageError;
 use super::columns::{decode, instant, json, to_json, workflow_columns};
 use super::control::ControlService;
 use super::conversation_index::{ConversationRecord, TargetColumns, inherit_devices, target_row, title_row};
+use super::schedules::count_from_now_in;
 use super::selection::Selection;
 
 const TABLE: &str = "subagent_conversations";
@@ -1171,7 +1172,8 @@ impl ControlService {
 
     /// Reopens a finished subagent conversation for a new round (bumping `round`,
     /// clearing `ended_at/outcome/error`, updating setup and model), checking
-    /// `update.expected_pool` inside the same transaction when supplied.
+    /// `update.expected_pool` inside the same transaction when supplied. The
+    /// schedules of one that was stopped count from now.
     pub async fn reopen_subagent_conversation(
         &self,
         id: ConversationId,
@@ -1197,6 +1199,11 @@ impl ControlService {
                 }
             }
             let now_ms = now.as_millisecond();
+            let stopped = subagent_by_id_in(&tx, &id)?
+                .is_some_and(|ended| ended.outcome == Some(SubagentOutcome::Aborted));
+            if stopped {
+                count_from_now_in(&tx, &id, now)?;
+            }
             let changed = tx.execute(
                 "UPDATE subagent_conversations
                  SET ended_at = NULL,

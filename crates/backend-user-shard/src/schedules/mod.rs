@@ -5,9 +5,11 @@
 //!
 //! A schedule belongs to one conversation and wakes only the agent of it that
 //! created it (`AgentServer::wake`); the conversation's deletion deletes it,
-//! and while the conversation, or the one a subagent belongs to, is archived
-//! it wakes nothing, which is read from the archived state and never written
-//! to the schedule's own `paused`.
+//! and while the conversation, or the one a subagent belongs to, is archived,
+//! or the conversation is a subagent's that was stopped, it wakes nothing,
+//! which is read from the conversation's state and never written to the
+//! schedule's own `paused`. A subagent that ended by itself goes on with a
+//! run's message.
 //!
 //! The scheduler is one task per shard. It reads the user's schedules when
 //! the shard starts and whenever one changes, fires what is due, and sleeps
@@ -34,7 +36,7 @@ use jush_backend_database::schedules::{RunCause, StoredRun, StoredSchedule};
 use jush_backend_database::tree;
 use jush_backend_page_sync::Part;
 use jush_backend_providers::vault::seal::Row;
-use jush_shared_types::{NodeId, ScheduleId, Timestamp};
+use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::schedules::{
     ConversationSchedule, IfBusy, LastRun, MonthDay, NEW_NAME, RUNS_SHOWN, Repeat, RepeatUnit, ScheduleAgent,
@@ -63,6 +65,9 @@ pub(crate) struct Schedules {
     /// unique `tool_use_id` so a background process left behind by an earlier
     /// check cannot regain RPC access when a later check starts.
     active_watches: RefCell<HashSet<(ConversationId, DeviceId, NodeId, String)>>,
+    /// The runs whose message is on its way to their agent, which knows
+    /// nothing of it yet.
+    carried: RefCell<HashSet<ScheduleRunId>>,
 }
 
 /// What a schedule has under way in the shard: a URL's burst waiting out its
@@ -441,7 +446,7 @@ impl Shard {
             prompt: String::new(),
             paused: true,
             since: now,
-            conversation_archived: false,
+            conversation_held: false,
             has_secret: false,
             watch: None,
             created_at: now,
@@ -704,12 +709,15 @@ impl Shard {
         Ok(schedule)
     }
 
-    /// The conversation was archived: its schedules and its subagents' wake
-    /// nothing while it is, which their reads say by themselves, and what they
-    /// had under way drops, as a pause drops it.
-    pub(crate) async fn conversation_archived_schedules(&self, conversation: &ConversationId) {
-        for schedule in &self.schedules_archived_with(conversation).await {
+    /// The conversation was archived, or its subagent stopped: its schedules
+    /// and its subagents' wake nothing while it is, which their reads say by
+    /// themselves, and what they had under way drops, as a pause drops it.
+    pub(crate) async fn schedules_held(&self, conversation: &ConversationId) {
+        for schedule in &self.schedules_held_with(conversation).await {
             self.drop_pending(&schedule.id);
+            // Its watch looks at once when it goes on, for the output it
+            // compares with from then on.
+            self.schedules().tried.borrow_mut().remove(&schedule.id);
             if let Err(error) = self.services().control.drop_pending_calls(schedule.id.clone()).await {
                 tracing::warn!(event = "schedules.calls_not_dropped", schedule = %schedule.id, %error, "a held schedule's pending calls stay");
             }
@@ -720,17 +728,17 @@ impl Shard {
 
     /// The conversation was unarchived: its schedules and its subagents' wake
     /// them again, counting from now, which the restore wrote with it.
-    pub(crate) async fn conversation_unarchived_schedules(&self, conversation: &ConversationId) {
-        for schedule in &self.schedules_archived_with(conversation).await {
+    pub(crate) async fn schedules_released(&self, conversation: &ConversationId) {
+        for schedule in &self.schedules_held_with(conversation).await {
             self.schedules_changed(&schedule.conversation);
         }
         self.schedules_changed(conversation);
     }
 
-    /// The schedules an archive of the conversation holds back; none when they
-    /// cannot be read, which is logged.
-    async fn schedules_archived_with(&self, conversation: &ConversationId) -> Vec<StoredSchedule> {
-        self.services().control.schedules_archived_with(conversation.clone()).await.unwrap_or_else(|error| {
+    /// The schedules held back with the conversation's; none when they cannot
+    /// be read, which is logged.
+    async fn schedules_held_with(&self, conversation: &ConversationId) -> Vec<StoredSchedule> {
+        self.services().control.schedules_held_with(conversation.clone()).await.unwrap_or_else(|error| {
             tracing::warn!(event = "schedules.read_failed", %conversation, %error, "the schedules were not read");
             Vec::new()
         })

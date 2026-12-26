@@ -260,7 +260,7 @@ impl Shard {
                 }
                 if restored.is_ok() {
                     // Its schedules wake it again, counting from now.
-                    self.conversation_unarchived_schedules(&record.id).await;
+                    self.schedules_released(&record.id).await;
                     self.mark_open_subagents(&record.id).await;
                 }
                 restored.map(|()| None)
@@ -461,7 +461,7 @@ impl Shard {
         let shard = self.this();
         let id = id.clone();
         self.tasks().spawn_local(async move {
-            shard.conversation_archived_schedules(&id).await;
+            shard.schedules_held(&id).await;
             shard.mark_open_subagents(&id).await;
             tokio::select! {
                 released = shard.release_archived_subagents(&id) => if let Err(error) = released {

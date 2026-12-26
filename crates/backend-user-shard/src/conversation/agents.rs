@@ -1418,6 +1418,8 @@ impl Shard {
         self.subagents().take_direct_turn(&child_id);
         self.subagents().set_profile_unavailable(&child_id, false);
         self.subagents().remember_subagent(&reopened);
+        // Those of a stopped one wake it again.
+        self.schedules_changed(&child_id);
         drop(_admit);
 
         // Apply model/setup refresh if tree is already open, then send the message.
@@ -1963,7 +1965,7 @@ impl Shard {
                 return Ok(None);
             };
             let was_pool_worker = self.subagents().is_active_pool_subagent(&ended);
-            self.subagents().mark_ended(&ended);
+            self.note_subagent_ended(&ended).await;
             self.agent()
                 .abort_root_completely(&root_of(child_id))
                 .await;
@@ -2085,7 +2087,7 @@ impl Shard {
             else {
                 return;
             };
-            shard.subagents().mark_ended(&ended);
+            shard.note_subagent_ended(&ended).await;
             shard.end_services_of(&child_id);
             shard.notify_subagent_parents(&ended);
             let direct = shard.subagents().take_direct_turn(&child_id);
@@ -2161,6 +2163,8 @@ impl Shard {
                     shard.subagents().take_direct_turn(&child_id);
                 }
                 shard.subagents().remember_subagent(&reopened);
+                // Those of a stopped one wake it again.
+                shard.schedules_changed(&child_id);
                 shard.notify_subagent_parents(&reopened);
             }
         });
@@ -2648,7 +2652,7 @@ impl Shard {
         else {
             return;
         };
-        self.subagents().mark_ended(&ended);
+        self.note_subagent_ended(&ended).await;
         self.end_services_of(id);
         self.notify_subagent_parents(&ended);
         if !self.subagents().take_direct_turn(id) {
@@ -2908,6 +2912,15 @@ impl Shard {
             ended_at: sub.ended_at,
             error: sub.error.clone(),
         })
+    }
+
+    /// Takes note that the subagent `ended` runs no more. The schedules of one
+    /// that was stopped wake it no more either, until it goes on.
+    async fn note_subagent_ended(&self, ended: &SubagentConversationRecord) {
+        self.subagents().mark_ended(ended);
+        if ended.outcome == Some(SubagentOutcome::Aborted) {
+            self.schedules_held(&ended.conversation_id).await;
+        }
     }
 
     /// Ends the services the subagent `id`, which came to rest and ended, left

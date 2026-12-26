@@ -7,7 +7,9 @@
 //!
 //! - its conversation's device is offline, after the restart hold for one the
 //!   backend's own restart disconnected;
-//! - its conversation is gone or archived.
+//! - its conversation is gone or archived;
+//! - its message never reached the agent, as when the agent was stopped, or the
+//!   user removed the message, while it waited in the queue.
 //!
 //! Otherwise its message wakes the schedule's agent (`AgentServer::wake`):
 //! queued behind a turn that runs, or, when the schedule steers, sent into it
@@ -16,6 +18,8 @@
 //! the turn the message started there, read from that agent's session, or
 //! from its transcript once it has ended; a once schedule is deleted with it,
 //! unless it was skipped.
+
+use std::rc::Rc;
 
 use jush_agent_server::Wake;
 use jush_backend_database::schedules::{RunCause, StoredRun, StoredSchedule};
@@ -199,6 +203,10 @@ impl Shard {
     /// cannot run it, and otherwise carries it in a task of its own.
     pub(crate) async fn fire(&self, schedule: &StoredSchedule, fired: Fired) {
         let control = &self.services().control;
+        let id = new_run_id();
+        // Before the run is recorded, so no settlement takes it for one that a
+        // backend before left.
+        let carried = Carried::new(self.this(), id.clone());
         let runnable = self.runnable(schedule).await;
         let skipped = matches!(runnable, Err(Unrunnable::Gone | Unrunnable::Offline(_)));
         let note = match &runnable {
@@ -206,7 +214,7 @@ impl Shard {
             _ => None,
         };
         let mut run = StoredRun {
-            id: new_run_id(),
+            id,
             schedule: schedule.id.clone(),
             cause: fired.cause,
             at: fired.at,
@@ -239,6 +247,7 @@ impl Shard {
         let shard = self.this();
         let schedule = schedule.clone();
         self.tasks().spawn_local(async move {
+            let _carried = carried;
             // A returning device is waited for in this task, the run
             // recorded already, so the scheduler goes on and never starts it
             // twice; still away after the wait, it is skipped.
@@ -267,6 +276,10 @@ impl Shard {
     /// Starts the run's turn: writes a URL's bodies into the conversation's
     /// scratch directory, and wakes the schedule's agent with the message,
     /// which waits in its queue behind a turn that runs.
+    ///
+    /// The run is skipped when its schedule was paused, held back, given
+    /// another trigger or deleted before its message went. One that someone
+    /// asked for goes on all the same.
     async fn carry(&self, schedule: &StoredSchedule, run: &mut StoredRun, fired: Fired) -> Result<(), String> {
         let control = &self.services().control;
         let conversation = schedule.conversation.clone();
@@ -314,6 +327,15 @@ impl Shard {
             message,
             steer: schedule.if_busy == IfBusy::Steer,
         };
+        // Each of those sets anew from when it counts.
+        let stored = control.schedule(schedule.id.clone()).await.map_err(|error| error.to_string())?;
+        let stands = stored.is_some_and(|stored| stored.on() && stored.since == schedule.since);
+        if run.cause != RunCause::Now && !stands {
+            run.state = RunState::Skipped;
+            run.turn = None;
+            self.end_run(run.clone(), &conversation).await;
+            return Ok(());
+        }
         self.subagents().clear_direct_turn_intent(&conversation);
         let _ = self.agent().wake(&root, wake).await?;
         Ok(())
@@ -389,24 +411,32 @@ impl Shard {
             }
         };
         for mut run in runs {
-            let Some(turn) = run.turn.clone() else {
+            if self.schedules().carried.borrow().contains(&run.id) {
                 continue;
-            };
-            let end = match turn_end(self, conversation, run.agent.as_ref(), &turn).await {
-                Ok(Some(end)) => end,
-                Ok(None) => continue,
-                Err(error) => {
-                    // The run stays running; the next settle of the
-                    // conversation reads it again.
-                    tracing::warn!(event = "schedule_run.turn_read_failed", %conversation, run = %run.id, %error, "a run's turn was not read");
-                    continue;
-                }
+            }
+            let end = match &run.turn {
+                // The backend that fired it ended before its message went.
+                None => TurnEnd::Unread,
+                Some(turn) => match turn_end(self, conversation, run.agent.as_ref(), turn).await {
+                    Ok(Some(end)) => end,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        // The run stays running; the next settle of the
+                        // conversation reads it again.
+                        tracing::warn!(event = "schedule_run.turn_read_failed", %conversation, run = %run.id, %error, "a run's turn was not read");
+                        continue;
+                    }
+                },
             };
             match end {
                 // A run whose agent ran `jush notify send` is Notified.
                 TurnEnd::Answered(line) => {
                     run.state = if run.notified { RunState::Notified } else { RunState::Done };
                     run.line = line;
+                }
+                TurnEnd::Unread => {
+                    run.state = RunState::Skipped;
+                    run.turn = None;
                 }
                 TurnEnd::Failed { message, code } => {
                     run.state = RunState::Failed;
@@ -461,6 +491,25 @@ fn note_name(note: &RunNote) -> &'static str {
     }
 }
 
+/// A run in the shard's `Schedules::carried` while it lives.
+struct Carried {
+    shard: Rc<Shard>,
+    run: ScheduleRunId,
+}
+
+impl Carried {
+    fn new(shard: Rc<Shard>, run: ScheduleRunId) -> Self {
+        shard.schedules().carried.borrow_mut().insert(run.clone());
+        Self { shard, run }
+    }
+}
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        self.shard.schedules().carried.borrow_mut().remove(&self.run);
+    }
+}
+
 /// How a run's turn ended.
 enum TurnEnd {
     /// With the start of its last answer, none when it gave none, or when
@@ -468,14 +517,15 @@ enum TurnEnd {
     Answered(Option<String>),
     /// With its error block's message and code.
     Failed { message: String, code: Option<String> },
+    /// Before it began: the agent never read its message, as when it was
+    /// stopped, or the message taken out of its queue, while it waited there.
+    Unread,
 }
 
 /// How the turn `turn` of the conversation's agent `node`, the main agent for
 /// none, ended, from its blocks through the next message: wherever they are
 /// for a live agent (`AgentSession::turn_blocks`), and in its transcript for
-/// one that has ended, which rests. An agent stopped while the message waited
-/// in its queue never reads it: the run ends with no answer, as a turn the
-/// user stopped before one does. None while its message waits or it runs,
+/// one that has ended, which rests. None while its message waits or it runs,
 /// and while the conversation's tree is closed, whose agents' state its
 /// restore settles.
 async fn turn_end(
@@ -485,12 +535,16 @@ async fn turn_end(
     turn: &TurnId,
 ) -> Result<Option<TurnEnd>, String> {
     let root = root_of(conversation);
-    let Some(open) = shard.agent().tree(&root) else {
+    // One that is opening has not given its session the messages it kept.
+    let Some(open) = shard.agent().ready_tree(&root).await else {
         return Ok(None);
     };
     let node = node.cloned().unwrap_or(root);
     if let Some(live) = open.node(&node) {
         let session = live.session();
+        if !session.knows_turn(turn) {
+            return Ok(Some(TurnEnd::Unread));
+        }
         let resting = session.phase() == SessionPhase::Idle;
         let blocks = session.turn_blocks(turn).await.map_err(|error| error.to_string())?;
         return Ok(blocks.and_then(|blocks| turn_end_in(&blocks, resting)));
@@ -505,12 +559,12 @@ async fn turn_end(
             if !ended {
                 return Ok(None);
             }
-            Ok(Some(tree::turn_blocks(connection, &node, &turn)?.unwrap_or_default()))
+            Ok(Some(tree::turn_blocks(connection, &node, &turn)?))
         })
         .await
         .map_err(|error| error.to_string())?
         .flatten();
-    Ok(blocks.and_then(|blocks| turn_end_in(&blocks, true)))
+    Ok(blocks.and_then(|blocks| blocks.map_or(Some(TurnEnd::Unread), |blocks| turn_end_in(&blocks, true))))
 }
 
 /// How a turn ended from `blocks`, the blocks after its message; none while

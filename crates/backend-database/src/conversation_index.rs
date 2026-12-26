@@ -29,7 +29,8 @@ use super::control::ControlService;
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
 use super::projects::ProjectRecord;
-use super::subagent_conversations::{OWN_SUBAGENTS, SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
+use super::schedules::count_from_now_in;
+use super::subagent_conversations::{SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
 
 /// A conversation as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1601,20 +1602,10 @@ pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Time
 /// directory's project, made again (`crates/backend-database/src/selection.rs`);
 /// one whose device was revoked meanwhile keeps its directory there.
 ///
-/// Its schedules and its subagents' count from now in the same step, as a
-/// schedule turned on does, so nothing its archive held back fires: no time it
-/// passed, and no change a watch's command shows since, whose next check only
-/// records its output again.
+/// Its schedules and its subagents' count from now in the same step.
 fn restore_in(connection: &Connection, id: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
     connection.execute("UPDATE conversations SET archived_at = NULL WHERE id = ?1", [id.as_str()])?;
-    connection.execute(
-        &format!(
-            "UPDATE schedules SET since = ?2, watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
-               watch_checked_at = NULL
-             WHERE conversation_id = ?1 OR conversation_id IN ({OWN_SUBAGENTS})"
-        ),
-        rusqlite::params![id.as_str(), now.as_millisecond()],
-    )?;
+    count_from_now_in(connection, id, now)?;
     let Some(record) = conversation_by_id(connection, id)? else {
         return Ok(());
     };
