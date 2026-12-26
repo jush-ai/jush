@@ -11,6 +11,9 @@
 //!   streams and the one-shot calls admitted like them ended, and its file gate
 //!   reserved. Each commits, then tells the connected devices it leaves to
 //!   release the conversation, and waits for none (`crates/backend-user-shard/src/lifecycle/conversations.rs`).
+//!   A conversation's subagents are archived and restored with it, except a
+//!   worker of its project's active worker pool, which belongs to the project:
+//!   only the conversation's own archive is stored, and theirs is read from it.
 //! - A detach applies at once and waits for no device, whatever the conversation
 //!   does, as a move does: the device leaves, its jobs are asked to stop, those
 //!   of a subagent that works there excepted, and it answers; the device hears
@@ -105,6 +108,14 @@ impl Shard {
             ConversationChange::Target(_)
                 | ConversationChange::Record(RecordChange::Title(_) | RecordChange::Pinned(_) | RecordChange::Archived(_))
         );
+        // A subagent is archived with the conversation it belongs to, so its
+        // restore is that conversation's.
+        if matches!(change, ConversationChange::Record(RecordChange::Archived(false)))
+            && self.owned_record(id).await?.archived()
+            && let Some(root) = self.services().control.archived_with(id.clone()).await?
+        {
+            return Box::pin(self.transition_switching(&root, change, cancel)).await;
+        }
         let switched = self.apply_change(id, change, cancel).await?;
         self.mark(if listed { Part::Conversation(id.clone()) } else { Part::Metadata(id.clone()) });
         if reorders {
@@ -249,7 +260,8 @@ impl Shard {
                 }
                 if restored.is_ok() {
                     // Its schedules wake it again, counting from now.
-                    self.conversation_unarchived_schedules(&record.id);
+                    self.conversation_unarchived_schedules(&record.id).await;
+                    self.mark_open_subagents(&record.id).await;
                 }
                 restored.map(|()| None)
             }
@@ -437,7 +449,8 @@ impl Shard {
     /// What follows the archive of the conversation `id`: its title and
     /// suggested replies requests and its idle watch end, and its requests
     /// are withdrawn, so a command that waits for a credential request's
-    /// answer returns.
+    /// answer returns. Its subagents are archived with it: their devices let
+    /// go of them too.
     fn archived(&self, id: &ConversationId) {
         self.titles().abort(id);
         self.suggested_replies().stop(id);
@@ -449,7 +462,44 @@ impl Shard {
         let id = id.clone();
         self.tasks().spawn_local(async move {
             shard.conversation_archived_schedules(&id).await;
+            shard.mark_open_subagents(&id).await;
+            tokio::select! {
+                released = shard.release_archived_subagents(&id) => if let Err(error) = released {
+                    tracing::warn!(event = "release.unread", conversation = %id, error = &error as &dyn std::error::Error, "the subagents of an archived conversation could not be read; each device's next hello names them");
+                },
+                () = shard.closed() => {}
+            }
         });
+    }
+
+    /// Shows the open pages of the subagents of the conversation `id` that it
+    /// was archived or restored, and they with it. A page that opens later
+    /// reads it.
+    async fn mark_open_subagents(&self, id: &ConversationId) {
+        let open = self.services().sync.followed_conversations(self.user());
+        match self.services().control.subagents_archived_with(id.clone()).await {
+            Ok(subagents) => {
+                for subagent in subagents.into_iter().filter(|subagent| open.contains(subagent)) {
+                    self.mark(Part::Conversation(subagent));
+                }
+            }
+            Err(error) => tracing::warn!(event = "archive.subagents_unread", conversation = %id, error = &error as &dyn std::error::Error, "the open pages of a conversation's subagents were not told of its archive or restore"),
+        }
+    }
+
+    /// Has the connected devices let go of the subagents archived with the
+    /// conversation `id`, one after another. Each is looked up as its turn
+    /// comes, so none is let go once the conversation is restored.
+    async fn release_archived_subagents(&self, id: &ConversationId) -> Result<(), StorageError> {
+        let control = &self.services().control;
+        for subagent in control.subagents_archived_with(id.clone()).await? {
+            if let Some(record) = control.conversation(subagent).await?
+                && record.archived()
+            {
+                self.device_shard().release_archived(&record).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Deletes the user's project `id` as one transition: every conversation in it

@@ -5,9 +5,9 @@
 //!
 //! A schedule belongs to one conversation and wakes only the agent of it that
 //! created it (`AgentServer::wake`); the conversation's deletion deletes it,
-//! and while the conversation is archived it wakes nothing, which is read
-//! from the conversation's archived state and never written to the
-//! schedule's own `paused`.
+//! and while the conversation, or the one a subagent belongs to, is archived
+//! it wakes nothing, which is read from the archived state and never written
+//! to the schedule's own `paused`.
 //!
 //! The scheduler is one task per shard. It reads the user's schedules when
 //! the shard starts and whenever one changes, fires what is due, and sleeps
@@ -186,7 +186,7 @@ impl Shard {
     }
 
     /// The scheduler's wake-up.
-    fn rearm_schedules(&self) {
+    pub(crate) fn rearm_schedules(&self) {
         self.schedules().wake.notify_one();
     }
 
@@ -704,33 +704,36 @@ impl Shard {
         Ok(schedule)
     }
 
-    /// The conversation was archived: its schedules wake nothing while it is,
-    /// which their reads say by themselves, and what they had under way drops,
-    /// as a pause drops it.
+    /// The conversation was archived: its schedules and its subagents' wake
+    /// nothing while it is, which their reads say by themselves, and what they
+    /// had under way drops, as a pause drops it.
     pub(crate) async fn conversation_archived_schedules(&self, conversation: &ConversationId) {
-        self.drop_pending_of(conversation).await;
-        self.schedules_changed(conversation);
-    }
-
-    /// The conversation was unarchived: its schedules wake it again, counting
-    /// from now, which the restore wrote with it.
-    pub(crate) fn conversation_unarchived_schedules(&self, conversation: &ConversationId) {
-        self.schedules_changed(conversation);
-    }
-
-    /// Drops what each of the conversation's schedules has under way.
-    async fn drop_pending_of(&self, conversation: &ConversationId) {
-        match self.services().control.conversation_schedules(conversation.clone()).await {
-            Ok(schedules) => {
-                for schedule in &schedules {
-                    self.drop_pending(&schedule.id);
-                    if let Err(error) = self.services().control.drop_pending_calls(schedule.id.clone()).await {
-                        tracing::warn!(event = "schedules.calls_not_dropped", schedule = %schedule.id, %error, "a held schedule's pending calls stay");
-                    }
-                }
+        for schedule in &self.schedules_archived_with(conversation).await {
+            self.drop_pending(&schedule.id);
+            if let Err(error) = self.services().control.drop_pending_calls(schedule.id.clone()).await {
+                tracing::warn!(event = "schedules.calls_not_dropped", schedule = %schedule.id, %error, "a held schedule's pending calls stay");
             }
-            Err(error) => tracing::warn!(event = "schedules.read_failed", %conversation, %error, "the schedules were not read"),
+            self.schedules_changed(&schedule.conversation);
         }
+        self.schedules_changed(conversation);
+    }
+
+    /// The conversation was unarchived: its schedules and its subagents' wake
+    /// them again, counting from now, which the restore wrote with it.
+    pub(crate) async fn conversation_unarchived_schedules(&self, conversation: &ConversationId) {
+        for schedule in &self.schedules_archived_with(conversation).await {
+            self.schedules_changed(&schedule.conversation);
+        }
+        self.schedules_changed(conversation);
+    }
+
+    /// The schedules an archive of the conversation holds back; none when they
+    /// cannot be read, which is logged.
+    async fn schedules_archived_with(&self, conversation: &ConversationId) -> Vec<StoredSchedule> {
+        self.services().control.schedules_archived_with(conversation.clone()).await.unwrap_or_else(|error| {
+            tracing::warn!(event = "schedules.read_failed", %conversation, %error, "the schedules were not read");
+            Vec::new()
+        })
     }
 
     /// Fires the schedules of the user as their times come, until the shard

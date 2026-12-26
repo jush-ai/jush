@@ -29,7 +29,7 @@ use super::control::ControlService;
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
 use super::projects::ProjectRecord;
-use super::subagent_conversations::{SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
+use super::subagent_conversations::{OWN_SUBAGENTS, SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
 
 /// A conversation as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +94,7 @@ pub struct NamedConversation {
     pub id: ConversationId,
     /// None while the title is the placeholder.
     pub title: Option<String>,
+    /// Whether it is archived, a subagent's with the conversation it belongs to.
     pub archived: bool,
 }
 
@@ -307,14 +308,35 @@ pub enum Creation {
 /// at one moment, a project's conversations, keeps that order too.
 const CONVERSATION_ORDER: &str = "conversations.archived_at DESC, conversations.pinned DESC, conversations.sort_order, conversations.id";
 
-const CONVERSATION_FROM: &str = "conversations
+///
+/// `root` is the conversation a subagent is archived with ([`ARCHIVED_AT`]):
+/// none for a worker of its project's active worker pool, which belongs to the
+/// project ([`OWN_SUBAGENTS`](super::subagent_conversations::OWN_SUBAGENTS)).
+pub(crate) const CONVERSATION_FROM: &str = "conversations
      LEFT JOIN subagent_conversations sc ON sc.conversation_id = conversations.id
      LEFT JOIN projects p_pool ON p_pool.id = sc.project_id
        AND p_pool.deleted_at IS NULL
-       AND p_pool.pool_workflow_id = sc.workflow_id";
+       AND p_pool.pool_workflow_id = sc.workflow_id
+     LEFT JOIN conversations root ON root.id = sc.root_conversation_id
+       AND p_pool.id IS NULL";
 
-pub(crate) const CONVERSATION_COLUMNS: &str = "conversations.id, conversations.user_id, conversations.workspace_id,
-     conversations.title, conversations.title_origin, conversations.archived_at, conversations.pinned,
+/// [`ARCHIVED_AT`] as a literal, for the constants made of it.
+macro_rules! archived_at {
+    () => {
+        "COALESCE(conversations.archived_at, root.archived_at)"
+    };
+}
+
+/// When a conversation of [`CONVERSATION_FROM`] was archived, a subagent's with
+/// the conversation it belongs to, whose archive alone is stored.
+pub(crate) const ARCHIVED_AT: &str = archived_at!();
+
+/// The columns of a [`ConversationRecord`], read from [`CONVERSATION_FROM`].
+const CONVERSATION_COLUMNS: &str = concat!(
+    archived_at!(),
+    " AS archived_at,
+     conversations.id, conversations.user_id, conversations.workspace_id,
+     conversations.title, conversations.title_origin, conversations.pinned,
      conversations.read_revision, conversations.asked_end_revision, conversations.asked_end_failed,
      conversations.target_kind, conversations.target_device_id, conversations.target_path,
      conversations.target_project_id, conversations.target_worktree_name, conversations.target_worktree_path,
@@ -338,7 +360,8 @@ pub(crate) const CONVERSATION_COLUMNS: &str = "conversations.id, conversations.u
      sc.spawner_conversation_id AS pool_spawner_conversation_id,
      sc.ended_at AS pool_ended_at,
      sc.outcome AS pool_outcome,
-     sc.error AS pool_error";
+     sc.error AS pool_error"
+);
 
 /// A selection as its typed columns: the kind and what the kind names.
 pub struct TargetColumns {
@@ -592,8 +615,25 @@ impl ControlService {
         .await
     }
 
+    /// The conversation whose archive holds the subagent `id`; none for one
+    /// that is not archived, or was archived itself.
+    pub async fn archived_with(&self, id: ConversationId) -> Result<Option<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            connection
+                .prepare_cached(&format!(
+                    "SELECT root.id FROM {CONVERSATION_FROM}
+                     WHERE conversations.id = ?1 AND conversations.archived_at IS NULL AND root.archived_at IS NOT NULL"
+                ))?
+                .query_row([id.as_str()], |row| row.get::<_, String>(0))
+                .optional()?
+                .map(|root| decode("conversations", "id", ConversationId::try_from(root)))
+                .transpose()
+        })
+        .await
+    }
+
     /// The owner's conversations a device is to hold residents for: those not
-    /// archived whose target resolves to `device`, or that `device` is
+    /// archived, nor a subagent of one that is, whose target resolves to `device`, or that `device` is
     /// attached to. A target that cannot be resolved holds nothing.
     pub async fn conversations_on(
         &self,
@@ -607,7 +647,7 @@ impl ControlService {
                 .collect::<Result<_, _>>()?;
             let mut statement = connection.prepare(&format!(
                 "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM}
-                 WHERE conversations.user_id = ?1 AND conversations.archived_at IS NULL"
+                 WHERE conversations.user_id = ?1 AND {ARCHIVED_AT} IS NULL"
             ))?;
             let mut rows = statement.query(params![owner.as_str()])?;
             let mut held = Vec::new();
@@ -662,12 +702,13 @@ impl ControlService {
         owner: UserId,
     ) -> Result<Vec<NamedConversation>, StorageError> {
         self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(
-                "SELECT id, title, title_origin, archived_at IS NOT NULL AS archived
-                 FROM conversations
-                 WHERE user_id = ?1
-                 ORDER BY updated_at DESC, id",
-            )?;
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT conversations.id, conversations.title, conversations.title_origin,
+                        {ARCHIVED_AT} IS NOT NULL AS archived
+                 FROM {CONVERSATION_FROM}
+                 WHERE conversations.user_id = ?1
+                 ORDER BY conversations.updated_at DESC, conversations.id"
+            ))?;
             let mut rows = statement.query([owner.as_str()])?;
             let mut named = Vec::new();
             while let Some(row) = rows.next()? {
@@ -1349,18 +1390,18 @@ impl ControlService {
     /// conversation runs nowhere.
     pub async fn device_workspaces(&self, device: DeviceId) -> Result<Vec<WorkspaceId>, StorageError> {
         self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(
-                "SELECT DISTINCT workspace_id FROM conversations
-                 WHERE user_id = (SELECT user_id FROM devices WHERE id = ?1)
-                   AND archived_at IS NULL
-                   AND (target_device_id = ?1
-                        OR id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
-                        OR (target_kind = 'cloud' AND EXISTS (
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT DISTINCT conversations.workspace_id FROM {CONVERSATION_FROM}
+                 WHERE conversations.user_id = (SELECT user_id FROM devices WHERE id = ?1)
+                   AND {ARCHIVED_AT} IS NULL
+                   AND (conversations.target_device_id = ?1
+                        OR conversations.id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
+                        OR (conversations.target_kind = 'cloud' AND EXISTS (
                               SELECT 1 FROM devices
                               WHERE devices.id = ?1 AND devices.user_id = conversations.user_id
                                 AND devices.kind = 'managed' AND devices.machine = 'cloud')))
-                 ORDER BY workspace_id",
-            )?;
+                 ORDER BY conversations.workspace_id"
+            ))?;
             let mut rows = statement.query(params![device.as_str()])?;
             let mut workspaces = Vec::new();
             while let Some(row) = rows.next()? {
@@ -1560,16 +1601,18 @@ pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Time
 /// directory's project, made again (`crates/backend-database/src/selection.rs`);
 /// one whose device was revoked meanwhile keeps its directory there.
 ///
-/// Its schedules count from now in the same step, as a schedule turned on
-/// does, so nothing its archive held back fires: no time it passed, and no
-/// change a watch's command shows since, whose next check only records its
-/// output again.
+/// Its schedules and its subagents' count from now in the same step, as a
+/// schedule turned on does, so nothing its archive held back fires: no time it
+/// passed, and no change a watch's command shows since, whose next check only
+/// records its output again.
 fn restore_in(connection: &Connection, id: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
     connection.execute("UPDATE conversations SET archived_at = NULL WHERE id = ?1", [id.as_str()])?;
     connection.execute(
-        "UPDATE schedules SET since = ?2, watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
-           watch_checked_at = NULL
-         WHERE conversation_id = ?1",
+        &format!(
+            "UPDATE schedules SET since = ?2, watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
+               watch_checked_at = NULL
+             WHERE conversation_id = ?1 OR conversation_id IN ({OWN_SUBAGENTS})"
+        ),
         rusqlite::params![id.as_str(), now.as_millisecond()],
     )?;
     let Some(record) = conversation_by_id(connection, id)? else {

@@ -231,25 +231,15 @@ impl Shard {
                 .collect();
             (conversations, Vec::new(), held)
         } else {
-            let conversations = match self
-                .services()
-                .control
-                .every_conversation(self.user().clone())
-                .await
-            {
-                Ok(conversations) => conversations.iter().map(|named| named.id.to_string()).collect(),
+            let named = match self.services().control.every_conversation(self.user().clone()).await {
+                Ok(named) => named,
                 Err(error) => {
                     tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's conversations could not be read");
                     return;
                 }
             };
-            let archived = match self.services().control.conversations(self.user().clone(), Some(true)).await {
-                Ok(archived) => archived.iter().map(|record| record.id.to_string()).collect(),
-                Err(error) => {
-                    tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "archived_conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's archived conversations could not be read");
-                    return;
-                }
-            };
+            let conversations = named.iter().map(|named| named.id.to_string()).collect();
+            let archived = named.iter().filter(|named| named.archived).map(|named| named.id.to_string()).collect();
             let marked = match self.services().control.interrupted_turns(self.user().clone()).await {
                 Ok(marked) => marked.into_iter().map(|mark| mark.conversation),
                 Err(error) => {

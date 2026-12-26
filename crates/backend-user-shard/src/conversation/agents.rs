@@ -3406,6 +3406,9 @@ impl Shard {
         for id in workers.chain(self.open_project_members(project_id).await) {
             self.mark(Part::Conversation(id));
         }
+        // A worker whose conversation is archived belongs to it again once the
+        // pool is left, and its schedules are held with it until the pool is on.
+        self.rearm_schedules();
         self.mark(Part::ConversationOrder);
         self.mark(Part::Projects);
         self.mark(Part::StartingChoices);

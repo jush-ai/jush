@@ -15,6 +15,7 @@ use super::StorageError;
 use super::accounts::TokenHash;
 use super::columns::{decode, json};
 use super::control::ControlService;
+use super::conversation_index::{ARCHIVED_AT, CONVERSATION_FROM};
 
 /// A reset of a Cloud, as its intent is kept: the base it selected when it
 /// was admitted, the phase it reached, and why it failed. A retry resumes
@@ -219,14 +220,16 @@ impl ControlService {
         const TABLE: &str = "conversations";
         self.call(move |connection, _| {
             let cloud = cloud.as_ref().map(DeviceId::as_str);
-            let mut statement = connection.prepare_cached(
-                "SELECT c.id, c.target_kind, c.target_device_id, w.device_id AS project_device, c.model,
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT conversations.id, conversations.target_kind, conversations.target_device_id,
+                        w.device_id AS project_device, conversations.model,
                         EXISTS (SELECT 1 FROM conversation_devices h
-                                WHERE h.conversation_id = c.id AND h.device_id = ?2) AS attached
-                 FROM conversations c LEFT JOIN projects w ON w.id = c.target_project_id
-                 WHERE c.user_id = ?1 AND c.archived_at IS NULL
-                 ORDER BY c.id",
-            )?;
+                                WHERE h.conversation_id = conversations.id AND h.device_id = ?2) AS attached
+                 FROM {CONVERSATION_FROM}
+                 LEFT JOIN projects w ON w.id = conversations.target_project_id
+                 WHERE conversations.user_id = ?1 AND {ARCHIVED_AT} IS NULL
+                 ORDER BY conversations.id"
+            ))?;
             let mut rows = statement.query(params![user.as_str(), cloud])?;
             let mut uses = Vec::new();
             while let Some(row) = rows.next()? {

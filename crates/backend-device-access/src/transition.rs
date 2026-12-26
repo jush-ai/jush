@@ -543,6 +543,19 @@ impl dyn DeviceShard + '_ {
         Ok(())
     }
 
+    /// Has every connected device the archived `record` reaches let go of it,
+    /// and ends once they answered: an archive takes a conversation's
+    /// subagents with it, which may be thousands, so they are let go one after
+    /// another. A device that is away hears of them all at its next hello.
+    pub async fn release_archived(&self, record: &ConversationRecord) -> Result<(), StorageError> {
+        for device in self.release_devices(record).await? {
+            if let Some(link) = self.devices().link(&device) {
+                link.told_conversation_release(record.id.as_str(), true).await;
+            }
+        }
+        Ok(())
+    }
+
     /// The ids of every device the conversation reaches, primary and
     /// attached: where its release goes. A deletion reads them before its
     /// records go, and tells them after

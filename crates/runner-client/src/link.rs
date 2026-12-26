@@ -1156,11 +1156,15 @@ impl Link {
     pub fn tell_conversation_release(&self, conversation: &str, over: bool) {
         let link = self.clone();
         let conversation = conversation.to_owned();
-        self.spawn("conversation release", async move {
-            let asked = std::time::Instant::now();
-            let result = link.release_conversation(&conversation, over).await;
-            link.told("conversation", &conversation, 0, asked, result);
-        });
+        self.spawn("conversation release", async move { link.told_conversation_release(&conversation, over).await });
+    }
+
+    /// [`Self::tell_conversation_release`], which ends once the runner
+    /// answered or cannot: for many conversations, told one after another.
+    pub async fn told_conversation_release(&self, conversation: &str, over: bool) {
+        let asked = std::time::Instant::now();
+        let result = self.release_conversation(conversation, over).await;
+        self.told("conversation", conversation, 0, asked, result);
     }
 
     /// Tells the runner, in the background, to stop the residents of

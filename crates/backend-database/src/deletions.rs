@@ -45,6 +45,7 @@ use super::StorageError;
 use super::columns::decode;
 use super::control::ControlService;
 use super::conversation_index::conversation_by_id;
+use super::subagent_conversations::OWN_SUBAGENTS;
 
 /// A deletion whose conversation's record is gone and whose database may not
 /// be yet.
@@ -125,17 +126,7 @@ impl ControlService {
             // survive the deletion of an individual top-level conversation
             // (`root_conversation_id` becomes NULL via ON DELETE SET NULL).
             let subagent_ids: Vec<ConversationId> = {
-                let mut stmt = transaction.prepare(
-                    "SELECT sc.conversation_id FROM subagent_conversations sc
-                     WHERE sc.root_conversation_id = ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM projects p
-                         WHERE p.id = sc.project_id
-                           AND p.deleted_at IS NULL
-                           AND p.pool_workflow_id = sc.workflow_id
-                       )
-                     ORDER BY sc.number DESC",
-                )?;
+                let mut stmt = transaction.prepare(&format!("{OWN_SUBAGENTS} ORDER BY sc.number DESC"))?;
                 let mut rows = stmt.query([root_id.as_str()])?;
                 let mut ids = Vec::new();
                 while let Some(row) = rows.next()? {

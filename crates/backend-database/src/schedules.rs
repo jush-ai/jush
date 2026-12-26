@@ -15,15 +15,23 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::StorageError;
 use super::columns::{decode, instant, json, to_json};
 use super::control::ControlService;
+use super::conversation_index::{ARCHIVED_AT, CONVERSATION_FROM};
+use super::subagent_conversations::OWN_SUBAGENTS;
 
 const TABLE: &str = "schedules";
 const RUNS: &str = "schedule_runs";
 const CALLS: &str = "schedule_calls";
 
-const COLUMNS: &str = "id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy, prompt,
-     paused, since, secret IS NOT NULL AS has_secret,
-     (SELECT archived_at IS NOT NULL FROM conversations WHERE id = schedules.conversation_id) AS conversation_archived,
-     watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id";
+/// The columns of a [`StoredSchedule`].
+fn columns() -> String {
+    format!(
+        "id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy, prompt,
+         paused, since, secret IS NOT NULL AS has_secret,
+         (SELECT {ARCHIVED_AT} IS NOT NULL FROM {CONVERSATION_FROM}
+          WHERE conversations.id = schedules.conversation_id) AS conversation_archived,
+         watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id"
+    )
+}
 
 const RUN_COLUMNS: &str = "id, schedule_id, cause, at, state, note, line, turn_id, notified, task_id, agent_id";
 
@@ -285,7 +293,7 @@ fn run_row(row: &Row<'_>) -> Result<StoredRun, StorageError> {
 
 fn select_schedule(connection: &Connection, id: &ScheduleId) -> Result<Option<StoredSchedule>, StorageError> {
     connection
-        .prepare_cached(&format!("SELECT {COLUMNS} FROM schedules WHERE id = ?1"))?
+        .prepare_cached(&format!("SELECT {} FROM schedules WHERE id = ?1", columns()))?
         .query_row([id.as_str()], |row| Ok(schedule_row(row)))
         .optional()?
         .transpose()
@@ -297,9 +305,10 @@ impl ControlService {
         self.call(move |connection, _| {
             connection
                 .prepare_cached(&format!(
-                    "SELECT {COLUMNS} FROM schedules
+                    "SELECT {} FROM schedules
                      WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)
-                     ORDER BY created_at DESC, id"
+                     ORDER BY created_at DESC, id",
+                    columns()
                 ))?
                 .query_map([user.as_str()], |row| Ok(schedule_row(row)))?
                 .map(|row| row?)
@@ -313,9 +322,27 @@ impl ControlService {
         self.call(move |connection, _| {
             connection
                 .prepare_cached(&format!(
-                    "SELECT {COLUMNS} FROM schedules WHERE conversation_id = ?1 ORDER BY created_at DESC, id"
+                    "SELECT {} FROM schedules WHERE conversation_id = ?1 ORDER BY created_at DESC, id",
+                    columns()
                 ))?
                 .query_map([conversation.as_str()], |row| Ok(schedule_row(row)))?
+                .map(|row| row?)
+                .collect()
+        })
+        .await
+    }
+
+    /// The schedules an archive of the conversation `root` holds back, which its
+    /// restore turns on again: its own and its subagents'.
+    pub async fn schedules_archived_with(&self, root: ConversationId) -> Result<Vec<StoredSchedule>, StorageError> {
+        self.call(move |connection, _| {
+            connection
+                .prepare_cached(&format!(
+                    "SELECT {} FROM schedules
+                     WHERE conversation_id = ?1 OR conversation_id IN ({OWN_SUBAGENTS})",
+                    columns()
+                ))?
+                .query_map([root.as_str()], |row| Ok(schedule_row(row)))?
                 .map(|row| row?)
                 .collect()
         })
@@ -335,9 +362,10 @@ impl ControlService {
         self.call(move |connection, _| {
             connection
                 .prepare_cached(&format!(
-                    "SELECT {COLUMNS} FROM schedules
+                    "SELECT {} FROM schedules
                      WHERE id = ?1
-                       AND conversation_id = (SELECT id FROM conversations WHERE id = ?2 AND user_id = ?3)"
+                       AND conversation_id = (SELECT id FROM conversations WHERE id = ?2 AND user_id = ?3)",
+                    columns()
                 ))?
                 .query_row(params![id.as_str(), conversation.as_str(), user.as_str()], |row| Ok(schedule_row(row)))
                 .optional()?

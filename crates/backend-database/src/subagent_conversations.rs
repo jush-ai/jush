@@ -25,6 +25,18 @@ pub(crate) const SUBAGENT_COLUMNS: &str = "conversation_id, root_conversation_id
     project_id, workflow_id, number, started_by_block_id, forked_from_number, profile,
     can_spawn, web_search, context_limit, instructions, round, started_at, ended_at, outcome, error";
 
+/// The ids of the subagents archived, restored and deleted with the
+/// conversation `?1`: all that came from it but the workers of their project's
+/// active worker pool, which belong to the project.
+pub(crate) const OWN_SUBAGENTS: &str = "SELECT sc.conversation_id FROM subagent_conversations sc
+     WHERE sc.root_conversation_id = ?1
+       AND NOT EXISTS (
+         SELECT 1 FROM projects p
+         WHERE p.id = sc.project_id
+           AND p.deleted_at IS NULL
+           AND p.pool_workflow_id = sc.workflow_id
+       )";
+
 /// Terminal outcome of a subagent conversation round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubagentOutcome {
@@ -758,6 +770,18 @@ impl ControlService {
                     "SELECT EXISTS (SELECT 1 FROM subagent_conversations WHERE project_id = ?1 AND workflow_id = ?2)",
                 )?
                 .query_row(params![project_id.as_str(), workflow_id], |row| row.get(0))?)
+        })
+        .await
+    }
+
+    /// The subagents archived with the conversation `root`, the last first.
+    pub async fn subagents_archived_with(&self, root: ConversationId) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            connection
+                .prepare_cached(&format!("{OWN_SUBAGENTS} ORDER BY sc.number DESC"))?
+                .query_map([root.as_str()], |row| row.get::<_, String>(0))?
+                .map(|id| decode(TABLE, "conversation_id", ConversationId::try_from(id?)))
+                .collect()
         })
         .await
     }

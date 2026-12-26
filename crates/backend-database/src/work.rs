@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::StorageError;
 use super::columns::{decode, json, to_json};
 use super::control::ControlService;
+use super::conversation_index::{ARCHIVED_AT, CONVERSATION_FROM};
 
 impl ControlService {
     /// `owner`'s conversations that are not archived and whose work has
@@ -25,12 +26,12 @@ impl ControlService {
         owner: UserId,
     ) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |connection, _| {
-            let mut statement = connection.prepare(
-                "SELECT conversations.id FROM conversations
+            let mut statement = connection.prepare(&format!(
+                "SELECT conversations.id FROM {CONVERSATION_FROM}
                  JOIN conversation_work ON conversation_work.conversation_id = conversations.id
-                 WHERE conversations.user_id = ?1 AND conversations.archived_at IS NULL
-                   AND json_array_length(conversation_work.document, '$.tabs') > 0",
-            )?;
+                 WHERE conversations.user_id = ?1 AND {ARCHIVED_AT} IS NULL
+                   AND json_array_length(conversation_work.document, '$.tabs') > 0"
+            ))?;
             let ids = statement
                 .query_map([owner.as_str()], |row| row.get::<_, String>(0))?
                 .map(|id| {
