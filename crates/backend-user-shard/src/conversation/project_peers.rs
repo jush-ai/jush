@@ -19,7 +19,9 @@ use crate::shard::Shard;
 
 /// Maximum peer conversations included inline per emission so large projects
 /// with hundreds of conversations cannot bloat every turn's context; remaining
-/// peers remain discoverable through `jush conversation list --project`.
+/// peers remain discoverable through `jush conversation list --project`. The
+/// newest ones are shown: by the last activity, a peer that takes a message
+/// would push another out of the list, and every turn would tell of it.
 const MAX_SHOWN_PEERS: usize = 30;
 
 pub(crate) struct ProjectPeers {
@@ -54,7 +56,7 @@ impl ContextSource for ProjectPeers {
                 .await
                 .map_err(|error| error.to_string())?;
             peers.retain(|peer| peer.id != conv_id);
-            peers.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+            peers.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
             let overflow = peers.len().saturating_sub(MAX_SHOWN_PEERS);
             peers.truncate(MAX_SHOWN_PEERS);
 
