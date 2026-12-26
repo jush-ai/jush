@@ -249,10 +249,11 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
             (false, Err(Ended::Failed(crate::RESTRICTED_RPC_REFUSAL.to_owned())))
         } else {
             let origin = tokio::select! {
-                origin = origin_of(&relaying, &call.job_id) => origin,
+                biased;
                 () = entry.stopped.cancelled() => Err(entry
                     .cause()
                     .map_or_else(|| "rpc call ended".to_owned(), |cause| cause.text().to_owned())),
+                origin = origin_of(&relaying, &call.job_id) => origin,
             };
             let no_origin = origin.is_err();
             let ran = match origin {
@@ -289,7 +290,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
             "a runner's call of a jush command ended"
         );
         if entry.comes_back() {
-            relaying.session.remove_call(&call_id);
+            relaying.session.remove_call(&call_id, &entry);
             entry.stop(Stop::Ended("rpc call ended".into()));
             return;
         }
@@ -318,7 +319,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
                 code
             }
         };
-        relaying.session.remove_call(&call_id);
+        relaying.session.remove_call(&call_id, &entry);
         entry.finish_input();
         entry.stop(Stop::Ended("rpc call ended".into()));
         let exit = Inbound::RpcExit {
@@ -335,7 +336,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
         let (relaying, entry, call_id) = (link.call_env(), entry_for_abort, call_id_for_abort);
         let command = command_for_abort;
         move || {
-            if relaying.session.remove_call(&call_id).is_none() || entry.comes_back() {
+            if !relaying.session.remove_call(&call_id, &entry) || entry.comes_back() {
                 return;
             }
             entry.finish_input();

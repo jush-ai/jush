@@ -484,7 +484,7 @@ impl Shard {
         self.idle_compactions.clear();
         self.ephemeral_expiry.clear();
         self.cloud.stop();
-        self.titles.abort_all();
+        self.titles.close();
         self.suggested_replies.abort_all();
         self.tree_openers.close();
         closed("the tree openings ended", self.tree_openers.wait()).await;

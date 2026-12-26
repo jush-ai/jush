@@ -85,9 +85,6 @@ impl Shard {
     /// Every stored time has its timer, so a report of none for a
     /// conversation without one, as most answers are, writes nothing.
     pub(crate) fn follow_idle_compaction(&self, conversation: &ConversationId, due: Option<IdleCompactionDue>) {
-        if self.is_closing() {
-            return;
-        }
         if due.is_none() && !self.idle_compactions().timers.borrow().contains_key(conversation) {
             return;
         }
@@ -100,8 +97,12 @@ impl Shard {
     }
 
     /// Arms the conversation's timer for `due`, replacing the one it had,
-    /// after writing `due` to its row when `write`.
+    /// after writing `due` to its row when `write`; none once the shard
+    /// closes, whose close ended the timers and waits for its tasks.
     fn arm_idle_compaction(&self, conversation: ConversationId, due: Option<IdleCompaction>, write: bool) {
+        if self.is_closing() {
+            return;
+        }
         let compactions = self.idle_compactions();
         let number = compactions.next.get();
         compactions.next.set(number + 1);

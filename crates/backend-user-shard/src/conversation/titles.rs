@@ -55,6 +55,8 @@ pub(crate) struct Titles {
     /// What stops each side question's request in flight, by its
     /// conversation and its node.
     sides_in_flight: Rc<RefCell<HashMap<(ConversationId, NodeId), CancellationToken>>>,
+    /// Stops every request, and lets no other start.
+    closed: CancellationToken,
 }
 
 /// What writes a side question's generated title, and answers whether it
@@ -75,6 +77,7 @@ impl Titles {
             enabled,
             in_flight: Rc::default(),
             sides_in_flight: Rc::default(),
+            closed: CancellationToken::new(),
         }
     }
 
@@ -91,13 +94,13 @@ impl Titles {
         message: String,
         write: WriteSideTitle,
     ) {
-        if !self.enabled {
+        if !self.enabled || self.closed.is_cancelled() {
             return;
         }
         let Some(small) = title_request(&message) else {
             return;
         };
-        let cancel = CancellationToken::new();
+        let cancel = self.closed.child_token();
         let key = (conversation.clone(), side);
         self.sides_in_flight.borrow_mut().insert(key.clone(), cancel.clone());
         let small_requests = self.small_requests.clone();
@@ -136,10 +139,10 @@ impl Titles {
         selection: ModelSelection,
         request: TitleRequest,
     ) {
-        if !self.enabled {
+        if !self.enabled || self.closed.is_cancelled() {
             return;
         }
-        let cancel = CancellationToken::new();
+        let cancel = self.closed.child_token();
         self.in_flight.borrow_mut().insert(id.clone(), cancel.clone());
         let small_requests = self.small_requests.clone();
         let control = self.control.clone();
@@ -169,14 +172,10 @@ impl Titles {
         }
     }
 
-    /// Aborts every request, as the shard's close does.
-    pub(crate) fn abort_all(&self) {
-        for cancel in self.in_flight.borrow().values() {
-            cancel.cancel();
-        }
-        for cancel in self.sides_in_flight.borrow().values() {
-            cancel.cancel();
-        }
+    /// Aborts every request and starts none from now on, as the shard's
+    /// close does: a message still being handled may ask for a title after.
+    pub(crate) fn close(&self) {
+        self.closed.cancel();
     }
 }
 

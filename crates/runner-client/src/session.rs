@@ -79,6 +79,8 @@ struct Inner {
     sinks: Sinks,
     /// The calls' handlers.
     tasks: TaskTracker,
+    /// Why no call runs any more, once the session drains.
+    drained: RefCell<Option<String>>,
 }
 
 impl DeviceSession {
@@ -93,6 +95,7 @@ impl DeviceSession {
             backlog: wire::Backlog::default(),
             sinks: Arc::new(Mutex::new(HashMap::new())),
             tasks: TaskTracker::new(),
+            drained: RefCell::new(None),
         }))
     }
 
@@ -188,7 +191,12 @@ impl DeviceSession {
     /// Stops every call with `reason` and waits for their handlers, which
     /// have [`END_GRACE`] to finish, such as one committing its change, and
     /// what still runs then is aborted. The backend shuts down.
+    ///
+    /// The connection may still read calls that had arrived when it was told
+    /// to end, so one registered from now on stops at once
+    /// ([`Self::add_call`]): this waits only for calls told to stop.
     pub async fn drain(&self, reason: &str) {
+        *self.0.drained.borrow_mut() = Some(reason.to_owned());
         self.stop_calls(reason, true);
         self.0.tasks.close();
         self.0.tasks.wait().await;
@@ -199,10 +207,14 @@ impl DeviceSession {
     fn stop_calls(&self, reason: &str, returns: bool) {
         let calls: Vec<_> = self.0.calls.borrow_mut().drain().map(|(_, call)| call).collect();
         for call in calls {
-            tracing::info!(event = "call.lost", call_job = call.job_id.as_str(), reason, "a runner's call ended with its session");
-            call.lose(returns);
-            call.stop(Stop::Ended(reason.into()));
+            Self::stop_call(&call, reason, returns);
         }
+    }
+
+    fn stop_call(call: &CallEntry, reason: &str, returns: bool) {
+        tracing::info!(event = "call.lost", call_job = call.job_id.as_str(), reason, "a runner's call ended with its session");
+        call.lose(returns);
+        call.stop(Stop::Ended(reason.into()));
     }
 
     /// Lets go of the standard outputs of the calls that resume: their session
@@ -287,23 +299,35 @@ impl DeviceSession {
         Ok(sink)
     }
 
-    /// Registers the call `id`; false when the runner started it already.
+    /// Registers the call `id`; false when the runner started it already. A
+    /// session that drains stops the call at once.
     pub(crate) fn add_call(&self, id: String, call: Rc<CallEntry>) -> bool {
         match self.0.calls.borrow_mut().entry(id) {
-            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Occupied(_) => return false,
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(call);
-                true
+                entry.insert(call.clone());
             }
         }
+        if let Some(reason) = &*self.0.drained.borrow() {
+            Self::stop_call(&call, reason, true);
+        }
+        true
     }
 
     pub(crate) fn call(&self, id: &str) -> Option<Rc<CallEntry>> {
         self.0.calls.borrow().get(id).cloned()
     }
 
-    pub(crate) fn remove_call(&self, id: &str) -> Option<Rc<CallEntry>> {
-        self.0.calls.borrow_mut().remove(id)
+    /// Lets go of `call`, registered as `id`, as its handler ends; false when
+    /// its session let go of it before. A call sent again after that has the
+    /// same id and an entry of its own, which stays.
+    pub(crate) fn remove_call(&self, id: &str, call: &Rc<CallEntry>) -> bool {
+        let mut calls = self.0.calls.borrow_mut();
+        let registered = calls.get(id).is_some_and(|entry| Rc::ptr_eq(entry, call));
+        if registered {
+            calls.remove(id);
+        }
+        registered
     }
 
     /// The calls of job `job`.

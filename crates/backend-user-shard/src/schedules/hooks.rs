@@ -234,8 +234,13 @@ impl Shard {
             .any(|run| run.state == RunState::Running))
     }
 
-    /// Starts the schedule's burst, or restarts its wait.
+    /// Starts the schedule's burst, or restarts its wait; none once the shard
+    /// closes, whose close ended the bursts. The next start gathers the calls
+    /// that wait.
     fn gather(&self, id: &ScheduleId) {
+        if self.is_closing() {
+            return;
+        }
         let mut pending = self.schedules().pending.borrow_mut();
         let entry = pending.entry(id.clone()).or_default();
         match &entry.burst {
