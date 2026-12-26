@@ -10,9 +10,9 @@
 //!   the build container's image.
 //!
 //! With these tools a developer's machine, Linux or macOS, builds every target
-//! a change needs. The build workflow builds each Linux and Windows target on a
-//! runner of its own architecture, and the Apple targets on Linux, since GitHub
-//! often has no Mac for a job.
+//! a change needs. The build workflow runs on Linux alone: each Linux target on
+//! a runner of its own architecture, and the Apple and Windows targets with the
+//! cross tools.
 //!
 //! **Apple targets on Linux.** They need no Apple SDK. Zig carries the C headers
 //! and `libSystem`, and the linker reads which other system library has which
@@ -24,6 +24,12 @@
 //! user's Mac ([`check_apple`]). The check cannot see everything, so whoever
 //! moves the pin of Zig, cargo-zigbuild or the Rust toolchain starts the
 //! programs built on Linux on a Mac before merging.
+//!
+//! **Windows targets on Linux.** clang-cl and lld-link stand in for MSVC's
+//! compiler and linker, and cargo-xwin downloads the pinned Windows SDK and C
+//! runtime from Microsoft, once for a checkout. Nothing starts the programs on
+//! Windows, so whoever moves the pin of cargo-xwin, the SDK or the Rust
+//! toolchain does before merging.
 //!
 //! `--container` runs the same build inside the image of
 //! `scripts/native/Dockerfile` for a machine without the tools. A bind-mounted
@@ -112,6 +118,11 @@ pub(super) const APPLE_SDK_VERSION: &str = "26.5";
 /// select.
 const WINDOWS_SDK_VERSION: &str = "10.0.26100";
 const WINDOWS_CRT_VERSION: &str = "14.44.17.14";
+/// The pinned cargo-xwin, which `scripts/native/Dockerfile` and
+/// `.github/actions/native-tools` install. Each version keeps its download
+/// apart: which files it takes for the same SDK changes between versions, and
+/// it accepts an earlier version's as its own.
+const CARGO_XWIN_VERSION: &str = "0.25.0";
 /// The MSVC toolset of that C runtime, as `VCToolsVersion` begins.
 const MSVC_TOOLSET: &str = "14.44.";
 /// The oldest macOS the Apple builds run on.
@@ -512,7 +523,7 @@ impl Build<'_> {
     /// `checkout`.
     fn xwin_cache(checkout: &Path) -> PathBuf {
         checkout.join(".cache").join(format!(
-            "native-xwin-{WINDOWS_CRT_VERSION}-{WINDOWS_SDK_VERSION}"
+            "native-xwin-{CARGO_XWIN_VERSION}-{WINDOWS_CRT_VERSION}-{WINDOWS_SDK_VERSION}"
         ))
     }
 

@@ -1,37 +1,44 @@
-# The native tools of the job's platform, at the pins the cross tools' image
-# names (scripts/native/Dockerfile): Zig and cargo-zigbuild on Linux, and the
-# pinned MSVC toolset on Windows (`crates/xtask/src/native/build.rs`).
-# cargo-zigbuild comes prebuilt rather than compiled in every job.
+# The cross tools of the job's target on Linux, at the pins their image names
+# (scripts/native/Dockerfile): Zig and cargo-zigbuild for the Linux and Apple
+# targets, clang and cargo-xwin for the Windows ones. The Cargo tools come
+# prebuilt rather than compiled in every job.
 name: Native tools
-description: Installs the pinned native build tools of the runner's platform.
+description: Installs the pinned native build tools of the job's target.
 inputs:
   target:
     description: The target the job builds.
     required: true
-  msvc:
-    description: The Visual Studio architecture, amd64 or arm64, on Windows.
-    required: false
 runs:
   using: composite
   steps:
     - name: Install Zig
-      if: runner.os == 'Linux'
+      if: ${{ !contains(inputs.target, 'windows') }}
       shell: bash
       run: python3 -m pip install --user --break-system-packages "ziglang==0.17.1"
     - uses: taiki-e/install-action@v2
-      if: runner.os == 'Linux'
+      if: ${{ !contains(inputs.target, 'windows') }}
       with:
         tool: cargo-zigbuild@0.25.1
     # rustc calls dsymutil for a Mac program's debug file.
     - name: Install dsymutil
-      if: runner.os == 'Linux' && contains(inputs.target, 'apple')
+      if: contains(inputs.target, 'apple')
       shell: bash
       run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends llvm
-    - name: Enter the Visual Studio environment
-      if: runner.os == 'Windows'
-      uses: ilammy/msvc-dev-cmd@v1
+    # clang-cl compiles a Windows program's C code, and lld-link links it.
+    - name: Install clang
+      if: contains(inputs.target, 'windows')
+      shell: bash
+      run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang clang-tools lld llvm
+    - uses: taiki-e/install-action@v2
+      if: contains(inputs.target, 'windows')
       with:
-        arch: ${{ inputs.msvc }}
-        # The pinned toolset, which Visual Studio 2022 carries beside newer
-        # ones it would select by default.
-        toolset: "14.44"
+        tool: cargo-xwin@0.25.0
+    # The Windows SDK and C runtime, about 1.1 GB that cargo-xwin otherwise
+    # downloads from Microsoft in every job. One entry serves both
+    # architectures; its key covers the files that pin their versions and
+    # cargo-xwin's.
+    - uses: actions/cache@v6
+      if: contains(inputs.target, 'windows')
+      with:
+        path: .cache/native-xwin-*
+        key: windows-sdk-${{ hashFiles('crates/xtask/src/native/build.rs', '.github/actions/native-tools/action.yml') }}
