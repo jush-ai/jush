@@ -68,6 +68,12 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url = { version = "2", features = ["serde"] }
 
+# The memory allocator of a Linux release (`src/main.rs`). It takes C code's
+# `malloc` too, SQLite's above all. Its background threads stay off, the crate's
+# default: it does not support them on musl.
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = { version = "0.6", default-features = false, features = ["unprefixed_malloc_on_supported_platforms"] }
+
 [[test]]
 name = "backend"
 path = "tests/backend/main.rs"

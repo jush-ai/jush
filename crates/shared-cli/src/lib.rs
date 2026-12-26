@@ -20,11 +20,9 @@ use std::{ffi::OsString, io::Write as _};
 
 /// The memory allocator of the programs that run on a device.
 ///
-/// musl's own allocator unmaps and maps memory around small allocations and
-/// serializes threads on one lock. That costs most inside gVisor, where each
-/// system call is expensive, about fifteen times a plain kernel's.
-///
-/// Measured on a gVisor Cloud, mimalloc:
+/// Measured on a gVisor Cloud, where each system call costs about fifteen times
+/// a plain kernel's, against musl's own allocator, which unmaps and maps memory
+/// around small allocations and serializes threads on one lock, mimalloc:
 ///
 /// - cut the sandbox kernel's CPU by 20 to 50% where the runner allocates most
 ///   (command output, file transfer, many small commands), and their wall time
@@ -36,9 +34,8 @@ use std::{ffi::OsString, io::Write as _};
 ///
 /// The runner and the command programs turn on `device-allocator`.
 ///
-/// The server's programs keep musl's allocator: on a plain kernel mimalloc
-/// saved about a tenth of the backend's CPU on streamed replies but held 35 MB
-/// more idle and about 150 MB more at its peak, a poor trade on a small server.
+/// The backend has an allocator of its own, for its many threads
+/// (`crates/backend/src/main.rs`).
 ///
 /// A program uses this allocator only if it links this crate's object, which
 /// calling `install_panic_hook` ensures.

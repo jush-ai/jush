@@ -105,7 +105,9 @@ struct Library {
 ///   runs and the widget plugin serves (`crates/plugin-widget/plugin/src/page.rs`).
 /// - proot and the talloc it links, which run Simple Isolation Clouds
 ///   (`crates/machine-manager/proot/README.md`).
-const LIBRARIES: [Library; 11] = [
+/// - jemalloc, the backend's memory allocator (`crates/backend/src/main.rs`):
+///   cargo-about reads the license of the crate around it, not its own.
+const LIBRARIES: [Library; 12] = [
     Library {
         name: "idb",
         version: "1.7.6",
@@ -171,6 +173,12 @@ const LIBRARIES: [Library; 11] = [
         version: "2.4.2",
         license: "LGPL-3.0-or-later",
         notice: "crates/machine-manager/proot/LICENSE-talloc",
+    },
+    Library {
+        name: "jemalloc",
+        version: "5.3.0",
+        license: "BSD-2-Clause",
+        notice: "crates/backend/LICENSE-jemalloc",
     },
 ];
 
