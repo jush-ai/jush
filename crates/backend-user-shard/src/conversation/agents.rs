@@ -1339,7 +1339,6 @@ impl Shard {
             Some((pid, wf)) => Some((pid.clone(), Some(wf.clone()))),
             None => current_sub.project_id.clone().map(|pid| (pid, None)),
         };
-        let _child_turn = self.subagents().serial.acquire(child_id.clone()).await;
 
         let reopened = match control
             .reopen_subagent_conversation(
@@ -1400,7 +1399,7 @@ impl Shard {
             self.notify_subagent_parents(&reopened);
             return Err(error);
         }
-        drop(_child_turn);
+        drop(_turn);
 
         self.notify_subagent_parents(&reopened);
         tracing::info!(
