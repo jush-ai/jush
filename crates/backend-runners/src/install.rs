@@ -718,10 +718,10 @@ function Install-JushGit {
   if (-not $everyone) {
     try {
       $choices = @(
-        [Management.Automation.Device.ChoiceDescription]::new('&Every user', 'Asks for an administrator''s name and password.'),
-        [Management.Automation.Device.ChoiceDescription]::new('&Me only', 'Installs in your own folder and asks for nothing.')
+        [Management.Automation.Host.ChoiceDescription]::new('&Every user', 'Asks for an administrator''s name and password.'),
+        [Management.Automation.Host.ChoiceDescription]::new('&Me only', 'Installs in your own folder and asks for nothing.')
       )
-      $everyone = $Device.UI.PromptForChoice('Git for Windows', 'Jush runs the utilities of Git for Windows, such as ls and grep, and it is not installed. Install it for:', $choices, 1) -eq 0
+      $everyone = $Host.UI.PromptForChoice('Git for Windows', 'Jush runs the utilities of Git for Windows, such as ls and grep, and it is not installed. Install it for:', $choices, 1) -eq 0
     } catch {
       $everyone = $false
     }
