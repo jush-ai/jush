@@ -221,6 +221,8 @@ enum PromptTarget {
     Users(Vec<usize>),
     /// Jush `tool_use_id` of a tool call whose result carried images alone.
     ToolImages(String),
+    /// Jush's own request to go on, which no block holds.
+    GoOn,
 }
 
 /// Tracks a live `agy` process's step cursor, output blocks, pending prompts,
@@ -294,6 +296,8 @@ impl Recorder {
         {
             self.pending_prompts
                 .push_back(PromptTarget::ToolImages(tool_use_id));
+        } else if delivered_call.is_none() {
+            self.pending_prompts.push_back(PromptTarget::GoOn);
         }
     }
 
@@ -368,6 +372,11 @@ impl Recorder {
                                 };
                                 let media_indices = tool_result_items(request, &tool_use_id);
                                 (EntriesOf::Item(item_idx), Vec::new(), media_indices)
+                            }
+                            PromptTarget::GoOn => {
+                                self.last_user_target = None;
+                                self.emitted.insert(step.idx);
+                                continue;
                             }
                         };
                     let (stripped, refs) = if has_user_media(&step.payload) {

@@ -75,6 +75,12 @@
 //! held call's result in the next turn, which a new process answers, so that
 //! no call the model made before the Stop runs after it. Why a kept process
 //! does not go on is logged as it is replaced.
+//!
+//! A new process can come in the middle of a turn, such as after a changed
+//! system prompt or an exit during a call. The transcript then ends with the
+//! call's result and holds no message to send, and `agy` works only on a
+//! prompt: the process loads the whole history and gets [`GO_ON`], which no
+//! transcript block holds.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -114,6 +120,9 @@ use crate::{CLI, Shared, WEB_SEARCH};
 /// closed: `agy` ends in milliseconds, and one that does not must not hold
 /// the run for good.
 const MAKER_END: Duration = Duration::from_secs(10);
+
+/// What a new process is asked when the transcript ends with no user message.
+const GO_ON: &str = "Go on.";
 
 /// A session's process.
 pub(crate) struct Live {
@@ -303,7 +312,7 @@ impl Live {
         use_recorded: bool,
     ) -> Result<Self, ProviderFailure> {
         let work = shared.auth.work().await.map_err(|failure| failure.failure())?;
-        let input = input_start(&request.items).ok_or_else(no_input)?;
+        let input = input_start(&request.items);
         if input == 0 {
             let mut live = Self::open_session(shared, placement, request, work, input, None, false)
                 .await
@@ -511,7 +520,7 @@ impl Live {
             None => {
                 self.prompting.is_none()
                     && messages.len() > self.sent.len()
-                    && input_start(&request.items).is_some()
+                    && input_start(&request.items) < request.items.len()
             }
         };
         let another_turn = self.held_call.is_some()
@@ -525,7 +534,7 @@ impl Live {
         } else if self.system_prompt != request.system_prompt {
             Err("system_prompt")
         } else if self.web_search != web_search
-            && (self.held_call.is_none() || input_start(&request.items).is_some())
+            && (self.held_call.is_none() || input_start(&request.items) < request.items.len())
         {
             Err("web_search")
         } else if !continues {
@@ -586,8 +595,8 @@ impl Live {
         }
     }
 
-    /// Sends the new user messages of `request` as a prompt, in the model
-    /// and at the level the request asks for.
+    /// Sends the new user messages of `request` as a prompt, or [`GO_ON`]
+    /// where it has none, in the model and at the level the request asks for.
     async fn prompt(
         &mut self,
         shared: &Arc<Shared>,
@@ -599,7 +608,10 @@ impl Live {
             self.ask(shared, id, acp::set_model(id, &self.session, &model)).await?;
             self.model = Some(model);
         }
-        let (indices, messages, blocks) = self.unsent(request);
+        let (indices, messages, mut blocks) = self.unsent(request);
+        if messages.is_empty() {
+            blocks = prompt_blocks(&[UserPart::Text(GO_ON.to_owned())]);
+        }
         self.recorder.begin_run(&request.turn_id, indices, None, false);
         let id = self.id();
         let line = acp::prompt(id, &self.session, blocks);
@@ -1407,11 +1419,10 @@ fn session_id(answered: &Value) -> Result<String, ProviderFailure> {
         .ok_or_else(|| ProviderFailure::protocol("Antigravity's new session has no id", answered.to_string()))
 }
 
-/// Where the input of `items` starts: the user messages they end with. None
-/// when they end with anything else, which `agy` cannot answer: it takes no
-/// prompt without a message.
-fn input_start(items: &[InferenceItem]) -> Option<usize> {
-    let start = items
+/// Where the input of `items` starts: the user messages they end with, and
+/// their end when they end with anything else.
+fn input_start(items: &[InferenceItem]) -> usize {
+    items
         .iter()
         .rposition(|item| {
             !matches!(
@@ -1421,16 +1432,7 @@ fn input_start(items: &[InferenceItem]) -> Option<usize> {
                     | InferenceItem::DeveloperContext { .. }
             )
         })
-        .map_or(0, |last| last + 1);
-    (start < items.len()).then_some(start)
-}
-
-/// The failure of a request that ends without a message for a new process.
-fn no_input() -> ProviderFailure {
-    failure(
-        "Antigravity cannot go on with a turn its process no longer holds; send a message to go on"
-            .to_owned(),
-    )
+        .map_or(0, |last| last + 1)
 }
 
 /// The user messages, steers, and developer context of `items` with their item
