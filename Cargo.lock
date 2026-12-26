@@ -4982,18 +4982,9 @@ dependencies = [
  "jush-command-protocol",
  "jush-device-interface",
  "jush-machine-manager-protocol",
- "jush-plugin-audio",
- "jush-plugin-browser",
- "jush-plugin-changes",
- "jush-plugin-file",
- "jush-plugin-file-browser",
  "jush-plugin-image",
  "jush-plugin-interface",
- "jush-plugin-mobile",
- "jush-plugin-skills",
- "jush-plugin-video",
- "jush-plugin-web",
- "jush-plugin-widget",
+ "jush-plugin-registry",
  "jush-provider-anthropic-api",
  "jush-provider-antigravity",
  "jush-provider-bytedance",
@@ -5997,6 +5988,24 @@ dependencies = [
  "serde_plain",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "jush-plugin-registry"
+version = "0.1.65"
+dependencies = [
+ "jush-plugin-audio",
+ "jush-plugin-browser",
+ "jush-plugin-changes",
+ "jush-plugin-file",
+ "jush-plugin-file-browser",
+ "jush-plugin-image",
+ "jush-plugin-interface",
+ "jush-plugin-mobile",
+ "jush-plugin-skills",
+ "jush-plugin-video",
+ "jush-plugin-web",
+ "jush-plugin-widget",
 ]
 
 [[package]]
@@ -12275,7 +12284,6 @@ dependencies = [
  "fs_extra",
  "futures-util",
  "garde",
- "jush-backend",
  "jush-command-package-browser-protocol",
  "jush-command-package-fetch-protocol",
  "jush-command-package-file-protocol",
@@ -12286,6 +12294,7 @@ dependencies = [
  "jush-live-view-protocol",
  "jush-machine-manager-protocol",
  "jush-plugin-interface",
+ "jush-plugin-registry",
  "jush-plugin-widget",
  "jush-provider-common",
  "jush-provider-registry",

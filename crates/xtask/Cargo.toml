@@ -52,30 +52,32 @@ zstd = { version = "0.13", default-features = false }
 
 [features]
 default = ["developer"]
-# `xtask contracts`, `xtask dev` and `xtask logos`, which only a developer runs.
-# The build workflow builds xtask without them, and so without the backend they
-# compile (`.github/workflows/build.yml`).
+# Every command, `xtask dev` and `xtask logos` among them, which only a
+# developer runs.
 developer = [
-  "dep:jush-backend",
+  "contracts",
   "dep:jush-provider-common",
   "dep:jush-provider-registry",
   "dep:log",
   "dep:resvg",
-  "dep:jush-conversation-lane-protocol",
-  "dep:jush-plugin-interface",
-  "dep:jush-plugin-widget",
-  "dep:jush-web-api-protocol",
   "dep:axum",
   "dep:process-wrap",
 ]
+# Adds `xtask contracts`, which the jobs that build the web app and the site
+# run too.
+contracts = [
+  "dep:jush-conversation-lane-protocol",
+  "dep:jush-plugin-registry",
+  "dep:jush-plugin-interface",
+  "dep:jush-plugin-widget",
+  "dep:jush-web-api-protocol",
+]
 
-# What `xtask contracts` and `xtask dev` need, which exist only on Unix: the
-# backend builds only where it runs. The plugins the backend registers, whose
-# manifests the page packages' types and the plugin page registry are
-# generated from; the echo endpoint `xtask dev` serves; the process groups it
-# starts its programs in.
+# What `xtask contracts` and `xtask dev` need, which run only on Unix. The
+# plugins the backend registers, whose manifests the page packages' types and
+# the plugin page registry are generated from; the echo endpoint `xtask dev`
+# serves; the process groups it starts its programs in.
 [target.'cfg(unix)'.dependencies]
-jush-backend = { path = "../backend", optional = true }
 # The vendors the backend offers, read from models.dev as it reads them
 # (`xtask logos`).
 jush-provider-common = { path = "../provider-common", optional = true }
@@ -86,6 +88,7 @@ resvg = { version = "0.48", default-features = false, optional = true }
 # usvg's warning that it could not read a mark's color (`xtask logos`).
 log = { version = "0.4", optional = true }
 jush-conversation-lane-protocol = { path = "../conversation-lane-protocol", optional = true }
+jush-plugin-registry = { path = "../plugin-registry", optional = true }
 jush-plugin-interface = { path = "../plugin-interface", optional = true }
 # The guide's widgets the gallery's replies show (`xtask contracts`).
 jush-plugin-widget = { path = "../plugin-widget/plugin", optional = true }

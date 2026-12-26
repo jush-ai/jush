@@ -81,6 +81,7 @@ To add a capability:
 2.  When the capability keeps device state, add a command package in
     `command/`, with its operation types in a contract crate in `protocol/`.
 3.  When it shows something on the page, add its page package in `page/`.
+4.  Add it to the list in `plugin-registry`.
 
 Adding a capability changes none of the following:
 
@@ -190,8 +191,9 @@ Code lives in these directories:
     command package's protocol; and `page/`, its page package. The browser's
     also holds its Chrome driver, `command-chrome/`.
 -   What no single plugin owns stays a directory of its own: the plugin
-    framework (`plugin-interface`, `plugin-host`, `runner-command-packages`,
-    `plugin-sdk`), the subscription providers' `command-package-subscription-cli`, and the media
+    framework (`plugin-interface`, `plugin-host`, `plugin-registry`,
+    `runner-command-packages`, `plugin-sdk`), the subscription providers'
+    `command-package-subscription-cli`, and the media
     library the image, video and audio plugins share (`plugin-media`).
 -   The other TypeScript packages live in `packages/`.
 -   Vendored crates live in `vendor/<upstream>/<crate>/`.
@@ -449,6 +451,7 @@ plugin-audio -> plugin-media, plugin-interface, device-interface, shared-types
 plugin-changes -> plugin-interface
 plugin-file-browser -> plugin-interface
 plugin-widget -> plugin-interface, command-declarations, command-package-browser-protocol, command-protocol, device-interface, shared-types
+plugin-registry -> plugin-interface, plugin-file, plugin-browser, plugin-mobile, plugin-skills, plugin-web, plugin-image, plugin-video, plugin-audio, plugin-widget, plugin-changes, plugin-file-browser
 runner-client -> command-protocol, command-declarations, shared-types, shared-gates, runner-protocol, device-interface, device-paths
 runner-process -> shared-artifacts, command-protocol, command-sdk, runner-protocol, shared-lanes
 runner-device -> shared-artifacts, command-protocol, command-sdk, runner-process, runner-protocol
@@ -470,7 +473,7 @@ backend-credential-requests -> device-interface, backend-database, backend-page-
 backend-device-access -> agent-store, agent-tools, backend-cloud, backend-blobs, backend-runners, backend-database, command-protocol, command-declarations, shared-types, shared-gates, runner-client, runner-protocol, device-interface, web-api-protocol, plugin-interface, device-paths
 backend-user-shard -> agent-server, conversation-lane-protocol, agent-session, agent-store, agent-tools, agent-transcript, backend-accounts, backend-cloud, backend-device-access, backend-idle-watch, backend-blobs, backend-credential-requests, plugin-host, backend-providers, backend-runners, backend-database, backend-page-sync, command-package-subscription-cli-protocol, command-protocol, command-declarations, shared-artifacts, shared-types, shared-gates, plugin-interface, runner-client, machine-manager-protocol, provider-common, provider-antigravity, provider-claude-code, runner-protocol, device-interface, web-api-protocol, provider-registry, provider-relay, device-paths, provider-subscription-cli
 backend-http -> conversation-lane-protocol, agent-store, shared-artifacts, backend-accounts, backend-cloud, machine-manager-protocol, backend-device-access, backend-blobs, backend-providers, backend-runners, backend-user-shard, backend-database, backend-page-sync, command-protocol, shared-types, runner-client, provider-common, runner-protocol, shared-lanes, device-interface, web-api-protocol, backend-credential-requests, plugin-host, plugin-interface, provider-registry, provider-relay, provider-subscription-cli
-backend -> backend-accounts, backend-blobs, backend-cloud, backend-database, backend-device-access, backend-http, backend-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, plugin-browser, plugin-changes, plugin-file, plugin-file-browser, plugin-interface, plugin-mobile, provider-anthropic-api, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-elevenlabs, provider-minimax, provider-google, provider-grok-build, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, plugin-skills, plugin-web, plugin-image, plugin-video, plugin-audio, plugin-widget, provider-registry, provider-relay, provider-subscription-cli
+backend -> backend-accounts, backend-blobs, backend-cloud, backend-database, backend-device-access, backend-http, backend-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, plugin-interface, plugin-registry, provider-anthropic-api, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-elevenlabs, provider-minimax, provider-google, provider-grok-build, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, provider-registry, provider-relay, provider-subscription-cli
 machine-manager -> shared-artifacts, shared-cli, shared-gates, shared-processes, shared-types, machine-manager-protocol, runner-protocol, supervisor-protocol
 server -> backend-database, machine-manager-protocol, runner-protocol, shared-artifacts, shared-cli, shared-processes, shared-types, supervisor-protocol, web-api-protocol
 runner -> command-protocol, command-sdk, runner-direct, runner-device, runner-jobs, runner-process, runner-protocol, runner-command-packages, runner-shell, shared-artifacts, shared-cli, shared-recording-protocol
@@ -479,7 +482,7 @@ command-package-fetch -> command-protocol, command-sdk, command-package-fetch-pr
 command-package-browser -> command-package-browser-chrome, command-package-browser-protocol, command-protocol, command-sdk, shared-cli, shared-openh264, shared-recording, shared-recording-protocol
 command-package-subscription-cli -> command-package-subscription-cli-protocol, command-protocol, command-sdk, shared-cli
 command-package-mobile -> command-package-mobile-protocol, command-protocol, command-sdk, live-view, live-view-protocol, shared-artifacts, shared-cli, shared-h264, shared-openh264, shared-recording, shared-recording-protocol, shared-types
-xtask -> conversation-lane-protocol, shared-artifacts, command-package-browser-protocol, command-package-mobile-protocol, live-view-protocol, command-package-subscription-cli-protocol, command-protocol, shared-types, command-package-file-protocol, command-package-fetch-protocol, machine-manager-protocol, runner-protocol, shared-lanes, web-api-protocol, backend, provider-registry, provider-common, plugin-interface, plugin-widget
+xtask -> conversation-lane-protocol, shared-artifacts, command-package-browser-protocol, command-package-mobile-protocol, live-view-protocol, command-package-subscription-cli-protocol, command-protocol, shared-types, command-package-file-protocol, command-package-fetch-protocol, machine-manager-protocol, runner-protocol, shared-lanes, web-api-protocol, provider-registry, provider-common, plugin-interface, plugin-registry, plugin-widget
 ```
 
 ### TypeScript packages

@@ -1,7 +1,8 @@
 //! The built-in plugins, one per plugin crate, in their order of registration.
 //!
-//! This is the list the composition root registers. A plugin leaves a
-//! deployment by leaving this list.
+//! This is the list the backend registers, and the one `xtask contracts` reads
+//! the page packages' manifests from. It is a crate of its own so that reading
+//! it compiles no backend. A plugin leaves a deployment by leaving this list.
 
 use std::path::Path;
 

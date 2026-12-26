@@ -39,6 +39,7 @@ members = [
   "crates/command-package-subscription-cli-protocol",
   "crates/plugin-interface",
   "crates/plugin-host",
+  "crates/plugin-registry",
   "crates/plugin-changes/plugin",
   "crates/plugin-file-browser/plugin",
   "crates/plugin-file/plugin",

@@ -592,7 +592,7 @@ impl BackendConfig {
         claude_code_entrypoint: Option<String>,
     ) -> Self {
         let subscriptions_machine = MachineSlot::default();
-        let plugins = crate::plugins::builtin(&data_dir);
+        let plugins = jush_plugin_registry::builtin(&data_dir);
         Self {
             log: ServerLog::detached(&data_dir),
             data_dir,

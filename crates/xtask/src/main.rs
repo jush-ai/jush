@@ -3,21 +3,21 @@
 //! `bun xtask` builds the one Cargo selection, which holds xtask, and runs
 //! `target/debug/xtask`. An xtask built on its own, as `cargo run --package
 //! xtask` builds it, would resolve the features of every crate it shares with
-//! the workspace differently and keep a second copy of the backend and its
+//! the workspace differently and keep a second copy of them and their
 //! dependencies, built again whenever either changes, so the repository has no
 //! Cargo alias for it.
 //!
-//! The build workflow is the one exception: on its hosted runners it builds
-//! xtask alone, without the developer features that compile the backend
-//! (`contracts`, `dev`, `logos`).
+//! The workflows' jobs that need nothing else from the workspace are the
+//! exception: on their hosted runners they build xtask alone, with the feature
+//! `contracts` where the job generates the contracts (`scripts/xtask.ts`), and
+//! otherwise with none.
 //!
 //! The same commands run in two places:
 //!
 //! - On a developer's machine, whose cross tools compile the targets of the
 //!   devices in use whatever its platform.
 //! - In the build workflow, which builds every push and every release, a
-//!   deploy's pre-release included, on GitHub's hosted runners, each platform's
-//!   targets on a runner of that platform.
+//!   deploy's pre-release included, on GitHub's hosted Linux runners.
 //!
 //! A developer builds and packages only the targets of the devices in use: trying
 //! a runner change on an x86_64 Linux machine that is also its own Cloud's
@@ -83,9 +83,9 @@ mod cloud_image;
 // the backend runs.
 #[cfg(all(unix, feature = "developer"))]
 mod logos;
-// Generating the contracts reads the backend's plugins, whose library builds
-// only where the backend runs; on Windows xtask builds the native releases.
-#[cfg(all(unix, feature = "developer"))]
+// Generating the contracts reads the built-in plugins, which only a
+// developer's commands and the web app's build need.
+#[cfg(all(unix, feature = "contracts"))]
 mod contracts;
 #[cfg(all(unix, feature = "developer"))]
 mod dev;
@@ -113,7 +113,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Generates the web app's TypeScript contracts from the Rust contract types.
-    #[cfg(all(unix, feature = "developer"))]
+    #[cfg(all(unix, feature = "contracts"))]
     Contracts,
     /// Builds the native executables and packages their releases.
     #[command(subcommand)]
@@ -336,7 +336,7 @@ fn main() -> ExitCode {
         eprintln!("xtask: cannot follow the program that started it: {error}");
     }
     match cli.command {
-        #[cfg(all(unix, feature = "developer"))]
+        #[cfg(all(unix, feature = "contracts"))]
         Command::Contracts => match contracts::run() {
             Ok(written) => {
                 for path in written {
