@@ -528,6 +528,10 @@ pub struct Status {
     /// One of those commands is not a service: its end is what the session
     /// waits for, where one that runs until stopped is not waited for.
     pub awaited: bool,
+    /// A turn runs that nothing has stopped. One that ended or was stopped
+    /// still saves its end for a moment, during which the session acts and
+    /// may begin the next.
+    pub turn_goes_on: bool,
 }
 
 /// What a session is doing, as the agent coordinator observes it
@@ -1589,6 +1593,23 @@ impl AgentSession {
     /// final checkpoint, and runs nothing more.
     pub fn hold(&self) {
         self.shared.update(SessionCore::hold);
+    }
+
+    /// Says that the node's work ended, and `commands`, which its calls left
+    /// running, end with it: their ends wait for the node's next turn and open
+    /// none (`crates/agent-session/src/reports.rs`).
+    pub fn end_with_work(&self, commands: Vec<jush_shared_types::CommandId>) {
+        self.shared.update(|core| core.watched.end_with_work(commands));
+    }
+
+    /// The commands that end with work of the node that has ended.
+    pub fn ending_commands(&self) -> Vec<jush_shared_types::CommandId> {
+        self.shared.read(|core| core.watched.ending())
+    }
+
+    /// The commands whose end is not reported yet, services included.
+    pub fn watched_commands(&self) -> Vec<jush_shared_types::CommandId> {
+        self.shared.read(|core| core.watched.commands())
     }
 
     /// Says that the failure of the failed turn whose record is `failure` has

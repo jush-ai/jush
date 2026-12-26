@@ -16,7 +16,7 @@ use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
     BoardSchema, CapabilityRecord, ContextChoice, InstructionEntry, ModelSelection, NodeId,
-    ProviderModel, THINKING_OFF, TurnId, WorkflowChoice,
+    ProviderModel, THINKING_OFF, Timestamp, TurnId, WorkflowChoice,
 };
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
@@ -457,6 +457,9 @@ pub struct AgentRootSetup {
     pub context_limit: Option<u32>,
     /// Model selection resolved from the profile (if any).
     pub model: Option<ModelSelection>,
+    /// When the round the subagent works on began; none once it has ended. A
+    /// command that started before ended with the round it started in.
+    pub works_since: Option<Timestamp>,
 }
 
 /// Result of `jush agent spawn`.

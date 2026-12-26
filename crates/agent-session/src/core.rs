@@ -322,6 +322,8 @@ pub(super) struct ActionRun {
     unwritten: Option<QueuedMessage>,
     /// The action is a send, of a message the session just took.
     sends: bool,
+    /// The action runs a turn ([`ActionKind::runs_turn`]).
+    runs_turn: bool,
     /// The user's Stop came before the turn wrote anything of its answer:
     /// its message goes back to the page that stopped it.
     giving_back: bool,
@@ -504,6 +506,12 @@ impl ActionKind {
             Self::Edit => "edit",
             Self::Switch { .. } => "switch",
         }
+    }
+
+    /// Whether the action runs a turn: a compaction, a clear and a switch of
+    /// versions only change what the next turn reads.
+    fn runs_turn(&self) -> bool {
+        !matches!(self, Self::Compact { .. } | Self::Clear | Self::Switch { .. })
     }
 }
 
@@ -1189,6 +1197,7 @@ impl SessionCore {
             idle_compaction: matches!(kind, ActionKind::Compact { idle: true }),
             started_at: self.transcript.version().revision,
             sends: matches!(kind, ActionKind::Send { .. }),
+            runs_turn: kind.runs_turn(),
             unwritten,
             giving_back: false,
             send_now: None,
@@ -3889,6 +3898,7 @@ impl SessionCore {
             input: self.inputs.has_agent_input() || self.inputs.has_report(),
             commands: !self.watched.is_empty(),
             awaited: self.watched.awaits(),
+            turn_goes_on: matches!(&self.activity, Activity::Running(run) if run.runs_turn && !run.cancel.is_cancelled()),
         }
     }
 

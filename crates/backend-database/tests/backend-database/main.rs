@@ -779,6 +779,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
                     spawner_conversation_id: Some(root_a.clone()),
                     started_by_block_id: Some(BlockId::try_from("blk-reopen-2").unwrap()),
                     expected_pool: None,
+                    began: None,
                 },
             )
             .await

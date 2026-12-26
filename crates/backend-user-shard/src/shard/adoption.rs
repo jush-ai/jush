@@ -846,8 +846,9 @@ impl Shard {
                 if shard.is_closing() {
                     return;
                 }
-                if let Err(error) = shard.restore_tree(&conversation).await {
-                    tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error, "the tree whose commands ran on the device was not restored");
+                match shard.restore_tree(&conversation).await {
+                    Ok(()) => shard.settle_adopted_subagent(&conversation).await,
+                    Err(error) => tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error, "the tree whose commands ran on the device was not restored"),
                 }
             });
         }

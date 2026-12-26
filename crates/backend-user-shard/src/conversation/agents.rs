@@ -780,6 +780,7 @@ impl Shard {
             return Ok(None);
         };
         self.subagents().remember_ancestry(&sub);
+        let works_since = sub.is_running().then_some(sub.started_at);
         let conv = control
             .conversation(id.clone())
             .await
@@ -820,6 +821,7 @@ impl Shard {
             web_search: sub.web_search,
             context_limit: sub.context_limit.and_then(|value| u32::try_from(value).ok()),
             model,
+            works_since,
         }))
     }
 
@@ -1396,6 +1398,7 @@ impl Shard {
                     spawner_conversation_id: Some(caller.clone()),
                     started_by_block_id: started_by,
                     expected_pool,
+                    began: None,
                 },
             )
             .await
@@ -2083,10 +2086,7 @@ impl Shard {
                 return;
             };
             shard.subagents().mark_ended(&ended);
-            // Stop any lingering services on the subagent once it ends.
-            if let Some(tree) = shard.agent().tree(&root_of(&child_id)) {
-                tree.root().end_shells().await;
-            }
+            shard.end_services_of(&child_id);
             shard.notify_subagent_parents(&ended);
             let direct = shard.subagents().take_direct_turn(&child_id);
             if direct {
@@ -2111,6 +2111,7 @@ impl Shard {
     /// auto-resume — without prematurely reopening a send that the session refuses.
     pub(crate) fn ensure_subagent_reopened_for_running_turn(&self, child_id: ConversationId) {
         let direct_intent = self.subagents().take_direct_turn_intent(&child_id);
+        let began = self.services().clock.now();
         let shard = self.this();
         self.tasks().spawn_local(async move {
             let _turn = shard.subagents().serial.acquire(child_id.clone()).await;
@@ -2121,13 +2122,14 @@ impl Shard {
             if current.is_running() {
                 return;
             }
-            // Re-check liveness after acquiring `_turn`: an abort or a fast
-            // turn that already settled while we waited must not reopen the
-            // subagent into a spurious next round.
+            // Only a turn that still goes on reopens the subagent: the one
+            // this was called for may have settled while we waited, or been
+            // stopped by the abort that ended the subagent, whose tree runs
+            // until that turn's end is saved.
             if !shard
                 .agent()
                 .tree(&root_of(&child_id))
-                .is_some_and(|tree| tree.is_running())
+                .is_some_and(|tree| tree.root().session().status().turn_goes_on)
             {
                 return;
             }
@@ -2147,6 +2149,7 @@ impl Shard {
                 spawner_conversation_id: None,
                 started_by_block_id: None,
                 expected_pool: None,
+                began: Some(began),
             };
             if let Ok(ReopenSubagent::Reopened(reopened)) = control
                 .reopen_subagent_conversation(child_id.clone(), update)
@@ -2161,65 +2164,6 @@ impl Shard {
                 shard.notify_subagent_parents(&reopened);
             }
         });
-    }
-
-    /// Settles a subagent conversation marked interrupted at shutdown when
-    /// restart resume does not resume it (`held`, `skipped`, or `failed`), so
-    /// the row does not remain `running` forever or leak a `max_live` slot.
-    pub(crate) async fn settle_unresumed_subagent(
-        &self,
-        conversation: &ConversationId,
-        error: Option<String>,
-    ) {
-        let _turn = self.subagents().serial.acquire(conversation.clone()).await;
-        let control = &self.services().control;
-        let Ok(Some(sub)) = control.subagent_conversation(conversation.clone()).await else {
-            return;
-        };
-        if !sub.is_running() {
-            return;
-        }
-        if self
-            .agent()
-            .tree(&root_of(conversation))
-            .is_some_and(|tree| tree.is_running())
-        {
-            return;
-        }
-        if self.has_live_children(conversation).await {
-            return;
-        }
-        let has_cmds = self
-            .services()
-            .conversations
-            .read(conversation, tree::has_running_commands)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(false);
-        if has_cmds {
-            return;
-        }
-        let facts = self.summary_facts(conversation).await;
-        let (outcome, final_error) = settled_subagent_outcome(&facts, sub.started_at, error);
-        let written = match outcome {
-            SubagentOutcome::Completed | SubagentOutcome::Error => {
-                self.read_subagent_written(conversation, sub.started_at).await
-            }
-            SubagentOutcome::Aborted => String::new(),
-        };
-        let Ok(Some(ended)) = control
-            .end_subagent_conversation(conversation.clone(), outcome, final_error)
-            .await
-        else {
-            return;
-        };
-        self.subagents().mark_ended(&ended);
-        self.notify_subagent_parents(&ended);
-        self.deliver_subagent_completion(&ended, written).await;
-        if let Some(spawner) = &ended.spawner_conversation_id {
-            self.settle_parent_if_waiting(spawner);
-        }
     }
 
     /// Re-evaluates all running subagents under `root_id` after a workflow
@@ -2382,6 +2326,7 @@ impl Shard {
                             spawner_conversation_id: None,
                             started_by_block_id: None,
                             expected_pool: None,
+                            began: None,
                         };
                         let _ = control
                             .update_subagent_setup(sub.conversation_id.clone(), update)
@@ -2488,6 +2433,7 @@ impl Shard {
                         spawner_conversation_id: None,
                         started_by_block_id: None,
                         expected_pool: None,
+                        began: None,
                     };
                     let _ = control
                         .update_subagent_setup(sub.conversation_id.clone(), update)
@@ -2627,65 +2573,90 @@ impl Shard {
         // If `parent` is itself a running middle subagent whose tree was
         // evicted (or not tracked in `notifications.working` after a restart),
         // settle it directly once its last child ends.
-        let shard = self.this();
-        let parent_id = parent.clone();
-        self.tasks().spawn_local(async move {
-            let _turn = shard.subagents().serial.acquire(parent_id.clone()).await;
-            let control = &shard.services().control;
-            let Ok(Some(sub)) = control.subagent_conversation(parent_id.clone()).await else {
-                return;
-            };
-            if !sub.is_running() {
-                return;
-            }
-            if shard
-                .agent()
-                .tree(&root_of(&parent_id))
-                .is_some_and(|tree| tree.is_running())
-            {
-                return;
-            }
-            if shard.has_live_children(&parent_id).await {
-                return;
-            }
-            let has_cmds = shard
+        self.settle_rested_subagent(parent.clone());
+    }
+
+    /// Whether the subagent `id` itself works or waits for a command. An open
+    /// tree knows which commands it waits for; one that is closed keeps only
+    /// that some run.
+    async fn subagent_works(&self, id: &ConversationId) -> bool {
+        match self.agent().tree(&root_of(id)) {
+            Some(tree) => tree.is_running(),
+            None => self
                 .services()
                 .conversations
-                .read(&parent_id, tree::has_running_commands)
+                .read(id, tree::has_running_commands)
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or(false);
-            if has_cmds {
-                return;
+                .unwrap_or(false),
+        }
+    }
+
+    /// Settles the subagent `id`, whose tree a returning device opened, when
+    /// nothing is left of its work but services, as after a crash during its
+    /// turn. One whose turn the shutdown interrupted is its resume's to settle
+    /// (`restart_resume.rs`).
+    pub(crate) async fn settle_adopted_subagent(&self, id: &ConversationId) {
+        let waits = self
+            .agent()
+            .tree(&root_of(id))
+            .is_none_or(|tree| !tree.root().session().awaited_commands().is_empty());
+        if waits || self.restart_resumes().contains(id) {
+            return;
+        }
+        match self.services().control.interrupted_turns(self.user().clone()).await {
+            Ok(marked) if marked.iter().all(|mark| mark.conversation != *id) => {
+                self.settle_rested_subagent(id.clone());
             }
-            let facts = shard.summary_facts(&parent_id).await;
-            let (outcome, final_error) = settled_subagent_outcome(&facts, sub.started_at, None);
-            let written = match outcome {
-                SubagentOutcome::Completed | SubagentOutcome::Error => {
-                    shard.read_subagent_written(&parent_id, sub.started_at).await
-                }
-                SubagentOutcome::Aborted => String::new(),
-            };
-            let Ok(Some(ended)) = control
-                .end_subagent_conversation(parent_id.clone(), outcome, final_error)
-                .await
-            else {
-                return;
-            };
-            shard.subagents().mark_ended(&ended);
-            if let Some(tree) = shard.agent().tree(&root_of(&parent_id)) {
-                tree.root().end_shells().await;
+            _ => {}
+        }
+    }
+
+    /// [`Self::settle_subagent_at_rest`] in a task of its own.
+    pub(crate) fn settle_rested_subagent(&self, id: ConversationId) {
+        let shard = self.this();
+        self.tasks().spawn_local(async move { shard.settle_subagent_at_rest(&id, None).await });
+    }
+
+    /// Ends the subagent `id` when it still counts as running and nothing of
+    /// it runs any more, by what its conversation keeps of the round: how its
+    /// last turn ended, or aborted when no turn of the round left an end, such
+    /// as a turn stopped before the model answered, whose message goes back to
+    /// who wrote it. `unresumed` is why a turn the shutdown interrupted could
+    /// not go on.
+    pub(crate) async fn settle_subagent_at_rest(&self, id: &ConversationId, unresumed: Option<String>) {
+        let _turn = self.subagents().serial.acquire(id.clone()).await;
+        let control = &self.services().control;
+        let Ok(Some(sub)) = control.subagent_conversation(id.clone()).await else {
+            return;
+        };
+        if !sub.is_running() || self.subagent_works(id).await || self.has_live_children(id).await {
+            return;
+        }
+        let facts = self.summary_facts(id).await;
+        let (outcome, final_error) = settled_subagent_outcome(&facts, sub.started_at, unresumed);
+        let written = match outcome {
+            SubagentOutcome::Completed | SubagentOutcome::Error => {
+                self.read_subagent_written(id, sub.started_at).await
             }
-            shard.notify_subagent_parents(&ended);
-            let direct = shard.subagents().take_direct_turn(&parent_id);
-            if !direct {
-                shard.deliver_subagent_completion(&ended, written).await;
-            }
-            if let Some(spawner) = &ended.spawner_conversation_id {
-                shard.settle_parent_if_waiting(spawner);
-            }
-        });
+            SubagentOutcome::Aborted => String::new(),
+        };
+        let Ok(Some(ended)) = control
+            .end_subagent_conversation(id.clone(), outcome, final_error)
+            .await
+        else {
+            return;
+        };
+        self.subagents().mark_ended(&ended);
+        self.end_services_of(id);
+        self.notify_subagent_parents(&ended);
+        if !self.subagents().take_direct_turn(id) {
+            self.deliver_subagent_completion(&ended, written).await;
+        }
+        if let Some(spawner) = &ended.spawner_conversation_id {
+            self.settle_parent_if_waiting(spawner);
+        }
     }
 
     /// Reads all assistant text blocks written by `child_id` since `since`.
@@ -2937,6 +2908,15 @@ impl Shard {
             ended_at: sub.ended_at,
             error: sub.error.clone(),
         })
+    }
+
+    /// Ends the services the subagent `id`, which came to rest and ended, left
+    /// running. A turn that began as it ended reopens it and keeps its
+    /// commands.
+    fn end_services_of(&self, id: &ConversationId) {
+        if let Some(tree) = self.agent().tree(&root_of(id)).filter(|tree| !tree.is_running()) {
+            tree.end_commands_with_work();
+        }
     }
 
     /// Marks metadata and sidebar summary dirty for `sub`'s own conversation,
@@ -3843,9 +3823,6 @@ fn fallback_job_model() -> JobModel {
 
 /// Determines the settled outcome and optional error text for a subagent
 /// conversation that is at rest with no live children or running commands.
-///
-/// Used by both `settle_unresumed_subagent` (restart recovery) and
-/// `settle_parent_if_waiting` (middle subagent whose last child just ended).
 fn settled_subagent_outcome(
     facts: &SummaryFacts,
     started_at: Timestamp,

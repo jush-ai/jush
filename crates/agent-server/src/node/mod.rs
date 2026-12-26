@@ -307,6 +307,11 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.environments.end_all().await;
     }
 
+    /// Asks the commands the node runs to end, and waits for none.
+    pub(crate) fn end_commands(&self) {
+        self.runtime.environments.end_commands();
+    }
+
     /// Takes up the commands that the closed node `closed` ran and the
     /// conversation records running.
     ///
@@ -403,6 +408,15 @@ impl<H: DeviceResolver> Node<H> {
         // failure is logged, and a report or an rpc call of it tries again.
         let _ = self.runtime.take_up(|_| true).await;
         let session = &self.session;
+        // Those of work that ended: the process that asked them to stop may
+        // have died before they did, and a stop while no tree was open asked
+        // nothing.
+        for command in session.ending_commands() {
+            if let Some(environment) = self.runtime.environments.owning(&command) {
+                // It holds the command, so it does not refuse the stop.
+                let _ = environment.abort(&command).await;
+            }
+        }
         for message in continuation.queued {
             // A restored session is live and has run nothing, so it admits
             // them; the actions report their course as events.

@@ -32,6 +32,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use jush_agent_transcript::INTERRUPTED_CODE;
+use jush_backend_database::subagent_conversations::SubagentOutcome;
 use jush_backend_device_access::root_of;
 use jush_shared_gates::Purpose;
 use jush_shared_types::{Block, BlockId, ErrorBlock, SessionPhase, Timestamp};
@@ -246,8 +247,9 @@ impl Shard {
     /// off.".
     ///
     /// Answers whether the turn resumed; false when the backend would refuse the
-    /// user's Resume, as for an archived conversation, or the last turn did not
-    /// end as `ended` expects.
+    /// user's Resume, as for an archived conversation, the last turn did not
+    /// end as `ended` expects, or the conversation is a subagent's that was
+    /// stopped, which does not come back by itself.
     pub(crate) async fn resume_unfinished_turn(
         &self,
         conversation: &ConversationId,
@@ -265,6 +267,11 @@ impl Shard {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(error) => return Err(format!("the resume was not prepared: {error}")),
+        }
+        let subagent = self.services().control.subagent_conversation(conversation.clone()).await;
+        match subagent.map_err(|error| error.to_string())? {
+            Some(subagent) if subagent.outcome == Some(SubagentOutcome::Aborted) => return Ok(false),
+            _ => {}
         }
         let Some(tree) = self.agent().tree(&root_of(conversation)) else {
             return Ok(false);

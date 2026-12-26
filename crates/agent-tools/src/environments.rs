@@ -199,6 +199,20 @@ impl Environments {
         .await;
     }
 
+    /// Ends every command that runs in the environments made so far, and waits
+    /// for none: a runner gives a command that ignores the request seconds
+    /// before it kills it.
+    ///
+    /// The environments stay the node's, which learns each end from them. A
+    /// command on a device that is away ends as lost.
+    pub fn end_commands(&self) {
+        for slot in self.slots.borrow().iter() {
+            if let Some(environment) = slot.environment.get().cloned() {
+                tokio::task::spawn_local(async move { environment.dispose_all().await });
+            }
+        }
+    }
+
     /// Asks every command of every environment made so far to stop, without
     /// waiting for its end, and hands those environments over.
     ///

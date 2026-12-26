@@ -101,10 +101,18 @@ impl LiveOutput {
         !self.running.borrow().is_empty()
     }
 
-    /// Whether a command runs that is not a service, whose end the agent
-    /// waits for.
-    pub(crate) fn awaits_commands(&self) -> bool {
-        self.running.borrow().values().any(|service| !service)
+    /// The commands that run.
+    pub(crate) fn running(&self) -> impl Iterator<Item = CommandId> + use<> {
+        self.running.borrow().keys().cloned().collect::<Vec<_>>().into_iter()
+    }
+
+    /// Whether a command runs whose end the agent waits for: one that is no
+    /// service and not among `ending`, which end with work that has ended.
+    pub(crate) fn awaits_commands(&self, ending: &[CommandId]) -> bool {
+        self.running
+            .borrow()
+            .iter()
+            .any(|(command, service)| !service && !ending.contains(command))
     }
 
     /// Whether `command`, the root's, ran and has ended.

@@ -603,6 +603,14 @@ impl<H: DeviceResolver> Tree<H> {
         })
         .await?;
         let session = assembled.node.session().clone();
+        if let Some(setup) = &root_setup {
+            // Said before anything reports the end of one of them.
+            let running = store.running_commands(root).await.map_err(AssembleError::from)?.into_iter();
+            session.end_with_work(match setup.works_since {
+                Some(since) => running.filter(|command| command.started < since).map(|command| command.command).collect(),
+                None => running.map(|command| command.command).chain(session.watched_commands()).collect(),
+            });
+        }
         if assembled.continuation.is_some() {
             // A session just restored is not closing, so it takes the switch.
             let _ = session.update_model(ModelSwitch {
@@ -854,11 +862,19 @@ impl<H: DeviceResolver> Tree<H> {
     }
 
     /// Aborts the root session completely (clearing queued messages and stopping
-    /// all running shells), used when stopping a subagent conversation.
+    /// all running commands), used when stopping a subagent conversation.
     pub async fn abort_root_completely(&self) {
         stop_all(self.root.session()).await;
         self.root.stop_waiting().await;
-        self.root.end_shells().await;
+        self.end_commands_with_work();
+    }
+
+    /// Ends the commands the root left running because its work ended, as an
+    /// ended subagent's does: none is waited for, and no end wakes the root.
+    pub fn end_commands_with_work(&self) {
+        let session = self.root.session();
+        session.end_with_work(self.live.running().chain(session.watched_commands()).collect());
+        self.root.end_commands();
     }
 
     /// Builds a queued user message with a fresh turn ID.
@@ -1077,12 +1093,13 @@ impl<H: DeviceResolver> Tree<H> {
     }
 
     /// Whether the conversation's own tree is running: the root works, or a
-    /// non-service command still runs or has an unhandled end report.
+    /// command whose end it waits for still runs or has an unhandled end
+    /// report.
     pub fn is_running(&self) -> bool {
         let session = self.root.session();
         let status = session.status();
         (session.phase() != SessionPhase::CompactingIdle && !quiescent(&status))
-            || self.live.awaits_commands()
+            || self.live.awaits_commands(&session.ending_commands())
             || status.input
             || session.awaited_commands().iter().any(|command| self.live.has_ended(command))
     }
@@ -1354,8 +1371,10 @@ async fn follow_paths<H: DeviceResolver>(
     }
 }
 
-/// Tells the product, through `status_changed`, that the tree opened, and
-/// each time its conversation starts or stops running.
+/// Tells the product, through `status_changed`, that the tree opened, each
+/// time its conversation starts or stops running, and each time a turn begins
+/// while it runs already, such as one whose message came while the turn before
+/// it saved its end.
 async fn report_working<H: DeviceResolver>(
     tree: Weak<Tree<H>>,
     mut status: watch::Receiver<Status>,
@@ -1371,9 +1390,8 @@ async fn report_working<H: DeviceResolver>(
         let Some(live) = tree.upgrade() else {
             return;
         };
-        let state = live.is_running();
-        if reported != Some(state) {
-            reported = Some(state);
+        let (runs, turn) = (live.is_running(), live.root.session().status().turn_goes_on);
+        if reported.replace((runs, turn)).is_none_or(|(ran, had_turn)| ran != runs || (turn && !had_turn)) {
             status_changed(live.root.id());
         }
         drop(live);

@@ -32,11 +32,20 @@
 //! upgrade that replaces its runner. A lost command that is not a
 //! service still wakes its node, which may be waiting for it.
 //!
+//! The commands that end with the node's work, as an ended subagent's do, open
+//! no turn either ([`AgentSession::end_with_work`]): a turn would start the
+//! work again that just ended. Their ends wait for the turn that goes on with
+//! the node, if one ever does, and their silence is not reported. Which ones
+//! they are is no part of the checkpoint: who restores the node says so again.
+//!
+//! [`AgentSession::end_with_work`]: crate::AgentSession::end_with_work
+//!
 //! Reports not yet in the transcript and how each command wakes the node are
 //! saved in the checkpoint, so both survive dispose and a restart.
 
 use tracing::Instrument as _;
 use std::{
+    collections::HashSet,
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -53,6 +62,9 @@ use crate::SessionRuntime;
 #[derive(Default)]
 pub(super) struct Watched {
     commands: Vec<WatchedCommand>,
+    /// The commands that end with work of the node that has ended, watched or
+    /// not: a command's number is never given again, so none leaves.
+    ending: HashSet<CommandId>,
 }
 
 struct WatchedCommand {
@@ -72,6 +84,16 @@ impl Watched {
             watch,
             task: None,
         });
+    }
+
+    /// Has `commands` end with the node's work.
+    pub(super) fn end_with_work(&mut self, commands: Vec<CommandId>) {
+        self.ending.extend(commands);
+    }
+
+    /// The commands that end with the node's work.
+    pub(super) fn ending(&self) -> Vec<CommandId> {
+        self.ending.iter().cloned().collect()
     }
 
     /// Keeps the task that watches `command`; a command no longer watched
@@ -103,6 +125,19 @@ impl Watched {
             .map(|watched| watched.watch)
     }
 
+    /// Whether `command` ends with the node's work.
+    fn is_ending(&self, command: &CommandId) -> bool {
+        self.ending.contains(command)
+    }
+
+    /// The commands watched whose end the node waits for.
+    fn awaited_now(&self) -> impl Iterator<Item = &CommandId> {
+        self.commands
+            .iter()
+            .filter(|watched| watched.watch != Watch::Service && !self.is_ending(&watched.command))
+            .map(|watched| &watched.command)
+    }
+
     /// Ends every watch and keeps the commands, as a disposed session's
     /// final checkpoint does.
     pub(super) fn stop_watching(&mut self) {
@@ -123,22 +158,14 @@ impl Watched {
         self.commands.is_empty()
     }
 
-    /// The commands watched that are not services: those whose end the node
-    /// waits for.
+    /// The commands watched whose end the node waits for.
     pub(super) fn awaited(&self) -> Vec<CommandId> {
-        self.commands
-            .iter()
-            .filter(|watched| watched.watch != Watch::Service)
-            .map(|watched| watched.command.clone())
-            .collect()
+        self.awaited_now().cloned().collect()
     }
 
-    /// Whether a command that is not a service is watched: one whose end the
-    /// node waits for.
+    /// Whether a command is watched whose end the node waits for.
     pub(super) fn awaits(&self) -> bool {
-        self.commands
-            .iter()
-            .any(|watched| watched.watch != Watch::Service)
+        self.awaited_now().next().is_some()
     }
 
     /// Each command watched with how it wakes the node, as the checkpoint
@@ -248,23 +275,32 @@ async fn report(session: &Weak<SessionShared>, command: &CommandId) -> bool {
     let Some(s) = session.upgrade() else {
         return false;
     };
-    let Some(watch) = s.read(|core| core.watched.get(command)) else {
+    if s.read(|core| core.watched.get(command)).is_none() {
         return false;
-    };
+    }
     let (model, limits) = s.read(|core| (core.model.clone(), core.request_limits()));
     let runtime = s.runtime.clone();
     drop(s);
     let Some(report) = runtime.report(command, &model, limits).await else {
         return false;
     };
-    // The loss of a service opens no turn: nothing waits for it.
-    let opens = match (&report.event, watch) {
-        (ReportEvent::Lost { .. }, Watch::Service) => Opens::Nothing,
-        _ => Opens::Turn,
-    };
     let Some(s) = session.upgrade() else {
         return false;
     };
-    s.update(|core| core.admit_report(report, opens));
-    true
+    s.update(|core| {
+        // The node's work may have ended while the report was made.
+        let Some(watch) = core.watched.get(command) else {
+            return false;
+        };
+        let ending = core.watched.is_ending(command);
+        let opens = match (&report.event, watch) {
+            (ReportEvent::Running { .. }, _) if ending => return false,
+            // Nothing waits for it.
+            (ReportEvent::Lost { .. }, Watch::Service) => Opens::Nothing,
+            _ if ending => Opens::Nothing,
+            _ => Opens::Turn,
+        };
+        core.admit_report(report, opens);
+        true
+    })
 }

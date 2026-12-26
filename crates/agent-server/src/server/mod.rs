@@ -655,7 +655,8 @@ impl<H: DeviceResolver> AgentServer<H> {
 
     /// Aborts the root session and all shells of `root`'s open tree, if open.
     pub async fn abort_root_completely(&self, root: &NodeId) {
-        if let Some(tree) = self.tree(root) {
+        // One that is opening read what it goes on with before this.
+        if let Some(tree) = self.ready_tree(root).await {
             tree.abort_root_completely().await;
         }
     }

@@ -57,8 +57,9 @@ impl Input {
 }
 
 /// Whether a waiting command report opens a turn of its own. Each joins a
-/// running turn at its next boundary; the loss of a service opens
-/// none, and waits for the node's next turn (`crates/agent-session/src/reports.rs`).
+/// running turn at its next boundary; the loss of a service and the end of a
+/// command that ends with the node's work open none, and wait for the node's
+/// next turn (`crates/agent-session/src/reports.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Opens {
     Turn,

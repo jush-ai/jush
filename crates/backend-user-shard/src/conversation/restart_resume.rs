@@ -243,7 +243,7 @@ impl Shard {
         // `follow_turn_end` returned early while closing, before `mark_working_trees`
         // ran) was marked `root = 0`. Settle it now if it is at rest with no live
         // children or running commands.
-        self.settle_unresumed_subagent(&conversation, failure).await;
+        self.settle_subagent_at_rest(&conversation, failure).await;
         outcome
     }
 
@@ -275,7 +275,7 @@ impl Shard {
         );
         if !on {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "held", reason = "user_preference", "a turn the shutdown interrupted waits for the user");
-            self.settle_unresumed_subagent(&conversation, None).await;
+            self.settle_subagent_at_rest(&conversation, None).await;
             return "held";
         }
         self.subagents().clear_direct_turn_intent(&conversation);
@@ -292,12 +292,12 @@ impl Shard {
             }
             Ok(false) => {
                 tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "skipped", reason = "not_interrupted_or_not_ours", "a marked turn was not the conversation's to resume");
-                self.settle_unresumed_subagent(&conversation, None).await;
+                self.settle_subagent_at_rest(&conversation, None).await;
                 "skipped"
             }
             Err(why) => {
                 tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "a turn the shutdown interrupted was not resumed");
-                self.settle_unresumed_subagent(&conversation, Some(why.to_string())).await;
+                self.settle_subagent_at_rest(&conversation, Some(why.to_string())).await;
                 "failed"
             }
         }

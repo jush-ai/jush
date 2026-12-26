@@ -210,6 +210,9 @@ pub struct SubagentSetupUpdate {
     /// `pool_workflow_id` matches `expected_pool_workflow` (and is not deleted
     /// when `expected_pool_workflow` is `Some`).
     pub expected_pool: Option<(ProjectId, Option<String>)>,
+    /// When the turn that opens the round began, where one runs already; now
+    /// otherwise.
+    pub began: Option<Timestamp>,
 }
 
 /// Outcome of `ControlService::reopen_subagent_conversation`.
@@ -1211,7 +1214,7 @@ impl ControlService {
                  WHERE conversation_id = ?1 AND ended_at IS NOT NULL",
                 params![
                     id.as_str(),
-                    now_ms,
+                    update.began.map_or(now_ms, Timestamp::as_millisecond),
                     update.profile.as_deref(),
                     i64::from(update.can_spawn),
                     i64::from(update.web_search),

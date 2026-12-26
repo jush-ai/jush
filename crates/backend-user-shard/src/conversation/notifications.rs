@@ -259,12 +259,15 @@ impl Shard {
                 let Some(before) = working.remove(conversation) else {
                     return;
                 };
-                let Some(last) = session.ended_turn_result() else {
+                let ended = session.ended_turn_result().filter(|last| before.as_ref() != Some(&last.id));
+                let Some(last) = ended else {
+                    // A turn stopped before the model answered leaves no end,
+                    // and its subagent rests all the same.
+                    if is_subagent {
+                        self.settle_rested_subagent(conversation.clone());
+                    }
                     return;
                 };
-                if before.as_ref() == Some(&last.id) {
-                    return;
-                }
                 let error = match last.outcome {
                     TurnOutcome::Failed => session.failed_turn().map(|failure| failure.message),
                     _ => None,
