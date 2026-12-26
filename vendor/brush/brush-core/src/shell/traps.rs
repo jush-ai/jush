@@ -57,7 +57,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 
     /// Ends this subshell with its body's result as `end_subshell` does, after its own `EXIT`
     /// trap, which runs with `params`, those of the body, so that its output goes where the
-    /// body's went. An `exit` in the trap gives the subshell's status.
+    /// body's went. An `exit` in the trap gives the subshell's status, unless a signal stopped
+    /// the subshell, which then gives it.
     pub(crate) async fn exit_subshell(
         &mut self,
         result: Result<ExecutionResult, error::Error>,
@@ -69,6 +70,9 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             if let Ok(Some(status)) = self.run_exit_trap(params).await {
                 result.exit_code = status.into();
             }
+        }
+        if let Some(status) = self.execution_host().and_then(|host| host.stop_status()) {
+            result.exit_code = status.into();
         }
         result
     }

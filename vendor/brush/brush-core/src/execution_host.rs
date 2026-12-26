@@ -199,6 +199,10 @@ pub trait ExecutionHost: Any + Send + Sync {
     fn after_stop(&self) -> Option<Arc<dyn ExecutionHost>> {
         None
     }
+    /// The status of a shell a signal stopped, 128 plus the signal's number; none while none has.
+    fn stop_status(&self) -> Option<u8> {
+        None
+    }
     /// Resolves with the cancellation error when the host forcibly stops this shell.
     fn killed(&self) -> futures::future::BoxFuture<'_, io::Error> {
         Box::pin(std::future::pending())

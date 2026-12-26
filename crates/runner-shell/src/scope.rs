@@ -746,6 +746,11 @@ impl ExecutionHost for Scope {
             .then(|| Arc::new(self.with_cancellation(self.stop.kill.child_token())) as _)
     }
 
+    fn stop_status(&self) -> Option<u8> {
+        self.check().err()?;
+        self.stop.stopped_by().map(|signal| (128 + signal) as u8)
+    }
+
     fn killed(&self) -> futures_util::future::BoxFuture<'_, io::Error> {
         Box::pin(async {
             self.stop.kill.cancelled().await;

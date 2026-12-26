@@ -65,8 +65,8 @@ use brush_core::{
 const REPLACED: [&str; 6] = ["fg", "wait", "kill", "suspend", "ulimit", "umask"];
 
 /// Brush's builtins of the names in `REPLACED`, as brush registered them:
-/// the runner's run them for what they leave to them (`wait`'s options, `kill
-/// -l`), and keep their help.
+/// the runner's run them for what they leave to them (`kill -l`), and keep
+/// their help.
 static BRUSH: OnceLock<HashMap<&'static str, Registration<DefaultShellExtensions>>> =
     OnceLock::new();
 
@@ -487,29 +487,40 @@ fn disown(
 /// `wait`, as bash's (`crates/runner-shell/src/work.rs`): `wait
 /// <id>` waits for a background task or a process the job started and gives
 /// its status, the task's last or 128 plus the signal that ended it; `wait`
-/// alone waits for every task and gives 0. Its options are brush's.
+/// alone waits for every task and gives 0.
+///
+/// `-n` waits for the first to end of the tasks given, or of all, and gives
+/// its status; `-p VAR` stores the id of the task whose status it gives. `-f`
+/// waits for a task to end rather than to stop, which every `wait` here does.
 fn wait(
     context: ExecutionContext<'_>,
     args: Vec<CommandArg>,
 ) -> BoxFuture<'_, Result<ExecutionResult, brush_core::Error>> {
-    let mut words: Vec<String> = args.iter().skip(1).map(ToString::to_string).collect();
-    let option = words
-        .first()
-        .is_some_and(|word| word.starts_with('-') && word != "--" && word.parse::<i32>().is_err());
-    if option {
-        let brush_wait = brush("wait").expect("brush has wait on every system");
-        return brush_wait.execute(context, args);
-    }
-    if words.first().is_some_and(|word| word == "--") {
-        words.remove(0);
-    }
+    let WaitOptions { next, variable, words } = match wait_options(&args) {
+        Ok(options) => options,
+        Err(reason) => {
+            return Box::pin(async move {
+                writeln!(context.stderr(), "wait: {reason}\nwait: usage: wait [-fn] [-p var] [id ...]")?;
+                Ok(ExecutionExitCode::InvalidUsage.into())
+            });
+        }
+    };
     Box::pin(async move {
-        if words.is_empty() {
+        if let Some(name) = &variable {
+            if !brush_core::env::valid_variable_name(name) {
+                writeln!(context.stderr(), "wait: `{name}': not a valid identifier")?;
+                return Ok(ExecutionResult::general_error());
+            }
+            context.shell.env_mut().unset(name)?;
+        }
+        if words.is_empty() && !next {
             wait_tasks(context.shell, false, None, |_| {}).await?;
             return Ok(ExecutionResult::success());
         }
         let scope = crate::interpreter::scope(context.shell)?;
         let mut status = 0;
+        // The tasks `-n` waits for the first of, by their jobs' ids.
+        let mut among: Vec<usize> = Vec::new();
         for word in &words {
             let job = if word.starts_with('%') {
                 let job = context
@@ -531,6 +542,10 @@ fn wait(
                     .iter()
                     .find(|job| job.task_id() == Some(id))
                     .map(|job| job.id);
+                if job.is_none() && next {
+                    writeln!(context.stderr(), "wait: pid {id} is not a child of this shell")?;
+                    continue;
+                }
                 if job.is_none() {
                     status = match scope.work.process(id) {
                         Some(crate::work::Process::Ended(ended)) => ended,
@@ -554,33 +569,94 @@ fn wait(
                 status = 1;
                 continue;
             };
+            if next {
+                among.extend(job);
+                continue;
+            }
             let jobs = &mut context.shell.jobs_mut().jobs;
             let at = jobs
                 .iter()
                 .position(|listed| Some(listed.id) == job)
                 .expect("the job was just found");
+            let mut job = jobs.remove(at);
+            status = job.wait().await?.exit_code.into();
+            store_task(context.shell, variable.as_deref(), &job)?;
+        }
+        if next {
+            let jobs = &mut context.shell.jobs_mut().jobs;
+            let waits: Vec<_> = jobs
+                .iter_mut()
+                .enumerate()
+                // One `jobs` listed as ended only gives its status by its id.
+                .filter(|(_, job)| among.contains(&job.id) || (words.is_empty() && !job.is_reported()))
+                .map(|(at, job)| Box::pin(async move { (at, job.wait().await) }))
+                .collect();
+            if waits.is_empty() {
+                return Ok(ExecutionExitCode::from(127).into());
+            }
+            let ((at, ended), _, others) = futures_util::future::select_all(waits).await;
+            drop(others);
             let job = jobs.remove(at);
-            status = task_status(job).await?;
+            status = ended?.exit_code.into();
+            store_task(context.shell, variable.as_deref(), &job)?;
         }
         Ok(ExecutionExitCode::from(status).into())
     })
 }
 
-/// Waits for the background task of `job` to end and gives its status: 128
-/// plus the signal that stopped it, as a subshell such a signal ends gives,
-/// or else its last command's.
-async fn task_status(
-    mut job: brush_core::jobs::Job,
-) -> Result<u8, brush_core::Error> {
-    let ended = job.wait().await;
-    let signal = job
-        .task_id()
-        .and_then(Work::task)
-        .and_then(|(_, task)| task.signal());
-    match (signal, ended) {
-        (Some(signal), _) => Ok((128 + signal) as u8),
-        (None, ended) => Ok(ended?.exit_code.into()),
+/// What `wait` was asked for.
+#[derive(Default)]
+struct WaitOptions {
+    /// Whether to wait for the first task to end alone.
+    next: bool,
+    /// The variable that takes the id of the task whose status is given.
+    variable: Option<String>,
+    /// The tasks to wait for.
+    words: Vec<String>,
+}
+
+/// Reads `wait`'s arguments, or says what is wrong with them.
+fn wait_options(args: &[CommandArg]) -> Result<WaitOptions, String> {
+    let mut options = WaitOptions::default();
+    let mut words = args.iter().skip(1).map(ToString::to_string).peekable();
+    while let Some(word) = words.next_if(|word| word.len() > 1 && word.starts_with('-')) {
+        if word == "--" {
+            break;
+        }
+        let mut flags = word[1..].chars();
+        while let Some(flag) = flags.next() {
+            match flag {
+                'f' => {}
+                'n' => options.next = true,
+                'p' => {
+                    let rest: String = flags.by_ref().collect();
+                    let name = Some(rest).filter(|rest| !rest.is_empty()).or_else(|| words.next());
+                    options.variable = Some(name.ok_or("-p: option requires an argument")?);
+                }
+                _ => return Err(format!("-{flag}: invalid option")),
+            }
+        }
     }
+    options.words = words.collect();
+    Ok(options)
+}
+
+/// Stores the id of `job`'s task in `variable`, if `wait` was given one.
+fn store_task(
+    shell: &mut Shell,
+    variable: Option<&str>,
+    job: &brush_core::jobs::Job,
+) -> Result<(), brush_core::Error> {
+    if let (Some(name), Some(id)) = (variable, job.task_id()) {
+        shell.env_mut().update_or_add(
+            name,
+            brush_core::variables::ShellValueLiteral::Scalar(id.to_string()),
+            |_| Ok(()),
+            brush_core::env::EnvironmentLookup::Anywhere,
+            brush_core::env::EnvironmentScope::Global,
+        )?;
+    }
+    Ok(())
 }
 
 /// A background task being waited for, by the key `enlist` gave it.
@@ -609,7 +685,10 @@ fn enlist(
         let key = *next;
         *next += 1;
         lines.insert(key, job.command_line.clone());
-        waits.push(Box::pin(async move { (key, task_status(job).await) }));
+        waits.push(Box::pin(async move {
+            let mut job = job;
+            (key, job.wait().await.map(|ended| ended.exit_code.into()))
+        }));
     }
 }
 

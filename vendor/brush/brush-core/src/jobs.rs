@@ -429,6 +429,11 @@ impl Job {
         std::format!("[{}]{}\t{}", self.id, self.annotation, display_pid)
     }
 
+    /// Whether `jobs` has listed the job as ended.
+    pub const fn is_reported(&self) -> bool {
+        self.reported
+    }
+
     /// Returns the annotation of the job.
     pub fn annotation(&self) -> JobAnnotation {
         self.annotation.clone()

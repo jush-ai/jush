@@ -137,10 +137,20 @@ impl Stop {
         if self.kill.is_cancelled() {
             return false;
         }
-        let mut signals = std::iter::successors(Some(self), |stop| stop.parent.as_deref())
-            .filter_map(Self::signal)
-            .peekable();
+        let mut signals = self.signals().peekable();
         signals.peek().is_some() && signals.all(|signal| signal != crate::signals::KILL)
+    }
+
+    /// The signal that stopped the part, or else the nearest part it is
+    /// within.
+    pub(crate) fn stopped_by(&self) -> Option<i32> {
+        self.signals().next()
+    }
+
+    /// The signals that stopped the part and those it is within, from the
+    /// part outward.
+    fn signals(&self) -> impl Iterator<Item = i32> {
+        std::iter::successors(Some(self), |stop| stop.parent.as_deref()).filter_map(Self::signal)
     }
 
     fn record(&self, signal: i32) {
