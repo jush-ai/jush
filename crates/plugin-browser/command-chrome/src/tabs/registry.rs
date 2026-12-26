@@ -36,8 +36,8 @@ use chromiumoxide::{
         emulation::SetFocusEmulationEnabledParams,
         page::StopLoadingParams,
         target::{
-            CloseTargetParams, EventAttachedToTarget, EventTargetCreated, EventTargetDestroyed,
-            EventTargetInfoChanged, GetTargetsParams, TargetId, TargetInfo,
+            CloseTargetParams, CreateTargetParams, EventAttachedToTarget, EventTargetCreated,
+            EventTargetDestroyed, EventTargetInfoChanged, GetTargetsParams, TargetId, TargetInfo,
         },
     },
     listeners::{EventStream, EventStreamError},
@@ -984,10 +984,14 @@ impl Owner {
                     return;
                 }
                 let context = self.context.clone();
+                // Each tab has a window of its own: a window is sized for its
+                // tab's page, and another tab in it would be cut to that size.
+                let mut target = CreateTargetParams::new("about:blank");
+                target.new_window = Some(true);
                 self.context.tasks.spawn_traced(async move {
                     let page = tokio::select! {
                         _ = context.ended.cancelled() => Err(BrowserError::Closed),
-                        page = async { Ok(context.browser.call()?.new_page("about:blank").await?) } => page,
+                        page = async { Ok(context.browser.call()?.new_page(target).await?) } => page,
                     };
                     context
                         .tell(Request::Opened {
