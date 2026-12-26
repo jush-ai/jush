@@ -423,16 +423,6 @@ impl LaneReader {
             }
         }
     }
-
-    /// The page's next message; while `busy`, as while a conversation's lane
-    /// handles the last one, none: the page's next messages wait in the
-    /// lane's credit for the reads once it is not busy.
-    pub async fn next_unless_busy(&mut self, busy: bool) -> Option<LaneMessage> {
-        if busy {
-            return std::future::pending().await;
-        }
-        self.next().await
-    }
 }
 
 /// A duration as the integer `_ms` fields of the log hold it.

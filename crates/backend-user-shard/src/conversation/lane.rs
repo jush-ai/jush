@@ -22,6 +22,22 @@
 //!
 //! A message that is not JSON closes the lane.
 //!
+//! # Its two halves
+//!
+//! The lane reads the page and writes to it at once, and neither half waits
+//! for the other:
+//!
+//! ```text
+//! page ──► reading: one frame at a time ──► the agent
+//!             │ replies, what it follows       │ outbox
+//!             ▼                                ▼
+//! page ◄── writing ◄── the conversation's own frames, once read
+//! ```
+//!
+//! So a stop reaches the agent, and the page sees the agent idle, while the
+//! lane still reads the conversation's metadata or the page is slow to take
+//! what it was sent.
+//!
 //! # The conversation's own frames
 //!
 //! Beside the agents' frames, the lane sends what the backend keeps of the
@@ -76,7 +92,7 @@ use jush_agent_store::media::HeldMedia;
 use jush_backend_database::StorageError;
 use jush_backend_database::conversation_index::ConversationRecord;
 use jush_backend_page_sync::Part;
-use jush_backend_database::conversation_attachments::uploaded_after;
+use jush_backend_database::conversation_attachments::{AttachmentRow, uploaded_after};
 use jush_conversation_lane_protocol::{
     SteerOutcome, Follow, Followed,
     ClientContent, ClientFrame, ClientFrameKind, EditOutcome, FrameError, Refusal,
@@ -85,12 +101,14 @@ use jush_conversation_lane_protocol::{
 use jush_device_interface::RpcPort;
 use jush_shared_gates::{GateLease, Purpose};
 use jush_shared_types::{Block, BlockId, TurnId, UserContentBlock};
-use jush_web_api_protocol::conversations::{ConversationFrame, FirstMessageAnswer};
-use jush_web_api_protocol::drafts::{ATTACHMENT_MARK, DraftFile};
-use jush_web_api_protocol::saved::SavedMessage;
+use jush_web_api_protocol::conversations::{ConversationFrame, ConversationMetadata, ConversationShares, FirstMessageAnswer};
+use jush_web_api_protocol::drafts::{ATTACHMENT_MARK, ConversationDraft, DraftFile};
+use jush_web_api_protocol::saved::{SavedListing, SavedMessage};
+use jush_web_api_protocol::workflows::ConversationWorkflowList;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
 use futures_util::future::LocalBoxFuture;
+use tokio::sync::{mpsc, oneshot};
 
 use super::attachment_facts::StreamedText;
 use super::metadata_changes;
@@ -144,22 +162,46 @@ pub(crate) struct LaneAnswer {
     pub(crate) sent: Vec<ServerFrame>,
 }
 
-/// What handling one message came to.
+/// What handling one frame came to.
 enum Handled {
     /// The frame reached its session, or the backend refused it with these
     /// frames.
     Replies(Vec<ServerFrame>),
-    /// A frame that follows or ends following values: the lane applies
-    /// `own`, what it follows itself, then `frame`, the rest, is handled.
-    Following { own: OwnFollows, frame: Option<ClientFrame> },
     /// An `open` reached the tree, which answers it with `opened`.
     Opened { replies: Vec<ServerFrame> },
     /// The backend refused an `open` with these frames, as a conversation
     /// with no model yet is: the lane answers `opened` after them, since
     /// the page still reads the conversation and follows its changes.
     OpenRefused { replies: Vec<ServerFrame> },
-    /// The message is not JSON: the lane closes.
-    NotJson,
+}
+
+/// What the lane's reading half hands its writing half.
+enum ToPage {
+    /// The backend's own answers to a frame.
+    Replies(Vec<ServerFrame>),
+    /// What a frame changes of what the lane follows itself; `shown`, an
+    /// `open`'s, hears once the page was sent what it lacked of it.
+    Follows { own: OwnFollows, shown: Option<oneshot::Sender<()>> },
+}
+
+/// The conversation as the lane reads it for its page: each value the page
+/// follows, and what is newer than the page holds.
+struct Current {
+    metadata: Option<ConversationMetadata>,
+    /// The number of the conversation's latest attachment.
+    last_attachment: u64,
+    saved: Option<SavedListing>,
+    workflows: Option<ConversationWorkflowList>,
+    shares: Option<ConversationShares>,
+    draft: Option<ConversationDraft>,
+    uploaded: Vec<AttachmentRow>,
+}
+
+/// A read of the conversation for the page, under way.
+struct Showing<'a> {
+    read: LocalBoxFuture<'a, Option<Current>>,
+    /// Who hears once the page was sent what the read found.
+    shown: Option<oneshot::Sender<()>>,
 }
 
 /// What a frame changes of what the lane follows itself: the conversation's
@@ -176,10 +218,29 @@ struct OwnFollows {
 }
 
 impl OwnFollows {
-    /// Splits `follows` into what the lane follows itself, and the rest,
-    /// which the agents' connection follows.
-    fn split(follows: Vec<Follow>) -> (Vec<Follow>, Vec<Follow>) {
-        follows.into_iter().partition(|follow| is_own(&follow.value))
+    /// Splits `frame` into what it changes of what the lane follows itself,
+    /// and the frame the agents' connection takes: an `open` is both, and a
+    /// frame that follows or ends following a value is one of them.
+    fn split(frame: ClientFrame) -> (Option<Self>, Option<ClientFrame>) {
+        match frame {
+            ClientFrame::Open { draft, follows, understands } => {
+                let (own, rest) = follows.into_iter().partition(|follow| is_own(&follow.value));
+                let own = Self {
+                    opening: Some(draft.unwrap_or(0)),
+                    changes: Some(understands.contains(&Understood::MetadataChanged)),
+                    follow: own,
+                    unfollow: Vec::new(),
+                };
+                (Some(own), Some(ClientFrame::Open { draft, follows: rest, understands }))
+            }
+            ClientFrame::Follow(follow) if is_own(&follow.value) => {
+                (Some(Self { follow: vec![follow], ..Self::default() }), None)
+            }
+            ClientFrame::Unfollow { value } if is_own(&value) => {
+                (Some(Self { unfollow: vec![value], ..Self::default() }), None)
+            }
+            frame => (None, Some(frame)),
+        }
     }
 }
 
@@ -278,8 +339,8 @@ impl Shard {
     /// closes.
     ///
     /// - A frame the lane has handed to the agent is handled to its end, even
-    ///   when the shard closes meanwhile; until then, the outbox's frames keep
-    ///   flowing to the page.
+    ///   when the shard closes meanwhile. The page's next message waits until
+    ///   then in the lane's credit.
     /// - The lane ends with its connection, which ends with the session it
     ///   opened with.
     pub async fn serve_conversation_lane(
@@ -304,85 +365,78 @@ impl Shard {
             conversation: id.clone(),
         });
         let (connection, mut frames) = self.agent().connect(root_of(&id), resolver.clone());
-        let mut handling: Option<LocalBoxFuture<'_, Handled>> = None;
+        // One waits at most, so a page that sends without reading is read no
+        // further than the replies it has not taken.
+        let (to_page, mut from_reading) = mpsc::channel(1);
+        let mut handling: Option<LocalBoxFuture<'_, bool>> = None;
         let mut shown = Shown::default();
         let mut streamed = StreamedText::default();
-        let relay = async {
-            'relay: loop {
-                let busy = handling.is_some();
-                // The page's own frames come first, in this order, so a
-                // burst of what the agent says never holds back what the page
-                // asked for.
+        let reading = async {
+            loop {
+                let text = match stream.next().await {
+                    Some(LaneMessage::Text(text)) => text,
+                    Some(LaneMessage::Binary(_)) => break Ending::NotJson,
+                    None => break Ending::Gone,
+                };
+                let (shard, id, connection, to_page) = (&self, &id, &connection, &to_page);
+                let is_json = handling
+                    .insert(Box::pin(async move { shard.handle_message(id, connection, &text, to_page).await }))
+                    .await;
+                handling = None;
+                if !is_json {
+                    break Ending::NotJson;
+                }
+            }
+        };
+        let writing = async {
+            let mut showing: Option<Showing<'_>> = None;
+            loop {
                 tokio::select! {
                     biased;
-                    handled = async { handling.as_mut().expect("the branch runs only while a frame is handled").await },
-                        if handling.is_some() =>
+                    current = async { showing.as_mut().expect("the branch runs only while a read is under way").read.as_mut().await },
+                        if showing.is_some() =>
                     {
-                        handling = None;
-                        let replies = match handled {
-                            Handled::Replies(replies) => replies,
-                            Handled::Following { own, frame } => {
-                                let opening = own.opening.is_some();
-                                shown.apply(own);
-                                // The values the page follows are compared with
-                                // what it holds before the frame is handled, and
-                                // the attachments its open holds are noted.
-                                if !self.show_conversation(&id, &mut page, &mut shown, opening).await {
-                                    break 'relay Ending::Gone;
-                                }
-                                let Some(frame) = frame else {
-                                    continue 'relay;
-                                };
-                                let shard = self.clone();
-                                let connection = &connection;
-                                let id = id.clone();
-                                handling = Some(Box::pin(async move {
-                                    shard.handle_frame(&id, connection, frame).await
-                                }));
-                                continue 'relay;
-                            }
-                            Handled::Opened { replies } => replies,
-                            Handled::OpenRefused { mut replies } => {
-                                replies.push(ServerFrame::Opened);
-                                replies
-                            }
-                            Handled::NotJson => break Ending::NotJson,
-                        };
-                        for reply in replies {
-                            if !self.send_frame(&id, &mut page, &mut streamed, reply).await {
-                                break 'relay Ending::Gone;
-                            }
-                        }
-                    }
-                    // While a frame is handled, the page's next message
-                    // waits for its turn in the lane's credit.
-                    message = stream.next_unless_busy(busy) => match message {
-                        Some(LaneMessage::Text(text)) => {
-                            let shard = self.clone();
-                            let connection = &connection;
-                            let id = id.clone();
-                            handling = Some(Box::pin(async move {
-                                shard.handle_message(&id, connection, text.as_str()).await
-                            }));
-                        }
-                        Some(LaneMessage::Binary(_)) => break Ending::NotJson,
-                        None => break Ending::Gone,
-                    },
-                    // What changed in the conversation's metadata comes before
-                    // the agent's frames, which never go quiet while it says
-                    // something: the marks coalesce, so this takes the agent no
-                    // more than one pass each time.
-                    () = watch.marked() => {
-                        watch.take();
-                        if shown.follows_any() && !self.show_conversation(&id, &mut page, &mut shown, false).await {
+                        let heard = showing.take().and_then(|showing| showing.shown);
+                        if let Some(current) = current
+                            && !send_current(&mut page, &mut shown, current).await
+                        {
                             break Ending::Gone;
                         }
+                        if let Some(heard) = heard {
+                            // The reading half waits for it, unless the lane ends.
+                            let _ = heard.send(());
+                        }
+                    }
+                    Some(message) = from_reading.recv() => match message {
+                        ToPage::Replies(replies) => {
+                            for reply in replies {
+                                if !self.send_frame(&id, &mut page, &mut streamed, reply).await {
+                                    return Ending::Gone;
+                                }
+                            }
+                        }
+                        // The read takes the place of one under way, which it
+                        // covers.
+                        ToPage::Follows { own, shown: heard } => {
+                            let opening = own.opening.is_some();
+                            shown.apply(own);
+                            showing = Some(Showing {
+                                read: self.read_current(&id, &shown, opening),
+                                shown: heard,
+                            });
+                        }
+                    },
+                    // The marks coalesce while a read is under way: the next
+                    // read finds all that changed meanwhile.
+                    () = watch.marked(), if showing.is_none() => {
+                        watch.take();
+                        showing = Some(Showing { read: self.read_current(&id, &shown, false), shown: None });
                     }
                     outgoing = frames.recv() => match outgoing {
                         Outgoing::Frames(step) => {
-                                // Every step the outbox holds goes in one
-                                // message, never a step in two: the page
-                                // applies a message as one change.
+                            // Every step the outbox holds goes in one
+                            // message, never a step in two: the page
+                            // applies a message as one change.
                             let mut batch = step;
                             let mut after = None;
                             while let Some(next) = frames.try_recv() {
@@ -411,14 +465,18 @@ impl Shard {
                 }
             }
         };
-        // The shard's close ends the relay wherever it waits, a send to a
+        // The shard's close ends both halves wherever they wait, a send to a
         // page that stopped reading included
         // (`crates/backend/src/backend.rs`).
         let ending = tokio::select! {
             biased;
             () = self.closed() => Ending::Closing,
-            ending = relay => ending,
+            ending = reading => ending,
+            ending = writing => ending,
         };
+        // What the reading half still hands over is dropped, so a frame that
+        // waits for the page to be shown a value waits no more.
+        drop(from_reading);
         // A frame that reached the agent is handled to its end: its session
         // may be in the middle of taking it. What it replies goes nowhere.
         if let Some(handled) = handling.take() {
@@ -469,7 +527,7 @@ impl Shard {
         let Some(files) = slot.file_gate().try_enter(Purpose::Demand) else {
             return Err("the conversation is being closed".to_owned());
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         let shard = self.this();
         let conversation = conversation.clone();
         self.tree_openers().spawn_local(async move {
@@ -582,7 +640,6 @@ impl Shard {
     ) -> LaneAnswer {
         let refused = match self.handle_frame(conversation, connection, frame).await {
             Handled::Replies(replies) | Handled::Opened { replies } | Handled::OpenRefused { replies } => replies,
-            Handled::Following { .. } | Handled::NotJson => Vec::new(),
         };
         let mut sent = Vec::new();
         while let Some(Outgoing::Frames(step)) = frames.try_recv() {
@@ -612,54 +669,59 @@ impl Shard {
     ///
     /// A refused edit answers its `edit_result`, and a refused removal its
     /// `remove_result`.
+    ///
+    /// False when the message is not JSON, which closes the lane.
     async fn handle_message(
         &self,
         conversation: &ConversationId,
         connection: &jush_agent_server::Connection<super::ShardDevices>,
         text: &str,
-    ) -> Handled {
-        match decode_client_frame(text) {
-            Ok(ClientFrame::Open { draft, follows, understands }) => {
-                let (own, rest) = OwnFollows::split(follows);
-                Handled::Following {
-                    own: OwnFollows {
-                        opening: Some(draft.unwrap_or(0)),
-                        changes: Some(understands.contains(&Understood::MetadataChanged)),
-                        follow: own,
-                        unfollow: Vec::new(),
-                    },
-                    frame: Some(ClientFrame::Open { draft, follows: rest, understands }),
-                }
+        to_page: &mpsc::Sender<ToPage>,
+    ) -> bool {
+        let frame = match decode_client_frame(text) {
+            Ok(frame) => frame,
+            Err(FrameError::NotJson(_)) => return false,
+            Err(FrameError::Invalid(error)) => {
+                let refused = refusal(ErrorCode::InvalidFrame, format!("Invalid client frame: {error}"));
+                // The writing half is gone only as the lane ends, when
+                // nothing reaches the page.
+                let _ = to_page.send(ToPage::Replies(vec![refused])).await;
+                return true;
             }
-            Ok(ClientFrame::Follow(follow)) if is_own(&follow.value) => Handled::Following {
-                own: OwnFollows {
-                    opening: None,
-                    changes: None,
-                    follow: vec![follow],
-                    unfollow: Vec::new(),
-                },
-                frame: None,
-            },
-            Ok(ClientFrame::Unfollow { value }) if is_own(&value) => Handled::Following {
-                own: OwnFollows {
-                    opening: None,
-                    changes: None,
-                    follow: Vec::new(),
-                    unfollow: vec![value],
-                },
-                frame: None,
-            },
-            Ok(frame) => self.handle_frame(conversation, connection, frame).await,
-            Err(FrameError::NotJson(_)) => Handled::NotJson,
-            Err(FrameError::Invalid(error)) => Handled::Replies(vec![refusal(
-                ErrorCode::InvalidFrame,
-                format!("Invalid client frame: {error}"),
-            )]),
+        };
+        let (own, frame) = OwnFollows::split(frame);
+        if let Some(own) = own {
+            // An `open` is handled once the values the page follows were
+            // compared with what it holds, and the attachments its open holds
+            // were noted. A frame that only follows holds back none after it.
+            let (shown, heard) = frame.is_some().then(oneshot::channel).unzip();
+            if to_page.send(ToPage::Follows { own, shown }).await.is_err() {
+                return true;
+            }
+            if let Some(heard) = heard
+                && heard.await.is_err()
+            {
+                return true;
+            }
         }
+        let Some(frame) = frame else {
+            return true;
+        };
+        let replies = match self.handle_frame(conversation, connection, frame).await {
+            Handled::Replies(replies) | Handled::Opened { replies } => replies,
+            Handled::OpenRefused { mut replies } => {
+                replies.push(ServerFrame::Opened);
+                replies
+            }
+        };
+        if !replies.is_empty() {
+            let _ = to_page.send(ToPage::Replies(replies)).await;
+        }
+        true
     }
 
     /// Handles `frame` to its end: an `open` once the page was shown the
-    /// conversation (`Handled::Opening`), any other at once.
+    /// conversation (`Handled::Opened`), any other at once.
     async fn handle_frame(
         &self,
         conversation: &ConversationId,
@@ -817,7 +879,8 @@ impl Shard {
 
     /// What the backend does before the agent sees `frame`:
     ///
-    /// - The conversation must not be archived, except to close it.
+    /// - The conversation must not be archived, except to close it or to stop
+    ///   what runs.
     /// - An `open` needs the model the conversation's record holds, of a provider
     ///   of the user's scope.
     /// - A `send` is activity in the conversation.
@@ -827,6 +890,17 @@ impl Shard {
         conversation: &ConversationId,
         frame: &ClientFrame,
     ) -> Result<Prepared, StorageError> {
+        // A stop asks nothing of the record, so it waits for no read of it: an
+        // archived conversation runs nothing.
+        if matches!(
+            frame,
+            ClientFrame::Abort {}
+                | ClientFrame::AbortSubagents {}
+                | ClientFrame::AbortSubagent { .. }
+                | ClientFrame::ShellAbort { .. }
+        ) {
+            return Ok(Prepared::Deliver);
+        }
         let services = self.services();
         let record = services.control.conversation(conversation.clone()).await?;
         let Some(record) = record.filter(|record| record.owner == *self.user()) else {
@@ -1036,27 +1110,25 @@ impl Shard {
         }
     }
 
-    /// Sends the page what it follows of the conversation itself that differs
-    /// from what it holds, in one message: its metadata and each list, whole,
-    /// with their entity tags, when the tag differs from the page's; its
-    /// draft when newer than the page's; and the attachments agents uploaded
-    /// since its open.
+    /// Reads what a page that holds `shown` follows of the conversation
+    /// itself: its metadata and each list, its draft when newer than the
+    /// page's, and the attachments agents uploaded since the page's open, none
+    /// with `opening`, whose moment is the baseline.
     ///
-    /// With `opening`, the attachment the open's moment holds is taken as the
-    /// baseline. A failed read is logged and sends nothing, as the next change
-    /// sends what it read; false when the lane is gone.
-    async fn show_conversation(
-        &self,
-        conversation: &ConversationId,
-        page: &mut Lane,
-        shown: &mut Shown,
+    /// None when the page follows nothing, the conversation is gone, or a read
+    /// failed, which is logged: the next change reads it again.
+    fn read_current<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        shown: &Shown,
         opening: bool,
-    ) -> bool {
-        if !shown.follows_any() {
-            return true;
-        }
-        let services = self.services();
-        let read = async {
+    ) -> LocalBoxFuture<'a, Option<Current>> {
+        let follows = shown.follows_any();
+        let (metadata, saved) = (shown.metadata.is_some(), shown.saved.is_some());
+        let (workflows, shares) = (shown.workflows.is_some(), shown.shares.is_some());
+        let (held_draft, held_attachment) = (shown.draft, shown.attached_through.filter(|_| !opening));
+        let read = async move {
+            let services = self.services();
             let Some(record) = services
                 .control
                 .conversation(conversation.clone())
@@ -1068,126 +1140,133 @@ impl Shard {
             let draft_revision = record.draft_revision;
             // The metadata costs far more than the one fact of it that every
             // lane needs, so it is built only for a page that follows it.
-            let (metadata, last_attachment) = match shown.metadata {
-                Some(_) => {
+            let (metadata, last_attachment) = match metadata {
+                true => {
                     let metadata = self.conversation_metadata(record).await?;
                     let last_attachment = metadata.last_attachment;
                     (Some(metadata), last_attachment)
                 }
-                None => (None, self.summary_facts(conversation).await.last_attachment),
+                false => (None, self.summary_facts(conversation).await.last_attachment),
             };
-            let saved = match shown.saved {
-                Some(_) => Some(services.control.saved_listing(conversation.clone()).await?),
-                None => None,
+            let saved = match saved {
+                true => Some(services.control.saved_listing(conversation.clone()).await?),
+                false => None,
             };
-            let workflows = match shown.workflows {
-                Some(_) => Some(self.conversation_workflows(conversation).await),
-                None => None,
+            let workflows = match workflows {
+                true => Some(self.conversation_workflows(conversation).await),
+                false => None,
             };
-            let shares = match shown.shares {
-                Some(_) => Some(self.conversation_shares(conversation).await?),
-                None => None,
+            let shares = match shares {
+                true => Some(self.conversation_shares(conversation).await?),
+                false => None,
             };
-            let draft = if shown.draft.is_some_and(|held| draft_revision > held) {
-                Some(services.control.draft(conversation.clone()).await?)
-            } else {
-                None
+            let draft = match held_draft {
+                Some(held) if draft_revision > held => Some(services.control.draft(conversation.clone()).await?),
+                _ => None,
             };
-            let uploaded = match shown.attached_through {
-                Some(held) if !opening && last_attachment > held => services
+            let uploaded = match held_attachment {
+                Some(held) if last_attachment > held => services
                     .conversations
                     .read(conversation, move |connection| uploaded_after(connection, held))
                     .await?
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            Ok::<_, StorageError>(Some((metadata, last_attachment, saved, workflows, shares, draft, uploaded)))
+            Ok::<_, StorageError>(Some(Current { metadata, last_attachment, saved, workflows, shares, draft, uploaded }))
         };
-        let (metadata, last_attachment, saved, workflows, shares, draft, uploaded) = match read.await {
-            Ok(Some(read)) => read,
-            Ok(None) => return true,
-            Err(error) => {
+        Box::pin(async move {
+            if !follows {
+                return None;
+            }
+            read.await.unwrap_or_else(|error| {
                 tracing::warn!(
                     event = "conversation_view.read_failed",
                     %conversation,
                     error = &error as &dyn std::error::Error,
                     "what a page shows of a conversation was not read"
                 );
-                return true;
-            }
-        };
-        let mut frames = Vec::new();
-        shown.attached_through = Some(last_attachment);
-        if let (Some(held), Some(metadata)) = (&mut shown.metadata, metadata) {
-            let etag = etag_of(&metadata);
-            // The digests of a metadata the page holds already are kept; a
-            // page that takes only the whole metadata needs none.
-            let unknown = *held != etag || shown.metadata_digests.is_none();
-            let now = (shown.understands_changes && unknown).then(|| {
-                let serde_json::Value::Object(fields) =
-                    serde_json::to_value(&metadata).expect("the metadata serializes to JSON")
-                else {
-                    unreachable!("the metadata serializes to a JSON object");
-                };
-                let digests = metadata_changes::Digests::of(&fields);
-                (fields, digests)
-            });
-            if *held != etag {
-                let changes = match (&shown.metadata_digests, &now) {
-                    (Some(before), Some((fields, digests))) => before.changes(digests, fields),
-                    _ => None,
-                };
-                let base = std::mem::replace(held, etag.clone());
-                frames.push(match changes {
-                    Some(fields) => ConversationFrame::MetadataChanged { base, etag, fields },
-                    None => ConversationFrame::Conversation {
-                        metadata: Box::new(metadata),
-                        etag,
-                    },
-                });
-            }
-            if let Some((_, digests)) = now {
-                shown.metadata_digests = Some(digests);
-            }
-        }
-        if let (Some(held), Some(saved)) = (&mut shown.saved, saved) {
-            let etag = etag_of(&saved);
-            if *held != etag {
-                held.clone_from(&etag);
-                frames.push(ConversationFrame::Saved { saved, etag });
-            }
-        }
-        if let (Some(held), Some(workflows)) = (&mut shown.workflows, workflows) {
-            let etag = etag_of(&workflows);
-            if *held != etag {
-                held.clone_from(&etag);
-                frames.push(ConversationFrame::Workflows { workflows, etag });
-            }
-        }
-        if let (Some(held), Some(shares)) = (&mut shown.shares, shares) {
-            let etag = etag_of(&shares);
-            if *held != etag {
-                held.clone_from(&etag);
-                frames.push(ConversationFrame::Shares { shares, etag });
-            }
-        }
-        if let Some(draft) = draft {
-            shown.draft = Some(draft.revision);
-            frames.push(ConversationFrame::Draft { draft });
-        }
-        if !uploaded.is_empty() {
-            frames.push(ConversationFrame::Attachments {
-                attachments: uploaded.into_iter().map(|row| row.description()).collect(),
-            });
-        }
-        if frames.is_empty() {
-            return true;
-        }
-        // The frames' types serialize as JSON objects, which serde_json
-        // never refuses.
-        let text = serde_json::to_string(&frames).expect("a conversation frame serializes to JSON");
-        page.send(text).await.is_ok()
+                None
+            })
+        })
     }
+}
+
+/// Sends the page what of `current` differs from what it holds, `shown`, in
+/// one message: the metadata and each list with their entity tags, the draft
+/// and the attachments; false when the lane is gone.
+async fn send_current(page: &mut Lane, shown: &mut Shown, current: Current) -> bool {
+    let Current { metadata, last_attachment, saved, workflows, shares, draft, uploaded } = current;
+    let mut frames = Vec::new();
+    shown.attached_through = Some(last_attachment);
+    if let (Some(held), Some(metadata)) = (&mut shown.metadata, metadata) {
+        let etag = etag_of(&metadata);
+        // The digests of a metadata the page holds already are kept; a
+        // page that takes only the whole metadata needs none.
+        let unknown = *held != etag || shown.metadata_digests.is_none();
+        let now = (shown.understands_changes && unknown).then(|| {
+            let serde_json::Value::Object(fields) =
+                serde_json::to_value(&metadata).expect("the metadata serializes to JSON")
+            else {
+                unreachable!("the metadata serializes to a JSON object");
+            };
+            let digests = metadata_changes::Digests::of(&fields);
+            (fields, digests)
+        });
+        if *held != etag {
+            let changes = match (&shown.metadata_digests, &now) {
+                (Some(before), Some((fields, digests))) => before.changes(digests, fields),
+                _ => None,
+            };
+            let base = std::mem::replace(held, etag.clone());
+            frames.push(match changes {
+                Some(fields) => ConversationFrame::MetadataChanged { base, etag, fields },
+                None => ConversationFrame::Conversation {
+                    metadata: Box::new(metadata),
+                    etag,
+                },
+            });
+        }
+        if let Some((_, digests)) = now {
+            shown.metadata_digests = Some(digests);
+        }
+    }
+    if let (Some(held), Some(saved)) = (&mut shown.saved, saved) {
+        let etag = etag_of(&saved);
+        if *held != etag {
+            held.clone_from(&etag);
+            frames.push(ConversationFrame::Saved { saved, etag });
+        }
+    }
+    if let (Some(held), Some(workflows)) = (&mut shown.workflows, workflows) {
+        let etag = etag_of(&workflows);
+        if *held != etag {
+            held.clone_from(&etag);
+            frames.push(ConversationFrame::Workflows { workflows, etag });
+        }
+    }
+    if let (Some(held), Some(shares)) = (&mut shown.shares, shares) {
+        let etag = etag_of(&shares);
+        if *held != etag {
+            held.clone_from(&etag);
+            frames.push(ConversationFrame::Shares { shares, etag });
+        }
+    }
+    if let Some(draft) = draft {
+        shown.draft = Some(draft.revision);
+        frames.push(ConversationFrame::Draft { draft });
+    }
+    if !uploaded.is_empty() {
+        frames.push(ConversationFrame::Attachments {
+            attachments: uploaded.into_iter().map(|row| row.description()).collect(),
+        });
+    }
+    if frames.is_empty() {
+        return true;
+    }
+    // The frames' types serialize as JSON objects, which serde_json
+    // never refuses.
+    let text = serde_json::to_string(&frames).expect("a conversation frame serializes to JSON");
+    page.send(text).await.is_ok()
 }
 
 /// What the backend decided about a frame before the agent sees it.
