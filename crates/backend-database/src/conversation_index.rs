@@ -88,6 +88,21 @@ pub struct ConversationRecord {
     pub pool: Option<PoolMemberSummary>,
 }
 
+/// A conversation by its name alone ([`ControlService::every_conversation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedConversation {
+    pub id: ConversationId,
+    /// None while the title is the placeholder.
+    pub title: Option<String>,
+    pub archived: bool,
+}
+
+impl From<ConversationRecord> for NamedConversation {
+    fn from(record: ConversationRecord) -> Self {
+        Self { archived: record.archived(), id: record.id, title: record.title }
+    }
+}
+
 impl ConversationRecord {
     /// Whether it is archived.
     pub fn archived(&self) -> bool {
@@ -638,24 +653,35 @@ impl ControlService {
         .await
     }
 
-    /// Every conversation id of `owner` (top-level and subagent conversations
-    /// alike), for runner scratch-directory retention across reconnects.
-    pub async fn all_conversation_ids(
+    /// Every conversation of `owner`, the archived ones and the subagents'
+    /// included, the most recently active first: what covers all a user keeps
+    /// reads, as the search index and a device's folders do. The lists a page
+    /// shows leave subagents out ([`Self::conversations`]).
+    pub async fn every_conversation(
         &self,
         owner: UserId,
-    ) -> Result<Vec<ConversationId>, StorageError> {
+    ) -> Result<Vec<NamedConversation>, StorageError> {
         self.call(move |connection, _| {
-            let mut statement = connection.prepare("SELECT id FROM conversations WHERE user_id = ?1")?;
+            let mut statement = connection.prepare_cached(
+                "SELECT id, title, title_origin, archived_at IS NOT NULL AS archived
+                 FROM conversations
+                 WHERE user_id = ?1
+                 ORDER BY updated_at DESC, id",
+            )?;
             let mut rows = statement.query([owner.as_str()])?;
-            let mut ids = Vec::new();
+            let mut named = Vec::new();
             while let Some(row) = rows.next()? {
-                ids.push(decode(
-                    "conversations",
-                    "id",
-                    ConversationId::try_from(row.get::<_, String>(0)?),
-                )?);
+                named.push(NamedConversation {
+                    id: decode(
+                        "conversations",
+                        "id",
+                        ConversationId::try_from(row.get::<_, String>("id")?),
+                    )?,
+                    title: title_row(row)?,
+                    archived: row.get("archived")?,
+                });
             }
-            Ok(ids)
+            Ok(named)
         })
         .await
     }

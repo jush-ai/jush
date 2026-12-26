@@ -704,10 +704,11 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         );
         assert_eq!(rec_c2.number, 4);
 
-        // all_conversation_ids includes subagents for runner scratch retention.
-        let all_ids = control.all_conversation_ids(user.id.clone()).await.unwrap();
-        assert!(all_ids.contains(&sub_a1));
-        assert!(all_ids.contains(&sub_c1));
+        // Every conversation includes subagents, by the title each was given.
+        let every = control.every_conversation(user.id.clone()).await.unwrap();
+        let titled = |id: &ConversationId| every.iter().find(|named| named.id == *id).and_then(|named| named.title.as_deref());
+        assert_eq!(titled(&sub_a1), Some("Audit parser"));
+        assert_eq!(titled(&sub_c1), Some("Cloud task C"));
 
         // Subagents stay hidden from sidebar lists while directly fetchable by id.
         let listed_ids: HashSet<_> = control

@@ -47,7 +47,7 @@ use std::rc::Rc;
 
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
-use jush_backend_database::conversation_index::ConversationRecord;
+use jush_backend_database::conversation_index::{ConversationRecord, NamedConversation};
 use jush_backend_database::search::{Found, HistoryQuery, IndexedConversation, SearchKind, TranscriptChange, match_line, title_ranges};
 use jush_backend_database::tree;
 use jush_web_api_protocol::ids::WorkspaceId;
@@ -165,7 +165,7 @@ impl Shard {
                 // A failed read leaves the index behind the conversation, so the
                 // next save, or the next start, reads it whole again.
                 let caught_up = match services.control.conversation(id.clone()).await {
-                    Ok(record) => shard.catch_up(&id, record, true).await,
+                    Ok(record) => shard.catch_up(&id, shard.owned(record), true).await,
                     Err(error) => Err(error),
                 };
                 report_catch_up(&id, caught_up);
@@ -191,7 +191,7 @@ impl Shard {
                 let indexed = match record {
                     Ok(record) => {
                         let _turn = shard.search_indexer().turns.acquire(id.clone()).await;
-                        shard.catch_up(&id, record, false).await
+                        shard.catch_up(&id, shard.owned(record), false).await
                     }
                     Err(error) => Err(error),
                 };
@@ -208,10 +208,15 @@ impl Shard {
         });
     }
 
-    /// Brings the index's rows of the conversation `id` in step with `record`, its
-    /// record now, in the conversation's indexing turn, which the caller holds.
+    /// The conversation `record` names, when it is the user's.
+    fn owned(&self, record: Option<ConversationRecord>) -> Option<NamedConversation> {
+        record.filter(|record| record.owner == *self.user()).map(NamedConversation::from)
+    }
+
+    /// Brings the index's rows of the conversation `id` in step with what it is
+    /// now, `named`, in the conversation's indexing turn, which the caller holds.
     ///
-    /// - The rows are removed when the conversation is gone or not the user's.
+    /// - The rows are removed when the user has no such conversation.
     /// - The conversation is read whole when the index does not hold it, or, with
     ///   `versions`, holds any agent's transcript at another saved version than it
     ///   has.
@@ -219,24 +224,24 @@ impl Shard {
     async fn catch_up(
         &self,
         id: &ConversationId,
-        record: Option<ConversationRecord>,
+        named: Option<NamedConversation>,
         versions: bool,
     ) -> Result<(), StorageError> {
         let services = self.services();
         let user = self.user();
-        let Some(record) = record.filter(|record| record.owner == *user) else {
+        let Some(named) = named else {
             return services.search.remove_conversation(user, id).await;
         };
         // The placeholder holds no words, which no query finds.
-        let title = record.title.unwrap_or_default();
-        let indexed = services.search.indexed(user, &record.id).await?;
+        let title = named.title.unwrap_or_default();
+        let indexed = services.search.indexed(user, &named.id).await?;
         let whole = match &indexed {
             None => true,
             Some(_) if !versions => false,
             Some(indexed) => {
                 let versions = services
                     .conversations
-                    .read(&record.id, tree::search_versions)
+                    .read(&named.id, tree::search_versions)
                     .await?
                     .unwrap_or_default();
                 indexed.versions != versions
@@ -244,30 +249,31 @@ impl Shard {
         };
         if !whole {
             if indexed.is_some_and(|indexed| indexed.title != title) {
-                services.search.retitle(user, &record.id, title).await?;
+                services.search.retitle(user, &named.id, title).await?;
             }
             return Ok(());
         }
         let _whole = self.search_indexer().whole.lock().await;
         // The saves waiting so far committed before the read below, which
         // holds them; one that commits later is applied after it.
-        if let Some(waiting) = self.search_indexer().saves.borrow_mut().get_mut(&record.id) {
+        if let Some(waiting) = self.search_indexer().saves.borrow_mut().get_mut(&named.id) {
             waiting.clear();
         }
         let agents = services
             .conversations
-            .read(&record.id, tree::search_texts)
+            .read(&named.id, tree::search_texts)
             .await?
             .unwrap_or_default();
         let conversation = IndexedConversation { title, agents };
-        services.search.index(user, &record.id, conversation).await
+        services.search.index(user, &named.id, conversation).await
     }
 
     /// Brings every conversation of the user's in step, in the background, at
     /// start and after the index is reset.
     ///
-    /// It covers each of the user's conversations, the most recently active first,
-    /// and then the rows of any conversation that is gone. An index built again is
+    /// It covers each of the user's conversations, the subagents' included, whose
+    /// own history an agent searches, the most recently active first, and then
+    /// the rows of any conversation that is gone. An index built again is
     /// empty, so this fills it. Asked for while it runs, it runs once more after.
     pub(crate) async fn catch_up_everything(self: Rc<Self>) {
         let indexer = self.search_indexer();
@@ -297,24 +303,25 @@ impl Shard {
     async fn index_everything(&self) -> Result<(), StorageError> {
         let services = self.services();
         let user = self.user();
-        let mut records = services.control.conversations(user.clone(), None).await?;
-        records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let conversations = services.control.every_conversation(user.clone()).await?;
         // The index holds each conversation under its record's spelling.
         let present: HashSet<ConversationId> =
-            records.iter().map(|record| record.id.clone()).collect();
-        for record in records {
+            conversations.iter().map(|named| named.id.clone()).collect();
+        for named in conversations {
             if self.is_closing() {
                 return Ok(());
             }
-            let id = record.id.clone();
+            let id = named.id.clone();
             let _turn = self.search_indexer().turns.acquire(id.clone()).await;
-            let caught_up = self.catch_up(&id, Some(record), true).await;
+            let caught_up = self.catch_up(&id, Some(named), true).await;
             report_catch_up(&id, caught_up);
         }
         for id in services.search.conversations(user).await? {
             if !present.contains(&id) {
                 let _turn = self.search_indexer().turns.acquire(id.clone()).await;
-                let caught_up = self.catch_up(&id, None, true).await;
+                // One made since the list was read is not gone.
+                let named = self.owned(services.control.conversation(id.clone()).await?);
+                let caught_up = self.catch_up(&id, named, true).await;
                 report_catch_up(&id, caught_up);
             }
         }

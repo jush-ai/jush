@@ -234,10 +234,10 @@ impl Shard {
             let conversations = match self
                 .services()
                 .control
-                .all_conversation_ids(self.user().clone())
+                .every_conversation(self.user().clone())
                 .await
             {
-                Ok(conversations) => conversations.iter().map(ToString::to_string).collect(),
+                Ok(conversations) => conversations.iter().map(|named| named.id.to_string()).collect(),
                 Err(error) => {
                     tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's conversations could not be read");
                     return;
