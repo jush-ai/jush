@@ -69,6 +69,15 @@
 //! speed optimizations `"s"` keeps, and the runner's utilities run searches and
 //! sorts in process.
 //!
+//! The server's programs build without link-time optimization across crates
+//! (`lto = false`, which still optimizes within each crate): only servers
+//! download them, and the backend is the largest program by far. With every
+//! dependency cached their build took 6m48s instead of 12m03s on GitHub's x64
+//! Linux machine, and the backend grew from 108.3 to 113.2 MB. In six
+//! interleaved runs of each on one machine it started and ran conversations as
+//! fast, answered requests in 1 to 4% more time at the median, and used 2 to
+//! 10% more processor time for them, most for the shortest, 0.01 ms each.
+//!
 //! **Debug symbols.** The symbols are kept beside the release instead, one
 //! debug file per executable and target, published with the release's assets
 //! and never shipped to a device, so a crash's addresses from a stripped runner
@@ -140,6 +149,9 @@ const LINUX_PROFILE: [(&str, &str); 2] = [
     ("CARGO_PROFILE_RELEASE_STRIP", "false"),
     ("CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO", "off"),
 ];
+/// The release profile of the server's programs, which build apart from the
+/// device programs.
+const SERVER_PROFILE: [(&str, &str); 1] = [("CARGO_PROFILE_RELEASE_LTO", "false")];
 
 #[derive(clap::Args)]
 pub struct Options {
@@ -545,10 +557,17 @@ impl Build<'_> {
         Some(flags)
     }
 
-    /// The settings of `target`'s build that change Cargo's release
-    /// profile: [`LINUX_PROFILE`] for a Linux executable's.
-    fn profile(target: &str) -> &'static [(&'static str, &'static str)] {
-        if linux(target) { &LINUX_PROFILE } else { &[] }
+    /// The settings of `target`'s build of `executables` that change Cargo's
+    /// release profile: [`LINUX_PROFILE`] for Linux executables, and
+    /// [`SERVER_PROFILE`] for the server's.
+    fn profile(
+        target: &str,
+        executables: &[Executable],
+    ) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let server = !executables.iter().any(|executable| executable.runs_on_device());
+        let linux = linux(target).then_some(LINUX_PROFILE);
+        let server = server.then_some(SERVER_PROFILE);
+        linux.into_iter().flatten().chain(server.into_iter().flatten())
     }
 
     /// The build with this machine's cross tools.
@@ -561,7 +580,7 @@ impl Build<'_> {
             .args(self.arguments(target, executables))
             .current_dir(self.repository)
             .envs(self.pins(target, executables))
-            .envs(Self::profile(target).iter().copied())
+            .envs(Self::profile(target, executables))
             .env("CARGO_TARGET_DIR", self.artifacts)
             .env("XWIN_CACHE_DIR", Self::xwin_cache(self.repository));
         match self.rustflags(target, self.repository) {
@@ -592,7 +611,7 @@ impl Build<'_> {
         let mut environment: Vec<(&str, OsString)> = self
             .pins(target, executables)
             .into_iter()
-            .chain(Self::profile(target).iter().copied())
+            .chain(Self::profile(target, executables))
             .map(|(name, value)| (name, value.into()))
             .collect();
         environment.push(("CARGO_TARGET_DIR", CONTAINER_ARTIFACTS.into()));
