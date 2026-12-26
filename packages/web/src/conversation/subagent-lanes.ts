@@ -7,6 +7,8 @@ import {
   resetTranscript,
   type ClientSessionEvent,
 } from '@jush-ai/web-ui/transport/protocol'
+import { waitToReconnect, type ReconnectWait } from '@jush-ai/web-ui/transport/liveness'
+import { OPEN_TIMEOUT_MS } from '@jush-ai/web-ui/agent/conversation-runtime'
 import { boundedHistory } from '@jush-ai/web-ui/agent/history'
 import { followFrame, isTerminalRunning, parseScopedCommandId, scopedCommandId } from '@jush-ai/web-ui/agent/terminals'
 import { withAdded } from '@jush-ai/web-ui/infra/keep-same'
@@ -22,7 +24,10 @@ interface ChildStream {
   controller: AbortController
   client?: ConversationClient
   caughtUp: boolean
-  retryTimer?: ReturnType<typeof setTimeout>
+  /** The attempts that failed in a row, which the wait before the next grows with. */
+  failures: number
+  /** The wait before the next attempt; null while none waits. */
+  retry: ReconnectWait | null
 }
 
 export interface SubagentLaneDeps {
@@ -43,8 +48,6 @@ export interface SubagentLanesController {
   dispose: () => void
 }
 
-const RECONNECT_DELAY_MS = 1_500
-
 /**
  * Streams independent subagent conversations into a parent conversation's
  * `subagents` records for the Agents window.
@@ -52,12 +55,22 @@ const RECONNECT_DELAY_MS = 1_500
  * Running subagents open their own `/lanes/conversation/<childId>` lane so
  * tokens, tool calls, terminals, context usage, and cache charts stream live.
  * Finished subagents perform a single REST transcript read with no WebSocket.
+ *
+ * The subagents start one at a time, in the order they are wanted, so that a
+ * conversation with many of them does not crowd the backend. One whose first
+ * attempt failed, or was not answered in time, does not hold the next back: it
+ * tries again after the page's reconnect waits. The subagent the window shows
+ * starts at once.
  */
 export function createSubagentLanes(
   parent: Conversation,
   deps: SubagentLaneDeps,
 ): SubagentLanesController {
   const streams = new Map<string, ChildStream>()
+  /** The subagents the page wants, and those of them that wait to start. */
+  let wantedNow = new Set<string>()
+  const waiting: string[] = []
+  let starting = false
   const version = ref(0)
 
   function bump(): void {
@@ -137,9 +150,9 @@ export function createSubagentLanes(
         parent.terminals.push(record)
       }
     } else if (event.type === 'disconnected') {
-      if (!stream.controller.signal.aborted && !deps.signal.aborted && agent.phase === 'running') {
+      if (holds(childId, stream)) {
         pageLog.info('subagent_lane.disconnected', { error: event.error.message }, childId)
-        scheduleReconnect(childId, stream)
+        tryAgain(childId, stream)
       }
     }
     updateLiveStatus(parent)
@@ -151,9 +164,7 @@ export function createSubagentLanes(
       return
     }
     streams.delete(childId)
-    if (stream.retryTimer !== undefined) {
-      clearTimeout(stream.retryTimer)
-    }
+    stream.retry?.cancel()
     stream.controller.abort()
     stream.client?.dispose()
     delete parent.requestOutputs[childId]
@@ -165,29 +176,27 @@ export function createSubagentLanes(
     updateLiveStatus(parent)
   }
 
-  function scheduleReconnect(childId: string, stream: ChildStream): void {
-    if (stream.retryTimer !== undefined) {
-      return
-    }
-    stream.retryTimer = setTimeout(() => {
-      stream.retryTimer = undefined
-      if (streams.get(childId) !== stream || stream.controller.signal.aborted || deps.signal.aborted) {
-        return
-      }
-      const agent = findAgent(childId)
-      if (!agent || agent.phase !== 'running') {
-        return
-      }
-      void openLiveClient(childId, stream)
-    }, RECONNECT_DELAY_MS)
+  /** Whether `stream` is still the one the subagent is followed by. */
+  function holds(childId: string, stream: ChildStream): boolean {
+    return streams.get(childId) === stream && !stream.controller.signal.aborted && !deps.signal.aborted
   }
 
-  async function openLiveClient(childId: string, stream: ChildStream): Promise<void> {
-    const client = stream.client
-    const agent = findAgent(childId)
-    if (!client || !agent || stream.controller.signal.aborted || deps.signal.aborted) {
+  /** Attempts `stream` again after the page's wait for its failures in a row, unless a wait for it runs. */
+  function tryAgain(childId: string, stream: ChildStream): void {
+    if (stream.retry !== null || !holds(childId, stream)) {
       return
     }
+    stream.failures += 1
+    stream.retry = waitToReconnect(stream.failures, () => {
+      stream.retry = null
+      if (holds(childId, stream)) {
+        void (stream.client ? openLive(childId, stream, stream.client) : readFinished(childId, stream))
+      }
+    })
+  }
+
+  /** One attempt to open a running subagent's lane; a failed one is tried again after a wait. */
+  async function openLive(childId: string, stream: ChildStream, client: ConversationClient): Promise<void> {
     try {
       await client.open({
         root: childId,
@@ -195,29 +204,25 @@ export function createSubagentLanes(
           const current = findAgent(childId)
           return current ? heldEdge(current.history) : undefined
         },
-        signal: stream.controller.signal,
+        signal: AbortSignal.any([stream.controller.signal, AbortSignal.timeout(OPEN_TIMEOUT_MS)]),
       })
-      if (streams.get(childId) === stream) {
+      if (holds(childId, stream)) {
+        stream.failures = 0
         stream.caughtUp = true
         bump()
       }
     } catch (error) {
-      if (streams.get(childId) === stream && !stream.controller.signal.aborted && !deps.signal.aborted) {
+      if (holds(childId, stream)) {
         const failure = error instanceof Error ? error : new Error(String(error))
         pageLog.info('subagent_lane.open_failed', { error: failure.message }, childId)
         client.disconnect(failure)
-        const current = findAgent(childId)
-        if (current?.phase === 'running') {
-          scheduleReconnect(childId, stream)
-        } else {
-          stream.caughtUp = true
-          bump()
-        }
+        tryAgain(childId, stream)
       }
     }
   }
 
-  function startLive(childId: string, round: number): void {
+  /** Follows a running subagent; resolves once its first attempt ended. */
+  function startLive(childId: string, round: number): Promise<void> {
     stopStream(childId)
     const controller = new AbortController()
     const client = createConversationClient(childId, {
@@ -264,6 +269,8 @@ export function createSubagentLanes(
       controller,
       client,
       caughtUp: false,
+      failures: 0,
+      retry: null,
     }
     streams.set(childId, stream)
     client.subscribe((event) => {
@@ -271,10 +278,11 @@ export function createSubagentLanes(
         applyChildEvent(childId, event, stream)
       }
     })
-    void openLiveClient(childId, stream)
+    return openLive(childId, stream, client)
   }
 
-  function startRestRead(childId: string, round: number): void {
+  /** Reads a finished subagent; resolves once its first attempt ended. */
+  function startRest(childId: string, round: number): Promise<void> {
     stopStream(childId)
     const controller = new AbortController()
     const stream: ChildStream = {
@@ -282,80 +290,91 @@ export function createSubagentLanes(
       round,
       controller,
       caughtUp: false,
+      failures: 0,
+      retry: null,
     }
     streams.set(childId, stream)
-    void (async () => {
-      try {
-        const page = await deps.readTranscript(childId, controller.signal, false)
-        if (streams.get(childId) !== stream || controller.signal.aborted || deps.signal.aborted) {
-          return
-        }
-        const agent = findAgent(childId)
-        if (!agent) {
-          return
-        }
-        const childAttachments = (parent.subagentAttachments[childId] ??= {})
-        describeAttachments({ attachmentDescriptions: childAttachments }, page.attachments ?? [])
-        const childReplyBlocks = (parent.subagentReplyBlocks[childId] ??= {})
-        describeReplyBlocks({ replyBlockFacts: childReplyBlocks }, page.replyBlocks ?? [])
-        agent.history = boundedHistory(resetTranscript(agent.history, page), agent)
-        agent.failures = withAdded(agent.failures, page.failures ?? {})
-        if (page.cacheChart) {
-          parent.charts[childId] = page.cacheChart
-        }
-        stream.caughtUp = true
-        bump()
-      } catch {
-        // Do not mark a failed REST read as caught up; schedule a retry while
-        // the child remains wanted, and drop from `streams` if it failed so
-        // subsequent syncs can also retry cleanly.
-        if (streams.get(childId) === stream && !controller.signal.aborted && !deps.signal.aborted) {
-          stream.retryTimer = setTimeout(() => {
-            stream.retryTimer = undefined
-            if (streams.get(childId) !== stream || controller.signal.aborted || deps.signal.aborted) {
-              return
-            }
-            const current = findAgent(childId)
-            if (current && current.phase !== 'running') {
-              startRestRead(childId, current.round)
-            } else {
-              streams.delete(childId)
-              bump()
-            }
-          }, RECONNECT_DELAY_MS)
-          bump()
-        }
+    return readFinished(childId, stream)
+  }
+
+  /** One attempt to read a finished subagent's transcript; a failed one is tried again after a wait. */
+  async function readFinished(childId: string, stream: ChildStream): Promise<void> {
+    let page: TranscriptRead
+    try {
+      page = await deps.readTranscript(childId, stream.controller.signal, false)
+    } catch {
+      tryAgain(childId, stream)
+      return
+    }
+    const agent = findAgent(childId)
+    if (!agent || !holds(childId, stream)) {
+      return
+    }
+    const childAttachments = (parent.subagentAttachments[childId] ??= {})
+    describeAttachments({ attachmentDescriptions: childAttachments }, page.attachments ?? [])
+    const childReplyBlocks = (parent.subagentReplyBlocks[childId] ??= {})
+    describeReplyBlocks({ replyBlockFacts: childReplyBlocks }, page.replyBlocks ?? [])
+    agent.history = boundedHistory(resetTranscript(agent.history, page), agent)
+    agent.failures = withAdded(agent.failures, page.failures ?? {})
+    if (page.cacheChart) {
+      parent.charts[childId] = page.cacheChart
+    }
+    stream.caughtUp = true
+    bump()
+  }
+
+  /**
+   * Follows the subagent when it runs and reads it once when it ended, a new
+   * round of it included, unless its stream does so already; resolves once
+   * the first attempt ended.
+   */
+  async function start(childId: string): Promise<void> {
+    const agent = findAgent(childId)
+    if (!agent || !wantedNow.has(childId)) {
+      return
+    }
+    const existing = streams.get(childId)
+    if (agent.phase === 'running') {
+      if (existing?.mode === 'live') {
+        existing.round = agent.round
+      } else {
+        await startLive(childId, agent.round)
       }
-    })()
+    } else if (existing?.mode !== 'rest' || existing.round !== agent.round) {
+      await startRest(childId, agent.round)
+    }
+  }
+
+  /** Starts the waiting subagents, each once the one before it ended its first attempt. */
+  async function startWaiting(): Promise<void> {
+    if (starting) {
+      return
+    }
+    starting = true
+    try {
+      for (let next = waiting.shift(); next !== undefined && !deps.signal.aborted; next = waiting.shift()) {
+        await start(next)
+      }
+    } finally {
+      starting = false
+    }
   }
 
   function sync(wanted: readonly string[]): void {
     if (deps.signal.aborted) {
       return
     }
-    const wantedSet = new Set(wanted)
+    wantedNow = new Set(wanted)
     for (const childId of [...streams.keys()]) {
-      if (!wantedSet.has(childId)) {
+      if (!wantedNow.has(childId)) {
         stopStream(childId)
       }
     }
-    for (const childId of wanted) {
-      const agent = findAgent(childId)
-      if (!agent) {
-        continue
-      }
-      const existing = streams.get(childId)
-      if (agent.phase === 'running') {
-        if (existing?.mode !== 'live') {
-          startLive(childId, agent.round)
-        } else {
-          existing.round = agent.round
-        }
-      } else if (!existing || existing.mode === 'live' || existing.round !== agent.round) {
-        // Ended subagent (or a new completed round): close live lane if any and read final transcript.
-        startRestRead(childId, agent.round)
-      }
+    waiting.splice(0, waiting.length, ...wanted.filter((childId) => childId !== parent.shownSubagent))
+    if (parent.shownSubagent !== null) {
+      void start(parent.shownSubagent)
     }
+    void startWaiting()
   }
 
   function caughtUp(childId: string): boolean {

@@ -142,7 +142,8 @@ export function waitingSince(entry: Pick<AgentEntry, 'waitedMs'>, receivedAt: nu
   return entry.waitedMs === null ? null : receivedAt - entry.waitedMs
 }
 
-const OPEN_TIMEOUT_MS = 30_000
+/** How long one attempt to open a conversation's lane, or a subagent's, may take before it counts as failed. */
+export const OPEN_TIMEOUT_MS = 30_000
 
 /** Resolves when `signal` aborts. */
 function aborted(signal: AbortSignal): Promise<void> {

@@ -2340,13 +2340,17 @@ export const useConversations = defineStore('conversations', () => {
       (now, before) => listChanged(conversation, now, before),
       { immediate: true },
     )
+    // The one shown is watched too: chosen while it waits, it starts at once.
     const stopChildLanes = watch(
-      () => wantedSubagents(conversation)
-        .filter((id) => childrenRead.has(id))
-        .map((id) => {
-          const agent = conversation.subagents.find((each) => each.id === id)
-          return `${id}:${agent?.phase ?? ''}:${agent?.round ?? 0}`
-        }),
+      () => [
+        conversation.shownSubagent,
+        ...wantedSubagents(conversation)
+          .filter((id) => childrenRead.has(id))
+          .map((id) => {
+            const agent = conversation.subagents.find((each) => each.id === id)
+            return `${id}:${agent?.phase ?? ''}:${agent?.round ?? 0}`
+          }),
+      ].join(' '),
       () => childLanes.sync(wantedSubagents(conversation).filter((id) => childrenRead.has(id))),
       { immediate: true },
     )

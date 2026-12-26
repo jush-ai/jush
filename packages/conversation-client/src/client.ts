@@ -433,6 +433,7 @@ export class ConversationClient {
 
   /** Connects, and opens the lane with the versions held; the reads came before it. */
   private async attach(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const ended = new AbortController()
     const end = () => ended.abort(signal?.reason ?? this.detached.signal.reason)
     signal?.addEventListener('abort', end, { once: true })
