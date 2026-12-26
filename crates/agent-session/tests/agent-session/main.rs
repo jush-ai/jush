@@ -594,6 +594,21 @@ fn gated_turn(events: Vec<ProviderEvent>) -> (Turn, oneshot::Sender<()>) {
     (turn, release)
 }
 
+/// A schedule's run's message, under `id`.
+fn scheduled_message(id: &str) -> jush_shared_types::QueuedMessage {
+    jush_shared_types::QueuedMessage {
+        id: turn(id),
+        content: text("count the open orders"),
+        comments: Vec::new(),
+        schedule: Some(jush_shared_types::ScheduleMark {
+            schedule_id: "s1".to_owned().try_into().unwrap(),
+            run_id: id.to_owned().try_into().unwrap(),
+            name: "Count orders".into(),
+            at: Timestamp::UNIX_EPOCH,
+        }),
+    }
+}
+
 /// Each block's type, and a tool call's status beside it.
 fn kinds(blocks: &[Block]) -> Vec<String> {
     blocks

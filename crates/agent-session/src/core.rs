@@ -1148,7 +1148,7 @@ impl SessionCore {
                 pending_ms,
                 "a steer no turn took opens the next turn"
             );
-            let kind = ActionKind::Send { content: steer.content, comments: steer.comments, schedule: None };
+            let kind = ActionKind::Send { content: steer.content, comments: steer.comments, schedule: steer.schedule };
             self.start_action(kind, turn, None, pending_ms.unwrap_or(0));
             return;
         }
@@ -1594,7 +1594,7 @@ impl SessionCore {
     fn queue_steers(&mut self, mut ahead: usize) {
         while let Some(steer) = self.inputs.take_first_steer() {
             self.pending.insert(ahead, PendingAction {
-                kind: ActionKind::Send { content: steer.content, comments: steer.comments, schedule: None },
+                kind: ActionKind::Send { content: steer.content, comments: steer.comments, schedule: steer.schedule },
                 turn: TurnId::try_from(steer.id.into_string()).expect("a block id is not empty"),
                 reply: None,
                 admitted_at: self.clock.now(),
@@ -2077,9 +2077,23 @@ impl SessionCore {
             .collect()
     }
 
+    /// The messages a checkpoint keeps: the steers that wait, ahead of the
+    /// queue, as a session that closes moves them there
+    /// ([`queue_steers`](Self::queue_steers)).
+    fn kept_messages(&self) -> Vec<QueuedMessage> {
+        let steers = self.inputs.pending_steers().into_iter().map(|steer| QueuedMessage {
+            id: TurnId::try_from(steer.id.into_string()).expect("a block id is not empty"),
+            content: steer.content,
+            comments: steer.comments,
+            schedule: steer.schedule,
+        });
+        steers.chain(self.queued_messages()).collect()
+    }
+
     // Steers and agent messages.
 
-    /// Accepts a human steer, whatever runs, while the session is open.
+    /// Accepts a steer, the user's or a schedule's run's, whatever runs,
+    /// while the session is open.
     ///
     /// - With nothing running, it is the message that starts the turn.
     /// - Otherwise it waits for the running model's turn to take it at its
@@ -2089,13 +2103,9 @@ impl SessionCore {
     /// A steer whose id the session holds, pending, written or as the turn
     /// it opened, was taken already, as a page that lost the answer sends it
     /// again: it is accepted once.
-    pub(super) fn steer(
-        &mut self,
-        id: BlockId,
-        content: Vec<UserContentBlock>,
-        comments: Vec<MessageComment>,
-    ) -> Result<(), SteerError> {
-        let own_turn = TurnId::try_from(id.as_str().to_owned()).expect("a block id is not empty");
+    pub(super) fn steer(&mut self, message: QueuedMessage) -> Result<(), SteerError> {
+        let QueuedMessage { id: own_turn, content, comments, schedule } = message;
+        let id = BlockId::try_from(own_turn.as_str().to_owned()).expect("a turn id is not empty");
         if self.inputs.pending_steers().iter().any(|steer| steer.id == id)
             || self.transcript.holds_steer(&id)
             || self.knows_turn(&own_turn)
@@ -2117,7 +2127,7 @@ impl SessionCore {
                 path = "starts_turn",
                 "a steer was admitted while nothing ran, and starts the turn"
             );
-            drop(self.push_action(ActionKind::Send { content, comments, schedule: None }, own_turn));
+            drop(self.push_action(ActionKind::Send { content, comments, schedule }, own_turn));
             return Ok(());
         }
         // A steer no running turn will take, as one sent after a Stop, names
@@ -2145,8 +2155,15 @@ impl SessionCore {
             model: self.model.clone(),
             content,
             comments,
+            schedule,
         }));
         Ok(())
+    }
+
+    pub(super) fn clear_steers(&mut self) {
+        for steer in self.inputs.pending_steers() {
+            self.cancel_steer(&steer.id);
+        }
     }
 
     pub(super) fn cancel_steer(&mut self, id: &BlockId) -> bool {
@@ -2331,7 +2348,7 @@ impl SessionCore {
                 Input::Steer(steer) => {
                     self.log_written(&turn, steer.id.as_str(), "steer", boundary);
                     self.transcript
-                        .push_steer(steer.id, turn.clone(), &steer.model, steer.content, steer.comments);
+                        .push_steer(steer.id, turn.clone(), &steer.model, steer.content, steer.comments, steer.schedule);
                 }
                 Input::Report(..) if reports.is_empty() => {}
                 Input::Report(..) => {
@@ -3817,7 +3834,7 @@ impl SessionCore {
     pub(super) fn checkpoint_state(&self) -> CheckpointState {
         CheckpointState {
             phase: self.recorded_phase(),
-            queue: self.queued_messages(),
+            queue: self.kept_messages(),
             agent_inputs: self.inputs.agent_inputs(),
             reports: self.inputs.reports(Opens::Turn),
             next_turn_reports: self.inputs.reports(Opens::Nothing),
@@ -3918,8 +3935,9 @@ impl SessionCore {
     /// Ends a change: the events it made, then the queue, the pending steers
     /// and the phase when they changed.
     ///
-    /// A change of the queue, the waiting agent messages and command reports,
-    /// the commands that report or the edit receipts is also due for a save.
+    /// A change of the queue, the waiting steers, agent messages and command
+    /// reports, the commands that report or the edit receipts is also due for
+    /// a save.
     pub(super) fn take_effects(&mut self) -> Effects {
         let mut events = mem::take(&mut self.outbox);
         let queue: Vec<TurnId> = self
@@ -3963,6 +3981,7 @@ impl SessionCore {
         let pending_steers = self.pending_steers();
         if pending_steers != self.published.pending_steers {
             self.published.pending_steers = pending_steers.clone();
+            self.mark_state_changed();
             events.push(SessionEvent::PendingSteersChanged { pending_steers });
         }
         let starting = self.starting();

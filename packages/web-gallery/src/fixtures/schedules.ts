@@ -157,10 +157,12 @@ function clockOf(iso: string): string {
 /**
  * A conversation a schedule wakes: the user's own start, then the schedule's
  * message as the backend writes it, which the transcript marks with the
- * schedule, and the agent's answer.
+ * schedule, and the agent's answer; then one that came while the agent worked
+ * for the user, which joined the turn as a steer.
  */
 export function wokenConversationBlocks(id: string, schedule: ConversationSchedule): Block[] {
   const at = ago(40 * MINUTE)
+  const joinedAt = ago(10 * MINUTE)
   const time = clockOf(at)
   const head = schedule.trigger.kind === 'change'
     ? `Schedule “${schedule.name}”, its command’s output changed at ${time}`
@@ -180,5 +182,16 @@ export function wokenConversationBlocks(id: string, schedule: ConversationSchedu
       schedule: { scheduleId: schedule.id, runId: `${schedule.id}-run`, name: schedule.name, at },
     },
     { type: 'text', id: `${id}-answer`, createdAt: ago(40 * MINUTE - 40_000), endedAt: ago(40 * MINUTE - 40_000), model: demoModel, text: 'Nothing new since the last check; the count went from 1349 to 1329.' },
+    {
+      type: 'user', id: `${id}-asked`, turnId: `${id}-asked-turn`, createdAt: ago(12 * MINUTE), model: demoModel,
+      content: [{ type: 'text', text: 'How did the count go this week?' }], preamble: null,
+    },
+    { type: 'text', id: `${id}-asked-text`, createdAt: ago(11 * MINUTE), endedAt: ago(11 * MINUTE), model: demoModel, text: 'I’ll read the earlier checks first.' },
+    {
+      type: 'steer', id: `${id}-joined`, turnId: `${id}-asked-turn`, createdAt: joinedAt, model: demoModel,
+      content: [{ type: 'text', text: [`Schedule “${schedule.name}”, at ${clockOf(joinedAt)}`, '', 'Compare with the last time and tell me what changed.'].join('\n') }],
+      schedule: { scheduleId: schedule.id, runId: `${schedule.id}-joined-run`, name: schedule.name, at: joinedAt },
+    },
+    { type: 'text', id: `${id}-asked-answer`, createdAt: ago(9 * MINUTE), endedAt: ago(9 * MINUTE), model: demoModel, text: 'The check that just came says 1311, 18 fewer than the last. With it, the week went from 1402 on Monday to 1311 today.' },
   ])
 }

@@ -14,7 +14,7 @@ import type { SendWay } from './send-way'
 export type { ModelSettings } from './model-selection'
 
 /** A steer the server holds for the running turn, as it sends them. */
-export type PendingSteerMessage = Pick<PendingSteer, 'id' | 'content' | 'comments'>
+export type PendingSteerMessage = Pick<PendingSteer, 'id' | 'content' | 'comments' | 'schedule'>
 
 /**
  * A message sent but not yet confirmed: the composer's own text and

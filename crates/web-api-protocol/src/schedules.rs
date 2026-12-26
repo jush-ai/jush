@@ -308,16 +308,6 @@ fn not_blank(text: &str, _: &()) -> garde::Result {
     }
 }
 
-/// What a run's message does while its conversation is busy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum IfBusy {
-    /// It waits until the running turn ends.
-    Queue,
-    /// It reaches the running turn, as the composer's Steer does.
-    Steer,
-}
-
 /// Where a run stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -394,7 +384,6 @@ pub struct ScheduleDto {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<u32>")]
     pub max_runs_per_day: Option<u32>,
-    pub if_busy: IfBusy,
     /// What a single trigger's runs send; a repeat's tasks hold their own.
     pub prompt: String,
     pub paused: bool,
@@ -449,10 +438,6 @@ pub struct SchedulePatch {
     #[schemars(with = "Nullable<u32>")]
     #[garde(inner(inner(range(min = 1))))]
     pub max_runs_per_day: Option<Option<u32>>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
-    #[schemars(with = "IfBusy")]
-    #[garde(skip)]
-    pub if_busy: Option<IfBusy>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "String")]
     #[garde(skip)]

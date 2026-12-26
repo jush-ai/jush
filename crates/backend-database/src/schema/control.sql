@@ -443,11 +443,10 @@ CREATE TABLE user_credentials (
 CREATE INDEX user_credentials_by_expiry ON user_credentials (keep_until) WHERE keep_until IS NOT NULL;
 
 -- Each conversation's schedules: the trigger as JSON, schedule trigger
--- format 3, the `Trigger` of the web contract; what a run does while the
--- conversation works, queue or steer; whether the user paused it, which an
--- archived conversation does not change; when its trigger was last set or
--- it was last turned on, before which no time of its timing fires; a URL trigger's
--- secret, sealed with the schedule as the additional data; and a change
+-- format 3, the `Trigger` of the web contract; whether the user paused it,
+-- which an archived conversation does not change; when its trigger was last
+-- set or it was last turned on, before which no time of its timing fires; a
+-- URL trigger's secret, sealed with the schedule as the additional data; and a change
 -- watch's last output, its standard output's last 16 KB, the SHA-256 of the
 -- whole of it, which a check compares, and its exit status, with when its
 -- command last ran, all null before its first; and the node of the agent
@@ -460,7 +459,6 @@ CREATE TABLE schedules (
   trigger          TEXT NOT NULL,
   time_zone        TEXT NOT NULL,
   max_runs_per_day INTEGER CHECK (max_runs_per_day > 0),
-  if_busy          TEXT NOT NULL CHECK (if_busy IN ('queue', 'steer')),
   prompt           TEXT NOT NULL,
   paused           INTEGER NOT NULL CHECK (paused IN (0, 1)),
   since            INTEGER NOT NULL,

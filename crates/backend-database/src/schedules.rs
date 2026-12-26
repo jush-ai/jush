@@ -9,7 +9,7 @@
 
 use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
-use jush_web_api_protocol::schedules::{IfBusy, RunNote, RunState, Trigger};
+use jush_web_api_protocol::schedules::{RunNote, RunState, Trigger};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::StorageError;
@@ -25,7 +25,7 @@ const CALLS: &str = "schedule_calls";
 /// The columns of a [`StoredSchedule`].
 fn columns() -> String {
     format!(
-        "id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy, prompt,
+        "id, conversation_id, name, trigger, time_zone, max_runs_per_day, prompt,
          paused, since, secret IS NOT NULL AS has_secret,
          (SELECT {ARCHIVED_AT} IS NOT NULL
             OR EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id AND outcome = 'aborted')
@@ -49,7 +49,6 @@ pub struct StoredSchedule {
     pub trigger: Trigger,
     pub time_zone: String,
     pub max_runs_per_day: Option<u32>,
-    pub if_busy: IfBusy,
     pub prompt: String,
     pub paused: bool,
     /// Whether its conversation is archived, or is a subagent's that was
@@ -218,26 +217,6 @@ fn state_of(text: &str) -> Result<RunState, StorageError> {
         }
     })
 }
-fn busy_str(if_busy: IfBusy) -> &'static str {
-    match if_busy {
-        IfBusy::Queue => "queue",
-        IfBusy::Steer => "steer",
-    }
-}
-
-fn busy_of(text: &str) -> Result<IfBusy, StorageError> {
-    Ok(match text {
-        "queue" => IfBusy::Queue,
-        "steer" => IfBusy::Steer,
-        other => {
-            return Err(StorageError::Corrupt {
-                table: TABLE,
-                column: "if_busy",
-                reason: format!("unknown choice {other}"),
-            });
-        }
-    })
-}
 
 /// A run's note as its column holds it: schedule run note format 1.
 fn note_text(note: &Option<RunNote>) -> Option<String> {
@@ -276,7 +255,6 @@ fn schedule_row(row: &Row<'_>) -> Result<StoredSchedule, StorageError> {
         max_runs_per_day: limit
             .map(|limit| decode(TABLE, "max_runs_per_day", u32::try_from(limit)))
             .transpose()?,
-        if_busy: busy_of(&row.get::<_, String>("if_busy")?)?,
         prompt: row.get("prompt")?,
         paused: row.get("paused")?,
         conversation_held: row.get("conversation_held")?,
@@ -442,12 +420,12 @@ impl ControlService {
             let transaction = connection.transaction()?;
             let a = &schedule;
             transaction.execute(
-                "INSERT INTO schedules (id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy,
+                "INSERT INTO schedules (id, conversation_id, name, trigger, time_zone, max_runs_per_day,
                    prompt, paused, since, created_at, updated_at, agent_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT (id) DO UPDATE SET name = ?3, trigger = ?4, time_zone = ?5,
-                   max_runs_per_day = ?6, if_busy = ?7, prompt = ?8, paused = ?9,
-                   since = ?10, updated_at = ?12
+                   max_runs_per_day = ?6, prompt = ?7, paused = ?8,
+                   since = ?9, updated_at = ?11
                  WHERE conversation_id = ?2",
                 params![
                     a.id.as_str(),
@@ -456,7 +434,6 @@ impl ControlService {
                     to_json(&a.trigger),
                     a.time_zone,
                     a.max_runs_per_day,
-                    busy_str(a.if_busy),
                     a.prompt,
                     a.paused,
                     a.since.as_millisecond(),

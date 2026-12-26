@@ -293,7 +293,7 @@ impl TranscriptLog {
         id
     }
 
-    /// A human steer, under the steer's id.
+    /// A steer, the user's or `schedule`'s run's, under the steer's id.
     pub fn push_steer(
         &mut self,
         id: BlockId,
@@ -301,6 +301,7 @@ impl TranscriptLog {
         model: &ModelSelection,
         content: Vec<UserContentBlock>,
         comments: Vec<MessageComment>,
+        schedule: Option<ScheduleMark>,
     ) {
         let created_at = self.clock.now();
         self.append(Block::Steer(SteerBlock {
@@ -311,6 +312,7 @@ impl TranscriptLog {
             model: model.clone(),
             content,
             comments,
+            schedule,
             entries: Vec::new(),
         }));
     }
@@ -1075,18 +1077,25 @@ impl TranscriptLog {
     }
 
     /// Decides, as an input of a turn arrives, whether the user asked for its
-    /// turn ([`opens_asked`]); a steer of the user joins it to the user's.
+    /// turn ([`opens_asked`]); a steer of the user joins it to the user's, and
+    /// a schedule's leaves it whose it was.
     fn note_input(&mut self, block: &Block) {
         let Some(turn) = turn_of(block) else {
             return;
         };
         let same = self.asking.as_ref().is_some_and(|(current, _)| current == turn);
         let asked = match block {
-            Block::Steer(_) => true,
+            Block::Steer(steer) if steer.schedule.is_none() => true,
             _ if same => return,
-            _ => opens_asked(block, || matches!(self.user_input(), Some(None))),
+            _ => opens_asked(block, || self.asked_before(self.blocks.len())),
         };
         self.asking = Some((turn.clone(), asked));
+    }
+
+    /// Whether the work the first `end` held blocks leave is the user's.
+    fn asked_before(&self, end: usize) -> bool {
+        let held = self.blocks[..end].iter().rev().find_map(crate::earlier::asks);
+        held.or(self.earlier.asked()).unwrap_or(false)
     }
 
     /// The last turn the held blocks have an input of, and whether the user
@@ -1101,18 +1110,13 @@ impl TranscriptLog {
             match turn_of(block) {
                 Some(input) if *input == turn => {
                     opener = index;
-                    steered |= matches!(block, Block::Steer(_));
+                    steered |= matches!(block, Block::Steer(steer) if steer.schedule.is_none());
                 }
                 Some(_) => break,
                 None => {}
             }
         }
-        let before = &self.blocks[..opener];
-        let asked = steered
-            || opens_asked(&self.blocks[opener], || {
-                let input = before.iter().rev().find_map(crate::user_input).or_else(|| self.earlier.user_input().cloned());
-                matches!(input, Some(None))
-            });
+        let asked = steered || opens_asked(&self.blocks[opener], || self.asked_before(opener));
         Some((turn, asked))
     }
 
@@ -1175,10 +1179,11 @@ pub fn kept(old: &[Block], new: &[Block]) -> usize {
 /// subagent's message, another conversation's notice that the work this one
 /// asked of it ended, a resume, opens a turn of the work it continues, which
 /// `continues_users` tells: whether the latest message of the user or a
-/// schedule before it is the user's.
+/// schedule before it is the user's. So does a schedule's steer, which joined
+/// a turn that began before the held blocks.
 fn opens_asked(block: &Block, continues_users: impl FnOnce() -> bool) -> bool {
     match block {
-        Block::Steer(_) => true,
+        Block::Steer(steer) => steer.schedule.is_none() || continues_users(),
         Block::User(user) => user.schedule.is_none(),
         Block::AgentMessage(message)
             if from_another_conversation(message)

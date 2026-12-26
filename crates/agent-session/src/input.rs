@@ -1,4 +1,5 @@
-//! A session's waiting input: the human steers it accepted, the agent messages
+//! A session's waiting input: the steers it accepted, which people write in
+//! the composer and schedules send ("human steers" below), the agent messages
 //! it admitted and the command reports that arrived, each waiting for a
 //! continuation boundary.
 //!
@@ -23,9 +24,9 @@
 //! scheduler, never the action that ran, decides it (`SessionCore::start_next`).
 //! So what the user sends is answered, or given back by the user's Recall.
 //!
-//! The human steers are not part of the checkpoint: a shutdown moves them into
-//! the queue, which is, and a process that dies loses them. A client that
-//! reconnects reads the list from the live session.
+//! The checkpoint keeps the human steers at the front of its queue, where a
+//! shutdown moves them: a session restored from it runs them as messages. A
+//! client that reconnects reads the list from the live session.
 
 use std::collections::HashMap;
 

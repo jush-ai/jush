@@ -10,8 +10,8 @@
 //! adds its prompt's message before the message goes to the conversation, so
 //! no end of it can come first. The ends are judged at the tree's rest
 //! (`Shard::follow_turn_end`), which may come after the client left: the
-//! session's connection may be gone while its task still waits, and a
-//! schedule's turn queued behind may delay the rest. A message is forgotten
+//! session's connection may be gone while its task still waits, and a turn
+//! that a schedule's message opens may delay the rest. A message is forgotten
 //! once its session lets go of the conversation and nothing it told waits
 //! for a rest, or once a rest judged an end answering a later `user` block
 //! of its session after one answering it.

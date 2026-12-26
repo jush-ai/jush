@@ -797,8 +797,17 @@ pub struct EarlierRows {
     pub last_input: Option<Block>,
     /// The last of [`Kind::UserInput`].
     pub last_user_input: Option<Block>,
+    /// The last of [`Kind::UserInput`] that says whose work the agent does,
+    /// which a schedule's steer does not: it joined a turn that ran.
+    pub last_asking: Option<Block>,
     /// The last of [`Kind::Record`].
     pub last_record: Option<Block>,
+}
+
+/// Whether `block`, of [`Kind::UserInput`], joined a turn that ran for a
+/// schedule, and so leaves the turn whose it was.
+pub fn joined_for_schedule(block: &Block) -> bool {
+    matches!(block, Block::Steer(steer) if steer.schedule.is_some())
 }
 
 /// A node's first blocks as rows a new node starts with

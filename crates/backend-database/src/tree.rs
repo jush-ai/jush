@@ -28,7 +28,7 @@ use std::sync::Arc;
 use jush_agent_store::{AgentTreeStore, RunningCommand, SessionStore, StoredCommand, StoredOutput, StoredSubagent, Switched};
 use jush_agent_store::{
     Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, NodeSetup, Reprofile,
-    Placement, Rows, SavedVersions, SideOf, StoreError, StoredPrefix, SwitchedBefore, media::BlobStore,
+    Placement, Rows, SavedVersions, SideOf, StoreError, StoredPrefix, SwitchedBefore, joined_for_schedule, media::BlobStore,
 };
 use jush_runner_client::decode_output;
 use jush_conversation_lane_protocol::{BlockVersions, PAGE_BLOCKS, PageAt, TurnSpeed, page};
@@ -1367,18 +1367,27 @@ fn turn_position(connection: &Connection, node: &NodeId, turn: &TurnId) -> Resul
 /// ([`SessionStore::earlier`]).
 fn earlier_rows(connection: &Connection, node: &NodeId, path: &Path, end: i64) -> Result<EarlierRows, StorageError> {
     let (user_turns, calls, steers) = earlier_ids(connection, node, end)?;
-    let last = |kind: Kind| -> Result<Option<Block>, StorageError> {
-        match last_of(connection, node, path, kind, end)? {
-            Some(at) => Ok(path_blocks(connection, node, path, count(at)..count(at) + 1)?.pop()),
-            None => Ok(None),
-        }
+    let last_before = |kind: Kind, end: i64| -> Result<Option<(i64, Block)>, StorageError> {
+        let Some(at) = last_of(connection, node, path, kind, end)? else {
+            return Ok(None);
+        };
+        let at = count(at);
+        Ok(path_blocks(connection, node, path, at..at + 1)?.pop().map(|block| (at, block)))
     };
+    let last = |kind: Kind| Ok::<_, StorageError>(last_before(kind, end)?.map(|(_, block)| block));
+    let latest = last_before(Kind::UserInput, end)?;
+    let last_user_input = latest.as_ref().map(|(_, block)| block.clone());
+    let mut asking = latest;
+    while let Some((at, _)) = asking.as_ref().filter(|(_, block)| joined_for_schedule(block)) {
+        asking = last_before(Kind::UserInput, *at)?;
+    }
     Ok(EarlierRows {
         user_turns,
         calls,
         steers,
         last_input: last(Kind::Input)?,
-        last_user_input: last(Kind::UserInput)?,
+        last_user_input,
+        last_asking: asking.map(|(_, block)| block),
         last_record: last(Kind::Record)?,
     })
 }
@@ -1425,17 +1434,25 @@ pub(crate) fn path_blocks(
 }
 
 /// The `text`, `error`, `response` and `user` blocks of `node`'s path after
-/// the message that opened `turn`, through the next message or to the path's
-/// end, which tell how the turn ended; none when the path holds no message of
-/// `turn`.
+/// the message that opened `turn`, or after the steer of that id, through the
+/// next message or to the path's end, which tell how the turn ended; none when
+/// the path holds neither.
 ///
 /// It reads an agent that has ended, which no session holds
 /// (`AgentSession::turn_blocks` reads a live one).
 pub fn turn_blocks(connection: &Connection, node: &NodeId, turn: &TurnId) -> Result<Option<Vec<Block>>, StorageError> {
-    let Some(at) = turn_position(connection, node, turn)? else {
+    let path = Path::read(connection, node.as_str())?;
+    let at = match turn_position(connection, node, turn)? {
+        Some(at) => Some(at),
+        None => {
+            let steer = decode("blocks", "id", BlockId::try_from(turn.as_str().to_owned()))?;
+            let length = decode("path_runs", "length", usize::try_from(path.len()))?;
+            Transcript::Agent(node.clone()).block_index(connection, &steer, length)?
+        }
+    };
+    let Some(at) = at else {
         return Ok(None);
     };
-    let path = Path::read(connection, node.as_str())?;
     let from = count(at + 1);
     let end = match next_of(connection, node, &path, Kind::User, from)? {
         Some(next) => count(next + 1),

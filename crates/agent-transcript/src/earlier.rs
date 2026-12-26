@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use jush_agent_store::{EarlierRows, SessionStore, StoreError};
+use jush_agent_store::{EarlierRows, SessionStore, StoreError, joined_for_schedule};
 use jush_shared_types::{ScheduleMark, Block, BlockId, ErrorBlock, Timestamp, TurnId};
 
 use super::cut::{turn_of, turn_record};
@@ -27,6 +27,9 @@ pub struct Earlier {
     /// left it unfinished, or none for any other record.
     record: Option<Option<ErrorBlock>>,
     user_input: Option<UserInput>,
+    /// Whether the last input that says whose work it is, is the user's
+    /// ([`asks`]).
+    asked: Option<bool>,
     /// The turn of the last `user` block there.
     last_request: Option<TurnId>,
 }
@@ -57,6 +60,9 @@ impl Earlier {
         if let Some(input) = blocks.iter().rev().find_map(user_input) {
             self.user_input = Some(input);
         }
+        if let Some(asked) = blocks.iter().rev().find_map(asks) {
+            self.asked = Some(asked);
+        }
         if let Some(request) = last_request(blocks) {
             self.last_request = Some(request.clone());
         }
@@ -79,6 +85,7 @@ impl Earlier {
             last_turn: rows.last_input.as_ref().and_then(turn_of).cloned(),
             record: rows.last_record.as_ref().map(failure),
             user_input: rows.last_user_input.as_ref().and_then(user_input),
+            asked: rows.last_asking.as_ref().and_then(asks),
         }
     }
 
@@ -111,6 +118,11 @@ impl Earlier {
         self.user_input.as_ref()
     }
 
+    /// Whether the last input that says whose work it is, is the user's.
+    pub fn asked(&self) -> Option<bool> {
+        self.asked
+    }
+
     /// The turn of the last `user` block.
     pub fn last_request(&self) -> Option<&TurnId> {
         self.last_request.as_ref()
@@ -133,11 +145,22 @@ fn failure(record: &Block) -> Option<ErrorBlock> {
     }
 }
 
+/// Whether the work from `block` on is the user's, for a block that says so:
+/// a message, or a steer of the user's. A schedule's steer joined a turn that
+/// ran, and leaves the work whose it was.
+pub(crate) fn asks(block: &Block) -> Option<bool> {
+    match block {
+        Block::User(user) => Some(user.schedule.is_none()),
+        Block::Steer(_) if !joined_for_schedule(block) => Some(true),
+        _ => None,
+    }
+}
+
 /// What a `user` block or a steer tells of who wrote it.
 pub fn user_input(block: &Block) -> Option<UserInput> {
     match block {
         Block::User(user) => Some(user.schedule.clone().map(|mark| (mark, user.created_at))),
-        Block::Steer(_) => Some(None),
+        Block::Steer(steer) => Some(steer.schedule.clone().map(|mark| (mark, steer.created_at))),
         _ => None,
     }
 }

@@ -153,8 +153,9 @@ pub struct PendingCall {
     pub description: Option<String>,
 }
 
-/// A human steer the session accepted but has not yet written into the
-/// transcript. It is never saved.
+/// A steer, the user's or a schedule's run's, that the session accepted but
+/// has not yet written into the transcript. The checkpoint keeps it as a
+/// queued message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingSteer {
@@ -176,4 +177,14 @@ pub struct PendingSteer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(dive)]
     pub comments: Vec<crate::MessageComment>,
+    /// The schedule's run that sent it, which its `steer` block keeps;
+    /// absent for a steer the user wrote.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::unwrap_or_skip"
+    )]
+    #[schemars(with = "crate::ScheduleMark")]
+    #[garde(dive)]
+    pub schedule: Option<crate::ScheduleMark>,
 }

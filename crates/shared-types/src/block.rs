@@ -885,7 +885,8 @@ pub enum WakeupPlacement {
 serde_plain::derive_display_from_serialize!(WakeupPlacement);
 serde_plain::derive_fromstr_from_deserialize!(WakeupPlacement);
 
-/// A human steer, written at a continuation boundary. Its id is the steer's.
+/// A steer, the user's or a schedule's run's, written at a continuation
+/// boundary. Its id is the steer's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SteerBlock {
@@ -916,6 +917,16 @@ pub struct SteerBlock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(dive)]
     pub comments: Vec<MessageComment>,
+    /// The schedule's run that sent it, as a `user` block's; absent for a
+    /// steer the user wrote.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "ScheduleMark")]
+    #[garde(dive)]
+    pub schedule: Option<ScheduleMark>,
     /// The entries of the vendor's own record of the session that belong to
     /// this block, as its provider gave them
     /// (`crates/provider-claude-code/src/session.rs`); omitted when there are

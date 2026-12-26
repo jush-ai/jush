@@ -136,6 +136,9 @@ impl StoredNode {
         let last = |kind: Kind| self.last_of(kind, end).map(|at| self.blocks(at..at + 1).remove(0));
         rows.last_input = last(Kind::Input);
         rows.last_user_input = last(Kind::UserInput);
+        rows.last_asking = self.blocks(0..end)
+            .into_iter()
+            .rfind(|block| Kind::UserInput.holds(block) && !super::joined_for_schedule(block));
         rows.last_record = last(Kind::Record);
         rows
     }

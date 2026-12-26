@@ -17,7 +17,7 @@ use jush_shared_types::{
     output::{Cell, Fields, Table, warning},
 };
 use jush_web_api_protocol::schedules::{
-    FirstOrLast, HolidayPlace, IfBusy, MonthDay, Repeat, RepeatUnit, RunState, ScheduleDto,
+    FirstOrLast, HolidayPlace, MonthDay, Repeat, RepeatUnit, RunState, ScheduleDto,
     SchedulePatch, Task, Timing, Trigger, WeekOfMonth, Weekday,
 };
 use jush_web_api_protocol::ids::ConversationId;
@@ -74,7 +74,6 @@ struct PartsArgs {
     when_done: Option<String>,
     max_runs_per_day: Option<u32>,
     no_limit: Option<bool>,
-    if_busy: Option<String>,
     prompt: Option<String>,
 }
 
@@ -130,7 +129,6 @@ pub(crate) fn schedule_group(shard: Weak<Shard>) -> GroupBuilder {
             .describe("when-done", "Another conversation, by its id from `jush conversation list`: a run each time it finishes working, whoever asked for the work, carrying how its last turn ended and its last answer. One message's turn alone: `jush conversation send --wake-when-done`.")
             .describe("max-runs-per-day", "With --watch, --url or --when-done: at most this many runs a day, counted from midnight in --tz.")
             .describe("no-limit", "Remove the limit on runs a day.")
-            .describe("if-busy", "While the agent it wakes works: queue, the default, waits for its running turn to end; steer reaches the running turn, as the composer's Steer does.")
             .describe("prompt", "The message each run sends, a repeat's task's or a single trigger's, written as the user would write it; stdin.")
             .stdin_field("prompt")
     };
@@ -308,10 +306,6 @@ async fn print_shown(
         .field("Time zone", schedule.time_zone.as_str())
         .field("Max runs per day", schedule.max_runs_per_day);
     fields
-        .field("If busy", match schedule.if_busy {
-            IfBusy::Queue => "queue",
-            IfBusy::Steer => "steer",
-        })
         .field("Next run", schedule.next_at)
         .field("Created", schedule.created_at);
     let mut runs = Table::new(["at", "task", "state", "line"]);
@@ -611,7 +605,6 @@ async fn patch(
         }
     }
 
-    let if_busy = args.if_busy.as_deref().map(if_busy).transpose()?;
     let max_runs_per_day = match (args.max_runs_per_day, args.no_limit == Some(true)) {
         (Some(_), true) => return Err(failed("--max-runs-per-day and --no-limit contradict each other")),
         (Some(limit), false) => Some(Some(limit)),
@@ -623,7 +616,6 @@ async fn patch(
         trigger,
         time_zone: args.tz.or(creating.then_some(zone)),
         max_runs_per_day,
-        if_busy,
         prompt: schedule_prompt,
         paused: None,
     };
@@ -750,15 +742,6 @@ fn holidays(text: &str) -> Result<Option<HolidayPlace>, RpcError> {
         country: country.trim().to_ascii_uppercase(),
         region,
     }))
-}
-
-/// `queue` or `steer`.
-fn if_busy(text: &str) -> Result<IfBusy, RpcError> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "queue" => Ok(IfBusy::Queue),
-        "steer" => Ok(IfBusy::Steer),
-        _ => Err(failed(format!("--if-busy {text:?}: give queue or steer"))),
-    }
 }
 
 async fn user_zone(shard: &Shard) -> Result<String, RpcError> {

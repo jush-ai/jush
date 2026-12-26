@@ -39,7 +39,7 @@ use jush_backend_providers::vault::seal::Row;
 use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::schedules::{
-    ConversationSchedule, IfBusy, LastRun, MonthDay, NEW_NAME, RUNS_SHOWN, Repeat, RepeatUnit, ScheduleAgent,
+    ConversationSchedule, LastRun, MonthDay, NEW_NAME, RUNS_SHOWN, Repeat, RepeatUnit, ScheduleAgent,
     ScheduleDto, SchedulePatch, ScheduleRunDto, Task, Timing, Trigger, Weekday,
 };
 use rand::RngCore;
@@ -284,7 +284,6 @@ impl Shard {
             trigger: schedule.trigger,
             time_zone: schedule.time_zone,
             max_runs_per_day: schedule.max_runs_per_day,
-            if_busy: schedule.if_busy,
             prompt: schedule.prompt,
             paused: schedule.paused,
             next_at,
@@ -442,7 +441,6 @@ impl Shard {
                 Err(_) => "UTC".into(),
             },
             max_runs_per_day: None,
-            if_busy: IfBusy::Queue,
             prompt: String::new(),
             paused: true,
             since: now,
@@ -494,9 +492,6 @@ impl Shard {
         }
         if let Some(limit) = patch.max_runs_per_day {
             schedule.max_runs_per_day = limit;
-        }
-        if let Some(if_busy) = patch.if_busy {
-            schedule.if_busy = if_busy;
         }
         if let Some(prompt) = patch.prompt {
             schedule.prompt = prompt;

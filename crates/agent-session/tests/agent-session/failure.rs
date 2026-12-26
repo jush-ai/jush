@@ -119,6 +119,30 @@ async fn restored_interrupted_turn_holds_waiting_input_for_restart_resume() {
     assert!(asks(&requests[1], "Result waiting"), "waiting message missing from {:?}", requests[1].items);
 }
 
+// Two sessions and three scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn a_users_turn_that_a_schedule_joined_stays_theirs_when_it_resumes_after_a_restart() {
+    let (held, release) = gated_turn(vec![event::tool_call("c1", "work", json!({})), event::response(0, 0)]);
+    let provider = ScriptedRuntime::new([held, Turn::pending(), answer("done")]);
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output("ok")) }));
+    let session = start(&provider, vec![work], &store, SessionConfig::default()).await;
+    let _handle = session.send(text("work"), turn("t1")).unwrap();
+    until(|| provider.requests().len() == 1).await;
+    session.steer_message(scheduled_message("run1")).unwrap();
+    let _ = release.send(());
+    until(|| provider.requests().len() == 2).await;
+    session.dispose().await.unwrap();
+
+    let checkpoint = store.checkpoint(&root()).expect("checkpoint saved");
+    let clock = Arc::new(FixedClock(Timestamp::UNIX_EPOCH));
+    let (restored, _) = restore_session(checkpoint, &store, &provider, test_runtime(Vec::new()), clock).await;
+    restored.resume(Some("Jush resumed this turn.")).unwrap().await.unwrap();
+
+    let last = restored.take_turn_ends_asked_by_user().pop().unwrap();
+    assert_eq!(last.end.answer.as_deref(), Some("done"));
+}
+
 /// An interrupted turn holds command reports and agent messages on restore
 /// (so crashes and `resumeAfterRestart = false` never auto-start), and wakes
 /// on the next agent message once the shard marks the interruption passed.

@@ -3633,13 +3633,7 @@ impl Shard {
     ) -> Result<(), String> {
         self.open_subagent(child_id).await?;
         self.agent()
-            .wake(
-                &root_of(child_id),
-                Wake::Queued {
-                    message,
-                    steer: false,
-                },
-            )
+            .wake(&root_of(child_id), Wake::Message(message))
             .await
             .map(drop)
     }

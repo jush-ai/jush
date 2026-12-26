@@ -1060,7 +1060,7 @@ impl AgentSession {
         self.shared.read(SessionCore::queued_messages)
     }
 
-    /// The human steers accepted and not yet written.
+    /// The steers accepted and not yet written.
     pub fn pending_steers(&self) -> Vec<PendingSteer> {
         self.shared.read(SessionCore::pending_steers)
     }
@@ -1304,12 +1304,24 @@ impl AgentSession {
         comments: Vec<MessageComment>,
         id: BlockId,
     ) -> Result<(), SteerError> {
-        self.shared.update(|core| core.steer(id, content, comments))
+        let id = TurnId::try_from(id.into_string()).expect("a block id is not empty");
+        self.steer_message(QueuedMessage { id, content, comments, schedule: None })
+    }
+
+    /// [`steer_with_comments`](Self::steer_with_comments) with a message,
+    /// which may be a schedule's run's. Its id becomes its `steer` block's.
+    pub fn steer_message(&self, message: QueuedMessage) -> Result<(), SteerError> {
+        self.shared.update(|core| core.steer(message))
     }
 
     /// Withdraws a pending steer; an id that is not pending changes nothing.
     pub fn cancel_pending_steer(&self, id: &BlockId) -> bool {
         self.shared.update(|core| core.cancel_steer(id))
+    }
+
+    /// Withdraws every pending steer.
+    pub fn clear_pending_steers(&self) {
+        self.shared.update(SessionCore::clear_steers);
     }
 
     /// Delivers a pending steer now: the running round is cut short
@@ -1436,18 +1448,25 @@ impl AgentSession {
     /// The blocks that tell how `turn` ended.
     ///
     /// These are the `text`, `error`, `response` and `user` blocks after the
-    /// message that opened `turn`, through the next message, which tells the
-    /// turn ended, or to the transcript's end. A turn whose message is before
-    /// the window, as when a compaction ran inside it or later turns went on
-    /// and compacted, is read from the store up to the window, through the
-    /// index of block types. None when the path holds no message of `turn`.
+    /// message that opened `turn`, or after the steer of that id, which joined
+    /// a turn that ran, through the next message, which tells the turn ended,
+    /// or to the transcript's end. A turn whose message is before the window,
+    /// as when a compaction ran inside it or later turns went on and
+    /// compacted, is read from the store up to the window, through the index
+    /// of block types. None when the path holds neither.
     pub async fn turn_blocks(&self, turn: &TurnId) -> Result<Option<Vec<Block>>, StoreError> {
         let kinds = [Kind::Text, Kind::Error, Kind::Response, Kind::User];
         let of_kinds = |block: &Block| kinds.iter().any(|kind| kind.holds(block));
-        let opens = |block: &Block| matches!(block, Block::User(user) if &user.turn_id == turn);
+        let steer = BlockId::try_from(turn.as_str().to_owned()).expect("a turn id is not empty");
+        let opens = |block: &Block| match block {
+            Block::User(user) => &user.turn_id == turn,
+            Block::Steer(block) => block.id == steer,
+            _ => false,
+        };
         let (start, held, known) = self.shared.read(|core| {
             let transcript = &core.transcript;
-            (transcript.start(), transcript.blocks().iter().position(opens), transcript.has_user_turn(turn))
+            let known = transcript.has_user_turn(turn) || transcript.holds_steer(&steer);
+            (transcript.start(), transcript.blocks().iter().position(opens), known)
         });
         let window_from = |from: usize| {
             self.shared.read(|core| {
@@ -1466,7 +1485,11 @@ impl AgentSession {
             return Ok(None);
         }
         let store = &self.shared.store;
-        let Some(at) = store.turn_position(turn).await? else {
+        let at = match store.turn_position(turn).await? {
+            Some(at) => Some(at),
+            None => store.position(&steer).await?,
+        };
+        let Some(at) = at else {
             return Ok(None);
         };
         let next = store.next_of(Kind::User, at + 1).await?;

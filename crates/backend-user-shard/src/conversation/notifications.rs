@@ -17,7 +17,8 @@
 //! or another conversation's started notifies nothing
 //! (`jush_agent_session::AgentSession::take_turn_ends_asked_by_user`), and its
 //! agent tells what is worth telling with `jush notify send`. A schedule's
-//! run queued behind the user's turn never hides it (§ Telling turns apart).
+//! message that joins the user's turn leaves it the user's, and one that opens
+//! a turn after it never hides it (§ Telling turns apart).
 //! The same end, kept on the conversation's row, is what alone marks the
 //! conversation unread in the sidebar, so a dot and a notification never
 //! disagree.

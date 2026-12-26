@@ -9,15 +9,14 @@
 //!   backend's own restart disconnected;
 //! - its conversation is gone or archived;
 //! - its message never reached the agent, as when the agent was stopped, or the
-//!   user removed the message, while it waited in the queue.
+//!   user removed the message, while it waited.
 //!
-//! Otherwise its message wakes the schedule's agent (`AgentServer::wake`):
-//! queued behind a turn that runs, or, when the schedule steers, sent into it
-//! as the composer's Steer sends a queued message; an agent that ended goes
-//! on with it. The run records the agent its message reached and ends with
-//! the turn the message started there, read from that agent's session, or
-//! from its transcript once it has ended; a once schedule is deleted with it,
-//! unless it was skipped.
+//! Otherwise its message wakes the schedule's agent (`AgentServer::wake`): a
+//! turn that runs takes it at its next step, as it takes the composer's Steer;
+//! an agent that ended goes on with it. The run records the agent its message
+//! reached and ends with the turn the message started or joined there, read
+//! from that agent's session, or from its transcript once it has ended; a once
+//! schedule is deleted with it, unless it was skipped.
 
 use std::rc::Rc;
 
@@ -27,12 +26,12 @@ use jush_backend_database::tree;
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
 use jush_shared_types::{
-    Block, NodeId, QueuedMessage, ScheduleId, ScheduleMark, ScheduleRunId, SessionPhase, Timestamp, TurnId,
+    Block, BlockId, NodeId, QueuedMessage, ScheduleId, ScheduleMark, ScheduleRunId, SessionPhase, Timestamp, TurnId,
     UserContentBlock,
 };
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
-use jush_web_api_protocol::schedules::{IfBusy, RunNote, RunState, Task, Timing, Trigger};
+use jush_web_api_protocol::schedules::{RunNote, RunState, Task, Timing, Trigger};
 
 use super::hooks::Call;
 use super::message;
@@ -275,7 +274,7 @@ impl Shard {
 
     /// Starts the run's turn: writes a URL's bodies into the conversation's
     /// scratch directory, and wakes the schedule's agent with the message,
-    /// which waits in its queue behind a turn that runs.
+    /// which joins the turn it runs.
     ///
     /// The run is skipped when its schedule was paused, held back, given
     /// another trigger or deleted before its message went. One that someone
@@ -323,10 +322,6 @@ impl Shard {
                 at: fired.at,
             }),
         };
-        let wake = Wake::Queued {
-            message,
-            steer: schedule.if_busy == IfBusy::Steer,
-        };
         // Each of those sets anew from when it counts.
         let stored = control.schedule(schedule.id.clone()).await.map_err(|error| error.to_string())?;
         let stands = stored.is_some_and(|stored| stored.on() && stored.since == schedule.since);
@@ -337,7 +332,7 @@ impl Shard {
             return Ok(());
         }
         self.subagents().clear_direct_turn_intent(&conversation);
-        let _ = self.agent().wake(&root, wake).await?;
+        let _ = self.agent().wake(&root, Wake::Message(message)).await?;
         Ok(())
     }
 
@@ -392,8 +387,8 @@ impl Shard {
     }
 
     /// The conversation's tree started or stopped working, or closed: each
-    /// running run whose message went there ends once the turn it started
-    /// has ended.
+    /// running run whose message went there ends once the turn it started or
+    /// joined has ended.
     pub(crate) fn follow_runs(&self, conversation: &ConversationId) {
         let shard = self.this();
         let conversation = conversation.clone();
@@ -518,16 +513,17 @@ enum TurnEnd {
     /// With its error block's message and code.
     Failed { message: String, code: Option<String> },
     /// Before it began: the agent never read its message, as when it was
-    /// stopped, or the message taken out of its queue, while it waited there.
+    /// stopped, or the message withdrawn, while it waited.
     Unread,
 }
 
-/// How the turn `turn` of the conversation's agent `node`, the main agent for
-/// none, ended, from its blocks through the next message: wherever they are
-/// for a live agent (`AgentSession::turn_blocks`), and in its transcript for
-/// one that has ended, which rests. None while its message waits or it runs,
-/// and while the conversation's tree is closed, whose agents' state its
-/// restore settles.
+/// How the turn that the message `turn` started or joined ended, of the
+/// conversation's agent `node`, the main agent for none, from its blocks after
+/// the message through the next one: wherever they are for a live agent
+/// (`AgentSession::turn_blocks`), and in its transcript for one that has
+/// ended, which rests. None while its message waits or the turn runs, and
+/// while the conversation's tree is closed, whose agents' state its restore
+/// settles.
 async fn turn_end(
     shard: &Shard,
     conversation: &ConversationId,
@@ -542,12 +538,15 @@ async fn turn_end(
     let node = node.cloned().unwrap_or(root);
     if let Some(live) = open.node(&node) {
         let session = live.session();
-        if !session.knows_turn(turn) {
-            return Ok(Some(TurnEnd::Unread));
-        }
+        let steer = BlockId::try_from(turn.as_str().to_owned()).expect("a turn id is not empty");
+        let ahead = session.knows_turn(turn) || session.waits(&steer);
         let resting = session.phase() == SessionPhase::Idle;
         let blocks = session.turn_blocks(turn).await.map_err(|error| error.to_string())?;
-        return Ok(blocks.and_then(|blocks| turn_end_in(&blocks, resting)));
+        return Ok(match blocks {
+            Some(blocks) => turn_end_in(&blocks, resting),
+            None if ahead => None,
+            None => Some(TurnEnd::Unread),
+        });
     }
     let turn = turn.clone();
     let blocks = shard

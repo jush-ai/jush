@@ -29,8 +29,8 @@ use std::{
 };
 
 use jush_agent_session::{
-    AdmissionError, AgentMessageDelivery, AgentMessageError, AgentSession, Continuation, LatestPage, ModelSwitch,
-    SessionEvent, Settle, Status, Subscription,
+    AgentMessageDelivery, AgentMessageError, AgentSession, Continuation, LatestPage, ModelSwitch,
+    SessionEvent, Settle, Status, SteerError, Subscription,
 };
 use jush_agent_store::{AgentTreeStore, NodeRecord, StoreError};
 use jush_agent_tools::{DeviceResolver, shell_status};
@@ -64,7 +64,9 @@ use crate::{
 pub(super) const OWNER_CLOSING: &str = "the conversation is closing";
 
 /// Loops `session.abort()` until no running turn or queued message remains.
+/// The steers that wait go first: each would open a turn after the stop.
 pub(super) async fn stop_all(session: &AgentSession) {
+    session.clear_pending_steers();
     while session.abort().await.target.is_some() {}
 }
 
@@ -81,9 +83,9 @@ pub struct WakeReceipt {
 /// What wakes a conversation's root agent from outside its own turn (such as a
 /// schedule run, a cross-conversation send, or a subagent completion notice).
 pub enum Wake<'a> {
-    /// A schedule's run's message, queued as the composer queues one; with
-    /// `steer`, sent into the agent's running turn.
-    Queued { message: QueuedMessage, steer: bool },
+    /// A message that is no agent's, such as a schedule's run's or the one a
+    /// subagent starts with: a running turn takes it at its next step.
+    Message(QueuedMessage),
     /// An agent message, which the function makes for the root that takes it.
     Notice(&'a dyn Fn(&NodeId) -> AgentMessage),
 }
@@ -920,22 +922,13 @@ impl<H: DeviceResolver> Tree<H> {
         let root_id = self.root.id().clone();
         let session = self.root.session();
         match wake {
-            Wake::Queued { message, steer } => {
-                let turn = message.id.clone();
-                match session.send_message(message) {
-                    Ok(_) => {
-                        if steer {
-                            session.send_queued_message(&turn);
-                        }
-                        Ok(WakeReceipt {
-                            node: root_id,
-                            held_by_failure: None,
-                        })
-                    }
-                    Err(AdmissionError::Closed) => Err(OWNER_CLOSING.to_owned()),
-                    Err(error) => Err(error.to_string()),
-                }
-            }
+            Wake::Message(message) => match session.steer_message(message) {
+                Ok(()) => Ok(WakeReceipt {
+                    node: root_id,
+                    held_by_failure: None,
+                }),
+                Err(SteerError::Closed) => Err(OWNER_CLOSING.to_owned()),
+            },
             Wake::Notice(make) => {
                 let message = make(&root_id);
                 match session.accept_agent_message(message).await {
