@@ -10,7 +10,9 @@ import {
 import { boundedHistory } from '@jush-ai/web-ui/agent/history'
 import { followFrame, isTerminalRunning, parseScopedCommandId, scopedCommandId } from '@jush-ai/web-ui/agent/terminals'
 import { withAdded } from '@jush-ai/web-ui/infra/keep-same'
+import { pageLog } from '@jush-ai/web-ui/infra/log'
 import type { AgentEntry, Version } from '@jush-ai/protocol'
+import { conversationFrameSchema } from '../api/generated/web-api'
 import type { Conversation } from '../state/types'
 import { describeAttachments, describeReplyBlocks, updateLiveStatus } from './activity'
 
@@ -136,6 +138,7 @@ export function createSubagentLanes(
       }
     } else if (event.type === 'disconnected') {
       if (!stream.controller.signal.aborted && !deps.signal.aborted && agent.phase === 'running') {
+        pageLog.info('subagent_lane.disconnected', { error: event.error.message }, childId)
         scheduleReconnect(childId, stream)
       }
     }
@@ -198,8 +201,11 @@ export function createSubagentLanes(
         stream.caughtUp = true
         bump()
       }
-    } catch {
+    } catch (error) {
       if (streams.get(childId) === stream && !stream.controller.signal.aborted && !deps.signal.aborted) {
+        const failure = error instanceof Error ? error : new Error(String(error))
+        pageLog.info('subagent_lane.open_failed', { error: failure.message }, childId)
+        client.disconnect(failure)
         const current = findAgent(childId)
         if (current?.phase === 'running') {
           scheduleReconnect(childId, stream)
@@ -219,7 +225,38 @@ export function createSubagentLanes(
         conversation: (signal) => deps.readDetail(childId, signal),
         transcript: (_node, signal, options) => deps.readTranscript(childId, signal, options?.first === true),
       },
+      logged: (event, fields) => pageLog.info(event, fields, childId),
       shows: () => parent.shownSubagent === childId,
+      understands: ['metadata_changed'],
+      // ConversationClient follows metadata, saved, and workflows on every open,
+      // so child lanes receive conversation-level frames beside agent frames.
+      // Accept and tag them instead of letting unknown frames drop the lane.
+      conversationFrame: (frame: unknown) => {
+        const parsed = conversationFrameSchema.safeParse(frame)
+        if (!parsed.success) {
+          return null
+        }
+        const data = parsed.data
+        switch (data.type) {
+          case 'conversation':
+          case 'metadata_changed':
+            return { apply: () => {}, tagged: { value: 'metadata', tag: data.etag } }
+          case 'saved':
+            return { apply: () => {}, tagged: { value: 'saved', tag: data.etag } }
+          case 'workflows':
+            return { apply: () => {}, tagged: { value: 'workflows', tag: data.etag } }
+          case 'shares':
+          case 'draft':
+            return { apply: () => {} }
+          case 'attachments':
+            return {
+              apply: () => {
+                const childAttachments = (parent.subagentAttachments[childId] ??= {})
+                describeAttachments({ attachmentDescriptions: childAttachments }, data.attachments)
+              },
+            }
+        }
+      },
     })
     const stream: ChildStream = {
       mode: 'live',
