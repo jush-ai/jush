@@ -105,9 +105,11 @@ struct Library {
 ///   runs and the widget plugin serves (`crates/plugin-widget/plugin/src/page.rs`).
 /// - proot and the talloc it links, which run Simple Isolation Clouds
 ///   (`crates/machine-manager/proot/README.md`).
-/// - jemalloc, the backend's memory allocator (`crates/backend/src/main.rs`):
-///   cargo-about reads the license of the crate around it, not its own.
-const LIBRARIES: [Library; 12] = [
+/// - The C libraries whose license is another than that of the crate around
+///   them, the only one cargo-about looks for: jemalloc, the backend's memory
+///   allocator (`crates/backend/src/main.rs`), and Oniguruma, which matches
+///   the regular expressions of the runner's `find`.
+const LIBRARIES: [Library; 13] = [
     Library {
         name: "idb",
         version: "1.7.6",
@@ -179,6 +181,12 @@ const LIBRARIES: [Library; 12] = [
         version: "5.3.0",
         license: "BSD-2-Clause",
         notice: "crates/backend/LICENSE-jemalloc",
+    },
+    Library {
+        name: "Oniguruma",
+        version: "6.9.10",
+        license: "BSD-2-Clause",
+        notice: "crates/runner-shell/LICENSE-oniguruma",
     },
 ];
 
