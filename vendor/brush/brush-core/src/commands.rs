@@ -561,7 +561,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     // future of every simple command, not just this rare case.
     fn execute_via_builtin_in_owned_shell(
         mut shell: Shell<SE>,
-        params: ExecutionParameters,
+        mut params: ExecutionParameters,
         builtin: builtins::Registration<SE>,
         command_name: String,
         args: Vec<CommandArg>,
@@ -574,6 +574,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone: it's reported on the stage's
             // standard error and becomes the stage's status.
+            shell.adopt_files(&mut params);
             let own_params = params.clone();
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
@@ -647,7 +648,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     // case never arises there.
     fn execute_via_function_in_owned_shell(
         mut shell: Shell<SE>,
-        params: ExecutionParameters,
+        mut params: ExecutionParameters,
         func_registration: functions::Registration,
         command_name: String,
         args: Vec<CommandArg>,
@@ -657,6 +658,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         let task = spawner.spawn_blocking(async move {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone.
+            shell.adopt_files(&mut params);
             let own_params = params.clone();
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
@@ -1073,6 +1075,7 @@ async fn run_substitution_command(
 
     // TODO(source-info): review this
     let source_info = crate::SourceInfo::from("main");
+    shell.adopt_files(&mut params);
 
     // Handle the parse result using default shell behavior.
     let result = shell

@@ -306,6 +306,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         self.open_files = openfiles::OpenFiles::from(open_fds);
     }
 
+    /// Makes the files of `params`, which this subshell starts with, its own, as those of bash's
+    /// forked child are: an `exec` in the subshell replaces them, where it would leave files that
+    /// `params` still held in front of the shell's.
+    pub(crate) fn adopt_files(&mut self, params: &mut crate::ExecutionParameters) {
+        self.open_files.overlay(params.take_open_files());
+    }
+
     pub(crate) const fn persistent_open_files(&self) -> &openfiles::OpenFiles {
         &self.open_files
     }

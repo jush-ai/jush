@@ -415,6 +415,11 @@ impl OpenFiles {
         }
     }
 
+    /// Replaces the files that `files` opens or closes with what it has for them.
+    pub(crate) fn overlay(&mut self, files: Self) {
+        self.files.extend(files.files);
+    }
+
     /// Moves every controlled file to `control`.
     pub(crate) fn rebind(&mut self, control: &std::sync::Arc<dyn crate::execution_host::FileControl>) {
         for file in self.files.values_mut().flatten() {
