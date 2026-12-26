@@ -435,14 +435,58 @@ impl Backend {
         // The object store: the data directory or the S3 bucket.
         let objects = objects::open(data_dir, &config.storage).await?.store;
         let storage = Storage::open(data_dir, config.clock.clone(), objects, secret.vault_key()).await?;
+        let legacy_tracked = due.is_some_and(|due| due.legacy_subagents);
         if due.is_some() {
             update.control_finished();
             let started = std::time::Instant::now();
-            storage.conversations.prepare(update.clone()).await;
+            if legacy_tracked {
+                match jush_backend_database::legacy_subagents::extract_legacy_subagents(
+                    &storage.control,
+                    &storage.conversations,
+                    Some(update.clone()),
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        tracing::info!(
+                            event = "legacy_subagents.extracted",
+                            parents_scanned = summary.parents_scanned,
+                            parents_migrated = summary.parents_migrated,
+                            subagents_extracted = summary.subagents_extracted,
+                            "legacy in-tree subagents extracted during startup migration"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "legacy_subagents.failed",
+                            error = &error as &dyn std::error::Error,
+                            "legacy subagent extraction failed; will retry on next start"
+                        );
+                        // Extraction aborted before scanning; migrate schemas via `prepare`.
+                        storage.conversations.prepare(Arc::new(Update::default())).await;
+                    }
+                }
+            } else {
+                storage.conversations.prepare(update.clone()).await;
+            }
             tracing::info!(
                 event = "update.ended",
                 ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "the backend's data is up to date"
+            );
+        }
+        if !legacy_tracked
+            && let Err(error) = jush_backend_database::legacy_subagents::extract_legacy_subagents(
+                &storage.control,
+                &storage.conversations,
+                None,
+            )
+            .await
+        {
+            tracing::warn!(
+                event = "legacy_subagents.failed",
+                error = &error as &dyn std::error::Error,
+                "legacy subagent extraction failed; will retry on next start"
             );
         }
         Ok((storage, secret))
@@ -564,16 +608,6 @@ impl Backend {
         // when it starts, and the next start withdraws the requests.
         start_step("credential_requests", services.control.withdraw_credential_requests()).await;
         start_step("expired_credentials", services.control.expire_all_user_credentials()).await;
-        // Extract any legacy in-tree subagents (nodes.number > 0) into
-        // independent subagent conversations idempotently on startup.
-        start_step(
-            "legacy_subagents",
-            jush_backend_database::legacy_subagents::extract_legacy_subagents(
-                &services.control,
-                &services.conversations,
-            ),
-        )
-        .await;
         // Reconcile any stale running subagent conversations not waiting to
         // resume in `interrupted_turns` and not holding live `running_commands`
         // for runner adoption (e.g. after an unclean crash). Any stale subagent

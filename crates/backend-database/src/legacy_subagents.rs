@@ -14,7 +14,9 @@
 //! duplicates or losing data.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jush_shared_types::{BlockId, CompletionOutcome, ModelSelection, NodeId, Timestamp, WorkflowChoice};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
@@ -31,7 +33,8 @@ use super::selection::Selection;
 use super::subagent_conversations::{
     SubagentOutcome, insert_subagent_completion_wake_in, subagent_by_id_in,
 };
-use super::{schema, sqlite, tree};
+use super::update::Update;
+use super::{DatabaseKind, SchemaFit, schema, schema_fit, sqlite, tree};
 
 /// Summary of legacy subagent extraction at backend startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -93,12 +96,13 @@ fn child_conversation_id(parent_id: &ConversationId, node_id: &str) -> Conversat
 pub async fn extract_legacy_subagents(
     control: &ControlService,
     conversations: &ConversationStores,
+    update: Option<Arc<Update>>,
 ) -> Result<ExtractionSummary, StorageError> {
     if control.legacy_subagents_extracted().await? {
         return Ok(ExtractionSummary::default());
     }
     let dir = conversations.directory().to_path_buf();
-    let candidates: Vec<(ConversationId, PathBuf)> = tokio::task::spawn_blocking(move || {
+    let candidates: Vec<(ConversationId, PathBuf, u64)> = tokio::task::spawn_blocking(move || {
         let mut found = Vec::new();
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -117,9 +121,17 @@ pub async fn extract_legacy_subagents(
             let Ok(id) = ConversationId::try_from(stem.to_owned()) else {
                 continue;
             };
-            found.push((id, path));
+            let size = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() && metadata.len() > 0 => metadata.len(),
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::from(error)),
+            };
+            found.push((id, path, size));
         }
-        found.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        // Largest first, matching `ConversationStores::prepare` so progress and
+        // ETA stabilize quickly on large conversation databases.
+        found.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.as_str().cmp(b.0.as_str())));
         Ok::<_, StorageError>(found)
     })
     .await??;
@@ -130,10 +142,10 @@ pub async fn extract_legacy_subagents(
     };
     let mut had_errors = false;
 
-    for (parent_id, parent_path) in candidates {
-        let p_check = parent_path.clone();
-        let has_legacy = match tokio::task::spawn_blocking(move || has_legacy_nodes(&p_check)).await {
-            Ok(Ok(flag)) => flag,
+    for (parent_id, parent_path, file_size) in candidates {
+        let p_fit = parent_path.clone();
+        let fit = match tokio::task::spawn_blocking(move || schema_fit(&p_fit, DatabaseKind::Conversation)).await {
+            Ok(Ok(fit)) => fit,
             Ok(Err(error)) => {
                 had_errors = true;
                 tracing::warn!(
@@ -155,15 +167,83 @@ pub async fn extract_legacy_subagents(
                 continue;
             }
         };
-        if !has_legacy {
+        if fit == SchemaFit::Other {
             continue;
         }
-        match extract_one_parent(control, conversations, &parent_id, &parent_path).await {
+        let needs_schema = fit == SchemaFit::Migrates;
+        if needs_schema {
+            match conversations.bring_current(&parent_id).await {
+                Ok(()) => {}
+                Err(StorageError::Closed) => return Err(StorageError::Closed),
+                Err(error) => {
+                    had_errors = true;
+                    tracing::warn!(
+                        event = "legacy_subagents.schema_failed",
+                        conversation = %parent_id,
+                        %error,
+                        "failed to migrate conversation schema before legacy subagent scan"
+                    );
+                    if let Some(update) = &update {
+                        update.finished(file_size);
+                    }
+                    continue;
+                }
+            }
+        }
+        let p_check = parent_path.clone();
+        let has_legacy = match tokio::task::spawn_blocking(move || has_legacy_nodes(&p_check)).await {
+            Ok(Ok(flag)) => flag,
+            Ok(Err(error)) => {
+                had_errors = true;
+                tracing::warn!(
+                    event = "legacy_subagents.scan_failed",
+                    conversation = %parent_id,
+                    %error,
+                    "skipping unreadable conversation database during legacy subagent scan"
+                );
+                if needs_schema && let Some(update) = &update {
+                    update.finished(file_size);
+                }
+                continue;
+            }
+            Err(error) => {
+                had_errors = true;
+                tracing::warn!(
+                    event = "legacy_subagents.scan_failed",
+                    conversation = %parent_id,
+                    %error,
+                    "blocking legacy subagent scan task failed"
+                );
+                if needs_schema && let Some(update) = &update {
+                    update.finished(file_size);
+                }
+                continue;
+            }
+        };
+        if !has_legacy {
+            if needs_schema && let Some(update) = &update {
+                update.finished(file_size);
+            }
+            continue;
+        }
+        let reported = Arc::new(AtomicU64::new(0));
+        match extract_one_parent(
+            control,
+            conversations,
+            &parent_id,
+            &parent_path,
+            update.clone(),
+            file_size,
+            reported.clone(),
+        )
+        .await
+        {
             Ok(0) => {}
             Ok(extracted) => {
                 summary.parents_migrated += 1;
                 summary.subagents_extracted += extracted;
             }
+            Err(StorageError::Closed) => return Err(StorageError::Closed),
             Err(error) => {
                 had_errors = true;
                 tracing::warn!(
@@ -173,6 +253,10 @@ pub async fn extract_legacy_subagents(
                     "failed to extract legacy subagents for conversation; will retry on next start"
                 );
             }
+        }
+        if let Some(update) = &update {
+            let already = reported.load(Ordering::Relaxed);
+            update.finished(file_size.saturating_sub(already));
         }
     }
 
@@ -187,11 +271,13 @@ async fn extract_one_parent(
     conversations: &ConversationStores,
     parent_id: &ConversationId,
     parent_path: &PathBuf,
+    update: Option<Arc<Update>>,
+    file_size: u64,
+    reported: Arc<AtomicU64>,
 ) -> Result<usize, StorageError> {
     if control.conversation(parent_id.clone()).await?.is_none() {
         return Ok(0);
     }
-    conversations.bring_current(parent_id).await?;
     let pid = parent_id.clone();
     let p = parent_path.clone();
     let nodes = tokio::task::spawn_blocking(move || read_legacy_nodes(&pid, &p)).await??;
@@ -201,6 +287,10 @@ async fn extract_one_parent(
 
     // 1. Copy each child node's history into its own SQLite file (idempotent),
     // and read written texts for any child with an undelivered report.
+    // Tick `update` after each child so large parent databases move the
+    // progress bar and ETA smoothly; the final slice is reported when the
+    // parent finishes.
+    let per_child = file_size / (nodes.len() as u64 + 1);
     let dir = conversations.directory().to_path_buf();
     let p_path = parent_path.clone();
     let copy_specs: Vec<(String, ConversationId, bool, i64)> = nodes
@@ -228,6 +318,12 @@ async fn extract_one_parent(
                     && let Ok(parts) = tree::agent_texts_since(&conn, &child_node, since)
                 {
                     texts.insert(child_id, parts.join("\n\n"));
+                }
+                if let Some(update) = &update
+                    && per_child > 0
+                {
+                    update.advance_bytes(per_child);
+                    reported.fetch_add(per_child, Ordering::Relaxed);
                 }
             }
             Ok(texts)
@@ -529,7 +625,7 @@ fn resolve_legacy_placement(
     })
 }
 
-fn has_legacy_nodes(path: &PathBuf) -> Result<bool, StorageError> {
+pub(crate) fn has_legacy_nodes(path: &Path) -> Result<bool, StorageError> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     let has_nodes_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",

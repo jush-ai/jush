@@ -28,8 +28,11 @@ use std::path::PathBuf;
 use jush_runner_protocol::release::{
     RestartStep, RestartStepKind, SkipReason, StepProgress, StepState, StepSummary, UpdateRecord,
 };
+use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::state::UpdateState;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+use super::legacy_subagents;
 use super::{DatabaseKind, SchemaFit, StorageError, schema_fit};
 
 /// How long an update runs before it estimates the time left: the first
@@ -139,6 +142,13 @@ impl Update {
             state.control_took = state.began.map(|began| began.elapsed());
             state.done += state.due.map_or(0, |due| due.control);
         }
+    }
+
+    /// Records `bytes` of in-progress conversation migration work so large
+    /// databases advance the progress bar and time estimate before the
+    /// conversation finishes.
+    pub fn advance_bytes(&self, bytes: u64) {
+        self.locked().done += bytes;
     }
 
     /// A conversation's database of `bytes` is done.
@@ -401,25 +411,65 @@ pub struct Due {
     pub conversations: u64,
     /// The bytes of all of them, the control database's included.
     pub all: u64,
+    /// Whether legacy in-tree subagent extraction still needs to scan
+    /// conversation databases on this start.
+    pub legacy_subagents: bool,
+}
+
+/// Read-only check of whether `control` still needs legacy in-tree subagent
+/// extraction (`server_settings.legacy_subagents_extracted != 1` or column
+/// not yet migrated). A missing or empty database (fresh install) needs none.
+fn legacy_subagents_pending(control: &Path) -> Result<bool, StorageError> {
+    match std::fs::metadata(control) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let conn = Connection::open_with_flags(
+        control,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let has_column: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('server_settings') WHERE name = 'legacy_subagents_extracted')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_column {
+        return Ok(true);
+    }
+    let done: Option<bool> = conn
+        .query_row(
+            "SELECT legacy_subagents_extracted FROM server_settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(!done.unwrap_or(false))
 }
 
 /// What the control database at `control` and the conversation databases
 /// in `conversations` hold that a start migrates; none when
-/// every one has the current form. An empty file, which a start gives its
-/// schema at once, is none of them.
+/// every one has the current form and no legacy extraction is pending. An
+/// empty file, which a start gives its schema at once, is none of them.
 pub fn due(control: &Path, conversations: &Path) -> Result<Option<Due>, StorageError> {
     let control_bytes = due_bytes(control, DatabaseKind::Control)?;
+    let legacy_pending = legacy_subagents_pending(control)?;
     let mut all = control_bytes;
     let mut count = 0;
     match std::fs::read_dir(conversations) {
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
-                if path.extension().is_some_and(|extension| extension == "sqlite") {
-                    let bytes = due_bytes(&path, DatabaseKind::Conversation)?;
-                    all += bytes;
-                    count += u64::from(bytes > 0);
+                if path.extension().is_none_or(|extension| extension != "sqlite") {
+                    continue;
                 }
+                let mut bytes = due_bytes(&path, DatabaseKind::Conversation)?;
+                if bytes == 0 && legacy_pending {
+                    bytes = legacy_due_bytes(&path)?;
+                }
+                all += bytes;
+                count += u64::from(bytes > 0);
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -429,7 +479,48 @@ pub fn due(control: &Path, conversations: &Path) -> Result<Option<Due>, StorageE
         control: control_bytes,
         conversations: count,
         all,
+        legacy_subagents: legacy_pending,
     }))
+}
+
+/// The size of a current-schema conversation database at `path` when it still
+/// holds legacy in-tree subagent rows (`nodes.number > 0`), else 0.
+/// Unreadable or non-Jush databases count as 0, matching [`due_bytes`].
+fn legacy_due_bytes(path: &Path) -> Result<u64, StorageError> {
+    let valid_id = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| ConversationId::try_from(stem.to_owned()).is_ok());
+    if !valid_id {
+        return Ok(0);
+    }
+    let size = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        Ok(_) => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    if size == 0 {
+        return Ok(0);
+    }
+    match schema_fit(path, DatabaseKind::Conversation) {
+        Ok(SchemaFit::Current) => {}
+        Ok(SchemaFit::Migrates | SchemaFit::Other) => return Ok(0),
+        Err(_) => return Ok(0),
+    }
+    match legacy_subagents::has_legacy_nodes(path) {
+        Ok(true) => Ok(size),
+        Ok(false) => Ok(0),
+        Err(error) => {
+            tracing::warn!(
+                event = "update.unreadable",
+                database = path.file_name().map(|name| name.to_string_lossy().into_owned()),
+                error = &error as &dyn std::error::Error,
+                "a conversation's database cannot be read for legacy subagents, so the update leaves it as it is"
+            );
+            Ok(0)
+        }
+    }
 }
 
 /// The size of the database at `path` when a start migrates it,

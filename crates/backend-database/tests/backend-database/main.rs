@@ -1080,12 +1080,97 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
             .await
             .unwrap();
 
-        // First extraction migrates both parents and all 3 legacy subagents.
-        let summary = extract_legacy_subagents(&control, &stores).await.unwrap();
+        // Also add a current-schema conversation WITHOUT legacy subagents and a
+        // corrupt sqlite file: neither should be counted as pending in `update::due`.
+        let clean_conv = new_conv_id();
+        control
+            .create_conversation(
+                user.id.clone(),
+                clean_conv.clone(),
+                ConversationStart::in_workspace(workspace.id.clone()),
+            )
+            .await
+            .unwrap();
+        let clean_path = conv_dir.join(format!("{}.sqlite", clean_conv.as_str().to_ascii_lowercase()));
+        {
+            let conn = Connection::open(&clean_path).unwrap();
+            conn.execute_batch(current(DatabaseKind::Conversation)).unwrap();
+            conn.pragma_update(None, "user_version", version_of(current(DatabaseKind::Conversation)))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, delivered, state, output_revision, leaf, web_search)
+                 VALUES (?1, 0, NULL, '', 1, 1, 1, 0, '{}', 0, 0, 1)",
+                [clean_conv.as_str()],
+            )
+            .unwrap();
+        }
+        let unreadable_path = conv_dir.join(format!("{}.sqlite", new_conv_id().as_str().to_ascii_lowercase()));
+        std::fs::write(&unreadable_path, b"not a sqlite file").unwrap();
+
+        // Before extraction, `update::due` counts ONLY the 2 legacy parents (not
+        // the clean conversation or the unreadable file).
+        let control_path = dir.0.join("control.sqlite");
+        let due_before = jush_backend_database::update::due(&control_path, &conv_dir)
+            .unwrap()
+            .expect("legacy extraction should report due work");
+        assert!(due_before.legacy_subagents);
+        assert_eq!(due_before.conversations, 2);
+        assert!(due_before.all > 0);
+        // Remove the corrupt file before extraction so the completion marker writes cleanly
+        // (we also verify below that an unreadable file alone never causes a fake `due`).
+        std::fs::remove_file(&unreadable_path).unwrap();
+
+        // Begin with an inflated `Due` so `Update::report`'s clamping cannot mask double counting.
+        let update = Arc::new(jush_backend_database::update::Update::default());
+        update.begin(jush_backend_database::update::Due {
+            control: 0,
+            conversations: 10,
+            all: due_before.all + 10_000,
+            legacy_subagents: true,
+        });
+        update.control_finished();
+
+        // First extraction migrates both legacy parents and all 3 legacy subagents.
+        let summary = extract_legacy_subagents(&control, &stores, Some(update.clone()))
+            .await
+            .unwrap();
+        match update.state() {
+            jush_web_api_protocol::state::UpdateState::Updating { steps, .. } => {
+                let conv_step = steps
+                    .iter()
+                    .find(|s| s.kind == jush_runner_protocol::release::RestartStepKind::UpdateConversations)
+                    .expect("UpdateConversations step present");
+                match &conv_step.state {
+                    jush_runner_protocol::release::StepState::Running {
+                        progress: Some(jush_runner_protocol::release::StepProgress::Conversations {
+                            done,
+                            total,
+                            bytes_done,
+                            bytes,
+                            ..
+                        }),
+                        ..
+                    } => {
+                        assert_eq!(*done, 2, "must count only the 2 legacy parents once each");
+                        assert_eq!(*total, 10);
+                        assert_eq!(*bytes_done, due_before.all, "exact bytes without double counting");
+                        assert_eq!(*bytes, due_before.all + 10_000);
+                    }
+                    other => panic!("expected conversation progress, got {other:?}"),
+                }
+            }
+            other => panic!("expected Updating state before ready(), got {other:?}"),
+        }
+        // Once extraction succeeds, `update::due` reports nothing pending.
+        assert!(
+            jush_backend_database::update::due(&control_path, &conv_dir)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             summary,
             ExtractionSummary {
-                parents_scanned: 2,
+                parents_scanned: 3,
                 parents_migrated: 2,
                 subagents_extracted: 3,
             }
@@ -1170,7 +1255,7 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
         assert_eq!(all_calls[0].agent, Some(1));
 
         // Running extraction again skips scanning via the persisted completion marker.
-        let second = extract_legacy_subagents(&control, &stores).await.unwrap();
+        let second = extract_legacy_subagents(&control, &stores, None).await.unwrap();
         assert_eq!(second.parents_scanned, 0);
         assert_eq!(second.parents_migrated, 0);
         assert_eq!(second.subagents_extracted, 0);
@@ -1311,5 +1396,47 @@ fn has_interrupted_root_turn_distinguishes_root_and_subagent_marks() {
         assert!(!control.has_interrupted_root_turn(root_conv).await.unwrap());
         control.close().await.unwrap();
     });
+}
+
+#[test]
+fn update_due_handles_fresh_install_and_pre_column_control_db() {
+    let dir = TempDir::new("update-due-legacy-edge-cases");
+    let control_path = dir.0.join("control.sqlite");
+    let conv_dir = dir.0.join("conversations");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+
+    // Fresh install (missing control DB) reports nothing due.
+    assert!(jush_backend_database::update::due(&control_path, &conv_dir).unwrap().is_none());
+
+    // Pre-migration control DB (without `legacy_subagents_extracted` column)
+    // alongside one legacy parent DB and one clean DB reports legacy work.
+    {
+        let conn = Connection::open(&control_path).unwrap();
+        let shipped = include_str!("../../src/schema/control/from_0_3_6498.sql");
+        conn.execute_batch(shipped).unwrap();
+        conn.pragma_update(None, "user_version", version_of(shipped)).unwrap();
+    }
+    let parent_id = ConversationId::try_from(Uuid::new_v4().to_string()).unwrap();
+    let parent_path = conv_dir.join(format!("{}.sqlite", parent_id.as_str().to_ascii_lowercase()));
+    {
+        let conn = Connection::open(&parent_path).unwrap();
+        conn.execute_batch(current(DatabaseKind::Conversation)).unwrap();
+        conn.pragma_update(None, "user_version", version_of(current(DatabaseKind::Conversation)))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, delivered, state, output_revision, leaf, web_search) VALUES
+               (?1, 0, NULL, '', 1, 1, 1, 0, '{}', 0, 0, 1),
+               ('child-1', 1, ?1, 'worker', 1, 2, 0, 1, '{}', 0, 0, 1)",
+            [parent_id.as_str()],
+        )
+        .unwrap();
+    }
+    let due = jush_backend_database::update::due(&control_path, &conv_dir)
+        .unwrap()
+        .expect("pre-column control DB should report due migration");
+    assert!(due.legacy_subagents);
+    assert!(due.control > 0);
+    assert_eq!(due.conversations, 1);
+    assert_eq!(due.all, due.control + std::fs::metadata(&parent_path).unwrap().len());
 }
 

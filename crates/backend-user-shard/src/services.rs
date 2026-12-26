@@ -282,7 +282,8 @@ pub enum CloseError {
 
 impl Storage {
     /// The bytes of the databases in `data_dir` that the next start
-    /// migrates or converts; none when all have the current form.
+    /// migrates, converts, or extracts legacy subagents from; none when all
+    /// have the current form and no legacy extraction is pending.
     pub fn due(data_dir: &Path) -> Result<Option<jush_backend_database::update::Due>, StorageError> {
         jush_backend_database::update::due(&data_dir.join(CONTROL_DATABASE), &data_dir.join(CONVERSATION_DATABASES))
     }
