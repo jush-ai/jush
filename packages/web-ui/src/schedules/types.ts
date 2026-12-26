@@ -16,7 +16,7 @@ export interface ConversationSchedule {
   nextAt: string | null
   /** The last wake, ISO 8601 `at`; none before it woke the conversation. */
   lastRun: LastRun | null
-  /** The subagent it wakes, the one that created it; none for the main agent. */
+  /** The subagent it wakes, the one that created it; none for the conversation's own agent. */
   agent: ScheduleAgent | null
 }
 

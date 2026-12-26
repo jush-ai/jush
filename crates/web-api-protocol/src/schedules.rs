@@ -417,7 +417,7 @@ pub struct ScheduleDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleAgent {
-    /// Its number in the conversation.
+    /// Its number, by which `jush agent` names it.
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub number: u64,
     /// What it was spawned to do; empty for one spawned without a
@@ -487,7 +487,8 @@ pub struct ConversationSchedule {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<LastRun>")]
     pub last_run: Option<LastRun>,
-    /// The subagent it wakes; null for the main agent.
+    /// The subagent it wakes; null for the conversation's own agent, which in
+    /// a subagent's conversation is that subagent.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<ScheduleAgent>")]
     pub agent: Option<ScheduleAgent>,

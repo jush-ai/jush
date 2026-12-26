@@ -268,7 +268,10 @@ impl Shard {
             .schedule_runs(schedule.id.clone(), RUNS_SHOWN)
             .await?;
         let next_at = self.next_fire(&schedule).await?;
-        let agent = self.schedule_agent(&schedule).await?;
+        let agent = match self.schedule_agent(&schedule).await? {
+            Some(agent) => Some(agent),
+            None => self.conversation_agent(&schedule.conversation).await?,
+        };
         Ok(ScheduleDto {
             agent,
             id: schedule.id,
@@ -302,12 +305,28 @@ impl Shard {
             .flatten())
     }
 
-    /// The subagent `schedule` wakes, by its number and description; none for
-    /// the main agent, and for an agent its conversation no longer has.
+    /// The subagent `schedule` wakes that is a node of its conversation, by its
+    /// number and description; none for the conversation's own agent, and for
+    /// one the conversation no longer has.
     async fn schedule_agent(&self, schedule: &StoredSchedule) -> Result<Option<ScheduleAgent>, StorageError> {
         Ok(self.schedule_agent_record(schedule).await?.map(|record| ScheduleAgent {
             number: record.number,
             description: record.description,
+        }))
+    }
+
+    /// The subagent whose own conversation `conversation` is, by its number
+    /// and description; none for a conversation of the user's.
+    ///
+    /// Only `jush schedule` names it: the page of a subagent's conversation
+    /// has its title at the top.
+    async fn conversation_agent(&self, conversation: &ConversationId) -> Result<Option<ScheduleAgent>, StorageError> {
+        let Some(record) = self.services().control.conversation(conversation.clone()).await? else {
+            return Ok(None);
+        };
+        Ok(record.subagent.map(|subagent| ScheduleAgent {
+            number: subagent.number,
+            description: record.title.unwrap_or_default(),
         }))
     }
 
