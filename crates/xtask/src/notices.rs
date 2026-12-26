@@ -18,6 +18,12 @@
 //! A dependency whose license is not one of [`ACCEPTED`], or whose license
 //! cannot be read, stops the command, so a new dependency never ships without
 //! its notice.
+//!
+//! The crates' notices take minutes: cargo-about compares every file of every
+//! crate with every license's text, for each program again. `--crates` names a
+//! file that keeps them, which the build workflow caches by everything they are
+//! made from. A run that finds the file checks no crate: the run that wrote it
+//! did, and one that fails writes none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -25,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::ValueEnum as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::native::Executable;
 
@@ -173,6 +179,11 @@ pub struct Options {
     /// The built web app, which the notices are written into.
     #[arg(long, value_name = "DIRECTORY")]
     web: PathBuf,
+    /// Keeps the crates' notices in this file: reads them from it when it
+    /// exists, and otherwise makes them and writes it. Whoever keeps the file
+    /// removes it when a dependency, a program or `notices.rs` changes.
+    #[arg(long, value_name = "FILE")]
+    crates: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -197,20 +208,29 @@ pub enum Error {
     NoPackage(&'static str),
     #[error("cargo metadata: {0}")]
     Metadata(String),
+    #[error("{}: {error}; remove it to make the crates' notices again", path.display())]
+    Kept {
+        path: PathBuf,
+        error: serde_json::Error,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
 pub fn run(options: Options) -> Result<(), Error> {
-    let written = write(&crate::repository(), &options.web)?;
+    let written = write(&crate::repository(), &options.web, options.crates.as_deref())?;
     println!("Third-party notices: {}", written.display());
     Ok(())
 }
 
-/// Writes the notices into the built web app `web` and answers their path.
-pub fn write(repository: &Path, web: &Path) -> Result<PathBuf, Error> {
+/// Writes the notices into the built web app `web` and answers their path. The
+/// crates' are kept in `kept`, when it names a file.
+fn write(repository: &Path, web: &Path, kept: Option<&Path>) -> Result<PathBuf, Error> {
     let packages = npm(web)?;
-    let crates = crates(repository)?;
+    let crates = match kept {
+        Some(kept) => kept_crates(repository, kept)?,
+        None => crates(repository)?,
+    };
     let libraries = libraries(repository)?;
     let path = web.join(WEB_NOTICES);
     std::fs::write(&path, render(&crates, &packages, &libraries))?;
@@ -235,8 +255,32 @@ fn libraries(repository: &Path) -> Result<Vec<Notice>, Error> {
     Ok(notices.into_vec())
 }
 
+/// The crates' notices the file `kept` holds, made and written there when it
+/// does not exist.
+fn kept_crates(repository: &Path, kept: &Path) -> Result<Vec<Notice>, Error> {
+    let unreadable = |error| Error::Kept {
+        path: kept.to_owned(),
+        error,
+    };
+    match std::fs::read(kept) {
+        Ok(notices) => {
+            println!("Third-party notices: the crates' from {}", kept.display());
+            serde_json::from_slice(&notices).map_err(unreadable)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let notices = crates(repository)?;
+            if let Some(directory) = kept.parent() {
+                std::fs::create_dir_all(directory)?;
+            }
+            std::fs::write(kept, serde_json::to_vec(&notices).map_err(unreadable)?)?;
+            Ok(notices)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// One license text and the packages under it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Notice {
     /// The license's name, as its SPDX expression.
     license: String,
@@ -245,7 +289,7 @@ struct Notice {
 }
 
 /// A package a release ships.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Shipped {
     name: String,
     version: String,

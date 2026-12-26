@@ -274,6 +274,8 @@ jobs:
     name: Web app
     needs: version
     runs-on: ubuntu-26.04
+    env:
+      CARGO_ABOUT_VERSION: 0.9.2
     steps:
       - uses: actions/checkout@v7
         with:
@@ -286,6 +288,17 @@ jobs:
           bun-version-file: package.json
       # The contracts the packages are built from compile the workspace.
       - uses: ./.github/actions/rust-cache
+      # The crates' part of the third-party notices, which takes minutes to make
+      # and changes only with what the key names: the dependencies and which
+      # program has them, the vendored crates' own files, the accepted licenses
+      # and the settings, the programs and their targets, and cargo-about. Any
+      # change makes all of it again, with every license checked, and a job that
+      # fails saves nothing. Restored before the version is stamped, which would
+      # change the key at every build.
+      - uses: actions/cache@v6
+        with:
+          path: .cache/notices
+          key: notices-cargo-about-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'vendor/**', 'crates/xtask/src/notices.rs', 'crates/xtask/src/native/mod.rs', 'crates/command-protocol/src/package.rs', 'crates/runner-protocol/src/release.rs') }}
       - uses: ./.github/actions/stamp-version
         with:
           version: ${{ needs.version.outputs.version }}
@@ -297,8 +310,8 @@ jobs:
       # (`crates/xtask/src/notices.rs`).
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-about@0.9.2
-      - run: bun xtask notices --web packages/web/dist
+          tool: cargo-about@${{ env.CARGO_ABOUT_VERSION }}
+      - run: bun xtask notices --web packages/web/dist --crates .cache/notices/crates.json
       - uses: actions/upload-artifact@v7
         with:
           name: web
