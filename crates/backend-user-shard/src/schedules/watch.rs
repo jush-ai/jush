@@ -20,10 +20,11 @@ use std::time::Duration;
 use jush_backend_database::schedules::{RunCause, StoredSchedule, WatchOutput};
 use jush_backend_device_access::access::ConversationDevice;
 use jush_backend_device_access::root_of;
+use jush_backend_device_access::shells::agent_env_number;
 use jush_backend_page_sync::Part;
 use jush_backend_runners::device_key::device_of;
 use jush_runner_client::{CommandSelection, ContextSource, EnvironmentOptions, RemoteDevice, RemoteShellEnvironment};
-use jush_command_protocol::{CommandCaller, CommandContext, Viewable};
+use jush_command_protocol::{AGENT_ENV, CommandCaller, CommandContext, Viewable};
 use jush_device_interface::{
     CommandRecord, Device as _, Ending, ExecRequest, DeviceError, JobCaller, Numbers, OutputRecord, PageFeed,
     ShellEnvironment,
@@ -93,6 +94,7 @@ async fn run_command(
     device: RemoteDevice,
     cwd: Option<String>,
     context: CommandContext,
+    agent_number: u64,
     node: NodeId,
     watch_call: String,
     commands: CommandSelection,
@@ -109,6 +111,9 @@ async fn run_command(
         Rc::new(NoPage(watch::Sender::new(false))),
         Rc::new(Count::default()),
     );
+    options
+        .initial_env
+        .insert(AGENT_ENV.to_owned(), agent_number.to_string());
     options.commands = Some(commands);
     let environment = RemoteShellEnvironment::new(options);
     let request = ExecRequest {
@@ -345,6 +350,10 @@ impl Shard {
                 Err(error) => return failed(&error),
             },
         };
+        let agent_number = match agent_env_number(control, &schedule.conversation, number).await {
+            Ok(agent_number) => agent_number,
+            Err(error) => return failed(&error),
+        };
         let context = match jush_backend_runners::command_context::command_context(
             control,
             self.user(),
@@ -407,6 +416,7 @@ impl Shard {
                 admitted.device.clone(),
                 cwd,
                 context,
+                agent_number,
                 node.clone(),
                 watch_call,
                 selection,

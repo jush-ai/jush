@@ -67,6 +67,11 @@ impl CommandCaller {
 /// programs it starts (`crates/runner-jobs/src/scratch.rs`).
 pub const SCRATCH_ROOT_ENV: &str = "JUSH_SCRATCH_ROOT";
 
+/// The informational variable that names the running agent's number (`0` for
+/// the main agent, `<n>` for a subagent). Jush never reads it for caller
+/// identity; commands identify callers via the opaque job handle.
+pub const AGENT_ENV: &str = "JUSH_AGENT";
+
 /// The scratch root the runner named for this program; none for a program
 /// the runner did not start.
 pub fn scratch_root() -> Option<std::path::PathBuf> {

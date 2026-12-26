@@ -24,6 +24,7 @@ use jush_backend_blobs::blobs::UserBlobs;
 use jush_backend_database::command_outputs::{CommandOutput, OutputRow};
 use jush_backend_database::control::ControlService;
 use jush_backend_database::conversations::ConversationDb;
+use jush_backend_database::StorageError;
 use jush_backend_database::running::{self, RunningCommand};
 use jush_runner_client::{
     CommandCatalog, CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, JobWaiting, KeptStart, RemoteDevice,
@@ -33,7 +34,7 @@ use jush_backend_runners::command_context::command_context;
 use jush_backend_runners::files::text_of;
 use jush_backend_runners::device_key::device_of;
 use jush_backend_runners::router::CommandRegistration;
-use jush_command_protocol::{CommandCaller, EDIT_FILE_BYTES};
+use jush_command_protocol::{AGENT_ENV, CommandCaller, EDIT_FILE_BYTES};
 use jush_device_interface::{
     CommandSet,
     CommandMedium, CommandStatus, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
@@ -260,6 +261,25 @@ impl From<DeviceAccessError> for DeviceError {
     }
 }
 
+/// Resolves the `JUSH_AGENT` number for a shell or schedule watch running in
+/// `conversation` on node agent number `node_agent`: `0` for a top-level
+/// conversation's main agent, or the subagent's own number for a subagent
+/// conversation (whose tree only has a root node numbered `0`).
+pub async fn agent_env_number(
+    control: &ControlService,
+    conversation: &ConversationId,
+    node_agent: u64,
+) -> Result<u64, StorageError> {
+    if node_agent > 0 {
+        return Ok(node_agent);
+    }
+    Ok(control
+        .subagent_conversation(conversation.clone())
+        .await?
+        .map(|sub| sub.number)
+        .unwrap_or(0))
+}
+
 /// Makes each node's shell environments.
 pub struct ShardShellEnvironments {
     /// Weak: the shard owns the agent server that holds this factory.
@@ -310,6 +330,12 @@ impl ShellEnvironmentFactory<RemoteDevice> for ShardShellEnvironments {
                 scope.feed.clone(),
                 scope.numbers.clone(),
             );
+            let agent_number = agent_env_number(shard.control(), &conversation, scope.agent)
+                .await
+                .map_err(|error| DeviceError::failed(None, error.to_string()))?;
+            options
+                .initial_env
+                .insert(AGENT_ENV.to_owned(), agent_number.to_string());
             options.named = scope.named.map(Arc::from);
             options.access = Some(Rc::new(JobAccess {
                 shard: self.shard.clone(),

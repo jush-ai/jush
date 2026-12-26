@@ -63,6 +63,9 @@ const MACOS_UTILITIES: &str = "sh, bash and the standard utilities that write fi
 /// Where the agent keeps the files only it needs (`crates/runner-jobs/src/scratch.rs`), which every block says after where shells start.
 const SCRATCH: &str = "Files only you need (screenshots, probe scripts) go in $JUSH_SCRATCH, which shows as no change; what goes unused for a while, or past its size limit, is removed.";
 
+/// Where shells carry the agent's own number (`jush_command_protocol::AGENT_ENV`).
+const AGENT_NUMBER: &str = "$JUSH_AGENT is your agent number (0 for the main agent).";
+
 /// What a block for a Cloud says of what it reaches, which the machine
 /// manager's firewall and resolver limit to what the master's network policy
 /// allows (`crates/machine-manager/src/network/mod.rs`): a refused
@@ -228,8 +231,8 @@ impl Shard {
     /// - its name;
     /// - its operating system with its architecture as its runner last reported
     ///   them;
-    /// - the directory its shells start in, and where the files only the agent
-    ///   needs go;
+    /// - the directory its shells start in, where the files only the agent
+    ///   needs go, and where `$JUSH_AGENT` names the agent's number;
     /// - which of its standard utilities are Jush's own, GNU's, and which the
     ///   system's, and what a Windows device's shell is.
     ///
@@ -253,7 +256,7 @@ impl Shard {
             None => name,
         };
         Ok(format!(
-            "Primary device: {described}. Shells start in {}. {SCRATCH} {utilities}",
+            "Primary device: {described}. Shells start in {}. {SCRATCH} {AGENT_NUMBER} {utilities}",
             target.path()
         ))
     }

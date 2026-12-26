@@ -1312,11 +1312,22 @@ async fn run_on_device(
                 .await
                 .map_err(|error| error.message)?;
             shard.check_installed(&target.device);
+            let mut env = BTreeMap::new();
+            if let Some(caller_agent) = invocation.context.caller.agent_number() {
+                let agent_number =
+                    crate::shells::agent_env_number(shard.control(), conversation, caller_agent)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                env.insert(
+                    jush_command_protocol::AGENT_ENV.to_owned(),
+                    agent_number.to_string(),
+                );
+            }
             let start = JobStart {
                 id: jush_runner_client::RemoteDevice::job_id(),
                 script,
                 cwd: target.path.clone(),
-                env: BTreeMap::new(),
+                env,
                 context: invocation.context.clone(),
                 // No result attaches the far job's media: its stdout is the
                 // calling command's.
