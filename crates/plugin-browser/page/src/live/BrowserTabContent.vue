@@ -100,16 +100,28 @@ let density: MediaQueryList | null = null
 
 /** The area as it stands now, for the picture and, while the tab is shown, for the view. */
 function measure(): void {
-  const bounds = area.value?.getBoundingClientRect()
-  // A hidden content measures nothing; its tab keeps the size it had.
-  if (!bounds || bounds.width < 1 || bounds.height < 1) {
+  const element = area.value
+  // The size it is laid out at: a window that opens shows smaller until it has
+  // grown into place. A hidden content measures nothing; its tab keeps the
+  // size it had.
+  const [width, height] = [element?.offsetWidth ?? 0, element?.offsetHeight ?? 0]
+  if (!element || width < 1 || height < 1) {
     return
   }
-  measured.value = panelSize(bounds.width, bounds.height)
-  snap.value = { x: deviceSnap(bounds.left, devicePixelRatio), y: deviceSnap(bounds.top, devicePixelRatio) }
+  measured.value = panelSize(width, height)
+  void place(element)
   if (props.shown) {
-    props.session.resize(panelReport(bounds.width, bounds.height))
+    props.session.resize(panelReport(width, height))
   }
+}
+
+/** Snaps the picture to where `element` stands once what moves it there, such as its window opening, is over. */
+async function place(element: HTMLElement): Promise<void> {
+  const moves = document.getAnimations().filter(({ effect }) => effect instanceof KeyframeEffect
+    && effect.target?.contains(element) && Number.isFinite(effect.getComputedTiming().endTime))
+  await Promise.allSettled(moves.map((move) => move.finished))
+  const bounds = element.getBoundingClientRect()
+  snap.value = { x: deviceSnap(bounds.left, devicePixelRatio), y: deviceSnap(bounds.top, devicePixelRatio) }
 }
 
 /** The screen's density can change when the window moves to another display. */

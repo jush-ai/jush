@@ -33,9 +33,11 @@ const area = ref<HTMLElement | null>(null)
 let observer: ResizeObserver | null = null
 
 function measure(): void {
-  const bounds = area.value?.getBoundingClientRect()
-  if (props.shown && bounds && bounds.width >= 1 && bounds.height >= 1) {
-    props.session.resize(panelReport(bounds.width, bounds.height))
+  // The size it is laid out at: a window that opens shows smaller until it has
+  // grown into place.
+  const [width, height] = [area.value?.offsetWidth ?? 0, area.value?.offsetHeight ?? 0]
+  if (props.shown && width >= 1 && height >= 1) {
+    props.session.resize(panelReport(width, height))
   }
 }
 
