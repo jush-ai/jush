@@ -49,7 +49,11 @@
 //!   as the slowest. A resident that ends first leaves them to the sweep in
 //!   `tabs::environment`.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use tokio::{
@@ -176,6 +180,21 @@ struct ConversationBrowser {
     downloads: Downloads,
 }
 
+/// What says a conversation's tabs while it has no browser, without holding
+/// it: its owner runs until nobody does.
+struct Unlisted {
+    lifecycle: watch::Receiver<Lifecycle>,
+    numbers: TabNumbers,
+}
+
+impl Unlisted {
+    /// No tab, or nothing while the last browser's tabs wait for the next
+    /// resident, which lists them.
+    fn report(&self) -> Option<(u64, Vec<protocol::BrowserTab>)> {
+        (*self.lifecycle.borrow() != Lifecycle::Left).then(|| (self.numbers.list_number(), Vec::new()))
+    }
+}
+
 /// The conversation's recordings on this device.
 struct Recordings {
     library: Arc<Library>,
@@ -278,7 +297,7 @@ impl ConversationBrowser {
             },
             downloads,
         });
-        tasks.spawn_traced(announce(conversation, browser.clone(), messages, announced));
+        tasks.spawn_traced(announce(conversation, Arc::downgrade(&browser), browser.unlisting(), messages, announced));
         browser
     }
 
@@ -288,16 +307,17 @@ impl ConversationBrowser {
     /// never starts a browser.
     async fn report(&self, cancel: &CancellationToken) -> Result<Option<(u64, Vec<protocol::BrowserTab>)>> {
         let Some(environment) = self.environment(None, cancel).await? else {
-            return Ok(self.unlisted());
+            return Ok(self.unlisting().report());
         };
         let (list, listing) = environment.numbered_unbounded(cancel).await?;
         Ok(Some((list, tab_rows(&listing, 0, usize::MAX))))
     }
 
-    /// What a report says while no browser runs: no tab, or nothing while
-    /// the last browser's tabs wait for the next resident, which lists them.
-    fn unlisted(&self) -> Option<(u64, Vec<protocol::BrowserTab>)> {
-        (*self.lifecycle.borrow() != Lifecycle::Left).then(|| (self.numbers.list_number(), Vec::new()))
+    fn unlisting(&self) -> Unlisted {
+        Unlisted {
+            lifecycle: self.lifecycle.clone(),
+            numbers: self.numbers.clone(),
+        }
     }
 
     /// Admits an invocation, unless the conversation's release has begun.
@@ -1019,11 +1039,12 @@ enum Find {
 /// told the change its end made.
 async fn announce(
     conversation: String,
-    browser: Arc<ConversationBrowser>,
+    browser: Weak<ConversationBrowser>,
+    unlisted: Unlisted,
     mut messages: watch::Receiver<Option<Messages>>,
     owned: CancellationToken,
 ) {
-    let mut changes = browser.numbers.watch_changes();
+    let mut changes = unlisted.numbers.watch_changes();
     loop {
         // The owner's end is told by one last report, of no tabs.
         let last = owned.is_cancelled();
@@ -1032,10 +1053,16 @@ async fn announce(
         // driven without it, as a test's is, tells nobody.
         let sender = messages.borrow_and_update().clone();
         if let Some(sender) = sender {
-            let report = match browser.report(&owned).await {
+            // Held only while it lists: the owner runs until nobody holds the
+            // browser, and this task until the owner ended.
+            let listed = match browser.upgrade() {
+                Some(browser) => browser.report(&owned).await,
+                None => Err(BrowserError::Closed),
+            };
+            let report = match listed {
                 Ok(report) => report,
-                // The owner ended while it listed: no browser.
-                Err(BrowserError::Cancelled | BrowserError::Closed) => browser.unlisted(),
+                // The owner ended, or did while it listed: no browser.
+                Err(BrowserError::Cancelled | BrowserError::Closed) => unlisted.report(),
                 Err(error) => {
                     // The next change tells the list again.
                     tracing::warn!(event = "browser_tabs.list_failed", %conversation, %error, "the conversation's tabs were not listed for the plugin");
