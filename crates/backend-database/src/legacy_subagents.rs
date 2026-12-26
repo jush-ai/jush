@@ -1078,18 +1078,58 @@ fn copy_node_to_new_db(
     Ok(())
 }
 
+/// How many blocks one transaction of the deletion removes.
+///
+/// The write-ahead log holds all that a transaction changed until it ends:
+/// about 0.2 GB for this many, where a database of several gigabytes deleted
+/// in one took as much again. It takes about as long either way.
+const BLOCKS_AT_ONCE: i64 = 20_000;
+
+/// How many pages one transaction gives back to the file system, for the same
+/// reason.
+const PAGES_AT_ONCE: i64 = 25_000;
+
+/// Deletes the child nodes with all their rows and gives the pages back to the
+/// file system, in many transactions.
+///
+/// The nodes' own rows go last. While one is left the next start finds it,
+/// finds its conversation made, and goes on with the deletion, so one cut
+/// short is finished.
 fn delete_legacy_nodes_on(conn: &mut Connection) -> Result<(), StorageError> {
-    let tx = conn.transaction()?;
-    // Deleting child nodes cascades their blocks, block_contents, path_runs,
-    // block_blobs, block_attachments, and running_commands cleanly.
-    tx.execute("DELETE FROM nodes WHERE number > 0", [])?;
-    // Reclaim contents no longer referenced by remaining blocks or shares.
-    tx.execute(
-        "DELETE FROM contents
-         WHERE id NOT IN (SELECT content FROM block_contents)
-           AND id NOT IN (SELECT content FROM share_contents)",
-        [],
-    )?;
-    tx.commit()?;
+    while delete_legacy_blocks(conn)? {}
+    // Left to the first content removed later, the pages would all go back in
+    // that one transaction, while the conversation is in use.
+    while super::contents::give_back(conn, PAGES_AT_ONCE)? {}
+    // Their path_runs and running_commands go with them.
+    conn.execute("DELETE FROM nodes WHERE number > 0", [])?;
     Ok(())
+}
+
+/// Deletes the next blocks of the child nodes and the contents only they
+/// named; false when none is left.
+fn delete_legacy_blocks(conn: &mut Connection) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    let records: Vec<i64> = tx
+        .prepare_cached(
+            "SELECT blocks.record FROM nodes JOIN blocks ON blocks.node_id = nodes.id
+             WHERE nodes.number > 0 LIMIT ?1",
+        )?
+        .query_map([BLOCKS_AT_ONCE], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut named: Vec<i64> = Vec::new();
+    {
+        let mut contents = tx.prepare_cached("SELECT content FROM block_contents WHERE record = ?1")?;
+        let mut delete = tx.prepare_cached("DELETE FROM blocks WHERE record = ?1")?;
+        for record in &records {
+            for content in contents.query_map([record], |row| row.get(0))? {
+                named.push(content?);
+            }
+            delete.execute([record])?;
+        }
+    }
+    named.sort_unstable();
+    named.dedup();
+    super::contents::delete_unnamed(&tx, named)?;
+    tx.commit()?;
+    Ok(!records.is_empty())
 }
