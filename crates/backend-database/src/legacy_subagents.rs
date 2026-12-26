@@ -11,7 +11,10 @@
 //!
 //! Each child receives a deterministic `ConversationId` derived from its
 //! existing `NodeId`, so a crash at any step retries cleanly without creating
-//! duplicates or losing data.
+//! duplicates or losing data. When the parent conversation was marked in
+//! `interrupted_turns` by a graceful shutdown, open children stay running with
+//! their checkpoint inputs, `running_commands`, `running_jobs`, and their own
+//! `interrupted_turns` marks so startup restart-resume continues them.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -275,9 +278,28 @@ async fn extract_one_parent(
     file_size: u64,
     reported: Arc<AtomicU64>,
 ) -> Result<usize, StorageError> {
-    if control.conversation(parent_id.clone()).await?.is_none() {
+    let pid_check = parent_id.clone();
+    let Some(parent_interrupted) = control
+        .call(move |connection, _| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
+                [pid_check.as_str()],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            let interrupted: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM interrupted_turns WHERE conversation_id = ?1)",
+                [pid_check.as_str()],
+                |row| row.get(0),
+            )?;
+            Ok(Some(interrupted))
+        })
+        .await?
+    else {
         return Ok(0);
-    }
+    };
     let pid = parent_id.clone();
     let p = parent_path.clone();
     let nodes = tokio::task::spawn_blocking(move || read_legacy_nodes(&pid, &p)).await??;
@@ -286,52 +308,77 @@ async fn extract_one_parent(
     }
 
     // 1. Copy each child node's history into its own SQLite file (idempotent),
-    // and read written texts for any child with an undelivered report.
+    // read written texts for any child with an undelivered report, and collect
+    // copied running_commands job ids for preserved running children.
     // Tick `update` after each child so large parent databases move the
     // progress bar and ETA smoothly; the final slice is reported when the
     // parent finishes.
     let per_child = file_size / (nodes.len() as u64 + 1);
     let dir = conversations.directory().to_path_buf();
     let p_path = parent_path.clone();
-    let copy_specs: Vec<(String, ConversationId, bool, i64)> = nodes
+    let copy_specs: Vec<(String, ConversationId, bool, bool, i64)> = nodes
         .iter()
         .map(|n| {
             let needs_written = n.closed_phase.is_some() && !n.delivered;
-            (n.node_id.clone(), n.child_conv_id.clone(), needs_written, n.started_at)
+            let preserve_running = n.closed_phase.is_none() && parent_interrupted;
+            (
+                n.node_id.clone(),
+                n.child_conv_id.clone(),
+                needs_written,
+                preserve_running,
+                n.started_at,
+            )
         })
         .collect();
-    let written_by_child: HashMap<ConversationId, String> =
-        tokio::task::spawn_blocking(move || -> Result<HashMap<ConversationId, String>, StorageError> {
-            let mut texts = HashMap::new();
-            for (old_node_id, child_id, needs_written, started_at) in copy_specs {
-                let dest = dir.join(format!("{}.sqlite", child_id.as_str().to_ascii_lowercase()));
-                if !dest.exists() {
-                    copy_node_to_new_db(&p_path, &old_node_id, &child_id, &dest)?;
-                }
-                if needs_written
-                    && let Ok(since) = Timestamp::from_millisecond(started_at)
-                    && let Ok(conn) = Connection::open_with_flags(
-                        &dest,
-                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                    )
-                    && let Ok(child_node) = NodeId::try_from(child_id.as_str().to_owned())
-                    && let Ok(parts) = tree::agent_texts_since(&conn, &child_node, since)
-                {
-                    texts.insert(child_id, parts.join("\n\n"));
-                }
-                if let Some(update) = &update
-                    && per_child > 0
-                {
-                    update.advance_bytes(per_child);
-                    reported.fetch_add(per_child, Ordering::Relaxed);
+    let (written_by_child, running_jobs_by_child): (
+        HashMap<ConversationId, String>,
+        HashMap<ConversationId, Vec<String>>,
+    ) = tokio::task::spawn_blocking(move || {
+        let mut texts = HashMap::new();
+        let mut jobs = HashMap::new();
+        for (old_node_id, child_id, needs_written, preserve_running, started_at) in copy_specs {
+            let dest = dir.join(format!("{}.sqlite", child_id.as_str().to_ascii_lowercase()));
+            if !dest.exists() {
+                copy_node_to_new_db(&p_path, &old_node_id, &child_id, &dest, preserve_running)?;
+            }
+            if preserve_running
+                && let Ok(conn) = Connection::open_with_flags(
+                    &dest,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+            {
+                let mut stmt = conn.prepare("SELECT job_id FROM running_commands")?;
+                let child_jobs: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !child_jobs.is_empty() {
+                    jobs.insert(child_id.clone(), child_jobs);
                 }
             }
-            Ok(texts)
-        })
-        .await??;
+            if needs_written
+                && let Ok(since) = Timestamp::from_millisecond(started_at)
+                && let Ok(conn) = Connection::open_with_flags(
+                    &dest,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                && let Ok(child_node) = NodeId::try_from(child_id.as_str().to_owned())
+                && let Ok(parts) = tree::agent_texts_since(&conn, &child_node, since)
+            {
+                texts.insert(child_id, parts.join("\n\n"));
+            }
+            if let Some(update) = &update
+                && per_child > 0
+            {
+                update.advance_bytes(per_child);
+                reported.fetch_add(per_child, Ordering::Relaxed);
+            }
+        }
+        Ok::<_, StorageError>((texts, jobs))
+    })
+    .await??;
 
-    // 2. Register conversations, subagent_conversations, remap usage/schedules/wakes,
-    // and enqueue pending completion notices for interrupted or undelivered children.
+    // 2. Register conversations, subagent_conversations, remap usage/schedules/wakes/jobs,
+    // and enqueue pending completion notices for crash-aborted or undelivered children.
     let pid = parent_id.clone();
     let extracted_count = nodes.len();
     let node_to_conv: HashMap<String, ConversationId> = nodes
@@ -395,16 +442,22 @@ async fn extract_one_parent(
                     "message"
                 };
                 let was_running = node.closed_phase.is_none();
-                let ended_at = node.closed_at.or_else(|| Some(now.as_millisecond()));
-                let outcome = node
-                    .closed_phase
-                    .as_deref()
-                    .and_then(SubagentOutcome::parse)
-                    .unwrap_or(SubagentOutcome::Aborted);
-                let error = if outcome == SubagentOutcome::Error {
-                    Some(node.failure.clone().unwrap_or_else(|| "the subagent failed".to_owned()))
+                let preserve_running = was_running && parent_interrupted;
+                let (ended_at, outcome, error) = if preserve_running {
+                    (None, None, None)
                 } else {
-                    None
+                    let ended_at = node.closed_at.or_else(|| Some(now.as_millisecond()));
+                    let outcome = node
+                        .closed_phase
+                        .as_deref()
+                        .and_then(SubagentOutcome::parse)
+                        .unwrap_or(SubagentOutcome::Aborted);
+                    let error = if outcome == SubagentOutcome::Error {
+                        Some(node.failure.clone().unwrap_or_else(|| "the subagent failed".to_owned()))
+                    } else {
+                        None
+                    };
+                    (ended_at, Some(outcome), error)
                 };
                 let started_by = node
                     .started_by
@@ -477,10 +530,26 @@ async fn extract_one_parent(
                         i64::try_from(node.round).unwrap_or(1),
                         node.started_at,
                         ended_at,
-                        outcome.as_str(),
+                        outcome.map(SubagentOutcome::as_str),
                         error.as_deref(),
                     ],
                 )?;
+
+                if preserve_running {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO interrupted_turns (conversation_id, root) VALUES (?1, 1)",
+                        [node.child_conv_id.as_str()],
+                    )?;
+                    if let Some(child_jobs) = running_jobs_by_child.get(&node.child_conv_id) {
+                        for job_id in child_jobs {
+                            tx.execute(
+                                "UPDATE running_jobs SET conversation_id = ?1
+                                 WHERE job_id = ?2 AND conversation_id = ?3",
+                                params![node.child_conv_id.as_str(), job_id, parent.id.as_str()],
+                            )?;
+                        }
+                    }
+                }
 
                 // Remap usage_ledger and usage_costs from (parent_id, legacy_number) -> (child_conv_id, 0).
                 let legacy_num = i64::try_from(node.number).unwrap_or(i64::MAX);
@@ -524,8 +593,13 @@ async fn extract_one_parent(
                     params![node.child_conv_id.as_str(), parent.id.as_str(), node.node_id],
                 )?;
 
-                // Preserve completion notice for running or closed-but-undelivered legacy subagents.
-                if was_running || !node.delivered {
+                // Preserve completion notice for crash-aborted or closed-but-undelivered legacy
+                // subagents. Children preserved for restart-resume notify their spawner once they
+                // finish or settle.
+                if !preserve_running
+                    && (was_running || !node.delivered)
+                    && let Some(outcome) = outcome
+                {
                     let completion_outcome = match outcome {
                         SubagentOutcome::Completed => CompletionOutcome::Completed,
                         SubagentOutcome::Aborted => CompletionOutcome::Aborted,
@@ -691,11 +765,60 @@ fn read_legacy_nodes(parent_id: &ConversationId, path: &PathBuf) -> Result<Vec<L
     Ok(out)
 }
 
+/// Rewrites `agentInputs[*].message.recipientId` in a legacy child's checkpoint
+/// JSON from `old_node_id` (32-hex) to its promoted `child_conv_id` (hyphenated),
+/// so `AgentSession::restore` accepts pending agent messages on resume.
+fn rewrite_checkpoint_state(state_json: &str, old_node_id: &str, new_node_id: &str) -> String {
+    if old_node_id == new_node_id {
+        return state_json.to_owned();
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(state_json) else {
+        return state_json.to_owned();
+    };
+    let mut changed = false;
+    if let Some(inputs) = value.get_mut("agentInputs").and_then(|v| v.as_array_mut()) {
+        for input in inputs {
+            if let Some(recipient) = input
+                .get_mut("message")
+                .and_then(|m| m.get_mut("recipientId"))
+                && recipient.as_str() == Some(old_node_id)
+            {
+                *recipient = serde_json::Value::String(new_node_id.to_owned());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_string(&value).unwrap_or_else(|_| state_json.to_owned())
+    } else {
+        state_json.to_owned()
+    }
+}
+
+/// Remaps any `old_node_id` key in a `running_commands.places` JSON object to
+/// `new_node_id`.
+fn rewrite_command_places(places_json: &str, old_node_id: &str, new_node_id: &str) -> String {
+    if old_node_id == new_node_id {
+        return places_json.to_owned();
+    }
+    let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(places_json)
+    else {
+        return places_json.to_owned();
+    };
+    if let Some(seen) = map.remove(old_node_id) {
+        map.entry(new_node_id.to_owned()).or_insert(seen);
+        serde_json::to_string(&map).unwrap_or_else(|_| places_json.to_owned())
+    } else {
+        places_json.to_owned()
+    }
+}
+
 fn copy_node_to_new_db(
     parent_path: &PathBuf,
     old_node_id: &str,
     child_conv_id: &ConversationId,
     dest_path: &PathBuf,
+    preserve_running: bool,
 ) -> Result<(), StorageError> {
     let tmp_path = dest_path.with_extension("sqlite.tmp");
     let tmp_wal = PathBuf::from(format!("{}-wal", tmp_path.display()));
@@ -717,6 +840,13 @@ fn copy_node_to_new_db(
         )?;
         let tx = conn.transaction()?;
 
+        let raw_state: String = tx.query_row(
+            "SELECT state FROM src.nodes WHERE id = ?1",
+            [old_node_id],
+            |row| row.get(0),
+        )?;
+        let state = rewrite_checkpoint_state(&raw_state, old_node_id, child_conv_id.as_str());
+
         // Copy root node (promoted from child node -> parent_id = NULL, number = 0).
         tx.execute(
             "INSERT INTO main.nodes (
@@ -727,11 +857,11 @@ fn copy_node_to_new_db(
              )
              SELECT
                 ?1, 0, NULL, description, NULL, NULL, 1, started_at,
-                0, NULL, NULL, NULL, 0, state, output_revision,
+                0, NULL, NULL, NULL, 0, ?2, output_revision,
                 NULL, NULL, NULL, NULL, leaf, cut,
                 NULL, NULL, web_search
-             FROM src.nodes WHERE id = ?2",
-            params![child_conv_id.as_str(), old_node_id],
+             FROM src.nodes WHERE id = ?3",
+            params![child_conv_id.as_str(), state, old_node_id],
         )?;
 
         // Copy dictionaries referenced by this node's blocks.
@@ -834,8 +964,74 @@ fn copy_node_to_new_db(
             [old_node_id],
         )?;
 
+        // Copy in-flight running commands for preserved running children so
+        // startup adoption and restart-resume keep following live device jobs.
+        if preserve_running {
+            let mut stmt = tx.prepare(
+                "SELECT command_id, device_id, job_id, tool_use_id, started_at, places, title,
+                        turn_id, unsent, script, service
+                 FROM src.running_commands
+                 WHERE node_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map([old_node_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, i64>(10)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (
+                command_id,
+                device_id,
+                job_id,
+                tool_use_id,
+                started_at,
+                places,
+                title,
+                turn_id,
+                unsent,
+                script,
+                service,
+            ) in rows
+            {
+                let remapped_places =
+                    rewrite_command_places(&places, old_node_id, child_conv_id.as_str());
+                tx.execute(
+                    "INSERT OR IGNORE INTO main.running_commands (
+                        command_id, node_id, device_id, job_id, tool_use_id, started_at, places,
+                        title, turn_id, unsent, script, service
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        command_id,
+                        child_conv_id.as_str(),
+                        device_id,
+                        job_id,
+                        tool_use_id,
+                        started_at,
+                        remapped_places,
+                        title,
+                        turn_id,
+                        unsent,
+                        script,
+                        service,
+                    ],
+                )?;
+            }
+        }
+
         // Carry over parent sequences and advance past any copied ids so a
-        // reopened migrated subagent never collides with copied commands or attachments.
+        // reopened or resumed migrated subagent never collides with copied commands or attachments.
         tx.execute(
             "INSERT INTO main.sequences (name, next)
              SELECT name, next FROM src.sequences WHERE 1
@@ -848,8 +1044,11 @@ fn copy_node_to_new_db(
             |row| row.get(0),
         )?;
         let next_cmd: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(CASE WHEN command_id GLOB '[0-9]*' THEN CAST(command_id AS INTEGER) ELSE 0 END), 0) + 1
-             FROM main.command_outputs",
+            "SELECT COALESCE(MAX(n), 0) + 1 FROM (
+                SELECT CASE WHEN command_id GLOB '[0-9]*' THEN CAST(command_id AS INTEGER) ELSE 0 END AS n FROM main.command_outputs
+                UNION ALL
+                SELECT CASE WHEN command_id GLOB '[0-9]*' THEN CAST(command_id AS INTEGER) ELSE 0 END AS n FROM main.running_commands
+             )",
             [],
             |row| row.get(0),
         )?;

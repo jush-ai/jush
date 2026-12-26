@@ -20,6 +20,7 @@ use std::rc::{Rc, Weak};
 
 use jush_agent_server::{SetupFor, Wake, WakeReceipt};
 use jush_agent_session::{EndedTurn, Execution, TurnOutcome};
+use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_agent_tools::{
     AgentAborted, AgentCoordinator, AgentListRow, AgentRootSetup, AgentSent, AgentShown,
     AgentStarted, AgentToolSnapshot,
@@ -33,7 +34,7 @@ use jush_backend_database::subagent_conversations::{
     NewSubagentConversation, ReopenSubagent, SubagentConversationRecord, SubagentCreation,
     SubagentOutcome, SubagentSetupUpdate,
 };
-use jush_backend_database::tree::{self, Terminal};
+use jush_backend_database::tree::{self, SummaryFacts, Terminal};
 use jush_backend_database::wakes::{PendingWake, WakeKind};
 use jush_backend_device_access::{conversation_of, root_of};
 use jush_backend_page_sync::Part;
@@ -2177,20 +2178,23 @@ impl Shard {
         if has_cmds {
             return;
         }
-        let outcome = if error.is_some() {
-            SubagentOutcome::Error
-        } else {
-            SubagentOutcome::Aborted
+        let facts = self.summary_facts(conversation).await;
+        let (outcome, final_error) = settled_subagent_outcome(&facts, sub.started_at, error);
+        let written = match outcome {
+            SubagentOutcome::Completed | SubagentOutcome::Error => {
+                self.read_subagent_written(conversation, sub.started_at).await
+            }
+            SubagentOutcome::Aborted => String::new(),
         };
         let Ok(Some(ended)) = control
-            .end_subagent_conversation(conversation.clone(), outcome, error)
+            .end_subagent_conversation(conversation.clone(), outcome, final_error)
             .await
         else {
             return;
         };
         self.subagents().mark_ended(&ended);
         self.notify_subagent_parents(&ended);
-        self.deliver_subagent_completion(&ended, String::new()).await;
+        self.deliver_subagent_completion(&ended, written).await;
         if let Some(spawner) = &ended.spawner_conversation_id {
             self.settle_parent_if_waiting(spawner);
         }
@@ -2634,16 +2638,15 @@ impl Shard {
                 return;
             }
             let facts = shard.summary_facts(&parent_id).await;
-            let outcome = match facts.last_turn.as_ref().map(|t| t.outcome) {
-                Some(Terminal::Error) => SubagentOutcome::Error,
-                Some(Terminal::Abort) => SubagentOutcome::Aborted,
-                _ => SubagentOutcome::Completed,
+            let (outcome, final_error) = settled_subagent_outcome(&facts, sub.started_at, None);
+            let written = match outcome {
+                SubagentOutcome::Completed | SubagentOutcome::Error => {
+                    shard.read_subagent_written(&parent_id, sub.started_at).await
+                }
+                SubagentOutcome::Aborted => String::new(),
             };
-            let written = shard
-                .read_subagent_written(&parent_id, sub.started_at)
-                .await;
             let Ok(Some(ended)) = control
-                .end_subagent_conversation(parent_id.clone(), outcome, None)
+                .end_subagent_conversation(parent_id.clone(), outcome, final_error)
                 .await
             else {
                 return;
@@ -3810,6 +3813,38 @@ fn fallback_job_model() -> JobModel {
         model: String::new(),
         effort: None,
         fast: false,
+    }
+}
+
+/// Determines the settled outcome and optional error text for a subagent
+/// conversation that is at rest with no live children or running commands.
+///
+/// Used by both `settle_unresumed_subagent` (restart recovery) and
+/// `settle_parent_if_waiting` (middle subagent whose last child just ended).
+fn settled_subagent_outcome(
+    facts: &SummaryFacts,
+    started_at: Timestamp,
+    explicit_error: Option<String>,
+) -> (SubagentOutcome, Option<String>) {
+    if let Some(error) = explicit_error {
+        return (SubagentOutcome::Error, Some(error));
+    }
+    if facts.phase != SessionPhase::Idle || facts.has_pending_work {
+        return (SubagentOutcome::Aborted, None);
+    }
+    let Some(turn) = facts.last_turn.as_ref().filter(|turn| turn.created_at >= started_at) else {
+        return (SubagentOutcome::Aborted, None);
+    };
+    match turn.outcome {
+        Terminal::Response => (SubagentOutcome::Completed, None),
+        Terminal::Error => {
+            if turn.error_code.as_deref() == Some(INTERRUPTED_CODE) {
+                (SubagentOutcome::Aborted, None)
+            } else {
+                (SubagentOutcome::Error, turn.error_message.clone())
+            }
+        }
+        Terminal::Abort => (SubagentOutcome::Aborted, None),
     }
 }
 

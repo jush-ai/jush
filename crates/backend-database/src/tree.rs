@@ -1837,6 +1837,9 @@ pub struct SummaryFacts {
     pub last_turn: Option<EndedTurn>,
     pub turn_speed: Option<TurnSpeed>,
     pub last_attachment: u64,
+    /// Whether the root's saved checkpoint still holds pending messages,
+    /// agent inputs, turn-opening reports, or non-service command watches.
+    pub has_pending_work: bool,
 }
 
 impl SummaryFacts {
@@ -1849,6 +1852,7 @@ impl SummaryFacts {
         last_turn: None,
         turn_speed: None,
         last_attachment: 0,
+        has_pending_work: false,
     };
 }
 
@@ -1867,6 +1871,12 @@ pub struct EndedTurn {
     /// ends anew, with another block.
     pub id: BlockId,
     pub outcome: Terminal,
+    /// When that terminal block was written.
+    pub created_at: Timestamp,
+    /// Error code when `outcome == Terminal::Error`.
+    pub error_code: Option<String>,
+    /// Error message when `outcome == Terminal::Error`.
+    pub error_message: Option<String>,
     /// The Markdown of its last text that is not blank; none when it gave
     /// none.
     pub answer: Option<String>,
@@ -2016,6 +2026,13 @@ pub fn summary(connection: &Connection) -> Result<SummaryFacts, StorageError> {
         Some(end) => Some(ended_turn(connection, &id, end, walk.answer)?),
         None => None,
     };
+    let has_pending_work = !state.queue.is_empty()
+        || !state.agent_inputs.is_empty()
+        || !state.reports.is_empty()
+        || state
+            .watches
+            .iter()
+            .any(|watch| watch.watch != jush_agent_store::Watch::Service);
     Ok(SummaryFacts {
         phase: state.phase,
         revision: decode("nodes", "output_revision", u64::try_from(revision))?,
@@ -2023,6 +2040,7 @@ pub fn summary(connection: &Connection) -> Result<SummaryFacts, StorageError> {
         last_turn,
         turn_speed: state.turn_speed,
         last_attachment,
+        has_pending_work,
     })
 }
 
@@ -2096,15 +2114,25 @@ fn ended_turn(
         params![node, end],
         |row| Stored::of(row, 0),
     )?;
-    let (id, outcome) = match Codec::new(connection).block("blocks", &stored)? {
-        Block::Response(block) => (block.id, Terminal::Response),
-        Block::Error(block) => (block.id, Terminal::Error),
-        Block::Abort(block) => (block.id, Terminal::Abort),
-        _ => unreachable!("the walk ends a turn only at a terminal block"),
-    };
+    let (id, outcome, created_at, error_code, error_message) =
+        match Codec::new(connection).block("blocks", &stored)? {
+            Block::Response(block) => (block.id, Terminal::Response, block.created_at, None, None),
+            Block::Error(block) => (
+                block.id,
+                Terminal::Error,
+                block.created_at,
+                block.code,
+                Some(block.message),
+            ),
+            Block::Abort(block) => (block.id, Terminal::Abort, block.created_at, None, None),
+            _ => unreachable!("the walk ends a turn only at a terminal block"),
+        };
     Ok(EndedTurn {
         id,
         outcome,
+        created_at,
+        error_code,
+        error_message,
         answer,
     })
 }

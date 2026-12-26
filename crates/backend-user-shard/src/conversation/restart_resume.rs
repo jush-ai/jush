@@ -222,23 +222,29 @@ impl Shard {
         if self.is_closing() {
             return "skipped";
         }
-        let settled = if !on {
-            "held"
+        let (settled, failure) = if !on {
+            ("held", None)
         } else if let Err(why) = self.restore_tree(&conversation).await {
             tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "the subagents the shutdown interrupted were not restored");
-            "failed"
+            ("failed", Some(why))
         } else {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "restored", "the subagents the shutdown interrupted went on");
-            "restored"
+            ("restored", None)
         };
-        match self.services().control.take_interrupted_turn(conversation.clone()).await {
+        let outcome = match self.services().control.take_interrupted_turn(conversation.clone()).await {
             Ok(true) => settled,
             Ok(false) => "skipped",
             Err(error) => {
                 tracing::warn!(event = "interrupted_turn.take_up_failed", %conversation, %error, "a mark of the subagents the shutdown interrupted was not taken");
                 "failed"
             }
-        }
+        };
+        // A subagent that finished its turn during the shutdown window (after
+        // `follow_turn_end` returned early while closing, before `mark_working_trees`
+        // ran) was marked `root = 0`. Settle it now if it is at rest with no live
+        // children or running commands.
+        self.settle_unresumed_subagent(&conversation, failure).await;
+        outcome
     }
 
     /// Takes the conversation's mark and, when `on`, resumes its root's turn

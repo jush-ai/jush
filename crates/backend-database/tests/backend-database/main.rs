@@ -1440,3 +1440,273 @@ fn update_due_handles_fresh_install_and_pre_column_control_db() {
     assert_eq!(due.all, due.control + std::fs::metadata(&parent_path).unwrap().len());
 }
 
+#[test]
+fn legacy_subagents_preserve_running_children_on_graceful_shutdown() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = TempDir::new("legacy-subagents-graceful-resume");
+        let conv_dir = dir.0.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let control = ControlService::open(
+            &dir.0.join("control.sqlite"),
+            Arc::new(SystemClock),
+            Arc::new(KeepSeals),
+        )
+        .await
+        .unwrap();
+        let stores = ConversationStores::open(
+            conv_dir.clone(),
+            NonZeroUsize::new(4).unwrap(),
+            Arc::new(EmptyBlobs),
+        )
+        .await
+        .unwrap();
+        let user = control
+            .create_master(
+                "Alex".to_owned(),
+                EmailAddress::try_from("alex@example.com".to_owned()).unwrap(),
+                PasswordHash::parse("$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA".to_owned()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace = control
+            .create_workspace(user.id.clone(), "Default".to_owned())
+            .await
+            .unwrap();
+        let parent = ConversationId::try_from(Uuid::new_v4().to_string()).unwrap();
+        control
+            .create_conversation(
+                user.id.clone(),
+                parent.clone(),
+                ConversationStart::in_workspace(workspace.id.clone()),
+            )
+            .await
+            .unwrap();
+        // Graceful shutdown marked the parent because its in-tree subagents were running.
+        control.mark_interrupted_turn(parent.clone(), false).await.unwrap();
+
+        let device = control
+            .create_device(
+                user.id.clone(),
+                "Laptop".to_owned(),
+                RunnerPlatform::Darwin,
+                TokenHash::of("test-device-token-graceful"),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        // Record a running job belonging to the parent that actually ran under the legacy child.
+        control
+            .record_running_job("job-child-1".to_owned(), device.id.clone(), parent.clone(), true)
+            .await
+            .unwrap();
+
+        // Real legacy node IDs are 32 lowercase hex digits (simple UUID).
+        let running_node = Uuid::new_v4().simple().to_string();
+        let done_node = Uuid::new_v4().simple().to_string();
+        let model_json = r#"{"providerId":"openai","model":{"id":"gpt-5","name":"GPT-5","contextWindow":128000,"outputLimit":8192,"thinking":[],"acceptedExtensions":null},"thinking":null,"serviceTierId":null}"#;
+        let running_state = format!(
+            r#"{{"phase":"running","queue":[],"agentInputs":[{{"turnId":"t-in","model":{model_json},"message":{{"id":"msg-1","sender":null,"recipientId":"{running_node}","timestamp":"1970-01-01T00:00:01.010Z","content":"ping","event":{{"type":"message"}}}}}}],"reports":[],"nextTurnReports":[],"watches":[{{"commandId":"7","watch":"unreported"}}],"model":{model_json},"edits":[]}}"#
+        );
+        let parent_path = conv_dir.join(format!("{}.sqlite", parent.as_str().to_ascii_lowercase()));
+        {
+            let conn = Connection::open(&parent_path).unwrap();
+            conn.execute_batch(current(DatabaseKind::Conversation)).unwrap();
+            conn.pragma_update(None, "user_version", version_of(current(DatabaseKind::Conversation)))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, delivered, state, output_revision, leaf, web_search) VALUES
+                   (?1, 0, NULL, '', 1, 1000, 1, 0, '{}', 0, 0, 1),
+                   (?2, 1, ?1, 'Active worker', 1, 1010, 0, 0, ?3, 1, 0, 1)",
+                params![parent.as_str(), running_node, running_state],
+            )
+            .unwrap();
+            let places = format!(r#"{{"{running_node}":{{"stdout":12,"stderr":0}}}}"#);
+            conn.execute(
+                "INSERT INTO running_commands (command_id, node_id, device_id, job_id, tool_use_id, started_at, places, title, script, service)
+                 VALUES ('7', ?1, ?2, 'job-child-1', 'call-1', 1012, ?3, 'cargo test', 'cargo test', 0)",
+                params![running_node, device.id.as_str(), places],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, closed_phase, closed_at, delivered, state, output_revision, leaf, web_search)
+                 VALUES (?1, 2, ?2, 'Finished worker', 1, 1015, 0, 'completed', 1020, 0, '{}', 1, 0, 1)",
+                params![done_node, parent.as_str()],
+            )
+            .unwrap();
+        }
+
+        let summary = extract_legacy_subagents(&control, &stores, None).await.unwrap();
+        assert_eq!(summary.subagents_extracted, 2);
+
+        let subs = control.subagents_of_root(parent.clone()).await.unwrap();
+        assert_eq!(subs.len(), 2);
+        let active = &subs[0].subagent;
+        let finished = &subs[1].subagent;
+        assert!(active.is_running(), "running legacy child should stay running on graceful shutdown");
+        assert!(active.outcome.is_none());
+        assert!(
+            control
+                .has_interrupted_root_turn(active.conversation_id.clone())
+                .await
+                .unwrap(),
+            "running legacy child should be marked in interrupted_turns for auto-resume"
+        );
+        assert_eq!(finished.outcome, Some(SubagentOutcome::Completed));
+
+        // Verify checkpoint recipientId, running_commands (+ places), command sequence, and running_jobs were remapped.
+        let child_path = conv_dir.join(format!("{}.sqlite", active.conversation_id.as_str().to_ascii_lowercase()));
+        let child_conn = Connection::open(&child_path).unwrap();
+        let copied_state: String = child_conn
+            .query_row("SELECT state FROM nodes WHERE number = 0", [], |r| r.get(0))
+            .unwrap();
+        let state_val: serde_json::Value = serde_json::from_str(&copied_state).unwrap();
+        assert_eq!(
+            state_val["agentInputs"][0]["message"]["recipientId"].as_str(),
+            Some(active.conversation_id.as_str()),
+            "pending agent input recipientId must be rewritten from 32-hex legacy id to child conversation id"
+        );
+        let (rc_node, rc_places): (String, String) = child_conn
+            .query_row("SELECT node_id, places FROM running_commands WHERE command_id = '7'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(rc_node, active.conversation_id.as_str());
+        let places_val: serde_json::Value = serde_json::from_str(&rc_places).unwrap();
+        assert!(places_val.get(active.conversation_id.as_str()).is_some());
+        assert!(places_val.get(&running_node).is_none());
+        let next_cmd: i64 = child_conn
+            .query_row("SELECT next FROM sequences WHERE name = 'command'", [], |r| r.get(0))
+            .unwrap();
+        assert!(next_cmd >= 8, "command sequence must advance past running_commands id '7'");
+
+        let remapped_jobs = control.running_jobs(device.id.clone()).await.unwrap();
+        assert_eq!(remapped_jobs.len(), 1);
+        assert_eq!(remapped_jobs[0].conversation, active.conversation_id);
+
+        let wakes = control.undelivered_wakes(user.id.clone()).await.unwrap();
+        assert!(
+            !wakes.iter().any(|w| w.recipient == active.conversation_id),
+            "running child preserved for auto-resume must not get a premature Aborted wake"
+        );
+        assert!(
+            wakes.iter().any(|w| w.recipient == finished.conversation_id),
+            "closed-but-undelivered child should still get its completion wake"
+        );
+
+        let _ = stores.close().await;
+        control.close().await.unwrap();
+    });
+}
+
+#[test]
+fn summary_facts_expose_pending_watches_and_ended_turn_details() {
+    use jush_backend_database::tree::Terminal;
+    use jush_shared_types::{Block, ErrorBlock, Model, ModelSelection, ResponseBlock, Timestamp};
+
+    let dir = TempDir::new("summary-facts-subagent-settle");
+    let path = dir.0.join("conv.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(current(DatabaseKind::Conversation)).unwrap();
+    conn.pragma_update(None, "user_version", version_of(current(DatabaseKind::Conversation)))
+        .unwrap();
+
+    let root = Uuid::new_v4().to_string();
+    let model = ModelSelection {
+        provider_id: "openai".to_owned(),
+        model: Model {
+            id: "gpt-5".to_owned(),
+            name: "GPT-5".to_owned(),
+            context_window: 128_000,
+            output_limit: Some(8_192),
+            thinking: Vec::new(),
+            accepted_extensions: None,
+        },
+        thinking: None,
+        service_tier_id: None,
+    };
+    let model_json = serde_json::to_string(&model).unwrap();
+    let idle_clean = format!(
+        r#"{{"phase":"idle","queue":[],"agentInputs":[],"reports":[],"nextTurnReports":[],"watches":[{{"commandId":"1","watch":"service"}}],"model":{model_json},"edits":[]}}"#
+    );
+    let idle_watching_cmd = format!(
+        r#"{{"phase":"idle","queue":[],"agentInputs":[],"reports":[],"nextTurnReports":[],"watches":[{{"commandId":"2","watch":"unreported"}}],"model":{model_json},"edits":[]}}"#
+    );
+    conn.execute(
+        "INSERT INTO nodes (id, number, parent_id, description, round, started_at, can_spawn, delivered, state, output_revision, leaf, web_search)
+         VALUES (?1, 0, NULL, '', 1, 1000, 1, 0, ?2, 1, 1, 1)",
+        params![root, idle_clean],
+    )
+    .unwrap();
+    let response = Block::Response(ResponseBlock {
+        id: jush_shared_types::BlockId::try_from("resp-1").unwrap(),
+        created_at: Timestamp::from_millisecond(2_000).unwrap(),
+        request: None,
+        model: model.clone(),
+        sent_at: None,
+        first_sent_at: None,
+        first_output_at: None,
+        usage: None,
+    });
+    let resp_body = zstd::bulk::compress(&serde_json::to_vec(&response).unwrap(), 0).unwrap();
+    conn.execute(
+        "INSERT INTO blocks (record, node_id, idx, format, type, id, forkable, outside_turn, resumed, body)
+         VALUES (1, ?1, 0, 21, 'response', 'resp-1', 1, 0, 0, ?2)",
+        params![root, resp_body],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO path_runs (node_id, start, first, length, source) VALUES (?1, 0, 0, 1, NULL)",
+        params![root],
+    )
+    .unwrap();
+
+    // Service-only watch counts as no pending work, and Response records created_at.
+    let facts = jush_backend_database::tree::summary(&conn).unwrap();
+    assert!(!facts.has_pending_work);
+    let last = facts.last_turn.expect("response turn recorded");
+    assert_eq!(last.outcome, Terminal::Response);
+    assert_eq!(last.created_at, Timestamp::from_millisecond(2_000).unwrap());
+    assert!(last.error_code.is_none());
+
+    // A non-service watch marks `has_pending_work = true` so the subagent is not misreported Completed.
+    conn.execute("UPDATE nodes SET state = ?1 WHERE id = ?2", params![idle_watching_cmd, root])
+        .unwrap();
+    let watching_facts = jush_backend_database::tree::summary(&conn).unwrap();
+    assert!(watching_facts.has_pending_work);
+
+    // An Error terminal block exposes both error code and error message.
+    conn.execute("UPDATE nodes SET state = ?1 WHERE id = ?2", params![idle_clean, root])
+        .unwrap();
+    let error_block = Block::Error(ErrorBlock {
+        id: jush_shared_types::BlockId::try_from("err-1").unwrap(),
+        created_at: Timestamp::from_millisecond(3_000).unwrap(),
+        request: None,
+        model,
+        message: "You've hit your usage limit".to_owned(),
+        code: Some("usage_limit".to_owned()),
+        diagnostics: None,
+        outside_turn: false,
+        device: None,
+        account: None,
+    });
+    let err_body = zstd::bulk::compress(&serde_json::to_vec(&error_block).unwrap(), 0).unwrap();
+    conn.execute(
+        "INSERT INTO blocks (record, node_id, idx, format, type, id, forkable, outside_turn, resumed, body)
+         VALUES (2, ?1, 1, 21, 'error', 'err-1', 1, 0, 0, ?2)",
+        params![root, err_body],
+    )
+    .unwrap();
+    conn.execute("UPDATE path_runs SET length = 2 WHERE node_id = ?1", params![root])
+        .unwrap();
+    let err_facts = jush_backend_database::tree::summary(&conn).unwrap();
+    assert!(!err_facts.has_pending_work);
+    let err_turn = err_facts.last_turn.expect("error turn recorded");
+    assert_eq!(err_turn.outcome, Terminal::Error);
+    assert_eq!(err_turn.created_at, Timestamp::from_millisecond(3_000).unwrap());
+    assert_eq!(err_turn.error_code.as_deref(), Some("usage_limit"));
+    assert_eq!(err_turn.error_message.as_deref(), Some("You've hit your usage limit"));
+}
+
