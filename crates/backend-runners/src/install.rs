@@ -535,9 +535,13 @@ $jushHanded = $null
 $jushArtifacts = @{
 @ARTIFACTS@
 }
-switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
-  'Arm64' { $jushTarget = 'aarch64-pc-windows-msvc' }
-  'X64' { $jushTarget = 'x86_64-pc-windows-msvc' }
+# The system's architecture as Windows records it for the machine, whatever
+# process this is. .NET's RuntimeInformation does not tell it: in a Windows
+# PowerShell window, PSReadLine's own type of that name, which has no
+# architecture, is found first.
+switch ([Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine')) {
+  'ARM64' { $jushTarget = 'aarch64-pc-windows-msvc' }
+  'AMD64' { $jushTarget = 'x86_64-pc-windows-msvc' }
   default { throw 'Unsupported runner architecture' }
 }
 # A server's release may lack this platform's runner, as a development
