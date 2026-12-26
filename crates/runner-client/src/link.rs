@@ -405,8 +405,9 @@ struct State {
     residents: HashMap<String, ResidentEntry>,
     artifact_requests: HashSet<String>,
     numbers_requests: HashSet<String>,
-    /// The manifest this connection last carried, which later jobs share.
-    manifest: Option<String>,
+    /// The hashes of the manifests this connection carried, which later jobs
+    /// share.
+    manifests: HashSet<String>,
     /// The runner's own count of its jobs, from its last pong.
     pong_jobs: u64,
     /// The subscriptions the connection's pages hold.
@@ -1435,7 +1436,7 @@ impl Link {
     }
 
     /// Sends a job's `start`, after the manifest of its `commands` when the
-    /// connection did not carry that one last. The runner keeps every
+    /// connection has not carried that one. The runner keeps every
     /// manifest the connection carried and the start names the one it pins.
     pub(crate) fn send_job_start(
         &self,
@@ -1444,19 +1445,21 @@ impl Link {
     ) -> Result<(), DeviceError> {
         let sent = (|| {
             if let Some(commands) = commands
-                && self.sent_manifest().as_deref() != Some(commands.hash())
+                && !self.0.state.borrow().manifests.contains(commands.hash())
             {
                 self.send(&Inbound::Manifest {
                     manifest: commands.wire().clone(),
                 })?;
-                self.set_sent_manifest(Some(commands.hash().to_owned()));
+                self.0.state.borrow_mut().manifests.insert(commands.hash().to_owned());
             }
             self.send(start)
         })();
-        if sent.is_err() {
-            // What the runner received is uncertain: the next job sends its
+        if sent.is_err()
+            && let Some(commands) = commands
+        {
+            // What the runner received is uncertain: the next job sends the
             // manifest again.
-            self.set_sent_manifest(None);
+            self.forget_manifest(commands.hash());
         }
         sent
     }
@@ -1582,13 +1585,10 @@ impl Link {
         f(&mut StateView(&mut state))
     }
 
-    /// The manifest hash this connection last carried.
-    pub(crate) fn sent_manifest(&self) -> Option<String> {
-        self.0.state.borrow().manifest.clone()
-    }
-
-    pub(crate) fn set_sent_manifest(&self, hash: Option<String>) {
-        self.0.state.borrow_mut().manifest = hash;
+    /// The runner may not hold the manifest `hash`: the next job that pins it
+    /// sends it again.
+    fn forget_manifest(&self, hash: &str) {
+        self.0.state.borrow_mut().manifests.remove(hash);
     }
 
     /// Routes one message from the runner.
@@ -1879,8 +1879,8 @@ impl Link {
                                 .map(|commands| commands.hash().to_owned())
                         })
                         .flatten();
-                    if pinned.is_some() && self.sent_manifest() == pinned {
-                        self.set_sent_manifest(None);
+                    if let Some(pinned) = pinned {
+                        self.forget_manifest(&pinned);
                     }
                 }
                 for call in self.0.session.calls_of(&job_id) {

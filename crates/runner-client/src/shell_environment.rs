@@ -246,7 +246,7 @@ impl RemoteShellEnvironmentFactory {
     /// An environment whose jobs run `commands` on `options.device`.
     pub fn create(
         &self,
-        commands: &CommandSet,
+        commands: &Rc<CommandSet>,
         mut options: EnvironmentOptions,
     ) -> Result<RemoteShellEnvironment, ManifestError> {
         options.commands = Some(self.catalog.select(commands)?);
@@ -259,10 +259,10 @@ impl RemoteShellEnvironmentFactory {
 pub struct RemoteShellEnvironment(Rc<Environment>);
 
 struct Environment {
-    /// What its jobs start with; `commands` replaces its commands.
+    /// What its jobs start with, without its commands, which `commands`
+    /// holds.
     options: EnvironmentOptions,
-    /// The manifest of its commands now, which each job pins as it starts:
-    /// `options.commands` until a replacement.
+    /// The manifest of its commands now, which each job pins as it starts.
     commands: RefCell<Option<CommandSelection>>,
     state: RefCell<State>,
     /// The jobs' tasks.
@@ -355,9 +355,9 @@ impl Running {
 }
 
 impl RemoteShellEnvironment {
-    pub fn new(options: EnvironmentOptions) -> Self {
+    pub fn new(mut options: EnvironmentOptions) -> Self {
         Self(Rc::new(Environment {
-            commands: RefCell::new(options.commands.clone()),
+            commands: RefCell::new(options.commands.take()),
             options,
             state: RefCell::default(),
             tasks: TaskTracker::new(),

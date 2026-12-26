@@ -2,8 +2,8 @@
 //! fixed at startup, pins each declared native command to its package's
 //! descriptor, and a job carries the resulting selection.
 
-use std::cell::OnceCell;
-use std::rc::Rc;
+use std::cell::{OnceCell, RefCell};
+use std::rc::{Rc, Weak};
 
 use jush_command_protocol::{ArtifactLocation, PackageArtifact, PackageDescriptor};
 use jush_device_interface::CommandSet;
@@ -29,6 +29,17 @@ pub trait ArtifactResolver {
 pub struct CommandCatalog {
     packages: Rc<[PackageDescriptor]>,
     resolver: Rc<dyn ArtifactResolver>,
+    /// The selections some environment still holds, by their command set,
+    /// which every copy of the catalog shares.
+    held: Rc<RefCell<Vec<Held>>>,
+}
+
+/// A selection the last environment to drop it frees.
+struct Held {
+    /// Weak: a holder of the selection need not hold its set. The allocation
+    /// stays while this does, so no other set takes its address.
+    commands: Weak<CommandSet>,
+    selection: Weak<Selection>,
 }
 
 impl CommandCatalog {
@@ -42,6 +53,7 @@ impl CommandCatalog {
         Ok(Self {
             packages: packages.into(),
             resolver,
+            held: Rc::default(),
         })
     }
 
@@ -56,18 +68,36 @@ impl CommandCatalog {
 
     /// The manifest of `commands`: each native command pinned to the
     /// descriptor of its package in this catalog.
-    pub fn select(&self, commands: &CommandSet) -> Result<CommandSelection, ManifestError> {
+    ///
+    /// The nodes that share a command set share its selection: a manifest
+    /// holds every command's declaration, several megabytes in memory.
+    pub fn select(&self, commands: &Rc<CommandSet>) -> Result<CommandSelection, ManifestError> {
+        let set = Rc::downgrade(commands);
+        let mut held = self.held.borrow_mut();
+        held.retain(|held| held.selection.strong_count() > 0);
+        if let Some(selection) = held
+            .iter()
+            .find(|held| held.commands.ptr_eq(&set))
+            .and_then(|held| held.selection.upgrade())
+        {
+            return Ok(CommandSelection(selection));
+        }
         let manifest = Manifest::build(
             commands.declarations().cloned(),
             self.packages.iter().cloned(),
         )?;
         let wire = serde_json::to_value(&manifest)?;
-        Ok(CommandSelection(Rc::new(Selection {
+        let selection = Rc::new(Selection {
             manifest,
             wire,
             catalog: self.clone(),
             native_only: OnceCell::new(),
-        })))
+        });
+        held.push(Held {
+            commands: set,
+            selection: Rc::downgrade(&selection),
+        });
+        Ok(CommandSelection(selection))
     }
 }
 
@@ -93,7 +123,7 @@ impl CommandSelection {
     }
 
     /// The selection of `commands` from the catalog this one came from.
-    pub fn of(&self, commands: &CommandSet) -> Result<CommandSelection, ManifestError> {
+    pub fn of(&self, commands: &Rc<CommandSet>) -> Result<CommandSelection, ManifestError> {
         self.0.catalog.select(commands)
     }
 
