@@ -1097,6 +1097,10 @@ impl uucore::context::Control for UtilityControl {
         if matches!(context.name, crate::nested::SH | crate::nested::BASH) {
             return crate::nested::start(self, context, args);
         }
+        if context.name == crate::process_builtins::KILL {
+            let shell = [crate::nested::BASH, "-c", "builtin kill \"$@\""].map(Into::into);
+            return crate::nested::start(self, context, shell.into_iter().chain(args).collect());
+        }
         let cancellation = self.scope.cancellation.child_token();
         let running = self.scope.work.utility(context.name);
         context.control = Some(Arc::new(UtilityControl {

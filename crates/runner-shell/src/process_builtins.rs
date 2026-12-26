@@ -428,7 +428,7 @@ fn disown(
                 specs.push(word);
             }
         }
-        context.shell.jobs_mut().poll()?;
+        context.shell.jobs_mut().refresh();
         let is_running = |job: &brush_core::jobs::Job| matches!(job.state, brush_core::jobs::JobState::Running);
         let mut status = 0;
         let mut taken: Vec<usize> = Vec::new();
@@ -670,6 +670,11 @@ fn suspend(
     Box::pin(async move { refused(&context, "a job cannot suspend the runner it runs in") })
 }
 
+/// The name `kill` goes by, as a builtin and as a utility's child program, as
+/// in `jobs -p | xargs kill`: the system's does not know a background task's
+/// id.
+pub(crate) const KILL: &str = "kill";
+
 /// Bash's usage of `kill`.
 const KILL_USAGE: &str = "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]";
 
@@ -680,8 +685,8 @@ const KILL_USAGE: &str = "kill: usage: kill [-s sigspec | -n signum | -sigspec] 
 /// - A process ID or the negative of a process group ID signals that process or
 ///   group.
 /// - The runner itself is refused (§ Builtins that act on a process).
-/// - As in a bash script, the first target that fails ends the command with
-///   status 1.
+/// - As in bash 5.3, a target that fails leaves the others their signal, and
+///   the status is 0 when any target took it.
 /// - Listing signals is brush's on Unix.
 /// - On Windows every signal ends what it reaches, and a process group fails,
 ///   as Windows has none.
@@ -748,22 +753,23 @@ fn kill(
             writeln!(stderr, "{KILL_USAGE}")?;
             return Ok(ExecutionExitCode::InvalidUsage.into());
         }
+        let mut reached = false;
         for target in targets {
             let task = if target.starts_with('%') {
                 let task = context
                     .shell
-                    .jobs_mut()
-                    .resolve_job_spec(target)
+                    .jobs()
+                    .listed_job(target)
                     .and_then(|job| job.task_id());
                 let Some(id) = task else {
                     writeln!(stderr, "kill: {target}: no such job")?;
-                    return Ok(ExecutionResult::general_error());
+                    continue;
                 };
                 Some(id)
             } else {
                 let Ok(pid) = target.parse::<i32>() else {
                     writeln!(stderr, "kill: `{target}': not a pid or valid job spec")?;
-                    return Ok(ExecutionResult::general_error());
+                    continue;
                 };
                 if own_shell(pid) {
                     return refused(&context, "a job cannot signal the shell it runs in");
@@ -778,7 +784,7 @@ fn kill(
                     let id = pid.saturating_abs();
                     if crate::remote::signal_peer_task(id, signal).await != Some(true) {
                         writeln!(stderr, "kill: ({id}) - No such process")?;
-                        return Ok(ExecutionResult::general_error());
+                        continue;
                     }
                     None
                 } else {
@@ -791,12 +797,13 @@ fn kill(
                         }
                         let reason = uucore::error::strip_errno(&error);
                         writeln!(stderr, "kill: ({pid}) - {reason}")?;
-                        return Ok(ExecutionResult::general_error());
+                        continue;
                     }
                     None
                 }
             };
             let Some(id) = task else {
+                reached = true;
                 continue;
             };
             // A signal a shell sends to its own `$$` reaches the trap it set
@@ -817,6 +824,7 @@ fn kill(
                             return Ok(result);
                         }
                     }
+                    reached = true;
                     continue;
                 }
             }
@@ -824,15 +832,21 @@ fn kill(
             // command that has ended left running.
             let Some((work, task)) = Work::task(id).filter(|(_, task)| !task.done.is_cancelled()) else {
                 writeln!(stderr, "kill: ({id}) - No such process")?;
-                return Ok(ExecutionResult::general_error());
+                continue;
             };
-            if let Err(error) = work.signal(&task, signal, false) {
-                let reason = uucore::error::strip_errno(&error);
-                writeln!(stderr, "kill: ({id}) - {reason}")?;
-                return Ok(ExecutionResult::general_error());
+            match work.signal(&task, signal, false) {
+                Ok(()) => reached = true,
+                Err(error) => {
+                    let reason = uucore::error::strip_errno(&error);
+                    writeln!(stderr, "kill: ({id}) - {reason}")?;
+                }
             }
         }
-        Ok(ExecutionResult::success())
+        Ok(if reached {
+            ExecutionResult::success()
+        } else {
+            ExecutionResult::general_error()
+        })
     })
 }
 

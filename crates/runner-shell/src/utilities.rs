@@ -144,7 +144,7 @@ pub(crate) fn named(program: &std::ffi::OsStr) -> Option<&'static str> {
     let mut names = UTILITIES
         .iter()
         .map(|(name, _)| *name)
-        .chain([crate::timeout::NAME, crate::nohup::NAME]);
+        .chain([crate::timeout::NAME, crate::nohup::NAME, crate::process_builtins::KILL]);
     names.find(|known| {
         if cfg!(windows) {
             known.eq_ignore_ascii_case(name)

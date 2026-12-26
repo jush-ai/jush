@@ -6,8 +6,8 @@ use std::fmt::Display;
 
 use futures::FutureExt;
 
-use crate::ExecutionResult;
 use crate::error;
+use crate::{ExecutionExitCode, ExecutionResult};
 use crate::processes;
 use crate::sys;
 use crate::tasks;
@@ -21,6 +21,10 @@ pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 pub struct JobManager {
     /// The jobs that are currently managed by the shell.
     pub jobs: Vec<Job>,
+
+    /// The jobs of the shell this one is a subshell of, as they were when it started. `jobs`
+    /// lists them beside the subshell's own; they aren't the subshell's to wait for.
+    parent_jobs: Vec<Job>,
 
     /// The process ID of the last job started in the background, which `$!` names after the job
     /// is gone too.
@@ -89,8 +93,52 @@ impl JobManager {
     /// The job manager of a subshell: no jobs, and the parent's `$!`.
     pub(crate) fn for_subshell(&self) -> Self {
         Self {
-            jobs: Vec::new(),
             last_background_pid: self.last_background_pid,
+            ..Self::default()
+        }
+    }
+
+    /// Has this subshell list the jobs of `parent` too. As in bash, a command or process
+    /// substitution does, and a pipeline's stage that is a simple command, so that
+    /// `kill $(jobs -p)` and `jobs -p | xargs kill` find them; other subshells list only their
+    /// own.
+    pub(crate) fn list_jobs_of(&mut self, parent: &mut Self) {
+        parent.refresh();
+        self.parent_jobs = parent.listed().map(Job::listing).collect();
+    }
+
+    /// The jobs `jobs` lists: all but those that ended and that it listed as ended before.
+    pub fn listed(&self) -> impl Iterator<Item = &Job> {
+        self.parent_jobs
+            .iter()
+            .chain(self.jobs.iter().filter(|job| !job.reported))
+    }
+
+    /// The job a job specification names among those `jobs` lists.
+    ///
+    /// # Arguments
+    ///
+    /// * `job_spec` - The job specification to resolve.
+    pub fn listed_job(&self, job_spec: &str) -> Option<&Job> {
+        let name = job_spec.strip_prefix('%')?;
+        self.listed().find(|job| job.is_named(name))
+    }
+
+    /// Learns which jobs have ended. They stay in the table with their results, for `wait`.
+    pub fn refresh(&mut self) {
+        for job in &mut self.jobs {
+            job.refresh();
+        }
+    }
+
+    /// Notes that `jobs` listed the jobs `ids`: those that have ended aren't listed again.
+    ///
+    /// # Arguments
+    ///
+    /// * `ids` - The shell-internal IDs of the jobs.
+    pub fn report(&mut self, ids: &[usize]) {
+        for job in &mut self.jobs {
+            job.reported |= matches!(job.state, JobState::Done) && ids.contains(&job.id);
         }
     }
 
@@ -110,15 +158,16 @@ impl JobManager {
         reason = "push() guarantees the vector length is >= 1"
     )]
     pub fn add_as_current(&mut self, mut job: Job) -> &Job {
-        for j in &mut self.jobs {
-            if matches!(j.annotation, JobAnnotation::Current) {
-                j.annotation = JobAnnotation::Previous;
-                break;
-            }
+        let mut last_id = 0;
+        for j in self.parent_jobs.iter_mut().chain(&mut self.jobs) {
+            j.annotation = match j.annotation {
+                JobAnnotation::Current => JobAnnotation::Previous,
+                _ => JobAnnotation::None,
+            };
+            last_id = last_id.max(j.id);
         }
 
-        let id = self.jobs.len() + 1;
-        job.id = id;
+        job.id = last_id + 1;
         job.annotation = JobAnnotation::Current;
         self.last_background_pid = job.representative_pid();
         self.jobs.push(job);
@@ -161,20 +210,8 @@ impl JobManager {
     ///
     /// * `job_spec` - The job specification to resolve.
     pub fn resolve_job_spec(&mut self, job_spec: &str) -> Option<&mut Job> {
-        let remainder = job_spec.strip_prefix('%')?;
-
-        match remainder {
-            "%" | "+" => self.current_job_mut(),
-            "-" => self.prev_job_mut(),
-            s if s.chars().all(char::is_numeric) => {
-                let id = s.parse::<usize>().ok()?;
-                self.jobs.iter_mut().find(|j| j.id == id)
-            }
-            _ => {
-                tracing::warn!(target: trace_categories::UNIMPLEMENTED, "unimplemented: job spec naming command: '{job_spec}'");
-                None
-            }
-        }
+        let name = job_spec.strip_prefix('%')?;
+        self.jobs.iter_mut().find(|job| job.is_named(name))
     }
 
     /// Waits for all managed jobs to complete.
@@ -240,12 +277,12 @@ pub enum JobState {
 
 impl Display for JobState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unknown => write!(f, "Unknown"),
-            Self::Running => write!(f, "Running"),
-            Self::Stopped => write!(f, "Stopped"),
-            Self::Done => write!(f, "Done"),
-        }
+        f.pad(match self {
+            Self::Unknown => "Unknown",
+            Self::Running => "Running",
+            Self::Stopped => "Stopped",
+            Self::Done => "Done",
+        })
     }
 }
 
@@ -262,11 +299,11 @@ pub enum JobAnnotation {
 
 impl Display for JobAnnotation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::None => write!(f, ""),
-            Self::Current => write!(f, "+"),
-            Self::Previous => write!(f, "-"),
-        }
+        f.pad(match self {
+            Self::None => "",
+            Self::Current => "+",
+            Self::Previous => "-",
+        })
     }
 }
 
@@ -290,15 +327,27 @@ pub struct Job {
 
     /// The current operational state of the job.
     pub state: JobState,
+
+    /// The job's status, once it's known to have ended and until it's waited for.
+    ended: Option<ExecutionExitCode>,
+
+    /// Whether `jobs` has listed the job as ended.
+    reported: bool,
 }
 
 impl Display for Job {
+    /// Writes the job as bash's `jobs` lists it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "[{}]{:3}{}\t{}",
-            self.id, self.annotation, self.state, self.command_line
-        )
+        write!(f, "[{}]{:<3}", self.id, self.annotation)?;
+        match self.ended.map(u8::from) {
+            Some(status) if status != 0 => write!(f, "{:<27}", std::format!("Exit {status}"))?,
+            _ => write!(f, "{:<27}", self.state)?,
+        }
+        f.write_str(&self.command_line)?;
+        if matches!(self.state, JobState::Running) {
+            f.write_str(" &")?;
+        }
+        Ok(())
     }
 }
 
@@ -321,6 +370,41 @@ impl Job {
             annotation: JobAnnotation::None,
             command_line,
             state,
+            ended: None,
+            reported: false,
+        }
+    }
+
+    /// The job as a subshell lists it, without its tasks.
+    fn listing(&self) -> Self {
+        Self {
+            id: self.id,
+            tasks: VecDeque::new(),
+            task_id: self.representative_pid(),
+            annotation: self.annotation.clone(),
+            command_line: self.command_line.clone(),
+            state: self.state.clone(),
+            ended: self.ended,
+            reported: false,
+        }
+    }
+
+    /// Whether `name`, a job specification without its `%`, names the job.
+    fn is_named(&self, name: &str) -> bool {
+        match name {
+            "" | "%" | "+" => self.is_current(),
+            "-" => self.is_prev(),
+            _ => name.parse() == Ok(self.id),
+        }
+    }
+
+    /// Learns whether the job has ended, keeping its result for `wait`.
+    fn refresh(&mut self) {
+        if let Ok(Some(result)) = self.poll_done() {
+            self.ended = Some(result.map_or_else(
+                |error| ExecutionExitCode::from(&error),
+                |result| result.exit_code,
+            ));
         }
     }
 
@@ -372,7 +456,7 @@ impl Job {
     pub fn poll_done(
         &mut self,
     ) -> Result<Option<Result<ExecutionResult, error::Error>>, error::Error> {
-        let mut result: Option<Result<ExecutionResult, error::Error>> = None;
+        let mut result = self.ended.take().map(|status| Ok(status.into()));
 
         tracing::debug!(target: trace_categories::JOBS, "Polling job {} for completion...", self.id);
 
@@ -398,7 +482,7 @@ impl Job {
 
     /// Waits for the job to complete.
     pub async fn wait(&mut self) -> Result<ExecutionResult, error::Error> {
-        let mut result = ExecutionResult::success();
+        let mut result = self.ended.take().unwrap_or_default().into();
 
         while let Some(task) = self.tasks.back_mut() {
             match task.wait().await? {
