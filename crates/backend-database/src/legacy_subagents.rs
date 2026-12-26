@@ -30,7 +30,7 @@ use uuid::Uuid;
 use super::StorageError;
 use super::columns::{decode, to_json, workflow_columns};
 use super::control::ControlService;
-use super::conversation_index::{TargetColumns, conversation_by_id};
+use super::conversation_index::{TargetColumns, conversation_by_id, inherit_devices};
 use super::conversations::ConversationStores;
 use super::selection::Selection;
 use super::subagent_conversations::{
@@ -534,6 +534,7 @@ async fn extract_one_parent(
                         error.as_deref(),
                     ],
                 )?;
+                inherit_devices(&tx, &parent.id, &node.child_conv_id, now)?;
 
                 if preserve_running {
                     tx.execute(

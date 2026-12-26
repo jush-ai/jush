@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use super::StorageError;
 use super::columns::{decode, instant, json, to_json, workflow_columns};
 use super::control::ControlService;
-use super::conversation_index::{ConversationRecord, TargetColumns, target_row, title_row};
+use super::conversation_index::{ConversationRecord, TargetColumns, inherit_devices, target_row, title_row};
 use super::selection::Selection;
 
 const TABLE: &str = "subagent_conversations";
@@ -650,6 +650,8 @@ impl ControlService {
                     now_ms,
                 ],
             )?;
+
+            inherit_devices(&tx, &new.spawner_conversation_id, &new.id, now)?;
 
             let subagent = subagent_by_id_in(&tx, &new.id)?.ok_or_else(|| StorageError::Corrupt {
                 table: TABLE,

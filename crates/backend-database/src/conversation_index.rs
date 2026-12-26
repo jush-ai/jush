@@ -1726,6 +1726,36 @@ pub fn insert_attached_device(
     Ok(inserted)
 }
 
+/// Attaches to the new subagent `child` the devices of the conversation
+/// `spawner` that spawned it, each with the directory it works in there, but
+/// those the subagent reaches already: the devices attached to it, and its
+/// primary device where the subagent works on another.
+pub(crate) fn inherit_devices(
+    connection: &Connection,
+    spawner: &ConversationId,
+    child: &ConversationId,
+    now: Timestamp,
+) -> Result<(), StorageError> {
+    let primary = conversation_by_id(connection, spawner)?.and_then(|spawner| {
+        let (device, cwd) = match spawner.target {
+            Selection::Cloud { .. } => return None,
+            Selection::Home { device_id } => (device_id, None),
+            Selection::Directory { device_id, path } => (device_id, Some(path)),
+            Selection::Project { device_id, path, worktree, .. } => {
+                (device_id, Some(worktree.map_or(path, |worktree| worktree.path)))
+            }
+        };
+        Some(AttachedDeviceRecord { device, cwd })
+    });
+    let attached = attached_rows(connection, spawner)?;
+    for device in primary.into_iter().chain(attached.iter().map(|(device, _)| device.record())) {
+        if !reaches_device(connection, child, &device.device)? {
+            insert_attached_device(connection, child, &device, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the conversation reaches `device`: its primary device, the device of
 /// its project, the user's Cloud for a conversation there, or a device
 /// attached to it.
