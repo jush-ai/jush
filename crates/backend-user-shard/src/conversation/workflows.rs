@@ -364,13 +364,34 @@ impl Shard {
     /// The workflows the shard holds for the conversation `id`'s project, or
     /// with `worktree` for the linked worktree it works in; why none are,
     /// while it holds none, as on a device that has not run since.
+    ///
+    /// A subagent uses the workflow of the conversation it works for, whose
+    /// workflows it reads wherever it works itself; once that conversation is
+    /// gone, its project's.
     pub(crate) async fn project_workflows(&self, id: &ConversationId, worktree: bool) -> Result<Rc<ProjectWorkflows>, String> {
+        let record = self.services().control.conversation(id.clone()).await.ok().flatten();
+        let (pool, subagent) = record.map_or((None, None), |record| (record.pool, record.subagent));
+        let mut id = id;
+        if pool.is_none()
+            && let Some(subagent) = &subagent
+        {
+            match (&subagent.root_conversation_id, &subagent.project_id) {
+                (Some(root), _) => id = root,
+                (None, Some(project)) => {
+                    if let Ok(Some(project)) = self.services().control.project(project.clone()).await
+                        && !project.deleted
+                    {
+                        return self.project_workflows_for_project(&project).await;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
         // Pool workers read workflows from their owning project's directory,
         // holding a watched cache entry when on the project's device and
         // falling back to a direct project read if moved elsewhere via `--cwd`.
         if !worktree
-            && let Ok(Some(record)) = self.services().control.conversation(id.clone()).await
-            && let Some(pool) = record.pool
+            && let Some(pool) = pool
             && let Ok(Some(project)) = self.services().control.project(pool.project_id).await
             && !project.deleted
         {
