@@ -101,26 +101,26 @@ impl Shard {
         let services = self.services();
         let rules = self.storage_rules().await?;
         let reports = services.control.device_storage(self.user().clone()).await?;
-        let records = services.control.conversations(self.user().clone(), None).await?;
+        let conversations = services.control.every_conversation(self.user().clone()).await?;
         let named: HashSet<&str> = reports
             .iter()
             .flat_map(|(_, report)| report.conversations.iter().map(|files| files.name.as_str()))
             .collect();
-        let conversations = records
+        let with_files = conversations
             .iter()
-            .filter(|record| named.contains(scratch_name(record.id.as_str()).as_str()))
-            .map(|record| StorageConversation {
-                name: scratch_name(record.id.as_str()),
-                id: record.id.clone(),
-                title: record.title.clone().unwrap_or_default(),
-                archived: record.archived_at.is_some(),
-                running: self.conversation_running(&record.id),
+            .filter(|conversation| named.contains(scratch_name(conversation.id.as_str()).as_str()))
+            .map(|conversation| StorageConversation {
+                name: scratch_name(conversation.id.as_str()),
+                id: conversation.id.clone(),
+                title: conversation.title.clone().unwrap_or_default(),
+                archived: conversation.archived,
+                running: self.conversation_running(&conversation.id),
             })
             .collect();
         let measured = services.server_storage.measured(services).await;
-        let own_conversations: u64 = records
+        let own_conversations: u64 = conversations
             .iter()
-            .filter_map(|record| measured.conversations.get(record.id.as_str()))
+            .filter_map(|conversation| measured.conversations.get(conversation.id.as_str()))
             .sum();
         let own_attachments = measured.attachments.get(self.user().as_str()).copied().unwrap_or(0);
         let server = match administrator {
@@ -151,7 +151,7 @@ impl Shard {
             .into_iter()
             .map(|(device_id, report)| DeviceStorage { device_id, report: Some(report) })
             .collect();
-        Ok(Storage { server, rules, devices, conversations })
+        Ok(Storage { server, rules, devices, conversations: with_files })
     }
 
     /// Keeps how long and how much of its log the server keeps, and applies
