@@ -543,12 +543,25 @@ impl<H: DeviceResolver> Tree<H> {
             in_pool,
         );
         let commands = server.runtime_commands(&inherited, capability)?;
-        let origin = stored.unwrap_or_else(|| Origin::New {
+        let mut origin = stored.unwrap_or_else(|| Origin::New {
             record: NodeRecord::root(root.clone(), deps.clock.now()),
             model: model.clone(),
             first_message: None,
         });
-        let runtime = deps.providers.runtime(root, &model).await?;
+        let mut runtime = deps.providers.runtime(root, &model).await?;
+        // The stored model still serves the session until the switch lands: it
+        // compacts a history the new one cannot take, as in a tree that was
+        // live when the user switched. Without its provider, which the user
+        // may have removed, the new model does.
+        let mut switched = None;
+        if let Origin::Stored { checkpoint, .. } = &mut origin
+            && checkpoint.state.model.provider_id != model.provider_id
+        {
+            match deps.providers.runtime(root, &checkpoint.state.model).await {
+                Ok(current) => switched = Some(std::mem::replace(&mut runtime, current)),
+                Err(_) => checkpoint.state.model = model.clone(),
+            }
+        }
         let sink = Rc::new(FrameSink::new());
         let live = LiveOutput::new(sink.clone(), root.clone());
         let agents = Agents::new(deps.ids.next_id(), sink.clone());
@@ -591,12 +604,10 @@ impl<H: DeviceResolver> Tree<H> {
         .await?;
         let session = assembled.node.session().clone();
         if assembled.continuation.is_some() {
-            // The runtime already serves `model`'s provider. A session just
-            // restored is not closing, so it takes the switch, which holds no
-            // runtime to close either way.
+            // A session just restored is not closing, so it takes the switch.
             let _ = session.update_model(ModelSwitch {
                 model: Box::new(model),
-                runtime: None,
+                runtime: switched,
             });
         }
         let paths = watch::Sender::new(0);
