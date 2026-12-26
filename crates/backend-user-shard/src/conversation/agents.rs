@@ -1235,12 +1235,34 @@ impl Shard {
             return Err("cannot send a message to yourself".to_owned());
         }
 
-        let _turn = self.subagents().serial.acquire(child_id.clone()).await;
+        let free = self.subagents().serial.try_acquire(child_id.clone());
+        // Whoever holds its turn may be ending it, up to the notice its parent
+        // gets, which the sender has not read then.
+        let may_be_ending = target_sub.is_running() || free.is_none();
+        let _turn = match free {
+            Some(turn) => turn,
+            None => self.subagents().serial.acquire(child_id.clone()).await,
+        };
         let current_sub = control
             .subagent_conversation(child_id.clone())
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("subagent #{number} no longer exists"))?;
+
+        // A message written before that neither undoes the stop nor hides the
+        // failure.
+        if may_be_ending {
+            let ended = match current_sub.outcome {
+                Some(SubagentOutcome::Aborted) => Some("was stopped"),
+                Some(SubagentOutcome::Error) => Some("failed"),
+                _ => None,
+            };
+            if let Some(ended) = ended {
+                return Err(format!(
+                    "agent {number} {ended} as your message came, which it did not take; send again to have it go on"
+                ));
+            }
+        }
 
         if current_sub.is_running() {
             if profile.is_some() {
