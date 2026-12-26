@@ -319,7 +319,9 @@ function stop(id) {
 //
 // The hardware encoder where the browser has one, as the recording's: a tab
 // scrolled for 20 seconds took 65% of a core to watch with the software encoder
-// and 41% with the hardware's, and the viewers' pictures were the same.
+// and 41% with the hardware's, and the viewers' pictures were the same. Never
+// `prefer-hardware`, which starts no encoder at all on a device without a
+// hardware one.
 //
 // No content hint: with `text` Chrome's software H.264 encoder, where the
 // browser has no hardware one, runs its screen-content mode, whose rate control
@@ -335,7 +337,7 @@ function configure(state) {
     bitrate: state.bitrate,
     bitrateMode: 'variable',
     latencyMode: 'realtime',
-    hardwareAcceleration: 'prefer-hardware',
+    hardwareAcceleration: 'no-preference',
     avc: { format: 'annexb' },
   });
 }
