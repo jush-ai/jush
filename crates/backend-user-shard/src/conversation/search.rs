@@ -34,6 +34,10 @@
 //! - the start finds it at another version;
 //! - the index is reset.
 //!
+//! Whole reads go one at a time, however many conversations are marked: each
+//! holds a conversation's whole text until the index, which takes one write at
+//! a time, has it.
+//!
 //! A whole read that fails leaves the index behind, so the next save or start
 //! reads the conversation whole again.
 
@@ -65,6 +69,9 @@ use crate::shard::{Shard, Shards};
 pub(crate) struct SearchIndexer {
     watch: Registration,
     turns: KeyedSerialGate<ConversationId>,
+    /// The turn a whole read takes, one for the user. Taken after the
+    /// conversation's own turn, never before.
+    whole: tokio::sync::Mutex<()>,
     /// Each conversation being looked at or waiting out its interval, with
     /// whether it was marked again meanwhile.
     marked: RefCell<HashMap<ConversationId, Rc<Cell<bool>>>>,
@@ -88,6 +95,7 @@ impl SearchIndexer {
         Self {
             watch: services.sync.watch(user),
             turns: KeyedSerialGate::new(),
+            whole: tokio::sync::Mutex::default(),
             marked: RefCell::default(),
             saves: RefCell::default(),
             catching_up: Cell::new(CatchUp::Idle),
@@ -240,6 +248,7 @@ impl Shard {
             }
             return Ok(());
         }
+        let _whole = self.search_indexer().whole.lock().await;
         // The saves waiting so far committed before the read below, which
         // holds them; one that commits later is applied after it.
         if let Some(waiting) = self.search_indexer().saves.borrow_mut().get_mut(&record.id) {

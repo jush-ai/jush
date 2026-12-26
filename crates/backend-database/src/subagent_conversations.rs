@@ -6,17 +6,17 @@
 //! spawner (`spawner_conversation_id`), project (`project_id`), workflow
 //! (`workflow_id`), and immutable 1-based `number`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jush_shared_types::{BlockId, ModelSelection, Timestamp, WorkflowChoice};
 use jush_web_api_protocol::ids::{ConversationId, ProjectId, UserId, WorkspaceId};
 use jush_web_api_protocol::projects::PoolOutcome;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 
 use super::StorageError;
-use super::columns::{decode, instant, to_json, workflow_columns};
+use super::columns::{decode, instant, json, to_json, workflow_columns};
 use super::control::ControlService;
-use super::conversation_index::{ConversationRecord, TargetColumns};
+use super::conversation_index::{ConversationRecord, TargetColumns, target_row, title_row};
 use super::selection::Selection;
 
 const TABLE: &str = "subagent_conversations";
@@ -87,6 +87,51 @@ impl SubagentConversationRecord {
     pub fn is_running(&self) -> bool {
         self.ended_at.is_none()
     }
+}
+
+/// A subagent in a list, with what a list shows of its conversation.
+///
+/// A conversation may have thousands of subagents, so a list reads them all
+/// in one query, without the counts a whole [`ConversationRecord`] carries.
+#[derive(Debug, Clone)]
+pub struct ListedSubagent {
+    pub subagent: SubagentConversationRecord,
+    /// The conversation's title; none while it is the placeholder.
+    pub title: Option<String>,
+    pub model: Option<ModelSelection>,
+    pub target: Selection,
+}
+
+/// The subagents that `filter` keeps, in the order it gives, where `sc` is the
+/// subagent's row.
+fn listed_in(
+    connection: &Connection,
+    filter: &str,
+    params: impl Params,
+) -> Result<Vec<ListedSubagent>, StorageError> {
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT sc.conversation_id, sc.root_conversation_id, sc.spawner_conversation_id,
+                sc.project_id, sc.workflow_id, sc.number, sc.started_by_block_id,
+                sc.forked_from_number, sc.profile, sc.can_spawn, sc.web_search,
+                sc.context_limit, sc.instructions, sc.round, sc.started_at, sc.ended_at,
+                sc.outcome, sc.error,
+                c.title, c.title_origin, c.model, c.target_kind, c.target_device_id,
+                c.target_path, c.target_project_id, c.target_worktree_name, c.target_worktree_path
+         FROM {TABLE} sc JOIN conversations c ON c.id = sc.conversation_id
+         WHERE {filter}"
+    ))?;
+    let mut rows = statement.query(params)?;
+    let mut listed = Vec::new();
+    while let Some(row) = rows.next()? {
+        let model: Option<String> = row.get("model")?;
+        listed.push(ListedSubagent {
+            subagent: subagent_row(row)?,
+            title: title_row(row)?,
+            model: model.map(|text| json("conversations", "model", &text)).transpose()?,
+            target: target_row(row)?,
+        });
+    }
+    Ok(listed)
 }
 
 /// Outcome of [`ControlService::create_subagent_conversation`].
@@ -659,22 +704,60 @@ impl ControlService {
     pub async fn subagents_of_root(
         &self,
         root_id: ConversationId,
-    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+    ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
-                 WHERE root_conversation_id = ?1
-                 ORDER BY number ASC"
-            ))?;
-            let mut rows = stmt.query([root_id.as_str()])?;
-            let mut subagents = Vec::new();
-            while let Some(row) = rows.next()? {
-                let sub = subagent_row(row)?;
-                if let Some(conv) = super::conversation_index::conversation_by_id(connection, &sub.conversation_id)? {
-                    subagents.push((sub, conv));
+            listed_in(connection, "sc.root_conversation_id = ?1 ORDER BY sc.number", [root_id.as_str()])
+        })
+        .await
+    }
+
+    /// Whether any subagent, running or ended, originates from `root_id`.
+    pub async fn root_has_subagents(&self, root_id: ConversationId) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            Ok(connection
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM subagent_conversations WHERE root_conversation_id = ?1)")?
+                .query_row([root_id.as_str()], |row| row.get(0))?)
+        })
+        .await
+    }
+
+    /// Those of `among` that belong to `project_id`: its own conversations and
+    /// its subagents, running or ended.
+    pub async fn project_members_among(
+        &self,
+        project_id: ProjectId,
+        among: BTreeSet<ConversationId>,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.read(move |connection, _| {
+            let mut statement = connection.prepare_cached(
+                "SELECT COALESCE(
+                    (SELECT project_id FROM subagent_conversations WHERE conversation_id = ?1),
+                    (SELECT target_project_id FROM conversations WHERE id = ?1)
+                 ) IS ?2",
+            )?;
+            let mut members = Vec::new();
+            for id in among {
+                if statement.query_row(params![id.as_str(), project_id.as_str()], |row| row.get(0))? {
+                    members.push(id);
                 }
             }
-            Ok(subagents)
+            Ok(members)
+        })
+        .await
+    }
+
+    /// Whether `project_id` has any worker, running or ended, of `workflow_id`.
+    pub async fn pool_has_workers(
+        &self,
+        project_id: ProjectId,
+        workflow_id: String,
+    ) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            Ok(connection
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM subagent_conversations WHERE project_id = ?1 AND workflow_id = ?2)",
+                )?
+                .query_row(params![project_id.as_str(), workflow_id], |row| row.get(0))?)
         })
         .await
     }
@@ -713,24 +796,9 @@ impl ControlService {
     pub async fn subagents_of_spawner(
         &self,
         spawner_id: ConversationId,
-    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+    ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
-                 WHERE spawner_conversation_id = ?1
-                 ORDER BY number ASC"
-            ))?;
-            let mut rows = stmt.query([spawner_id.as_str()])?;
-            let mut subagents = Vec::new();
-            while let Some(row) = rows.next()? {
-                let sub = subagent_row(row)?;
-                if let Some(conv) =
-                    super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
-                {
-                    subagents.push((sub, conv));
-                }
-            }
-            Ok(subagents)
+            listed_in(connection, "sc.spawner_conversation_id = ?1 ORDER BY sc.number", [spawner_id.as_str()])
         })
         .await
     }
@@ -842,57 +910,44 @@ impl ControlService {
         &self,
         project_id: ProjectId,
         workflow_id: String,
-    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+    ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
-                 WHERE project_id = ?1 AND workflow_id = ?2
-                 ORDER BY number ASC, started_at ASC"
-            ))?;
-            let mut rows = stmt.query(params![project_id.as_str(), workflow_id])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                let sub = subagent_row(row)?;
-                if let Some(conv) =
-                    super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
-                {
-                    out.push((sub, conv));
-                }
-            }
-            Ok(out)
+            listed_in(
+                connection,
+                "sc.project_id = ?1 AND sc.workflow_id = ?2 ORDER BY sc.number, sc.started_at",
+                params![project_id.as_str(), workflow_id],
+            )
         })
         .await
     }
 
-    /// Lightweight single-query JOIN returning every pool worker in
-    /// `(project_id, workflow_id)` with its conversation title (avoiding N+1
-    /// full `conversation_by_id` loads for metadata and history).
-    pub async fn pool_agent_rows_for_project_workflow(
+    /// The workers of `project_id`'s pool `workflow_id` that run, and those
+    /// numbered in `named`, by number.
+    pub async fn pool_workers_shown(
         &self,
         project_id: ProjectId,
         workflow_id: String,
-    ) -> Result<Vec<(SubagentConversationRecord, Option<String>)>, StorageError> {
-        self.call(move |connection, _| {
-            let mut stmt = connection.prepare_cached(&format!(
-                "SELECT sc.conversation_id, sc.root_conversation_id, sc.spawner_conversation_id,
-                        sc.project_id, sc.workflow_id, sc.number, sc.profile, sc.can_spawn,
-                        sc.web_search, sc.context_limit, sc.instructions, sc.round,
-                        sc.started_at, sc.ended_at, sc.outcome, sc.error,
-                        sc.started_by_block_id, sc.forked_from_number,
-                        c.title AS conversation_title
-                 FROM {TABLE} sc
-                 JOIN conversations c ON c.id = sc.conversation_id
-                 WHERE sc.project_id = ?1 AND sc.workflow_id = ?2
-                 ORDER BY sc.number ASC, sc.started_at ASC"
-            ))?;
-            let mut rows = stmt.query(params![project_id.as_str(), workflow_id])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                let sub = subagent_row(row)?;
-                let title: Option<String> = row.get("conversation_title")?;
-                out.push((sub, title));
+        named: BTreeSet<u64>,
+    ) -> Result<Vec<ListedSubagent>, StorageError> {
+        self.read(move |connection, _| {
+            let mut shown = listed_in(
+                connection,
+                "sc.project_id = ?1 AND sc.workflow_id = ?2 AND sc.ended_at IS NULL",
+                params![project_id.as_str(), workflow_id],
+            )?;
+            for number in named {
+                // A number past SQLite's integers is no worker's.
+                let Ok(number) = i64::try_from(number) else { continue };
+                // The `+` keeps the workflow's index out, by which SQLite
+                // would walk every ended worker for one number.
+                shown.extend(listed_in(
+                    connection,
+                    "sc.project_id = ?1 AND sc.number = ?3 AND +sc.workflow_id = ?2 AND sc.ended_at IS NOT NULL",
+                    params![project_id.as_str(), workflow_id, number],
+                )?);
             }
-            Ok(out)
+            shown.sort_by_key(|row| (row.subagent.number, row.subagent.started_at));
+            Ok(shown)
         })
         .await
     }
@@ -1009,52 +1064,13 @@ impl ControlService {
     pub async fn running_subagents_for_project(
         &self,
         project_id: ProjectId,
-    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+    ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
-                 WHERE project_id = ?1 AND ended_at IS NULL
-                 ORDER BY number DESC, started_at DESC"
-            ))?;
-            let mut rows = stmt.query([project_id.as_str()])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                let sub = subagent_row(row)?;
-                if let Some(conv) =
-                    super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
-                {
-                    out.push((sub, conv));
-                }
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    /// Lists finished pool worker conversations for `(project_id, workflow_id)`,
-    /// newest ended first, for `GET /projects/:id/pool/history`.
-    pub async fn pool_history_entries(
-        &self,
-        project_id: ProjectId,
-        workflow_id: String,
-    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
-        self.call(move |connection, _| {
-            let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
-                 WHERE project_id = ?1 AND workflow_id = ?2 AND ended_at IS NOT NULL
-                 ORDER BY ended_at DESC, number DESC"
-            ))?;
-            let mut rows = stmt.query(params![project_id.as_str(), workflow_id])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                let sub = subagent_row(row)?;
-                if let Some(conv) =
-                    super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
-                {
-                    out.push((sub, conv));
-                }
-            }
-            Ok(out)
+            listed_in(
+                connection,
+                "sc.project_id = ?1 AND sc.ended_at IS NULL ORDER BY sc.number DESC, sc.started_at DESC",
+                [project_id.as_str()],
+            )
         })
         .await
     }
@@ -1067,34 +1083,35 @@ impl ControlService {
     ) -> Result<HashMap<ProjectId, (Vec<ConversationId>, u32)>, StorageError> {
         self.call(move |connection, _| {
             let mut out: HashMap<ProjectId, (Vec<ConversationId>, u32)> = HashMap::new();
-            let mut stmt = connection.prepare_cached(
-                "SELECT sc.project_id, sc.conversation_id, sc.ended_at
-                 FROM subagent_conversations sc
-                 JOIN projects p ON p.id = sc.project_id
-                 WHERE p.user_id = ?1
-                   AND p.deleted_at IS NULL
-                   AND p.pool_workflow_id IS NOT NULL
-                   AND sc.workflow_id = p.pool_workflow_id",
+            let project = |id: String| decode(TABLE, "project_id", ProjectId::try_from(id));
+            // The ended ones are counted in the index alone: a pool keeps
+            // every worker it ever had.
+            let mut statement = connection.prepare_cached(
+                "SELECT p.id, (SELECT count(*) FROM subagent_conversations sc
+                               WHERE sc.project_id = p.id AND sc.workflow_id = p.pool_workflow_id
+                                 AND sc.ended_at IS NOT NULL)
+                 FROM projects p
+                 WHERE p.user_id = ?1 AND p.deleted_at IS NULL AND p.pool_workflow_id IS NOT NULL",
             )?;
-            let mut rows = stmt.query([owner.as_str()])?;
+            let mut rows = statement.query([owner.as_str()])?;
             while let Some(row) = rows.next()? {
-                let pid = decode(
-                    TABLE,
-                    "project_id",
-                    ProjectId::try_from(row.get::<_, String>(0)?),
-                )?;
-                let cid = decode(
-                    TABLE,
-                    "conversation_id",
-                    ConversationId::try_from(row.get::<_, String>(1)?),
-                )?;
-                let ended_at: Option<i64> = row.get(2)?;
-                let entry = out.entry(pid).or_insert_with(|| (Vec::new(), 0));
-                if ended_at.is_none() {
-                    entry.0.push(cid);
-                } else {
-                    entry.1 = entry.1.saturating_add(1);
-                }
+                let ended = u32::try_from(row.get::<_, i64>(1)?).unwrap_or(u32::MAX);
+                out.insert(project(row.get(0)?)?, (Vec::new(), ended));
+            }
+            let mut statement = connection.prepare_cached(
+                "SELECT sc.project_id, sc.conversation_id
+                 FROM projects p
+                 JOIN subagent_conversations sc
+                   ON sc.project_id = p.id AND sc.workflow_id = p.pool_workflow_id AND sc.ended_at IS NULL
+                 WHERE p.user_id = ?1 AND p.deleted_at IS NULL",
+            )?;
+            let mut rows = statement.query([owner.as_str()])?;
+            while let Some(row) = rows.next()? {
+                let id = ConversationId::try_from(row.get::<_, String>(1)?);
+                out.entry(project(row.get(0)?)?)
+                    .or_default()
+                    .0
+                    .push(decode(TABLE, "conversation_id", id)?);
             }
             Ok(out)
         })

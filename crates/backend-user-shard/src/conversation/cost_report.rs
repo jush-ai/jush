@@ -239,7 +239,7 @@ pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) 
         .map_err(failed)?;
     let subagent_pairs: Vec<(ConversationId, u64)> = subagent_rows
         .iter()
-        .map(|(subagent, _)| (subagent.conversation_id.clone(), subagent.number))
+        .map(|row| (row.subagent.conversation_id.clone(), row.subagent.number))
         .collect();
     let (calls, now) = services
         .control
@@ -248,7 +248,7 @@ pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) 
         .map_err(failed)?;
     let profiles: BTreeMap<u64, Option<String>> = subagent_rows
         .into_iter()
-        .map(|(subagent, _)| (subagent.number, subagent.profile))
+        .map(|row| (row.subagent.number, row.subagent.profile))
         .collect();
     let labels = Labels::of_calls(services, shard.user(), &calls).await;
     let report = report(conversation, title, &calls, now, &profiles, &labels);

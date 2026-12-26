@@ -177,7 +177,11 @@ const props = withDefaults(defineProps<{
    * absent for ordinary conversations.
    */
   poolMember?: SidebarPoolMember | null
-  /** Project pool workers resolved for live Board cells and `agent:` links in pool mode. */
+  /**
+   * The project's pool workers that Board cells and `agent:` links find in pool
+   * mode. Each link and cell names its worker as it renders
+   * (`findPoolWorker`), so one that is not among them yet can be added.
+   */
   poolAgents?: readonly PoolAgentView[]
   /**
    * The commands the conversation's calls left running that ended, as the
@@ -375,6 +379,8 @@ const emit = defineEmits<{
   abortSubagent: [id: string]
   /** Stop a running pool worker from an `agent:` link or Board cell in pool mode. */
   abortPoolWorker: [conversationId: string]
+  /** An `agent:` link or a Board cell names pool worker `number`, as it renders. */
+  findPoolWorker: [number: number]
   abortTerminal: [id: string]
   /** Read the output of the ended command `id`, which a window shows. */
   readOutput: [id: string]
@@ -1010,7 +1016,12 @@ provideMessageAgents(() => {
   if (props.poolMode) {
     const members = props.poolAgents ?? []
     return {
-      find: (number) => findPoolAgent(members, number),
+      find: (number) => {
+        if (number !== 0) {
+          emit('findPoolWorker', number)
+        }
+        return findPoolAgent(members, number)
+      },
       open: (number) => {
         const entry = members.find((candidate) => candidate.number === number)
         if (entry) {

@@ -294,6 +294,22 @@ impl SyncRegistry {
         self.add(user, None, Follows::Conversation(conversation))
     }
 
+    /// The conversations of `user` a lane follows now, each once: what a change
+    /// of many conversations' metadata marks, since a mark of any other tells
+    /// no one. A lane registers before it reads, so one that opens after this
+    /// answer reads the change itself.
+    pub fn followed_conversations(&self, user: &UserId) -> BTreeSet<ConversationId> {
+        let users = self.lock();
+        let channels = users.get(user).map_or(&[][..], |entry| &entry.channels);
+        channels
+            .iter()
+            .filter_map(|channel| match &channel.follows {
+                Follows::Conversation(id) => Some(id.clone()),
+                Follows::Every | Follows::Nothing => None,
+            })
+            .collect()
+    }
+
     /// Registers a watch of the session `session` of `user` for a page
     /// connection opened with it: the watch's `marked` returns once the
     /// session is signed out, and for nothing else.

@@ -36,6 +36,7 @@ import { APP_ICON } from '@jush-ai/web-ui/assets/app-icon'
 import type { NotificationsCardView } from '@jush-ai/web-ui/requests/NotificationsCard.vue'
 import { useSideQuestions } from './side-questions'
 import { conversationFiles } from './files'
+import { usePoolWorkers } from './pool-workers'
 import type { EditSelectionHandler } from '@jush-ai/web-ui/agent/edit-selection'
 import { blobUrl } from '../api/blobs'
 import { attachmentOrigin, useMessageAttachments, useSubagentMessageAttachments } from './attachments'
@@ -224,8 +225,15 @@ const poolMode = computed(() =>
 const poolMember = computed(() =>
   conversation.value?.pool ?? conversation.value?.metadata.shown.value?.poolMember ?? null,
 )
-const poolAgents = computed(() =>
-  conversation.value?.metadata.shown.value?.poolAgents ?? [],
+const { workers: poolAgents, find: findPoolWorker } = usePoolWorkers(
+  () => project.value?.pool
+    ? { projectId: project.value.id, workflowId: project.value.pool.workflowId }
+    : null,
+  () => {
+    const metadata = conversation.value?.metadata.shown.value
+    return metadata ? metadata.poolAgents ?? [] : undefined
+  },
+  resources.loadPoolHistory,
 )
 /** What each entry holds, which a failure's record names. */
 const credentialKinds: CredentialKinds = (providerId) =>
@@ -481,6 +489,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @abort-subagents="store.abortSubagents(conversation)"
     @abort-subagent="store.abortSubagent(conversation, $event)"
     @abort-pool-worker="(workerId) => project && void resources.stopPoolWorker(project.id, workerId)"
+    @find-pool-worker="findPoolWorker"
     @abort-terminal="store.abortTerminal(conversation, $event)"
     @read-output="store.history.readEndedOutput(conversation, $event)"
     @recall-queued="store.recall(conversation, $event)"

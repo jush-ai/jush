@@ -31,6 +31,7 @@ use jush_web_api_protocol::shares::ConversationShare;
 use futures_util::future::try_join_all;
 use tokio_util::sync::CancellationToken;
 
+use super::agents::EffectiveWorkflow;
 use crate::shard::Shard;
 use jush_backend_device_access::root_of;
 
@@ -173,7 +174,7 @@ impl Shard {
             .map(|kept| kept.cost)
             .unwrap_or_default();
         let effective = self.effective_workflow_of(&record).await?;
-        let (pool_mode, pool_member, pool_agents) = self.pool_metadata(&record, &effective).await?;
+        let pool_mode = matches!(effective, EffectiveWorkflow::ProjectPool { .. });
         let (subagents, subagent_costs, cost_subagent_ids) = if pool_mode {
             let (costs, ids) = self.subagent_cost_entries(&record.id).await?;
             (Vec::new(), costs, ids)
@@ -207,6 +208,7 @@ impl Shard {
             (record.id.clone(), effective.clone())
         };
         let board = self.conversation_board(&board_owner, &board_effective).await?;
+        let pool_agents = self.pool_agents(&effective, board.as_ref()).await?;
         Ok(ConversationMetadata {
             model: record.model.as_ref().map(settings).transpose()?,
             workflow: effective.choice(),
@@ -232,7 +234,7 @@ impl Shard {
             subagents,
             subagent,
             pool_mode,
-            pool_member,
+            pool_member: record.pool.filter(|_| pool_mode),
             pool_agents,
             subagent_costs,
             id: record.id,

@@ -365,8 +365,10 @@ pub struct ConversationMetadata {
     #[schemars(with = "crate::projects::PoolMemberSummary")]
     #[garde(skip)]
     pub pool_member: Option<crate::projects::PoolMemberSummary>,
-    /// Project worker pool members resolved for live Task Board `subagent`
-    /// cells and `agent:<number>` links when `pool_mode` is true.
+    /// When `pool_mode` is true, the project's pool workers that run and those
+    /// the board names, for the Task Board's `subagent` cells and
+    /// `agent:<number>` links. An ended worker that only a message links is in
+    /// the pool's history (`GET /projects/:id/pool/history`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(skip)]
     pub pool_agents: Vec<crate::projects::PoolAgentEntry>,

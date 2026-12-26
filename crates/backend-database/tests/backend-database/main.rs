@@ -1093,25 +1093,25 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
 
         let subs_a = control.subagents_of_root(parent_a.clone()).await.unwrap();
         assert_eq!(subs_a.len(), 2);
-        assert_eq!(subs_a[0].0.number, 1);
-        assert_eq!(subs_a[0].0.outcome, Some(SubagentOutcome::Completed));
-        assert_eq!(subs_a[1].0.number, 2);
-        assert_eq!(subs_a[1].0.spawner_conversation_id, Some(subs_a[0].0.conversation_id.clone()));
-        assert_eq!(subs_a[1].0.forked_from_number, Some(1));
-        assert_eq!(subs_a[1].0.outcome, Some(SubagentOutcome::Aborted));
+        assert_eq!(subs_a[0].subagent.number, 1);
+        assert_eq!(subs_a[0].subagent.outcome, Some(SubagentOutcome::Completed));
+        assert_eq!(subs_a[1].subagent.number, 2);
+        assert_eq!(subs_a[1].subagent.spawner_conversation_id, Some(subs_a[0].subagent.conversation_id.clone()));
+        assert_eq!(subs_a[1].subagent.forked_from_number, Some(1));
+        assert_eq!(subs_a[1].subagent.outcome, Some(SubagentOutcome::Aborted));
 
         // Parent B preserves its original #1 without renumbering (links/board stay intact).
         let subs_b = control.subagents_of_root(parent_b.clone()).await.unwrap();
         assert_eq!(subs_b.len(), 1);
-        assert_eq!(subs_b[0].0.number, 1);
+        assert_eq!(subs_b[0].subagent.number, 1);
         // Extracted children in a project preserve Selection::Project.
-        assert!(matches!(subs_a[0].1.target, Selection::Project { .. }));
+        assert!(matches!(subs_a[0].target, Selection::Project { .. }));
         // Running legacy child #2 receives a persisted completion wake.
         let mig_wakes = control.undelivered_wakes(user.id.clone()).await.unwrap();
-        assert!(mig_wakes.iter().any(|w| w.recipient == subs_a[1].0.conversation_id));
+        assert!(mig_wakes.iter().any(|w| w.recipient == subs_a[1].subagent.conversation_id));
 
         // Child #1 DB contains promoted root node (number = 0), its block, blob, attachment, and command output.
-        let child_a1_id = subs_a[0].0.conversation_id.clone();
+        let child_a1_id = subs_a[0].subagent.conversation_id.clone();
         let child_a1_path = conv_dir.join(format!("{}.sqlite", child_a1_id.as_str().to_ascii_lowercase()));
         assert!(child_a1_path.exists());
         let child_conn = Connection::open(&child_a1_path).unwrap();
@@ -1162,7 +1162,7 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
         let (all_calls, _) = control
             .conversation_calls_with_subagents(
                 parent_a.clone(),
-                vec![(child_a1_id.clone(), subs_a[0].0.number)],
+                vec![(child_a1_id.clone(), subs_a[0].subagent.number)],
             )
             .await
             .unwrap();

@@ -28,6 +28,7 @@ use jush_backend_database::StorageError;
 use jush_backend_database::conversation_index::{ConversationRecord, ExecutionTarget};
 use jush_backend_database::projects::{ProjectRecord, SetProjectPoolOutcome};
 use jush_backend_database::Selection;
+use jush_backend_database::subagent_conversations::ListedSubagent;
 use jush_backend_database::subagent_conversations::{
     NewSubagentConversation, ReopenSubagent, SubagentConversationRecord, SubagentCreation,
     SubagentOutcome, SubagentSetupUpdate,
@@ -40,17 +41,18 @@ use jush_conversation_lane_protocol::{JobModel, JobPhase};
 use jush_device_interface::{Device as _, FileKind};
 use jush_shared_gates::KeyedSerialGate;
 use jush_shared_types::{
-    AgentMessage, AgentMessageEvent, Block, BlockId, CompletionId, CompletionOutcome,
-    ModelSelection, NodeId, QueuedMessage, Sender, SessionPhase, Timestamp, ToolCallStatus,
+    AgentMessage, AgentMessageEvent, Block, BlockId, BoardCellValue, CompletionId,
+    CompletionOutcome, ConversationBoard, ModelSelection, NodeId, QueuedMessage, Sender,
+    SessionPhase, Timestamp, ToolCallStatus,
     TurnId, UserContentBlock, WorkflowChoice, session_context_window,
 };
 use jush_web_api_protocol::conversations::{
     SubagentConversationSummary, SubagentCostEntry, SubagentIdentity,
 };
-use jush_web_api_protocol::ids::{ConversationId, ProjectId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
 use jush_web_api_protocol::projects::{
-    InitiatingWorkflowChoice, PoolAgentEntry, PoolHistory, PoolHistoryEntry, PoolMemberSummary,
-    ProjectDto, ProjectPoolSummary, RunningWorkflowCount,
+    InitiatingWorkflowChoice, PoolAgentEntry, PoolHistory, PoolHistoryEntry, ProjectDto,
+    ProjectPoolSummary, RunningWorkflowCount,
 };
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
@@ -147,6 +149,9 @@ pub(crate) struct SubagentRuntime {
     /// by the user on `/chat/<id>` rather than by a spawner agent; their rest
     /// updates status without waking the spawner.
     direct_turns: RefCell<HashSet<ConversationId>>,
+    /// Projects whose pages are about to be told of a change of the pool, so
+    /// the changes until then are told as one.
+    pool_marks: RefCell<HashSet<ProjectId>>,
     /// Running subagents whose configured profile is currently deleted or
     /// unavailable so they continue on their last resolved setup.
     profile_unavailable: RefCell<HashSet<ConversationId>>,
@@ -861,19 +866,13 @@ impl Shard {
             ..
         }) = self.effective_workflow(id).await
         {
-            return control
-                .subagents_for_project_workflow(project_id, workflow_id)
-                .await
-                .is_ok_and(|rows| !rows.is_empty());
+            return control.pool_has_workers(project_id, workflow_id).await.unwrap_or(false);
         }
         let root_id = match control.subagent_conversation(id.clone()).await {
             Ok(Some(sub)) => sub.root_conversation_id.unwrap_or_else(|| id.clone()),
             _ => id.clone(),
         };
-        control
-            .subagents_of_root(root_id)
-            .await
-            .is_ok_and(|rows| !rows.is_empty())
+        control.root_has_subagents(root_id).await.unwrap_or(false)
     }
 
     /// Returns `(number, description)` of live children directly spawned by `owner`.
@@ -1426,18 +1425,15 @@ impl Shard {
     ) -> Result<Vec<AgentListRow>, String> {
         let control = &self.services().control;
         let effective = self.effective_workflow(caller).await?;
-        let (_root_id, rows) = match effective {
+        let rows = match effective {
             EffectiveWorkflow::ProjectPool {
                 project_id,
                 workflow_id,
                 ..
-            } => {
-                let rows = control
-                    .subagents_for_project_workflow(project_id, workflow_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                (caller.clone(), rows)
-            }
+            } => control
+                .subagents_for_project_workflow(project_id, workflow_id)
+                .await
+                .map_err(|error| error.to_string())?,
             EffectiveWorkflow::Conversation(_) => {
                 let root_id = match control
                     .subagent_conversation(caller.clone())
@@ -1447,20 +1443,19 @@ impl Shard {
                     Some(sub) => sub.root_conversation_id.unwrap_or_else(|| caller.clone()),
                     None => caller.clone(),
                 };
-                let rows = control
-                    .subagents_of_root(root_id.clone())
+                control
+                    .subagents_of_root(root_id)
                     .await
-                    .map_err(|error| error.to_string())?;
-                (root_id, rows)
+                    .map_err(|error| error.to_string())?
             }
         };
         let number_by_id: HashMap<ConversationId, u64> = rows
             .iter()
-            .map(|(sub, _)| (sub.conversation_id.clone(), sub.number))
+            .map(|row| (row.subagent.conversation_id.clone(), row.subagent.number))
             .collect();
-        let filtered: Vec<(SubagentConversationRecord, ConversationRecord)> = rows
+        let filtered: Vec<ListedSubagent> = rows
             .into_iter()
-            .filter(|(sub, _)| all || sub.is_running())
+            .filter(|row| all || row.subagent.is_running())
             .collect();
         if filtered.is_empty() {
             return Ok(Vec::new());
@@ -1468,11 +1463,11 @@ impl Shard {
         let preferences = control.preferences(self.user().clone()).await.ok();
         let now = self.services().clock.now();
         let mut out = Vec::with_capacity(filtered.len());
-        for (sub, conv) in filtered {
+        for ListedSubagent { subagent: sub, title, model: selection, .. } in filtered {
             let live_tree = self.agent().tree(&root_of(&sub.conversation_id));
             let status = status_label(&sub, live_tree.as_ref().map(|t| t.root().session().phase()));
             let (model, effort, context_window) =
-                runs_on_summary(conv.model.as_ref(), sub.context_limit, preferences.as_ref());
+                runs_on_summary(selection.as_ref(), sub.context_limit, preferences.as_ref());
             let (execution, elapsed_secs_opt, idle_secs_opt) = if sub.is_running() {
                 let (exec, last_event) = match &live_tree {
                     Some(tree) => {
@@ -1515,7 +1510,7 @@ impl Shard {
                 execution,
                 elapsed_secs: elapsed_secs_opt,
                 idle_secs: idle_secs_opt,
-                description: conv.title.unwrap_or_default(),
+                description: title.unwrap_or_default(),
             });
         }
         Ok(out)
@@ -1816,7 +1811,7 @@ impl Shard {
         // any remaining live descendants whose intermediate spawner had ended.
         let mut direct = Vec::new();
         let mut rest = Vec::new();
-        for (sub, _) in descendants {
+        for ListedSubagent { subagent: sub, .. } in descendants {
             if !sub.is_running() {
                 continue;
             }
@@ -1846,7 +1841,7 @@ impl Shard {
         };
         if !descendants
             .iter()
-            .any(|(sub, _)| sub.conversation_id == *subagent_id)
+            .any(|row| row.subagent.conversation_id == *subagent_id)
         {
             return;
         }
@@ -1859,7 +1854,7 @@ impl Shard {
     async fn descendant_subagents_of(
         &self,
         owner: &ConversationId,
-    ) -> Result<Vec<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
+    ) -> Result<Vec<ListedSubagent>, StorageError> {
         let control = &self.services().control;
         let Some(owner_sub) = control.subagent_conversation(owner.clone()).await? else {
             return control.subagents_of_root(owner.clone()).await;
@@ -1875,12 +1870,17 @@ impl Shard {
         let all = control.subagents_of_root(root_id).await?;
         let spawner_by_id: HashMap<ConversationId, Option<ConversationId>> = all
             .iter()
-            .map(|(sub, _)| (sub.conversation_id.clone(), sub.spawner_conversation_id.clone()))
+            .map(|row| {
+                (
+                    row.subagent.conversation_id.clone(),
+                    row.subagent.spawner_conversation_id.clone(),
+                )
+            })
             .collect();
         let filtered = all
             .into_iter()
-            .filter(|(sub, _)| {
-                let mut cursor = sub.spawner_conversation_id.as_ref();
+            .filter(|row| {
+                let mut cursor = row.subagent.spawner_conversation_id.as_ref();
                 let mut seen = HashSet::new();
                 while let Some(spawner) = cursor {
                     if spawner == owner {
@@ -2679,12 +2679,12 @@ impl Shard {
         }
         let ids: Vec<ConversationId> = rows
             .iter()
-            .map(|(sub, _)| sub.conversation_id.clone())
+            .map(|row| row.subagent.conversation_id.clone())
             .collect();
         let costs = control.conversation_root_costs(ids.clone()).await?;
         let entries = rows
             .into_iter()
-            .map(|(sub, _)| {
+            .map(|ListedSubagent { subagent: sub, .. }| {
                 let cost = costs.get(&sub.conversation_id).cloned().unwrap_or_default();
                 SubagentCostEntry {
                     number: sub.number,
@@ -2710,12 +2710,22 @@ impl Shard {
         }
         let ids: Vec<ConversationId> = rows
             .iter()
-            .map(|(sub, _)| sub.conversation_id.clone())
+            .map(|row| row.subagent.conversation_id.clone())
             .collect();
         let costs = control.conversation_root_costs(ids).await?;
+        let targets = control
+            .execution_targets(
+                owner_record.owner.clone(),
+                rows.iter()
+                    .map(|row| (row.subagent.conversation_id.clone(), row.target.clone()))
+                    .collect(),
+            )
+            .await?;
+        // Each device's name is read once, however many work on it.
+        let mut device_names: HashMap<DeviceId, String> = HashMap::new();
         let selections: Vec<ModelSelection> = rows
             .iter()
-            .filter_map(|(_, conv)| conv.model.clone())
+            .filter_map(|row| row.model.clone())
             .collect();
         let models = runs_on(self.services(), self.user(), &selections).await;
         let mut model_iter = models.into_iter();
@@ -2725,12 +2735,12 @@ impl Shard {
         // spawner's own transcript, memoizing per (spawner, block_id).
         let ancestry: HashMap<ConversationId, (Option<ConversationId>, Option<BlockId>)> = rows
             .iter()
-            .map(|(sub, _)| {
+            .map(|row| {
                 (
-                    sub.conversation_id.clone(),
+                    row.subagent.conversation_id.clone(),
                     (
-                        sub.spawner_conversation_id.clone(),
-                        sub.started_by_block_id.clone(),
+                        row.subagent.spawner_conversation_id.clone(),
+                        row.subagent.started_by_block_id.clone(),
                     ),
                 )
             })
@@ -2738,11 +2748,12 @@ impl Shard {
         let mut holds_cache: HashMap<(ConversationId, BlockId), bool> = HashMap::new();
         let mut out = Vec::with_capacity(rows.len());
 
-        for (sub, conv) in rows {
+        for (row, resolved) in rows.into_iter().zip(targets) {
+            let ListedSubagent { subagent: sub, title, model, .. } = row;
             // Read-only projection: record static ancestry only, never mutate
             // live sets with a snapshot read before `.await`s.
             self.subagents().remember_ancestry(&sub);
-            let job_model = if conv.model.is_some() {
+            let job_model = if model.is_some() {
                 model_iter.next().unwrap_or_else(fallback_job_model)
             } else {
                 fallback_job_model()
@@ -2809,10 +2820,16 @@ impl Shard {
                 None => (SessionPhase::Idle, None),
             };
             let state = job_phase_of(&sub);
-            let resolved = self.device_shard().resolve_target(&conv).await?;
             let device = if resolved.device() != owner_resolved.device() {
                 match resolved.device() {
-                    Some(dev_id) => Some(self.device_name(dev_id).await),
+                    Some(id) => Some(match device_names.get(id) {
+                        Some(name) => name.clone(),
+                        None => {
+                            let name = self.device_name(id).await;
+                            device_names.insert(id.clone(), name.clone());
+                            name
+                        }
+                    }),
                     None => Some("Cloud".to_owned()),
                 }
             } else {
@@ -2830,7 +2847,7 @@ impl Shard {
                 spawner_id: sub
                     .spawner_conversation_id
                     .unwrap_or_else(|| owner_record.id.clone()),
-                description: conv.title.unwrap_or_default(),
+                description: title.unwrap_or_default(),
                 profile: sub.profile,
                 profile_unavailable,
                 model: job_model,
@@ -2902,37 +2919,44 @@ impl Shard {
         }
     }
 
-    /// Schedules metadata invalidation for all conversations in `project_id`
-    /// so live Board `subagent` cells and `poolAgents` update immediately.
+    /// Marks the metadata of the project's open conversations soon, so their
+    /// Board cells and pool members show the change; one mark stands for every
+    /// change until it is made.
     pub(crate) fn mark_project_pool_metadata_async(&self, project_id: ProjectId) {
+        if !self.subagents().pool_marks.borrow_mut().insert(project_id.clone()) {
+            return;
+        }
         let shard = self.this();
         self.tasks().spawn_local(async move {
+            shard.subagents().pool_marks.borrow_mut().remove(&project_id);
             shard.mark_project_pool_metadata(&project_id).await;
         });
     }
 
-    /// Marks `Part::Metadata` dirty for every top-level conversation and active
-    /// pool worker belonging to `project_id`.
+    /// Marks the metadata of the project's conversations and subagents that a
+    /// page has open.
     pub(crate) async fn mark_project_pool_metadata(&self, project_id: &ProjectId) {
-        let control = &self.services().control;
-        if let Ok(convs) = control
-            .project_top_level_conversation_ids(self.user().clone(), project_id.clone())
+        for id in self.open_project_members(project_id).await {
+            self.mark(Part::Metadata(id));
+        }
+    }
+
+    /// The project's conversations and subagents, running or ended, that a page
+    /// has open. A pool keeps every worker it ever had, so a change of the pool
+    /// is told to these alone.
+    async fn open_project_members(&self, project_id: &ProjectId) -> Vec<ConversationId> {
+        let open = self.services().sync.followed_conversations(self.user());
+        if open.is_empty() {
+            return Vec::new();
+        }
+        self.services()
+            .control
+            .project_members_among(project_id.clone(), open)
             .await
-        {
-            for cid in convs {
-                self.mark(Part::Metadata(cid));
-            }
-        }
-        if let Ok(Some(project)) = control.project(project_id.clone()).await
-            && let Some(wf) = project.pool_workflow_id
-            && let Ok(workers) = control
-                .pool_agent_rows_for_project_workflow(project_id.clone(), wf)
-                .await
-        {
-            for (sub, _) in workers {
-                self.mark(Part::Metadata(sub.conversation_id));
-            }
-        }
+            .unwrap_or_else(|error| {
+                tracing::warn!(event = "pool.open_members_unread", project = %project_id, %error, "the open conversations of a project were not told of a change of its pool");
+                Vec::new()
+            })
     }
 
     /// Reconciles in-memory project pool tracking with SQLite after project
@@ -3109,27 +3133,41 @@ impl Shard {
         (None, None)
     }
 
-    /// Computes `(pool_mode, pool_member, pool_agents)` for `ConversationMetadata`.
-    pub(crate) async fn pool_metadata(
+    /// `ConversationMetadata.pool_agents`: the pool's running workers and those
+    /// `board` names; none outside pool mode.
+    ///
+    /// Never every worker: a pool keeps all it ever had, and each open page of
+    /// the project reads this again whenever one of them changes. A page reads
+    /// an ended worker that a message links from the pool's history.
+    pub(crate) async fn pool_agents(
         &self,
-        record: &ConversationRecord,
         effective: &EffectiveWorkflow,
-    ) -> Result<(bool, Option<PoolMemberSummary>, Vec<PoolAgentEntry>), StorageError> {
+        board: Option<&ConversationBoard>,
+    ) -> Result<Vec<PoolAgentEntry>, StorageError> {
         let EffectiveWorkflow::ProjectPool {
             project_id,
             workflow_id,
             ..
         } = effective
         else {
-            return Ok((false, None, Vec::new()));
+            return Ok(Vec::new());
         };
+        let named = board
+            .iter()
+            .flat_map(|board| &board.rows)
+            .flat_map(|row| row.cells.values())
+            .filter_map(|cell| match cell {
+                BoardCellValue::Subagent { number } => Some(*number),
+                _ => None,
+            })
+            .collect();
         let rows = self
             .services()
             .control
-            .pool_agent_rows_for_project_workflow(project_id.clone(), workflow_id.clone())
+            .pool_workers_shown(project_id.clone(), workflow_id.clone(), named)
             .await?;
         let mut pool_agents = Vec::with_capacity(rows.len());
-        for (sub, title) in rows {
+        for ListedSubagent { subagent: sub, title, .. } in rows {
             let running = sub.is_running();
             let working = running
                 && self
@@ -3148,7 +3186,7 @@ impl Shard {
                 ended_at: sub.ended_at,
             });
         }
-        Ok((true, record.pool.clone(), pool_agents))
+        Ok(pool_agents)
     }
 
     /// Confirmed project-wide Worker Pool transition (`PUT /projects/:id/pool`):
@@ -3296,7 +3334,7 @@ impl Shard {
             && let Ok(live_workers) = control.running_subagents_for_project(project_id.clone()).await
         {
             let mut unblocked_parents = HashSet::new();
-            for (sub, _) in live_workers {
+            for ListedSubagent { subagent: sub, .. } in live_workers {
                 if sub.workflow_id.as_deref() == Some(wf_id.as_str()) {
                     if let Some(root) = &sub.root_conversation_id {
                         unblocked_parents.insert(root.clone());
@@ -3330,23 +3368,16 @@ impl Shard {
             if self.agent().tree(&root_of(cid)).is_some() {
                 let _ = self.agent().adopt_tree_commands(&root_of(cid)).await;
             }
-            self.mark(Part::Metadata(cid.clone()));
             self.mark(Part::Conversation(cid.clone()));
         }
-        // Also invalidate metadata on workers of the previous or new pool workflow.
-        for wf in [project.pool_workflow_id.as_deref(), target_workflow_id.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Ok(workers) = control
-                .pool_agent_rows_for_project_workflow(project_id.clone(), wf.to_owned())
-                .await
-            {
-                for (sub, _) in workers {
-                    self.mark(Part::Metadata(sub.conversation_id.clone()));
-                    self.mark(Part::Conversation(sub.conversation_id));
-                }
-            }
+        // The running workers enter or leave the sidebar with the pool, and an
+        // open one shows whose it is; an ended one that no page has open is
+        // shown nowhere. The workers the switch stopped were marked as they
+        // ended.
+        let running = control.running_subagents_for_project(project_id.clone()).await?;
+        let workers = running.into_iter().map(|row| row.subagent.conversation_id);
+        for id in workers.chain(self.open_project_members(project_id).await) {
+            self.mark(Part::Conversation(id));
         }
         self.mark(Part::ConversationOrder);
         self.mark(Part::Projects);
@@ -3376,7 +3407,8 @@ impl Shard {
             .await?;
         let targets: Vec<ConversationId> = running
             .into_iter()
-            .filter(|(sub, _)| {
+            .map(|row| row.subagent)
+            .filter(|sub| {
                 if let Some(keep) = keep_workflow
                     && sub.workflow_id.as_deref() == Some(keep)
                 {
@@ -3389,7 +3421,7 @@ impl Shard {
                 }
                 true
             })
-            .map(|(sub, _)| sub.conversation_id)
+            .map(|sub| sub.conversation_id)
             .collect();
         if targets.is_empty() {
             return Ok(0);
@@ -3426,17 +3458,15 @@ impl Shard {
             });
         };
         let mut rows = control
-            .pool_agent_rows_for_project_workflow(project_id.clone(), workflow_id.clone())
+            .subagents_for_project_workflow(project_id.clone(), workflow_id.clone())
             .await?;
-        rows.retain(|(sub, _)| sub.ended_at.is_some());
-        rows.sort_by(|(a, _), (b, _)| {
-            b.ended_at
-                .cmp(&a.ended_at)
-                .then_with(|| b.number.cmp(&a.number))
+        rows.retain(|row| row.subagent.ended_at.is_some());
+        rows.sort_by(|a, b| {
+            (b.subagent.ended_at, b.subagent.number).cmp(&(a.subagent.ended_at, a.subagent.number))
         });
         let entries = rows
             .into_iter()
-            .filter_map(|(sub, title)| {
+            .filter_map(|ListedSubagent { subagent: sub, title, .. }| {
                 let ended_at = sub.ended_at?;
                 let outcome = sub.outcome?.to_pool_outcome();
                 Some(PoolHistoryEntry {

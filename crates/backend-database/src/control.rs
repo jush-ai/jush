@@ -44,6 +44,14 @@ pub struct ControlService {
 /// that never reads would grow them without end.
 const USAGE_WAITING: usize = 1024;
 
+/// How many statements the connection keeps parsed.
+///
+/// More than the store has: every operation runs on this one connection, and
+/// parsing a statement takes several times as long as running it on its
+/// indexes. The binding keeps 16 unless told, far fewer than the store runs in
+/// turn, so most would be parsed again every time.
+const STATEMENTS_KEPT: usize = 1024;
+
 /// What `user_row` reads.
 pub(crate) const USER_COLUMNS: &str = "users.id, users.email, users.nickname, users.role, users.created_at,
      users.disabled, users.chooses_password";
@@ -66,6 +74,7 @@ impl ControlService {
         control
             .call(move |connection, _| {
                 sqlite::configure(connection)?;
+                connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
                 schema::CONTROL.apply_sealed(connection, &path, seals.as_ref())
             })
             .await?;
@@ -103,6 +112,17 @@ impl ControlService {
             .call(move |connection| work(connection, clock.now()))
             .await
             .map_err(sqlite::flatten)
+    }
+
+    /// Runs `work`, which only reads, in one transaction: for work that runs
+    /// many statements, such as one for each of a conversation's subagents.
+    /// Outside a transaction each statement takes and releases the file's
+    /// locks, which costs about as much as a read of one row.
+    pub(crate) async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Connection, Timestamp) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        self.call(move |connection, now| work(&*connection.transaction()?, now)).await
     }
 
     pub async fn has_users(&self) -> Result<bool, StorageError> {

@@ -121,6 +121,7 @@ function stopWorker(conversationId: string): void {
       @show-subagent="() => {}"
       @open-conversation="(at) => productWould(`Open Pool Worker Conversation ${at.conversationId}`)"
       @abort-pool-worker="stopWorker"
+      @find-pool-worker="() => {}"
       @rename="session.title = $event"
       @save-scroll="(_id, state) => (session.scroll = state)"
       @retry="flow.resume()"

@@ -509,7 +509,7 @@ impl Shard {
         if let Ok(running) = control.running_subagents_for_project(id.clone()).await {
             let worker_ids: Vec<ConversationId> = running
                 .iter()
-                .map(|(sub, _)| sub.conversation_id.clone())
+                .map(|row| row.subagent.conversation_id.clone())
                 .collect();
             let _ = self.abort_project_live_subagents(&id, None, None, false).await;
             for worker_id in &worker_ids {

@@ -350,7 +350,7 @@ impl ControlService {
         if ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        self.call(move |connection, _| {
+        self.read(move |connection, _| {
             let mut out = std::collections::HashMap::with_capacity(ids.len());
             for id in ids {
                 let cost = kept_cost(connection, id.as_str(), Some(0))?;
@@ -367,7 +367,7 @@ impl ControlService {
         conversation: ConversationId,
         subagents: Vec<ConversationId>,
     ) -> Result<Option<Timestamp>, StorageError> {
-        self.call(move |connection, _| {
+        self.read(move |connection, _| {
             let mut stmt = connection.prepare_cached("SELECT MIN(ended_at) FROM usage_ledger WHERE conversation_id = ?1")?;
             let mut earliest: Option<i64> = stmt.query_row([conversation.as_str()], |row| row.get(0))?;
             for sub in &subagents {
@@ -390,7 +390,7 @@ impl ControlService {
         subagents: Vec<(ConversationId, u64)>,
         window: CostWindow,
     ) -> Result<Vec<RecentAgent>, StorageError> {
-        self.call(move |connection, now| {
+        self.read(move |connection, now| {
             let since = now.as_millisecond() - window_ms(window);
             let mut agents = recent(connection, conversation.as_str(), since)?;
             for (sub_id, number) in subagents {
@@ -414,7 +414,7 @@ impl ControlService {
         conversation: ConversationId,
         subagents: Vec<(ConversationId, u64)>,
     ) -> Result<(Vec<LedgerCall>, Timestamp), StorageError> {
-        self.call(move |connection, now| {
+        self.read(move |connection, now| {
             let mut stmt = connection.prepare_cached(&format!(
                 "SELECT {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
                  WHERE conversation_id = ?1 ORDER BY ended_at, rowid"

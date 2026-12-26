@@ -32,7 +32,7 @@ pub(super) async fn recent(
         .subagents_of_root(record.id.clone())
         .await?
         .into_iter()
-        .map(|(sub, _)| (sub.conversation_id, sub.number))
+        .map(|row| (row.subagent.conversation_id, row.subagent.number))
         .collect();
     let agents = state
         .services

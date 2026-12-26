@@ -890,6 +890,22 @@ impl ControlService {
             .await
     }
 
+    /// The targets of `owner`'s conversations `selections`, in their order,
+    /// read at once: a list asks for them together, never one by one.
+    pub async fn execution_targets(
+        &self,
+        owner: UserId,
+        selections: Vec<(ConversationId, Selection)>,
+    ) -> Result<Vec<ExecutionTarget>, StorageError> {
+        self.read(move |connection, _| {
+            selections
+                .iter()
+                .map(|(id, selection)| execution_target(connection, &owner, id, selection))
+                .collect()
+        })
+        .await
+    }
+
     /// Makes `title`, from the first message, the conversation's while its
     /// title is still the placeholder; answers whether it did, which makes
     /// this send the one a generated title follows.
@@ -1039,7 +1055,7 @@ pub fn conversation_by_id(
     connection: &Connection,
     id: &ConversationId,
 ) -> Result<Option<ConversationRecord>, StorageError> {
-    let mut statement = connection.prepare(&format!(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT {CONVERSATION_COLUMNS} FROM {CONVERSATION_FROM} WHERE conversations.id = ?1"
     ))?;
     let mut rows = statement.query([id.as_str()])?;
@@ -1059,7 +1075,7 @@ fn workflow_row(row: &Row<'_>) -> Result<WorkflowChoice, StorageError> {
 /// A `conversations` row, read from its columns in `CONVERSATION_COLUMNS`.
 /// A conversation's title: none for the placeholder, whose column is
 /// empty, and the words of any other origin, which are never empty.
-fn title_row(row: &Row<'_>) -> Result<Option<String>, StorageError> {
+pub(crate) fn title_row(row: &Row<'_>) -> Result<Option<String>, StorageError> {
     let title: String = row.get("title")?;
     let placeholder = row.get::<_, String>("title_origin")? == "placeholder";
     if placeholder != title.is_empty() {
@@ -1216,7 +1232,7 @@ fn pool_from_joined_row(row: &Row<'_>) -> Result<Option<PoolMemberSummary>, Stor
 }
 
 /// The selection a row's typed columns hold.
-fn target_row(row: &Row<'_>) -> Result<Selection, StorageError> {
+pub(crate) fn target_row(row: &Row<'_>) -> Result<Selection, StorageError> {
     const TABLE: &str = "conversations";
     let kind: String = row.get("target_kind")?;
     let path: Option<String> = row.get("target_path")?;
