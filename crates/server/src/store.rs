@@ -16,6 +16,10 @@
 //!   after the mount and makes it require it, so no manager of any release
 //!   starts on the directory beneath; and the line belongs to no release, so
 //!   a rollback keeps it.
+//! - The line mounts the file only once the root filesystem is writable. A
+//!   boot mounts the root read-only first, and a loop device made then stays
+//!   read-only, as does the store on it. A line an earlier release wrote
+//!   waits for nothing, so the next update adds that to it.
 //! - A store that is a filesystem of its own, such as a disk mounted there,
 //!   stays as it is.
 //! - So does a store on a machine that systemd does not boot, such as a
@@ -58,6 +62,10 @@ use crate::moving::run;
 
 /// The comment above the store's `/etc/fstab` line.
 pub const FSTAB_COMMENT: &str = "# Jush's Cloud store, which shares extents (jush-server)";
+
+/// The option of the store's `/etc/fstab` line that orders its mount after
+/// the root filesystem is writable.
+const AFTER_WRITABLE_ROOT: &str = "x-systemd.after=systemd-remount-fs.service";
 
 /// How a store came to share extents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,8 +225,8 @@ fn format(file: &Path, bytes: u64) -> io::Result<()> {
     sync_directory(file.parent().unwrap_or(Path::new("/")))
 }
 
-/// Adds the line that mounts `file` at `store` to `/etc/fstab`, unless it
-/// has one for `store`, keeping every other byte of the file as it was.
+/// Gives `/etc/fstab` the line that mounts `file` at `store`, as
+/// [`fstab_with`] says.
 fn add_to_fstab(file: &Path, store: &Path) -> io::Result<()> {
     const FSTAB: &str = "/etc/fstab";
     let existing = match fs::read(FSTAB) {
@@ -226,27 +234,9 @@ fn add_to_fstab(file: &Path, store: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error),
     };
-    let point = escape(store);
-    let has = existing.split(|byte| *byte == b'\n').any(|line| {
-        let line = String::from_utf8_lossy(line);
-        !line.trim_start().starts_with('#') && line.split_whitespace().nth(1) == Some(point.as_str())
-    });
-    if has {
+    let Some(text) = fstab_with(&existing, file, store) else {
         return Ok(());
-    }
-    let mut text = existing;
-    if !text.is_empty() && !text.ends_with(b"\n") {
-        text.push(b'\n');
-    }
-    text.extend_from_slice(FSTAB_COMMENT.as_bytes());
-    text.push(b'\n');
-    text.extend_from_slice(
-        format!(
-            "{} {point} xfs loop,discard,nofail,x-systemd.before={MANAGER_UNIT},x-systemd.required-by={MANAGER_UNIT} 0 0\n",
-            escape(file)
-        )
-        .as_bytes(),
-    );
+    };
     let staged = PathBuf::from(format!("{FSTAB}.jush"));
     let mode = fs::metadata(FSTAB).map(|metadata| metadata.permissions()).unwrap_or(fs::Permissions::from_mode(0o644));
     fs::write(&staged, &text)?;
@@ -255,6 +245,41 @@ fn add_to_fstab(file: &Path, store: &Path) -> io::Result<()> {
     fs::rename(&staged, FSTAB)?;
     sync_directory(Path::new("/etc"))?;
     run(Command::new("systemctl").arg("daemon-reload"))
+}
+
+/// The table `existing` with the line that mounts `file` at `store`; none
+/// when it needs no change. A line an earlier release wrote for `store` gets
+/// [`AFTER_WRITABLE_ROOT`]; one the machine's owner wrote, which does not name
+/// the manager, stays, as does every other byte.
+fn fstab_with(existing: &[u8], file: &Path, store: &Path) -> Option<Vec<u8>> {
+    let point = escape(store);
+    let mut start = 0;
+    for line in existing.split_inclusive(|byte| *byte == b'\n') {
+        let mut fields = line.split(u8::is_ascii_whitespace).filter(|field| !field.is_empty());
+        if !line.trim_ascii_start().starts_with(b"#") && fields.nth(1) == Some(point.as_bytes()) {
+            let options = fields.nth(1)?;
+            let has = |wanted: &str| options.split(|byte| *byte == b',').any(|option| option == wanted.as_bytes());
+            if !has(&format!("x-systemd.required-by={MANAGER_UNIT}")) || has(AFTER_WRITABLE_ROOT) {
+                return None;
+            }
+            let end = start + line.windows(options.len()).position(|bytes| bytes == options)? + options.len();
+            let (before, after) = existing.split_at(end);
+            return Some([before, b",", AFTER_WRITABLE_ROOT.as_bytes(), after].concat());
+        }
+        start += line.len();
+    }
+    let mut table = existing.to_vec();
+    if !table.is_empty() && !table.ends_with(b"\n") {
+        table.push(b'\n');
+    }
+    table.extend_from_slice(
+        format!(
+            "{FSTAB_COMMENT}\n{} {point} xfs loop,discard,nofail,x-systemd.before={MANAGER_UNIT},x-systemd.required-by={MANAGER_UNIT},{AFTER_WRITABLE_ROOT} 0 0\n",
+            escape(file)
+        )
+        .as_bytes(),
+    );
+    Some(table)
 }
 
 /// A path as `/etc/fstab` writes it: a space, tab or backslash in octal.
