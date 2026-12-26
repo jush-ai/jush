@@ -320,6 +320,7 @@ impl Shard {
                 run_id: run.id.clone(),
                 name: schedule.name.clone(),
                 at: fired.at,
+                unread: schedule.unread,
             }),
         };
         // Each of those sets anew from when it counts.

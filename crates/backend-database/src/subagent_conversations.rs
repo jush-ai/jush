@@ -592,7 +592,7 @@ impl ControlService {
             tx.execute(
                 "INSERT INTO conversations (
                     id, user_id, workspace_id, title, title_origin, archived_at, pinned, sort_order,
-                    read_revision, asked_end_revision, asked_end_failed,
+                    read_revision, unread_revision, unread_failed,
                     target_kind, target_device_id, target_path, target_project_id,
                     target_worktree_name, target_worktree_path,
                     context_version, model, workflow_kind, workflow_id, workflow_worktree,

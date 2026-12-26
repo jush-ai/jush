@@ -26,8 +26,9 @@ pub use compaction::{
 pub use cut::{
     CutError, ForkEnd, ResumePoint, Rewind, before_input, ended_turn, ended_turn_answer,
     fork_prefix, is_leftover, last_answer, last_assistant_text, last_failure, last_turn,
-    resume_point, resume_point_within, rewind, side_end, turn_of, turn_record, unwind,
+    resume_point, resume_point_within, rewind, side_end, turn_record, unwind,
 };
+pub use jush_agent_store::turn_of;
 pub use earlier::{Earlier, UserInput, user_input};
 pub use ids::{IdSource, RandomIds};
 pub use journal::{DirtyRows, PatchBatch};

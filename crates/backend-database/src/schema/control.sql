@@ -449,9 +449,10 @@ CREATE INDEX user_credentials_by_expiry ON user_credentials (keep_until) WHERE k
 -- URL trigger's secret, sealed with the schedule as the additional data; and a change
 -- watch's last output, its standard output's last 16 KB, the SHA-256 of the
 -- whole of it, which a check compares, and its exit status, with when its
--- command last ran, all null before its first; and the node of the agent
--- that created it, which it wakes, null for the main agent. A schedule wakes
--- an agent of its conversation only and goes with it.
+-- command last ran, all null before its first; the node of the agent that
+-- created it, which it wakes, null for the main agent; and whether the ends of
+-- its runs make the conversation unread and notify. A schedule wakes an agent
+-- of its conversation only and goes with it.
 CREATE TABLE schedules (
   id               TEXT PRIMARY KEY,
   conversation_id  TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
@@ -469,7 +470,8 @@ CREATE TABLE schedules (
   watch_checked_at INTEGER,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
-  agent_id         TEXT
+  agent_id         TEXT,
+  unread           INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1))
 ) STRICT;
 CREATE INDEX schedules_by_conversation ON schedules (conversation_id, created_at);
 -- Each schedule's runs: what fired it, when, its state with a note as JSON,
@@ -596,11 +598,15 @@ CREATE TABLE conversations (
   notifications_card TEXT CHECK (notifications_card IN ('shown', 'dismissed')),
   -- The workspace it is in: its project's, when it is in one.
   workspace_id TEXT NOT NULL REFERENCES workspaces (id),
-  -- The latest end of a turn the user asked for: the output revision at the
-  -- rest after it, 0 before the first, and whether it ended with an error.
-  -- The conversation is unread while it is above read_revision.
-  asked_end_revision INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_revision >= 0),
-  asked_end_failed INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_failed IN (0, 1)),
+  -- What last made it unread, the end of a turn the user is to hear of or a
+  -- notification its agent sent: the conversation's revision that holds it, 0
+  -- before the first, and whether it is a turn that ended with an error. The
+  -- conversation is unread while it is above read_revision.
+  unread_revision INTEGER NOT NULL DEFAULT 0 CHECK (unread_revision >= 0),
+  unread_failed INTEGER NOT NULL DEFAULT 0 CHECK (unread_failed IN (0, 1)),
+  -- How many notifications its agents sent, which the conversation's revision
+  -- counts beside its output revision.
+  notified INTEGER NOT NULL DEFAULT 0 CHECK (notified >= 0),
   -- Next 1-based agent number for subagents spawned outside any project.
   next_agent_number INTEGER NOT NULL DEFAULT 1 CHECK (next_agent_number >= 1),
   CHECK (

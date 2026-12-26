@@ -1117,13 +1117,14 @@ impl AgentSession {
         })
     }
 
-    /// Takes the turns the user asked for that ended with an answer or an
+    /// Takes the turns the user is to hear of that ended with an answer or an
     /// error since the last take, as they ended, in order.
     ///
-    /// The user asked for a turn that their own message or steer started or
-    /// joined, or that continues work they last asked for; not one a
-    /// schedule's message or another conversation's started, nor one that
-    /// continues it, until the user writes again. Each turn is judged as its
+    /// That is a turn the user's own message or steer started or joined, or
+    /// the message of a schedule whose runs mark the conversation unread; not
+    /// one another schedule's or another conversation's message started. One a
+    /// command's end or a subagent's message woke is as the turn before it was
+    /// ([`jush_agent_store::work_of`]). Each turn is judged as its
     /// inputs and its end arrive, so a compaction or a retry since changes
     /// nothing.
     pub fn take_turn_ends_asked_by_user(&self) -> Vec<AskedTurnEnd> {
@@ -1900,7 +1901,7 @@ pub struct EndedTurn {
     pub answer: Option<String>,
 }
 
-/// The end of a turn the user asked for, as
+/// The end of a turn the user is to hear of, as
 /// [`AgentSession::take_turn_ends_asked_by_user`] takes it: the request it
 /// answers, which the latest message before it names, and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]

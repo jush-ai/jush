@@ -74,6 +74,8 @@ struct PartsArgs {
     when_done: Option<String>,
     max_runs_per_day: Option<u32>,
     no_limit: Option<bool>,
+    unread: Option<bool>,
+    quiet: Option<bool>,
     prompt: Option<String>,
 }
 
@@ -129,6 +131,8 @@ pub(crate) fn schedule_group(shard: Weak<Shard>) -> GroupBuilder {
             .describe("when-done", "Another conversation, by its id from `jush conversation list`: a run each time it finishes working, whoever asked for the work, carrying how its last turn ended and its last answer. One message's turn alone: `jush conversation send --wake-when-done`.")
             .describe("max-runs-per-day", "With --watch, --url or --when-done: at most this many runs a day, counted from midnight in --tz.")
             .describe("no-limit", "Remove the limit on runs a day.")
+            .describe("unread", "The end of each run marks this conversation unread and notifies the user, as your answer to the user does, for runs whose answer the user waits for.")
+            .describe("quiet", "The end of a run does neither, the default: what is worth telling goes with `jush notify send`.")
             .describe("prompt", "The message each run sends, a repeat's task's or a single trigger's, written as the user would write it; stdin.")
             .stdin_field("prompt")
     };
@@ -304,7 +308,8 @@ async fn print_shown(
     };
     fields
         .field("Time zone", schedule.time_zone.as_str())
-        .field("Max runs per day", schedule.max_runs_per_day);
+        .field("Max runs per day", schedule.max_runs_per_day)
+        .field("Marks unread", schedule.unread);
     fields
         .field("Next run", schedule.next_at)
         .field("Created", schedule.created_at);
@@ -611,12 +616,19 @@ async fn patch(
         (None, true) => Some(None),
         (None, false) => None,
     };
+    let unread = match (args.unread == Some(true), args.quiet == Some(true)) {
+        (true, true) => return Err(failed("--unread and --quiet contradict each other")),
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+    };
     let patch = SchedulePatch {
         name: args.name.map(Trimmed::from),
         trigger,
         time_zone: args.tz.or(creating.then_some(zone)),
         max_runs_per_day,
         prompt: schedule_prompt,
+        unread,
         paused: None,
     };
     patch

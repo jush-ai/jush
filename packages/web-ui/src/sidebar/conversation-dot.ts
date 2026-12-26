@@ -8,8 +8,8 @@ import type { SidebarConversation, UnreadEnd } from './types'
  *
  * - Yellow while a credential request waits unread, over every other mark.
  * - The accent while it runs.
- * - Green or red by how the latest turn the user asked for ended, until it is read,
- *   whatever turns another conversation or a schedule started ran after it.
+ * - Green or red by what makes it unread, until it is read: how the latest turn the
+ *   user is to hear of ended, or a notification its agent sent, which is green.
  * - None for a settled row.
  */
 export function conversationDotTone(

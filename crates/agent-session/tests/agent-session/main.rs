@@ -605,6 +605,7 @@ fn scheduled_message(id: &str) -> jush_shared_types::QueuedMessage {
             run_id: id.to_owned().try_into().unwrap(),
             name: "Count orders".into(),
             at: Timestamp::UNIX_EPOCH,
+            unread: false,
         }),
     }
 }

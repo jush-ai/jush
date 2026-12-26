@@ -386,6 +386,8 @@ pub struct ScheduleDto {
     pub max_runs_per_day: Option<u32>,
     /// What a single trigger's runs send; a repeat's tasks hold their own.
     pub prompt: String,
+    /// Whether the ends of its runs mark the conversation unread and notify.
+    pub unread: bool,
     pub paused: bool,
     /// When it next fires by itself; null while paused or with no time
     /// left, and for a URL.
@@ -442,6 +444,10 @@ pub struct SchedulePatch {
     #[schemars(with = "String")]
     #[garde(skip)]
     pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub unread: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "bool")]
     #[garde(skip)]

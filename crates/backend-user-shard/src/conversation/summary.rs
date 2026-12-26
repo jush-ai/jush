@@ -102,9 +102,10 @@ impl Shard {
             None
         } else {
             record
-                .unread_end()
-                .map(|end| if end.failed { UnreadEnd::Failed } else { UnreadEnd::Answered })
+                .unread_now()
+                .map(|unread| if unread.failed { UnreadEnd::Failed } else { UnreadEnd::Answered })
         };
+        let revision = record.revision(facts.revision);
         Ok(ConversationSummary {
             unread,
             status,
@@ -119,7 +120,7 @@ impl Shard {
             read_revision: record.read_revision,
             created_at: record.created_at,
             updated_at: record.updated_at,
-            revision: facts.revision,
+            revision,
             credential_requests: record.credential_requests,
             unread_credential_requests: record.unread_credential_requests,
             scheduled: record.scheduled,

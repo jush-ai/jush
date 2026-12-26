@@ -1,6 +1,7 @@
 //! The product's `jush notify` group.
 //!
-//! - `send` sends the user a notification from the conversation.
+//! - `send` sends the user a notification from the conversation, and marks the
+//!   conversation unread, whether or not a browser takes the notification.
 //! - `status` says whether one would reach the user.
 //!
 //! No command changes which events notify, which each browser chooses. When
@@ -29,12 +30,12 @@ use crate::conversation::organize::{failed, refused, verb};
 const TITLE_MAX: usize = 80;
 const BODY_MAX: usize = 200;
 
-const SUMMARY: &str = "Notifications to the user: send one from this conversation, which reaches the user's browsers and phone even with Jush closed, or check whether one would reach the user.";
+const SUMMARY: &str = "Notifications to the user: send one from this conversation, which marks it unread and reaches the user's browsers and phone even with Jush closed, or check whether one would reach the user.";
 
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "A notification to the user's browsers and phone.";
+const ENTRY: &str = "Tells the user: marks this conversation unread and notifies the user's browsers and phone. Your answer to the user does both by itself; after another conversation or a schedule without --unread woke you, only this does.";
 
-const SEND_SUMMARY: &str = "Send the user a notification: its title and body show in the system's notifications, and a click opens this conversation. At most 3 a minute and 30 an hour per conversation. When no browser takes it, the conversation shows the user a card that turns notifications on.";
+const SEND_SUMMARY: &str = "Send the user a notification and mark this conversation unread: its title and body show in the system's notifications, and a click opens this conversation. At most 3 a minute and 30 an hour per conversation. When no browser takes it, the conversation shows the user a card that turns notifications on.";
 
 const STATUS_SUMMARY: &str = "Say whether a notification would reach the user: how many of the user's browsers have notifications on, and how many of them take the agent's notifications, with a warning on stderr when none does; the conversation then shows the user a card that turns them on. The user chooses this in Settings › Notifications; no command changes it.";
 
@@ -109,6 +110,7 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
     {
         shard.mark(jush_backend_page_sync::Part::Metadata(conversation.clone()));
     }
+    let marked = shard.mark_notified(&conversation).await.map_err(failed)?;
     // Counted now, so the agent is told at once; delivery goes on in the
     // background, and a browser its push service no longer knows is
     // dropped then.
@@ -117,21 +119,29 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
     match (recipients.now.len(), recipients.shown) {
         (0, 0) => {
             ask_to_turn_on(&shard, &conversation).await?;
-            let what = format!("no browser of the user takes the agent's notifications now; {CARD}");
+            let unread = if marked { "the conversation is marked unread, but " } else { "" };
+            let what = format!("{unread}no browser of the user takes the agent's notifications now; {CARD}");
             port.stderr(warning(&call.invocation.path.join(" "), &what)).await?;
             return Ok(0);
         }
         // The user sees the conversation, on every browser that would
         // notify, so none does.
         (0, _) => {
-            port.stdout("Not sent: the user has this conversation open.\n").await?;
+            port.stdout(answer(marked, "not sent, since the user has this conversation open")).await?;
             return Ok(0);
         }
-        (1, _) => port.stdout("Sending to 1 browser.\n").await?,
-        (n, _) => port.stdout(format!("Sending to {n} browsers.\n")).await?,
+        (1, _) => port.stdout(answer(marked, "sending to 1 browser")).await?,
+        (n, _) => port.stdout(answer(marked, &format!("sending to {n} browsers"))).await?,
     }
     shard.push(message, Some(recipients));
     Ok(0)
+}
+
+/// What `send` answers: whether it marked a conversation unread, and what
+/// became of the notification.
+fn answer(marked: bool, sent: &str) -> String {
+    let unread = if marked { "Marked unread" } else { "Marked nothing unread" };
+    format!("{unread}; {sent}.\n")
 }
 
 async fn status(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8, RpcError> {

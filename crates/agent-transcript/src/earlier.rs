@@ -7,10 +7,10 @@
 
 use std::collections::HashSet;
 
-use jush_agent_store::{EarlierRows, SessionStore, StoreError, joined_for_schedule};
+use jush_agent_store::{EarlierRows, SessionStore, StoreError, Work, turn_of, work_of};
 use jush_shared_types::{ScheduleMark, Block, BlockId, ErrorBlock, Timestamp, TurnId};
 
-use super::cut::{turn_of, turn_record};
+use super::cut::turn_record;
 
 /// The latest message the user or a schedule wrote, as
 /// [`Earlier::user_input`] tells it: the schedule's run and when it came
@@ -27,9 +27,8 @@ pub struct Earlier {
     /// left it unfinished, or none for any other record.
     record: Option<Option<ErrorBlock>>,
     user_input: Option<UserInput>,
-    /// Whether the last input that says whose work it is, is the user's
-    /// ([`asks`]).
-    asked: Option<bool>,
+    /// Whether the last turn there is the user's to hear of ([`asked`]).
+    asked: bool,
     /// The turn of the last `user` block there.
     last_request: Option<TurnId>,
 }
@@ -38,6 +37,10 @@ impl Earlier {
     /// Adds what `blocks`, which follow the blocks it kept, tell.
     pub fn fold(&mut self, blocks: &[Block]) {
         for block in blocks {
+            if let Some(turn) = turn_of(block) {
+                self.asked = asked(block, self.last_turn.as_ref() == Some(turn), self.asked);
+                self.last_turn = Some(turn.clone());
+            }
             match block {
                 Block::User(user) => {
                     self.user_turns.insert(user.turn_id.clone());
@@ -51,17 +54,11 @@ impl Earlier {
                 _ => {}
             }
         }
-        if let Some(turn) = blocks.iter().rev().find_map(turn_of) {
-            self.last_turn = Some(turn.clone());
-        }
         if let Some(record) = turn_record(blocks) {
             self.record = Some(failure(record));
         }
         if let Some(input) = blocks.iter().rev().find_map(user_input) {
             self.user_input = Some(input);
-        }
-        if let Some(asked) = blocks.iter().rev().find_map(asks) {
-            self.asked = Some(asked);
         }
         if let Some(request) = last_request(blocks) {
             self.last_request = Some(request.clone());
@@ -85,7 +82,7 @@ impl Earlier {
             last_turn: rows.last_input.as_ref().and_then(turn_of).cloned(),
             record: rows.last_record.as_ref().map(failure),
             user_input: rows.last_user_input.as_ref().and_then(user_input),
-            asked: rows.last_asking.as_ref().and_then(asks),
+            asked: rows.asked,
         }
     }
 
@@ -118,8 +115,8 @@ impl Earlier {
         self.user_input.as_ref()
     }
 
-    /// Whether the last input that says whose work it is, is the user's.
-    pub fn asked(&self) -> Option<bool> {
+    /// Whether the last turn is the user's to hear of.
+    pub fn asked(&self) -> bool {
         self.asked
     }
 
@@ -145,14 +142,15 @@ fn failure(record: &Block) -> Option<ErrorBlock> {
     }
 }
 
-/// Whether the work from `block` on is the user's, for a block that says so:
-/// a message, or a steer of the user's. A schedule's steer joined a turn that
-/// ran, and leaves the work whose it was.
-pub(crate) fn asks(block: &Block) -> Option<bool> {
-    match block {
-        Block::User(user) => Some(user.schedule.is_none()),
-        Block::Steer(_) if !joined_for_schedule(block) => Some(true),
-        _ => None,
+/// Whether the turn `block`, a block of its input, opens or joins is the
+/// user's to hear of: as the block says ([`work_of`]), or else as `before`,
+/// which the turn so far, or the turn before for one it opens, was. `joins`
+/// tells whether the turn has input already.
+pub(crate) fn asked(block: &Block, joins: bool, before: bool) -> bool {
+    match work_of(block) {
+        Some(Work::Is(asked)) => asked,
+        Some(Work::OthersIfOpening) if !joins => false,
+        _ => before,
     }
 }
 

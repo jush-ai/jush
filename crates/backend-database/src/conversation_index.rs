@@ -45,12 +45,14 @@ pub struct ConversationRecord {
     /// When it was archived; none while it is not.
     pub archived_at: Option<Timestamp>,
     pub pinned: bool,
-    /// The output revision the user last acknowledged; it only moves
-    /// forward.
+    /// The revision the user last acknowledged ([`ConversationRecord::revision`]);
+    /// it only moves forward.
     pub read_revision: u64,
-    /// The latest end of a turn the user asked for, which alone marks the
-    /// conversation unread, while it is above `read_revision`.
-    pub asked_end: AskedEnd,
+    /// What last made it unread, which it is while that is above
+    /// `read_revision`.
+    pub unread: Unread,
+    /// How many notifications its agents sent.
+    pub notified: u64,
     /// Where it runs (`crates/backend-database/src/selection.rs`).
     pub target: Selection,
     /// Advanced by every change of the conversation's execution context,
@@ -111,23 +113,32 @@ impl ConversationRecord {
         self.archived_at.is_some()
     }
 
-    /// The end of a turn the user asked for that the user has not read.
-    /// Subagent and pool worker conversations never become unread.
-    pub fn unread_end(&self) -> Option<AskedEnd> {
+    /// Its revision at the output revision `output`: what a page shows and
+    /// acknowledges, which advances with its output and with each notification
+    /// its agents send.
+    pub fn revision(&self, output: u64) -> u64 {
+        output + self.notified
+    }
+
+    /// What makes it unread now; none once the user read it. Subagent and
+    /// pool worker conversations never become unread.
+    pub fn unread_now(&self) -> Option<Unread> {
         if self.subagent.is_some() || self.pool.is_some() {
             return None;
         }
-        (self.asked_end.revision > self.read_revision).then_some(self.asked_end)
+        (self.unread.revision > self.read_revision).then_some(self.unread)
     }
 }
 
-/// The end of a turn the user asked for, as the index keeps it.
+/// What makes a conversation unread, as the index keeps it: the end of a turn
+/// the user is to hear of, or a notification its agent sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AskedEnd {
-    /// The conversation's output revision at the rest after it; 0 before
+pub struct Unread {
+    /// The conversation's revision that holds it
+    /// ([`ConversationRecord::revision`]), which reading as far clears; 0 before
     /// the first.
     pub revision: u64,
-    /// Whether it ended with an error rather than an answer.
+    /// Whether it is a turn that ended with an error.
     pub failed: bool,
 }
 
@@ -338,7 +349,7 @@ const CONVERSATION_COLUMNS: &str = concat!(
     " AS archived_at,
      conversations.id, conversations.user_id, conversations.workspace_id,
      conversations.title, conversations.title_origin, conversations.pinned,
-     conversations.read_revision, conversations.asked_end_revision, conversations.asked_end_failed,
+     conversations.read_revision, conversations.unread_revision, conversations.unread_failed, conversations.notified,
      conversations.target_kind, conversations.target_device_id, conversations.target_path,
      conversations.target_project_id, conversations.target_worktree_name, conversations.target_worktree_path,
      conversations.context_version, conversations.model, conversations.workflow_kind,
@@ -749,17 +760,36 @@ impl ControlService {
         .await
     }
 
-    /// Keeps `end` as the conversation's latest end of a turn the user asked
-    /// for, unless it keeps a later one. Answers whether it changed.
+    /// Makes the conversation unread for the end of a turn its output revision
+    /// `output` holds, unless something later did. Answers whether it changed.
     /// Subagent and pool worker conversations never become unread.
-    pub async fn keep_asked_end(&self, id: ConversationId, end: AskedEnd) -> Result<bool, StorageError> {
+    pub async fn mark_ended(&self, id: ConversationId, output: u64, failed: bool) -> Result<bool, StorageError> {
         self.call(move |connection, _| {
             Ok(connection.execute(
-                "UPDATE conversations SET asked_end_revision = ?2, asked_end_failed = ?3
+                "UPDATE conversations SET unread_revision = ?2 + notified, unread_failed = ?3
                  WHERE id = ?1
                    AND NOT EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id)
-                   AND (asked_end_revision < ?2 OR (asked_end_revision = ?2 AND asked_end_failed <> ?3))",
-                params![id.as_str(), revision_column(end.revision), end.failed],
+                   AND (unread_revision < ?2 + notified OR (unread_revision = ?2 + notified AND unread_failed <> ?3))",
+                params![id.as_str(), revision_column(output), failed],
+            )? > 0)
+        })
+        .await
+    }
+
+    /// Makes the conversation unread for a notification its agent sent at the
+    /// output revision `output`. The notification counts in the conversation's
+    /// revision, so what was read or acknowledged before it never reads it. A
+    /// failure the user has not read stays one. Answers whether it changed.
+    /// Subagent and pool worker conversations never become unread.
+    pub async fn mark_notified(&self, id: ConversationId, output: u64) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            Ok(connection.execute(
+                "UPDATE conversations SET notified = notified + 1,
+                   unread_revision = max(unread_revision, ?2 + notified) + 1,
+                   unread_failed = unread_failed AND unread_revision > read_revision
+                 WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id)",
+                params![id.as_str(), revision_column(output)],
             )? > 0)
         })
         .await
@@ -1196,14 +1226,15 @@ pub(crate) fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, Stor
             "read_revision",
             u64::try_from(row.get::<_, i64>("read_revision")?),
         )?,
-        asked_end: AskedEnd {
+        unread: Unread {
             revision: decode(
                 TABLE,
-                "asked_end_revision",
-                u64::try_from(row.get::<_, i64>("asked_end_revision")?),
+                "unread_revision",
+                u64::try_from(row.get::<_, i64>("unread_revision")?),
             )?,
-            failed: row.get("asked_end_failed")?,
+            failed: row.get("unread_failed")?,
         },
+        notified: decode(TABLE, "notified", u64::try_from(row.get::<_, i64>("notified")?))?,
         target: target_row(row)?,
         context_version: decode(
             TABLE,

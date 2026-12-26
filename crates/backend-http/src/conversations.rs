@@ -399,7 +399,7 @@ fn fork_refused(refusal: ForkRefusal) -> ApiError {
 
 /// `POST /conversations/:id/read { revision }`: acknowledges the output the
 /// page showed, 204. The read revision only moves forward; a revision
-/// beyond the conversation's output answers 409 `invalid_revision`. An
+/// beyond the conversation's answers 409 `invalid_revision`. An
 /// acknowledgement that changes nothing announces nothing.
 pub(super) async fn read(
     State(state): State<AppState>,
@@ -415,7 +415,7 @@ pub(super) async fn read(
         .await
         .map_err(ApiError::conversation_unreadable)?
         .unwrap_or_default();
-    if revision > output {
+    if revision > record.revision(output) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::InvalidRevision,

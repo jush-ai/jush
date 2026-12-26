@@ -3,11 +3,11 @@
 //! blocks; the window compaction summarizes is [`crate::compaction`]'s.
 
 use jush_shared_types::{
-    AgentMessageBlock, Block, BlockId, ErrorBlock, OpaqueView, TextBlock, ToolCallStatus, TurnId,
+    Block, BlockId, ErrorBlock, OpaqueView, TextBlock, ToolCallStatus, TurnId,
     WakeupPlacement, is_blank,
 };
 
-use jush_agent_store::Kind;
+use jush_agent_store::{Kind, turn_of};
 
 use super::{is_compaction, opens_input_turn};
 
@@ -147,20 +147,6 @@ pub fn rewind(blocks: &[Block]) -> Option<Rewind> {
         input: start,
         turn,
     })
-}
-
-/// The turn a block of a turn's input belongs to.
-pub fn turn_of(block: &Block) -> Option<&TurnId> {
-    match block {
-        Block::User(block) => Some(&block.turn_id),
-        Block::Context(block) => Some(&block.turn_id),
-        Block::ReasoningUpdate(block) => Some(&block.turn_id),
-        Block::Wakeup(block) => Some(&block.turn_id),
-        Block::Steer(block) => Some(&block.turn_id),
-        Block::AgentMessage(block) => Some(&block.turn_id),
-        Block::Resume(block) => Some(&block.turn_id),
-        _ => None,
-    }
 }
 
 /// Why a history cannot be cut where a request asked.
@@ -350,12 +336,6 @@ pub fn ended_turn_answer(blocks: &[Block]) -> Option<(&Block, Option<&TextBlock>
     }
     // A text with no input of the turn before it belongs to none.
     Some((end, answer.filter(|_| turn.is_some())))
-}
-
-/// Whether another conversation of the user sent `message`
-/// (`jush conversation send`).
-pub(crate) fn from_another_conversation(message: &AgentMessageBlock) -> bool {
-    message.message.sender.as_ref().is_some_and(|sender| sender.conversation.is_some())
 }
 
 /// The turn the last block of a turn's input belongs to: the last turn.

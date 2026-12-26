@@ -1,8 +1,9 @@
-//! The push notifications of the user's conversations.
+//! The push notifications of the user's conversations, and what marks one
+//! unread.
 //!
 //! Three things notify:
 //!
-//! - a turn of the root that the user asked for and that ends, with an
+//! - a turn of the root that is the user's to hear of and that ends, with an
 //!   answer or an error, once the conversation no longer runs;
 //! - an agent's request for a credential;
 //! - what the agent sends with `jush notify send`.
@@ -13,15 +14,19 @@
 //! closes or loses its connection therefore stops holding its conversation's
 //! notifications back. The accounts service's sender delivers it.
 //!
-//! A turn notifies only when the user asked for it: one a schedule's message
-//! or another conversation's started notifies nothing
-//! (`jush_agent_session::AgentSession::take_turn_ends_asked_by_user`), and its
+//! A turn is the user's to hear of when the user's message or steer or an
+//! unread schedule's message started or joined it. One another conversation or
+//! a quiet schedule started is not, and one a command's end or a subagent's
+//! message woke is as the turn before it was
+//! (`jush_agent_session::AgentSession::take_turn_ends_asked_by_user`). Its
 //! agent tells what is worth telling with `jush notify send`. A schedule's
-//! message that joins the user's turn leaves it the user's, and one that opens
-//! a turn after it never hides it (§ Telling turns apart).
-//! The same end, kept on the conversation's row, is what alone marks the
-//! conversation unread in the sidebar, so a dot and a notification never
-//! disagree.
+//! message that opens a turn after the user's never hides it (§ Telling turns
+//! apart).
+//!
+//! The same end, kept on the conversation's row, marks the conversation unread
+//! in the sidebar, so a dot and the notification of a turn's end never
+//! disagree. What the agent sends marks it too, whether or not a browser takes
+//! the notification (`Shard::mark_notified`).
 //!
 //! A turn the user stopped notifies nothing, since the user was there, and
 //! the end of a turn notifies no session one of whose pages is in front of
@@ -45,7 +50,7 @@
 //!
 //! A turn's end is told apart from the turns that ended before by the turn that
 //! had ended last when the tree started to work, which the shard keeps while it
-//! works. The session keeps the ends of turns the user asked for, judged as
+//! works. The session keeps the ends of turns the user is to hear of, judged as
 //! each turn's inputs and end arrived, and the shard takes them at each rest:
 //! the latest of those it took at the rest after work that no ACP client
 //! shows is the one notified of, so a turn that starts after it never stands
@@ -61,9 +66,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use jush_agent_session::{EndedTurn, TurnOutcome};
-use jush_backend_database::StorageError;
-use jush_backend_database::conversation_index::AskedEnd;
 use jush_backend_database::push::StoredPushSubscription;
+use jush_backend_database::{StorageError, tree};
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
 use jush_shared_types::BlockId;
@@ -220,8 +224,8 @@ impl Shard {
     /// Follows the conversation's status: as its tree starts to run, notes
     /// the turn that had ended last; as it rests after work that ended a
     /// turn, runs the schedules that wait for it to finish
-    /// (`Shard::fire_done`), and notifies of the latest turn the user asked
-    /// for that ended since and no ACP client shows, unless the user stopped
+    /// (`Shard::fire_done`), and notifies of the latest turn the user is to
+    /// hear of that ended since and no ACP client shows, unless the user stopped
     /// the last one. Called on each change of the tree's status.
     pub(crate) fn follow_turn_end(&self, conversation: &ConversationId) {
         if self.is_closing() {
@@ -300,23 +304,46 @@ impl Shard {
     /// the user reads it: the output revision at this rest holds the turn's
     /// end.
     async fn mark_asked_end(&self, conversation: &ConversationId, ended: &EndedTurn) {
-        let end = AskedEnd {
-            revision: self.summary_facts(conversation).await.revision,
-            failed: ended.outcome == TurnOutcome::Failed,
-        };
-        match self.services().control.keep_asked_end(conversation.clone(), end).await {
+        let output = self.summary_facts(conversation).await.revision;
+        let failed = ended.outcome == TurnOutcome::Failed;
+        match self.services().control.mark_ended(conversation.clone(), output, failed).await {
             Ok(true) => self.mark(Part::Conversation(conversation.clone())),
             Ok(false) => {}
             Err(error) => tracing::warn!(
-                event = "conversation.asked_end_unsaved",
+                event = "conversation.unread_unsaved",
                 %conversation,
                 %error,
-                "the end of a turn the user asked for was not kept, so it shows as read"
+                "the end of a turn the user is to hear of was not kept, so it shows as read"
             ),
         }
     }
 
-    /// Notifies of `ended`, a turn the user asked for that the
+    /// Marks unread the conversation the sidebar shows for `conversation`,
+    /// whose agent sends the user a notification: itself, or the one a
+    /// subagent belongs to. A pool worker belongs to none. Answers whether it
+    /// marked one.
+    pub(crate) async fn mark_notified(&self, conversation: &ConversationId) -> Result<bool, StorageError> {
+        let services = self.services();
+        let Some(record) = services.control.conversation(conversation.clone()).await? else {
+            return Ok(false);
+        };
+        let shown = match record.subagent {
+            _ if record.pool.is_some() => None,
+            Some(subagent) => subagent.root_conversation_id,
+            None => Some(record.id),
+        };
+        let Some(shown) = shown else {
+            return Ok(false);
+        };
+        let output = services.conversations.read(&shown, tree::output_revision).await?.unwrap_or_default();
+        let marked = services.control.mark_notified(shown.clone(), output).await?;
+        if marked {
+            self.mark(Part::Conversation(shown));
+        }
+        Ok(marked)
+    }
+
+    /// Notifies of `ended`, a turn the user is to hear of that the
     /// conversation's root ended with an answer or an error.
     async fn notify_turn_end(&self, conversation: ConversationId, ended: EndedTurn) {
         let Some(title) = self.conversation_title(&conversation).await else {

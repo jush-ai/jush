@@ -68,7 +68,7 @@ export type SidebarProjectDevice =
     device: SidebarDevice
   }
 
-/** How a turn the user asked for and has not read ended. */
+/** What makes a conversation unread: an answer, or a notification its agent sent, or a failure. */
 export type UnreadEnd = 'answered' | 'failed'
 
 export interface SidebarConversation {
@@ -82,8 +82,8 @@ export interface SidebarConversation {
   projectId: string | null
   pinned: boolean
   /**
-   * How the latest turn the user asked for ended, while it is not read: green for an answer, red
-   * for a failure. Null once read, and for a turn another conversation or a schedule started.
+   * What makes it unread: green for an answer or a notification its agent sent, red for a
+   * failure. Null once read; a turn another conversation or a quiet schedule started marks nothing.
    */
   unread: UnreadEnd | null
   /**

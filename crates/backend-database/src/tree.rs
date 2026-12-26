@@ -28,7 +28,7 @@ use std::sync::Arc;
 use jush_agent_store::{AgentTreeStore, RunningCommand, SessionStore, StoredCommand, StoredOutput, StoredSubagent, Switched};
 use jush_agent_store::{
     Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, NodeSetup, Reprofile,
-    Placement, Rows, SavedVersions, SideOf, StoreError, StoredPrefix, SwitchedBefore, joined_for_schedule, media::BlobStore,
+    Placement, Rows, SavedVersions, SideOf, StoreError, StoredPrefix, SwitchedBefore, Work, media::BlobStore, turn_of, work_of,
 };
 use jush_runner_client::decode_output;
 use jush_conversation_lane_protocol::{BlockVersions, PAGE_BLOCKS, PageAt, TurnSpeed, page};
@@ -1375,19 +1375,32 @@ fn earlier_rows(connection: &Connection, node: &NodeId, path: &Path, end: i64) -
         Ok(path_blocks(connection, node, path, at..at + 1)?.pop().map(|block| (at, block)))
     };
     let last = |kind: Kind| Ok::<_, StorageError>(last_before(kind, end)?.map(|(_, block)| block));
-    let latest = last_before(Kind::UserInput, end)?;
-    let last_user_input = latest.as_ref().map(|(_, block)| block.clone());
-    let mut asking = latest;
-    while let Some((at, _)) = asking.as_ref().filter(|(_, block)| joined_for_schedule(block)) {
-        asking = last_before(Kind::UserInput, *at)?;
+    // The last block that says whose work its turn does.
+    let mut asked = false;
+    let mut at = end;
+    while let Some((position, block)) = last_before(Kind::Asking, at)? {
+        match work_of(&block) {
+            Some(Work::Is(is)) => {
+                asked = is;
+                break;
+            }
+            Some(Work::OthersIfOpening) => {
+                let before = last_before(Kind::Input, position)?;
+                if before.as_ref().and_then(|(_, before)| turn_of(before)) != turn_of(&block) {
+                    break;
+                }
+            }
+            None => {}
+        }
+        at = position;
     }
     Ok(EarlierRows {
         user_turns,
         calls,
         steers,
         last_input: last(Kind::Input)?,
-        last_user_input,
-        last_asking: asking.map(|(_, block)| block),
+        last_user_input: last(Kind::UserInput)?,
+        asked,
         last_record: last(Kind::Record)?,
     })
 }

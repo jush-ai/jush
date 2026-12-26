@@ -30,7 +30,7 @@ fn columns() -> String {
          (SELECT {ARCHIVED_AT} IS NOT NULL
             OR EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id AND outcome = 'aborted')
           FROM {CONVERSATION_FROM} WHERE conversations.id = schedules.conversation_id) AS conversation_held,
-         watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id"
+         watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id, unread"
     )
 }
 
@@ -50,6 +50,9 @@ pub struct StoredSchedule {
     pub time_zone: String,
     pub max_runs_per_day: Option<u32>,
     pub prompt: String,
+    /// Whether the ends of its runs make the conversation unread and notify,
+    /// as answers to the user do.
+    pub unread: bool,
     pub paused: bool,
     /// Whether its conversation is archived, or is a subagent's that was
     /// stopped, which keeps it from waking the conversation while it is. Read
@@ -256,6 +259,7 @@ fn schedule_row(row: &Row<'_>) -> Result<StoredSchedule, StorageError> {
             .map(|limit| decode(TABLE, "max_runs_per_day", u32::try_from(limit)))
             .transpose()?,
         prompt: row.get("prompt")?,
+        unread: row.get("unread")?,
         paused: row.get("paused")?,
         conversation_held: row.get("conversation_held")?,
         since: instant(row, TABLE, "since")?,
@@ -421,11 +425,11 @@ impl ControlService {
             let a = &schedule;
             transaction.execute(
                 "INSERT INTO schedules (id, conversation_id, name, trigger, time_zone, max_runs_per_day,
-                   prompt, paused, since, created_at, updated_at, agent_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                   prompt, paused, since, created_at, updated_at, agent_id, unread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT (id) DO UPDATE SET name = ?3, trigger = ?4, time_zone = ?5,
                    max_runs_per_day = ?6, prompt = ?7, paused = ?8,
-                   since = ?9, updated_at = ?11
+                   since = ?9, updated_at = ?11, unread = ?13
                  WHERE conversation_id = ?2",
                 params![
                     a.id.as_str(),
@@ -440,6 +444,7 @@ impl ControlService {
                     a.created_at.as_millisecond(),
                     a.updated_at.as_millisecond(),
                     a.agent.as_ref().map(|id| id.as_str()),
+                    a.unread,
                 ],
             )?;
             if let Some(secret) = secret {

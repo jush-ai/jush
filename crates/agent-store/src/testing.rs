@@ -19,8 +19,9 @@ use jush_conversation_lane_protocol::Versions;
 
 use crate::{
     AgentTreeStore, Checkpoint, CheckpointState, CheckpointUpdate, EarlierRows, Kind, NodeClose,
-    NodeRecord, NodeSetup, Placement, Reprofile, Rows, RunningCommand, SessionStore, StoreError, StoredCommand, StoredPrefix, StoredSubagent, Switched, SwitchedBefore,
+    NodeRecord, NodeSetup, Placement, Reprofile, Rows, RunningCommand, SessionStore, StoreError, StoredCommand, StoredPrefix, StoredSubagent, Switched, SwitchedBefore, Work,
     media::BlobStore,
+    turn_of, work_of,
     versions::{Sibling, version_rows, versions_of},
 };
 
@@ -136,9 +137,18 @@ impl StoredNode {
         let last = |kind: Kind| self.last_of(kind, end).map(|at| self.blocks(at..at + 1).remove(0));
         rows.last_input = last(Kind::Input);
         rows.last_user_input = last(Kind::UserInput);
-        rows.last_asking = self.blocks(0..end)
-            .into_iter()
-            .rfind(|block| Kind::UserInput.holds(block) && !super::joined_for_schedule(block));
+        let mut turn: Option<TurnId> = None;
+        for block in self.blocks(0..end) {
+            let Some(input) = turn_of(&block) else {
+                continue;
+            };
+            match work_of(&block) {
+                Some(Work::Is(asked)) => rows.asked = asked,
+                Some(Work::OthersIfOpening) if turn.as_ref() != Some(input) => rows.asked = false,
+                _ => {}
+            }
+            turn = Some(input.clone());
+        }
         rows.last_record = last(Kind::Record);
         rows
     }

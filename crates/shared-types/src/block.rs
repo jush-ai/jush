@@ -478,6 +478,12 @@ pub struct ScheduleMark {
     /// When its trigger fired.
     #[garde(skip)]
     pub at: Timestamp,
+    /// The end of the turn it opens or joins marks the conversation unread
+    /// and notifies, as the schedule said when the run started; omitted when
+    /// it does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[garde(skip)]
+    pub unread: bool,
 }
 
 /// What one context source told the node before a request, which the model

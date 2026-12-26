@@ -797,17 +797,54 @@ pub struct EarlierRows {
     pub last_input: Option<Block>,
     /// The last of [`Kind::UserInput`].
     pub last_user_input: Option<Block>,
-    /// The last of [`Kind::UserInput`] that says whose work the agent does,
-    /// which a schedule's steer does not: it joined a turn that ran.
-    pub last_asking: Option<Block>,
+    /// Whether the last turn is the user's to hear of, as the last block that
+    /// decides it says ([`work_of`]).
+    pub asked: bool,
     /// The last of [`Kind::Record`].
     pub last_record: Option<Block>,
 }
 
-/// Whether `block`, of [`Kind::UserInput`], joined a turn that ran for a
-/// schedule, and so leaves the turn whose it was.
-pub fn joined_for_schedule(block: &Block) -> bool {
-    matches!(block, Block::Steer(steer) if steer.schedule.is_some())
+/// The turn a block of a turn's input belongs to.
+pub fn turn_of(block: &Block) -> Option<&TurnId> {
+    match block {
+        Block::User(block) => Some(&block.turn_id),
+        Block::Context(block) => Some(&block.turn_id),
+        Block::ReasoningUpdate(block) => Some(&block.turn_id),
+        Block::Wakeup(block) => Some(&block.turn_id),
+        Block::Steer(block) => Some(&block.turn_id),
+        Block::AgentMessage(block) => Some(&block.turn_id),
+        Block::Resume(block) => Some(&block.turn_id),
+        _ => None,
+    }
+}
+
+/// What a block of a turn's input says of whose work the turn does, which
+/// decides whether the turn's end marks the conversation unread and notifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    /// The turn the block opens or joins is the user's to hear of, or is not:
+    /// the user's own message or steer makes it so, and a schedule's message
+    /// as the schedule says.
+    Is(bool),
+    /// The turn is not when the block, another conversation's message or its
+    /// notice that it finished, opens it; a turn it joins stays whose it was.
+    OthersIfOpening,
+}
+
+/// What `block` says of whose work its turn does. None for one that leaves
+/// it: a command's report, a subagent's message or a resume goes on with the
+/// work of the turn before it, and a schedule's message that marks nothing
+/// leaves the turn it joins.
+pub fn work_of(block: &Block) -> Option<Work> {
+    match block {
+        Block::User(user) => Some(Work::Is(user.schedule.as_ref().is_none_or(|run| run.unread))),
+        Block::Steer(steer) => steer.schedule.as_ref().is_none_or(|run| run.unread).then_some(Work::Is(true)),
+        Block::AgentMessage(message) => {
+            let sender = message.message.sender.as_ref()?;
+            sender.conversation.is_some().then_some(Work::OthersIfOpening)
+        }
+        _ => None,
+    }
 }
 
 /// A node's first blocks as rows a new node starts with
@@ -833,6 +870,9 @@ pub enum Kind {
     Input,
     /// What the user wrote: a `user` block or a `steer`.
     UserInput,
+    /// A block that may say whose work its turn does ([`work_of`]): a `user`
+    /// block, a `steer` or an `agent_message`.
+    Asking,
     /// A `user` block, where a request begins.
     User,
     /// A `tool_call` block.
@@ -862,6 +902,7 @@ impl Kind {
             Self::Clear => &["clear"],
             Self::Input => &["user", "context", "wakeup", "steer", "agent_message", "resume"],
             Self::UserInput => &["user", "steer"],
+            Self::Asking => &["user", "steer", "agent_message"],
             Self::User => &["user"],
             Self::ToolCall | Self::ExecutingCall => &["tool_call"],
             Self::Text | Self::CompletedText => &["text"],
@@ -891,6 +932,7 @@ impl Kind {
                     | Block::Resume(_)
             ),
             Self::UserInput => matches!(block, Block::User(_) | Block::Steer(_)),
+            Self::Asking => matches!(block, Block::User(_) | Block::Steer(_) | Block::AgentMessage(_)),
             Self::User => matches!(block, Block::User(_)),
             Self::ToolCall => matches!(block, Block::ToolCall(_)),
             Self::ExecutingCall => {

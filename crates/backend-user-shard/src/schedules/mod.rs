@@ -106,6 +106,8 @@ pub enum ScheduleError {
     NoMessage,
     #[error("A limit on runs a day is for a change watch, a URL or a when-done trigger.")]
     LimitNotTaken,
+    #[error("A subagent's runs report to its parent and mark nothing unread; `jush notify send` tells the user.")]
+    UnreadNotTaken,
     #[error("Only a URL trigger has a secret.")]
     NoSecret,
     #[error("{0}")]
@@ -285,6 +287,7 @@ impl Shard {
             time_zone: schedule.time_zone,
             max_runs_per_day: schedule.max_runs_per_day,
             prompt: schedule.prompt,
+            unread: schedule.unread,
             paused: schedule.paused,
             next_at,
             created_at: schedule.created_at,
@@ -442,6 +445,7 @@ impl Shard {
             },
             max_runs_per_day: None,
             prompt: String::new(),
+            unread: false,
             paused: true,
             since: now,
             conversation_held: false,
@@ -496,6 +500,9 @@ impl Shard {
         if let Some(prompt) = patch.prompt {
             schedule.prompt = prompt;
         }
+        if let Some(unread) = patch.unread {
+            schedule.unread = unread;
+        }
         if let Some(paused) = patch.paused {
             schedule.paused = paused;
         }
@@ -514,6 +521,12 @@ impl Shard {
                     return Err(PlanError::Holidays(place.country.clone()).into());
                 }
             }
+        }
+        // The end of a subagent's turn is its parent's to hear of.
+        if patch.unread == Some(true)
+            && (schedule.agent.is_some() || self.conversation_agent(&schedule.conversation).await?.is_some())
+        {
+            return Err(ScheduleError::UnreadNotTaken);
         }
         // A when-done trigger names another conversation of the user that is
         // not archived as it is set, by its record's id; one archived or
