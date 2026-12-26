@@ -152,6 +152,18 @@ impl Shard {
         }
     }
 
+    /// Ends the hold of the failed last turn of the conversation's root, when
+    /// its tree is open and that turn failed, so a message opens a turn.
+    pub(crate) fn pass_failure(&self, conversation: &ConversationId) {
+        if let Some(error) = self
+            .agent()
+            .tree(&root_of(conversation))
+            .and_then(|tree| tree.root().session().failed_turn())
+        {
+            self.failure_passed(conversation, &error.id);
+        }
+    }
+
     /// Tells the conversation's root, when its tree is open, that the failure
     /// of its failed turn whose record is `error` has passed. A tree opened
     /// later is told when its root comes to rest.

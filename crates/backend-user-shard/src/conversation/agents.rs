@@ -43,7 +43,7 @@ use jush_shared_gates::KeyedSerialGate;
 use jush_shared_types::{
     AgentMessage, AgentMessageEvent, Block, BlockId, BoardCellValue, CompletionId,
     CompletionOutcome, ConversationBoard, ModelSelection, NodeId, QueuedMessage, Sender,
-    SessionPhase, Timestamp, ToolCallStatus,
+    SenderConversation, SessionPhase, Timestamp, ToolCallStatus,
     TurnId, UserContentBlock, WorkflowChoice, session_context_window,
 };
 use jush_web_api_protocol::conversations::{
@@ -1173,6 +1173,18 @@ impl Shard {
             EffectiveWorkflow::Conversation(_) => None,
         };
 
+        let (number, description, round) = match &caller_sub {
+            Some(sub) => (sub.number, caller_record.title.clone().unwrap_or_default(), sub.round),
+            None => (0, "root session".to_owned(), 1),
+        };
+        let mut sender = Sender {
+            id: root_of(caller),
+            number,
+            description,
+            round,
+            conversation: None,
+        };
+
         // `jush agent send parent "<message>"` (or `0` from a subagent/worker)
         if target.trim().eq_ignore_ascii_case("parent") || (target.trim() == "0" && caller_sub.is_some()) {
             let Some(sub) = caller_sub else {
@@ -1197,26 +1209,7 @@ impl Shard {
             };
             let message = self.carry_attachments(caller, &parent_id, &message).await?;
             self.subagents().remember_link(&parent_id, caller);
-            let msg_id = BlockId::try_from(uuid::Uuid::new_v4().to_string())
-                .expect("a UUID is not empty");
-            let now = self.services().clock.now();
-            let title = caller_record.title.unwrap_or_default();
-            let notice = |recipient: &NodeId| AgentMessage {
-                id: msg_id.clone(),
-                sender: Some(Sender {
-                    id: root_of(caller),
-                    number: sub.number,
-                    description: title.clone(),
-                    round: sub.round,
-                    conversation: None,
-                }),
-                recipient_id: recipient.clone(),
-                timestamp: now,
-                content: message.clone(),
-                event: AgentMessageEvent::Message {},
-                origin: started_by.clone(),
-            };
-            self.wake_agent(&parent_id, &root_of(&parent_id), &notice)
+            self.send_agent_message(&parent_id, sender, message, started_by)
                 .await?;
             return Ok(AgentSent {
                 number: parent_number,
@@ -1251,12 +1244,27 @@ impl Shard {
             // An agent sending into a running subagent expects a completion report when it settles.
             self.subagents().clear_direct_turn_intent(&child_id);
             self.subagents().take_direct_turn(&child_id);
-            let queued = queued_message(&message);
-            self.open_and_send_subagent(&child_id, queued).await?;
+            // Agent 0 is its own parent to it: another conversation, such as a
+            // pool's peer or its parent's parent, says which it is.
+            if caller_sub.is_none() && current_sub.spawner_conversation_id.as_ref() != Some(caller) {
+                sender.conversation = Some(SenderConversation {
+                    id: root_of(caller),
+                    title: caller_record.title.clone(),
+                    wakes: false,
+                });
+            }
+            // Whoever directs it decides that it goes on after a failed turn,
+            // which would hold the message for the user otherwise.
+            self.open_subagent(&child_id).await?;
+            self.pass_failure(&child_id);
+            // A running turn takes it at its next step, where a queued
+            // message would wait for the turn's end.
+            self.send_agent_message(&child_id, sender, message, started_by)
+                .await?;
             return Ok(AgentSent {
                 number,
                 reopened: false,
-                stdout: format!("Message queued for subagent #{number}.\n"),
+                stdout: format!("Message sent to subagent #{number}.\n"),
             });
         }
 
@@ -3548,23 +3556,51 @@ impl Shard {
         Ok(())
     }
 
-    /// Opens `child_id`'s tree if not live and delivers `message` to its root.
-    async fn open_and_send_subagent(
+    /// Gives the agent of the conversation `to` the message `content` from
+    /// `sender`, whose call `origin` sends it.
+    async fn send_agent_message(
         &self,
-        child_id: &ConversationId,
-        message: QueuedMessage,
-    ) -> Result<(), String> {
-        let child_root = root_of(child_id);
-        if self.agent().tree(&child_root).is_none() {
+        to: &ConversationId,
+        sender: Sender,
+        content: String,
+        origin: Option<BlockId>,
+    ) -> Result<NodeId, String> {
+        let id = BlockId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
+        let timestamp = self.services().clock.now();
+        let message = |recipient: &NodeId| AgentMessage {
+            id: id.clone(),
+            sender: Some(sender.clone()),
+            recipient_id: recipient.clone(),
+            timestamp,
+            content: content.clone(),
+            event: AgentMessageEvent::Message {},
+            origin: origin.clone(),
+        };
+        self.wake_agent(to, &root_of(to), &message).await
+    }
+
+    /// Opens `child_id`'s tree if not live.
+    async fn open_subagent(&self, child_id: &ConversationId) -> Result<(), String> {
+        if self.agent().tree(&root_of(child_id)).is_none() {
             let _opening = self.tree_openers().token();
             if self.is_closing() {
                 return Err("the backend is shutting down".to_owned());
             }
             self.restore_tree(child_id).await?;
         }
+        Ok(())
+    }
+
+    /// Opens `child_id`'s tree if not live and delivers `message` to its root.
+    async fn open_and_send_subagent(
+        &self,
+        child_id: &ConversationId,
+        message: QueuedMessage,
+    ) -> Result<(), String> {
+        self.open_subagent(child_id).await?;
         self.agent()
             .wake(
-                &child_root,
+                &root_of(child_id),
                 Wake::Queued {
                     message,
                     steer: false,
