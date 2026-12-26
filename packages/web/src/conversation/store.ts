@@ -2661,7 +2661,9 @@ export const useConversations = defineStore('conversations', () => {
   // A conversation that starts to run opens, one a schedule's run or
   // another conversation's message started included, and one that stops
   // running, catches up with its session or ends its delivery is let go
-  // unless it is kept.
+  // unless it is kept. A pool's worker opens only when it is shown: a project
+  // runs any number of them, in a folder that starts folded, and each one
+  // opened costs the backend five reads and a lane.
   watch(
     () => items.value
       .filter((item) => running(item) || catchingUp(item) || item.pendingSends.length > 0)
@@ -2669,7 +2671,7 @@ export const useConversations = defineStore('conversations', () => {
       .join(' '),
     () => {
       for (const conversation of items.value) {
-        if (running(conversation)) {
+        if (running(conversation) && !conversation.pool) {
           openInBackground(conversation)
         }
       }
