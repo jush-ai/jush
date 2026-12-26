@@ -556,9 +556,9 @@ export class ConversationRuntime {
     client.abortSubagents()
   }
 
-  async abortSubagent(id: string): Promise<void> {
+  async abortSubagent(id: string, round: number): Promise<void> {
     const client = await this.ensureOpen()
-    client.abortSubagent(id)
+    client.abortSubagent(id, round)
   }
 
   async abortTerminal(commandId: string): Promise<void> {

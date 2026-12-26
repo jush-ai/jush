@@ -561,7 +561,7 @@ useAppShortcuts(
           :workspace-dots="workspaces.dots"
           :workspace-shortcuts="workspaceShortcuts"
           :load-pool-history="resources.loadPoolHistory"
-          @stop-pool-worker="(projectId, conversationId) => void resources.stopPoolWorker(projectId, conversationId)"
+          @stop-pool-worker="(projectId, conversationId, round) => void resources.stopPoolWorker(projectId, conversationId, round)"
           @stop-all-pool="(projectId) => void resources.stopAllPoolWorkers(projectId)"
           @leave-pool="askLeavePool"
           @switch-workspace="switchWorkspace"

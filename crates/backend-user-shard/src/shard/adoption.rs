@@ -197,8 +197,8 @@ impl Shard {
                 // Without them a restarted backend stops the device's jobs
                 // as ones it has no command for, and their commands stay
                 // running in their conversations' records.
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "running_jobs", error = &error as &dyn std::error::Error, "the device's running jobs could not be read");
-                Vec::new()
+                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "running_jobs", error = &error as &dyn std::error::Error, "the device's running jobs could not be read; the runner reconnects");
+                return;
             }
         };
         // The user's conversations, archived ones included, whose scratch
@@ -847,7 +847,7 @@ impl Shard {
                     return;
                 }
                 match shard.restore_tree(&conversation).await {
-                    Ok(()) => shard.settle_adopted_subagent(&conversation).await,
+                    Ok(()) => shard.settle_rested_subagent(conversation),
                     Err(error) => tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error, "the tree whose commands ran on the device was not restored"),
                 }
             });

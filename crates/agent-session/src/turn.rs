@@ -142,10 +142,10 @@ async fn run_turn(
         switch_first = true;
         // A message sent now during a compaction or a save ends the turn
         // once that is done.
-        if ends_for_message(s).await? {
+        if ends_for_message(s, cancel).await? {
             return Ok(());
         }
-        write_inputs(s, "before_request").await?;
+        write_taken(s, cancel, Take::Everything, "before_request").await?;
         let before = s.read(|core| core.inputs.arrivals());
         // A session copy sends one request, whose answer is its summary.
         let resumes = filtered < MAX_FILTERED_RESUMES && !s.read(|core| core.one_request);
@@ -206,12 +206,10 @@ async fn run_turn(
             // the boundary after them writes them. The human steers wait for
             // the next request, pending, so Steer and Recall still reach
             // them while the tools run.
-            if s.update(|core| core.write_inputs(Take::AgentMessages, "after_stream")) {
-                persist::flush(s).await?;
-            }
+            write_taken(s, cancel, Take::AgentMessages, "after_stream").await?;
         }
         let executed = run_tools(s, cancel, recover, before).await?;
-        if ends_for_message(s).await? {
+        if ends_for_message(s, cancel).await? {
             return Ok(());
         }
         if let Some(trigger) = reached
@@ -268,7 +266,7 @@ async fn run_turn(
         // Input that arrived during the round asks the provider once more;
         // the human steers among it are written before that request.
         if s.update(|core| core.arrived_since(before)) {
-            write_inputs_after_step(s).await?;
+            write_taken(s, cancel, Take::AllButSteers, "after_step").await?;
             again = WaitStart::InputArrived;
             s.read(|core| core.log_continued("input_arrived"));
             continue;
@@ -329,19 +327,9 @@ pub(super) async fn apply_switch(
 
 /// Writes the waiting input into the turn: human steers, command reports
 /// and agent messages. An agent message written is saved at once.
-async fn write_inputs(s: &SessionShared, boundary: &'static str) -> Result<(), TurnError> {
-    write_taken(s, Take::Everything, boundary).await
-}
-
-/// Writes the waiting input but the human steers, which stay pending until
-/// the request that carries them.
-async fn write_inputs_after_step(s: &SessionShared) -> Result<(), TurnError> {
-    write_taken(s, Take::AllButSteers, "after_step").await
-}
-
-async fn write_taken(s: &SessionShared, take: Take, boundary: &'static str) -> Result<(), TurnError> {
+async fn write_taken(s: &SessionShared, cancel: &TurnCancel, take: Take, boundary: &'static str) -> Result<(), TurnError> {
     if s.update(|core| core.write_inputs(take, boundary)) {
-        persist::flush(s).await?;
+        persist::save_input(s, cancel).await?;
     }
     Ok(())
 }
@@ -350,11 +338,11 @@ async fn write_taken(s: &SessionShared, take: Take, boundary: &'static str) -> R
 /// turn here, once the waiting input but the human steers is written, and
 /// true says so; the steers join the message's turn. A steer goes on as any
 /// input that arrived.
-async fn ends_for_message(s: &SessionShared) -> Result<bool, TurnError> {
+async fn ends_for_message(s: &SessionShared, cancel: &TurnCancel) -> Result<bool, TurnError> {
     match s.update(SessionCore::take_send_now) {
         Some(SendNow::Message) => {
             s.update(SessionCore::yield_turn);
-            write_taken(s, Take::AllButSteers, "yield").await?;
+            write_taken(s, cancel, Take::AllButSteers, "yield").await?;
             Ok(true)
         }
         Some(SendNow::Steer) | None => Ok(false),
@@ -372,9 +360,9 @@ async fn sent_now(s: &SessionShared) {
 
 /// Writes the waiting input but the human steers when some arrived since
 /// `arrivals` was read: the boundary after a step of tool calls.
-async fn write_inputs_since(s: &SessionShared, arrivals: u64) -> Result<(), TurnError> {
+async fn write_inputs_since(s: &SessionShared, cancel: &TurnCancel, arrivals: u64) -> Result<(), TurnError> {
     if s.update(|core| core.arrived_since(arrivals)) {
-        write_inputs_after_step(s).await?;
+        write_taken(s, cancel, Take::AllButSteers, "after_step").await?;
     }
     Ok(())
 }
@@ -1095,7 +1083,7 @@ async fn run_tools(
         };
         ran?;
         if !defer_input {
-            write_inputs_since(s, before).await?;
+            write_inputs_since(s, cancel, before).await?;
         }
     }
     s.update(|core| core.set_stage(TurnStage::Preparing));

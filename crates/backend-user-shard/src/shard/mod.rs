@@ -187,6 +187,8 @@ pub struct Shard {
     /// The turns its conversations' trees work on, and the agents' own
     /// notifications, for the user's push notifications.
     pub(crate) notifications: Notifications,
+    pub(crate) rest: crate::conversation::rest::Rest,
+    pub(crate) delegation: crate::conversation::delegation::Delegation,
     /// The messages ACP clients sent, whose turns' ends they show.
     pub(crate) shown_turns: crate::acp::ShownTurns,
     /// The videos' jobs borrowers of the user's lent entries asked for.
@@ -292,6 +294,8 @@ impl Shard {
             subagents: crate::conversation::agents::SubagentRuntime::default(),
             idle_compactions: IdleCompactions::default(),
             notifications: Notifications::default(),
+            rest: Default::default(),
+            delegation: Default::default(),
             shown_turns: crate::acp::ShownTurns::default(),
             lent_jobs: lent_media::LentJobs::default(),
             media_jobs: media_jobs::MediaJobs::default(),
@@ -935,7 +939,7 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         });
                         // Hydrate live subagent runtime indices from SQLite on
                         // first open so restart/cold-start checks stay accurate.
-                        shard.tasks.spawn_local(shard.clone().hydrate_subagent_runtime());
+                        shard.tasks.spawn_local(shard.clone().recover_delegations());
                         // The search index follows the user's changes from
                         // the shard's first call until it closes.
                         shard.tasks.spawn_local(shard.clone().follow_for_search());
@@ -961,12 +965,6 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         shard
                             .tasks
                             .spawn_local(shard.clone().follow_schedules());
-                        // And the notices of wakes an earlier start did not
-                        // deliver.
-                        let waking = shard.clone();
-                        shard
-                            .tasks
-                            .spawn_local(async move { waking.deliver_undelivered_wakes().await });
                         // And the media jobs an earlier start kept, which
                         // end whether or not their calls come back.
                         shard

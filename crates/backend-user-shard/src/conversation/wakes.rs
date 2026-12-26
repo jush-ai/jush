@@ -80,7 +80,7 @@ impl Shard {
         let Some(tree) = self.agent().tree(&root_of(&wake.recipient)) else {
             return;
         };
-        if tree.is_running() {
+        if tree.is_running() || self.has_live_children(&wake.recipient).await {
             return;
         }
         let session = tree.root().session();
@@ -93,7 +93,7 @@ impl Shard {
 
     /// Delivers each notice of the user's wakes that is not delivered yet.
     pub(crate) async fn deliver_undelivered_wakes(&self) {
-        let wakes = match self.services().control.undelivered_wakes(self.user().clone()).await {
+        let wakes = match self.services().control.notices(self.user().clone(), Some(WakeKind::Conversation)).await {
             Ok(wakes) => wakes,
             Err(error) => {
                 tracing::warn!(event = "wake.read_failed", user = %self.user(), %error, "the wakes waiting for delivery were not read");
@@ -111,7 +111,7 @@ impl Shard {
     /// `end`, the end of its last turn.
     async fn settle_wakes(&self, conversation: &ConversationId, end: &EndedTurn, error: Option<String>) {
         let control = &self.services().control;
-        let wakes = match control.pending_wakes(conversation.clone()).await {
+        let wakes = match control.conversation_wakes(conversation.clone()).await {
             Ok(wakes) => wakes,
             Err(error) => {
                 tracing::warn!(event = "wake.read_failed", %conversation, %error, "the wakes a conversation's messages asked for were not read");
@@ -159,7 +159,7 @@ impl Shard {
     /// that ended, of the deletion otherwise.
     pub(crate) async fn wakes_of_deleted(&self, conversation: &ConversationId) -> Vec<(PendingWake, AgentMessage)> {
         let control = &self.services().control;
-        let wakes = match control.pending_wakes(conversation.clone()).await {
+        let wakes = match control.conversation_wakes(conversation.clone()).await {
             Ok(wakes) => wakes,
             Err(error) => {
                 tracing::warn!(event = "wake.read_failed", %conversation, %error, "the wakes a deleted conversation's messages asked for were not read");
@@ -218,9 +218,6 @@ impl Shard {
         };
         let waiting = sender.is_some_and(|record| record.owner == *self.user() && !record.archived());
         if waiting {
-            if wake.kind == WakeKind::Subagent {
-                self.subagents().remember_link(&wake.sender, &wake.recipient);
-            }
             let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
             if let Err(error) = self.wake_agent(&wake.sender, &wake.sender_node, &message).await {
                 // The notice stays; the next try delivers it.
@@ -251,7 +248,7 @@ impl Shard {
         let Some(tree) = self.agent().tree(&root_of(conversation)) else {
             return Ok(None);
         };
-        if tree.is_running() {
+        if tree.is_running() || self.has_live_children(&wake.recipient).await {
             return Ok(None);
         }
         let held = match tree.node(node) {

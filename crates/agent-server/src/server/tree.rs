@@ -33,7 +33,7 @@ use jush_agent_session::{
     SessionEvent, Settle, Status, SteerError, Subscription,
 };
 use jush_agent_store::{AgentTreeStore, NodeRecord, StoreError};
-use jush_agent_tools::{DeviceResolver, shell_status};
+use jush_agent_tools::{AgentRound, DeviceResolver, shell_status};
 use jush_agent_transcript::IdSource;
 use jush_conversation_lane_protocol::{
     AgentCost, AgentCode, AgentRole, CacheChart, RequestOutput, STORED_EPOCH, ServerFrame, ShellStatus, TranscriptPatch, Version,
@@ -67,7 +67,27 @@ pub(super) const OWNER_CLOSING: &str = "the conversation is closing";
 /// The steers that wait go first: each would open a turn after the stop.
 pub(super) async fn stop_all(session: &AgentSession) {
     session.clear_pending_steers();
+    session.clear_message_queue();
     while session.abort().await.target.is_some() {}
+}
+
+/// A committed stop wins over a checkpoint written before it. Do not
+/// replay that queue, even when the next open is for a new assignment.
+/// Keep command results as context, not as a reason to run the model.
+pub(super) async fn cancel_input(
+    session: &dyn jush_agent_store::SessionStore, checkpoint: &mut jush_agent_store::Checkpoint,
+) -> Result<(), StoreError> {
+    let state = &mut checkpoint.state;
+    if state.queue.is_empty() && state.agent_inputs.is_empty() && state.reports.is_empty() {
+        return Ok(());
+    }
+    state.queue.clear();
+    state.agent_inputs.clear();
+    state.next_turn_reports.append(&mut state.reports);
+    session.save(jush_agent_store::CheckpointUpdate {
+        state: state.clone(), block_count: checkpoint.block_count(),
+        changed_blocks: Vec::new(), moved_from: None, version: false,
+    }).await
 }
 
 /// Result of delivering a wake message to a conversation's tree.
@@ -530,9 +550,14 @@ impl<H: DeviceResolver> Tree<H> {
             Some(profile_model) => profile_model,
             None => deps.providers.selection(root).await?,
         };
-        let stored = Origin::stored(store.as_ref(), root)
+        let mut stored = Origin::stored(store.as_ref(), root)
             .await
             .map_err(AssembleError::from)?;
+        if root_setup.as_ref().is_some_and(|setup| matches!(setup.round, AgentRound::Stopped))
+            && let Some(Origin::Stored { checkpoint, .. }) = &mut stored
+        {
+            cancel_input(&*store.session_store(root), checkpoint).await.map_err(AssembleError::from)?;
+        }
         let spawning = server.spawning_allowed(root).await;
         let has_subagents = server.has_subagents(root).await;
         let in_pool = server.is_pool_mode(root).await;
@@ -608,9 +633,11 @@ impl<H: DeviceResolver> Tree<H> {
         if let Some(setup) = &root_setup {
             // Said before anything reports the end of one of them.
             let running = store.running_commands(root).await.map_err(AssembleError::from)?.into_iter();
-            session.end_with_work(match setup.works_since {
-                Some(since) => running.filter(|command| command.started < since).map(|command| command.command).collect(),
-                None => running.map(|command| command.command).chain(session.watched_commands()).collect(),
+            session.end_with_work(match &setup.round {
+                AgentRound::Running(scope) => running.filter(|command| !scope.includes(&command.job, command.started))
+                    .map(|command| command.command).collect(),
+                AgentRound::Ended | AgentRound::Stopped => running.map(|command| command.command)
+                    .chain(session.watched_commands()).collect(),
             });
         }
         if assembled.continuation.is_some() {

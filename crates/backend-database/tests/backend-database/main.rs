@@ -11,6 +11,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_backend_database::accounts::{PasswordHash, TokenHash};
 use jush_backend_database::control::ControlService;
+use jush_backend_database::delegation::{Caller, Closing, Dispatch, End, Opening};
 use jush_backend_database::conversation_index::ConversationStart;
 use jush_backend_database::conversations::{ConversationBlobs, ConversationStores};
 use jush_backend_database::legacy_subagents::{ExtractionSummary, extract_legacy_subagents};
@@ -467,6 +468,19 @@ fn new_conv_id() -> ConversationId {
     ConversationId::try_from(Uuid::new_v4().to_string()).unwrap()
 }
 
+fn dispatch(caller: ConversationId, round: Option<u64>, block: &str) -> Dispatch {
+    Dispatch {
+        caller: Caller { conversation: caller, round, origin: Some(BlockId::try_from(block).unwrap()) },
+        invocation: None,
+        prompt: jush_shared_types::QueuedMessage {
+            id: jush_shared_types::TurnId::try_from(Uuid::new_v4().to_string()).unwrap(),
+            content: vec![jush_shared_types::UserContentBlock::Text { text: "Review the draft.".to_owned() }],
+            comments: Vec::new(),
+            schedule: None,
+        },
+    }
+}
+
 fn new_subagent_input(
     id: ConversationId,
     owner: jush_web_api_protocol::ids::UserId,
@@ -485,13 +499,12 @@ fn new_subagent_input(
         target,
         model: None,
         workflow: WorkflowChoice::Default,
+        dispatch: dispatch(spawner.clone(), (root != spawner).then_some(1), "blk-start-1"),
         root_conversation_id: Some(root),
-        spawner_conversation_id: spawner,
         project_id,
         workflow_id: None,
         expected_pool_workflow: None,
         max_live: None,
-        started_by_block_id: Some(BlockId::try_from("blk-start-1").unwrap()),
         forked_from_number: None,
         profile: Some("review".to_owned()),
         can_spawn: true,
@@ -737,14 +750,12 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         assert_eq!(control.subagent_depth(sub_a1.clone()).await.unwrap(), 1);
         assert_eq!(control.subagent_depth(sub_a2_grandchild.clone()).await.unwrap(), 2);
 
-        // End -> reopen increments round and updates spawner + started_by_block_id.
+        // Stop an assignment before the member is reused.
         let ended = control
-            .end_subagent_conversation(sub_a1.clone(), SubagentOutcome::Completed, None)
-            .await
-            .unwrap()
-            .unwrap();
+            .finish_rounds(vec![Closing { id: rec_a1.id(), end: End::Interrupted }])
+            .await.unwrap().pop().unwrap().member;
         assert!(!ended.is_running());
-        assert_eq!(ended.outcome, Some(SubagentOutcome::Completed));
+        assert_eq!(ended.outcome, Some(SubagentOutcome::Aborted));
 
         // Spawning from an already-ended subagent is rejected atomically.
         let late_grandchild = new_conv_id();
@@ -768,7 +779,8 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
 
         let reopened = match control
             .reopen_subagent_conversation(
-                sub_a1.clone(),
+                ended.id(),
+                Opening::Dispatch { request: dispatch(root_a.clone(), None, "blk-reopen-2"), max_live: None },
                 SubagentSetupUpdate {
                     profile: Some("review".to_owned()),
                     can_spawn: false,
@@ -776,10 +788,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
                     context_limit: Some(32_000),
                     instructions: Some("Second pass.".to_owned()),
                     model: None,
-                    spawner_conversation_id: Some(root_a.clone()),
-                    started_by_block_id: Some(BlockId::try_from("blk-reopen-2").unwrap()),
                     expected_pool: None,
-                    began: None,
                 },
             )
             .await
@@ -791,15 +800,18 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         assert!(reopened.is_running());
         assert_eq!(reopened.round, 2);
         assert_eq!(
-            reopened.started_by_block_id.as_ref().map(BlockId::as_str),
+            reopened.caller.as_ref().and_then(|c| c.origin.as_ref()).map(BlockId::as_str),
             Some("blk-reopen-2")
         );
 
         // Startup stale reconciliation aborts every running subagent not in keep_running
         // and persists completion wakes for their spawners.
         let keep = HashSet::from([sub_b1.clone()]);
-        let stale = control.reconcile_stale_subagents(keep).await.unwrap();
-        let stale_ids: HashSet<_> = stale.into_iter().map(|s| s.conversation_id).collect();
+        let abandoned = control.live_subagents_for_user(user.id.clone()).await.unwrap().into_iter()
+            .filter(|m| !keep.contains(&m.conversation_id))
+            .map(|m| Closing { id: m.id(), end: End::Interrupted }).collect();
+        let stale = control.finish_rounds(abandoned).await.unwrap();
+        let stale_ids: HashSet<_> = stale.into_iter().map(|s| s.member.conversation_id).collect();
         assert!(stale_ids.contains(&sub_a1));
         assert!(stale_ids.contains(&sub_a2_grandchild));
         assert!(!stale_ids.contains(&sub_b1));
@@ -830,13 +842,13 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         assert_ne!(sub_b1_meta.project_id, Some(project_id.clone()));
 
         // Deleting root_a atomically deletes its subagents in the same transaction.
-        let (deleted_root, deleted_subs) = control
+        let deleted = control
             .delete_conversation_with_subagents(user.id.clone(), root_a.clone(), None)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(deleted_root, root_a);
-        assert_eq!(deleted_subs.len(), 2);
+        assert_eq!(deleted.id, root_a);
+        assert_eq!(deleted.subagents.len(), 2);
         assert!(control.conversation(sub_a1.clone()).await.unwrap().is_none());
         assert!(control.conversation(sub_a2_grandchild.clone()).await.unwrap().is_none());
 
@@ -1183,7 +1195,7 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
         assert_eq!(subs_a[0].subagent.number, 1);
         assert_eq!(subs_a[0].subagent.outcome, Some(SubagentOutcome::Completed));
         assert_eq!(subs_a[1].subagent.number, 2);
-        assert_eq!(subs_a[1].subagent.spawner_conversation_id, Some(subs_a[0].subagent.conversation_id.clone()));
+        assert_eq!(subs_a[1].subagent.private_parent_id, Some(subs_a[0].subagent.conversation_id.clone()));
         assert_eq!(subs_a[1].subagent.forked_from_number, Some(1));
         assert_eq!(subs_a[1].subagent.outcome, Some(SubagentOutcome::Aborted));
 
@@ -1501,7 +1513,7 @@ fn legacy_subagents_preserve_running_children_on_graceful_shutdown() {
             .unwrap();
         // Record a running job belonging to the parent that actually ran under the legacy child.
         control
-            .record_running_job("job-child-1".to_owned(), device.id.clone(), parent.clone(), true)
+            .record_running_job("job-child-1".to_owned(), "7".try_into().unwrap(), device.id.clone(), parent.clone(), true)
             .await
             .unwrap();
 

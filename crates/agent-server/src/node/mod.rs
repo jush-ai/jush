@@ -118,6 +118,12 @@ impl<H: DeviceResolver> Node<H> {
         &self.session
     }
 
+    /// Keep a caller's path stable from checking the dispatch site until
+    /// the session accepts a report. An edit already in progress wins.
+    pub fn hold_path(&self) -> Option<GateLease> {
+        self.runtime.lifecycle.try_enter(Purpose::Demand)
+    }
+
     /// Where the conversation works now.
     pub(crate) async fn conversation_placement(&self) -> Result<Placement, DeviceError> {
         self.runtime.conversation_placement().await
@@ -758,6 +764,23 @@ impl<H: DeviceResolver> NodeRuntime<H> {
 }
 
 impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
+    fn begin_turn(
+        &self, turn: jush_shared_types::TurnId, source: jush_agent_session::TurnSource,
+    ) -> LocalBoxFuture<'_, Result<bool, String>> {
+        Box::pin(async move {
+            if self.node != self.root {
+                return Ok(false);
+            }
+            let Some(server) = self.server.upgrade() else { return Err("the server is closing".to_owned()) };
+            if !server.tree(&self.root).is_some_and(|tree| tree.is_subagent()) {
+                return Ok(false);
+            }
+            let coordinator = server.coordinator().ok_or_else(|| "the coordinator is gone".to_owned())?;
+            coordinator.begin_turn(&self.root, turn, source).await?;
+            Ok(true)
+        })
+    }
+
     fn enter_action(&self) -> LocalBoxFuture<'_, GateLease> {
         Box::pin(self.admission.enter(Purpose::Demand))
     }

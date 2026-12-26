@@ -301,15 +301,18 @@ impl ControlService {
     pub async fn record_running_job(
         &self,
         job: String,
+        command: CommandId,
         device: DeviceId,
         conversation: ConversationId,
         sent: bool,
     ) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                "INSERT INTO running_jobs (job_id, device_id, conversation_id, sent) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (job_id) DO UPDATE SET sent = excluded.sent",
-                params![job, device.as_str(), conversation.as_str(), sent],
+                "INSERT INTO running_jobs (job_id, device_id, conversation_id, sent, round, command_id)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT round FROM subagent_conversations
+                                          WHERE conversation_id = ?3 AND ended_at IS NULL), ?5)
+                 ON CONFLICT (job_id) DO UPDATE SET sent = excluded.sent, command_id = excluded.command_id",
+                params![job, device.as_str(), conversation.as_str(), sent, command.as_str()],
             )?;
             Ok(())
         })

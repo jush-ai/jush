@@ -470,7 +470,7 @@ impl Keeper {
     async fn record(&self, command: &CommandId, job: &str, start: &KeptStart, unsent: Option<&UnsentStart>) {
         let indexed = self
             .control
-            .record_running_job(job.to_owned(), self.device.clone(), self.conversation.clone(), unsent.is_none())
+            .record_running_job(job.to_owned(), command.clone(), self.device.clone(), self.conversation.clone(), unsent.is_none())
             .await;
         if let Err(error) = indexed {
             // The command runs all the same; a backend that starts again
@@ -758,8 +758,8 @@ impl CommandKeeper for Keeper {
             match recorded {
                 Ok(Some(job)) => {
                     if let Err(error) = self.control.end_running_job(job).await {
-                        // A runner's next hello lists no such job, and the
-                        // backend finds nothing to take up.
+                        // The saved result identifies the stale index entry
+                        // when the assignment next checks for outstanding work.
                         tracing::warn!(event = "job_record.remove_failed", conversation = %self.conversation, %command, error = &error as &dyn std::error::Error, "a running job's record was not removed");
                     }
                 }

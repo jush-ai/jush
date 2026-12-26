@@ -951,19 +951,9 @@ impl Shard {
                     .touch_conversation(record.id.clone())
                     .await?;
                 if is_subagent {
-                    self.subagents().mark_direct_turn_intent(&record.id);
                     self.mark(Part::Metadata(record.id));
                 } else {
                     self.mark(Part::Conversation(record.id));
-                }
-            }
-            ClientFrame::SendSaved { .. }
-            | ClientFrame::Retry {}
-            | ClientFrame::Resume {}
-            | ClientFrame::Regenerate { .. }
-            | ClientFrame::EditAndSend { .. } => {
-                if record.subagent.is_some() {
-                    self.subagents().mark_direct_turn_intent(&record.id);
                 }
             }
             _ => {}

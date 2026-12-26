@@ -1439,8 +1439,8 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
    * Stop Agent: the child stops at once, and each command it still runs
    * shows Stopping… until its runner, simulated here, says that it ended.
    */
-  function abortSubagent(id: string): void {
-    const agent = state.subagents.find((entry) => entry.id === id)
+  function abortSubagent(id: string, round?: number): void {
+    const agent = state.subagents.find((entry) => entry.id === id && (round === undefined || entry.round === round))
     if (agent?.phase === 'running') {
       agent.phase = 'aborted'
       agent.endedAt = now()

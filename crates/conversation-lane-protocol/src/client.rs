@@ -140,6 +140,9 @@ pub enum ClientFrame {
     AbortSubagent {
         #[garde(skip)]
         subagent_id: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+        round: Option<u64>,
     },
     Retry {},
     Resume {},

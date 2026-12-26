@@ -318,6 +318,21 @@ pub trait AgentTreeStore {
     ) -> LocalBoxFuture<'a, Result<Option<Seen>, StoreError>>;
 }
 
+/// Which commands a member still waits for. Job ownership wins even
+/// when two rounds started in the same millisecond. Commands without a
+/// surviving index entry have only their original start time.
+#[derive(Debug, Clone)]
+pub struct CommandScope {
+    pub since: Timestamp,
+    pub jobs: BTreeMap<String, bool>,
+}
+
+impl CommandScope {
+    pub fn includes(&self, job: &str, started: Timestamp) -> bool {
+        self.jobs.get(job).copied().unwrap_or(started >= self.since)
+    }
+}
+
 /// A command the conversation records running.
 ///
 /// It holds its job on its device, the `shell` call that started it, that call's

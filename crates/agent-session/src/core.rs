@@ -307,12 +307,9 @@ pub(super) struct ActionRun {
     pub(super) turn: TurnId,
     pub(super) cancel: Rc<TurnCancel>,
     pub(super) stage: TurnStage,
-    /// The action is a standalone compaction pass (manual or idle), which
-    /// does not clear a failed turn's hold.
-    compacting: bool,
-    /// The action is a compaction the session runs by itself while idle,
-    /// which clients see as `compacting_idle` from its start to its end.
-    idle_compaction: bool,
+    /// The worker takes the start, but the session still needs the kind
+    /// for Stop, checkpointing and the final log entry.
+    kind: Rc<ActionKind>,
     /// The transcript's revision when the action started: an action that
     /// wrote nothing since has not begun.
     started_at: u64,
@@ -320,10 +317,6 @@ pub(super) struct ActionRun {
     /// clients show it as the turn's starting message, so the state holds
     /// every message the session accepted, and its held bytes stay.
     unwritten: Option<QueuedMessage>,
-    /// The action is a send, of a message the session just took.
-    sends: bool,
-    /// The action runs a turn ([`ActionKind::runs_turn`]).
-    runs_turn: bool,
     /// The user's Stop came before the turn wrote anything of its answer:
     /// its message goes back to the page that stopped it.
     giving_back: bool,
@@ -343,8 +336,6 @@ pub(super) struct ActionRun {
     queued_ms: u64,
     /// When the user stopped the action, until it records the stop.
     stop_at: Option<Timestamp>,
-    /// What the log calls the action.
-    kind_name: &'static str,
     /// What the action's turn did, which its end's line counts.
     tally: TurnTally,
 }
@@ -382,8 +373,7 @@ pub(crate) enum TurnStage {
 
 /// An action the worker runs.
 pub(super) struct StartedAction {
-    pub(super) kind: ActionKind,
-    pub(super) turn: TurnId,
+    pub(super) kind: Rc<ActionKind>,
     pub(super) cancel: Rc<TurnCancel>,
     pub(super) reply: Option<ActionReply>,
 }
@@ -476,6 +466,7 @@ pub(super) enum ActionKind {
     /// none when the user did.
     Resume {
         reason: Option<String>,
+        source: super::TurnSource,
     },
     /// A compaction pass: the user's, or one while the session is `idle`,
     /// before its prompt cache expires.
@@ -1188,16 +1179,13 @@ impl SessionCore {
         // hooks and the device reads that build its request; a compaction
         // or a clear alone asks for none.
         let waits = !matches!(kind, ActionKind::Compact { .. } | ActionKind::Clear);
-        let kind_name = kind.name();
+        let kind = Rc::new(kind);
         self.activity = Activity::Running(ActionRun {
-            turn: turn.clone(),
+            turn,
             cancel: cancel.clone(),
             stage: TurnStage::Preparing,
-            compacting: matches!(kind, ActionKind::Compact { .. }),
-            idle_compaction: matches!(kind, ActionKind::Compact { idle: true }),
+            kind: kind.clone(),
             started_at: self.transcript.version().revision,
-            sends: matches!(kind, ActionKind::Send { .. }),
-            runs_turn: kind.runs_turn(),
             unwritten,
             giving_back: false,
             send_now: None,
@@ -1206,14 +1194,8 @@ impl SessionCore {
             contexts: Vec::new(),
             queued_ms,
             stop_at: None,
-            kind_name,
             tally: TurnTally::default(),
-            start: Some(StartedAction {
-                kind,
-                turn,
-                cancel,
-                reply,
-            }),
+            start: Some(StartedAction { kind, cancel, reply }),
         });
         if waits {
             self.start_waiting(WaitStart::TurnStart);
@@ -1262,7 +1244,7 @@ impl SessionCore {
     fn no_turn_follows(&self) -> bool {
         let activity_starts_no_turn = match &self.activity {
             Activity::Idle | Activity::Finishing { .. } => true,
-            Activity::Running(run) => run.compacting,
+            Activity::Running(run) => matches!(run.kind.as_ref(), ActionKind::Compact { .. }),
             Activity::Closed { .. } => false,
         };
         activity_starts_no_turn
@@ -1479,12 +1461,12 @@ impl SessionCore {
             event = "turn.ended",
             node = %self.id,
             turn = %run.turn,
-            action = run.kind_name,
+            action = run.kind.name(),
             outcome = match outcome {
                 "answered" if run.tally.yielded => "yielded",
                 // An action that asks the model nothing, such as a compaction
                 // or an edit's save, ends as completed, not as answered.
-                "answered" if matches!(run.kind_name, "compact" | "clear" | "edit" | "switch") => "completed",
+                "answered" if matches!(run.kind.as_ref(), ActionKind::Compact { .. } | ActionKind::Clear | ActionKind::Edit | ActionKind::Switch { .. }) => "completed",
                 outcome => outcome,
             },
             code,
@@ -1530,7 +1512,7 @@ impl SessionCore {
     /// The action ended; its checkpoint is saved next. The human steers
     /// still pending open the next turn (`start_next`).
     pub(super) fn end_action(&mut self) {
-        let idle_compaction = matches!(&self.activity, Activity::Running(run) if run.idle_compaction);
+        let idle_compaction = matches!(&self.activity, Activity::Running(run) if matches!(run.kind.as_ref(), ActionKind::Compact { idle: true }));
         self.activity = Activity::Finishing { idle_compaction };
         self.state_cause = "action_ended";
         // The closing save records the session idle, also after an action
@@ -1565,17 +1547,19 @@ impl SessionCore {
     ///   what waited there, so the checkpoint keeps them.
     ///
     /// Returns whether a turn was interrupted.
-    pub(super) fn shut_down(&mut self, kind: ActionKind, turn: &TurnId) -> bool {
+    pub(super) fn shut_down(&mut self) -> bool {
         let began = self.action_began();
         self.reject_edit(EditError::Closed);
         let mut ahead = 0;
         if began {
             self.record_stop(CancelReason::Shutdown);
             self.log_turn_ended("interrupted", None);
-        } else if let ActionKind::Send { content, comments, schedule } = kind {
+        } else if let Activity::Running(run) = &mut self.activity
+            && let Some(QueuedMessage { id, content, comments, schedule }) = run.unwritten.take()
+        {
             self.pending.push_front(PendingAction {
                 kind: ActionKind::Send { content, comments, schedule },
-                turn: turn.clone(),
+                turn: id,
                 reply: None,
                 admitted_at: self.clock.now(),
             });
@@ -1786,8 +1770,12 @@ impl SessionCore {
         let Activity::Running(run) = &self.activity else {
             return false;
         };
+        // A dispatch belongs to the assignment, not to the user's draft.
+        // Giving it back would also erase the receipt recovery looks for.
         // A call the model is writing shows as the answer before its block.
-        if !run.sends || run.cancel.is_cancelled() || !self.inputs.pending_steers().is_empty() || !self.writing.is_empty() {
+        if !matches!(run.kind.as_ref(), ActionKind::Send { .. }) || run.turn.is_dispatch() || run.cancel.is_cancelled()
+            || !self.inputs.pending_steers().is_empty() || !self.writing.is_empty()
+        {
             return false;
         }
         if let Some(message) = &run.unwritten {
@@ -2296,7 +2284,7 @@ impl SessionCore {
             kind = "agent_message",
             from_node = message.sender.as_ref().map(|sender| sender.id.to_string()),
             path = match (&self.activity, !from_product && self.failed_turn_holds()) {
-                (Activity::Running(run), _) if !run.compacting => "pending_for_boundary",
+                (Activity::Running(run), _) if !matches!(run.kind.as_ref(), ActionKind::Compact { .. }) => "pending_for_boundary",
                 (_, true) => "failed_turn",
                 (_, false) => "starts_turn",
             },
@@ -2360,11 +2348,15 @@ impl SessionCore {
                     self.log_written(&turn, input.message.id.as_str(), "agent_message", boundary);
                     // A message no agent sent is the user's or Jush's,
                     // which ends a run wherever it stands.
-                    let sender_below = input
-                        .message
-                        .sender
-                        .as_ref()
-                        .is_some_and(|sender| self.runtime.is_below(&sender.id));
+                    // A completion describes its original delegation even
+                    // when the sender has since taken another assignment.
+                    let sender_below = input.message.sender.as_ref().is_some_and(|sender| {
+                        if matches!(input.message.event, jush_shared_types::AgentMessageEvent::Completion { .. }) {
+                            sender.conversation.is_none()
+                        } else {
+                            self.runtime.is_below(&sender.id)
+                        }
+                    });
                     self.transcript
                         .push_agent_message(turn.clone(), &input.model, input.message, sender_below);
                 }
@@ -2409,6 +2401,21 @@ impl SessionCore {
             return Some(self.write_inputs(Take::Everything, "continuation"));
         }
         None
+    }
+
+    /// The input a continuation would take. Reports belong to work already
+    /// admitted; an explicit message can start work of its own.
+    pub(super) fn continuation_source(&mut self) -> Option<super::TurnSource> {
+        self.drop_seen_ends();
+        if self.inputs.has_report() {
+            Some(super::TurnSource::Continuation)
+        } else if self.inputs.has_wake() {
+            Some(super::TurnSource::Wake)
+        } else if self.inputs.has_agent_input() {
+            Some(super::TurnSource::Continuation)
+        } else {
+            None
+        }
     }
 
     /// A `wakeup` block of command reports, in the order they arrived, each
@@ -3863,8 +3870,8 @@ impl SessionCore {
     /// client that sees `idle` can edit at once.
     pub(super) fn phase(&self) -> SessionPhase {
         match &self.activity {
-            Activity::Running(ActionRun { idle_compaction: true, .. })
-            | Activity::Finishing { idle_compaction: true } => SessionPhase::CompactingIdle,
+            Activity::Running(run) if matches!(run.kind.as_ref(), ActionKind::Compact { idle: true }) => SessionPhase::CompactingIdle,
+            Activity::Finishing { idle_compaction: true } => SessionPhase::CompactingIdle,
             Activity::Running(run) if run.stage == TurnStage::Compacting => {
                 SessionPhase::Compacting
             }
@@ -3882,6 +3889,10 @@ impl SessionCore {
     fn recorded_phase(&self) -> SessionPhase {
         match (&self.activity, self.phase()) {
             (Activity::Finishing { .. }, _) | (_, SessionPhase::CompactingIdle) => SessionPhase::Idle,
+            // Admission saves a pending message before the worker takes it.
+            // Recording an interruption here would hold that very input on
+            // restore, even though no request had started.
+            (Activity::Running(run), _) if matches!(run.kind.as_ref(), ActionKind::Continue) && !self.action_began() => SessionPhase::Idle,
             (_, phase) => phase,
         }
     }
@@ -3915,7 +3926,7 @@ impl SessionCore {
             input: self.inputs.has_agent_input() || self.inputs.has_report(),
             commands: !self.watched.is_empty(),
             awaited: self.watched.awaits(),
-            turn_goes_on: matches!(&self.activity, Activity::Running(run) if run.runs_turn && !run.cancel.is_cancelled()),
+            turn_goes_on: matches!(&self.activity, Activity::Running(run) if run.kind.runs_turn() && !run.cancel.is_cancelled()),
         }
     }
 

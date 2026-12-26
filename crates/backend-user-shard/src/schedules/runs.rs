@@ -332,7 +332,6 @@ impl Shard {
             self.end_run(run.clone(), &conversation).await;
             return Ok(());
         }
-        self.subagents().clear_direct_turn_intent(&conversation);
         let _ = self.agent().wake(&root, Wake::Message(message)).await?;
         Ok(())
     }

@@ -120,6 +120,7 @@ pub mod forks;
 pub mod instructions;
 pub mod legacy_subagents;
 pub mod subagent_conversations;
+pub mod delegation;
 pub mod idle_compactions;
 pub mod interrupted_turns;
 pub mod managed;

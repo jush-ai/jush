@@ -44,7 +44,7 @@ use jush_agent_transcript::DirtyRows;
 use jush_shared_types::{Block, SessionPhase};
 use tokio::sync::Notify;
 
-use super::{SessionEvent, SessionShared};
+use super::{SessionEvent, SessionShared, TurnError, cancel::TurnCancel};
 
 /// Whether a save is due and which rows it writes.
 #[derive(Debug)]
@@ -85,6 +85,21 @@ pub(crate) async fn write_if_dirty(s: &SessionShared) -> Result<(), StoreError> 
 pub(crate) async fn flush(s: &SessionShared) -> Result<(), StoreError> {
     let _turn = s.persist_gate.acquire().await;
     write_if_dirty(s).await
+}
+
+/// Only retry the input save, never a request or a tool. Failing the action
+/// here would leave a received message after the last answer without any
+/// action to process it. Never cancel an in-flight save; Stop can interrupt
+/// the wait between attempts. Cap the delay to recover within a minute.
+pub(super) async fn save_input(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
+    let mut delay = Duration::from_secs(1);
+    while let Err(error) = flush(s).await {
+        tracing::warn!(event = "input.save_failed", %error, "the turn waits for its input to be saved");
+        s.emit(SessionEvent::Error { report: error.into() });
+        cancel.guard(tokio::time::sleep(delay)).await?;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+    cancel.check()
 }
 
 /// Commits a history rewrite of the session's own, a retry, an unwind or a

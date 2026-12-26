@@ -147,7 +147,7 @@ const emit = defineEmits<{
   /** Move To: conversations or projects into the workspace `workspaceId`. */
   moveToWorkspace: [workspaceId: string, conversations: string[], projects: string[]]
   /** Stop one running pool worker conversation. */
-  stopPoolWorker: [projectId: string, conversationId: string]
+  stopPoolWorker: [projectId: string, conversationId: string, round: number]
   /** Stop all running pool workers in a project. */
   stopAllPool: [projectId: string]
   /** Ask the host to confirm leaving Worker Pool mode for `projectId`. */
@@ -619,12 +619,12 @@ function rowMenu(id: string): ContextMenuDeclaration {
     entries: () => {
       const target = byId.value.get(id)
       if (target?.pool) {
-        const poolOwner = target.pool.projectId
+        const { projectId: poolOwner, round } = target.pool
         return poolRowEntries(
-          { id: target.id, running: isRunning(target.status) },
+          { id: target.id, round, running: isRunning(target.status) },
           {
             open: () => emit('select', target.id),
-            stop: () => emit('stopPoolWorker', poolOwner, target.id),
+            stop: (worker, observed) => emit('stopPoolWorker', poolOwner, worker, observed),
             copyId: () => void copyId(target.id),
             delete: () => askDelete([target.id]),
           },
@@ -673,7 +673,7 @@ function poolFolderMenu(projectId: string): ContextMenuDeclaration {
 function stopPoolRow(id: string): void {
   const row = byId.value.get(id)
   if (row?.pool) {
-    emit('stopPoolWorker', row.pool.projectId, row.id)
+    emit('stopPoolWorker', row.pool.projectId, row.id, row.pool.round)
   }
 }
 

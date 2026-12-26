@@ -38,7 +38,9 @@
 //!   blob namespace, `blobs/<userId>/`, which nothing else removes. A Cloud's
 //!   disks stay the machine manager's.
 
-use jush_web_api_protocol::ids::{ConversationId, UserId, WorkspaceId};
+use std::collections::HashSet;
+
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId, WorkspaceId};
 use rusqlite::params;
 
 use super::StorageError;
@@ -55,52 +57,17 @@ pub struct PendingDeletion {
     pub owner: UserId,
 }
 
-impl ControlService {
-    /// Step 1 of a deletion: removes `owner`'s conversation `id` with its draft,
-    /// work, attached devices and credential requests, and records the
-    /// deletion as pending, in one transaction.
-    ///
-    /// Answers the id as the record spelled it, which names its database; none
-    /// when the owner has no such conversation, or none in `workspace` when it
-    /// names one. The usage the conversation incurred stays in the ledger: it is
-    /// the owner's account of what they used.
-    pub async fn delete_conversation(
-        &self,
-        owner: UserId,
-        id: ConversationId,
-        workspace: Option<WorkspaceId>,
-    ) -> Result<Option<ConversationId>, StorageError> {
-        self.call(move |connection, now| {
-            let transaction = connection.transaction()?;
-            let Some(record) = conversation_by_id(&transaction, &id)?.filter(|record| {
-                record.owner == owner && workspace.as_ref().is_none_or(|workspace| record.workspace == *workspace)
-            }) else {
-                return Ok(None);
-            };
-            let id = record.id;
-            // The draft, the work and the credential requests go with the
-            // record through their foreign keys; the attached devices do not
-            // cascade.
-            transaction.execute(
-                "DELETE FROM conversation_devices WHERE conversation_id = ?1",
-                [id.as_str()],
-            )?;
-            transaction.execute("DELETE FROM conversations WHERE id = ?1", [id.as_str()])?;
-            transaction.execute(
-                "INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES (?1, ?2, ?3)",
-                params![id.as_str(), owner.as_str(), now.as_millisecond()],
-            )?;
-            transaction.commit()?;
-            Ok(Some(id))
-        })
-        .await
-    }
+/// Records the shard must forget or revisit after the commit.
+pub struct Deleted {
+    pub id: ConversationId,
+    pub subagents: Vec<(ConversationId, Vec<DeviceId>)>,
+    pub released: HashSet<ConversationId>,
+}
 
-    /// Atomically deletes `owner`'s conversation `id` together with every
-    /// subagent conversation owned by `id` (`root_conversation_id = id`) in a
-    /// single transaction, recording every deleted conversation in
-    /// `conversation_deletions` and returning `(root_id, subagent_ids)` plus
-    /// the device ids each subagent held before deletion.
+impl ControlService {
+    /// Deletes the conversation and the private tree it owns. The ledger
+    /// keeps the usage. Each deleted member leaves its devices for the
+    /// shard to release, along with any surviving callers to check again.
     ///
     /// Returns `None` without modifying anything when `id` is missing, owned by
     /// someone else, or outside `workspace`.
@@ -109,7 +76,7 @@ impl ControlService {
         owner: UserId,
         id: ConversationId,
         workspace: Option<WorkspaceId>,
-    ) -> Result<Option<(ConversationId, Vec<(ConversationId, Vec<jush_web_api_protocol::ids::DeviceId>)>)>, StorageError> {
+    ) -> Result<Option<Deleted>, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
             let Some(record) = conversation_by_id(&transaction, &id)?.filter(|record| {
@@ -139,6 +106,7 @@ impl ControlService {
                 ids
             };
 
+            let mut released = HashSet::new();
             let mut deleted_subagents = Vec::with_capacity(subagent_ids.len());
             for sub_id in subagent_ids {
                 let Some(sub_rec) = conversation_by_id(&transaction, &sub_id)?.filter(|r| r.owner == owner) else {
@@ -161,7 +129,7 @@ impl ControlService {
                         let dev = decode(
                             "conversation_devices",
                             "device_id",
-                            jush_web_api_protocol::ids::DeviceId::try_from(row.get::<_, String>(0)?),
+                            DeviceId::try_from(row.get::<_, String>(0)?),
                         )?;
                         if !devices.contains(&dev) {
                             devices.push(dev);
@@ -172,10 +140,7 @@ impl ControlService {
                     "DELETE FROM conversation_devices WHERE conversation_id = ?1",
                     [canonical.as_str()],
                 )?;
-                transaction.execute(
-                    "DELETE FROM pending_wakes WHERE recipient_id = ?1 OR sender_id = ?1",
-                    [canonical.as_str()],
-                )?;
+                super::delegation::deleting(&transaction, &canonical, &mut released)?;
                 transaction.execute("DELETE FROM conversations WHERE id = ?1", [canonical.as_str()])?;
                 transaction.execute(
                     "INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES (?1, ?2, ?3)",
@@ -188,13 +153,18 @@ impl ControlService {
                 "DELETE FROM conversation_devices WHERE conversation_id = ?1",
                 [root_id.as_str()],
             )?;
+            super::delegation::deleting(&transaction, &root_id, &mut released)?;
             transaction.execute("DELETE FROM conversations WHERE id = ?1", [root_id.as_str()])?;
             transaction.execute(
                 "INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES (?1, ?2, ?3)",
                 params![root_id.as_str(), owner.as_str(), now_ms],
             )?;
             transaction.commit()?;
-            Ok(Some((root_id, deleted_subagents)))
+            released.remove(&root_id);
+            for (id, _) in &deleted_subagents {
+                released.remove(id);
+            }
+            Ok(Some(Deleted { id: root_id, subagents: deleted_subagents, released }))
         })
         .await
     }

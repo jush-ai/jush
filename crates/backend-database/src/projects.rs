@@ -99,7 +99,7 @@ impl ProjectRecord {
 /// Outcome of `ControlService::set_project_pool_workflow`.
 #[derive(Debug, Clone)]
 pub enum SetProjectPoolOutcome {
-    Updated(ProjectRecord),
+    Updated(ProjectRecord, super::delegation::ScopeChange),
     NotFound,
     InvalidInitiatingConversation,
 }
@@ -119,7 +119,7 @@ pub fn project_name(platform: RunnerPlatform, path: &str) -> String {
 /// What a project's deletion did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectDeletion {
-    Deleted,
+    Deleted(super::delegation::ScopeChange),
     /// The user has no project of the id.
     Missing,
     /// The conversations in it are not the ones the deletion held: one
@@ -315,6 +315,7 @@ impl ControlService {
             if inside != held {
                 return Ok(ProjectDeletion::Changed);
             }
+            let change = super::delegation::change_scope(&transaction, &id, None, now)?;
             for conversation in &held {
                 archive_in(&transaction, conversation, now)?;
             }
@@ -323,7 +324,7 @@ impl ControlService {
                 params![id.as_str(), now.as_millisecond()],
             )?;
             transaction.commit()?;
-            Ok(ProjectDeletion::Deleted)
+            Ok(ProjectDeletion::Deleted(change))
         })
         .await
     }
@@ -342,16 +343,19 @@ impl ControlService {
     ) -> Result<SetProjectPoolOutcome, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
-            let found: Option<String> = transaction
+            let previous: Option<Option<String>> = transaction
                 .query_row(
-                    "SELECT id FROM projects WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL",
-                    params![id.as_str(), owner.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if found.is_none() {
+                    "SELECT pool_workflow_id FROM projects WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL",
+                    params![id.as_str(), owner.as_str()], |row| row.get(0),
+                ).optional()?;
+            let Some(previous) = previous else {
                 return Ok(SetProjectPoolOutcome::NotFound);
-            }
+            };
+            let change = if previous == workflow_id {
+                super::delegation::ScopeChange::default()
+            } else {
+                super::delegation::change_scope(&transaction, &id, workflow_id.as_deref(), now)?
+            };
             transaction.execute(
                 "UPDATE projects SET pool_workflow_id = ?2 WHERE id = ?1",
                 params![id.as_str(), workflow_id.as_deref()],
@@ -386,7 +390,7 @@ impl ControlService {
                 return Ok(SetProjectPoolOutcome::NotFound);
             };
             transaction.commit()?;
-            Ok(SetProjectPoolOutcome::Updated(updated))
+            Ok(SetProjectPoolOutcome::Updated(updated, change))
         })
         .await
     }

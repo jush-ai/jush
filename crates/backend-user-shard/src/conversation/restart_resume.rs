@@ -126,6 +126,7 @@ impl Drop for Resuming<'_> {
             self.shard.agent().resuming_changed(&root_of(&self.conversation));
         }
         self.shard.mark(Part::Conversation(self.conversation.clone()));
+        self.shard.settle_rested_subagent(self.conversation.clone());
     }
 }
 
@@ -187,6 +188,7 @@ impl Shard {
     /// Takes up the user's turns a shutdown interrupted, each while it holds
     /// one of `slots`.
     async fn resume_interrupted_turns(self: Rc<Self>, slots: Arc<Semaphore>) {
+        if self.is_closing() { return }
         let services = self.services();
         let started = std::time::Instant::now();
         let marked = match services.control.interrupted_turns(self.user().clone()).await {
@@ -221,6 +223,7 @@ impl Shard {
                 // An opening reads the conversation's workflow, for which it
                 // waits up to 5 s while the device is not back yet. Read here
                 // first, it is held by the time the conversation opens.
+                shard.await_recovery(&mark.conversation).await;
                 let kept = shard.keep_before_opening(&mark.conversation);
                 if on
                     && let Ok(WorkflowChoice::Workflow { worktree, .. }) = shard.workflow_choice(&mark.conversation).await
@@ -286,14 +289,14 @@ impl Shard {
         if self.is_closing() {
             return "skipped";
         }
-        let (settled, failure) = if !on {
-            ("held", None)
+        let settled = if !on {
+            "held"
         } else if let Err(why) = self.restore_tree(&conversation).await {
             tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "the subagents the shutdown interrupted were not restored");
-            ("failed", Some(why))
+            "failed"
         } else {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "restored", "the subagents the shutdown interrupted went on");
-            ("restored", None)
+            "restored"
         };
         let outcome = match self.services().control.take_interrupted_turn(conversation.clone()).await {
             Ok(true) => settled,
@@ -307,7 +310,7 @@ impl Shard {
         // `follow_turn_end` returned early while closing, before `mark_working_trees`
         // ran) was marked `root = 0`. Settle it now if it is at rest with no live
         // children or running commands.
-        self.settle_subagent_at_rest(&conversation, failure).await;
+        self.settle_rested_subagent(conversation);
         outcome
     }
 
@@ -340,13 +343,12 @@ impl Shard {
         );
         let Some(mut resuming) = resuming else {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "held", reason = "user_preference", "a turn the shutdown interrupted waits for the user");
-            self.settle_subagent_at_rest(&conversation, None).await;
+            self.settle_rested_subagent(conversation);
             return "held";
         };
-        self.subagents().clear_direct_turn_intent(&conversation);
         let interrupted = |record: &ErrorBlock| record.code.as_deref() == Some(INTERRUPTED_CODE);
         match self
-            .resume_unfinished_turn(&conversation, interrupted, Some(RESTART_REASON))
+            .resume_unfinished_turn(&conversation, interrupted, Some(RESTART_REASON), jush_agent_session::TurnSource::Continuation)
             .await
         {
             Ok(true) => {
@@ -356,12 +358,12 @@ impl Shard {
             }
             Ok(false) => {
                 tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "skipped", reason = "not_interrupted_or_not_ours", "a marked turn was not the conversation's to resume");
-                self.settle_subagent_at_rest(&conversation, None).await;
+                self.settle_rested_subagent(conversation);
                 "skipped"
             }
             Err(why) => {
                 tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "a turn the shutdown interrupted was not resumed");
-                self.settle_subagent_at_rest(&conversation, Some(why.to_string())).await;
+                self.settle_rested_subagent(conversation);
                 "failed"
             }
         }
@@ -372,7 +374,9 @@ impl Shard {
 /// shard resumes its own in the background, so the start waits for none.
 pub async fn resume_after_restart(control: &ControlService, shards: &Shards) -> Result<(), StorageError> {
     let slots = Arc::new(Semaphore::new(at_once()));
-    for owner in control.interrupted_turn_owners().await? {
+    let mut owners: HashSet<_> = control.interrupted_turn_owners().await?.into_iter().collect();
+    owners.extend(control.delegation_owners().await?);
+    for owner in owners {
         let slots = slots.clone();
         let handed = shards.of(&owner).adopt(|shard| shard.resume_interrupted_turns(slots)).await;
         if handed.is_err() {

@@ -18,6 +18,7 @@
 
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
+use jush_backend_database::deletions::Deleted;
 use jush_backend_device_access::access::Leaving;
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
@@ -135,7 +136,7 @@ impl Shard {
             }
         }
         let lifecycle = self.lifecycle().acquire().await;
-        let Some((id, deleted_subagents)) = services
+        let Some(Deleted { id, subagents: deleted_subagents, released }) = services
             .control
             .delete_conversation_with_subagents(self.user().clone(), record.id, workspace.cloned())
             .await?
@@ -146,8 +147,12 @@ impl Shard {
             if let Some(pid) = self.subagents().pool_project_of(sub_id) {
                 pool_projects_affected.insert(pid);
             }
+            self.subagents().forget(sub_id);
         }
         self.subagents().forget(&id);
+        for parent in released {
+            self.settle_parent_if_waiting(&parent);
+        }
         // Collect schedule ids of deleted subagents before forgetting them.
         let mut sub_schedules = Vec::new();
         for (sub_id, _) in &deleted_subagents {
@@ -181,7 +186,6 @@ impl Shard {
         access.tell_release(&id, &devices, true);
         // Stop, close, and clean up every deleted subagent with its own devices.
         for (sub_id, sub_devices) in &deleted_subagents {
-            self.subagents().forget(sub_id);
             let sub_root = root_of(sub_id);
             let sub_stopped = match self.agent().tree(&sub_root) {
                 Some(tree) => Some(tree.interrupt("the parent conversation was deleted").await),

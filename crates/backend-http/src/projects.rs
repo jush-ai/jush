@@ -100,12 +100,18 @@ pub(super) async fn stop_all_pool(
     Ok(Json(PoolStopAllAnswer { stopped }))
 }
 
+#[derive(Deserialize)]
+pub(super) struct PoolStopQuery {
+    round: Option<u64>,
+}
+
 /// `POST /projects/{id}/pool/{conversationId}/stop`: abort one running pool
 /// worker conversation in this project.
 pub(super) async fn stop_pool_worker(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path((id, conversation_id)): Path<(String, String)>,
+    Query(query): Query<PoolStopQuery>,
 ) -> Result<StatusCode, ApiError> {
     let id = project_id(id)?;
     let conversation_id = jush_web_api_protocol::ids::ConversationId::try_from(conversation_id)
@@ -114,7 +120,7 @@ pub(super) async fn stop_pool_worker(
         .shards
         .of(&user.id)
         .call(move |shard, _| async move {
-            shard.stop_pool_worker(&id, &conversation_id).await
+            shard.stop_pool_worker(&id, &conversation_id, query.round).await
         })
         .await?;
     result.map_err(pool_error)?;

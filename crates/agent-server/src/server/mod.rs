@@ -653,6 +653,21 @@ impl<H: DeviceResolver> AgentServer<H> {
         tree.wake(wake).await
     }
 
+    /// Before replacing a stopped assignment, make its cancellation durable.
+    /// A closed tree need not start a provider to drain its old queue.
+    pub async fn finish_stop(&self, root: &NodeId) -> Result<(), StoreError> {
+        let _turn = self.opening.acquire(root.clone()).await;
+        if let Some(tree) = self.tree(root) {
+            return tree.root().session().flush().await;
+        }
+        let store = (self.deps.stores)(root);
+        let session = store.session_store(root);
+        if let Some(mut checkpoint) = session.load().await? {
+            tree::cancel_input(&*session, &mut checkpoint).await?;
+        }
+        Ok(())
+    }
+
     /// Aborts the root session and all shells of `root`'s open tree, if open.
     pub async fn abort_root_completely(&self, root: &NodeId) {
         // One that is opening read what it goes on with before this.

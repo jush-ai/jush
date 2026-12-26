@@ -342,7 +342,6 @@ impl Shard {
         _node: &NodeId,
         message: &dyn Fn(&NodeId) -> AgentMessage,
     ) -> Result<WakeReceipt, String> {
-        self.subagents().clear_direct_turn_intent(conversation);
         let root = root_of(conversation);
         if self.agent().tree(&root).is_none() {
             // Counted before the open, so the close waits for it before the
@@ -428,6 +427,8 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &Nod
             sender_node: sender.node.clone(),
             notice: None,
             kind: WakeKind::Conversation,
+            sender_round: None,
+            report: None,
         };
         shard
             .services()

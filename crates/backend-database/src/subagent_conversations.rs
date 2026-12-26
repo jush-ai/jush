@@ -1,10 +1,6 @@
-//! Control-database records for subagent conversations.
-//!
-//! Every subagent is a first-class conversation (`conversations` + its own
-//! SQLite database) linked by one row in `subagent_conversations` naming its
-//! originating top-level conversation (`root_conversation_id`), immediate
-//! spawner (`spawner_conversation_id`), project (`project_id`), workflow
-//! (`workflow_id`), and immutable 1-based `number`.
+//! A member's home, settings and current status. Its private parent and
+//! branch never change on a loan. The current assignment is a projection of
+//! the round that `delegation` admitted, not a second copy of its address.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -16,15 +12,15 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use super::StorageError;
 use super::columns::{decode, instant, json, to_json, workflow_columns};
 use super::control::ControlService;
+use super::delegation::{self, Caller, Dispatch, Opening, RoundId};
 use super::conversation_index::{ConversationRecord, TargetColumns, inherit_devices, target_row, title_row};
 use super::schedules::count_from_now_in;
 use super::selection::Selection;
 
 const TABLE: &str = "subagent_conversations";
 
-pub(crate) const SUBAGENT_COLUMNS: &str = "conversation_id, root_conversation_id, spawner_conversation_id,
-    project_id, workflow_id, number, started_by_block_id, forked_from_number, profile,
-    can_spawn, web_search, context_limit, instructions, round, started_at, ended_at, outcome, error";
+pub(crate) const MEMBERS: &str = "(SELECT sc.*, r.caller_id, r.caller_round, r.origin, r.source, r.first_input
+    FROM subagent_conversations sc JOIN subagent_rounds r USING (conversation_id, round))";
 
 /// The ids of the subagents archived, restored and deleted with the
 /// conversation `?1`: all that came from it but the workers of their project's
@@ -73,16 +69,19 @@ impl SubagentOutcome {
     }
 }
 
-/// One row of `subagent_conversations`.
+/// A member and the assignment it is on or last finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentConversationRecord {
     pub conversation_id: ConversationId,
     pub root_conversation_id: Option<ConversationId>,
-    pub spawner_conversation_id: Option<ConversationId>,
+    pub private_parent_id: Option<ConversationId>,
+    pub private_origin: Option<BlockId>,
+    pub caller: Option<Caller>,
+    pub first_input: Option<jush_shared_types::TurnId>,
+    pub unproven: bool,
     pub project_id: Option<ProjectId>,
     pub workflow_id: Option<String>,
     pub number: u64,
-    pub started_by_block_id: Option<BlockId>,
     pub forked_from_number: Option<u64>,
     pub profile: Option<String>,
     pub can_spawn: bool,
@@ -97,6 +96,14 @@ pub struct SubagentConversationRecord {
 }
 
 impl SubagentConversationRecord {
+    pub fn id(&self) -> RoundId {
+        RoundId { conversation: self.conversation_id.clone(), round: self.round }
+    }
+
+    pub fn caller_id(&self) -> Option<&ConversationId> {
+        self.caller.as_ref().map(|caller| &caller.conversation)
+    }
+
     pub fn is_running(&self) -> bool {
         self.ended_at.is_none()
     }
@@ -123,14 +130,10 @@ fn listed_in(
     params: impl Params,
 ) -> Result<Vec<ListedSubagent>, StorageError> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT sc.conversation_id, sc.root_conversation_id, sc.spawner_conversation_id,
-                sc.project_id, sc.workflow_id, sc.number, sc.started_by_block_id,
-                sc.forked_from_number, sc.profile, sc.can_spawn, sc.web_search,
-                sc.context_limit, sc.instructions, sc.round, sc.started_at, sc.ended_at,
-                sc.outcome, sc.error,
+        "SELECT sc.*,
                 c.title, c.title_origin, c.model, c.target_kind, c.target_device_id,
                 c.target_path, c.target_project_id, c.target_worktree_name, c.target_worktree_path
-         FROM {TABLE} sc JOIN conversations c ON c.id = sc.conversation_id
+         FROM {MEMBERS} sc JOIN conversations c ON c.id = sc.conversation_id
          WHERE {filter}"
     ))?;
     let mut rows = statement.query(params)?;
@@ -176,7 +179,7 @@ pub struct NewSubagentConversation {
     /// spawns another pool worker after its original root conversation was
     /// deleted).
     pub root_conversation_id: Option<ConversationId>,
-    pub spawner_conversation_id: ConversationId,
+    pub dispatch: Dispatch,
     pub project_id: Option<ProjectId>,
     pub workflow_id: Option<String>,
     /// When `Some((project_id, workflow_id))`, atomically verifies that the
@@ -184,7 +187,6 @@ pub struct NewSubagentConversation {
     pub expected_pool_workflow: Option<(ProjectId, String)>,
     /// Optional global `max_live` cap checked atomically in the transaction.
     pub max_live: Option<usize>,
-    pub started_by_block_id: Option<BlockId>,
     pub forked_from_number: Option<u64>,
     pub profile: Option<String>,
     pub can_spawn: bool,
@@ -202,18 +204,11 @@ pub struct SubagentSetupUpdate {
     pub context_limit: Option<u64>,
     pub instructions: Option<String>,
     pub model: Option<ModelSelection>,
-    /// When `Some`, updates `spawner_conversation_id` on reopen.
-    pub spawner_conversation_id: Option<ConversationId>,
-    /// When `Some`, updates `started_by_block_id` on reopen.
-    pub started_by_block_id: Option<BlockId>,
     /// When `Some((project_id, expected_pool_workflow))`, reopening fails with
     /// `ReopenSubagent::PoolChanged` unless `project_id`'s active
     /// `pool_workflow_id` matches `expected_pool_workflow` (and is not deleted
     /// when `expected_pool_workflow` is `Some`).
     pub expected_pool: Option<(ProjectId, Option<String>)>,
-    /// When the turn that opens the round began, where one runs already; now
-    /// otherwise.
-    pub began: Option<Timestamp>,
 }
 
 /// Outcome of `ControlService::reopen_subagent_conversation`.
@@ -222,6 +217,8 @@ pub enum ReopenSubagent {
     Reopened(SubagentConversationRecord),
     NotEnded,
     PoolChanged,
+    CallerUnavailable,
+    LimitReached { limit: usize },
 }
 
 pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, StorageError> {
@@ -245,9 +242,19 @@ pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, 
             .get::<_, Option<String>>("root_conversation_id")?
             .map(|id| decode(TABLE, "root_conversation_id", ConversationId::try_from(id)))
             .transpose()?,
-        spawner_conversation_id: row
-            .get::<_, Option<String>>("spawner_conversation_id")?
-            .map(|id| decode(TABLE, "spawner_conversation_id", ConversationId::try_from(id)))
+        private_parent_id: row
+            .get::<_, Option<String>>("private_parent_id")?
+            .map(|id| decode(TABLE, "private_parent_id", ConversationId::try_from(id)))
+            .transpose()?,
+        private_origin: row
+            .get::<_, Option<String>>("private_origin")?
+            .map(|id| decode(TABLE, "private_origin", BlockId::try_from(id)))
+            .transpose()?,
+        caller: delegation::caller(row)?,
+        unproven: row.get::<_, String>("source")? == "unproven",
+        first_input: row
+            .get::<_, Option<String>>("first_input")?
+            .map(|id| decode("subagent_rounds", "first_input", jush_shared_types::TurnId::try_from(id)))
             .transpose()?,
         project_id: row
             .get::<_, Option<String>>("project_id")?
@@ -255,10 +262,6 @@ pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, 
             .transpose()?,
         workflow_id: row.get("workflow_id")?,
         number: decode(TABLE, "number", u64::try_from(row.get::<_, i64>("number")?))?,
-        started_by_block_id: row
-            .get::<_, Option<String>>("started_by_block_id")?
-            .map(|id| decode(TABLE, "started_by_block_id", BlockId::try_from(id)))
-            .transpose()?,
         forked_from_number: row
             .get::<_, Option<i64>>("forked_from_number")?
             .map(|n| decode(TABLE, "forked_from_number", u64::try_from(n)))
@@ -288,7 +291,7 @@ pub(crate) fn subagent_by_id_in(
 ) -> Result<Option<SubagentConversationRecord>, StorageError> {
     connection
         .prepare_cached(&format!(
-            "SELECT {SUBAGENT_COLUMNS} FROM {TABLE} WHERE conversation_id = ?1"
+            "SELECT * FROM {MEMBERS} WHERE conversation_id = ?1"
         ))?
         .query_row([id.as_str()], |row| Ok(subagent_row(row)))
         .optional()?
@@ -513,46 +516,11 @@ impl ControlService {
                 false
             };
 
-            if let Some(limit) = new.max_live {
-                let live: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM subagent_conversations sc
-                     JOIN conversations c ON c.id = sc.conversation_id
-                     WHERE c.user_id = ?1 AND sc.ended_at IS NULL",
-                    [new.owner.as_str()],
-                    |row| row.get(0),
-                )?;
-                let live_usize = usize::try_from(live).unwrap_or(0);
-                if live_usize >= limit {
-                    return Ok(SubagentCreation::LimitReached {
-                        live: live_usize,
-                        limit,
-                    });
-                }
+            if !delegation::admits(&tx, &new.dispatch, &new.owner)? {
+                return Ok(SubagentCreation::SpawnerEnded);
             }
-
-            // Check spawner liveness.
-            let spawner_sub: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT ended_at FROM subagent_conversations WHERE conversation_id = ?1",
-                    [new.spawner_conversation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match spawner_sub {
-                Some(Some(_)) => return Ok(SubagentCreation::SpawnerEnded),
-                Some(None) => {}
-                None => {
-                    let spawner_archived: Option<Option<i64>> = tx
-                        .query_row(
-                            "SELECT archived_at FROM conversations WHERE id = ?1",
-                            [new.spawner_conversation_id.as_str()],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if !matches!(spawner_archived, Some(None)) {
-                        return Ok(SubagentCreation::RootUnavailable);
-                    }
-                }
+            if let Some((live, limit)) = delegation::at_limit(&tx, &new.owner, new.max_live)? {
+                return Ok(SubagentCreation::LimitReached { live, limit });
             }
 
             // Check root availability: outside pool mode, root must exist and be
@@ -627,8 +595,8 @@ impl ControlService {
 
             tx.execute(
                 "INSERT INTO subagent_conversations (
-                    conversation_id, root_conversation_id, spawner_conversation_id,
-                    project_id, workflow_id, number, started_by_block_id, forked_from_number,
+                    conversation_id, root_conversation_id, private_parent_id,
+                    project_id, workflow_id, number, private_origin, forked_from_number,
                     profile, can_spawn, web_search, context_limit, instructions,
                     round, started_at, ended_at, outcome, error
                  ) VALUES (
@@ -640,11 +608,11 @@ impl ControlService {
                 params![
                     new.id.as_str(),
                     new.root_conversation_id.as_ref().map(ConversationId::as_str),
-                    new.spawner_conversation_id.as_str(),
+                    new.dispatch.caller.conversation.as_str(),
                     new.project_id.as_ref().map(ProjectId::as_str),
                     new.workflow_id.as_deref(),
                     i64::try_from(number).unwrap_or(i64::MAX),
-                    new.started_by_block_id.as_ref().map(BlockId::as_str),
+                    new.dispatch.caller.origin.as_ref().map(BlockId::as_str),
                     new.forked_from_number.and_then(|n| i64::try_from(n).ok()),
                     new.profile.as_deref(),
                     i64::from(new.can_spawn),
@@ -655,7 +623,8 @@ impl ControlService {
                 ],
             )?;
 
-            inherit_devices(&tx, &new.spawner_conversation_id, &new.id, now)?;
+            delegation::record_dispatch(&tx, &new.id, 1, number, &new.dispatch)?;
+            inherit_devices(&tx, &new.dispatch.caller.conversation, &new.id, now)?;
 
             let subagent = subagent_by_id_in(&tx, &new.id)?.ok_or_else(|| StorageError::Corrupt {
                 table: TABLE,
@@ -801,7 +770,7 @@ impl ControlService {
         self.call(move |connection, _| {
             let Some(sub) = connection
                 .prepare_cached(&format!(
-                    "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                    "SELECT * FROM {MEMBERS}
                      WHERE root_conversation_id = ?1 AND number = ?2"
                 ))?
                 .query_row(
@@ -828,24 +797,7 @@ impl ControlService {
         spawner_id: ConversationId,
     ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            listed_in(connection, "sc.spawner_conversation_id = ?1 ORDER BY sc.number", [spawner_id.as_str()])
-        })
-        .await
-    }
-
-    /// Lists all currently running (`ended_at IS NULL`) subagent records across
-    /// the entire server (used at startup to check for live `running_commands`).
-    pub async fn all_running_subagents(&self) -> Result<Vec<SubagentConversationRecord>, StorageError> {
-        self.call(move |connection, _| {
-            let mut stmt = connection.prepare(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE} WHERE ended_at IS NULL"
-            ))?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(subagent_row(row)?);
-            }
-            Ok(out)
+            listed_in(connection, "sc.private_parent_id = ?1 ORDER BY sc.number", [spawner_id.as_str()])
         })
         .await
     }
@@ -857,12 +809,7 @@ impl ControlService {
     ) -> Result<Vec<SubagentConversationRecord>, StorageError> {
         self.call(move |connection, _| {
             let mut stmt = connection.prepare(&format!(
-                "SELECT sc.conversation_id, sc.root_conversation_id, sc.spawner_conversation_id,
-                        sc.project_id, sc.workflow_id, sc.number, sc.started_by_block_id,
-                        sc.forked_from_number, sc.profile, sc.can_spawn, sc.web_search,
-                        sc.context_limit, sc.instructions, sc.round, sc.started_at,
-                        sc.ended_at, sc.outcome, sc.error
-                 FROM {TABLE} sc
+                "SELECT sc.* FROM {MEMBERS} sc
                  JOIN conversations c ON c.id = sc.conversation_id
                  WHERE c.user_id = ?1 AND sc.ended_at IS NULL"
             ))?;
@@ -898,8 +845,9 @@ impl ControlService {
     ) -> Result<Vec<SubagentConversationRecord>, StorageError> {
         self.call(move |connection, _| {
             let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
-                 WHERE spawner_conversation_id = ?1 AND ended_at IS NULL
+                "SELECT * FROM {MEMBERS}
+                 WHERE caller_id = ?1 AND source != 'unproven' AND ended_at IS NULL
+                   AND caller_round IS (SELECT round FROM subagent_conversations WHERE conversation_id = ?1 AND ended_at IS NULL)
                  ORDER BY number ASC"
             ))?;
             let mut rows = stmt.query([spawner_id.as_str()])?;
@@ -919,7 +867,7 @@ impl ControlService {
     ) -> Result<Vec<SubagentConversationRecord>, StorageError> {
         self.call(move |connection, _| {
             let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                "SELECT * FROM {MEMBERS}
                  WHERE root_conversation_id = ?1 AND ended_at IS NULL
                  ORDER BY number ASC"
             ))?;
@@ -1028,7 +976,7 @@ impl ControlService {
         self.call(move |connection, _| {
             let sub = connection
                 .prepare_cached(&format!(
-                    "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                    "SELECT * FROM {MEMBERS}
                      WHERE project_id = ?1 AND workflow_id = ?2 AND number = ?3
                      ORDER BY (ended_at IS NULL) DESC, started_at DESC, conversation_id ASC
                      LIMIT 1"
@@ -1066,7 +1014,7 @@ impl ControlService {
         self.call(move |connection, _| {
             let sub = connection
                 .prepare_cached(&format!(
-                    "SELECT {SUBAGENT_COLUMNS} FROM {TABLE}
+                    "SELECT * FROM {MEMBERS}
                      WHERE project_id = ?1 AND workflow_id = ?2 AND conversation_id = ?3"
                 ))?
                 .query_row(
@@ -1148,7 +1096,7 @@ impl ControlService {
         .await
     }
 
-    /// Computes nesting depth of `id` by walking `spawner_conversation_id` up
+    /// Computes nesting depth of `id` by walking `private_parent_id` up
     /// to a top-level conversation (depth 0 for top-level, 1 for direct child, etc.).
     pub async fn subagent_depth(&self, id: ConversationId) -> Result<usize, StorageError> {
         self.call(move |connection, _| {
@@ -1160,7 +1108,7 @@ impl ControlService {
                     break;
                 };
                 depth += 1;
-                let Some(spawner) = sub.spawner_conversation_id else {
+                let Some(spawner) = sub.private_parent_id else {
                     break;
                 };
                 current = spawner;
@@ -1176,11 +1124,19 @@ impl ControlService {
     /// schedules of one that was stopped count from now.
     pub async fn reopen_subagent_conversation(
         &self,
-        id: ConversationId,
+        observed: RoundId,
+        opening: Opening,
         update: SubagentSetupUpdate,
     ) -> Result<ReopenSubagent, StorageError> {
         self.call(move |connection, now| {
             let tx = connection.transaction()?;
+            let id = observed.conversation;
+            let Some(previous) = subagent_by_id_in(&tx, &id)? else {
+                return Ok(ReopenSubagent::NotEnded);
+            };
+            if previous.is_running() || previous.round != observed.round {
+                return Ok(ReopenSubagent::NotEnded);
+            }
             if let Some((ref pid, ref expected_wf)) = update.expected_pool {
                 let row: Option<(Option<String>, Option<i64>)> = tx
                     .query_row(
@@ -1199,9 +1155,10 @@ impl ControlService {
                 }
             }
             let now_ms = now.as_millisecond();
-            let stopped = subagent_by_id_in(&tx, &id)?
-                .is_some_and(|ended| ended.outcome == Some(SubagentOutcome::Aborted));
-            if stopped {
+            if let Some(refusal) = delegation::open_in(&tx, &previous, &opening)? {
+                return Ok(refusal);
+            }
+            if previous.outcome == Some(SubagentOutcome::Aborted) {
                 count_from_now_in(&tx, &id, now)?;
             }
             let changed = tx.execute(
@@ -1215,25 +1172,22 @@ impl ControlService {
                      can_spawn = ?4,
                      web_search = ?5,
                      context_limit = ?6,
-                     instructions = ?7,
-                     spawner_conversation_id = COALESCE(?8, spawner_conversation_id),
-                     started_by_block_id = COALESCE(?9, started_by_block_id)
+                     instructions = ?7
                  WHERE conversation_id = ?1 AND ended_at IS NOT NULL",
                 params![
                     id.as_str(),
-                    update.began.map_or(now_ms, Timestamp::as_millisecond),
+                    now_ms,
                     update.profile.as_deref(),
                     i64::from(update.can_spawn),
                     i64::from(update.web_search),
                     update.context_limit.and_then(|n| i64::try_from(n).ok()),
                     update.instructions.as_deref(),
-                    update.spawner_conversation_id.as_ref().map(ConversationId::as_str),
-                    update.started_by_block_id.as_ref().map(BlockId::as_str),
                 ],
             )?;
             if changed == 0 {
                 return Ok(ReopenSubagent::NotEnded);
             }
+            delegation::release_chain(&tx, previous.id())?;
             if let Some(model) = &update.model {
                 tx.execute(
                     "UPDATE conversations SET model = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1287,85 +1241,6 @@ impl ControlService {
         .await
     }
 
-    /// Stamps `ended_at`, `outcome`, and optional `error` only while the
-    /// subagent is still running (`ended_at IS NULL`). Returns `Some` if it
-    /// transitioned from running to ended.
-    pub async fn end_subagent_conversation(
-        &self,
-        id: ConversationId,
-        outcome: SubagentOutcome,
-        error: Option<String>,
-    ) -> Result<Option<SubagentConversationRecord>, StorageError> {
-        self.call(move |connection, now| {
-            let tx = connection.transaction()?;
-            let err_val = match outcome {
-                SubagentOutcome::Error => Some(error.unwrap_or_else(|| "the subagent failed".to_owned())),
-                SubagentOutcome::Completed | SubagentOutcome::Aborted => None,
-            };
-            let changed = tx.execute(
-                "UPDATE subagent_conversations
-                 SET ended_at = ?2, outcome = ?3, error = ?4
-                 WHERE conversation_id = ?1 AND ended_at IS NULL",
-                params![id.as_str(), now.as_millisecond(), outcome.as_str(), err_val.as_deref()],
-            )?;
-            if changed == 0 {
-                return Ok(None);
-            }
-            let updated = subagent_by_id_in(&tx, &id)?;
-            tx.commit()?;
-            Ok(updated)
-        })
-        .await
-    }
-
-    /// Reconciles stale running subagents on startup: any subagent with
-    /// `ended_at IS NULL` whose conversation is not in `keep_running` (e.g.
-    /// `interrupted_turns` waiting to resume) is marked aborted.
-    pub async fn reconcile_stale_subagents(
-        &self,
-        keep_running: HashSet<ConversationId>,
-    ) -> Result<Vec<SubagentConversationRecord>, StorageError> {
-        self.call(move |connection, now| {
-            let tx = connection.transaction()?;
-            let mut stmt = tx.prepare(&format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM {TABLE} WHERE ended_at IS NULL"
-            ))?;
-            let mut rows = stmt.query([])?;
-            let mut stale = Vec::new();
-            while let Some(row) = rows.next()? {
-                let rec = subagent_row(row)?;
-                if !keep_running.contains(&rec.conversation_id) {
-                    stale.push(rec);
-                }
-            }
-            drop(rows);
-            drop(stmt);
-            let now_ms = now.as_millisecond();
-            let mut closed = Vec::with_capacity(stale.len());
-            for rec in stale {
-                tx.execute(
-                    "UPDATE subagent_conversations
-                     SET ended_at = ?2, outcome = 'aborted', error = NULL
-                     WHERE conversation_id = ?1 AND ended_at IS NULL",
-                    params![rec.conversation_id.as_str(), now_ms],
-                )?;
-                if let Some(updated) = subagent_by_id_in(&tx, &rec.conversation_id)? {
-                    insert_subagent_completion_wake_in(
-                        &tx,
-                        &updated,
-                        jush_shared_types::CompletionOutcome::Aborted,
-                        String::new(),
-                        now,
-                    )?;
-                    closed.push(updated);
-                }
-            }
-            tx.commit()?;
-            Ok(closed)
-        })
-        .await
-    }
-
     /// Lists all subagent conversation IDs directly or indirectly owned by
     /// `root_id` (used when deleting a non-pool conversation).
     pub async fn root_subagent_ids(&self, root_id: ConversationId) -> Result<Vec<ConversationId>, StorageError> {
@@ -1388,95 +1263,3 @@ impl ControlService {
     }
 
 }
-
-/// Persists a `WakeKind::Subagent` completion notice into `pending_wakes`
-/// inside an existing control transaction, escalating from an ended/missing
-/// intermediate spawner to the root conversation so the spawner never hangs
-/// after a crash or legacy extraction.
-pub(crate) fn insert_subagent_completion_wake_in(
-    tx: &Transaction<'_>,
-    ended: &SubagentConversationRecord,
-    outcome: jush_shared_types::CompletionOutcome,
-    content: String,
-    now: Timestamp,
-) -> Result<(), StorageError> {
-    let mut recipient_conv = None;
-    let mut cursor = ended.spawner_conversation_id.clone();
-    let mut seen = HashSet::new();
-    while let Some(candidate) = cursor {
-        if !seen.insert(candidate.clone()) {
-            break;
-        }
-        match subagent_by_id_in(tx, &candidate)? {
-            None => {
-                recipient_conv = Some(candidate);
-                break;
-            }
-            Some(parent_sub) if parent_sub.is_running() => {
-                recipient_conv = Some(candidate);
-                break;
-            }
-            Some(parent_sub) => {
-                cursor = parent_sub
-                    .spawner_conversation_id
-                    .or(parent_sub.root_conversation_id);
-            }
-        }
-    }
-    let Some(sender_conv) = recipient_conv.or_else(|| ended.root_conversation_id.clone()) else {
-        return Ok(());
-    };
-    let sender_exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
-        [sender_conv.as_str()],
-        |row| row.get(0),
-    )?;
-    if !sender_exists {
-        return Ok(());
-    }
-    let title: String = tx
-        .query_row(
-            "SELECT title FROM conversations WHERE id = ?1",
-            [ended.conversation_id.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or_default();
-    let child_node = jush_shared_types::NodeId::try_from(ended.conversation_id.as_str().to_owned())
-        .expect("ConversationId is a valid NodeId");
-    let sender_node = jush_shared_types::NodeId::try_from(sender_conv.as_str().to_owned())
-        .expect("ConversationId is a valid NodeId");
-    let completion_id = jush_shared_types::CompletionId {
-        child: child_node.clone(),
-        round: ended.round,
-    };
-    let notice = jush_shared_types::AgentMessage {
-        id: completion_id.block_id(),
-        sender: Some(jush_shared_types::Sender {
-            id: child_node,
-            number: ended.number,
-            description: title,
-            round: ended.round,
-            conversation: None,
-        }),
-        recipient_id: sender_node.clone(),
-        timestamp: ended.ended_at.unwrap_or(now),
-        content,
-        event: jush_shared_types::AgentMessageEvent::Completion { outcome },
-        origin: ended.started_by_block_id.clone(),
-    };
-    tx.execute(
-        "INSERT OR IGNORE INTO pending_wakes
-            (recipient_id, message_id, sender_id, sender_node, notice, recipient_node, wake_kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'subagent')",
-        params![
-            ended.conversation_id.as_str(),
-            notice.id.as_str(),
-            sender_conv.as_str(),
-            sender_node.as_str(),
-            to_json(&notice),
-        ],
-    )?;
-    Ok(())
-}
-

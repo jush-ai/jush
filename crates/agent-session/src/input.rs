@@ -213,6 +213,10 @@ impl InputQueue {
             .collect()
     }
 
+    pub(super) fn has_wake(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry, Input::Agent(input) if input.message.can_reopen()))
+    }
+
     pub(super) fn has_agent_input(&self) -> bool {
         self.entries
             .iter()

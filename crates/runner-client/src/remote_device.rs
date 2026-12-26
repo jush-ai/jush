@@ -180,6 +180,7 @@ impl RemoteDevice {
             "a command's job started"
         );
         let origin = Rc::new(JobOrigin {
+            invoking_job: job.invoking_job.unwrap_or_else(|| id.clone()),
             device: self.0.key.clone(),
             context: job.context.clone(),
             caller: job.caller.clone(),
@@ -252,6 +253,7 @@ impl RemoteDevice {
         };
         let origin = context.map(|context| {
             Rc::new(JobOrigin {
+                invoking_job: id.clone(),
                 device: self.0.key.clone(),
                 context,
                 caller,
@@ -1105,6 +1107,8 @@ pub enum Look {
 
 /// A job to start.
 pub struct JobStart {
+    /// A piped shell continues the invoking command, not a second assignment.
+    pub invoking_job: Option<String>,
     /// Its id, from [`RemoteDevice::job_id`].
     pub id: String,
     pub script: String,

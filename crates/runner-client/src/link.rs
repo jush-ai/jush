@@ -231,6 +231,8 @@ pub struct DirectAdmission {
 /// Whose a job is, recorded when it starts and read by its calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobOrigin {
+    /// The shell job that owns the command, also across `device shell` hops.
+    pub invoking_job: String,
     /// The device that started the job.
     pub device: DeviceKey,
     /// What the job's declared commands receive.

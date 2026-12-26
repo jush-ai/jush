@@ -674,9 +674,9 @@ impl<H: DeviceResolver> Connection<H> {
                 }
                 return true;
             }
-            ClientFrame::AbortSubagent { subagent_id } => {
+            ClientFrame::AbortSubagent { subagent_id, round } => {
                 if let Some(coordinator) = self.server.coordinator() {
-                    coordinator.abort_one_for_user(tree.root().id(), &subagent_id).await;
+                    coordinator.abort_one_for_user(tree.root().id(), &subagent_id, round).await;
                 }
                 return true;
             }

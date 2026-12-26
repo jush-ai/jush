@@ -53,6 +53,8 @@ import type { DraftMessage, MessageFiles } from '../agent/comments/comments'
 export interface ContextMenuEntry {
   /** What tells the row from the others when its label may repeat, such as a workspace's ID; the label otherwise. */
   id?: string
+  /** A replacement target cannot take an action offered when the menu opened. */
+  target?: string
   icon?: Component
   label: TitleText
   shortcut?: string

@@ -827,8 +827,8 @@ export class ConversationClient {
   }
 
   /** Stops one live subagent with its subtree. */
-  abortSubagent(subagentId: string): void {
-    this.sendFrame({ type: 'abort_subagent', subagentId })
+  abortSubagent(subagentId: string, round: number): void {
+    this.sendFrame({ type: 'abort_subagent', subagentId, round })
   }
 
   /** Stops a running command, whose final status arrives as `shell_output`; answers whether a lane was there to tell. */

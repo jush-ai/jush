@@ -700,6 +700,7 @@ impl RemoteShellEnvironment {
             .options
             .device
             .start_job(JobStart {
+                invoking_job: None,
                 id: id.to_owned(),
                 script: request.script,
                 cwd,

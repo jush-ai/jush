@@ -227,7 +227,7 @@ impl Shard {
             }
         }
         match self
-            .resume_unfinished_turn(conversation, |failed| &failed.id == error, None)
+            .resume_unfinished_turn(conversation, |failed| &failed.id == error, None, jush_agent_session::TurnSource::Wake)
             .await
         {
             Ok(true) => tracing::info!(event = "failed_turn_retry.settled", %conversation, turn = %error, outcome = "resumed", "a failed turn resumed at its retry time"),
@@ -255,6 +255,7 @@ impl Shard {
         conversation: &ConversationId,
         ended: impl Fn(&ErrorBlock) -> bool,
         reason: Option<&str>,
+        source: jush_agent_session::TurnSource,
     ) -> Result<bool, String> {
         self.restore_tree(conversation).await?;
         let _files = self
@@ -287,7 +288,7 @@ impl Shard {
         // The action reports its course to the conversation's pages as
         // events; a refusal means the session is closing.
         session
-            .resume(reason)
+            .resume_automatically(reason, source)
             .map_err(|refusal| refusal.to_string())?;
         Ok(true)
     }

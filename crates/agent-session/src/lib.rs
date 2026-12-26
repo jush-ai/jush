@@ -127,7 +127,7 @@ pub use editing::{
 pub use retry::RetryPolicy;
 pub use window::{LatestPage, latest_page};
 pub use runtime::{
-    Arrival, Arrived, CallCommand, CommandLook, ContextMeta, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt,
+    Arrival, Arrived, CallCommand, CommandLook, ContextMeta, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt, TurnSource,
     StepOutcomes, ToolEffect, ToolFailure, ToolInvocation, ToolOutcome,
 };
 
@@ -1199,8 +1199,17 @@ impl AgentSession {
         self.shared.update(|core| {
             core.admit(ActionKind::Resume {
                 reason: reason.map(str::to_owned),
+                source: TurnSource::User,
             })
         })
+    }
+
+    /// A resume the product requested, not a user's direct assignment.
+    pub fn resume_automatically(&self, reason: Option<&str>, source: TurnSource) -> Result<ActionHandle, AdmissionError> {
+        self.shared.update(|core| core.admit(ActionKind::Resume {
+            reason: reason.map(str::to_owned),
+            source,
+        }))
     }
 
     /// The estimate of the next request with the window in use. It reads
@@ -1553,31 +1562,6 @@ impl AgentSession {
             None => self.shared.store.last_of(Kind::Clear, end).await?,
         };
         Ok(clear.is_none_or(|clear| position > clear))
-    }
-
-    /// The latest call still executing: the one a command it runs, such as
-    /// `jush agent`, acts for, so a child it starts belongs to that call's
-    /// branch.
-    pub fn executing_call(&self) -> Option<BlockId> {
-        self.shared.read(|core| {
-            core.transcript.blocks().iter().rev().find_map(|block| match block {
-                Block::ToolCall(call) if call.status == jush_shared_types::ToolCallStatus::Executing => {
-                    Some(call.id.clone())
-                }
-                _ => None,
-            })
-        })
-    }
-
-    /// Finds the transcript `BlockId` of the tool call whose provider
-    /// `tool_use_id` matches `tool_use_id`.
-    pub fn call_block_id(&self, tool_use_id: &str) -> Option<BlockId> {
-        self.shared.read(|core| {
-            core.transcript.blocks().iter().rev().find_map(|block| match block {
-                Block::ToolCall(call) if call.tool_use_id == tool_use_id => Some(call.id.clone()),
-                _ => None,
-            })
-        })
     }
 
     /// A Fork's seed from this live session, through the completed text `end`

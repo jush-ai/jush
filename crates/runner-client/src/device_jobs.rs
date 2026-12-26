@@ -442,6 +442,18 @@ impl DeviceJobs {
         }
     }
 
+    /// A reconnect can establish an end even when no command survived
+    /// to claim it. Absence, including a device still away, proves nothing.
+    pub fn ended_unclaimed(&self, id: &str) -> bool {
+        self.0.borrow().jobs.get(id).is_some_and(|job| job.parked && job.shared.ended().is_some())
+    }
+
+    /// Only after the index has committed its removal. A concurrent claim
+    /// transfers responsibility to the command instead.
+    pub fn forget_unclaimed_end(&self, id: &str) {
+        if self.ended_unclaimed(id) { self.forget(id); }
+    }
+
     /// Forgets the job `id`, whose start failed.
     pub(crate) fn forget(&self, id: &str) {
         self.0.borrow_mut().jobs.remove(id);

@@ -1324,6 +1324,7 @@ async fn run_on_device(
                 );
             }
             let start = JobStart {
+                invoking_job: Some(invocation.job_id.clone()),
                 id: jush_runner_client::RemoteDevice::job_id(),
                 script,
                 cwd: target.path.clone(),

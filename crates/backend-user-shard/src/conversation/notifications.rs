@@ -68,9 +68,7 @@ use std::time::Duration;
 use jush_agent_session::{EndedTurn, TurnOutcome};
 use jush_backend_database::push::StoredPushSubscription;
 use jush_backend_database::{StorageError, tree};
-use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
-use jush_shared_types::BlockId;
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::credential_requests::CredentialRequestId;
 use jush_web_api_protocol::push::{ANSWER_START_CHARS, IN_USE_MINUTES, PushMessage};
@@ -99,9 +97,6 @@ struct PageSays {
 /// What the shard keeps for the notifications of its conversations.
 #[derive(Default)]
 pub(crate) struct Notifications {
-    /// Each conversation whose tree works, with the block that ended its
-    /// latest ended turn when the work started.
-    working: RefCell<HashMap<ConversationId, Option<BlockId>>>,
     pages: Pages,
     /// The number the next page's synchronization channel is known by.
     next_page: Cell<u64>,
@@ -215,89 +210,23 @@ impl Shard {
         &self.notifications
     }
 
-    /// Whether the conversation's tree works on something whose rest
-    /// `follow_turn_end` has yet to judge.
-    pub(crate) fn rest_pending(&self, conversation: &ConversationId) -> bool {
-        self.notifications.working.borrow().contains_key(conversation)
+    pub(super) fn unshown_end(
+        &self, conversation: &ConversationId, ends: Vec<jush_agent_session::AskedTurnEnd>,
+    ) -> Option<EndedTurn> {
+        let taken = ends.len();
+        let asked = self.shown_turns().unshown(conversation, ends);
+        if taken > 0 && asked.is_none() {
+            tracing::info!(event = "conversation.turn_end_shown", %conversation, "an ACP client shows the ends of the turns it asked for");
+        }
+        asked.map(|asked| asked.end)
     }
 
-    /// Follows the conversation's status: as its tree starts to run, notes
-    /// the turn that had ended last; as it rests after work that ended a
-    /// turn, runs the schedules that wait for it to finish
-    /// (`Shard::fire_done`), and notifies of the latest turn the user is to
-    /// hear of that ended since and no ACP client shows, unless the user stopped
-    /// the last one. Called on each change of the tree's status.
-    pub(crate) fn follow_turn_end(&self, conversation: &ConversationId) {
-        if self.is_closing() {
-            return;
-        }
-        let tree = self.agent().tree(&root_of(conversation));
-        let mut working = self.notifications.working.borrow_mut();
-        match tree {
-            Some(tree) if tree.is_running() => {
-                working
-                    .entry(conversation.clone())
-                    .or_insert_with(|| tree.root().session().ended_turn());
-            }
-            // A tree no longer loaded did not end a turn as it closed.
-            None => {
-                working.remove(conversation);
-            }
-            Some(tree) => {
-                // Keep waiting while this conversation still has live child
-                // subagents: it is not truly at rest until its children settle.
-                if self.subagents().has_live_children_sync(conversation) {
-                    return;
-                }
-                let is_subagent = tree.is_subagent() || self.subagents().parents_of(conversation).is_some();
-                let session = tree.root().session();
-                // Taken at every rest, whatever follows, so a turn is
-                // notified of at most once, and only at the rest after it.
-                // A turn an ACP client shows is the client's, as a page in
-                // front of the user shows it.
-                let ends = session.take_turn_ends_asked_by_user();
-                let taken = ends.len();
-                let asked = self.shown_turns().unshown(conversation, ends);
-                if taken > 0 && asked.is_none() {
-                    tracing::info!(event = "conversation.turn_end_shown", %conversation, "an ACP client shows the ends of the turns it asked for");
-                }
-                let Some(before) = working.remove(conversation) else {
-                    return;
-                };
-                let ended = session.ended_turn_result().filter(|last| before.as_ref() != Some(&last.id));
-                let Some(last) = ended else {
-                    // A turn stopped before the model answered leaves no end,
-                    // and its subagent rests all the same.
-                    if is_subagent {
-                        self.settle_rested_subagent(conversation.clone());
-                    }
-                    return;
-                };
-                let error = match last.outcome {
-                    TurnOutcome::Failed => session.failed_turn().map(|failure| failure.message),
-                    _ => None,
-                };
-                self.fire_done(conversation, last.clone(), error.clone());
-                self.settle_wakes_at_rest(conversation, last.clone(), error.clone());
-                if is_subagent {
-                    self.on_subagent_rest(conversation.clone(), last, error);
-                    return;
-                }
-                // A turn the user stopped last says the user was there.
-                if last.outcome == TurnOutcome::Stopped {
-                    return;
-                }
-                let Some(ended) = asked.map(|asked| asked.end) else {
-                    return;
-                };
-                let this = self.this();
-                let conversation = conversation.clone();
-                self.tasks().spawn_local(async move {
-                    this.mark_asked_end(&conversation, &ended).await;
-                    this.notify_turn_end(conversation, ended).await;
-                });
-            }
-        }
+    pub(super) fn announce_end(&self, conversation: ConversationId, ended: EndedTurn) {
+        let this = self.this();
+        self.tasks().spawn_local(async move {
+            this.mark_asked_end(&conversation, &ended).await;
+            this.notify_turn_end(conversation, ended).await;
+        });
     }
 
     /// Keeps `ended` on the conversation's row, which marks it unread until

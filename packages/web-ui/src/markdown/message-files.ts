@@ -195,10 +195,7 @@ export function messageLinkMenu(
   const open = () => link.click()
   if (link.matches('[data-agent-link][role="button"]') && agents) {
     const number = Number(link.getAttribute('data-agent-link'))
-    return () => agentMenu(
-      { number, running: agents.find(number)?.run?.phase === 'running' },
-      { open, stop: () => agents.stop(number) },
-    )
+    return () => agentMenu({ number, run: agents.find(number)?.run ?? null }, { open, stop: agents.stop })
   }
   if (link.matches('a[data-commit-link]')) {
     const target = commitTarget(link)

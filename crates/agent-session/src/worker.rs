@@ -53,7 +53,7 @@ pub(crate) async fn run(session: Weak<SessionShared>, work: Rc<Notify>) {
         loop {
             while let Some(started) = s.update(|core| core.take_started()) {
                 // The action's lines carry its turn, and no other.
-                let span = tracing::info_span!(parent: &s.span, "turn", turn = %started.turn);
+                let span = tracing::info_span!(parent: &s.span, "turn", turn = %s.read(SessionCore::turn));
                 run_action(&s, started).instrument(span).await;
             }
             // Idle now: what was asked to ready ahead is readied, unless an
@@ -70,19 +70,14 @@ pub(crate) async fn run(session: Weak<SessionShared>, work: Rc<Notify>) {
 }
 
 async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
-    let StartedAction {
-        kind,
-        turn,
-        cancel,
-        reply,
-    } = started;
+    let StartedAction { kind, cancel, reply } = started;
     // What the turn's end held reaches clients with the action's end, the
     // phase it leaves included, however the action ends.
     let _end = ReleaseEvents(s);
     // A turn uses the conversation, or stops, fails or changes its model
     // before any answer could report again: the idle compaction the last
     // answer set is no longer due. A compaction reports when it ends.
-    if !matches!(kind, ActionKind::Compact { .. }) {
+    if !matches!(kind.as_ref(), ActionKind::Compact { .. }) {
         s.emit(SessionEvent::IdleCompactionDue { due: None });
     }
     let lease = cancel.guard(s.runtime.enter_action()).await;
@@ -90,7 +85,7 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
         Ok(_) => execute(s, &kind, &cancel).await,
         Err(_) => Err(TurnError::Cancelled),
     };
-    if matches!(kind, ActionKind::Switch { .. }) {
+    if matches!(kind.as_ref(), ActionKind::Switch { .. }) {
         end_switch(s, &cancel, body, reply).await;
         drop(lease);
         s.update(|core| core.start_next());
@@ -103,7 +98,7 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     {
         // Dispose writes the final checkpoint: it says the turn was running,
         // or it holds the message again when its turn had not begun.
-        let interrupted = s.update(|core| core.shut_down(kind, &turn));
+        let interrupted = s.update(SessionCore::shut_down);
         cancel.acknowledge(false);
         if let Some(reply) = reply {
             let end = if interrupted {
@@ -194,6 +189,14 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     });
 }
 
+pub(super) async fn begin_turn(
+    s: &SessionShared, cancel: &TurnCancel, source: super::TurnSource,
+) -> Result<bool, TurnError> {
+    let turn = s.read(SessionCore::turn);
+    cancel.guard(s.runtime.begin_turn(turn, source)).await?
+        .map_err(|why| TurnError::refused(AgentCode::AgentEnded, why))
+}
+
 async fn execute(
     s: &Rc<SessionShared>,
     kind: &ActionKind,
@@ -203,29 +206,42 @@ async fn execute(
         // The input is written before a recorded switch lands, so a switch
         // that fails or is stopped ends a turn that holds it.
         ActionKind::Send { content, comments, schedule } => {
+            let source = if schedule.is_some() {
+                super::TurnSource::Wake
+            } else if s.read(SessionCore::turn).is_dispatch() {
+                super::TurnSource::Dispatch
+            } else {
+                super::TurnSource::User
+            };
+            let save = begin_turn(s, cancel, source).await?;
             let preamble = cancel.guard(s.runtime.preamble()).await?;
             s.update(|core| {
                 let turn = core.turn();
                 core.push_user(turn, content.clone(), comments.clone(), preamble, schedule.clone());
             });
+            if save {
+                persist::save_input(s, cancel).await?;
+            }
             turn::apply_switch(s, cancel).await?;
             compaction::preflight(s, cancel).await?;
             turn::run(s, cancel).await
         }
         ActionKind::Continue => {
-            let Some(agent_message) = s.update(|core| core.open_continuation()) else {
+            let Some(source) = s.update(SessionCore::continuation_source) else {
                 // What woke it was taken by an earlier action.
                 return Ok(());
             };
-            if agent_message {
-                persist::flush(s).await?;
+            let save = begin_turn(s, cancel, source).await?;
+            let Some(agent_message) = s.update(SessionCore::open_continuation) else { return Ok(()) };
+            if save || agent_message {
+                persist::save_input(s, cancel).await?;
             }
             turn::apply_switch(s, cancel).await?;
             compaction::preflight(s, cancel).await?;
             turn::run(s, cancel).await
         }
         ActionKind::Retry => retry(s, cancel).await,
-        ActionKind::Resume { reason } => resume(s, cancel, reason.clone()).await,
+        ActionKind::Resume { reason, source } => resume(s, cancel, reason.clone(), *source).await,
         ActionKind::Edit => editing::run(s, cancel).await,
         ActionKind::Switch { target, to } => editing::switch(s, cancel, target, *to).await,
         ActionKind::Clear => {
@@ -312,13 +328,13 @@ async fn retry(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnErr
         s.update(SessionCore::reset_audio_eviction);
         rewind.turn
     };
-    rerun(s, cancel, turn).await
+    rerun(s, cancel, turn, super::TurnSource::User).await
 }
 
 /// Runs `turn` again from its input, which is the history's last turn.
-async fn rerun(s: &Rc<SessionShared>, cancel: &TurnCancel, turn: TurnId) -> Result<(), TurnError> {
+async fn rerun(s: &Rc<SessionShared>, cancel: &TurnCancel, turn: TurnId, source: super::TurnSource) -> Result<(), TurnError> {
     s.update(|core| core.take_over_turn(turn));
-    cancel.check()?;
+    begin_turn(s, cancel, source).await?;
     turn::apply_switch(s, cancel).await?;
     compaction::preflight(s, cancel).await?;
     turn::run(s, cancel).await
@@ -335,6 +351,7 @@ async fn resume(
     s: &Rc<SessionShared>,
     cancel: &TurnCancel,
     mut reason: Option<String>,
+    source: super::TurnSource,
 ) -> Result<(), TurnError> {
     let (point, resumed_turn_started_at) = {
         let _turn = s.persist_gate.acquire().await;
@@ -377,8 +394,9 @@ async fn resume(
         (point, started_at)
     };
     if let Some(turn) = point.rerun {
-        return rerun(s, cancel, turn).await;
+        return rerun(s, cancel, turn, source).await;
     }
+    let save = begin_turn(s, cancel, source).await?;
     // A stop that came during the save is recorded after the published
     // rewrite, and no `resume` block without a turn is left.
     cancel.check()?;
@@ -390,6 +408,9 @@ async fn resume(
     });
     turn::apply_switch(s, cancel).await?;
     s.update(|core| core.push_resume(reason));
+    if save {
+        persist::save_input(s, cancel).await?;
+    }
     compaction::preflight(s, cancel).await?;
     turn::run(s, cancel).await
 }

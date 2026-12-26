@@ -33,7 +33,7 @@ use std::{fmt, str::FromStr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockId, MAX_SAFE_INTEGER, NodeId, Timestamp, is_blank};
+use crate::{BlockId, MAX_SAFE_INTEGER, NodeId, Timestamp, TurnId, is_blank};
 
 /// A message between agents. The supervisor supplies the sender from the
 /// invoking node, so a model cannot impersonate another sender.
@@ -74,6 +74,36 @@ pub struct AgentMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(custom(comes_from_its_sender(&self.sender)))]
     pub origin: Option<BlockId>,
+}
+
+// A dispatch and an append must still be distinguishable from messages
+// that can start a new assignment after a queue is restored.
+const DISPATCH_PREFIX: &str = "dispatch:";
+const APPEND_PREFIX: &str = "agent:";
+
+impl TurnId {
+    pub fn dispatch(nonce: &str) -> Self {
+        Self::try_from(format!("{DISPATCH_PREFIX}{nonce}")).expect("a dispatch ID is not empty")
+    }
+
+    pub fn is_dispatch(&self) -> bool {
+        self.as_str().starts_with(DISPATCH_PREFIX)
+    }
+}
+
+impl AgentMessage {
+    pub fn append_id(job: &str, invocation: &str) -> BlockId {
+        BlockId::try_from(format!("{APPEND_PREFIX}{job}:{invocation}")).expect("an append ID is not empty")
+    }
+
+    /// A message to an existing assignment can continue it, not start one.
+    pub fn can_reopen(&self) -> bool {
+        match self.event {
+            AgentMessageEvent::Message {} => !self.id.as_str().starts_with(APPEND_PREFIX),
+            AgentMessageEvent::Completion { .. } => self.sender.as_ref().is_some_and(|sender| sender.conversation.is_some()),
+            _ => true,
+        }
+    }
 }
 
 /// Who sent an agent message.

@@ -1036,6 +1036,7 @@ async fn run_plugin(
         _ => panic!("args must be a JSON object"),
     };
     let invocation = RpcInvocation {
+        job_id: "job-1".to_owned(),
         path: path.iter().map(|s| (*s).to_owned()).collect(),
         argv: path.iter().map(|s| (*s).to_owned()).collect(),
         args,

@@ -456,10 +456,10 @@ export const useResources = defineStore('resources', () => {
   }
 
   /** Aborts a single running worker in a project's Worker Pool. */
-  async function stopPoolWorker(projectId: string, conversationId: string): Promise<void> {
+  async function stopPoolWorker(projectId: string, conversationId: string, round: number): Promise<void> {
     try {
       await apiRequest(
-        `/projects/${encodeURIComponent(projectId)}/pool/${encodeURIComponent(conversationId)}/stop`,
+        `/projects/${encodeURIComponent(projectId)}/pool/${encodeURIComponent(conversationId)}/stop?round=${round}`,
         {
           method: 'POST',
           signal: controller.signal,

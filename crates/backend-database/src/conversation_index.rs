@@ -369,7 +369,9 @@ const CONVERSATION_COLUMNS: &str = concat!(
      sc.workflow_id AS pool_workflow_id,
      sc.number AS pool_number,
      sc.profile AS pool_profile,
-     sc.spawner_conversation_id AS pool_spawner_conversation_id,
+     sc.round AS pool_round,
+     (SELECT caller_id FROM subagent_rounds
+       WHERE conversation_id = sc.conversation_id AND round = sc.round AND source != 'unproven') AS pool_spawner_conversation_id,
      sc.ended_at AS pool_ended_at,
      sc.outcome AS pool_outcome,
      sc.error AS pool_error"
@@ -1319,6 +1321,7 @@ fn pool_from_joined_row(row: &Row<'_>) -> Result<Option<PoolMemberSummary>, Stor
         workflow_id,
         number: decode(TABLE, "number", u64::try_from(number))?,
         profile,
+        round: decode(TABLE, "round", u64::try_from(row.get::<_, i64>("pool_round")?))?,
         spawner_conversation_id: spawner_conv
             .map(|id| decode(TABLE, "spawner_conversation_id", ConversationId::try_from(id)))
             .transpose()?,

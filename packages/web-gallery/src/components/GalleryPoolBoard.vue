@@ -24,6 +24,7 @@ const poolAgents = ref<PoolAgentView[]>([
     conversationId: 'pool-worker-1',
     title: 'Update cookie parser',
     profile: 'implementer',
+    round: 1,
     running: true,
     working: true,
     startedAt: ago(142_000),
@@ -33,6 +34,7 @@ const poolAgents = ref<PoolAgentView[]>([
     conversationId: 'pool-worker-2',
     title: 'Verify logout redirect',
     profile: 'reviewer',
+    round: 1,
     running: true,
     working: false,
     startedAt: ago(64_000),
@@ -53,6 +55,7 @@ const poolAgents = ref<PoolAgentView[]>([
     conversationId: 'pool-worker-6',
     title: 'Start OAuth fixture server',
     profile: 'tester',
+    round: 1,
     running: true,
     working: true,
     startedAt: ago(95_000),
@@ -96,8 +99,8 @@ const flow = useTurnFlow({
 const session = flow.state
 const messageFiles = useMessageFiles()
 
-function stopWorker(conversationId: string): void {
-  const target = poolAgents.value.find((agent) => agent.conversationId === conversationId)
+function stopWorker(conversationId: string, round: number): void {
+  const target = poolAgents.value.find((agent) => agent.conversationId === conversationId && agent.round === round)
   if (!target) return
   target.running = false
   target.working = false
@@ -114,7 +117,7 @@ function stopWorker(conversationId: string): void {
       :files="messageFiles()"
       :board="board"
       :pool-mode="true"
-      :pool-member="{ projectId: 'p-aurora', workflowId: 'build-pool', number: 4, profile: 'implementer' }"
+      :pool-member="{ projectId: 'p-aurora', workflowId: 'build-pool', number: 4, round: 1, profile: 'implementer' }"
       :pool-agents="poolAgents"
       :listed="{ pinned: false }"
       has-provider

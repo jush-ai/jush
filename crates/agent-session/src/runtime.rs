@@ -63,7 +63,23 @@ impl SystemPrompt {
     }
 }
 
+/// Why the session is about to infer. Only an accepted action asks; a
+/// command finishing or a completion notice cannot start a new assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnSource {
+    Dispatch,
+    User,
+    Wake,
+    Continuation,
+}
+
 pub trait SessionRuntime {
+    /// Enter the accepted turn before running it. True asks the session to
+    /// save the opening input before the first inference.
+    fn begin_turn(&self, _turn: TurnId, _source: TurnSource) -> LocalBoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Waits for the tree's admission and holds it while one action runs.
     fn enter_action(&self) -> LocalBoxFuture<'_, GateLease>;
 

@@ -16,7 +16,7 @@ use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
     BoardSchema, CapabilityRecord, ContextChoice, InstructionEntry, ModelSelection, NodeId,
-    ProviderModel, THINKING_OFF, Timestamp, TurnId, WorkflowChoice,
+    ProviderModel, THINKING_OFF, TurnId, WorkflowChoice,
 };
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
@@ -442,6 +442,15 @@ pub trait SubagentSource {
     }
 }
 
+/// On restore, a stop can have committed before the session canceled
+/// its queue. A normal end leaves that queue intact.
+#[derive(Debug, Clone)]
+pub enum AgentRound {
+    Running(jush_agent_store::CommandScope),
+    Ended,
+    Stopped,
+}
+
 /// Root-node setup applied to a conversation that is a subagent.
 #[derive(Debug, Clone)]
 pub struct AgentRootSetup {
@@ -457,9 +466,7 @@ pub struct AgentRootSetup {
     pub context_limit: Option<u32>,
     /// Model selection resolved from the profile (if any).
     pub model: Option<ModelSelection>,
-    /// When the round the subagent works on began; none once it has ended. A
-    /// command that started before ended with the round it started in.
-    pub works_since: Option<Timestamp>,
+    pub round: AgentRound,
 }
 
 /// Result of `jush agent spawn`.
@@ -544,9 +551,23 @@ pub struct AgentAborted {
     pub conversation_id: String,
 }
 
+/// A single invocation of a delegation command, not the shell that ran it.
+#[derive(Debug, Clone)]
+pub struct AgentCall {
+    pub job: String,
+    pub invocation: String,
+    pub origin: Option<jush_shared_types::BlockId>,
+    pub resumed: bool,
+}
+
 /// Unified subagent orchestration implemented once by the product shard for
 /// independent subagent conversations.
 pub trait AgentCoordinator {
+    /// Bind an accepted turn to the member's assignment before inference.
+    fn begin_turn<'a>(
+        &'a self, root: &'a NodeId, turn: TurnId, source: jush_agent_session::TurnSource,
+    ) -> LocalBoxFuture<'a, Result<(), String>>;
+
     /// Returns the root setup for `root` when `root` is a subagent conversation;
     /// `Ok(None)` for top-level conversations.
     fn root_setup<'a>(
@@ -558,7 +579,7 @@ pub trait AgentCoordinator {
     fn spawn<'a>(
         &'a self,
         caller: &'a NodeId,
-        started_by: Option<jush_shared_types::BlockId>,
+        call: AgentCall,
         prompt: String,
         profile: Option<String>,
         description: Option<String>,
@@ -569,7 +590,7 @@ pub trait AgentCoordinator {
     fn send<'a>(
         &'a self,
         caller: &'a NodeId,
-        started_by: Option<jush_shared_types::BlockId>,
+        call: AgentCall,
         target: String,
         message: String,
         profile: Option<String>,
@@ -593,6 +614,7 @@ pub trait AgentCoordinator {
     fn abort<'a>(
         &'a self,
         caller: &'a NodeId,
+        call: AgentCall,
         targets: Vec<String>,
     ) -> LocalBoxFuture<'a, Result<Vec<AgentAborted>, String>>;
 
@@ -611,6 +633,7 @@ pub trait AgentCoordinator {
         &'a self,
         root: &'a NodeId,
         subagent_id: &'a NodeId,
+        round: Option<u64>,
     ) -> LocalBoxFuture<'a, ()>;
 
     /// Whether `root` currently has any live conversation-scoped subagents

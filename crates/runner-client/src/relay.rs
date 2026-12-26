@@ -429,6 +429,7 @@ async fn run(
     };
     link.send(&pipes).map_err(|error| error.to_string())?;
     let invocation = RpcInvocation {
+        job_id: origin.invoking_job.clone(),
         call_id: call.call_id.clone(),
         resumed: call.resumed,
         path: call.path,

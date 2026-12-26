@@ -510,6 +510,9 @@ CREATE TABLE pending_wakes (
   notice       TEXT,
   recipient_node TEXT,
   wake_kind    TEXT NOT NULL DEFAULT 'conversation' CHECK (wake_kind IN ('conversation', 'subagent')),
+  sender_round INTEGER CHECK (sender_round >= 1),
+  report TEXT CHECK (report IN ('prepare', 'ready', 'unproven')),
+  dispatch_site TEXT,
   PRIMARY KEY (recipient_id, message_id)
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
@@ -635,9 +638,13 @@ CREATE TABLE running_jobs (
   job_id          TEXT PRIMARY KEY,
   device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  sent            INTEGER NOT NULL DEFAULT 1 CHECK (sent IN (0, 1))
+  sent            INTEGER NOT NULL DEFAULT 1 CHECK (sent IN (0, 1)),
+  round INTEGER CHECK (round >= 1),
+  delegation TEXT NOT NULL DEFAULT 'current' CHECK (delegation IN ('current', 'expired', 'unproven')),
+  command_id TEXT
 ) STRICT;
 CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
+CREATE INDEX running_jobs_of_round ON running_jobs (conversation_id, round);
 
 -- A device attached to a conversation, which goes by its device's name; the
 -- row id keeps the order of devices attached at one time.
@@ -1216,16 +1223,16 @@ CREATE TABLE project_board_rows (
 CREATE INDEX project_board_rows_order ON project_board_rows (project_id, workflow_id, position);
 
 -- Subagent metadata linking an independent agent conversation to its
--- originating top-level conversation, immediate spawner, project, and workflow
+-- originating top-level conversation, private parent, project, and workflow
 -- (`crates/backend-database/src/subagent_conversations.rs`).
 CREATE TABLE subagent_conversations (
   conversation_id         TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
   root_conversation_id    TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
-  spawner_conversation_id TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
+  private_parent_id       TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
   project_id              TEXT COLLATE NOCASE REFERENCES projects (id) ON DELETE SET NULL,
   workflow_id             TEXT,
   number                  INTEGER NOT NULL CHECK (number >= 1),
-  started_by_block_id     TEXT,
+  private_origin          TEXT,
   forked_from_number      INTEGER CHECK (forked_from_number >= 1),
   profile                 TEXT,
   can_spawn               INTEGER NOT NULL DEFAULT 0 CHECK (can_spawn IN (0, 1)),
@@ -1249,9 +1256,38 @@ CREATE INDEX subagent_conversations_project_number
 CREATE INDEX subagent_conversations_project_workflow
   ON subagent_conversations (project_id, workflow_id, ended_at, number)
   WHERE project_id IS NOT NULL;
-CREATE INDEX subagent_conversations_spawner_live
-  ON subagent_conversations (spawner_conversation_id)
-  WHERE ended_at IS NULL AND spawner_conversation_id IS NOT NULL;
+CREATE INDEX subagent_conversations_private_parent
+  ON subagent_conversations (private_parent_id) WHERE private_parent_id IS NOT NULL;
 CREATE INDEX subagent_conversations_live
   ON subagent_conversations (ended_at)
   WHERE ended_at IS NULL;
+
+-- A return address outlives its caller's current assignment. The initial
+-- message stays here until the assignment ends. A direct round has no
+-- caller; an unproven legacy address is for inspection only.
+CREATE TABLE subagent_rounds (
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES subagent_conversations (conversation_id) ON DELETE CASCADE,
+  round           INTEGER NOT NULL CHECK (round >= 1),
+  caller_id       TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
+  caller_round    INTEGER CHECK (caller_round >= 1),
+  origin          TEXT,
+  first_input     TEXT,
+  prompt          TEXT,
+  source          TEXT NOT NULL CHECK (source IN ('dispatch', 'direct', 'wake', 'unproven')),
+  PRIMARY KEY (conversation_id, round)
+) STRICT;
+CREATE INDEX subagent_rounds_by_caller ON subagent_rounds (caller_id, caller_round)
+  WHERE caller_id IS NOT NULL;
+
+-- A runner can repeat an invocation while its job is outstanding. One job
+-- can issue several commands, even from the very same shell call.
+CREATE TABLE delegation_receipts (
+  job_id          TEXT NOT NULL REFERENCES running_jobs (job_id) ON DELETE CASCADE,
+  invocation_id   TEXT NOT NULL,
+  -- Deleting the target must not let a retry create its replacement.
+  target_id       TEXT NOT NULL COLLATE NOCASE,
+  number          INTEGER NOT NULL,
+  operation       TEXT NOT NULL CHECK (operation IN ('spawn', 'reopen', 'appending', 'append', 'abort')),
+  target_round    INTEGER CHECK (target_round >= 1),
+  PRIMARY KEY (job_id, invocation_id)
+) STRICT;

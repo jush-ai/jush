@@ -37,7 +37,7 @@ use jush_shared_types::{NodeId, is_blank, trim};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use jush_agent_tools::{AgentListRow, AgentShown, AgentToolSnapshot};
+use jush_agent_tools::{AgentCall, AgentListRow, AgentShown, AgentToolSnapshot};
 use jush_shared_types::Timestamp;
 use jush_shared_types::output::{Cell, Fields, Table};
 
@@ -799,8 +799,7 @@ pub(super) struct Invoked<H: DeviceResolver, A> {
     pub(super) tree: Rc<Tree<H>>,
     /// The node whose job runs the command.
     pub(super) caller: NodeId,
-    /// The `tool_use_id` of the `shell` call that started this job.
-    pub(super) call: String,
+    delegation: AgentCall,
     /// The invoking shell's directory, which a relative path an argument
     /// names is read against.
     pub(super) cwd: String,
@@ -839,11 +838,17 @@ where
             let tree = server
                 .tree(&root)
                 .ok_or_else(|| RpcError::Failed(format!("the conversation {root} is not open")))?;
+            let delegation = AgentCall {
+                job: call.invocation.job_id.clone(),
+                invocation: call.invocation.call_id.clone(),
+                origin: tree.root().session().call_block(&job.tool_use_id),
+                resumed: call.invocation.resumed,
+            };
             let invoked = Invoked {
+                delegation,
                 server,
                 tree,
                 caller: job.node,
-                call: job.tool_use_id,
                 cwd: call.invocation.cwd.clone(),
                 command: call.invocation.path.join(" "),
                 json: call.invocation.json,
@@ -865,14 +870,10 @@ async fn spawn<H: DeviceResolver>(
     let Some(coordinator) = call.server.coordinator() else {
         return fail("subagents are not supported by this product");
     };
-    let session = call.tree.root().session();
-    let started_by = session
-        .call_block_id(&call.call)
-        .or_else(|| session.executing_call());
     match coordinator
         .spawn(
             &call.caller,
-            started_by,
+            call.delegation,
             prompt.to_owned(),
             call.args.profile,
             call.args.description,
@@ -906,13 +907,9 @@ async fn send<H: DeviceResolver>(call: Invoked<H, SendArgs>, port: RpcPort) -> R
     let Some(coordinator) = call.server.coordinator() else {
         return fail("subagents are not supported by this product");
     };
-    let session = call.tree.root().session();
-    let started_by = session
-        .call_block_id(&call.call)
-        .or_else(|| session.executing_call());
     let message = trim(&call.args.message).to_owned();
     match coordinator
-        .send(&call.caller, started_by, call.args.id, message, call.args.profile)
+        .send(&call.caller, call.delegation, call.args.id, message, call.args.profile)
         .await
     {
         Ok(sent) if call.json => {
@@ -940,8 +937,12 @@ async fn abort<H: DeviceResolver>(
         return fail("subagents are not supported by this product");
     };
     let mut failed = false;
-    for target in &call.args.id {
-        match coordinator.abort(&call.caller, vec![target.clone()]).await {
+    for (index, target) in call.args.id.iter().enumerate() {
+        let mut command = call.delegation.clone();
+        if !command.invocation.is_empty() {
+            command.invocation.push_str(&format!(":{index}"));
+        }
+        match coordinator.abort(&call.caller, command, vec![target.clone()]).await {
             Ok(aborted) if !aborted.is_empty() => {
                 let first_number = aborted[0].number;
                 if call.json {
