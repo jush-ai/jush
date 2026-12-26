@@ -25,13 +25,14 @@ pub struct InterruptedTurn {
 impl ControlService {
     /// Marks the conversation as one whose work the shutdown is about to
     /// interrupt: its root's running turn when `root`, else only its
-    /// subagents'. A conversation that is gone is not marked.
+    /// subagents'. A conversation that is gone is not marked, and one still
+    /// marked by an earlier shutdown keeps its root's.
     pub async fn mark_interrupted_turn(&self, conversation: ConversationId, root: bool) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
                 "INSERT INTO interrupted_turns (conversation_id, root)
                    SELECT id, ?2 FROM conversations WHERE id = ?1
-                   ON CONFLICT (conversation_id) DO NOTHING",
+                   ON CONFLICT (conversation_id) DO UPDATE SET root = MAX(root, excluded.root)",
                 rusqlite::params![conversation.as_str(), root],
             )?;
             Ok(())
@@ -61,14 +62,14 @@ impl ControlService {
         .await
     }
 
-    /// `owner`'s marked conversations.
+    /// `owner`'s marked conversations, the last changed first.
     pub async fn interrupted_turns(&self, owner: UserId) -> Result<Vec<InterruptedTurn>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare(
                 "SELECT interrupted_turns.conversation_id, interrupted_turns.root FROM interrupted_turns
                    JOIN conversations ON conversations.id = interrupted_turns.conversation_id
                    WHERE conversations.user_id = ?1
-                   ORDER BY interrupted_turns.conversation_id",
+                   ORDER BY conversations.updated_at DESC, interrupted_turns.conversation_id",
             )?;
             let mut rows = statement.query([owner.as_str()])?;
             let mut marked = Vec::new();

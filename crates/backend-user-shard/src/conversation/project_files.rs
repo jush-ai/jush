@@ -14,6 +14,8 @@
 //! search finds them (`device_workflows`), and the page reads what is stored at
 //! once.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
 use jush_agent_server::instructions::ProjectFile;
@@ -44,6 +46,25 @@ pub(crate) struct ProjectFiles {
     /// What each plugin's searches found: of each conversation directory,
     /// and of each device's home, which the conversations on it share.
     pub(crate) plugins: Kept<(PluginId, Searched), Value>,
+    /// The conversations about to open ([`Shard::keep_before_opening`]).
+    opening: RefCell<HashSet<ConversationId>>,
+}
+
+/// A conversation about to open, which keeps what it reads as an open one does
+/// while this lives; afterwards only if it opened.
+pub(crate) struct KeptBeforeOpening<'a> {
+    shard: &'a Shard,
+    conversation: ConversationId,
+}
+
+impl Drop for KeptBeforeOpening<'_> {
+    fn drop(&mut self) {
+        let files = self.shard.project_files();
+        files.opening.borrow_mut().remove(&self.conversation);
+        if !self.shard.keeps_project_files(&self.conversation) {
+            files.release(&self.conversation);
+        }
+    }
 }
 
 /// What a plugin's search reads on a conversation's primary device.
@@ -141,6 +162,7 @@ impl ProjectFiles {
             instructions,
             workflows,
             plugins,
+            opening: RefCell::default(),
         }
     }
 
@@ -178,7 +200,7 @@ pub(crate) struct KeptAt {
     project_directory: Option<String>,
     /// Whether it is in a project.
     in_project: bool,
-    /// Whether its tree is loaded.
+    /// Whether its tree is loaded, or about to be.
     loaded: bool,
 }
 
@@ -199,6 +221,20 @@ impl KeptAt {
 }
 
 impl Shard {
+    /// Has the conversation `id` keep what it reads from now on, so that what
+    /// it waited for before it opens is there when it does.
+    pub(crate) fn keep_before_opening(&self, id: &ConversationId) -> KeptBeforeOpening<'_> {
+        self.project_files().opening.borrow_mut().insert(id.clone());
+        KeptBeforeOpening { shard: self, conversation: id.clone() }
+    }
+
+    /// Whether the conversation `id` keeps the project files it reads: its
+    /// tree is loaded, or about to be.
+    pub(crate) fn keeps_project_files(&self, id: &ConversationId) -> bool {
+        self.agent().tree(&jush_backend_device_access::root_of(id)).is_some()
+            || self.project_files().opening.borrow().contains(id)
+    }
+
     /// Where the conversation `id`'s project files are kept, read without
     /// reaching its device.
     async fn kept_at(&self, id: &ConversationId) -> Result<KeptAt, DeviceAccessError> {
@@ -214,7 +250,7 @@ impl Shard {
             directory: target.path().to_owned(),
             project_directory,
             in_project: matches!(target, ExecutionTarget::Project { .. }),
-            loaded: self.agent().tree(&jush_backend_device_access::root_of(id)).is_some(),
+            loaded: self.keeps_project_files(id),
         })
     }
 

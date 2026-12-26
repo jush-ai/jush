@@ -24,6 +24,10 @@
 //!   does not.
 //! - A crash marks nothing: its turn waits for the user, so a turn that brought
 //!   the backend down cannot bring it down again.
+//! - Only a few of all users' open at a time ([`at_once`]), so the pages'
+//!   requests go on meanwhile: of a user's that wait for no device any more,
+//!   the last changed first. A page that opens a conversation opens its tree
+//!   at once, whether or not its turn to resume has come.
 //! - The start takes each mark before it acts on it, so a turn is resumed once
 //!   for each shutdown that interrupted it.
 //! - Its children come back with the tree, as a restored tree brings them,
@@ -41,28 +45,44 @@
 //!
 //! The restore may wait many seconds, such as for the runner of the
 //! conversation's device to come back and its running commands to be taken
-//! up. Meanwhile the conversation's status is `resuming`, from the moment its
-//! mark is taken with the preference on until its resume settles, so no page
-//! shows as failed a turn Jush is about to run. The shard holds the set in
-//! memory alone, since it lasts no longer than the process.
+//! up, and others may open first. Meanwhile the conversation's status is
+//! `resuming`, from the moment the marks are read with the preference on until
+//! its resume settles, so no page shows as failed a turn Jush is about to run.
+//! The shard holds the set in memory alone, since it lasts no longer than the
+//! process.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
 use jush_backend_device_access::{conversation_of, root_of};
 use jush_backend_page_sync::Part;
-use jush_shared_types::{ErrorBlock, SessionPhase};
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
+use jush_shared_types::{ErrorBlock, SessionPhase, WorkflowChoice};
 use jush_web_api_protocol::ids::ConversationId;
-use futures_util::future::join_all;
+use tokio::sync::Semaphore;
 
 use crate::shard::{Shard, Shards};
 
 /// What the resume tells the model.
 pub const RESTART_REASON: &str = "Jush resumed this turn after the backend restarted.";
+
+/// How many conversations the shards together open at a time as they take them
+/// up: one for each processor.
+///
+/// Reading a conversation and building its turn's request is work for a
+/// processor, so more at a time end no sooner. With forty at a time none was
+/// done for half a minute, and every request of a page waited as long. What an
+/// opening waits for on a device is waited for before, since a wait needs no
+/// processor.
+fn at_once() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
 
 /// The conversations whose interrupted turn the shard is resuming.
 #[derive(Default)]
@@ -164,9 +184,9 @@ impl Shard {
         }
     }
 
-    /// Takes up the user's turns a shutdown interrupted, each in its own
-    /// course, so that one slow to open holds up no other.
-    async fn resume_interrupted_turns(self: Rc<Self>) {
+    /// Takes up the user's turns a shutdown interrupted, each while it holds
+    /// one of `slots`.
+    async fn resume_interrupted_turns(self: Rc<Self>, slots: Arc<Semaphore>) {
         let services = self.services();
         let started = std::time::Instant::now();
         let marked = match services.control.interrupted_turns(self.user().clone()).await {
@@ -186,14 +206,58 @@ impl Shard {
         };
         let candidates = marked.len();
         let shard = &*self;
-        let settled = join_all(marked.into_iter().map(|mark| async move {
-            if mark.root {
-                shard.resume_interrupted_turn(mark.conversation, on).await
-            } else {
-                shard.restore_working_subagents(mark.conversation, on).await
+        // Each shows as resuming from now on, while it waits for its turn.
+        let waiting: Vec<_> = marked
+            .into_iter()
+            .map(|mark| {
+                let resuming = (mark.root && on).then(|| Resuming::begin(shard, &mark.conversation));
+                (mark, resuming)
+            })
+            .collect();
+        let mut preparing: FuturesUnordered<_> = waiting
+            .into_iter()
+            .enumerate()
+            .map(|(place, (mark, resuming))| async move {
+                // An opening reads the conversation's workflow, for which it
+                // waits up to 5 s while the device is not back yet. Read here
+                // first, it is held by the time the conversation opens.
+                let kept = shard.keep_before_opening(&mark.conversation);
+                if on
+                    && let Ok(WorkflowChoice::Workflow { worktree, .. }) = shard.workflow_choice(&mark.conversation).await
+                {
+                    let _ = shard.project_workflows(&mark.conversation, worktree).await;
+                }
+                (place, (mark, resuming, kept))
+            })
+            .collect();
+        // Many are ready in the same moment, as when their device comes back:
+        // a slot goes to the first of them in the marks' order.
+        let mut ready = BTreeMap::new();
+        let mut opening = FuturesUnordered::new();
+        let mut settled = Vec::with_capacity(candidates);
+        loop {
+            tokio::select! {
+                biased;
+                Some((place, one)) = preparing.next() => {
+                    ready.insert(place, one);
+                }
+                slot = slots.acquire(), if !ready.is_empty() => {
+                    let Some((_, (mark, resuming, kept))) = ready.pop_first() else {
+                        continue;
+                    };
+                    opening.push(async move {
+                        let _held = (slot, kept);
+                        if mark.root {
+                            shard.resume_interrupted_turn(mark.conversation, resuming).await
+                        } else {
+                            shard.restore_working_subagents(mark.conversation, on).await
+                        }
+                    });
+                }
+                Some(outcome) = opening.next() => settled.push(outcome),
+                else => break,
             }
-        }))
-        .await;
+        }
         let count = |wanted: &str| settled.iter().filter(|outcome| **outcome == wanted).count();
         tracing::info!(
             event = "recovery.ended",
@@ -247,10 +311,11 @@ impl Shard {
         outcome
     }
 
-    /// Takes the conversation's mark and, when `on`, resumes its root's turn
-    /// if that turn ended interrupted. Answers how it settled: `resumed`,
-    /// `held` for the user's preference, `skipped` or `failed`.
-    async fn resume_interrupted_turn(&self, conversation: ConversationId, on: bool) -> &'static str {
+    /// Takes the conversation's mark and resumes its root's turn if that turn
+    /// ended interrupted, unless `resuming` is none, as with the user's
+    /// preference off. Answers how it settled: `resumed`, `held` for that
+    /// preference, `skipped` or `failed`.
+    async fn resume_interrupted_turn(&self, conversation: ConversationId, resuming: Option<Resuming<'_>>) -> &'static str {
         // Counted among the tree's openers, so the shard's close waits for
         // it before the agent shuts down; it opens nothing once the close
         // began, and the mark stays for the next start.
@@ -273,13 +338,12 @@ impl Shard {
             reason = "mark_present",
             "a turn the shutdown interrupted was taken up"
         );
-        if !on {
+        let Some(mut resuming) = resuming else {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "held", reason = "user_preference", "a turn the shutdown interrupted waits for the user");
             self.settle_subagent_at_rest(&conversation, None).await;
             return "held";
-        }
+        };
         self.subagents().clear_direct_turn_intent(&conversation);
-        let mut resuming = Resuming::begin(self, &conversation);
         let interrupted = |record: &ErrorBlock| record.code.as_deref() == Some(INTERRUPTED_CODE);
         match self
             .resume_unfinished_turn(&conversation, interrupted, Some(RESTART_REASON))
@@ -307,8 +371,10 @@ impl Shard {
 /// Takes up at start the turns the last shutdown interrupted: each owner's
 /// shard resumes its own in the background, so the start waits for none.
 pub async fn resume_after_restart(control: &ControlService, shards: &Shards) -> Result<(), StorageError> {
+    let slots = Arc::new(Semaphore::new(at_once()));
     for owner in control.interrupted_turn_owners().await? {
-        let handed = shards.of(&owner).adopt(Shard::resume_interrupted_turns).await;
+        let slots = slots.clone();
+        let handed = shards.of(&owner).adopt(|shard| shard.resume_interrupted_turns(slots)).await;
         if handed.is_err() {
             // The backend is shutting down; the next start takes up what is
             // left.

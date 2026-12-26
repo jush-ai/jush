@@ -370,6 +370,9 @@ where
             pending.clear();
         }
         let Some(conversation) = state.users.borrow().first().cloned() else {
+            // Every one moved to another device: a call that still waits for
+            // the first search waits for none.
+            state.ended.send_modify(|count| *count += 1);
             return;
         };
         if subscriber.is_none() {

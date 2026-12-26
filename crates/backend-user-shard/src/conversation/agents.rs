@@ -1964,6 +1964,12 @@ impl Shard {
             else {
                 return Ok(None);
             };
+            // One a shutdown interrupted that waits to be resumed stays
+            // stopped.
+            control
+                .take_interrupted_turn(child_id.clone())
+                .await
+                .map_err(|error| error.to_string())?;
             let was_pool_worker = self.subagents().is_active_pool_subagent(&ended);
             self.note_subagent_ended(&ended).await;
             self.agent()

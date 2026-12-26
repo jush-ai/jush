@@ -395,10 +395,7 @@ impl Shard {
             && let Ok(Some(project)) = self.services().control.project(pool.project_id).await
             && !project.deleted
         {
-            let loaded = self
-                .agent()
-                .tree(&jush_backend_device_access::root_of(id))
-                .is_some();
+            let loaded = self.keeps_project_files(id);
             match self
                 .project_files()
                 .workflows
