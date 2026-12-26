@@ -434,16 +434,13 @@ pub(crate) async fn run(invocation: Invocation, options: Options) -> Result<u8, 
             .cloned()
             .ok_or_else(|| io::Error::other("closed descriptor 0"))?;
         input.read_to_end(&mut text)?;
+        let params = shell.default_exec_params();
         let mut result = shell
-            .run_string_incrementally(
-                &brush_core::bytes::decode(&text),
-                &SourceInfo::default(),
-                &shell.default_exec_params(),
-            )
+            .run_string_incrementally(&brush_core::bytes::decode(&text), &SourceInfo::default(), &params)
             .await;
         // An `exit` in the EXIT trap sets the shell's status, as for a script
         // or a `-c` string.
-        if let (Ok(Some(status)), Ok(result)) = (shell.run_exit_trap().await, &mut result) {
+        if let (Ok(Some(status)), Ok(result)) = (shell.run_exit_trap(&params).await, &mut result) {
             result.exit_code = status.into();
         }
         result

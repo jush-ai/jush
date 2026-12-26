@@ -8,21 +8,44 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// This currently includes invoking the `EXIT` trap handler, if any. If the handler
     /// exits the shell, its exit status becomes the shell's last exit status.
     pub async fn on_exit(&mut self) -> Result<(), error::Error> {
-        self.run_exit_trap().await?;
+        self.run_exit_trap(&self.default_exec_params()).await?;
         Ok(())
     }
 
-    /// Invokes the `EXIT` trap handler, if any. If the handler exits the shell, returns
-    /// the status it exits with, having made it the shell's last exit status.
-    pub async fn run_exit_trap(&mut self) -> Result<Option<u8>, error::Error> {
-        if !self.traps.handles(TrapSignal::Exit) {
+    /// Invokes the `EXIT` trap handler, if any, with `params`, those the shell's own commands
+    /// ran with. If the handler exits the shell, returns the status it exits with, having made
+    /// it the shell's last exit status.
+    ///
+    /// A shell that a signal stopped runs its handler too, as bash does, under the host that
+    /// outlives the stop.
+    pub async fn run_exit_trap(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<Option<u8>, error::Error> {
+        if !self.traps.runs_at_exit() {
             return Ok(None);
         }
 
-        let result = self
-            .invoke_trap_handler(TrapSignal::Exit, &self.default_exec_params())
-            .await?;
+        let mut params = params.clone();
+        // The trap is no part of a condition the shell's body was.
+        params.suppress_errexit = false;
+        let stopped = match self.execution_host.clone() {
+            Some(host) if host.check().is_err() => {
+                let Some(outliving) = host.after_stop() else {
+                    return Ok(None);
+                };
+                self.set_execution_host(outliving, &mut params);
+                Some(host)
+            }
+            _ => None,
+        };
 
+        let result = self.invoke_trap_handler(TrapSignal::Exit, &params).await;
+        if let Some(host) = stopped {
+            self.set_execution_host(host, &mut params);
+        }
+
+        let result = result?;
         if result.is_exit() {
             let status = result.exit_code.into();
             self.set_last_exit_status(status);
@@ -30,6 +53,24 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         } else {
             Ok(None)
         }
+    }
+
+    /// Ends this subshell with its body's result as `end_subshell` does, after its own `EXIT`
+    /// trap, which runs with `params`, those of the body, so that its output goes where the
+    /// body's went. An `exit` in the trap gives the subshell's status.
+    pub(crate) async fn exit_subshell(
+        &mut self,
+        result: Result<ExecutionResult, error::Error>,
+        params: &ExecutionParameters,
+    ) -> ExecutionResult {
+        let mut result = self.end_subshell(result, || params.try_stderr(self));
+        if self.traps.runs_at_exit() {
+            self.set_last_exit_status(result.exit_code.into());
+            if let Ok(Some(status)) = self.run_exit_trap(params).await {
+                result.exit_code = status.into();
+            }
+        }
+        result
     }
 
     /// Invokes the handler registered for `signal`, if any.

@@ -76,7 +76,6 @@ struct Task {
 /// background task, or the command a `timeout` runs. A part's parts are
 /// within it, so a signal to a task reaches the tasks it started too.
 pub(crate) struct Stop {
-    #[cfg_attr(windows, expect(dead_code, reason = "Windows has no process groups to signal"))]
     parent: Option<Arc<Stop>>,
     /// Ends the part's shell work: its builtins, utilities and interpreter
     /// steps.
@@ -132,6 +131,18 @@ impl Stop {
         *self.signal.lock().expect("the stop's signal is intact")
     }
 
+    /// Whether a signal a process can act on before it ends stopped the part
+    /// or one it is within, and none was killed since.
+    pub(crate) fn signalled(&self) -> bool {
+        if self.kill.is_cancelled() {
+            return false;
+        }
+        let mut signals = std::iter::successors(Some(self), |stop| stop.parent.as_deref())
+            .filter_map(Self::signal)
+            .peekable();
+        signals.peek().is_some() && signals.all(|signal| signal != crate::signals::KILL)
+    }
+
     fn record(&self, signal: i32) {
         *self.signal.lock().expect("the stop's signal is intact") = Some(signal);
     }
@@ -165,10 +176,13 @@ pub(crate) struct TaskEnd {
 
 impl Drop for TaskEnd {
     fn drop(&mut self) {
-        TASKS
+        let task = TASKS
             .lock()
             .expect("the runner's task table is intact")
             .remove(&self.id);
+        if let Some(work) = task.and_then(|task| task.work.upgrade()) {
+            work.gone.notify_waiters();
+        }
     }
 }
 
@@ -192,7 +206,7 @@ pub(crate) struct Work {
     /// Ends the roots' forwarder once the work is gone.
     _forwarder: tokio_util::sync::DropGuard,
     groups: Mutex<Groups>,
-    /// Told whenever a process group leaves the table.
+    /// Told whenever a process group or a background task leaves its table.
     gone: tokio::sync::Notify,
     /// Held to read while a process starts and enters the table, and to
     /// write while a signal goes to the table's groups: a process may act
@@ -308,13 +322,19 @@ impl Work {
         self.groups.lock().expect("the group table is intact").ended.clear();
     }
 
-    /// Ends once no process group the job's parts started is left.
-    pub(crate) async fn groups_gone(&self) {
+    /// Ends once no process group the job's parts started is left, and no
+    /// background task, which may still run its `EXIT` trap.
+    pub(crate) async fn all_gone(self: &Arc<Self>) {
         loop {
             let gone = self.gone.notified();
             tokio::pin!(gone);
             gone.as_mut().enable();
-            if self.groups.lock().expect("the group table is intact").running.is_empty() {
+            let task_left = TASKS
+                .lock()
+                .expect("the runner's task table is intact")
+                .values()
+                .any(|task| std::ptr::eq(task.work.as_ptr(), Arc::as_ptr(self)));
+            if !task_left && self.groups.lock().expect("the group table is intact").running.is_empty() {
                 return;
             }
             gone.await;

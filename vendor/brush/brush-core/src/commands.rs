@@ -574,11 +574,11 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone: it's reported on the stage's
             // standard error and becomes the stage's status.
-            let stderr = params.try_stderr(&shell);
+            let own_params = params.clone();
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
             let result = execute_builtin_command(&builtin, cmd_context, args).await;
-            let result = shell.end_subshell(result, || stderr);
+            let result = shell.exit_subshell(result, &own_params).await;
 
             // Update $_ after command execution.
             shell.update_last_arg_variable(last_arg);
@@ -657,7 +657,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         let task = spawner.spawn_blocking(async move {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone.
-            let stderr = params.try_stderr(&shell);
+            let own_params = params.clone();
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
             let spawn_result =
@@ -680,7 +680,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
                     );
                 }
             };
-            Ok(shell.end_subshell(result, || stderr))
+            Ok(shell.exit_subshell(result, &own_params).await)
         });
 
         async move { ExecutionSpawnResult::StartedTask(task.await) }
@@ -1074,9 +1074,10 @@ async fn run_substitution_command(
     let source_info = crate::SourceInfo::from("main");
 
     // Handle the parse result using default shell behavior.
-    shell
+    let result = shell
         .run_parsed_result(parse_result, &source_info, &params)
-        .await
+        .await;
+    Ok(shell.exit_subshell(result, &params).await)
 }
 
 // Detects a subshell command that consists solely of a single input redirection

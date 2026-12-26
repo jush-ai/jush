@@ -341,10 +341,10 @@ impl builtins::Builtin<DefaultShellExtensions> for Exec {
             }
             ShellForCommand::OwnedShell {
                 target: Box::new(target),
-                parent: context.shell,
+                parent: &mut *context.shell,
             }
         } else {
-            ShellForCommand::ParentShell(context.shell)
+            ShellForCommand::ParentShell(&mut *context.shell)
         };
         let args = self
             .command
@@ -358,7 +358,16 @@ impl builtins::Builtin<DefaultShellExtensions> for Exec {
             .name
             .clone()
             .or_else(|| self.login.then(|| format!("-{program}")));
-        let mut result = match command.execute().await {
+        let started = command.execute().await;
+        // A command that started, one that was stopped included, took the
+        // shell's place, and the shell's traps are gone with it.
+        if started.is_ok() || context.shell.check_execution().is_err() {
+            context
+                .shell
+                .traps_mut()
+                .remove_handlers(brush_core::traps::TrapSignal::Exit);
+        }
+        let mut result = match started {
             Ok(started) => started.wait().await?.into(),
             Err(error) => {
                 match error.kind() {

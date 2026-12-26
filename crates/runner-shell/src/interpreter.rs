@@ -99,9 +99,13 @@ pub async fn execute(
         restore_execution_context(&mut shell, &options.env)?;
         shell.set_working_dir(cwd)?;
     }
-    let result = shell
-        .run_string(script, &SourceInfo::default(), &shell.default_exec_params())
-        .await?;
+    let params = shell.default_exec_params();
+    let mut result = shell.run_string(script, &SourceInfo::default(), &params).await?;
+    // An `exit` in the EXIT trap sets the job's status; a failure there does
+    // not change it.
+    if let Ok(Some(status)) = shell.run_exit_trap(&params).await {
+        result.exit_code = status.into();
+    }
     // The script has ended. A background task that holds the job's output open
     // keeps the job running, and the job says which do; those that do not run
     // on without it.

@@ -740,6 +740,12 @@ impl ExecutionHost for Scope {
         self.check()
     }
 
+    fn after_stop(&self) -> Option<Arc<dyn brush_core::execution_host::ExecutionHost>> {
+        self.stop
+            .signalled()
+            .then(|| Arc::new(self.with_cancellation(self.stop.kill.child_token())) as _)
+    }
+
     fn killed(&self) -> futures_util::future::BoxFuture<'_, io::Error> {
         Box::pin(async {
             self.stop.kill.cancelled().await;

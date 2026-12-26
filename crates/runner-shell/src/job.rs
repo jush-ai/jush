@@ -13,7 +13,8 @@
 //! nothing of the job reaches it again, neither a stop nor the job's drop, and
 //! the job's lease is held until the last of it is gone. A job that is stopped,
 //! or whose cancellation is observed, ends with its work instead: it detaches
-//! nothing, and ends once every process group its parts started has ended.
+//! nothing, and ends once every process group its parts started and every
+//! background task has ended.
 //!
 //! # Stopping a job
 //!
@@ -21,7 +22,8 @@
 //!
 //! 1. `TERM` stops its shell work at its next step and sends `SIGTERM` to every
 //!    process group the job started, so a dev server can close its connections
-//!    and remove its socket.
+//!    and remove its socket. Each of its shells then runs its `EXIT` trap, as
+//!    bash does, which only `KILL` ends (`ExecutionHost::after_stop`).
 //! 2. `KILL` follows `STOP_GRACE` later for what remains.
 //!
 //! A stop that went straight to `SIGKILL` left a dev server's backend running
@@ -329,7 +331,7 @@ impl Job {
                     tokio::time::sleep(KILLED_WORK).await;
                 };
                 tokio::select! {
-                    () = owner_scope.work.groups_gone() => {}
+                    () = owner_scope.work.all_gone() => {}
                     () = killed => {}
                 }
             }
