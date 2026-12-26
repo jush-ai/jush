@@ -132,6 +132,12 @@ export interface ConversationRuntimeOptions {
    * by default.
    */
   shown?: () => boolean
+  /**
+   * Waits until the next attempt to open may go, where the page opens many
+   * conversations, and answers what ends its turn; rejects once `signal`
+   * aborts. Each attempt goes at once without.
+   */
+  turn?: (signal: AbortSignal) => Promise<() => void>
 }
 
 /**
@@ -710,7 +716,7 @@ export class ConversationRuntime {
         await this.pause(controller.signal)
       }
       try {
-        const client = await this.openOnce(controller)
+        const client = await this.openInTurn(controller)
         this.connectionFailures = 0
         return client
       } catch (error) {
@@ -733,6 +739,23 @@ export class ConversationRuntime {
           throw error
         }
       }
+    }
+  }
+
+  /**
+   * One attempt, whose deadline starts once its turn comes. The turn ends once
+   * the attempt failed, or what the backend said is stale is read again too.
+   */
+  private async openInTurn(controller: AbortController): Promise<ConversationClient> {
+    const endTurn = await this.options.turn?.(controller.signal) ?? (() => {})
+    try {
+      controller.signal.throwIfAborted()
+      const client = await this.openOnce(controller)
+      void client.reopened().then(endTurn)
+      return client
+    } catch (error) {
+      endTurn()
+      throw error
     }
   }
 

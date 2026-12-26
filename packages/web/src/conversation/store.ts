@@ -126,6 +126,7 @@ import { useSession } from '../auth/session'
 import type { Conversation, PendingSend, ProductAttachment } from '../state/types'
 import type { PendingSubmissionState } from '@jush-ai/web-ui/agent/types'
 import { applyConversationEvent, describeAttachments, describeReplyBlocks, syncSubagents, takeAgents, updateLiveStatus } from './activity'
+import { createOpeningTurns } from './opening-turns'
 import { createSubagentLanes, type SubagentLanesController } from './subagent-lanes'
 import { composerWriting, createRecordSync, draftFile, editedMessage, newRecord, wholeListed, type Message, type Writing } from './record'
 import { createConversationHistoryReads } from './history'
@@ -350,6 +351,7 @@ export const useConversations = defineStore('conversations', () => {
   })
   let lifetime = new AbortController()
   const cache = new ConversationCache()
+  const openingTurns = createOpeningTurns()
   /** The history a conversation's page reads beyond its opening. */
   const history = createConversationHistoryReads(
     () => lifetime.signal,
@@ -1816,11 +1818,6 @@ export const useConversations = defineStore('conversations', () => {
     return {
       reader: conversationReader(id),
       logged: (event, fields) => pageLog.info(event, fields, id),
-      shows: (node) => {
-        const conversation = byId.value.get(id)
-        return product.activeConversationId === id && conversation !== undefined
-          && (node === null || node === id || conversation.shownSubagent === node || sideNodes(conversation).includes(node))
-      },
       unapplied: (node, reason) => {
         // A change the page could not apply goes to the server's log, as the
         // page reads what it follows again.
@@ -2310,6 +2307,11 @@ export const useConversations = defineStore('conversations', () => {
         return revision < 0 ? undefined : revision
       },
       shown: () => shownBefore || conversation.history.windows.length > 0,
+      turn: (attempt) => openingTurns.take(
+        () => conversation.id === product.activeConversationId
+          || conversation.pendingSends.some((pending) => pending.error === null) ? 'now' : 'later',
+        attempt,
+      ),
       onEvent: (next) => {
         applyConversationEvent(conversation, next)
         reconcileSubmission(conversation)
@@ -2332,6 +2334,11 @@ export const useConversations = defineStore('conversations', () => {
       readTranscript: (childId, childSignal, first) => connectionLost(
         () => fetchTranscript(childId, childId, childSignal, first),
       ),
+      turn: (childId, childSignal) => openingTurns.take(
+        () => conversation.id !== product.activeConversationId ? 'later'
+          : conversation.shownSubagent === childId ? 'now' : 'next',
+        childSignal,
+      ),
       signal,
     })
     subagentLanes.set(conversation.id, childLanes)
@@ -2340,17 +2347,14 @@ export const useConversations = defineStore('conversations', () => {
       (now, before) => listChanged(conversation, now, before),
       { immediate: true },
     )
-    // The one shown is watched too: chosen while it waits, it starts at once.
     const stopChildLanes = watch(
-      () => [
-        conversation.shownSubagent,
-        ...wantedSubagents(conversation)
-          .filter((id) => childrenRead.has(id))
-          .map((id) => {
-            const agent = conversation.subagents.find((each) => each.id === id)
-            return `${id}:${agent?.phase ?? ''}:${agent?.round ?? 0}`
-          }),
-      ].join(' '),
+      () => wantedSubagents(conversation)
+        .filter((id) => childrenRead.has(id))
+        .map((id) => {
+          const agent = conversation.subagents.find((each) => each.id === id)
+          return `${id}:${agent?.phase ?? ''}:${agent?.round ?? 0}`
+        })
+        .join(' '),
       () => childLanes.sync(wantedSubagents(conversation).filter((id) => childrenRead.has(id))),
       { immediate: true },
     )
@@ -2682,8 +2686,8 @@ export const useConversations = defineStore('conversations', () => {
 
   /**
    * The Agents window shows the subagent `id`, or none. It shows at once from
-   * what the page holds, read ahead; choosing reads and follows nothing, and
-   * only lets the reads the window made of the one it showed before go.
+   * what the page holds, read ahead; choosing lets the reads the window made of
+   * the one it showed before go, and has one that is still to open go first.
    */
   function showSubagent(conversation: Conversation, id: string | null): void {
     const previous = conversation.shownSubagent

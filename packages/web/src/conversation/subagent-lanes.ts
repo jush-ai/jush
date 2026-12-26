@@ -28,6 +28,8 @@ interface ChildStream {
   failures: number
   /** The wait before the next attempt; null while none waits. */
   retry: ReconnectWait | null
+  /** The commands the user ended while no lane was open, which are told as it opens. */
+  ended: string[]
 }
 
 export interface SubagentLaneDeps {
@@ -37,6 +39,8 @@ export interface SubagentLaneDeps {
     tags: Record<string, string>
   }>
   readTranscript: (childId: string, signal: AbortSignal, first: boolean) => Promise<TranscriptRead>
+  /** Waits until an attempt for the subagent may go, and answers what ends its turn; rejects once `signal` aborts. */
+  turn: (childId: string, signal: AbortSignal) => Promise<() => void>
   signal: AbortSignal
 }
 
@@ -56,21 +60,16 @@ export interface SubagentLanesController {
  * tokens, tool calls, terminals, context usage, and cache charts stream live.
  * Finished subagents perform a single REST transcript read with no WebSocket.
  *
- * The subagents start one at a time, in the order they are wanted, so that a
- * conversation with many of them does not crowd the backend. One whose first
- * attempt failed, or was not answered in time, does not hold the next back: it
- * tries again after the page's reconnect waits. The subagent the window shows
- * starts at once.
+ * Each attempt waits its turn among all the page opens (`opening-turns.ts`), so
+ * that a conversation with many of them does not crowd the backend. One that
+ * failed, or was not answered in time, ends its turn and tries again after the
+ * page's reconnect waits.
  */
 export function createSubagentLanes(
   parent: Conversation,
   deps: SubagentLaneDeps,
 ): SubagentLanesController {
   const streams = new Map<string, ChildStream>()
-  /** The subagents the page wants, and those of them that wait to start. */
-  let wantedNow = new Set<string>()
-  const waiting: string[] = []
-  let starting = false
   const version = ref(0)
 
   function bump(): void {
@@ -189,10 +188,26 @@ export function createSubagentLanes(
     stream.failures += 1
     stream.retry = waitToReconnect(stream.failures, () => {
       stream.retry = null
-      if (holds(childId, stream)) {
-        void (stream.client ? openLive(childId, stream, stream.client) : readFinished(childId, stream))
-      }
+      void attempt(childId, stream)
     })
+  }
+
+  /** Makes the next attempt to follow or read the subagent once its turn comes. */
+  async function attempt(childId: string, stream: ChildStream): Promise<void> {
+    let endTurn: () => void
+    try {
+      endTurn = await deps.turn(childId, stream.controller.signal)
+    } catch {
+      // Let go while it waited.
+      return
+    }
+    try {
+      if (holds(childId, stream)) {
+        await (stream.client ? openLive(childId, stream, stream.client) : readFinished(childId, stream))
+      }
+    } finally {
+      endTurn()
+    }
   }
 
   /** One attempt to open a running subagent's lane; a failed one is tried again after a wait. */
@@ -210,7 +225,11 @@ export function createSubagentLanes(
         stream.failures = 0
         stream.caughtUp = true
         bump()
+        for (const commandId of stream.ended.splice(0)) {
+          client.shellAbort(commandId)
+        }
       }
+      await client.reopened()
     } catch (error) {
       if (holds(childId, stream)) {
         const failure = error instanceof Error ? error : new Error(String(error))
@@ -221,8 +240,8 @@ export function createSubagentLanes(
     }
   }
 
-  /** Follows a running subagent; resolves once its first attempt ended. */
-  function startLive(childId: string, round: number): Promise<void> {
+  /** Follows a running subagent. */
+  function startLive(childId: string, round: number): void {
     stopStream(childId)
     const controller = new AbortController()
     const client = createConversationClient(childId, {
@@ -231,7 +250,6 @@ export function createSubagentLanes(
         transcript: (_node, signal, options) => deps.readTranscript(childId, signal, options?.first === true),
       },
       logged: (event, fields) => pageLog.info(event, fields, childId),
-      shows: () => parent.shownSubagent === childId,
       // The parent's metadata says all the window shows of the subagent beside
       // its transcript, so its lane follows none of its own values.
       values: [],
@@ -262,6 +280,7 @@ export function createSubagentLanes(
       caughtUp: false,
       failures: 0,
       retry: null,
+      ended: [],
     }
     streams.set(childId, stream)
     client.subscribe((event) => {
@@ -269,11 +288,11 @@ export function createSubagentLanes(
         applyChildEvent(childId, event, stream)
       }
     })
-    return openLive(childId, stream, client)
+    void attempt(childId, stream)
   }
 
-  /** Reads a finished subagent; resolves once its first attempt ended. */
-  function startRest(childId: string, round: number): Promise<void> {
+  /** Reads a finished subagent. */
+  function startRest(childId: string, round: number): void {
     stopStream(childId)
     const controller = new AbortController()
     const stream: ChildStream = {
@@ -283,9 +302,10 @@ export function createSubagentLanes(
       caughtUp: false,
       failures: 0,
       retry: null,
+      ended: [],
     }
     streams.set(childId, stream)
-    return readFinished(childId, stream)
+    void attempt(childId, stream)
   }
 
   /** One attempt to read a finished subagent's transcript; a failed one is tried again after a wait. */
@@ -316,12 +336,11 @@ export function createSubagentLanes(
 
   /**
    * Follows the subagent when it runs and reads it once when it ended, a new
-   * round of it included, unless its stream does so already; resolves once
-   * the first attempt ended.
+   * round of it included, unless its stream does so already.
    */
-  async function start(childId: string): Promise<void> {
+  function start(childId: string): void {
     const agent = findAgent(childId)
-    if (!agent || !wantedNow.has(childId)) {
+    if (!agent) {
       return
     }
     const existing = streams.get(childId)
@@ -329,25 +348,10 @@ export function createSubagentLanes(
       if (existing?.mode === 'live') {
         existing.round = agent.round
       } else {
-        await startLive(childId, agent.round)
+        startLive(childId, agent.round)
       }
     } else if (existing?.mode !== 'rest' || existing.round !== agent.round) {
-      await startRest(childId, agent.round)
-    }
-  }
-
-  /** Starts the waiting subagents, each once the one before it ended its first attempt. */
-  async function startWaiting(): Promise<void> {
-    if (starting) {
-      return
-    }
-    starting = true
-    try {
-      for (let next = waiting.shift(); next !== undefined && !deps.signal.aborted; next = waiting.shift()) {
-        await start(next)
-      }
-    } finally {
-      starting = false
+      startRest(childId, agent.round)
     }
   }
 
@@ -355,17 +359,12 @@ export function createSubagentLanes(
     if (deps.signal.aborted) {
       return
     }
-    wantedNow = new Set(wanted)
     for (const childId of [...streams.keys()]) {
-      if (!wantedNow.has(childId)) {
+      if (!wanted.includes(childId)) {
         stopStream(childId)
       }
     }
-    waiting.splice(0, waiting.length, ...wanted.filter((childId) => childId !== parent.shownSubagent))
-    if (parent.shownSubagent !== null) {
-      void start(parent.shownSubagent)
-    }
-    void startWaiting()
+    wanted.forEach(start)
   }
 
   function caughtUp(childId: string): boolean {
@@ -394,7 +393,9 @@ export function createSubagentLanes(
       return false
     }
     const { commandId } = parseScopedCommandId(id)
-    stream.client.shellAbort(commandId)
+    if (!stream.client.shellAbort(commandId)) {
+      stream.ended.push(commandId)
+    }
     return true
   }
 

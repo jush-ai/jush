@@ -97,13 +97,6 @@ export class SessionError extends Error {
   }
 }
 
-/**
- * The longest a read again of what the page does not show waits after a
- * stale version, at random, so that the pages a backend's restart tells at
- * once spread their reads.
- */
-const STALE_SPREAD_MS = 2_000
-
 /** How long a confirmation may take before its wait gives up. */
 const CONFIRMATION_MS = 30_000
 
@@ -257,14 +250,6 @@ export interface ConversationClientOptions {
    * it with, and why a value is read again. Scalars only.
    */
   logged?: (event: string, fields: Record<string, string | number | boolean | null>) => void
-  /**
-   * Whether the page shows `node` now, null for the conversation's agents.
-   * A read again that the backend asks for by telling a version is stale
-   * starts at once for what the page shows, and after a random wait of up
-   * to `STALE_SPREAD_MS` for the rest, so that the pages a backend's restart
-   * tells at once do not read at once. Nothing is shown by default.
-   */
-  shows?: (node: string | null) => boolean
 }
 
 /** What a client that opens again holds already, as a page shows it from a copy on disk. */
@@ -350,7 +335,6 @@ export class ConversationClient {
   private readonly reader: ConversationReader | null
   private readonly unapplied: (node: string | null, reason: 'gap' | 'epoch') => void
   private readonly logged: (event: string, fields: Record<string, string | number | boolean | null>) => void
-  private readonly shows: (node: string | null) => boolean
   /** The root's node, the conversation's id; null before `open`. */
   private root: string | null = null
   private queue: QueuedMessage[] = []
@@ -367,7 +351,6 @@ export class ConversationClient {
     this.reader = options.reader ?? null
     this.unapplied = options.unapplied ?? (() => {})
     this.logged = options.logged ?? (() => {})
-    this.shows = options.shows ?? (() => false)
   }
 
   /**
@@ -797,7 +780,7 @@ export class ConversationClient {
       stop: new AbortController(),
     }
     this.subscriptions.set(node, subscription)
-    subscription.ready = this.readNode(node, subscription, retrying, false, attempted)
+    subscription.ready = this.readNode(node, subscription, retrying, attempted)
     if (retrying) {
       // The caller that wants the outcome holds the promise; one that does
       // not hears nothing of a connection that ended.
@@ -848,9 +831,9 @@ export class ConversationClient {
     this.sendFrame({ type: 'abort_subagent', subagentId })
   }
 
-  /** Stops a running command; its final status arrives as `shell_output`. */
-  shellAbort(commandId: string): void {
-    this.sendFrame({ type: 'shell_abort', commandId })
+  /** Stops a running command, whose final status arrives as `shell_output`; answers whether a lane was there to tell. */
+  shellAbort(commandId: string): boolean {
+    return this.sendFrame({ type: 'shell_abort', commandId })
   }
 
   /** Disposes the conversation's tree, then detaches. */
@@ -1233,9 +1216,8 @@ export class ConversationClient {
 
   /**
    * The backend cannot bring a followed value current from the version the
-   * client holds, and has ended the follow: the client reads the value again,
-   * after a random wait so that pages told at once do not read at once, and
-   * follows it from the version the read names.
+   * client holds, and has ended the follow: the client reads the value again
+   * and follows it from the version the read names.
    */
   private stale(value: Followed): void {
     this.logged('follow.stale', { value: value.kind, ...(value.kind === 'transcript' ? { node: value.node } : {}) })
@@ -1248,9 +1230,7 @@ export class ConversationClient {
         const subscription = this.subscriptions.get(value.node)
         if (subscription) {
           this.readAgain(value.node, subscription, null)
-          if (value.node === this.root || this.shows(value.node)) {
-            this.reopenReads.push(subscription.attempted)
-          }
+          this.reopenReads.push(subscription.attempted)
         }
         return
       }
@@ -1372,7 +1352,7 @@ export class ConversationClient {
     this.agentsReading = true
     const attempted = Promise.withResolvers<void>()
     this.agentsAttempted = attempted.promise
-    this.readConversation(true, reason === null, attempted.resolve)
+    this.readConversation(true, attempted.resolve)
       .finally(attempted.resolve)
       .catch(() => {})
   }
@@ -1382,17 +1362,9 @@ export class ConversationClient {
    * version it names when the connection is open. A failed read is tried
    * again after a wait, unless the open asks it once, which fails with it.
    */
-  /** How long a read again of `node` that a stale version asks for waits first. */
-  private staleDelay(node: string | null): number {
-    return this.shows(node) ? 0 : Math.random() * STALE_SPREAD_MS
-  }
-
-  private async readConversation(retrying: boolean, staled = false, attempted: () => void = () => {}): Promise<void> {
+  private async readConversation(retrying: boolean, attempted: () => void = () => {}): Promise<void> {
     const reader = this.reader!
     this.agentsReading = true
-    if (staled) {
-      await this.sleep(this.staleDelay(null))
-    }
     for (let failures = 0; ; ) {
       if (this.disposed) {
         return
@@ -1588,7 +1560,7 @@ export class ConversationClient {
     subscription.state = { status: 'reading', frames: [] }
     const attempted = Promise.withResolvers<void>()
     subscription.attempted = attempted.promise
-    subscription.ready = this.readNode(node, subscription, true, reason === null, attempted.resolve)
+    subscription.ready = this.readNode(node, subscription, true, attempted.resolve)
     subscription.ready.catch(() => {})
   }
 
@@ -1601,15 +1573,11 @@ export class ConversationClient {
     node: string,
     subscription: Subscription,
     retrying: boolean,
-    staled = false,
     attempted: () => void = () => {},
   ): Promise<void> {
     try {
       const reader = this.reader!
       const live = () => !this.disposed && this.subscriptions.get(node) === subscription
-      if (staled) {
-        await this.sleep(this.staleDelay(node))
-      }
       for (let failures = 0; ; ) {
         if (!live()) {
           return
