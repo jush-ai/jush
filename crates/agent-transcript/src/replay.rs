@@ -1711,8 +1711,8 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
         (Some(sender), AgentMessageEvent::Completion { .. }) if sender.conversation.is_some() => {
             "Another conversation of the user, where this agent sent a message that asked to wake it: how the work the message started there ended, with its last answer, or why it never will.".to_owned()
         }
-        (Some(Sender { number, conversation: Some(conversation), .. }), _) if *number != 0 => {
-            subagent_origin(*number, conversation)
+        (Some(sender @ Sender { conversation: Some(conversation), .. }), _) if sender.number != 0 => {
+            subagent_origin(sender, conversation)
         }
         (Some(sender), _) if sender.conversation.as_ref().is_some_and(|conversation| conversation.wakes) => {
             "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to that conversation; send to it with `jush conversation send` only what it needs before then.".to_owned()
@@ -1735,12 +1735,20 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
     .join("\n")
 }
 
-/// The line before a message from the subagent `number` of another
+/// The line before a message from the subagent `sender` of another
 /// conversation, which names it and the command that answers it. Its
 /// description, which an agent wrote, stays in the JSON, escaped, so no
 /// agent's text reads as Jush's own.
-fn subagent_origin(number: u64, conversation: &SenderConversation) -> String {
-    let answer = format!("`jush conversation send {} --agent {number}`", conversation.id);
+///
+/// A subagent is the main agent of a conversation of its own, which the
+/// message names. One sent before subagents had their own names the
+/// conversation the sender was numbered in, where `--agent` finds it.
+fn subagent_origin(sender: &Sender, conversation: &SenderConversation) -> String {
+    let number = sender.number;
+    let answer = match sender.id == conversation.id {
+        true => format!("`jush conversation send {}`", conversation.id),
+        false => format!("`jush conversation send {} --agent {number}`", conversation.id),
+    };
     if conversation.wakes {
         format!(
             "A message from agent {number} of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to that agent; send to it with {answer} only what it needs before then."

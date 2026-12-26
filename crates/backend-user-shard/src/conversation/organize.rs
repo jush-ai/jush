@@ -84,7 +84,7 @@ struct SendArgs {
     conversation: ConversationId,
     /// The message
     message: String,
-    /// Send to that agent of the conversation, by the number its message to you gives, instead of its main agent; one that has ended goes on with your message
+    /// Send to that subagent of the conversation, by its number there, instead of its main agent; one that has ended goes on with your message
     agent: Option<u64>,
     /// Wake this agent when the work the message starts ends, with how the main agent's last turn there ended and its answer; to wake each time the conversation finishes, `jush schedule create --when-done`
     #[serde(rename = "wake-when-done")]
