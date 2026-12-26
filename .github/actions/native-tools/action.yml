@@ -1,11 +1,13 @@
 # The native tools of the job's platform, at the pins the cross tools' image
-# names (scripts/native/Dockerfile): Zig and cargo-zigbuild on Linux, the
-# pinned Apple SDK on macOS, and the pinned MSVC toolset on Windows
-# (`crates/xtask/src/native/build.rs`). cargo-zigbuild comes
-# prebuilt rather than compiled in every job.
+# names (scripts/native/Dockerfile): Zig and cargo-zigbuild on Linux, and the
+# pinned MSVC toolset on Windows (`crates/xtask/src/native/build.rs`).
+# cargo-zigbuild comes prebuilt rather than compiled in every job.
 name: Native tools
 description: Installs the pinned native build tools of the runner's platform.
 inputs:
+  target:
+    description: The target the job builds.
+    required: true
   msvc:
     description: The Visual Studio architecture, amd64 or arm64, on Windows.
     required: false
@@ -15,15 +17,16 @@ runs:
     - name: Install Zig
       if: runner.os == 'Linux'
       shell: bash
-      run: python3 -m pip install --user --break-system-packages "ziglang==0.15.2"
+      run: python3 -m pip install --user --break-system-packages "ziglang==0.17.1"
     - uses: taiki-e/install-action@v2
       if: runner.os == 'Linux'
       with:
-        tool: cargo-zigbuild@0.23.4
-    - name: Select the pinned Apple SDK
-      if: runner.os == 'macOS'
+        tool: cargo-zigbuild@0.25.1
+    # rustc calls dsymutil for a Mac program's debug file.
+    - name: Install dsymutil
+      if: runner.os == 'Linux' && contains(inputs.target, 'apple')
       shell: bash
-      run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+      run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends llvm
     - name: Enter the Visual Studio environment
       if: runner.os == 'Windows'
       uses: ilammy/msvc-dev-cmd@v1

@@ -10,10 +10,20 @@
 //!   the build container's image.
 //!
 //! With these tools a developer's machine, Linux or macOS, builds every target
-//! a change needs. The build workflow builds each Linux target on a runner of
-//! its own architecture, so only `x86_64-apple-darwin`, which Apple's toolchain
-//! builds on an arm64 Mac as it does for every Mac application, is built for an
-//! architecture other than the one that compiles it.
+//! a change needs. The build workflow builds each Linux and Windows target on a
+//! runner of its own architecture, and the Apple targets on Linux, since GitHub
+//! often has no Mac for a job.
+//!
+//! **Apple targets on Linux.** They need no Apple SDK. Zig carries the C headers
+//! and `libSystem`, and the linker reads which other system library has which
+//! symbol from the stubs in `scripts/native/apple-stubs/`, one `.tbd` file for
+//! each library. A program that starts to use another symbol fails to link with
+//! `undefined symbol: _Name`: add the name to its library's stub.
+//!
+//! Every Apple build is checked for what links and still does not start on a
+//! user's Mac ([`check_apple`]). The check cannot see everything, so whoever
+//! moves the pin of Zig, cargo-zigbuild or the Rust toolchain starts the
+//! programs built on Linux on a Mac before merging.
 //!
 //! `--container` runs the same build inside the image of
 //! `scripts/native/Dockerfile` for a machine without the tools. A bind-mounted
@@ -85,13 +95,6 @@
 //! A crate uses an unstable feature where it makes the code clearly simpler or
 //! faster, when the code it simplifies changes, not in a sweep, and the pin
 //! moves as a change of its own that passes the checks.
-//!
-//! **Linker warning.** A release build of the Linux targets prints `warning:
-//! linker stderr: ignoring deprecated linker optimization setting '1'` once per
-//! program. Nothing in the repository sets it: rustc passes `-O1` to a
-//! GNU-style linker at optimization levels 2 and 3, and Zig 0.12 to 0.16
-//! ignores the flag and says so. It is harmless, and cargo-zigbuild drops the
-//! flag in the first release after 0.23.4.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -101,12 +104,8 @@ use serde::Deserialize;
 
 use super::{Error, Executable, apple, linux, windows};
 
-/// The one target whose jush-mobile carries the iOS helper.
-const IOS_HELPER_TARGET: &str = "aarch64-apple-darwin";
-
-/// The Apple SDK the Apple targets are built against: the one the Command
-/// Line Tools and Xcode 26.6 install, on a developer's Mac and on the
-/// build workflow's `macos-26` runner alike.
+/// The Apple SDK a Mac builds the Apple targets against: the one the Command
+/// Line Tools and Xcode 26.6 install.
 pub(super) const APPLE_SDK_VERSION: &str = "26.5";
 /// The Windows SDK and C runtime: what cargo-xwin downloads from another
 /// platform, and what a Windows build's Visual Studio environment must
@@ -117,11 +116,12 @@ const WINDOWS_CRT_VERSION: &str = "14.44.17.14";
 const MSVC_TOOLSET: &str = "14.44.";
 /// The oldest macOS the Apple builds run on.
 const MACOS_MINIMUM: &str = "13.0";
-/// The build container's paths: the checkout, the Cargo target directory
-/// (not `/output`, which clang-cl reads as an output flag) and the SDK.
+/// What the linker reads of macOS's system libraries where no Apple SDK is.
+const APPLE_STUBS: &str = "scripts/native/apple-stubs";
+/// The build container's paths: the checkout, and the Cargo target directory
+/// (not `/output`, which clang-cl reads as an output flag).
 const CONTAINER_CHECKOUT: &str = "/work";
 const CONTAINER_ARTIFACTS: &str = "/build";
-const CONTAINER_SDK: &str = "/sdk";
 /// The release profile of a Linux executable's build: unstripped and with
 /// its line tables in the executable, since stripping leaves a packed debug
 /// file unusable there; [`split`] moves them into a debug file instead.
@@ -144,8 +144,8 @@ pub struct Options {
     /// .cache/native-target in the repository].
     #[arg(long, value_name = "DIRECTORY")]
     pub(crate) artifacts: Option<PathBuf>,
-    /// The Apple SDK, which the Apple targets need [default: the one xcrun
-    /// --show-sdk-path names on a Mac].
+    /// The Apple SDK a Mac builds the Apple targets against [default: the
+    /// one xcrun --show-sdk-path names].
     #[arg(long, env = "SDKROOT", value_name = "DIRECTORY")]
     pub(crate) sdk: Option<PathBuf>,
     /// Builds inside this image of scripts/native/Dockerfile, for a machine
@@ -168,15 +168,15 @@ pub fn run(options: Options) -> Result<(), Error> {
         }
     }
     let targets = super::targets(&executables, &options.targets)?;
-    let sdk = if targets.iter().any(|target| apple(target)) {
-        Some(apple_sdk(options.sdk.as_deref(), xcrun_sdk)?)
-    } else {
-        None
-    };
     // The container is a Linux machine, whatever this one is.
     let host = match &options.container {
         Some(_) => Platform::Linux,
         None => Platform::HOST,
+    };
+    let sdk = if host == Platform::Mac && targets.iter().any(|target| apple(target)) {
+        Some(apple_sdk(options.sdk.as_deref(), xcrun_sdk)?)
+    } else {
+        None
     };
     if host == Platform::Windows && targets.iter().any(|target| windows(target)) {
         check_msvc(|name| std::env::var(name).ok())?;
@@ -209,21 +209,16 @@ pub fn run(options: Options) -> Result<(), Error> {
                 Some(image) => build.in_container(image, target, &built)?,
                 None => build.here(target, &built),
             };
-            // jush-mobile's build carries the iOS helper on Apple silicon,
-            // and a release never ships without it (`crates/plugin-mobile/command/build.rs`).
-            if target == IOS_HELPER_TARGET && built.contains(&Executable::Mobile) {
-                if options.container.is_some() || Platform::HOST != Platform::Mac {
-                    return Err(Error::IosHelperNeedsMac);
-                }
-                command.env("JUSH_MOBILE_IOS_HELPER", "required");
-            }
             let status = command.status()?;
             if !status.success() {
                 return Err(Error::Build { target, status });
             }
-            if linux(target) {
-                for executable in &built {
-                    split(&super::built(&artifacts, *executable, target))?;
+            for executable in &built {
+                let executable = super::built(&artifacts, *executable, target);
+                if linux(target) {
+                    split(&executable)?;
+                } else if apple(target) {
+                    check_apple(&executable)?;
                 }
             }
         }
@@ -240,7 +235,7 @@ pub fn run(options: Options) -> Result<(), Error> {
 /// split starts from it every time. The stripped one replaces it by a rename,
 /// which leaves Cargo's own copy, the file it links there, unstripped.
 fn split(executable: &Path) -> Result<(), Error> {
-    let tool = objcopy()?;
+    let tool = llvm_tool("llvm-objcopy")?;
     let suffixed = |suffix: &str| {
         let mut path = executable.as_os_str().to_owned();
         path.push(suffix);
@@ -261,7 +256,7 @@ fn split(executable: &Path) -> Result<(), Error> {
         let status = Command::new(&tool)
             .args(arguments)
             .status()
-            .map_err(|source| Error::Objcopy {
+            .map_err(|source| Error::LlvmTool {
                 tool: tool.clone(),
                 source,
             })?;
@@ -276,15 +271,62 @@ fn split(executable: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// The pinned toolchain's `llvm-objcopy`, from its `llvm-tools` component
+/// Checks the Mac executable at `executable` for what macOS refuses or a user
+/// would miss, though it linked: a library it names twice, which macOS 27 does
+/// not start, and an oldest macOS other than [`MACOS_MINIMUM`].
+fn check_apple(executable: &Path) -> Result<(), Error> {
+    let tool = llvm_tool("llvm-objdump")?;
+    let output = Command::new(&tool)
+        .args(["--macho", "--private-headers"])
+        .arg(executable)
+        .output()
+        .map_err(|source| Error::LlvmTool {
+            tool: tool.clone(),
+            source,
+        })?;
+    let refused = |reason: String| Error::Apple {
+        path: executable.to_owned(),
+        reason,
+    };
+    if !output.status.success() {
+        return Err(refused(format!("llvm-objdump could not read it: {}", output.status)));
+    }
+    // One field a line, each load command's after its `cmd`.
+    let headers = String::from_utf8_lossy(&output.stdout);
+    let mut command = "";
+    let mut libraries = Vec::new();
+    let mut minimum = None;
+    for line in headers.lines() {
+        match line.trim().split_once(' ') {
+            Some(("cmd", name)) => command = name,
+            Some(("name", library)) if command.ends_with("_DYLIB") => {
+                if libraries.contains(&library) {
+                    return Err(refused(format!("it names {library} twice")));
+                }
+                libraries.push(library);
+            }
+            Some(("minos", version)) => minimum = Some(version),
+            _ => {}
+        }
+    }
+    if minimum != Some(MACOS_MINIMUM) {
+        return Err(refused(format!(
+            "its oldest macOS is {}, not {MACOS_MINIMUM}",
+            minimum.unwrap_or("not named")
+        )));
+    }
+    Ok(())
+}
+
+/// The pinned toolchain's LLVM tool `name`, from its `llvm-tools` component
 /// (`rust-toolchain.toml`), beside the host's target libraries, so every
-/// machine splits with the same tool whatever its own toolchains are.
-fn objcopy() -> Result<PathBuf, Error> {
-    let tool = PathBuf::from("llvm-objcopy");
+/// machine uses the same one whatever its own toolchains are.
+fn llvm_tool(name: &str) -> Result<PathBuf, Error> {
+    let tool = PathBuf::from(name);
     let output = Command::new("rustc")
         .args(["--print", "target-libdir"])
         .output()
-        .map_err(|source| Error::Objcopy {
+        .map_err(|source| Error::LlvmTool {
             tool: tool.clone(),
             source,
         })?;
@@ -327,13 +369,10 @@ fn apple_sdk(
     Ok(sdk)
 }
 
-/// The SDK `xcrun --show-sdk-path` names on a Mac; none elsewhere, or when
-/// xcrun cannot name one. Its failure is not an error of its own: the build
-/// then stops with [`Error::NoSdk`], which says how to name the SDK.
+/// The SDK `xcrun --show-sdk-path` names, or none when it cannot name one. Its
+/// failure is not an error of its own: the build then stops with
+/// [`Error::NoSdk`], which says how to name the SDK.
 fn xcrun_sdk() -> Option<PathBuf> {
-    if Platform::HOST != Platform::Mac {
-        return None;
-    }
     let output = Command::new("xcrun")
         .arg("--show-sdk-path")
         .stderr(std::process::Stdio::null())
@@ -439,11 +478,13 @@ impl Build<'_> {
             ("XWIN_CRT_VERSION", WINDOWS_CRT_VERSION),
             ("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM),
         ];
-        // jush-mobile carries the Android helper on every target, and a
-        // release never ships without it (`crates/plugin-mobile/command/build.rs`): a fetch
-        // that fails fails the build.
+        // jush-mobile carries the Android helper on every target and the iOS
+        // one on Apple silicon, and a release never ships without them
+        // (`crates/plugin-mobile/command/build.rs`): a fetch that fails fails
+        // the build.
         if executables.contains(&Executable::Mobile) {
             pins.push(("JUSH_MOBILE_ANDROID_HELPER", "required"));
+            pins.push(("JUSH_MOBILE_IOS_HELPER", "required"));
         }
         if windows(target) {
             match Tool::of(self.host, target) {
@@ -475,19 +516,21 @@ impl Build<'_> {
         ))
     }
 
-    /// The linker flags of `target`'s build: Windows links its C runtime
-    /// statically, and the Apple targets find the SDK's frameworks when Zig
-    /// links them; Apple's linker finds them in `SDKROOT`.
-    fn rustflags(&self, target: &str, sdk: Option<&Path>) -> Option<OsString> {
+    /// The linker flags of `target`'s build in `checkout`: Windows links its C
+    /// runtime statically, and Zig finds macOS's system libraries in the stubs,
+    /// as Apple's linker does in `SDKROOT`.
+    fn rustflags(&self, target: &str, checkout: &Path) -> Option<OsString> {
         if windows(target) {
             return Some("-C target-feature=+crt-static".into());
         }
-        if Tool::of(self.host, target) != Tool::Zig {
+        if !apple(target) || Tool::of(self.host, target) != Tool::Zig {
             return None;
         }
-        let sdk = sdk.filter(|_| apple(target))?;
+        let stubs = checkout.join(APPLE_STUBS);
         let mut flags = OsString::from("-L framework=");
-        flags.push(sdk.join("System/Library/Frameworks"));
+        flags.push(stubs.join("frameworks"));
+        flags.push(" -L native=");
+        flags.push(stubs.join("lib"));
         Some(flags)
     }
 
@@ -510,7 +553,7 @@ impl Build<'_> {
             .envs(Self::profile(target).iter().copied())
             .env("CARGO_TARGET_DIR", self.artifacts)
             .env("XWIN_CACHE_DIR", Self::xwin_cache(self.repository));
-        match self.rustflags(target, self.sdk) {
+        match self.rustflags(target, self.repository) {
             Some(flags) => command.env("RUSTFLAGS", flags),
             None => command.env_remove("RUSTFLAGS"),
         };
@@ -522,7 +565,7 @@ impl Build<'_> {
     }
 
     /// The same build inside `image`, with the checkout, the target
-    /// directory, Cargo's download caches and the SDK mounted.
+    /// directory and Cargo's download caches mounted.
     fn in_container(
         &self,
         image: &str,
@@ -548,15 +591,8 @@ impl Build<'_> {
             "ZIG_GLOBAL_CACHE_DIR",
             checkout.join(".cache/native-zig").into(),
         ));
-        let sdk = self
-            .sdk
-            .filter(|_| apple(target))
-            .map(|_| Path::new(CONTAINER_SDK));
-        if let Some(flags) = self.rustflags(target, sdk) {
+        if let Some(flags) = self.rustflags(target, checkout) {
             environment.push(("RUSTFLAGS", flags));
-        }
-        if let Some(sdk) = sdk {
-            environment.push(("SDKROOT", sdk.into()));
         }
         let mount = |source: &Path, destination: &str| {
             let mut volume = source.as_os_str().to_owned();
@@ -574,11 +610,6 @@ impl Build<'_> {
             .arg(mount(&registry, "/usr/local/cargo/registry"))
             .arg("-v")
             .arg(mount(&git, "/usr/local/cargo/git"));
-        if let Some(sdk) = self.sdk.filter(|_| apple(target)) {
-            command
-                .arg("-v")
-                .arg(mount(sdk, &format!("{CONTAINER_SDK}:ro")));
-        }
         for (name, value) in environment {
             let mut setting = OsString::from(name);
             setting.push("=");

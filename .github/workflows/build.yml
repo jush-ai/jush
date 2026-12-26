@@ -27,11 +27,16 @@
 # before, so the branch's newest commit is always built, and a commit pushed in a
 # busy hour may never be. A call from release.yml waits for no other build.
 #
-# Each platform's targets build natively on the newest free standard runner of
-# that platform, one target's group of programs per job, so no runner compiles
-# two targets or two groups one after the other, and every step is a command of
-# the repository: the workflow only orders them and carries files between jobs.
-# A job waits only for the files it uses.
+# Each Linux and Windows target builds on the newest free standard runner of its
+# own platform and architecture. The Apple targets build on Linux: GitHub often
+# had no Mac for a job, and cancelled it after 15 minutes. What only a Mac
+# builds, jush-mobile's iOS helper, comes from `jush-ai/jush-ios-sim`'s releases
+# (`crates/plugin-mobile/command/build.rs`).
+#
+# One job builds one target's group of programs, so no runner compiles two
+# targets or two groups one after the other, and every step is a command of the
+# repository: the workflow only orders them and carries files between jobs. A
+# job waits only for the files it uses.
 #
 #   programs (12 jobs) -+-> server release amd64: root, image
 #   server (2 jobs) ----+
@@ -139,9 +144,9 @@ jobs:
         group: [runner, commands]
         include:
           - target: aarch64-apple-darwin
-            runner: macos-26
+            runner: ubuntu-26.04
           - target: x86_64-apple-darwin
-            runner: macos-26
+            runner: ubuntu-26.04
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-26.04
           - target: aarch64-unknown-linux-musl
@@ -155,8 +160,6 @@ jobs:
           - group: runner
             packages: --package jush-runner
           - group: commands
-            # jush-mobile's iOS helper is built on the aarch64-apple-darwin
-            # job, with that runner's Xcode (`crates/plugin-mobile/command/src/ios/mod.rs`).
             packages: --package jush-file --package jush-fetch --package jush-browser --package jush-subscription-cli --package jush-mobile
     defaults:
       run:
@@ -167,6 +170,7 @@ jobs:
           ref: ${{ inputs.commit || github.sha }}
       - uses: ./.github/actions/native-tools
         with:
+          target: ${{ matrix.target }}
           msvc: ${{ matrix.msvc }}
       - uses: ./.github/actions/rust-cache
         with:
@@ -190,28 +194,31 @@ jobs:
       # (`crates/runner/src/autostart.rs`). Signed
       # before packaging, which hashes the program as it ships.
       - name: Sign the runner
-        if: runner.os == 'macOS' && matrix.group == 'runner'
+        if: contains(matrix.target, 'apple') && matrix.group == 'runner'
         env:
           CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
           PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
         run: |
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          secret=$(openssl rand -hex 16)
-          security create-keychain -p "$secret" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$secret" "$keychain"
-          echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
-          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign -f pkcs12
-          rm "$RUNNER_TEMP/signing.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$secret" "$keychain" > /dev/null
-          # codesign looks for an identity only in the search list, and
-          # finds a self-signed one, which no trust setting vouches for,
-          # only by its hash.
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # rcodesign signs as Apple's codesign does, on any system.
+          name=apple-codesign-0.29.0-x86_64-unknown-linux-musl
+          curl --fail --location --silent --show-error --retry 5 --output "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$name.tar.gz"
+          echo "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          rcodesign="$RUNNER_TEMP/$name/rcodesign"
           runner=".cache/native-target/${{ matrix.target }}/release/jush-runner"
-          codesign --force --sign 78E247958CED7352A27BF0EAD23D200CA0FCACE1 --keychain "$keychain" --identifier ai.jush.runner --timestamp=none "$runner"
-          codesign --verify -R='identifier "ai.jush.runner" and certificate root = H"78e247958ced7352a27bf0ead23d200ca0fcace1"' "$runner"
-          security delete-keychain "$keychain"
+          (
+            umask 077
+            echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+            printf %s "$PASSWORD" > "$RUNNER_TEMP/signing.password"
+          )
+          "$rcodesign" sign --p12-file "$RUNNER_TEMP/signing.p12" --p12-password-file "$RUNNER_TEMP/signing.password" \
+            --binary-identifier ai.jush.runner --timestamp-url none "$runner"
+          rm "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/signing.password"
+          # macOS remembers a grant for this identifier and certificate.
+          "$rcodesign" print-signature-info "$runner" > "$RUNNER_TEMP/signature.txt"
+          grep -F '(identifier "ai.jush.runner") and (certificate root = H"78e247958ced7352a27bf0ead23d200ca0fcace1")' "$RUNNER_TEMP/signature.txt"
+          grep -F 'signature_verifies: true' "$RUNNER_TEMP/signature.txt"
       # Packaging compresses each program into the cache, by its SHA-256,
       # where the server release finds the copies made, so it compresses
       # none itself; what packaging publishes is thrown away.
@@ -234,7 +241,7 @@ jobs:
       # The server release of this architecture, which builds its image too,
       # runs the xtask this job built rather than compiling its own.
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'Linux' && matrix.group == 'runner'
+        if: contains(matrix.target, 'linux') && matrix.group == 'runner'
         with:
           name: xtask-${{ matrix.target }}
           path: target/debug/xtask
@@ -257,6 +264,8 @@ jobs:
         with:
           ref: ${{ inputs.commit || github.sha }}
       - uses: ./.github/actions/native-tools
+        with:
+          target: ${{ matrix.target }}
       - uses: ./.github/actions/rust-cache
         with:
           key: ${{ matrix.target }}

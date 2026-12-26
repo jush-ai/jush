@@ -58,7 +58,7 @@ pub enum Error {
         target: &'static str,
     },
     #[error(
-        "the Apple targets need the Apple SDK {}: pass --sdk or set SDKROOT, or on a Mac install the Command Line Tools, whose SDK xcrun --show-sdk-path names",
+        "a Mac builds the Apple targets against the Apple SDK {}: install the Command Line Tools, whose SDK xcrun --show-sdk-path names, or name it with --sdk or SDKROOT",
         build::APPLE_SDK_VERSION
     )]
     NoSdk,
@@ -81,8 +81,8 @@ pub enum Error {
         target: &'static str,
         status: std::process::ExitStatus,
     },
-    #[error("{} could not run, which splits a Linux executable's debug information (rustup component add llvm-tools): {source}", tool.display())]
-    Objcopy {
+    #[error("{} could not run (rustup component add llvm-tools): {source}", tool.display())]
+    LlvmTool {
         tool: PathBuf,
         source: std::io::Error,
     },
@@ -91,16 +91,14 @@ pub enum Error {
         path: PathBuf,
         status: std::process::ExitStatus,
     },
+    #[error("{} would not run on every Mac it is for: {reason}", path.display())]
+    Apple { path: PathBuf, reason: String },
     #[error("no build of {} for {target} at {}: run bun xtask native build first", executable.name(), path.display())]
     NotBuilt {
         executable: Executable,
         target: &'static str,
         path: PathBuf,
     },
-    #[error(
-        "jush-mobile for aarch64-apple-darwin carries the iOS helper, which only a Mac with Xcode builds; build that target on a Mac, outside the container"
-    )]
-    IosHelperNeedsMac,
     #[error("the release record is invalid: {0}")]
     Record(String),
     #[error("{} holds another file of that name: the files directory belongs to another build", .0.display())]

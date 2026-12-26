@@ -104,7 +104,7 @@ const LIBRARIES: [Library; 11] = [
         name: "idb",
         version: "1.7.6",
         license: "MIT",
-        notice: "crates/plugin-mobile/command/ios-sim/LICENSE-idb",
+        notice: "crates/plugin-mobile/command/LICENSE-idb",
     },
     Library {
         name: "android-uiautomator-server-jar",

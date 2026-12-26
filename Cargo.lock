@@ -5843,7 +5843,6 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zip",
- "zstd 0.13.3",
 ]
 
 [[package]]

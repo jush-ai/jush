@@ -158,7 +158,7 @@ impl Launch for Installed {
             return Some("iOS simulators need a Mac with Apple silicon in this version of Jush".into());
         }
         if !install::carried() {
-            return Some("iOS simulators need a build of Jush made with Xcode on a Mac".into());
+            return Some("this build of Jush carries no iOS helper, which iOS simulators need".into());
         }
         let major = sysinfo::System::os_version()
             .and_then(|version| version.split('.').next()?.parse::<u32>().ok());

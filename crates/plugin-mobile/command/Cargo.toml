@@ -90,12 +90,8 @@ rustix = { version = "1", features = ["process"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [build-dependencies]
-# The iOS helper's build: its downloads' digests, idb's source archive, and
-# the archive the program carries (`crates/plugin-mobile/command/src/ios/mod.rs`).
-flate2 = "1"
+# The digests of the helpers the build fetches.
 sha2 = "0.10"
-tar = { version = "0.4", default-features = false }
-zstd = { version = "0.13", default-features = false }
 # The emulator's gRPC interface, compiled without protoc.
 protox = "0.10"
 tonic-prost-build = "0.14"

@@ -4,6 +4,9 @@
 # - Each job keeps its own entry, since each builds other targets or programs.
 #   The job restores the newest entry of its own, so only what changed compiles
 #   again.
+# - Another pin of the native tools starts a new entry: Cargo does not see that
+#   the compiler of the dependencies' C code changed, and would keep the objects
+#   the old one made.
 # - The workspace's own crates are not kept. The vendored crates, which are path
 #   dependencies, are kept.
 # - Only a job that succeeds saves: one that fails or is cancelled holds an
@@ -30,7 +33,7 @@ runs:
   steps:
     - uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ inputs.key }}
+        key: ${{ inputs.key }}-${{ hashFiles('.github/actions/native-tools/action.yml') }}
         # The workspace is named by crates/, where its members lie, rather
         # than the repository root: rust-cache keeps only the packages whose
         # manifest lies outside the workspace directory, and the vendored

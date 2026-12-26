@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox'
+current-version: 3395.8.1
+compatibility-version: 1.0.0
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols: [ '_VTCompressionSessionCompleteFrames', '_VTCompressionSessionCreate', '_VTCompressionSessionEncodeFrame', '_VTCompressionSessionGetPixelBufferPool', '_VTCompressionSessionInvalidate', '_VTCompressionSessionPrepareToEncodeFrames', '_VTSessionSetProperty', '_kVTCompressionPropertyKey_AllowFrameReordering', '_kVTCompressionPropertyKey_AverageBitRate', '_kVTCompressionPropertyKey_ExpectedFrameRate', '_kVTCompressionPropertyKey_MaxKeyFrameInterval', '_kVTCompressionPropertyKey_ProfileLevel', '_kVTCompressionPropertyKey_Quality', '_kVTCompressionPropertyKey_RealTime', '_kVTEncodeFrameOptionKey_ForceKeyFrame', '_kVTProfileLevel_H264_High_AutoLevel', '_kVTVideoEncoderSpecification_EnableLowLatencyRateControl', '_kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder' ]
+...

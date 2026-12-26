@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia'
+current-version: 3395.8.1
+compatibility-version: 1.0.0
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols: [ '_CMBlockBufferCopyDataBytes', '_CMBlockBufferGetDataLength', '_CMSampleBufferGetDataBuffer', '_CMSampleBufferGetFormatDescription', '_CMSampleBufferGetPresentationTimeStamp', '_CMSampleBufferGetSampleAttachmentsArray', '_CMVideoFormatDescriptionGetH264ParameterSetAtIndex', '_kCMSampleAttachmentKey_NotSync' ]
+...

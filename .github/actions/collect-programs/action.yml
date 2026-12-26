@@ -26,8 +26,8 @@ runs:
         retention-days: 1
     # <executable>-<target> and the debug file's own extension: .debug,
     # which xtask splits from a Linux executable; .dSYM, Cargo's directory
-    # for an Apple one, zipped as Apple's tools zip it; .pdb, which Cargo
-    # names after the crate on Windows.
+    # for an Apple one, zipped; .pdb, which Cargo names after the crate on
+    # Windows.
     - name: Collect the debug files
       shell: bash
       run: |
@@ -41,7 +41,7 @@ runs:
           if [ -f "$executable.debug" ]; then
             cp "$executable.debug" "$symbols/$name-$target.debug"
           elif [ -d "$executable.dSYM" ]; then
-            ditto -c -k --keepParent "$executable.dSYM" "$symbols/$name-$target.dSYM.zip"
+            (cd "$release" && zip -qr "$symbols/$name-$target.dSYM.zip" "$name.dSYM")
           elif [ -f "$release/$(echo "$name" | tr - _).pdb" ]; then
             cp "$release/$(echo "$name" | tr - _).pdb" "$symbols/$name-$target.pdb"
           else

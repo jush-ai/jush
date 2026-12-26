@@ -1,7 +1,7 @@
 //! The iOS helper `jush-mobile` carries
 //! (`crates/plugin-mobile/command/src/ios/mod.rs`): a tar archive compressed
 //! with zstd, holding `jush-ios-sim`, the libraries it links, the guest bridge
-//! and idb's license notice.
+//! and the license notices, as `jush-ai/jush-ios-sim` releases it.
 //!
 //! The build embeds the archive. This module unpacks it on first use into
 //! `<installation>/mobile/<sha256>/`, checked against the digest the build
