@@ -31,6 +31,10 @@
 //! then looked at, never woken, only while it is the device the agent ran on,
 //! and the file must be an image.
 //!
+//! A message from one agent to another takes the attachments its tags name
+//! along ([`carry`]): the recipient's conversation gets a record of the same
+//! blob under a number of its own, which the message then names.
+//!
 //! `download` writes attachments of the conversation, the user's or the
 //! agent's, into the invocation's directory. The runner downloads each from
 //! this backend as every file Jush downloads, resumed after a break
@@ -47,6 +51,7 @@
 //! from the message itself, and fetches a file with `download` only for a
 //! command that works on it, which never replaces a file.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
@@ -78,7 +83,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::DeviceShard;
+use crate::{DeviceShard, root_of};
 use crate::access::{ConversationDevice, DeviceAccessError};
 use crate::device_commands::{conversation_of, verb};
 
@@ -563,6 +568,63 @@ async fn store(
     Ok(stored)
 }
 
+/// Gives `to` the attachments of `from` that the tags in `text`, a message
+/// from `from`'s agent to `to`'s, name, and answers `text` with the numbers
+/// they have in `to`. A tag that names none of `from`'s stays as it is.
+///
+/// The same bytes keep one number, so the same message carried again reads the
+/// same. The bytes are not read.
+pub async fn carry(
+    shard: &dyn DeviceShard,
+    from: &ConversationId,
+    to: &ConversationId,
+    text: &str,
+) -> Result<String, String> {
+    let named = conversation_attachments::tagged(text);
+    if named.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let rows = shard
+        .conversation_db(from)
+        .read(move |connection| conversation_attachments::read_all(connection, &named))
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    // A write to a deleted conversation would create its database again.
+    if rows.is_empty() || shard.control().conversation(to.clone()).await.map_err(|error| error.to_string())?.is_none() {
+        return Ok(text.to_owned());
+    }
+    let mut numbers = BTreeMap::new();
+    for row in rows {
+        shard.blobs().keep(&row.blob).await;
+        let attachment = Unnumbered {
+            name: row.name,
+            media_type: row.media_type,
+            size: row.size,
+            pixels: row.pixels,
+            blob: row.blob,
+            node: Some(root_of(from)),
+            source: row.source,
+        };
+        let announce = {
+            let shard = shard.this();
+            let to = to.clone();
+            move || shard.summary_changed(&to)
+        };
+        let stored = commit(shard.tasks(), shard.conversation_db(to), attachment, Numbering::SameBytes, announce).await?;
+        tracing::info!(
+            event = "attachment.carried",
+            conversation = %from,
+            attachment = %row.number,
+            to_conversation = %to,
+            to_attachment = %stored.number,
+            "a message took an attachment along"
+        );
+        numbers.insert(row.number, stored.number);
+    }
+    Ok(conversation_attachments::renumbered(text, &numbers))
+}
+
 /// An attachment's record before the conversation gives it its number.
 pub(crate) struct Unnumbered {
     pub(crate) name: String,
@@ -584,7 +646,7 @@ pub(crate) enum Numbering {
     Next,
     /// The number of the attachment that has its blob already, or the next
     /// one when none has: the agent's file keeps one number however often
-    /// a tool shows it or the agent uploads it.
+    /// a tool shows it, the agent uploads it or a message brings it.
     SameBytes,
 }
 

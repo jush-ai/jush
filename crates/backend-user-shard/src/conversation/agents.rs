@@ -1107,8 +1107,11 @@ impl Shard {
         drop(_admit);
 
         // Open child tree and queue its initial prompt.
-        let prompt_msg = queued_message(&prompt);
-        if let Err(error) = self.open_and_send_subagent(&child_id, prompt_msg).await {
+        let sent = async {
+            let prompt = self.carry_attachments(caller, &child_id, &prompt).await?;
+            self.open_and_send_subagent(&child_id, queued_message(&prompt)).await
+        };
+        if let Err(error) = sent.await {
             let _ = control
                 .end_subagent_conversation(
                     child_id.clone(),
@@ -1192,6 +1195,7 @@ impl Shard {
                 Some(parent_sub) => parent_sub.number,
                 None => 0,
             };
+            let message = self.carry_attachments(caller, &parent_id, &message).await?;
             self.subagents().remember_link(&parent_id, caller);
             let msg_id = BlockId::try_from(uuid::Uuid::new_v4().to_string())
                 .expect("a UUID is not empty");
@@ -1243,6 +1247,7 @@ impl Shard {
                     "subagent #{number} is currently running; wait for it to finish before switching its profile"
                 ));
             }
+            let message = self.carry_attachments(caller, &child_id, &message).await?;
             // An agent sending into a running subagent expects a completion report when it settles.
             self.subagents().clear_direct_turn_intent(&child_id);
             self.subagents().take_direct_turn(&child_id);
@@ -1338,6 +1343,7 @@ impl Shard {
             Some((pid, wf)) => Some((pid.clone(), Some(wf.clone()))),
             None => current_sub.project_id.clone().map(|pid| (pid, None)),
         };
+        let message = self.carry_attachments(caller, &child_id, &message).await?;
 
         let reopened = match control
             .reopen_subagent_conversation(
@@ -2495,6 +2501,9 @@ impl Shard {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let content = self
+            .carry_attachments_of_notice(&ended.conversation_id, &recipient_conv, content)
+            .await;
         let notice = AgentMessage {
             id: completion_id.block_id(),
             sender: Some(Sender {

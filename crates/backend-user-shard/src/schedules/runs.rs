@@ -290,7 +290,12 @@ impl Shard {
                 let written = self.write_bodies(&conversation, &root, &run.id, &calls).await?;
                 message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Calls { calls, written })
             }
-            Payload::Done(finished) => {
+            Payload::Done(mut finished) => {
+                // The answer alone: the prompt names this conversation's own.
+                if let Some(answer) = finished.end.answer.take() {
+                    let carried = self.carry_attachments_of_notice(&finished.conversation, &conversation, answer).await;
+                    finished.end.answer = Some(carried);
+                }
                 message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Done(finished))
             }
         };

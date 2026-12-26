@@ -51,11 +51,11 @@ use super::{
 use crate::node::NodeRole;
 
 /// The one description of a spawn's brief.
-const SPAWN_PROMPT: &str = "The first message the child receives; it sees nothing else of this conversation.";
+const SPAWN_PROMPT: &str = "The first message the child receives; it sees nothing else of this conversation. An attachment it names as <attachment id=\"a3\" /> goes along.";
 
 const SPAWN_SUMMARY: &str = "Start a child agent and return its id at once. When it ends, you receive what it wrote and how it ended.";
 
-const SEND_SUMMARY: &str = "Send a message to an agent of the tree, or to your parent: a busy one receives it at its next step, an idle one wakes, and one of your children that has ended goes on with its history, its texts coming back when it ends. --profile moves an ended child to another profile. Returns once it is accepted.";
+const SEND_SUMMARY: &str = "Send a message to an agent of the tree, or to your parent; an attachment it names as <attachment id=\"a3\" /> goes along. A busy one receives it at its next step, an idle one wakes, and one of your children that has ended goes on with its history, its texts coming back when it ends. --profile moves an ended child to another profile. Returns once it is accepted.";
 
 const ABORT_SUMMARY: &str = "Abort your own running children, each with its whole subtree. Siblings are untouched; only the spawning session may abort a child. --json takes one id.";
 

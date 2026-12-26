@@ -145,7 +145,8 @@ impl Shard {
                     continue;
                 }
             };
-            let notice = notice(&wake, finished.title.as_deref(), round, &told, now);
+            let mut notice = notice(&wake, finished.title.as_deref(), round, &told, now);
+            notice.content = self.carry_attachments_of_notice(conversation, &wake.sender, notice.content).await;
             if let Err(error) = control.settle_wake(wake.recipient.clone(), wake.message.clone(), notice.clone()).await {
                 tracing::warn!(event = "wake.notice_unsaved", %conversation, message = %wake.message, %error, "a wake's notice was not kept, so a failed delivery is not tried again");
             }
@@ -196,7 +197,8 @@ impl Shard {
                 },
                 (None, _) => Told::Deleted,
             };
-            let notice = notice(&wake, title.as_deref(), round, &told, now);
+            let mut notice = notice(&wake, title.as_deref(), round, &told, now);
+            notice.content = self.carry_attachments_of_notice(conversation, &wake.sender, notice.content).await;
             notices.push((wake, notice));
         }
         notices

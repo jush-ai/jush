@@ -390,8 +390,8 @@ struct PutAgain {
     users: Mutex<HashMap<UserId, Arc<UserPuts>>>,
 }
 
-/// When each of a user's blobs that existed already was last put again, within
-/// the grace.
+/// When each of a user's blobs that existed already was last put again, or
+/// kept for another record ([`UserBlobs::keep`]), within the grace.
 ///
 /// Its lock is held across two pairs of steps:
 ///
@@ -802,6 +802,14 @@ impl UserBlobs {
         let size = object.meta.size;
         let bytes = object.bytes().await?;
         Ok(Some(BlobOpening { bytes, size }))
+    }
+
+    /// Keeps `blob`, which a record of the user names, for the grace, as a put
+    /// of it again does, while another record that names it is written: the
+    /// first one may go meanwhile. It asks the store nothing.
+    pub async fn keep(&self, blob: &BlobRef) {
+        let mut puts = self.puts.lock().await;
+        self.put_again(&mut puts, blob);
     }
 
     /// Every blob the namespace holds, with when its object was written.

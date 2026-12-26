@@ -16,16 +16,18 @@
 //!   in the copy's place while the page can read it; none for a file the user
 //!   sent, and never in a share's snapshot, which shows only the copy.
 //!
-//! A row is written once, or copied into a Fork's destination, and never
-//! changes.
+//! A row is written once, or copied into a Fork's destination or, under a
+//! number of its own there, into the conversation of an agent that a message
+//! names it to, and never changes.
 //!
 //! An attachment belongs to the conversation: a reply of any of its agents shows
 //! any attachment it has, whoever stored it, as [`read_all`] reads them. The node
 //! only records who stored one, which also decides which rows [`uploaded_after`]
 //! announces: an agent's upload, never a file the user sent.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 use std::str::FromStr;
 
 use jush_conversation_lane_protocol::{AttachmentSourceDto, ConversationAttachment};
@@ -68,6 +70,62 @@ impl FromStr for AttachmentNumber {
         }
         let number: i64 = digits.parse().map_err(|_| refused())?;
         u64::try_from(number).map(Self).map_err(|_| refused())
+    }
+}
+
+/// The attachments a message to another agent names: those of each tag
+/// `<attachment id="a3" />` in `text`, with or without other attributes, on a
+/// line of its own, within one or in code.
+///
+/// A reply shows fewer (`shares::named_attachments`): an agent that asks
+/// another to look at a file writes its tag within a sentence.
+pub fn tagged(text: &str) -> BTreeSet<AttachmentNumber> {
+    tag_numbers(text).map(|(_, number)| number).collect()
+}
+
+/// `text` with the number in each tag that [`tagged`] reads replaced by the
+/// one `numbers` gives for it; a tag whose number it does not hold stays.
+pub fn renumbered(text: &str, numbers: &BTreeMap<AttachmentNumber, AttachmentNumber>) -> String {
+    let mut written = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (place, number) in tag_numbers(text) {
+        if let Some(number) = numbers.get(&number) {
+            written.push_str(&text[copied..place.start]);
+            written.push_str(&number.to_string());
+            copied = place.end;
+        }
+    }
+    written.push_str(&text[copied..]);
+    written
+}
+
+/// The number each attachment tag in `text` names, and where it stands.
+fn tag_numbers(text: &str) -> impl Iterator<Item = (Range<usize>, AttachmentNumber)> {
+    text.match_indices("<attachment")
+        .filter_map(|(start, opening)| tag_number(text, start + opening.len()))
+}
+
+/// The number in the `id` of the tag whose attributes start at `at`; none
+/// when what stands there is no attachment's self-closing tag.
+fn tag_number(text: &str, mut at: usize) -> Option<(Range<usize>, AttachmentNumber)> {
+    let mut id = None;
+    loop {
+        let rest = text[at..].trim_start();
+        if rest.starts_with("/>") {
+            return id;
+        }
+        // White space sets each attribute off.
+        if rest.len() == text.len() - at {
+            return None;
+        }
+        let name_end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))?;
+        let (name, rest) = rest.split_at(name_end);
+        let (value, rest) = rest.strip_prefix("=\"")?.split_once('"')?;
+        at = text.len() - rest.len();
+        if name == "id" {
+            let end = at - 1;
+            id = Some((end - value.len()..end, value.parse().ok()?));
+        }
     }
 }
 
