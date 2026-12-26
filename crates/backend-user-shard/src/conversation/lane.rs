@@ -1066,7 +1066,16 @@ impl Shard {
                 return Ok(None);
             };
             let draft_revision = record.draft_revision;
-            let metadata = self.conversation_metadata(record).await?;
+            // The metadata costs far more than the one fact of it that every
+            // lane needs, so it is built only for a page that follows it.
+            let (metadata, last_attachment) = match shown.metadata {
+                Some(_) => {
+                    let metadata = self.conversation_metadata(record).await?;
+                    let last_attachment = metadata.last_attachment;
+                    (Some(metadata), last_attachment)
+                }
+                None => (None, self.summary_facts(conversation).await.last_attachment),
+            };
             let saved = match shown.saved {
                 Some(_) => Some(services.control.saved_listing(conversation.clone()).await?),
                 None => None,
@@ -1085,16 +1094,16 @@ impl Shard {
                 None
             };
             let uploaded = match shown.attached_through {
-                Some(held) if !opening && metadata.last_attachment > held => services
+                Some(held) if !opening && last_attachment > held => services
                     .conversations
                     .read(conversation, move |connection| uploaded_after(connection, held))
                     .await?
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            Ok::<_, StorageError>(Some((metadata, saved, workflows, shares, draft, uploaded)))
+            Ok::<_, StorageError>(Some((metadata, last_attachment, saved, workflows, shares, draft, uploaded)))
         };
-        let (metadata, saved, workflows, shares, draft, uploaded) = match read.await {
+        let (metadata, last_attachment, saved, workflows, shares, draft, uploaded) = match read.await {
             Ok(Some(read)) => read,
             Ok(None) => return true,
             Err(error) => {
@@ -1108,8 +1117,8 @@ impl Shard {
             }
         };
         let mut frames = Vec::new();
-        shown.attached_through = Some(metadata.last_attachment);
-        if let Some(held) = &mut shown.metadata {
+        shown.attached_through = Some(last_attachment);
+        if let (Some(held), Some(metadata)) = (&mut shown.metadata, metadata) {
             let etag = etag_of(&metadata);
             // The digests of a metadata the page holds already are kept; a
             // page that takes only the whole metadata needs none.

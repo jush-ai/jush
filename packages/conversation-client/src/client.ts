@@ -239,6 +239,12 @@ export interface ConversationClientOptions {
   conversationFrame?: (frame: unknown) => ConversationFrameTake | null
   /** The frames `conversationFrame` takes that a page takes only when its `open` names them. */
   understands?: readonly Understood[]
+  /**
+   * The conversation's own values the client follows: all of them by default.
+   * The backend builds each followed value again at every change of the
+   * conversation, so a page names only those it shows.
+   */
+  values?: readonly (keyof ConversationTags)[]
   /** Reads what the client follows; required to `open`. */
   reader?: ConversationReader
   /**
@@ -338,6 +344,7 @@ export class ConversationClient {
    */
   private readonly refollowing = new Set<keyof ConversationTags>()
   private readonly understands: readonly Understood[]
+  private readonly values: readonly (keyof ConversationTags)[]
   /** Ends the reads when the client is disposed. */
   private readonly detached = new AbortController()
   private readonly reader: ConversationReader | null
@@ -356,6 +363,7 @@ export class ConversationClient {
     this.connect = connect
     this.conversationFrame = options.conversationFrame ?? (() => null)
     this.understands = options.understands ?? []
+    this.values = options.values ?? ['metadata', 'saved', 'workflows']
     this.reader = options.reader ?? null
     this.unapplied = options.unapplied ?? (() => {})
     this.logged = options.logged ?? (() => {})
@@ -479,7 +487,7 @@ export class ConversationClient {
 
   /** The values the client holds, each with its version, for the open to follow. */
   private followsOf(): { follows?: Follow[] } {
-    const follows: Follow[] = (['metadata', 'saved', 'workflows'] as const).map((value) => ({
+    const follows: Follow[] = this.values.map((value) => ({
       value: { kind: value },
       holds: { kind: 'tag', tag: this.tags[value] ?? '' },
     }))

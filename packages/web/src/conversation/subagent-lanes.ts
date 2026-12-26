@@ -232,34 +232,25 @@ export function createSubagentLanes(
       },
       logged: (event, fields) => pageLog.info(event, fields, childId),
       shows: () => parent.shownSubagent === childId,
-      understands: ['metadata_changed'],
-      // ConversationClient follows metadata, saved, and workflows on every open,
-      // so child lanes receive conversation-level frames beside agent frames.
-      // Accept and tag them instead of letting unknown frames drop the lane.
+      // The parent's metadata says all the window shows of the subagent beside
+      // its transcript, so its lane follows none of its own values.
+      values: [],
+      // The lane still brings the descriptions of what the subagent uploads,
+      // and its draft, which no window shows. A frame that is not taken would
+      // drop the lane.
       conversationFrame: (frame: unknown) => {
         const parsed = conversationFrameSchema.safeParse(frame)
         if (!parsed.success) {
           return null
         }
         const data = parsed.data
-        switch (data.type) {
-          case 'conversation':
-          case 'metadata_changed':
-            return { apply: () => {}, tagged: { value: 'metadata', tag: data.etag } }
-          case 'saved':
-            return { apply: () => {}, tagged: { value: 'saved', tag: data.etag } }
-          case 'workflows':
-            return { apply: () => {}, tagged: { value: 'workflows', tag: data.etag } }
-          case 'shares':
-          case 'draft':
-            return { apply: () => {} }
-          case 'attachments':
-            return {
-              apply: () => {
-                const childAttachments = (parent.subagentAttachments[childId] ??= {})
-                describeAttachments({ attachmentDescriptions: childAttachments }, data.attachments)
-              },
+        return {
+          apply: () => {
+            if (data.type === 'attachments') {
+              const childAttachments = (parent.subagentAttachments[childId] ??= {})
+              describeAttachments({ attachmentDescriptions: childAttachments }, data.attachments)
             }
+          },
         }
       },
     })
